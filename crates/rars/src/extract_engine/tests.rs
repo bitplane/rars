@@ -1,11 +1,7 @@
-use super::staged::{open_output_writer, StagedFile, UnsafePaths};
+use super::staged::{checked_output_path, open_output_writer, StagedFile};
 use super::*;
 use crate::{ArchiveFamily, Error, ExtractedEntryMeta};
 use std::collections::HashMap;
-
-fn checked_output_path(out_dir: &Path, rel: &Path) -> crate::Result<PathBuf> {
-    UnsafePaths::AsBadHeader.checked_output_path(out_dir, rel)
-}
 
 const FSREDIR_UNIX_SYMLINK: u64 = 0x01;
 const FSREDIR_HARDLINK: u64 = 0x04;
@@ -25,7 +21,8 @@ fn rar50_entry_name(name: &[u8], host_os: u64) -> Vec<u8> {
 }
 
 fn rar50_output_relative_path(name: &[u8], host_os: u64) -> crate::Result<PathBuf> {
-    rar50_relative_path(name, host_os == HOST5_UNIX)
+    rar50_relative_path(name, host_os == HOST5_UNIX, false)?
+        .ok_or(crate::Error::UnsafePath("nothing left of the name"))
 }
 
 #[cfg(unix)]
@@ -176,9 +173,20 @@ fn path_validation_rejects_empty_drive_root_and_parent_names() {
         assert!(output_relative_path(name).is_err(), "{name:?}");
         let meta = ExtractedEntryMeta::new(name.to_vec(), None, 0, false);
         assert!(crate::filename::relative_path(&meta.name, true).is_err());
-        let (mut rar50_meta, _) = redirection_fixture();
+    }
+    // Extraction rewrites what it can, as the reference does, and refuses or passes over the rest.
+    let (mut rar50_meta, _) = redirection_fixture();
+    for (name, expected) in [
+        (b"".as_slice(), None),
+        (b".", None),
+        (b"./", None),
+        (b"/absolute", Some("absolute")),
+        (b"../escape", Some("escape")),
+        (b"name\0suffix", Some("name")),
+    ] {
         rar50_meta.name = name.to_vec();
-        assert!(output_path_for_rar50_entry(&dir, &rar50_meta).is_err());
+        let found = output_path_for_rar50_entry(&dir, &rar50_meta).ok();
+        assert_eq!(found, expected.map(|name| dir.join(name)), "{name:?}");
     }
     for path in [
         Path::new("../escape"),
@@ -371,7 +379,7 @@ fn redirection_filesystem_and_path_errors_are_reported() {
     let source = dir.join("source");
     fs::write(&source, b"payload").unwrap();
     let created = HashMap::from([(PathBuf::from("source"), source.clone())]);
-    for name in [b"../escape".as_slice(), b"destination/child"] {
+    for name in [b"destination/child".as_slice()] {
         meta.name = name.to_vec();
         for kind in [FSREDIR_FILE_COPY, FSREDIR_HARDLINK, FSREDIR_UNIX_SYMLINK] {
             redirection.redirection_type = kind;
@@ -497,7 +505,6 @@ fn open_test_writer(
         meta.is_directory,
         overwrite,
         &mut Default::default(),
-        UnsafePaths::AsBadHeader,
     )
     .map(|(path, writer)| (path, writer as Box<dyn std::io::Write>))
 }
@@ -693,7 +700,7 @@ fn invalid_redirections_preserve_existing_destinations() {
     let destination = dir.join("destination");
     for (kind, target) in [
         (99, &b"source"[..]),
-        (FSREDIR_UNIX_SYMLINK, b"../escape"),
+        (FSREDIR_UNIX_SYMLINK, b""),
         (FSREDIR_HARDLINK, b"missing"),
         (FSREDIR_FILE_COPY, b"missing"),
     ] {
@@ -780,10 +787,10 @@ fn rar50_backslash_is_a_character_and_legacy_backslash_is_a_separator() {
     );
 }
 
-/// A literal or mapped backslash name stays within one component. Real
-/// parent components must still be refused on every native platform.
+/// A literal or mapped backslash name stays within one component, and real
+/// parent components are rewritten away on every native platform.
 #[test]
-fn rar50_backslash_traversal_is_still_refused() {
+fn rar50_backslash_and_parent_names_stay_inside() {
     const UNIX: u64 = 1;
     const WINDOWS: u64 = 0;
     let mapped = rar50_output_relative_path(br"..\..\pwn", UNIX).unwrap();
@@ -798,7 +805,13 @@ fn rar50_backslash_traversal_is_still_refused() {
     assert_eq!(mapped.components().count(), 1);
     for host in [UNIX, WINDOWS] {
         for name in [b"../../pwn".as_slice(), br"../..\pwn", b"/pwn"] {
-            assert!(rar50_output_relative_path(name, host).is_err());
+            let path = rar50_output_relative_path(name, host).unwrap();
+            assert!(
+                path.components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "{path:?}"
+            );
+            assert_eq!(path.components().count(), 1, "{path:?}");
         }
     }
     assert!(output_relative_path(br"..\..\pwn").is_err());
@@ -955,7 +968,7 @@ fn open_output_writer_rejects_existing_symlink_components() {
     std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
     assert!(matches!(
         checked_output_path(&root, Path::new("link").join("escape.txt").as_path()),
-        Err(Error::InvalidHeader("unsafe archive path crosses symlink"))
+        Err(Error::UnsafePath("unsafe archive path crosses symlink"))
     ));
     assert!(!outside.join("escape.txt").exists());
 }

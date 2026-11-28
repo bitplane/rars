@@ -2441,7 +2441,7 @@ fn rejects_wrong_password() {
 }
 
 #[test]
-fn rejects_unsafe_output_path() {
+fn a_climbing_name_is_extracted_inside_as_unrar_does() {
     let dir = scratch("unsafe-extract");
     let archive = dir.join("unsafe.rar");
     let out_dir = dir.join("out");
@@ -2465,10 +2465,12 @@ fn rejects_unsafe_output_path() {
         .arg(&out_dir)
         .output()
         .unwrap();
-    assert!(!extract.status.success());
-    let stderr = stderr(&extract);
-    assert!(stderr.contains("failed to write extracted entry"));
-    assert!(stderr.contains("unsafe archive path"));
+    assert!(extract.status.success(), "{}", stderr(&extract));
+    assert_eq!(
+        fs::read(out_dir.join("evil.txt")).unwrap(),
+        b"unsafe path fixture\n"
+    );
+    assert!(!dir.join("evil.txt").exists());
 }
 
 #[test]

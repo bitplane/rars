@@ -1007,8 +1007,10 @@ impl RarFile {
     /// A link comes as `{ path, stored, link: { kind, target, directory } }` with no bytes,
     /// `kind` one of `symlink`, `junction`, `hardlink` or `copy`, or with `skipped: true`
     /// and its raw target when following it could leave the output directory.
-    /// `skipSymlinks` leaves symlinks and junctions out undelivered; a hard link or copy
-    /// to one fails as its own member.
+    /// `symlinks` is `inside`, `all` or `skip`, as unrar's `-ol`, `-ola` and `-ol-`:
+    /// `all` delivers a symlink or junction leading outside with its stored target
+    /// instead of skipping it; `skip` leaves them out undelivered, and a hard link or
+    /// copy to one fails as its own member.
     /// `readLink(path)` answers for that check: the target of the symbolic link already at
     /// `path` under the output directory, or undefined.
     ///
@@ -1024,7 +1026,7 @@ impl RarFile {
         settings: JsValue,
         flatten: bool,
         posix: bool,
-        skip_symlinks: bool,
+        symlinks: String,
         deliver: js_sys::Function,
         read_link: js_sys::Function,
         next_volume: Option<js_sys::Function>,
@@ -1032,8 +1034,19 @@ impl RarFile {
         member_error: Option<js_sys::Function>,
         keep_broken: bool,
     ) -> Result<(), JsValue> {
-        use rars_rs::ExtractedLink;
+        use rars_rs::{ExtractedLink, SymlinkPolicy};
         use std::cell::RefCell;
+        let symlinks = match symlinks.as_str() {
+            "inside" => SymlinkPolicy::Inside,
+            "all" => SymlinkPolicy::All,
+            "skip" => SymlinkPolicy::Skip,
+            _ => {
+                return Err(js_sys::TypeError::new(
+                    "symlinks must be \"inside\", \"all\" or \"skip\"",
+                )
+                .into())
+            }
+        };
         use std::collections::HashSet;
         use std::rc::Rc;
         let password = password_bytes(password)?.or_else(|| self.password.clone());
@@ -1101,8 +1114,10 @@ impl RarFile {
             hand_over(&entry, &bytes)
         };
         let describe =
-            |meta: &rars_rs::ExtractedEntryMeta| -> rars_rs::Result<(js_sys::Object, String, String)> {
-                let (stored, path) = output_paths(meta, family, encoding, flatten, posix)?;
+            |meta: &rars_rs::ExtractedEntryMeta| -> rars_rs::Result<Option<(js_sys::Object, String, String)>> {
+                let Some((stored, path)) = output_paths(meta, family, encoding, flatten, posix)? else {
+                    return Ok(None);
+                };
                 let entry = js_sys::Object::new();
                 set_error_field(&entry, "path", &path.as_str().into());
                 set_error_field(&entry, "stored", &stored.as_str().into());
@@ -1116,7 +1131,7 @@ impl RarFile {
                     let early = !rars_rs::output_modes::waits_for_end(mode);
                     set_error_field(&entry, "modeEarly", &early.into());
                 }
-                Ok((entry, stored, path))
+                Ok(Some((entry, stored, path)))
             };
         let result = progress::watching(progress, || {
             let count = progress::ReadCount::with_total("extracting", total);
@@ -1126,7 +1141,10 @@ impl RarFile {
                     if !chosen(&meta.name) {
                         return Ok(Box::new(std::io::sink()));
                     }
-                    let (entry, _, _) = describe(meta)?;
+                    // A member whose name leaves nothing to write it under is passed over.
+                    let Some((entry, _, _)) = describe(meta)? else {
+                        return Ok(Box::new(std::io::sink()));
+                    };
                     let buffer = Rc::new(RefCell::new(Vec::new()));
                     *pending.borrow_mut() =
                         Some((entry.into(), Rc::clone(&buffer), meta.name.clone()));
@@ -1137,8 +1155,10 @@ impl RarFile {
                 if !chosen(&meta.name) {
                     return Ok(());
                 }
-                let (entry, stored, path) = describe(meta)?;
-                if skip_symlinks
+                let Some((entry, stored, path)) = describe(meta)? else {
+                    return Ok(());
+                };
+                if symlinks == SymlinkPolicy::Skip
                     && matches!(
                         link,
                         ExtractedLink::Symlink { .. } | ExtractedLink::Junction { .. }
@@ -1156,6 +1176,19 @@ impl RarFile {
                     family,
                     flatten,
                 )?;
+                let target = match (target, link) {
+                    (
+                        None,
+                        ExtractedLink::Symlink { target, .. } | ExtractedLink::Junction { target },
+                    ) if symlinks == SymlinkPolicy::All => {
+                        rars_rs::output_links::stored_symlink_target(
+                            target,
+                            family,
+                            meta.attr_source == rars_rs::AttrSource::Unix,
+                        )
+                    }
+                    (target, _) => target,
+                };
                 // A kind this build doesn't know is skipped like an unsafe one.
                 let kind = match link {
                     ExtractedLink::Symlink { directory, .. } => Some(("symlink", directory)),
@@ -1597,24 +1630,33 @@ impl rars_rs::output_links::OutputTree for JsTree {
 }
 
 /// A relative path as `/`-separated text, the form the worker joins onto its directory.
+/// An absolute path, as an `all` link's target may be, keeps its one leading `/`.
 fn slash_path(path: &std::path::Path) -> String {
-    path.components()
-        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
+    let mut slashed = String::new();
+    for part in path.components() {
+        if part == std::path::Component::RootDir {
+            slashed.push('/');
+            continue;
+        }
+        if !slashed.is_empty() && !slashed.ends_with('/') {
+            slashed.push('/');
+        }
+        slashed.push_str(&part.as_os_str().to_string_lossy());
+    }
+    slashed
 }
 
 /// The member's stored and output paths, `/`-separated, by the rules Python's extraction
-/// uses: the name is validated, RAR 5 names are made native, older ones decoded, and the
-/// path must stay inside the output directory. They differ only when flattening.
+/// uses: RAR 5 names are made native, older ones decoded, and the name is rewritten to stay
+/// inside the output directory. They differ only when flattening. `None` when nothing is left
+/// of the name.
 fn output_paths(
     meta: &rars_rs::ExtractedEntryMeta,
     family: rars_rs::ArchiveFamily,
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
     flatten: bool,
     posix: bool,
-) -> rars_rs::Result<(String, String)> {
-    rars_rs::validate_entry_name(meta.name.clone())?;
+) -> rars_rs::Result<Option<(String, String)>> {
     let rar50 = family == rars_rs::ArchiveFamily::Rar50Plus;
     let name = if !rar50 {
         rars_rs::filename::decoded_name(&meta.name, meta.name_is_unicode, encoding)?.into_owned()
@@ -1623,16 +1665,17 @@ fn output_paths(
     } else {
         rars_rs::output_links::rar50_native_name(&meta.name, false)
     };
-    let stored = rars_rs::filename::relative_path(&name, !rar50)?;
-    if stored.components().next().is_none() {
-        return Err(rars_rs::Error::UnsafePath("empty output path"));
-    }
+    let Some(stored) =
+        rars_rs::filename::output_relative_path(&name, !rar50, meta.is_directory, !posix)?
+    else {
+        return Ok(None);
+    };
     let relative = if flatten {
         rars_rs::output_staging::flat_relative(&stored)
     } else {
         stored.clone()
     };
-    Ok((slash_path(&stored), slash_path(&relative)))
+    Ok(Some((slash_path(&stored), slash_path(&relative))))
 }
 
 /// Selected members decoded in one pass, counted as they decode. Unselected solid

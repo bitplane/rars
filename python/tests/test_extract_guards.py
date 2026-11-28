@@ -108,33 +108,55 @@ def test_the_rewriter_produces_an_archive_that_still_reads():
     archive.testrar()
 
 
+DRIVE = None if os.name == "nt" else "C:_windows_x"
+
+
 @pytest.mark.parametrize(
-    ("name", "label"),
+    ("name", "expected"),
     [
-        (b"../escape.txt", "parent traversal"),
-        (b"a/../../escape.txt", "traversal below a safe first component"),
-        (b"..\\escape.txt", "backslash traversal, since backslashes become slashes"),
-        (b"/etc/passwd", "absolute path"),
-        (b"C:\\windows\\x", "windows drive letter"),
-        (b"with\x00nul.txt", "NUL byte"),
+        (b"../escape.txt", "escape.txt"),
+        (b"a/../../escape.txt", "escape.txt"),
+        (b"a/b/../c.txt", "c.txt"),
+        (b"/etc/passwd", "etc/passwd"),
+        (b"C:\\windows\\x", DRIVE),
+        (b"with\x00nul.txt", "with"),
+        (b"..", None),
     ],
 )
-def test_extractall_refuses_a_hostile_member_name(tmp_path, name, label):
+def test_a_hostile_member_name_is_rewritten_inside_as_unrar_does(tmp_path, name, expected):
     out = tmp_path / "out"
     out.mkdir()
     archive = rars.RarFile(hostile_archive(name))
 
-    with pytest.raises(rars.Error) as raised:
-        archive.extractall(out)
+    if expected is None:
+        with pytest.raises(rars.UnsafeArchivePath):
+            archive.extractall(out)
+        assert tree(out) == set()
+    else:
+        written = archive.extractall(out)
+        assert written == [out / expected]
+        assert (out / expected).read_bytes() == b"owned\n"
+    # A rewrite that wrote outside would still be a hole, so check the disk.
+    assert all(path.parts[0] == "out" for path in tree(tmp_path))
 
-    assert isinstance(raised.value, rars.UnsafeArchivePath), (
-        f"{label} raised {type(raised.value).__name__}, which callers catching "
-        f"UnsafeArchivePath would miss: {raised.value}"
-    )
-    # A guard that raises after writing the file is still a hole, so check the
-    # disk rather than trusting the exception.
-    assert tree(out) == set(), f"{label} left {tree(out)} behind"
-    assert tree(tmp_path) == {Path("out")}, f"{label} wrote outside the output directory"
+
+def test_a_member_whose_name_rewrites_to_nothing_is_passed_over(tmp_path):
+    out = tmp_path / "out"
+    assert rars.RarFile(hostile_archive(b"a/b/../..")).extractall(out) == []
+    assert not any(path.is_file() for path in tmp_path.rglob("*"))
+
+
+@pytest.mark.parametrize("flatten", [False, True])
+def test_a_rar5_backslash_is_part_of_the_name_as_unrar_has_it(tmp_path, flatten):
+    out = tmp_path / "out"
+    out.mkdir()
+    archive = rars.RarFile(hostile_archive(b"..\\escape.txt"))
+
+    written = archive.extractall(out, flatten=flatten)
+
+    assert len(written) == 1 and written[0].parent == out
+    assert written[0].read_bytes() == b"owned\n"
+    assert tree(tmp_path) == {Path("out"), written[0].relative_to(tmp_path)}
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")

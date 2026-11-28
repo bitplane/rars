@@ -90,6 +90,82 @@ pub fn relative_path(name: &[u8], backslash_separator: bool) -> Result<PathBuf> 
     Ok(out)
 }
 
+/// Where a member goes under the output directory, rewriting a name that would
+/// leave it as the reference does rather than refusing it: the name ends at a NUL;
+/// a leading `//server/share/`, leading separators and leading runs of dots go;
+/// everything up to the last `..` goes; `.` and repeated separators vanish.
+/// `None` when nothing is left, which extraction passes over. A bare `.` or `..`,
+/// a file name ending in a separator, and on `windows` a drive prefix, are refused,
+/// as the reference can't create them either.
+pub fn output_relative_path(
+    name: &[u8],
+    backslash_separator: bool,
+    directory: bool,
+    windows: bool,
+) -> Result<Option<PathBuf>> {
+    let name = name.split(|&byte| byte == 0).next().unwrap_or_default();
+    let bytes: Cow<'_, [u8]> = if backslash_separator && name.contains(&b'\\') {
+        Cow::Owned(
+            name.iter()
+                .map(|&byte| if byte == b'\\' { b'/' } else { byte })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(name)
+    };
+    let unsafe_path = || Error::UnsafePath("unsafe archive path");
+    if matches!(&*bytes, b"." | b"..") {
+        return Err(unsafe_path());
+    }
+    let mut rest: &[u8] = &bytes;
+    if let Some(unc) = rest
+        .strip_prefix(b"//")
+        .filter(|unc| unc.first() != Some(&b'/'))
+    {
+        let mut parts = unc.splitn(3, |&byte| byte == b'/');
+        if let (Some(_server), Some(_share), Some(path)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            rest = path;
+        }
+    }
+    let trailing = rest.ends_with(b"/");
+    let parts: Vec<&[u8]> = rest
+        .split(|&byte| byte == b'/')
+        .filter(|part| !part.is_empty() && *part != b".")
+        .collect();
+    let after_parent = parts
+        .iter()
+        .rposition(|part| *part == b"..")
+        .map_or(0, |at| at + 1);
+    let mut parts = &parts[after_parent..];
+    while let [first, more @ ..] = parts {
+        let followed = !more.is_empty() || trailing;
+        if !(followed && first.iter().all(|&byte| byte == b'.')) {
+            break;
+        }
+        parts = more;
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    if trailing && !directory {
+        return Err(unsafe_path());
+    }
+    if windows && parts[0].len() >= 2 && parts[0][0].is_ascii_alphabetic() && parts[0][1] == b':' {
+        return Err(unsafe_path());
+    }
+    let mut out = PathBuf::new();
+    for part in parts {
+        let part = native_str(part)?;
+        match Path::new(part).components().collect::<Vec<_>>()[..] {
+            [Component::Normal(normal)] => out.push(normal),
+            _ => return Err(unsafe_path()),
+        }
+    }
+    Ok(Some(out))
+}
+
 /// Joins normal relative components to a caller-selected, trusted root.
 /// Rejects existing symlinks in appended components; an empty relative path
 /// returns the root. This does not create or open files. Symlink checks are a
@@ -513,6 +589,85 @@ pub fn entry_relative_path(name: &[u8]) -> Result<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsafe_names_are_rewritten_as_the_reference_rewrites_them() {
+        let rewritten = |name: &[u8], separator: bool| {
+            output_relative_path(name, separator, false, false)
+                .map(|path| path.map(|path| path.to_string_lossy().replace('\\', "/")))
+        };
+        for separator in [false, true] {
+            for (name, expected) in [
+                (&b"../escape.txt"[..], Some("escape.txt")),
+                (b"a/../../escape.txt", Some("escape.txt")),
+                (b"a/../b.txt", Some("b.txt")),
+                (b"a/b/../../../c.txt", Some("c.txt")),
+                (b"a/../../b/c.txt", Some("b/c.txt")),
+                (b"a/.../../b.txt", Some("b.txt")),
+                (b"..a/../b.txt", Some("b.txt")),
+                (b"./a/../../b.txt", Some("b.txt")),
+                (b"./x.txt", Some("x.txt")),
+                (b"a/./b.txt", Some("a/b.txt")),
+                (b"a//b.txt", Some("a/b.txt")),
+                (b"/x.txt", Some("x.txt")),
+                (b"//x.txt", Some("x.txt")),
+                (b"///x.txt", Some("x.txt")),
+                (b"/../x.txt", Some("x.txt")),
+                (b"/abs/dir/x.txt", Some("abs/dir/x.txt")),
+                (b"//srv/sh/x.txt", Some("x.txt")),
+                (b"//srv/x.txt", Some("srv/x.txt")),
+                (b".../x.txt", Some("x.txt")),
+                (b"..../x.txt", Some("x.txt")),
+                (b".../.../x.txt", Some("x.txt")),
+                (b"./.../x.txt", Some("x.txt")),
+                (b"...", Some("...")),
+                (b"a/..../b.txt", Some("a/..../b.txt")),
+                (b"a/.../b.txt", Some("a/.../b.txt")),
+                (b".a/x.txt", Some(".a/x.txt")),
+                (b"..x/y.txt", Some("..x/y.txt")),
+                (b"a/..b/c.txt", Some("a/..b/c.txt")),
+                (b"C:/w/x.txt", Some("C:/w/x.txt")),
+                (b"C:x.txt", Some("C:x.txt")),
+                (b"with\0nul.txt", Some("with")),
+                (b"x\0/../../y", Some("x")),
+                (b"../", None),
+                (b"x/..", None),
+                (b"a/./..", None),
+                (b"a/../..", None),
+                (b"./", None),
+                (b"/", None),
+                (b"/..", None),
+                (b"..../", None),
+                (b"\0lead.txt", None),
+            ] {
+                let label = String::from_utf8_lossy(name);
+                assert_eq!(
+                    rewritten(name, separator).unwrap().as_deref(),
+                    expected,
+                    "{label} separator={separator}"
+                );
+            }
+        }
+        for name in [&b"."[..], b"..", b"a/b/", b"x/"] {
+            assert!(matches!(rewritten(name, true), Err(Error::UnsafePath(_))));
+        }
+        assert_eq!(
+            output_relative_path(b"a/b/", false, true, false).unwrap(),
+            Some(PathBuf::from("a").join("b"))
+        );
+        // Legacy names separate on backslashes; a RAR 5 one keeps it as a character.
+        assert_eq!(
+            rewritten(b"a\\..\\..\\escape.txt", true)
+                .unwrap()
+                .as_deref(),
+            Some("escape.txt")
+        );
+        assert_eq!(
+            rewritten(b"\\\\srv\\sh\\x.txt", true).unwrap().as_deref(),
+            Some("x.txt")
+        );
+        assert!(output_relative_path(b"C:/x.txt", false, false, true).is_err());
+    }
 
     #[test]
     fn legacy_unicode_names_respect_the_header_length_limit() {

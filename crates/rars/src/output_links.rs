@@ -1,4 +1,4 @@
-use crate::filename::{native_str, relative_path};
+use crate::filename::native_str;
 use crate::output_staging::{create_symlink, OverwritePolicy, RenameCounters};
 use crate::{ArchiveFamily, Error, ExtractedLink, Result};
 use std::borrow::Cow;
@@ -15,6 +15,19 @@ pub fn rar50_native_name(name: &[u8], unix_host: bool) -> Vec<u8> {
     name.iter()
         .map(|&byte| if byte == b'\\' { b'_' } else { byte })
         .collect()
+}
+
+/// A symlink's target as stored, for a link made wherever it leads.
+pub fn stored_symlink_target(
+    target: &[u8],
+    family: ArchiveFamily,
+    unix_host: bool,
+) -> Option<PathBuf> {
+    let target = native_target(target, family, unix_host);
+    if target.is_empty() || target.contains(&0) {
+        return None;
+    }
+    native_str(&target).ok().map(PathBuf::from)
 }
 
 fn native_target(target: &[u8], family: ArchiveFamily, unix_host: bool) -> Cow<'_, [u8]> {
@@ -568,9 +581,11 @@ pub fn link_target_in(
     match link {
         // Hard links and copies name an earlier member, so they follow member-name rules.
         ExtractedLink::HardLink { target } | ExtractedLink::FileCopy { target } => {
-            relative_path(&native_target(target, family, unix_host), false)
-                .map(Some)
-                .map_err(|_| Error::InvalidHeader("unsafe archive redirection target"))
+            let target = native_target(target, family, unix_host);
+            match crate::filename::output_relative_path(&target, false, false, cfg!(windows)) {
+                Ok(Some(path)) => Ok(Some(path)),
+                _ => Err(Error::InvalidHeader("unsafe archive redirection target")),
+            }
         }
         ExtractedLink::Symlink { target, .. } | ExtractedLink::Junction { target } if flat => {
             Ok(flat_symlink_target(tree, root, target, family, unix_host)?)
@@ -768,12 +783,7 @@ pub fn create_link_output(
         }
         ExtractedLink::Symlink { .. } | ExtractedLink::Junction { .. } => None,
     };
-    let checked = |root: &Path| {
-        crate::filename::checked_output_path(root, relative).map_err(|error| match error {
-            Error::UnsafePath(message) => Error::InvalidHeader(message),
-            other => other,
-        })
-    };
+    let checked = |root: &Path| crate::filename::checked_output_path(root, relative);
     let mut out_path = checked(out_dir)?;
     fs::create_dir_all(
         out_path
@@ -926,8 +936,8 @@ mod tests {
     #[test]
     fn hard_links_and_copies_name_members_and_refuse_anything_else() {
         // They point at an earlier member, so they take member-name rules, not
-        // a symbolic link's: the target is a path from the root, `.` is
-        // dropped, and nothing may climb or be absolute.
+        // a symbolic link's: the target is a path from the root, rewritten as
+        // that member's name was.
         for link in [
             |target| ExtractedLink::HardLink { target },
             |target| ExtractedLink::FileCopy { target },
@@ -941,14 +951,18 @@ mod tests {
                 redirection(link(b"./b/original")).unwrap(),
                 Some(PathBuf::from("b/original"))
             );
-            for target in [
-                b"../outside".as_slice(),
-                b"b/../../outside",
-                b"/etc/passwd",
-                b"C:/Windows",
-                b"",
-                b"b\0x",
+            for (target, rewritten) in [
+                (b"../outside".as_slice(), "outside"),
+                (b"b/../../outside", "outside"),
+                (b"/etc/passwd", "etc/passwd"),
+                (b"b\0x", "b"),
             ] {
+                assert_eq!(
+                    redirection(link(target)).unwrap(),
+                    Some(PathBuf::from(rewritten))
+                );
+            }
+            for target in [b"".as_slice(), b"..", b"x/.."] {
                 assert!(
                     matches!(
                         redirection(link(target)),
