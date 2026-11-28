@@ -2946,7 +2946,7 @@ struct RarBuilder {
 /// numbered. Only the volume being written is open; nothing is held.
 struct PythonVolumeSink<'a> {
     first_path: &'a Path,
-    rar50: bool,
+    volume_naming: rars_rs::volume_name::VolumeNaming,
     /// Staged volumes not yet published, in order.
     temporaries: Vec<PathBuf>,
     /// A part name that cannot exist, raised as Python sees it rather than as I/O.
@@ -2954,21 +2954,23 @@ struct PythonVolumeSink<'a> {
 }
 
 impl<'a> PythonVolumeSink<'a> {
-    fn new(first_path: &'a Path, rar50: bool) -> Self {
+    fn new(first_path: &'a Path, volume_naming: rars_rs::volume_name::VolumeNaming) -> Self {
         Self {
             first_path,
-            rar50,
+            volume_naming,
             temporaries: Vec::new(),
             naming: None,
         }
     }
 
     fn part_path(&self, index: usize, total: usize) -> PyResult<PathBuf> {
-        if self.rar50 {
-            rar50_volume_part_path(self.first_path, index, total)
-        } else {
-            legacy_volume_part_path(self.first_path, index)
-        }
+        use rars_rs::volume_name::{for_writing, VolumeNaming};
+        for_writing(self.first_path, self.volume_naming, index, total).ok_or_else(|| {
+            PyValueError::new_err(match self.volume_naming {
+                VolumeNaming::Old => "old-style volume names run out after .z99",
+                VolumeNaming::Part => "RAR 5 volume path needs a file name",
+            })
+        })
     }
 
     fn check_name(&mut self, index: usize, total: usize) -> rars_rs::Result<()> {
@@ -3668,10 +3670,7 @@ impl RarBuilder {
         progress: Option<&Bound<'_, PyAny>>,
         cancellation: Option<&CancellationToken>,
     ) -> PyResult<Vec<PathBuf>> {
-        let rar50 = matches!(
-            self.format,
-            rars_rs::ArchiveVersion::Rar50 | rars_rs::ArchiveVersion::Rar70
-        );
+        let naming = rars_rs::volume_name::VolumeNaming::of(self.format);
         // Volumes stream to files beside the set, so none is held in memory
         // and the budget only charges the coding, as for one archive.
         let (sink, result) = self.detached(
@@ -3685,7 +3684,7 @@ impl RarBuilder {
                     .resources
                     .clone()
                     .with_temp_dir(output_directory(&first_path));
-                let mut sink = PythonVolumeSink::new(&first_path, rar50);
+                let mut sink = PythonVolumeSink::new(&first_path, naming);
                 let result = builder.write_volumes_to(&mut sink, &resources, progress);
                 Ok((sink, result))
             },
@@ -5285,21 +5284,6 @@ fn archive_base_name(path: &Path) -> PyResult<Vec<u8>> {
     rars_rs::filename::native_bytes(file_name)
         .map(<[u8]>::to_vec)
         .map_err(map_error)
-}
-
-fn legacy_volume_part_path(first_path: &Path, index: usize) -> PyResult<PathBuf> {
-    rars_rs::volume_name::old_style(first_path, index)
-        .ok_or_else(|| PyValueError::new_err("old-style volume names run out after .z99"))
-}
-
-fn rar50_volume_part_path(
-    first_path: &Path,
-    index: usize,
-    total_parts: usize,
-) -> PyResult<PathBuf> {
-    let width = total_parts.to_string().len().max(2);
-    rars_rs::volume_name::part_style(first_path, index, width)
-        .ok_or_else(|| PyValueError::new_err("RAR 5 volume path needs a file name"))
 }
 
 fn map_io_error(error: io::Error) -> PyErr {

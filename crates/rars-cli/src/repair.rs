@@ -3,6 +3,7 @@ use crate::password::read_archive_path_prompting;
 use crate::volumes::{infer_part_index, parse_rar3_rev_volume, path_has_extension};
 use crate::{resolve_password_args, CliError, CliResult};
 use rars::crc32::crc32;
+use rars::volume_name::{self, VolumeNaming};
 use rars::Error;
 use std::fs;
 use std::io::Write;
@@ -220,42 +221,36 @@ fn repaired_volume_path(
     index: usize,
     data_count: usize,
 ) -> PathBuf {
-    let Some(first_path) = data_inputs.first().map(|(path, _)| path) else {
-        return out_dir.join(format!("repaired.part{}.rar", index + 1));
+    let fallback = || out_dir.join(format!("repaired.part{}.rar", index + 1));
+    let Some(file_name) = data_inputs
+        .first()
+        .and_then(|(path, _)| path.file_name())
+        .and_then(|name| name.to_str())
+    else {
+        return fallback();
     };
-    let Some(file_name) = first_path.file_name().and_then(|name| name.to_str()) else {
-        return out_dir.join(format!("repaired.part{}.rar", index + 1));
-    };
-    let lower = file_name.to_ascii_lowercase();
-    if let Some(part_pos) = lower.rfind(".part") {
-        if lower.ends_with(".rar") {
-            let digits = &file_name[part_pos + ".part".len()..file_name.len() - 4];
-            if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                let width = digits.len().max(data_count.to_string().len());
-                return out_dir.join(format!(
-                    "{}.part{:0width$}.rar",
-                    &file_name[..part_pos],
-                    index + 1,
-                    width = width
-                ));
-            }
+    let name = volume_name::parse(Path::new(file_name)).filter(|name| !name.self_extracting);
+    match name {
+        // Lower case throughout, unlike the `.RAR` the writers keep.
+        Some(name) if name.naming == VolumeNaming::Part => {
+            let width = name.width.max(data_count.to_string().len());
+            out_dir.join(format!(
+                "{}.part{:0width$}.rar",
+                &file_name[..name.base.len()],
+                index + 1,
+            ))
         }
+        Some(_) => {
+            let first_out = out_dir.join(file_name);
+            let first_out = if file_name.to_ascii_lowercase().ends_with(".rar") {
+                first_out
+            } else {
+                first_out.with_extension("rar")
+            };
+            crate::volumes::volume_part_path(&first_out, index).unwrap_or_else(|_| fallback())
+        }
+        None => fallback(),
     }
-    if lower.ends_with(".rar")
-        || lower
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| crate::volumes::old_style_index(ext.as_bytes()).is_some())
-    {
-        let first_out = out_dir.join(file_name);
-        let first_out = if lower.ends_with(".rar") {
-            first_out
-        } else {
-            first_out.with_extension("rar")
-        };
-        return crate::volumes::volume_part_path(&first_out, index)
-            .unwrap_or_else(|_| out_dir.join(format!("repaired.part{}.rar", index + 1)));
-    }
-    out_dir.join(format!("repaired.part{}.rar", index + 1))
 }
 
 #[cfg(test)]
