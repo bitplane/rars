@@ -5,7 +5,7 @@
 //! run as a black box. Like unrar, it accepts switches it does not know.
 
 use crate::output::{restore_output_metadata, ExtractedOutput, OverwritePolicy};
-use crate::password::Password;
+use crate::password::{error_is_password_class, Password};
 use crate::{display_bytes_lossy, lock};
 use rars::extract_engine::{Arriving, ExtractEngine};
 use rars::output_links::Settled;
@@ -676,7 +676,7 @@ fn run_archive(
             }
             let listing =
                 matches!(invocation.command, Command::List(style) if style != ListStyle::Bare);
-            if listing && needs_password(&error) {
+            if listing && error_is_password_class(&error) {
                 list_locked_headers(out, &path);
             }
             return;
@@ -867,7 +867,7 @@ fn open_archive(
     let read =
         |password: &Option<Password>| read_archive(path, password.as_deref().map(Vec::as_slice));
     match read(password) {
-        Err(error) if may_ask && password.is_none() && needs_password(&error) => {
+        Err(error) if may_ask && password.is_none() && error_is_password_class(&error) => {
             let name = path.as_os_str().to_string_lossy();
             *password = prompt_password(Some(&name));
             if password.is_none() {
@@ -917,13 +917,6 @@ fn read_archive(path: &Path, password: Option<&[u8]>) -> rars::Result<Archive> {
         }
         result => result,
     }
-}
-
-fn needs_password(error: &rars::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::PasswordRequired | ErrorKind::BadPassword
-    )
 }
 
 /// Reports an archive that could not be opened, returning the exit code it
@@ -1982,7 +1975,7 @@ impl<'r> Failures<'r> {
     /// Whether a member failed before any of its data was read: a RAR 5
     /// password is checked first. unrar prints no line for such a member.
     fn refused(&self, error: &rars::Error) -> bool {
-        self.archive.family() == rars::ArchiveFamily::Rar50Plus && is_password_error(error)
+        self.archive.family() == rars::ArchiveFamily::Rar50Plus && error_is_password_class(error)
     }
 }
 
@@ -2163,13 +2156,6 @@ fn written<'m>(
     let mut meta = meta.clone();
     meta.name = name.to_vec();
     std::borrow::Cow::Owned(meta)
-}
-
-fn is_password_error(error: &rars::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::PasswordRequired | ErrorKind::BadPassword
-    )
 }
 
 fn test_or_print<V>(
@@ -2401,30 +2387,24 @@ fn header_member(archive: &Archive, offset: u64) -> Option<&[u8]> {
 /// The volume whose packed data failed the checksum its header gives for it,
 /// when that is why a split member failed.
 fn damaged_volume(error: &rars::Error) -> Option<usize> {
-    match error {
-        rars::Error::InVolume { index, source }
-            if matches!(
-                **source,
-                rars::Error::Crc32Mismatch { .. } | rars::Error::HashMismatch { .. }
-            ) =>
-        {
-            Some(*index)
-        }
-        rars::Error::AtEntry { source, .. }
-        | rars::Error::AtArchiveOffset { source, .. }
-        | rars::Error::InVolume { source, .. } => damaged_volume(source),
-        _ => None,
-    }
+    volume_of_cause(error).filter(|_| {
+        matches!(
+            error.root_cause(),
+            rars::Error::Crc32Mismatch { .. } | rars::Error::HashMismatch { .. }
+        )
+    })
 }
 
 fn missing_volume(error: &rars::Error) -> Option<usize> {
-    match error {
-        rars::Error::InVolume { index, source } if **source == rars::Error::MissingVolume => {
-            Some(*index)
-        }
-        rars::Error::AtEntry { source, .. }
-        | rars::Error::AtArchiveOffset { source, .. }
-        | rars::Error::InVolume { source, .. } => missing_volume(source),
+    volume_of_cause(error).filter(|_| *error.root_cause() == rars::Error::MissingVolume)
+}
+
+/// The volume wrapped directly around the root cause. A volume with a member
+/// between it and the cause only says where the member failed, not that the
+/// volume itself is at fault.
+fn volume_of_cause(error: &rars::Error) -> Option<usize> {
+    match error.contexts().last()? {
+        rars::Error::InVolume { index, .. } => Some(*index),
         _ => None,
     }
 }

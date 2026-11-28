@@ -60,15 +60,6 @@ fn collect(
         .collect())
 }
 
-fn cause(error: &Error) -> &Error {
-    match error {
-        Error::AtEntry { source, .. }
-        | Error::AtArchiveOffset { source, .. }
-        | Error::InVolume { source, .. } => cause(source),
-        error => error,
-    }
-}
-
 #[test]
 fn streamed_split_members_match_buffered_plain_encrypted_and_solid_fixtures() {
     for (prefix, count, padded, password) in [
@@ -142,7 +133,7 @@ fn split_streaming_integrity_failure_can_follow_partial_emission() {
         })
         .unwrap_err();
         assert!(
-            matches!(cause(&error), Error::Crc32Mismatch { .. }),
+            matches!(error.root_cause(), Error::Crc32Mismatch { .. }),
             "{error:?}"
         );
         if limit == 1 {
@@ -171,7 +162,7 @@ fn split_streaming_preserves_sink_io_failure() {
     let error = rar50::extract_volumes_to(&volumes, options(1, None), |_| Ok(Box::new(Refuse)))
         .unwrap_err();
     assert!(
-        matches!(cause(&error), Error::Io(error) if error.kind == io::ErrorKind::PermissionDenied),
+        matches!(error.root_cause(), Error::Io(error) if error.kind == io::ErrorKind::PermissionDenied),
         "{error:?}"
     );
 }

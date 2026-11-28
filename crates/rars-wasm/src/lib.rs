@@ -176,16 +176,11 @@ fn js_error(error: rars_rs::Error) -> JsValue {
     let record = binding_error(code, &error.to_string());
     let details = js_sys::Object::new();
     let contexts = js_sys::Array::new();
-    let mut cause = &error;
-    // The innermost volume, where the fault is rather than where reading began.
-    let mut volume_index = None;
-    loop {
+    for wrapper in error.contexts() {
         let context = js_sys::Object::new();
-        match cause {
+        match wrapper {
             rars_rs::Error::AtEntry {
-                name,
-                operation,
-                source,
+                name, operation, ..
             } => {
                 set_error_field(&context, "kind", &"entry".into());
                 // Ordinary arrays survive worker messaging without transferring
@@ -196,30 +191,26 @@ fn js_error(error: rars_rs::Error) -> JsValue {
                 }
                 set_error_field(&context, "nameBytes", &bytes);
                 set_error_field(&context, "operation", &(*operation).into());
-                cause = source;
             }
-            rars_rs::Error::AtArchiveOffset { offset, source } => {
+            rars_rs::Error::AtArchiveOffset { offset, .. } => {
                 set_error_field(&context, "kind", &"archiveOffset".into());
                 set_error_field(&context, "offset", &offset.to_string().into());
-                cause = source;
             }
-            rars_rs::Error::InVolume { index, source } => {
+            rars_rs::Error::InVolume { index, .. } => {
                 set_error_field(&context, "kind", &"volume".into());
                 set_error_field(&context, "index", &(*index as f64).into());
-                volume_index = Some(*index);
-                cause = source;
             }
-            _ => break,
+            _ => unreachable!("contexts yields only context wrappers"),
         }
         contexts.push(&context);
     }
     if contexts.length() != 0 {
         set_error_field(&details, "contexts", &contexts);
     }
-    match cause {
+    match error.root_cause() {
         // Python's MissingVolume and VolumeOrderError carry it as `volume_index`.
         rars_rs::Error::MissingVolume | rars_rs::Error::VolumeOutOfOrder => {
-            if let Some(index) = volume_index {
+            if let Some(index) = error.volume_index() {
                 set_error_field(&details, "volumeIndex", &(index as f64).into());
             }
         }

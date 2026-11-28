@@ -475,29 +475,33 @@ impl Error {
     /// The original error still owns and displays every context wrapper.
     pub fn root_cause(&self) -> &Self {
         let mut error = self;
-        while let Self::AtArchiveOffset { source, .. }
-        | Self::AtEntry { source, .. }
-        | Self::InVolume { source, .. } = error
-        {
+        while let Some(source) = error.context_source() {
             error = source;
         }
         error
     }
 
+    /// The archive offset, member and volume wrappers around the root cause,
+    /// outermost first. Each yielded error is one of
+    /// [`Error::AtArchiveOffset`], [`Error::AtEntry`] or [`Error::InVolume`].
+    pub fn contexts(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |error| error.context_source())
+            .take_while(|error| error.context_source().is_some())
+    }
+
+    fn context_source(&self) -> Option<&Self> {
+        match self {
+            Self::AtArchiveOffset { source, .. }
+            | Self::AtEntry { source, .. }
+            | Self::InVolume { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
     /// Names the volume a member failed in, counting the first as 0, unless
     /// the error names a volume already or no member.
     pub(crate) fn in_member_volume(self, index: usize) -> Self {
-        let mut error = &self;
-        loop {
-            match error {
-                Self::InVolume { .. } => return self,
-                Self::AtArchiveOffset { source, .. } | Self::AtEntry { source, .. } => {
-                    error = source
-                }
-                _ => break,
-            }
-        }
-        if self.entry_context().is_none() {
+        if self.volume_index().is_some() || self.entry_context().is_none() {
             return self;
         }
         Self::InVolume {
@@ -508,18 +512,24 @@ impl Error {
 
     /// The outermost member context, if this error identifies a member.
     pub fn entry_context(&self) -> Option<(&[u8], &'static str)> {
-        let mut error = self;
-        loop {
-            match error {
-                Self::AtEntry {
-                    name, operation, ..
-                } => return Some((name, operation)),
-                Self::AtArchiveOffset { source, .. } | Self::InVolume { source, .. } => {
-                    error = source
-                }
-                _ => return None,
-            }
-        }
+        self.contexts().find_map(|error| match error {
+            Self::AtEntry {
+                name, operation, ..
+            } => Some((name.as_slice(), *operation)),
+            _ => None,
+        })
+    }
+
+    /// The volume this error is traced to, counting the first as 0. When
+    /// volume contexts nest, the innermost one wins: it is where the fault
+    /// is, rather than where reading began.
+    pub fn volume_index(&self) -> Option<usize> {
+        self.contexts()
+            .filter_map(|error| match error {
+                Self::InVolume { index, .. } => Some(*index),
+                _ => None,
+            })
+            .last()
     }
 
     /// Classify the cause without discarding its diagnostic context.
@@ -663,6 +673,80 @@ impl From<crate::crypto::rar50::Error> for Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn context_accessors_find_the_innermost_volume_and_outermost_member() {
+        use super::Error;
+        let at_entry = |name: &[u8], source| Error::AtEntry {
+            name: name.to_vec(),
+            operation: "extracting",
+            source: Box::new(source),
+        };
+        let in_volume = |index, source| Error::InVolume {
+            index,
+            source: Box::new(source),
+        };
+        let at_offset = |source| Error::AtArchiveOffset {
+            offset: 7,
+            source: Box::new(source),
+        };
+        let cases = [
+            (Error::MissingVolume, None, None, 0),
+            (in_volume(2, Error::MissingVolume), Some(2), None, 1),
+            (
+                at_entry(
+                    b"a",
+                    in_volume(
+                        1,
+                        Error::Crc32Mismatch {
+                            expected: 1,
+                            actual: 2,
+                        },
+                    ),
+                ),
+                Some(1),
+                Some(&b"a"[..]),
+                2,
+            ),
+            (
+                in_volume(
+                    3,
+                    at_entry(
+                        b"a",
+                        Error::Crc32Mismatch {
+                            expected: 1,
+                            actual: 2,
+                        },
+                    ),
+                ),
+                Some(3),
+                Some(&b"a"[..]),
+                2,
+            ),
+            (
+                in_volume(
+                    0,
+                    at_offset(at_entry(
+                        b"outer",
+                        at_entry(b"inner", in_volume(4, Error::MissingVolume)),
+                    )),
+                ),
+                Some(4),
+                Some(&b"outer"[..]),
+                5,
+            ),
+        ];
+        for (error, volume, member, depth) in cases {
+            assert_eq!(error.volume_index(), volume, "{error}");
+            assert_eq!(
+                error.entry_context().map(|(name, _)| name),
+                member,
+                "{error}"
+            );
+            assert_eq!(error.contexts().count(), depth, "{error}");
+            assert!(error.root_cause().contexts().next().is_none(), "{error}");
+        }
+    }
+
     #[test]
     fn machine_readable_codes_remain_stable_and_distinct() {
         let cases = [
