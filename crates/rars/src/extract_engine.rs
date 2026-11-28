@@ -1,11 +1,14 @@
 mod dir;
 mod publisher;
 mod staged;
+mod volumes;
 
 use crate::output_links::{create_link_output, link_source_path};
 use crate::output_staging::{refused_output, ExtractionStaging, FileIdentity, OverwritePolicy};
 use crate::output_tree::{OutputTree, TreeEntry};
-pub use dir::{extract_archive, DirExtraction, DirMode, Outputs};
+pub use dir::{
+    extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
+};
 pub use publisher::PublishReport;
 use publisher::{InPlace, Pending, Publisher, Staged, Unpublished};
 use staged::open_output_writer;
@@ -14,6 +17,10 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+pub use volumes::{
+    walk_selected_volumes, walk_volumes, Arriving, LaterVolumes, OpenMember, VolumeSelection,
+    VolumeSet, Volumes,
+};
 
 pub type Selection<'a> = dyn Fn(&crate::ExtractedEntryMeta) -> bool + Send + 'a;
 

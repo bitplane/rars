@@ -1,6 +1,7 @@
+use super::volumes::{walk_selected_volumes, walk_volumes, VolumeSelection, VolumeSet, Volumes};
 use super::{restore_output_metadata, ExtractEngine, Warning};
 use crate::extract_dir::{ExtractedDir, SkippedLink};
-use crate::output_links::{Select, Settled, SettledSource};
+use crate::output_links::{MakeLink, OpenOutput, Select, Settled, SettledSource};
 use crate::output_staging::OverwritePolicy;
 use crate::ExtractedLink;
 use std::collections::HashSet;
@@ -189,6 +190,49 @@ pub fn extract_archive(
         open,
         link,
         settled,
+    )
+}
+
+/// [`extract_archive`] for a volume set, read in one pass.
+pub fn extract_volumes(
+    set: impl Volumes,
+    read: crate::ArchiveReadOptions<'_>,
+    outputs: &Mutex<impl Outputs + Send>,
+) -> crate::Result<()> {
+    settle_volumes(read, outputs, |read, open, link| {
+        walk_volumes(set, read, &mut |_, meta| open(meta), link)
+    })
+}
+
+/// [`extract_volumes`] for the members `select` chooses.
+pub fn extract_selected_volumes(
+    set: VolumeSet<'_>,
+    read: crate::ArchiveReadOptions<'_>,
+    select: &VolumeSelection<'_>,
+    outputs: &Mutex<impl Outputs + Send>,
+) -> crate::Result<()> {
+    settle_volumes(read, outputs, |read, open, link| {
+        walk_selected_volumes(set, read, select, &mut |_, meta| open(meta), link)
+    })
+}
+
+fn settle_volumes(
+    read: crate::ArchiveReadOptions<'_>,
+    outputs: &Mutex<impl Outputs + Send>,
+    walk: impl for<'r> FnOnce(
+        crate::ArchiveReadOptions<'r>,
+        &mut OpenOutput<'_>,
+        &mut MakeLink<'_>,
+    ) -> crate::Result<()>,
+) -> crate::Result<()> {
+    let lock = || outputs.lock().expect("outputs lock poisoned");
+    lock().written_elsewhere(false);
+    crate::output_links::settle_in_order(
+        read,
+        |meta| lock().open(meta),
+        |meta, link| lock().link(meta, link),
+        |_, outcome| lock().settle(outcome),
+        walk,
     )
 }
 

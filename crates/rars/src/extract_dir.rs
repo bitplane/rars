@@ -1,8 +1,7 @@
 //! Extracting an archive or a volume set into a directory.
 
-use crate::extract_engine::{DirExtraction, DirMode, Outputs};
+use crate::extract_engine::{DirExtraction, DirMode};
 use crate::extraction_control::ExtractionErrorAction;
-use crate::output_links::{extract_settled, SettledSource};
 use crate::output_staging::OverwritePolicy;
 use crate::{Archive, ArchiveFamily, ArchiveMember, ArchiveReadOptions, Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
@@ -208,15 +207,7 @@ pub fn extract_volumes_to_dir(
         .first()
         .ok_or(Error::InvalidHeader("volume set is empty"))?;
     extract_into(dir.as_ref(), first.family(), options, |read, outputs| {
-        let lock = || outputs.lock().expect("outputs lock poisoned");
-        extract_settled(
-            SettledSource::Volumes(volumes),
-            read,
-            None,
-            |meta| lock().open(meta),
-            |meta, link| lock().link(meta, link),
-            |_, outcome| lock().settle(outcome),
-        )
+        crate::extract_engine::extract_volumes(volumes, read, outputs)
     })
 }
 
