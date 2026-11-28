@@ -64,25 +64,19 @@ pub fn check_password(
 /// volume's name as RAR derives them.
 #[wasm_bindgen(js_name = volumeNames)]
 pub fn volume_names(first_name: &str, total: usize, version: &str) -> Result<Vec<String>, JsValue> {
-    let version = parse_format(version)?;
+    use rars_rs::volume_name::{for_writing, VolumeNaming};
+    let naming = VolumeNaming::of(parse_format(version)?);
     let first = std::path::Path::new(first_name);
-    let part = matches!(version, ArchiveVersion::Rar50 | ArchiveVersion::Rar70);
-    let width = total.to_string().len().max(2);
     (0..total)
         .map(|index| {
-            let name = if part {
-                rars_rs::volume_name::part_style(first, index, width)
-            } else {
-                rars_rs::volume_name::old_style(first, index)
-            };
-            name.map(|name| name.to_string_lossy().into_owned())
+            for_writing(first, naming, index, total)
+                .map(|name| name.to_string_lossy().into_owned())
                 .ok_or_else(|| {
                     binding_error(
                         "INVALID_OPTION",
-                        if part {
-                            "volume output needs a file name"
-                        } else {
-                            "old-style volume names run out after .z99"
+                        match naming {
+                            VolumeNaming::Part => "volume output needs a file name",
+                            VolumeNaming::Old => "old-style volume names run out after .z99",
                         },
                     )
                 })
