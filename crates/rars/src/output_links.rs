@@ -159,17 +159,17 @@ where
                         .as_mut()
                         .is_none_or(|chosen| chosen.advance_to(name))
                 };
-                crate::extract_volumes_with_links(
+                crate::extract_engine::walk_volumes(
                     volumes,
                     read,
-                    |meta| {
+                    &mut |_, meta| {
                         if chosen(&meta.name) {
                             open(meta)
                         } else {
                             Ok(Box::new(std::io::sink()))
                         }
                     },
-                    |meta, made| {
+                    &mut |meta, made| {
                         if chosen(&meta.name) {
                             link(meta, made)
                         } else {

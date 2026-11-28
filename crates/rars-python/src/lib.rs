@@ -3,10 +3,11 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyByteArray, PyBytes, PyList, PyModule, PyString, PyTuple, PyType};
 use pyo3::{create_exception, PyErr};
+use rars_rs::extract_engine::{Arriving, VolumeSelection, VolumeSet};
 use rars_rs::extract_engine::{DirExtraction, DirMode, Outputs};
 use rars_rs::filename::LegacyNameEncoding;
 use rars_rs::output_links::Settled;
-use rars_rs::output_staging::{failed_entry_name, OverwritePolicy};
+use rars_rs::output_staging::OverwritePolicy;
 use rars_rs::password_check::{PasswordProbe, PasswordVerdict};
 use rars_rs::ExtractedLink;
 use std::borrow::Cow;
@@ -1301,12 +1302,6 @@ struct SetListing {
     names: OnceLock<MemberNames>,
 }
 
-#[derive(Default)]
-struct SelectionEnd {
-    name: Option<Vec<u8>>,
-    last_volume: Option<usize>,
-}
-
 #[derive(Clone, Copy)]
 struct Place {
     /// Metadata calls reopen the member's own volume, which numbers its members from 0.
@@ -2507,23 +2502,27 @@ impl RarFile {
     }
 
     /// A later member's end comes from the listing; a first-volume member's is found while reading.
-    fn selection_end(&self, selected: &HashSet<usize>) -> SelectionEnd {
+    fn selection<'s>(&self, selected: &'s HashSet<usize>) -> VolumeSelection<'s> {
+        let mut selection = VolumeSelection {
+            members: selected,
+            last_name: None,
+            last_volume: None,
+        };
         let Some(&last) = selected.iter().max() else {
-            return SelectionEnd::default();
+            return selection;
         };
         let listing = match self.first.infos.get(last) {
             Some(_) => &self.first,
             None => match self.whole.get() {
                 Some(whole) => whole,
-                None => return SelectionEnd::default(),
+                None => return selection,
             },
         };
-        SelectionEnd {
-            name: Some(listing.infos[last].orig_filename_bytes.to_vec()),
-            last_volume: listing.places[last]
-                .last_volume
-                .filter(|&volume| volume > 0),
-        }
+        selection.last_name = Some(listing.infos[last].orig_filename_bytes.to_vec());
+        selection.last_volume = listing.places[last]
+            .last_volume
+            .filter(|&volume| volume > 0);
+        selection
     }
 
     /// One pass over the set, so solid history and split members decode once.
@@ -2561,33 +2560,23 @@ impl RarFile {
                 published();
                 tracked.next()
             });
-            let result = rars_rs::output_links::settle_in_order(
-                options,
-                |meta| lock(&outputs).open(meta),
-                |meta, link| lock(&outputs).link(meta, link),
-                |_, outcome| lock(&outputs).settle(outcome),
-                |read, open, link| match selected {
-                    Some(selected) => extract_arriving_selected(
-                        first,
-                        &mut volumes,
-                        read,
-                        selected,
-                        self.selection_end(selected),
-                        |_, meta| open(meta),
-                        link,
-                    ),
-                    None => match self.salvaged_run() {
-                        Some(run) => rars_rs::extract_volumes_with_links(&run, read, open, link),
-                        None => rars_rs::output_links::extract_arriving_with_links(
-                            first,
-                            &mut volumes,
-                            read,
-                            open,
-                            link,
-                        ),
-                    },
-                },
-            );
+            let run = selected.is_none().then(|| self.salvaged_run()).flatten();
+            let set = match &run {
+                Some(run) => VolumeSet::Opened(run),
+                None => VolumeSet::Arriving(Arriving {
+                    first,
+                    later: &mut volumes,
+                }),
+            };
+            let result = match selected {
+                Some(selected) => rars_rs::extract_engine::extract_selected_volumes(
+                    set,
+                    options,
+                    &self.selection(selected),
+                    &outputs,
+                ),
+                None => rars_rs::extract_engine::extract_volumes(set, options, &outputs),
+            };
             outputs
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2613,13 +2602,14 @@ impl RarFile {
         }
         self.extract_set(py, volumes, options, |volumes| {
             let mut volumes = tracked(progress.map(Arc::as_ref), volumes, &chosen);
-            extract_arriving_selected(
-                first,
-                &mut *volumes,
+            rars_rs::extract_engine::walk_selected_volumes(
+                VolumeSet::Arriving(Arriving {
+                    first,
+                    later: &mut *volumes,
+                }),
                 options,
-                &selected,
-                self.selection_end(&selected),
-                |index, meta| {
+                &self.selection(&selected),
+                &mut |index, meta| {
                     if meta.is_directory {
                         return Ok(Box::new(io::sink()));
                     }
@@ -2634,7 +2624,7 @@ impl RarFile {
                         None => buffer,
                     })
                 },
-                |_, _| Ok(()),
+                &mut |_, _| Ok(()),
             )
         })?;
         let buffers = buffers.into_inner().expect("read buffers lock poisoned");
@@ -4705,89 +4695,6 @@ fn extract_archive<S: Selection>(
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .finish(result)
-}
-
-/// Stops once the last selected member is verified, so a generator isn't asked for volumes nobody needs.
-fn extract_arriving_selected(
-    first: &rars_rs::Archive,
-    volumes: &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
-    options: rars_rs::ArchiveReadOptions<'_>,
-    selected: &HashSet<usize>,
-    SelectionEnd {
-        name: last_name,
-        last_volume,
-    }: SelectionEnd,
-    mut open: impl FnMut(usize, &rars_rs::ExtractedEntryMeta) -> rars_rs::Result<Box<dyn Write>>,
-    mut link: impl FnMut(&rars_rs::ExtractedEntryMeta, ExtractedLink<'_>) -> rars_rs::Result<()>,
-) -> rars_rs::Result<()> {
-    let last = selected.iter().copied().max().unwrap_or_default();
-    let finished = AtomicBool::new(false);
-    let mut last_volume_seen = false;
-    let mut pulled = 0;
-    let volumes = std::iter::from_fn(|| {
-        // Asking past the volume where the last selected member ends means it has been verified.
-        if last_volume_seen {
-            finished.store(true, Ordering::Relaxed);
-            return None;
-        }
-        let volume = volumes.next()?;
-        pulled += 1;
-        // Without a listing, a first-volume member ends where a volume's first member stops continuing.
-        last_volume_seen = match last_volume {
-            Some(last_volume) => pulled >= last_volume,
-            None => volume.as_ref().is_ok_and(|volume| {
-                volume
-                    .members()
-                    .next()
-                    .is_some_and(|member| !member.meta.is_split_after)
-            }),
-        };
-        Some(volume)
-    });
-    // The extractor calls `open` or `link` once per member, in archive order.
-    let next = std::cell::Cell::new(0);
-    let advance = || {
-        let index = next.get();
-        next.set(index + 1);
-        if index > last {
-            // The extractor asks for a later member only once the earlier ones are verified.
-            finished.store(true, Ordering::Relaxed);
-            return Err(rars_rs::Error::InvalidArgument("selection is complete"));
-        }
-        Ok(index)
-    };
-    let result = rars_rs::output_links::extract_arriving_with_links(
-        first,
-        volumes,
-        options,
-        |meta| {
-            let index = advance()?;
-            if selected.contains(&index) {
-                open(index, meta)
-            } else {
-                Ok(Box::new(io::sink()))
-            }
-        },
-        |meta, target| {
-            if selected.contains(&advance()?) {
-                link(meta, target)
-            } else {
-                Ok(())
-            }
-        },
-    );
-    match result {
-        _ if finished.load(Ordering::Relaxed) => Ok(()),
-        // A later member's admission checks run before it is opened, once the last selected one is verified.
-        Err(error)
-            if next.get() > last
-                && failed_entry_name(&error)
-                    .is_some_and(|name| Some(name) != last_name.as_deref()) =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
 }
 
 /// Listing walks `volumes` once more before the read, which an iterator or stream can't survive.

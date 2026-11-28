@@ -35,7 +35,7 @@ use password::{
 use progress::CliProgress;
 use rars::extract_engine::ExtractEngine;
 use rars::filename::LegacyNameEncoding;
-use rars::output_links::{Settled, SettledSource};
+use rars::output_links::Settled;
 use rars::output_staging::failed_entry_name;
 use rars::rar13::{self, WriterOptions as Rar13WriterOptions};
 use rars::rar15_40::WriterOptions as Rar15WriterOptions;
@@ -1255,24 +1255,12 @@ fn extract_archives(
     engine: &mut ExtractEngine<'_>,
     damaged: &DamagedMembers<'_>,
 ) -> rars::Result<()> {
-    use rars::extract_engine::Outputs;
     engine.legacy_name_encoding(options.legacy_name_encoding);
     let outputs = Mutex::new(RunOutputs { engine, damaged });
-    let volumes = match archives {
-        [archive] => {
-            return rars::extract_engine::extract_archive(archive, options, None, &outputs)
-        }
-        volumes => volumes,
-    };
-    lock(&outputs).written_elsewhere(false);
-    rars::output_links::extract_settled(
-        SettledSource::Volumes(volumes),
-        options,
-        None,
-        |meta| lock(&outputs).open(meta),
-        |meta, link| lock(&outputs).link(meta, link),
-        |_, outcome| lock(&outputs).settle(outcome),
-    )
+    match archives {
+        [archive] => rars::extract_engine::extract_archive(archive, options, None, &outputs),
+        volumes => rars::extract_engine::extract_volumes(volumes, options, &outputs),
+    }
 }
 
 fn validate_extract_destination(out_dir: &Path) -> CliResult<()> {

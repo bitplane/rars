@@ -7,7 +7,7 @@
 use crate::output::{restore_output_metadata, ExtractedOutput, OverwritePolicy};
 use crate::password::Password;
 use crate::{display_bytes_lossy, lock};
-use rars::extract_engine::ExtractEngine;
+use rars::extract_engine::{Arriving, ExtractEngine};
 use rars::output_links::Settled;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ErrorKind};
 use std::collections::HashSet;
@@ -1990,7 +1990,7 @@ fn extract<V>(
     invocation: &Invocation,
     out: Out,
     archive: &Archive,
-    volumes: V,
+    mut volumes: V,
     options: ArchiveReadOptions<'_>,
     failures: &Failures<'_>,
     progress: &Arc<Progress>,
@@ -2121,7 +2121,15 @@ where
             Ok(())
         },
         |read, open, link| {
-            rars::output_links::extract_arriving_with_links(archive, volumes, read, open, link)
+            rars::extract_engine::walk_volumes(
+                Arriving {
+                    first: archive,
+                    later: &mut volumes,
+                },
+                read,
+                &mut |_, meta| open(meta),
+                link,
+            )
         },
     );
     let result = result.and_then(|()| lock(&state).queued_failure());
@@ -2167,7 +2175,7 @@ fn is_password_error(error: &rars::Error) -> bool {
 fn test_or_print<V>(
     command: Command,
     archive: &Archive,
-    volumes: V,
+    mut volumes: V,
     options: ArchiveReadOptions<'_>,
     failures: &Failures<'_>,
     progress: &Arc<Progress>,
@@ -2207,11 +2215,13 @@ where
         }
         Ok(rars::ExtractionErrorAction::Continue)
     };
-    rars::output_links::extract_arriving_with_links(
-        archive,
-        volumes,
+    rars::extract_engine::walk_volumes(
+        Arriving {
+            first: archive,
+            later: &mut volumes,
+        },
         options.with_member_error_handler(&handler),
-        |meta| {
+        &mut |_, meta| {
             check_stdout()?;
             let chosen = visit(meta, false);
             Ok(if chosen && command == Command::Print {
@@ -2223,7 +2233,7 @@ where
                 })
             })
         },
-        |meta, _link| {
+        &mut |meta, _link| {
             visit(meta, true);
             Ok(())
         },

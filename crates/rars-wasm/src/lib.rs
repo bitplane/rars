@@ -5,6 +5,7 @@
 //! facade assembled by `scripts/build-npm.sh`; wasm-bindgen classes are not
 //! exposed from the npm package.
 
+use rars_rs::extract_engine::walk_volumes;
 use rars_rs::filename::LegacyNameEncoding;
 use rars_rs::{ArchiveVersion, Builder};
 use wasm_bindgen::prelude::*;
@@ -1231,17 +1232,21 @@ impl RarFile {
                 Ok(if archives.len() == 1 {
                     archives[0].extract_with_links(options, open, link)
                 } else {
-                    rars_rs::extract_volumes_with_links(archives, options, open, link)
+                    let mut link = link;
+                    walk_volumes(archives, options, &mut |_, meta| open(meta), &mut link)
                 }
                 .and_then(|()| flush()))
             } else {
-                with_later_volumes(archives, options, next_volume, |later| {
-                    rars_rs::output_links::extract_arriving_with_links(
-                        &archives[0],
-                        later,
+                with_later_volumes(archives, options, next_volume, |mut later| {
+                    let mut link = link;
+                    walk_volumes(
+                        rars_rs::extract_engine::Arriving {
+                            first: &archives[0],
+                            later: &mut *later,
+                        },
                         options,
-                        open,
-                        link,
+                        &mut |_, meta| open(meta),
+                        &mut link,
                     )
                     .and_then(|()| flush())
                 })
