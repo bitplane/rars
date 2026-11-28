@@ -105,16 +105,27 @@ def test_an_invalid_overwrite_value_raises(tmp_path, value, error):
 
 
 @pytest.mark.parametrize(
-    "name", [b"../evil.txt", b"a/../../evil.txt", b"/etc/evil", b"C:\\evil", b".."]
+    ("name", "expected"),
+    [
+        (b"../evil.txt", "evil.txt"),
+        (b"a/../../evil.txt", "evil.txt"),
+        (b"/etc/evil", "evil"),
+        (b"C:\\evil", None if os.name == "nt" else "C:_evil"),
+        (b"..", None),
+    ],
 )
 @pytest.mark.parametrize("overwrite", [False, True, "rename"])
-def test_flatten_cannot_escape_the_output_directory(tmp_path, name, overwrite):
+def test_flatten_cannot_escape_the_output_directory(tmp_path, name, expected, overwrite):
     out = tmp_path / "out"
     out.mkdir()
     rar = rars.RarFile(hostile_archive(name))
-    with pytest.raises(rars.UnsafeArchivePath):
-        rar.extractall(out, flatten=True, overwrite=overwrite)
-    assert tree(tmp_path) == {Path("out")}
+    if expected is None:
+        with pytest.raises(rars.UnsafeArchivePath):
+            rar.extractall(out, flatten=True, overwrite=overwrite)
+        assert tree(tmp_path) == {Path("out")}
+    else:
+        assert rar.extractall(out, flatten=True, overwrite=overwrite) == [out / expected]
+        assert tree(tmp_path) == {Path("out"), Path("out") / expected}
 
 
 @symlinks

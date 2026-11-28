@@ -153,9 +153,11 @@ impl Archive {
     /// ```
     ///
     /// Every destination stays inside `dir`. A member whose name is absolute
-    /// or climbs out with `..` is refused with [`Error::UnsafePath`], as is
-    /// one whose path crosses a symbolic link already there. Directories are
-    /// created as needed. Each file is written
+    /// or climbs out with `..` is written inside it under what is left of its
+    /// name, as RAR does: `../a/b` and `/a/b` go to `a/b`. One with nothing left,
+    /// such as `a/..`, is passed over; a bare `..`, and one whose path crosses a
+    /// symbolic link already there, are refused with [`Error::UnsafePath`].
+    /// Directories are created as needed. Each file is written
     /// to private storage inside `dir` and moved to its destination once it
     /// verifies, so a member that fails leaves nothing at its destination; an
     /// existing hard link, FIFO or symbolic link there is never written

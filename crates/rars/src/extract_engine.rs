@@ -51,9 +51,13 @@ const STAGED_LINKS: &str = "links";
 ///
 /// This is the opposite of RAR 1.5-4.x, where a backslash **is** the wire
 /// separator.
-fn rar50_relative_path(name: &[u8], unix_host: bool) -> crate::Result<PathBuf> {
+fn rar50_relative_path(
+    name: &[u8],
+    unix_host: bool,
+    directory: bool,
+) -> crate::Result<Option<PathBuf>> {
     let native = crate::output_links::rar50_native_name(name, unix_host);
-    crate::filename::relative_path(&native, false)
+    crate::filename::output_relative_path(&native, false, directory, cfg!(windows))
 }
 
 /// Extraction into a directory: a member's output is published only once it settles verified.
@@ -312,7 +316,7 @@ impl<'a> ExtractEngine<'a> {
         self.unsettled.push_back(match &opened {
             Ok(_) if self.opened() > outputs => Opened::Output,
             Ok(_) => Opened::Nothing {
-                unnamed: meta.name.is_empty(),
+                unnamed: self.unnamed(meta),
             },
             Err(_) => Opened::Refused,
         });
@@ -376,12 +380,17 @@ impl<'a> ExtractEngine<'a> {
 
     // Decode names once at the filesystem boundary, retaining the archive's
     // raw identity for errors and publication. RAR5 Unix hosts map to AttrSource::Unix.
-    fn entry_path(&self, meta: &crate::ExtractedEntryMeta) -> crate::Result<(Vec<u8>, PathBuf)> {
+    /// `None` for a member whose name leaves nothing to write it under.
+    fn entry_path(
+        &self,
+        meta: &crate::ExtractedEntryMeta,
+    ) -> crate::Result<Option<(Vec<u8>, PathBuf)>> {
         let unsafe_path = |error| refused_output(error, &meta.name);
         if self.family == crate::ArchiveFamily::Rar50Plus {
             let unix_host = meta.attr_source == crate::AttrSource::Unix;
-            let path = rar50_relative_path(&meta.name, unix_host).map_err(unsafe_path)?;
-            Ok((meta.name.clone(), path))
+            let path = rar50_relative_path(&meta.name, unix_host, meta.is_directory)
+                .map_err(unsafe_path)?;
+            Ok(path.map(|path| (meta.name.clone(), path)))
         } else {
             let name = crate::filename::decoded_name(
                 &meta.name,
@@ -389,8 +398,14 @@ impl<'a> ExtractEngine<'a> {
                 self.legacy_name_encoding,
             )?
             .into_owned();
-            let path = crate::filename::relative_path(&name, true).map_err(unsafe_path)?;
-            Ok((name, path))
+            let path = crate::filename::output_relative_path(
+                &name,
+                true,
+                meta.is_directory,
+                cfg!(windows),
+            )
+            .map_err(unsafe_path)?;
+            Ok(path.map(|path| (name, path)))
         }
     }
 
@@ -403,10 +418,9 @@ impl<'a> ExtractEngine<'a> {
             self.publish_verified()?;
         }
         self.publisher.publish_failure()?;
-        if self.unnamed(meta) {
+        let Some((name, stored)) = self.entry_path(meta)? else {
             return Ok(Box::new(std::io::sink()));
-        }
-        let (name, stored) = self.entry_path(meta)?;
+        };
         if self.flatten && meta.is_directory {
             return Ok(Box::new(std::io::sink()));
         }
@@ -523,10 +537,9 @@ impl<'a> ExtractEngine<'a> {
         // The link finds its target where it was published.
         self.publisher.wait();
         self.publisher.publish_failure()?;
-        if self.unnamed(meta) {
+        let Some((name, stored)) = self.entry_path(meta)? else {
             return Ok(());
-        }
-        let (name, stored) = self.entry_path(meta)?;
+        };
         if let (
             Some(skipped),
             crate::ExtractedLink::Symlink { .. } | crate::ExtractedLink::Junction { .. },
@@ -654,11 +667,12 @@ impl<'a> ExtractEngine<'a> {
     }
 
     /// Whether a member has no name to write it under, as when its header's
-    /// name field starts with a NUL. As the reference does, extraction leaves it out;
-    /// its data is still decoded, so a solid stream stays in step.
+    /// name field starts with a NUL or it rewrites to nothing. As the reference
+    /// does, extraction leaves it out; its data is still decoded, so a solid
+    /// stream stays in step.
     fn unnamed(&self, meta: &crate::ExtractedEntryMeta) -> bool {
         // Warned about once it settles, in archive order.
-        meta.name.is_empty()
+        matches!(self.entry_path(meta), Ok(None))
     }
 
     /// As the reference does, a link this run made gives way to a directory when

@@ -1904,7 +1904,8 @@ fn ask_for_volume(out: Out, next: &Path) -> Answer {
 struct Extracted {
     /// Finished with a warning, such as a link it left out.
     warnings: bool,
-    /// `-o-` kept every selected file that was already there, so nothing was written.
+    /// Nothing was written: `-o-` kept every selected file that was already
+    /// there, or a member's name left nothing to write it under.
     all_kept: bool,
 }
 
@@ -2133,12 +2134,12 @@ where
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let skipped_links = state.skipped_links();
-    let kept = state.kept_existing();
+    let passed_over = state.kept_existing() + state.skipped_unnamed();
     let outputs = state.publish()?;
     restore_output_metadata(&outputs)?;
     Ok(Extracted {
         warnings: skipped_links > 0,
-        all_kept: kept > 0 && outputs.iter().all(|output| output.meta.is_directory),
+        all_kept: passed_over > 0 && outputs.iter().all(|output| output.meta.is_directory),
     })
 }
 

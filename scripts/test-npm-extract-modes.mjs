@@ -74,6 +74,51 @@ function redirect(bytes, name, kind) {
   return data;
 }
 
+// A member name swapped for one of the same length the writer would refuse, its header CRC fixed.
+function renamed(bytes, placeholder, replacement) {
+  const data = Uint8Array.from(bytes);
+  const from = new TextEncoder().encode(placeholder);
+  const to = new TextEncoder().encode(replacement);
+  assert.equal(from.length, to.length);
+  const found = Buffer.from(data).indexOf(from);
+  data.set(to, found);
+  // The header starts after its CRC; walk back to the one holding the name.
+  for (let at = 8; at < found;) {
+    const body = at + 4;
+    let size = 0;
+    let cursor = body;
+    for (let shift = 0; ; shift += 7) {
+      const byte = data[cursor++];
+      size += (byte & 0x7f) * 2 ** shift;
+      if (!(byte & 0x80)) break;
+    }
+    const end = cursor + size;
+    if (found < end) {
+      new DataView(data.buffer).setUint32(at, crc32(data.subarray(body, end)), true);
+      return data;
+    }
+    let dataSize = 0;
+    let flagsAt = cursor;
+    while (data[flagsAt++] & 0x80);
+    let flags = 0;
+    for (let shift = 0; ; shift += 7) {
+      const byte = data[flagsAt++];
+      flags += (byte & 0x7f) * 2 ** shift;
+      if (!(byte & 0x80)) break;
+    }
+    if (flags & 1) while (data[flagsAt++] & 0x80);
+    if (flags & 2) {
+      for (let shift = 0; ; shift += 7) {
+        const byte = data[flagsAt++];
+        dataSize += (byte & 0x7f) * 2 ** shift;
+        if (!(byte & 0x80)) break;
+      }
+    }
+    at = end + dataSize;
+  }
+  throw new Error("name is not inside a block header");
+}
+
 function crc32(bytes) {
   let crc = 0xffffffff;
   for (const byte of bytes) {
@@ -244,6 +289,33 @@ try {
     const archive = await linksArchive(fresh());
     await assert.rejects(archive.extractAll(fresh(), { symlinks: "none" }), TypeError);
     await assert.rejects(archive.extractAll(fresh(), { symlinks: true }), TypeError);
+  });
+
+  await check("a hostile member name is rewritten inside as unrar does", async () => {
+    for (const [name, expected] of [
+      ["../escape.txt", "escape.txt"],
+      ["a/../../escape.txt", "escape.txt"],
+      ["/etc/passwd", "etc/passwd"],
+      ["a/b/../..", undefined],
+    ]) {
+      const placeholder = "p".repeat(name.length);
+      const bytes = renamed(await new RarWriter({ level: 0 }).add(placeholder, "owned").bytes(),
+        placeholder, name);
+      const out = fresh();
+      const written = await (await RarArchive.open(bytes)).extractAll(out);
+      if (expected === undefined) {
+        assert.deepEqual(written, [], name);
+      } else {
+        assert.deepEqual(written, [path.join(out, ...expected.split("/"))], name);
+        assert.equal(await readFile(written[0], "utf8"), "owned", name);
+      }
+      assert.equal(await exists(path.join(out, "..", "escape.txt")), false, name);
+    }
+    const placeholder = "pp";
+    const bytes = renamed(await new RarWriter({ level: 0 }).add(placeholder, "owned").bytes(),
+      placeholder, "..");
+    await assert.rejects((await RarArchive.open(bytes)).extractAll(fresh()),
+      (error) => error.code === "UNSAFE_ENTRY_NAME");
   });
 } finally {
   await rm(temporary, { recursive: true, force: true });

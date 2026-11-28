@@ -1,4 +1,4 @@
-use crate::filename::{native_str, relative_path};
+use crate::filename::native_str;
 use crate::output_staging::{create_symlink, OverwritePolicy, RenameCounters};
 use crate::{ArchiveFamily, Error, ExtractedLink, Result};
 use std::borrow::Cow;
@@ -581,9 +581,11 @@ pub fn link_target_in(
     match link {
         // Hard links and copies name an earlier member, so they follow member-name rules.
         ExtractedLink::HardLink { target } | ExtractedLink::FileCopy { target } => {
-            relative_path(&native_target(target, family, unix_host), false)
-                .map(Some)
-                .map_err(|_| Error::InvalidHeader("unsafe archive redirection target"))
+            let target = native_target(target, family, unix_host);
+            match crate::filename::output_relative_path(&target, false, false, cfg!(windows)) {
+                Ok(Some(path)) => Ok(Some(path)),
+                _ => Err(Error::InvalidHeader("unsafe archive redirection target")),
+            }
         }
         ExtractedLink::Symlink { target, .. } | ExtractedLink::Junction { target } if flat => {
             Ok(flat_symlink_target(tree, root, target, family, unix_host)?)
@@ -934,8 +936,8 @@ mod tests {
     #[test]
     fn hard_links_and_copies_name_members_and_refuse_anything_else() {
         // They point at an earlier member, so they take member-name rules, not
-        // a symbolic link's: the target is a path from the root, `.` is
-        // dropped, and nothing may climb or be absolute.
+        // a symbolic link's: the target is a path from the root, rewritten as
+        // that member's name was.
         for link in [
             |target| ExtractedLink::HardLink { target },
             |target| ExtractedLink::FileCopy { target },
@@ -949,14 +951,18 @@ mod tests {
                 redirection(link(b"./b/original")).unwrap(),
                 Some(PathBuf::from("b/original"))
             );
-            for target in [
-                b"../outside".as_slice(),
-                b"b/../../outside",
-                b"/etc/passwd",
-                b"C:/Windows",
-                b"",
-                b"b\0x",
+            for (target, rewritten) in [
+                (b"../outside".as_slice(), "outside"),
+                (b"b/../../outside", "outside"),
+                (b"/etc/passwd", "etc/passwd"),
+                (b"b\0x", "b"),
             ] {
+                assert_eq!(
+                    redirection(link(target)).unwrap(),
+                    Some(PathBuf::from(rewritten))
+                );
+            }
+            for target in [b"".as_slice(), b"..", b"x/.."] {
                 assert!(
                     matches!(
                         redirection(link(target)),

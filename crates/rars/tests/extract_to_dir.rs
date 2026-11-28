@@ -190,15 +190,13 @@ fn mixed_archive_extracts_as_extractall_does() {
 
     let extracted = archive.extract_to_dir(&out, &options).unwrap();
 
-    // The member climbing out is refused and gone past; nothing escapes.
-    assert_eq!(
-        *seen.lock().unwrap(),
-        vec![(b"../escape.txt".to_vec(), ErrorKind::UnsafePath)]
-    );
+    // The member climbing out lands inside under what is left of its name; nothing escapes.
+    assert_eq!(*seen.lock().unwrap(), vec![]);
     assert!(tree(&root).iter().all(|path| path.starts_with("out")));
     assert_eq!(
         tree(&out),
         paths(&[
+            "escape.txt",
             "unix",
             "unix/file.txt",
             "unix/link.txt",
@@ -206,12 +204,14 @@ fn mixed_archive_extracts_as_extractall_does() {
             "windows/readonly.txt",
         ])
     );
+    assert_eq!(fs::read(out.join("escape.txt")).unwrap(), b"owned");
     assert_eq!(
         extracted.paths,
         [
             "unix",
             "unix/file.txt",
             "unix/link.txt",
+            "escape.txt",
             "windows",
             "windows/readonly.txt",
         ]
@@ -249,32 +249,21 @@ fn mixed_archive_extracts_as_extractall_does() {
 }
 
 #[test]
-fn mixed_archive_without_a_handler_stops_at_the_unsafe_member() {
-    let root = scratch::case("extract-to-dir-mixed-stops");
-    let out = root.join("out");
-    let archive = read(mixed_rar5());
-
-    let error = archive
-        .extract_to_dir(&out, &ExtractDirOptions::default())
-        .unwrap_err();
-
-    assert_eq!(error.kind(), ErrorKind::UnsafePath);
-    // The members before it are in place; nothing reached outside.
-    let found = tree(&out);
-    assert!(found.contains(Path::new("unix/file.txt")), "{found:?}");
-    assert!(!found.iter().any(|path| path.starts_with("windows")));
-    assert_eq!(tree(&root).len(), found.len() + 1);
-}
-
-#[test]
-fn hostile_member_names_are_refused() {
+fn hostile_member_names_are_rewritten_inside_as_unrar_does() {
     let root = scratch::case("extract-to-dir-hostile");
-    for (index, name) in [
-        b"../escape.txt".as_slice(),
-        b"a/../../escape.txt",
-        b"/etc/passwd",
-        b"C:\\windows\\x",
-        b"with\0nul.txt",
+    let drive = if cfg!(windows) {
+        None
+    } else {
+        Some("C:_windows_x")
+    };
+    for (index, (name, expected)) in [
+        (b"../escape.txt".as_slice(), Some("escape.txt")),
+        (b"a/../../escape.txt", Some("escape.txt")),
+        (b"a/b/../c.txt", Some("c.txt")),
+        (b"/etc/passwd", Some("etc/passwd")),
+        (b"C:\\windows\\x", drive),
+        (b"with\0nul.txt", Some("with")),
+        (b"..", None),
     ]
     .into_iter()
     .enumerate()
@@ -293,25 +282,40 @@ fn hostile_member_names_are_refused() {
         let out = case.join("out");
         fs::create_dir_all(&out).unwrap();
 
-        let error = archive
-            .extract_to_dir(&out, &ExtractDirOptions::default())
-            .unwrap_err();
+        let extracted = archive.extract_to_dir(&out, &ExtractDirOptions::default());
 
         let label = String::from_utf8_lossy(name);
-        assert_eq!(error.kind(), ErrorKind::UnsafePath, "{label}: {error}");
-        assert_eq!(tree(&out), BTreeSet::new(), "{label}");
-        assert_eq!(tree(&case), paths(&["out"]), "{label}");
+        match expected {
+            Some(expected) => {
+                let extracted = extracted.unwrap();
+                let expected = out.join(expected);
+                assert_eq!(extracted.paths, std::slice::from_ref(&expected), "{label}");
+                assert_eq!(fs::read(&expected).unwrap(), b"owned\n", "{label}");
+            }
+            None => {
+                let error = extracted.unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::UnsafePath, "{label}: {error}");
+                assert_eq!(tree(&out), BTreeSet::new(), "{label}");
+            }
+        }
+        assert!(
+            tree(&case).iter().all(|path| path.starts_with("out")),
+            "{label}"
+        );
     }
 }
 
 #[test]
-fn a_rar5_backslash_is_part_of_the_name_not_a_way_out() {
-    let root = scratch::case("extract-to-dir-backslash");
-    let name = b"..\\escape.txt";
+fn a_member_whose_name_rewrites_to_nothing_is_passed_over() {
+    let root = scratch::case("extract-to-dir-rewrites-to-nothing");
+    let name = b"a/b/../..";
     let placeholder = vec![b'p'; name.len()];
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
     builder
         .add_bytes(placeholder.clone(), b"owned\n".to_vec(), None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"after.txt".to_vec(), b"after\n".to_vec(), None, None)
         .unwrap();
     let archive = read(rewrite_rar5_name(
         &builder.to_bytes().unwrap(),
@@ -324,11 +328,8 @@ fn a_rar5_backslash_is_part_of_the_name_not_a_way_out() {
         .extract_to_dir(&out, &ExtractDirOptions::default())
         .unwrap();
 
-    assert_eq!(extracted.paths.len(), 1);
-    let written = &extracted.paths[0];
-    assert_eq!(written.parent(), Some(out.as_path()));
-    assert_eq!(fs::read(written).unwrap(), b"owned\n");
-    assert_eq!(tree(&root).len(), 2);
+    assert_eq!(extracted.paths, [out.join("after.txt")]);
+    assert_eq!(tree(&root), paths(&["out", "out/after.txt"]));
 }
 
 #[cfg(unix)]

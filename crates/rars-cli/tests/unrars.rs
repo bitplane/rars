@@ -2227,3 +2227,62 @@ fn legacy_overwrite_switches_match_one_thread() {
         }
     }
 }
+
+fn one_member(dir: &Path, name: &[u8]) -> PathBuf {
+    use rars::rar13::{write_stored_archive, StoredEntry, WriterOptions};
+    let bytes = write_stored_archive(
+        &[StoredEntry {
+            name,
+            data: b"payload\n",
+            file_time: 0,
+            file_attr: 0x20,
+            password: None,
+            file_comment: None,
+        }],
+        WriterOptions::default(),
+    )
+    .unwrap();
+    let archive = dir.join("one.rar");
+    fs::write(&archive, bytes).unwrap();
+    archive
+}
+
+/// As unrar does: a name that would climb out is rewritten inside, one that
+/// rewrites to nothing is passed over, and one that can't be created fails.
+#[test]
+fn unsafe_names_are_rewritten_passed_over_or_refused_as_unrar_does() {
+    for (index, (name, code, written)) in [
+        (b"../evil.txt".as_slice(), 0, Some("evil.txt")),
+        (b"/abs/x.txt", 0, Some("abs/x.txt")),
+        (b"a/../../b.txt", 0, Some("b.txt")),
+        (b"x/..", 10, None),
+        (b"..", 9, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = scratch::case("unrars-unsafe-names").join(index.to_string());
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let archive = one_member(&dir, name);
+        let output = unrars(&dir.join("out"), &["x", "-y", archive.to_str().unwrap()]);
+        let label = String::from_utf8_lossy(name);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{label}: {}",
+            stdout(&output)
+        );
+        match written {
+            Some(path) => assert_eq!(
+                fs::read(dir.join("out").join(path)).unwrap(),
+                b"payload\n",
+                "{label}"
+            ),
+            None => assert_eq!(fs::read_dir(dir.join("out")).unwrap().count(), 0, "{label}"),
+        }
+        assert!(
+            !dir.join("evil.txt").exists() && !dir.join("b.txt").exists(),
+            "{label}"
+        );
+    }
+}

@@ -1114,8 +1114,10 @@ impl RarFile {
             hand_over(&entry, &bytes)
         };
         let describe =
-            |meta: &rars_rs::ExtractedEntryMeta| -> rars_rs::Result<(js_sys::Object, String, String)> {
-                let (stored, path) = output_paths(meta, family, encoding, flatten, posix)?;
+            |meta: &rars_rs::ExtractedEntryMeta| -> rars_rs::Result<Option<(js_sys::Object, String, String)>> {
+                let Some((stored, path)) = output_paths(meta, family, encoding, flatten, posix)? else {
+                    return Ok(None);
+                };
                 let entry = js_sys::Object::new();
                 set_error_field(&entry, "path", &path.as_str().into());
                 set_error_field(&entry, "stored", &stored.as_str().into());
@@ -1129,7 +1131,7 @@ impl RarFile {
                     let early = !rars_rs::output_modes::waits_for_end(mode);
                     set_error_field(&entry, "modeEarly", &early.into());
                 }
-                Ok((entry, stored, path))
+                Ok(Some((entry, stored, path)))
             };
         let result = progress::watching(progress, || {
             let count = progress::ReadCount::with_total("extracting", total);
@@ -1139,7 +1141,10 @@ impl RarFile {
                     if !chosen(&meta.name) {
                         return Ok(Box::new(std::io::sink()));
                     }
-                    let (entry, _, _) = describe(meta)?;
+                    // A member whose name leaves nothing to write it under is passed over.
+                    let Some((entry, _, _)) = describe(meta)? else {
+                        return Ok(Box::new(std::io::sink()));
+                    };
                     let buffer = Rc::new(RefCell::new(Vec::new()));
                     *pending.borrow_mut() =
                         Some((entry.into(), Rc::clone(&buffer), meta.name.clone()));
@@ -1150,7 +1155,9 @@ impl RarFile {
                 if !chosen(&meta.name) {
                     return Ok(());
                 }
-                let (entry, stored, path) = describe(meta)?;
+                let Some((entry, stored, path)) = describe(meta)? else {
+                    return Ok(());
+                };
                 if symlinks == SymlinkPolicy::Skip
                     && matches!(
                         link,
@@ -1640,16 +1647,16 @@ fn slash_path(path: &std::path::Path) -> String {
 }
 
 /// The member's stored and output paths, `/`-separated, by the rules Python's extraction
-/// uses: the name is validated, RAR 5 names are made native, older ones decoded, and the
-/// path must stay inside the output directory. They differ only when flattening.
+/// uses: RAR 5 names are made native, older ones decoded, and the name is rewritten to stay
+/// inside the output directory. They differ only when flattening. `None` when nothing is left
+/// of the name.
 fn output_paths(
     meta: &rars_rs::ExtractedEntryMeta,
     family: rars_rs::ArchiveFamily,
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
     flatten: bool,
     posix: bool,
-) -> rars_rs::Result<(String, String)> {
-    rars_rs::validate_entry_name(meta.name.clone())?;
+) -> rars_rs::Result<Option<(String, String)>> {
     let rar50 = family == rars_rs::ArchiveFamily::Rar50Plus;
     let name = if !rar50 {
         rars_rs::filename::decoded_name(&meta.name, meta.name_is_unicode, encoding)?.into_owned()
@@ -1658,16 +1665,17 @@ fn output_paths(
     } else {
         rars_rs::output_links::rar50_native_name(&meta.name, false)
     };
-    let stored = rars_rs::filename::relative_path(&name, !rar50)?;
-    if stored.components().next().is_none() {
-        return Err(rars_rs::Error::UnsafePath("empty output path"));
-    }
+    let Some(stored) =
+        rars_rs::filename::output_relative_path(&name, !rar50, meta.is_directory, !posix)?
+    else {
+        return Ok(None);
+    };
     let relative = if flatten {
         rars_rs::output_staging::flat_relative(&stored)
     } else {
         stored.clone()
     };
-    Ok((slash_path(&stored), slash_path(&relative)))
+    Ok(Some((slash_path(&stored), slash_path(&relative))))
 }
 
 /// Selected members decoded in one pass, counted as they decode. Unselected solid
