@@ -138,6 +138,35 @@ try {
   await assert.rejects(new RarWriter({ version: "rar29", level: 0, volumeSize: 1 }).add("file.txt", "data")
     .writeTo(""), (error) => error.code === "INVALID_OPTION" && /needs a file name/.test(error.message));
   console.log("npm production Node volume naming, output and preservation checks passed");
+
+  // Counts the worker's publish attempts, so numbering that restarts at 1 for each repeat shows.
+  const counted = path.join(temporary, "counted");
+  const attempts = path.join(counted, "attempts");
+  const countingNode = await stageNodeAdapter(counted, `
+    {
+      const fs = require("node:fs");
+      const link = fs.linkSync;
+      let tries = 0;
+      fs.linkSync = (...args) => {
+        fs.writeFileSync(${JSON.stringify(attempts)}, String(++tries));
+        return link(...args);
+      };
+    }
+    ${await readFile(new URL("node-worker.cjs", sources), "utf8")}
+  `);
+  await writeFile(path.join(countingNode, "wasm", "rars_wasm.js"),
+    `module.exports = require(${JSON.stringify(fileURLToPath(builtWasm))});\n`);
+  {
+    const { RarArchive, RarWriter: Writer } = await import(pathToFileURL(path.join(countingNode, "index.js")));
+    const writer = new Writer({ level: 0 });
+    for (let index = 0; index < 40; index++) writer.add(`d${index}/x.txt`, String(index));
+    const out = path.join(counted, "out");
+    const written = await (await RarArchive.open(await writer.bytes()))
+      .extractAll(out, { flatten: true, overwrite: "rename" });
+    assert.equal(written.at(-1), path.join(out, "x(39).txt"));
+    assert.equal(await readFile(attempts, "utf8"), "40");
+  }
+  console.log("npm Node repeated renames resume from the last number taken");
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }
