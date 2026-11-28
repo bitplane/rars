@@ -1,0 +1,291 @@
+{
+  "cases": [
+    {
+      "name": "rename numbers a dotfile before its dot",
+      "existing": { ".bashrc": "old" },
+      "members": [{ "file": ".bashrc", "data": "new" }],
+      "options": { "overwrite": "rename" },
+      "tree": { ".bashrc": "old", "(1).bashrc": "new" }
+    },
+    {
+      "name": "rename numbers before the last dot",
+      "existing": { "a.tar.gz": "old" },
+      "members": [{ "file": "a.tar.gz", "data": "new" }],
+      "options": { "overwrite": "rename" },
+      "tree": { "a.tar.gz": "old", "a.tar(1).gz": "new" }
+    },
+    {
+      "name": "rename numbers the end of a name without a dot",
+      "existing": { "noext": "old" },
+      "members": [{ "file": "noext", "data": "new" }],
+      "options": { "overwrite": "rename" },
+      "tree": { "noext": "old", "noext(1)": "new" }
+    },
+    {
+      "name": "repeated flattened names number past files already there",
+      "existing": { "x.txt": "old", "x(1).txt": "old 1" },
+      "members": [
+        { "file": "a/x.txt", "data": "a" },
+        { "file": "b/x.txt", "data": "b" },
+        { "file": "c/x.txt", "data": "c" }
+      ],
+      "options": { "overwrite": "rename", "flatten": true },
+      "tree": { "x.txt": "old", "x(1).txt": "old 1", "x(2).txt": "a", "x(3).txt": "b", "x(4).txt": "c" }
+    },
+    {
+      "name": "an existing file is refused by default",
+      "existing": { "a.txt": "old" },
+      "members": [{ "file": "a.txt", "data": "new" }],
+      "options": {},
+      "tree": { "a.txt": "old" },
+      "error": "exists"
+    },
+    {
+      "name": "an existing file is replaced under overwrite",
+      "existing": { "a.txt": "old" },
+      "members": [{ "file": "a.txt", "data": "new" }],
+      "options": { "overwrite": true },
+      "tree": { "a.txt": "new" }
+    },
+    {
+      "name": "an existing directory takes a member directory's contents",
+      "existing": { "d": { "directory": true }, "d/old.txt": "old" },
+      "members": [{ "directory": "d" }, { "file": "d/new.txt", "data": "new" }],
+      "options": {},
+      "tree": { "d": { "directory": true }, "d/old.txt": "old", "d/new.txt": "new" }
+    },
+    {
+      "name": "a file over an existing directory is refused",
+      "existing": { "d": { "directory": true } },
+      "members": [{ "file": "d", "data": "new" }],
+      "options": {},
+      "tree": { "d": { "directory": true } },
+      "error": "exists"
+    },
+    {
+      "name": "a file over an existing directory is renamed under rename",
+      "existing": { "d": { "directory": true } },
+      "members": [{ "file": "d", "data": "new" }],
+      "options": { "overwrite": "rename" },
+      "tree": { "d": { "directory": true }, "d(1)": "new" }
+    },
+    {
+      "name": "a directory over an existing file fails",
+      "existing": { "d": "old" },
+      "members": [{ "directory": "d" }, { "file": "d/a.txt", "data": "a" }],
+      "options": {},
+      "tree": { "d": "old" },
+      "error": "io"
+    },
+    {
+      "name": "a file over an existing directory fails under overwrite",
+      "existing": { "d": { "directory": true } },
+      "members": [{ "file": "d", "data": "new" }],
+      "options": { "overwrite": true },
+      "tree": { "d": { "directory": true } },
+      "error": "io"
+    },
+    {
+      "name": "a directory repeating a file's stored path is refused",
+      "members": [{ "file": "d", "data": "f" }, { "directory": "d", "repeat": true }],
+      "options": {},
+      "tree": { "d": "f" },
+      "error": "invalid"
+    },
+    {
+      "name": "a file repeating a directory's stored path is refused under rename",
+      "members": [{ "directory": "d" }, { "file": "d", "data": "f", "repeat": true }],
+      "options": { "overwrite": "rename" },
+      "tree": { "d": { "directory": true } },
+      "error": "invalid"
+    },
+    {
+      "name": "a file repeating a directory's stored path fails under overwrite",
+      "windows": "staging by path refuses a repeated stored path under overwrite",
+      "members": [{ "directory": "d" }, { "file": "d", "data": "f", "repeat": true }],
+      "options": { "overwrite": true },
+      "tree": { "d": { "directory": true } },
+      "error": "io"
+    },
+    {
+      "name": "a repeated directory is refused",
+      "members": [{ "directory": "d" }, { "directory": "d", "repeat": true }],
+      "options": {},
+      "tree": { "d": { "directory": true } },
+      "error": "invalid"
+    },
+    {
+      "name": "a repeated stored path is refused",
+      "members": [
+        { "file": "a/readme.txt", "data": "first" },
+        { "file": "a/readme.txt", "data": "second", "repeat": true }
+      ],
+      "options": {},
+      "tree": { "a": { "directory": true }, "a/readme.txt": "first" },
+      "error": "invalid"
+    },
+    {
+      "name": "a repeated stored path is refused under rename",
+      "members": [
+        { "file": "a/readme.txt", "data": "first" },
+        { "file": "a/readme.txt", "data": "second", "repeat": true }
+      ],
+      "options": { "overwrite": "rename" },
+      "tree": { "a": { "directory": true }, "a/readme.txt": "first" },
+      "error": "invalid"
+    },
+    {
+      "name": "a repeated stored path replaces the earlier one under overwrite",
+      "windows": "staging by path refuses a repeated stored path under overwrite",
+      "members": [
+        { "file": "a/readme.txt", "data": "first" },
+        { "file": "a/readme.txt", "data": "second", "repeat": true }
+      ],
+      "options": { "overwrite": true },
+      "tree": { "a": { "directory": true }, "a/readme.txt": "second" }
+    },
+    {
+      "name": "a repeated stored path for a link is refused",
+      "unix": true,
+      "members": [
+        { "file": "a.txt", "data": "a" },
+        { "symlink": "a.txt", "target": "b.txt", "repeat": true }
+      ],
+      "options": {},
+      "tree": { "a.txt": "a" },
+      "error": "invalid"
+    },
+    {
+      "name": "a repeated flattened name is refused by default",
+      "members": [
+        { "file": "a/x.txt", "data": "a" },
+        { "file": "b/x.txt", "data": "b" }
+      ],
+      "options": { "flatten": true },
+      "tree": { "x.txt": "a" },
+      "error": "exists"
+    },
+    {
+      "name": "a repeated flattened name replaces the earlier one under overwrite",
+      "members": [
+        { "file": "a/x.txt", "data": "a" },
+        { "file": "b/x.txt", "data": "b" }
+      ],
+      "options": { "flatten": true, "overwrite": true },
+      "tree": { "x.txt": "b" }
+    },
+    {
+      "name": "a symlink inside the directory is made",
+      "unix": true,
+      "members": [
+        { "file": "a.txt", "data": "a" },
+        { "symlink": "d/link", "target": "../a.txt" }
+      ],
+      "options": {},
+      "tree": { "a.txt": "a", "d": { "directory": true }, "d/link": { "symlink": "../a.txt" } }
+    },
+    {
+      "name": "a symlink leading out of the directory is skipped",
+      "unix": true,
+      "members": [
+        { "file": "a.txt", "data": "a" },
+        { "symlink": "d/link", "target": "../../outside" }
+      ],
+      "options": {},
+      "tree": { "a.txt": "a" }
+    },
+    {
+      "name": "a symlink leading out of the directory is made under all",
+      "unix": true,
+      "members": [{ "symlink": "link", "target": "../outside" }],
+      "options": { "symlinks": "all" },
+      "tree": { "link": { "symlink": "../outside" } }
+    },
+    {
+      "name": "a symlink over an existing file is renamed under rename",
+      "unix": true,
+      "existing": { "link": "old" },
+      "members": [{ "symlink": "link", "target": "a.txt" }],
+      "options": { "overwrite": "rename" },
+      "tree": { "link": "old", "link(1)": { "symlink": "a.txt" } }
+    },
+    {
+      "name": "a hard link shares its target's file",
+      "unix": true,
+      "members": [
+        { "file": "a.txt", "data": "a" },
+        { "hardlink": "h.txt", "target": "a.txt" }
+      ],
+      "options": {},
+      "tree": { "a.txt": { "data": "a", "links": 2 }, "h.txt": { "data": "a", "links": 2 } }
+    },
+    {
+      "name": "a copy is a file of its own",
+      "unix": true,
+      "members": [
+        { "file": "a.txt", "data": "a" },
+        { "copy": "c.txt", "target": "a.txt" }
+      ],
+      "options": {},
+      "tree": { "a.txt": { "data": "a", "links": 1 }, "c.txt": { "data": "a", "links": 1 } }
+    },
+    {
+      "name": "a hard link to a renamed target links the renamed file",
+      "unix": true,
+      "existing": { "a.txt": "old" },
+      "members": [
+        { "file": "a.txt", "data": "a" },
+        { "hardlink": "h.txt", "target": "a.txt" }
+      ],
+      "options": { "overwrite": "rename" },
+      "tree": {
+        "a.txt": { "data": "old", "links": 1 },
+        "a(1).txt": { "data": "a", "links": 2 },
+        "h.txt": { "data": "a", "links": 2 }
+      }
+    },
+    {
+      "name": "a hard link to a missing target is refused",
+      "unix": true,
+      "members": [{ "hardlink": "h.txt", "target": "missing.txt" }],
+      "options": {},
+      "tree": {},
+      "error": "invalid"
+    },
+    {
+      "name": "a copy of a missing target is refused",
+      "unix": true,
+      "members": [{ "copy": "c.txt", "target": "missing.txt" }],
+      "options": {},
+      "tree": {},
+      "error": "invalid"
+    },
+    {
+      "name": "file and directory times are restored",
+      "members": [
+        { "directory": "d", "mtime": 1500000000 },
+        { "file": "d/a.txt", "data": "a", "mtime": 1600000000 }
+      ],
+      "options": {},
+      "tree": {
+        "d": { "directory": true, "mtime": 1500000000 },
+        "d/a.txt": { "data": "a", "mtime": 1600000000 }
+      }
+    },
+    {
+      "name": "file and directory modes are restored",
+      "unix": true,
+      "members": [
+        { "directory": "d", "mode": "750" },
+        { "file": "d/a.sh", "data": "a", "mode": "740" },
+        { "file": "d/b.txt", "data": "b", "mode": "604" }
+      ],
+      "options": {},
+      "tree": {
+        "d": { "directory": true, "mode": "750" },
+        "d/a.sh": { "data": "a", "mode": "740" },
+        "d/b.txt": { "data": "b", "mode": "604" }
+      }
+    }
+  ]
+}

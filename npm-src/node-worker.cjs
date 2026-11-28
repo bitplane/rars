@@ -66,12 +66,21 @@ async function writeAtomic(target, bytes, overwrite) {
   }
 }
 
+// `target` with (n) before the last dot of its name, or at its end when it has none, so
+// .bashrc becomes (1).bashrc, as the core numbers it.
+function numbered(target, n) {
+  const name = path.basename(target);
+  const dot = name.lastIndexOf(".");
+  const split = dot === -1 ? name.length : dot;
+  return path.join(path.dirname(target), `${name.slice(0, split)}(${n})${name.slice(split)}`);
+}
+
 // Writes verified entries under `directory`, as Python's extractall does: an existing file
 // is refused unless overwrite is true, or kept with the new one beside it as name(N).ext
 // under "rename". Directory times are set last, after their contents are written.
 // A file takes its mode through its own descriptor before it is published; a mode denying
 // its owner read waits for the end, as do directories', set deepest first.
-function extractor(directory, { overwrite, restoreTimes, restoreModes }) {
+function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }) {
   const root = path.resolve(directory);
   const written = [];
   const directories = [];
@@ -80,10 +89,29 @@ function extractor(directory, { overwrite, restoreTimes, restoreModes }) {
   const skipped = [];
   // Where each stored path went, for hard links and copies that name an earlier member.
   const created = new Map();
+  // Output paths members were stored for, to refuse a repeat as the engine does.
+  const outputPaths = new Set();
   // Symlinks and junctions this call made, by output path.
   const madeLinks = new Set();
   const fsSync = require("node:fs");
   const under = (relative) => path.join(root, ...relative.split("/"));
+  // The next number "rename" tries for each target, so an archive repeating one name costs
+  // linear time.
+  const nextNumber = new Map();
+  // Tries `target`, then numbered names, until `make(path)` does not fail with EEXIST.
+  function claim(target, make) {
+    for (let number = overwrite === "rename" ? nextNumber.get(target) ?? 0 : 0; ; number++) {
+      const candidate = number === 0 ? target : numbered(target, number);
+      try {
+        make(candidate);
+        nextNumber.set(target, number + 1);
+        return candidate;
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        if (overwrite !== "rename") throw alreadyExists(candidate);
+      }
+    }
+  }
   // Places something new at `target` under the overwrite policy, by calling `make(path)`,
   // which must fail with EEXIST when something is already there.
   function place(target, make) {
@@ -92,18 +120,7 @@ function extractor(directory, { overwrite, restoreTimes, restoreModes }) {
       make(target);
       return target;
     }
-    const parsed = path.parse(target);
-    for (let number = 0; ; number++) {
-      const candidate = number === 0 ? target
-        : path.join(parsed.dir, `${parsed.name}(${number})${parsed.ext}`);
-      try {
-        make(candidate);
-        return candidate;
-      } catch (error) {
-        if (error.code !== "EEXIST") throw error;
-        if (overwrite !== "rename") throw alreadyExists(candidate);
-      }
-    }
+    return claim(target, make);
   }
   function link(entry, target) {
     const { kind, target: to, directory } = entry.link;
@@ -149,19 +166,9 @@ function extractor(directory, { overwrite, restoreTimes, restoreModes }) {
       fsSync.renameSync(temporary, target);
       return target;
     }
-    const parsed = path.parse(target);
-    for (let number = 0; ; number++) {
-      const candidate = number === 0 ? target
-        : path.join(parsed.dir, `${parsed.name}(${number})${parsed.ext}`);
-      try {
-        fsSync.linkSync(temporary, candidate);
-        fsSync.unlinkSync(temporary);
-        return candidate;
-      } catch (error) {
-        if (error.code !== "EEXIST") throw error;
-        if (overwrite !== "rename") throw alreadyExists(candidate);
-      }
-    }
+    const placed = claim(target, (candidate) => fsSync.linkSync(temporary, candidate));
+    fsSync.unlinkSync(temporary);
+    return placed;
   }
   return {
     deliver(entry, bytes) {
@@ -174,6 +181,12 @@ function extractor(directory, { overwrite, restoreTimes, restoreModes }) {
         skipped.push({ name: entry.stored, target: entry.target });
         return;
       }
+      // Flattened names repeat by design, and go by the overwrite policy.
+      if (outputPaths.has(entry.path) && !flatten && overwrite !== true) {
+        throw Object.assign(new Error("multiple archive entries map to the same output path"),
+          { code: "INVALID_ARCHIVE" });
+      }
+      outputPaths.add(entry.path);
       replaceMadeLinks(entry.path, entry.isDirectory === true);
       const mode = modes ? entry.mode : undefined;
       if (entry.link) {
