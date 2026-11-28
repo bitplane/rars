@@ -4927,33 +4927,17 @@ fn with_volume_sources<T: Send>(
     }
 }
 
-/// Callers need the failing volume and member as values, and the core keeps them only in wrappers.
+/// The failing volume and member, which callers read as values, when `is_cause` accepts the root cause.
 fn set_fault(
     error: &rars_rs::Error,
     is_cause: impl Fn(&rars_rs::Error) -> bool,
 ) -> Option<SetFault> {
-    let mut fault = SetFault::default();
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(error) = current {
-        current = error.source();
-        // Wrapped errors expose their source as a `Box<Error>`.
-        let Some(error) = error.downcast_ref::<rars_rs::Error>().or_else(|| {
-            error
-                .downcast_ref::<Box<rars_rs::Error>>()
-                .map(|boxed| &**boxed)
-        }) else {
-            continue;
-        };
-        match error {
-            rars_rs::Error::InVolume { index, .. } => fault.volume_index = Some(*index),
-            rars_rs::Error::AtEntry { name, .. } if fault.member.is_none() => {
-                fault.member = Some(String::from_utf8_lossy(name).into_owned());
-            }
-            error if is_cause(error) => return Some(fault),
-            _ => {}
-        }
-    }
-    None
+    is_cause(error.root_cause()).then(|| SetFault {
+        volume_index: error.volume_index(),
+        member: error
+            .entry_context()
+            .map(|(name, _)| String::from_utf8_lossy(name).into_owned()),
+    })
 }
 
 #[derive(Default)]

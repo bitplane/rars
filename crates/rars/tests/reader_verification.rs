@@ -48,15 +48,6 @@ fn late_filtered() -> (Vec<u8>, Vec<u8>) {
     (encoded(data.clone(), policy), data)
 }
 
-fn cause(error: &Error) -> &Error {
-    match error {
-        Error::AtEntry { source, .. }
-        | Error::AtArchiveOffset { source, .. }
-        | Error::InVolume { source, .. } => cause(source),
-        error => error,
-    }
-}
-
 #[test]
 fn verification_avoids_a_second_output_buffer_and_preserves_decode_routing() {
     let data = b"abc"
@@ -147,11 +138,10 @@ fn filtered_verification_charges_total_output_once_and_preserves_explicit_routin
     assert_eq!(seen, [b"payload".to_vec()]);
     assert_eq!(archive.read_member_at(0, None).unwrap().unwrap(), data);
     assert!(matches!(
-        cause(
-            &archive
-                .test_with_options(exact.with_max_total_output_bytes(data.len() as u64 - 1))
-                .unwrap_err()
-        ),
+        archive
+            .test_with_options(exact.with_max_total_output_bytes(data.len() as u64 - 1))
+            .unwrap_err()
+            .root_cause(),
         Error::TotalOutputLimitExceeded { .. }
     ));
     archive
@@ -230,7 +220,7 @@ fn admission_precedes_probe_and_source_errors_are_never_retried() {
         .test_with_options(ArchiveReadOptions::new().with_max_member_output_bytes(1))
         .unwrap_err();
     assert!(matches!(
-        cause(&error),
+        error.root_cause(),
         Error::MemberOutputLimitExceeded { .. }
     ));
     assert_eq!(attempts.load(Ordering::Relaxed), 0);
@@ -253,7 +243,7 @@ fn admission_precedes_probe_and_source_errors_are_never_retried() {
             Ok(())
         })
         .unwrap_err();
-    assert!(matches!(cause(&error), Error::Crc32Mismatch { .. }));
+    assert!(matches!(error.root_cause(), Error::Crc32Mismatch { .. }));
     assert_eq!(
         seen, 0,
         "failed parallel verification publishes no metadata"
@@ -301,7 +291,7 @@ fn filtered_member_above_the_default_buffer_limit_streams_once() {
     let error = archive
         .test_with_options(ArchiveReadOptions::new().with_strict_member_sizes(true))
         .unwrap_err();
-    assert!(matches!(cause(&error), Error::MemberEndedEarly { .. }));
+    assert!(matches!(error.root_cause(), Error::MemberEndedEarly { .. }));
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
 }
 
@@ -333,7 +323,7 @@ fn filtered_encrypted_verification_detects_corruption() {
         }
     }
     assert!(matches!(
-        cause(&archive.test_with_options(exact).unwrap_err()),
+        archive.test_with_options(exact).unwrap_err().root_cause(),
         Error::Crc32Mismatch { .. }
     ));
 }
@@ -431,7 +421,7 @@ fn legacy_callbacks_and_volume_api_preserve_order_and_output_limits() {
             })
             .unwrap_err();
         assert!(matches!(
-            cause(&error),
+            error.root_cause(),
             Error::TotalOutputLimitExceeded { .. }
         ));
         assert_eq!(seen, [b"first".to_vec(), b"dir".to_vec()]);
@@ -618,10 +608,10 @@ fn split_callbacks_preserve_cancellation_errors_and_incomplete_volume_detection(
         Error::InvalidArgument("callback refused")
     );
     let error = test_volumes_with_options(&volumes[..2], ArchiveReadOptions::new()).unwrap_err();
-    assert!(matches!(cause(&error), Error::MissingVolume));
+    assert!(matches!(error.root_cause(), Error::MissingVolume));
     let error = test_volumes_with_options(&volumes[1..], ArchiveReadOptions::new()).unwrap_err();
     assert!(matches!(
-        cause(&error),
+        error.root_cause(),
         Error::InvalidHeader("RAR 5 split entry is missing its first part")
     ));
 }

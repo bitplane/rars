@@ -157,13 +157,7 @@ impl Drop for ExtractionStaging {
 
 /// The archive name of the entry an extraction error is attributed to.
 pub fn failed_entry_name(error: &Error) -> Option<&[u8]> {
-    match error {
-        Error::AtEntry { name, .. } => Some(name),
-        Error::AtArchiveOffset { source, .. } | Error::InVolume { source, .. } => {
-            failed_entry_name(source)
-        }
-        _ => None,
-    }
+    error.entry_context().map(|(name, _)| name)
 }
 
 /// Names the member whose destination was refused, so every front end reports it alike.
