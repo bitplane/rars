@@ -2830,13 +2830,17 @@ fn extract_restores_directory_mtime_after_child_files() {
     // on the local zone, which `TZ` can't pin on Windows. Ask the library what
     // instant each entry names here, the same conversion extraction uses.
     let reader = rars::ArchiveReader::read_path(&archive).unwrap();
-    let expected: Vec<u64> = reader
+    let member_times: Vec<(String, u64)> = reader
         .members()
         .map(|member| {
-            u64::try_from(member.meta.modification_time().unwrap().unix_seconds()).unwrap()
+            let seconds = member.meta.modification_time().unwrap().unix_seconds();
+            (
+                String::from_utf8(member.meta.name.clone()).unwrap(),
+                u64::try_from(seconds).unwrap(),
+            )
         })
         .collect();
-    assert_eq!(expected.len(), 2);
+    assert_eq!(member_times.len(), 2);
 
     let extract = rars()
         .arg("x")
@@ -2850,9 +2854,9 @@ fn extract_restores_directory_mtime_after_child_files() {
         b"child data\n"
     );
 
-    for (path, expected) in ["subdir", "subdir/child.txt"].into_iter().zip(expected) {
+    for (path, expected) in member_times {
         assert_eq!(
-            fs::metadata(out_dir.join(path))
+            fs::metadata(out_dir.join(&path))
                 .unwrap()
                 .modified()
                 .unwrap()
