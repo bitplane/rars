@@ -1015,7 +1015,19 @@ impl TreeMatchFinder {
             floor = current;
             let pair = self.slot(current) << 1;
             let mut len = len0.min(len1);
-            if input[current + len] == input[pos + len] {
+            if FAST && len_limit - len >= 8 {
+                // A word compares the first byte and the seven after it
+                // without a branch on whether the first matches.
+                let word = |at: usize| u64::from_le_bytes(input[at..at + 8].try_into().unwrap());
+                let difference = word(current + len) ^ word(pos + len);
+                if difference == 0 {
+                    len += 8;
+                    len +=
+                        super::fast::match_length(input, pos + len, pos - current, len_limit - len);
+                } else {
+                    len += (difference.trailing_zeros() / 8) as usize;
+                }
+            } else if input[current + len] == input[pos + len] {
                 len += 1;
                 if FAST {
                     len +=
@@ -1025,30 +1037,32 @@ impl TreeMatchFinder {
                         len += 1;
                     }
                 }
-                if len > longest {
-                    if let Some(out) = out.as_deref_mut().filter(|_| pos - current <= max_distance)
-                    {
-                        let run = (len as u32, (pos - current) as u32);
-                        if out.len() - first == Self::MAX_RUNS {
-                            // Full: the shortest run gives way, and the
-                            // lengths it covered fall to the next one's
-                            // distance.
-                            out[first..].rotate_left(1);
-                            *out.last_mut().expect("a full list holds runs") = run;
-                        } else {
-                            out.push(run)?;
-                        }
+            }
+            // A node that matches no further than the bound it was entered
+            // with cannot beat `longest`, which every node above it has
+            // raised to its own length.
+            if len > longest {
+                if let Some(out) = out.as_deref_mut().filter(|_| pos - current <= max_distance) {
+                    let run = (len as u32, (pos - current) as u32);
+                    if out.len() - first == Self::MAX_RUNS {
+                        // Full: the shortest run gives way, and the
+                        // lengths it covered fall to the next one's
+                        // distance.
+                        out[first..].rotate_left(1);
+                        *out.last_mut().expect("a full list holds runs") = run;
+                    } else {
+                        out.push(run)?;
                     }
-                    longest = len;
-                    if len == len_limit {
-                        // The node's whole comparable prefix is the new
-                        // position's prefix, so the new position adopts its
-                        // children and the node drops out as the farther of
-                        // two interchangeable candidates.
-                        son.hang(owner1, ptr1, son.child(pos, current, pair));
-                        son.hang(owner0, ptr0, son.child(pos, current, pair + 1));
-                        return Ok(());
-                    }
+                }
+                longest = len;
+                if len == len_limit {
+                    // The node's whole comparable prefix is the new
+                    // position's prefix, so the new position adopts its
+                    // children and the node drops out as the farther of
+                    // two interchangeable candidates.
+                    son.hang(owner1, ptr1, son.child(pos, current, pair));
+                    son.hang(owner0, ptr0, son.child(pos, current, pair + 1));
+                    return Ok(());
                 }
             }
             if input[current + len] < input[pos + len] {
