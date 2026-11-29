@@ -110,7 +110,7 @@ def test_an_invalid_overwrite_value_raises(tmp_path, value, error):
         (b"../evil.txt", "evil.txt"),
         (b"a/../../evil.txt", "evil.txt"),
         (b"/etc/evil", "evil"),
-        (b"C:\\evil", None if os.name == "nt" else "C:_evil"),
+        (b"C:\\evil", "C__evil" if os.name == "nt" else "C:_evil"),
         (b"..", None),
     ],
 )

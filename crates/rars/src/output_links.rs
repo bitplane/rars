@@ -582,7 +582,12 @@ pub fn link_target_in(
         // Hard links and copies name an earlier member, so they follow member-name rules.
         ExtractedLink::HardLink { target } | ExtractedLink::FileCopy { target } => {
             let target = native_target(target, family, unix_host);
-            match crate::filename::output_relative_path(&target, false, false, cfg!(windows)) {
+            match crate::filename::output_relative_path(
+                &target,
+                false,
+                false,
+                crate::filename::NameRules::host(),
+            ) {
                 Ok(Some(path)) => Ok(Some(path)),
                 _ => Err(Error::InvalidHeader("unsafe archive redirection target")),
             }
