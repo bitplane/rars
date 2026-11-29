@@ -93,7 +93,7 @@ fn target_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
         let dir = PathBuf::from(dir);
         if dir.is_absolute() {
-            return dir.canonicalize().unwrap_or(dir);
+            return resolve_absolute_target_dir(dir);
         }
     }
     // Cargo resolves relative target directories before changing to each
@@ -141,6 +141,15 @@ pub fn supports_raw_byte_names(root: &Path) -> bool {
     }
 }
 
+// Not `canonicalize` on Windows: its `\\?\` prefix would not match the plain paths tests get back from the OS.
+fn resolve_absolute_target_dir(dir: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        std::path::absolute(&dir).unwrap_or(dir)
+    } else {
+        dir.canonicalize().unwrap_or(dir)
+    }
+}
+
 fn executable_target_dir(executable: &Path) -> Option<PathBuf> {
     if !executable.is_absolute() {
         return None;
@@ -173,5 +182,14 @@ mod target_directory_tests {
             None
         );
         assert_eq!(executable_target_dir(&base.join("relocated-tests")), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn absolute_target_dirs_carry_no_verbatim_prefix() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("..");
+        let resolved = resolve_absolute_target_dir(dir);
+        assert!(!resolved.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(resolved, Path::new(env!("CARGO_MANIFEST_DIR")));
     }
 }
