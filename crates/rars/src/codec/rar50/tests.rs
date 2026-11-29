@@ -3640,7 +3640,7 @@ fn optimal_long_match_commitment_prunes_shorter_candidate_endpoints() {
     let history = 2;
     let span = NICE_MATCH_LENGTH + 8;
     let combined = vec![0; history + span];
-    let mut price = vec![u32::MAX; span + 1];
+    let mut price = vec![UNREACHED; span + 1];
     let mut arrive_length = vec![0; span + 1];
     let mut arrive_distance = vec![0; span + 1];
     let mut arrive_reps = vec![[0; 4]; span + 1];
@@ -3671,8 +3671,8 @@ fn optimal_long_match_commitment_prunes_shorter_candidate_endpoints() {
         &mut reaches,
     );
 
-    assert_eq!(price[4], u32::MAX);
-    assert_ne!(price[NICE_MATCH_LENGTH], u32::MAX);
+    assert_eq!(price[4], UNREACHED);
+    assert_ne!(price[NICE_MATCH_LENGTH], UNREACHED);
     assert_eq!(arrive_length[NICE_MATCH_LENGTH], NICE_MATCH_LENGTH as u32);
     assert_eq!(arrive_distance[NICE_MATCH_LENGTH], 2);
 }

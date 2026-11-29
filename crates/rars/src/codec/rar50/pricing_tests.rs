@@ -33,11 +33,11 @@ fn prepared_run_prices_preserve_every_length_and_distance_boundary() {
             },
         };
         for prices in [None, Some(&actual)] {
-            let prepared = OptimalMatchPrices::new(prices);
             for distance_size in [DISTANCE_TABLE_SIZE_50, DISTANCE_TABLE_SIZE_70] {
+                let prepared = OptimalMatchPrices::new(prices, distance_size);
                 for state in states {
                     for distance in distances {
-                        let run = prepared.run(&state, distance, distance_size, prices).ok();
+                        let run = prepared.run(&state, distance);
                         for length in 1..=MAX_ENCODER_MATCH_LENGTH {
                             let expected = match prices {
                                 Some(prices) => {
@@ -48,7 +48,7 @@ fn prepared_run_prices_preserve_every_length_and_distance_boundary() {
                                 }
                             }
                             .ok()
-                            .map(|cost| cost as u32);
+                            .map(|cost| cost as i32);
                             assert_eq!(
                                 run.as_ref().and_then(|run| run.cost(length)),
                                 expected,
@@ -66,20 +66,20 @@ fn prepared_run_prices_preserve_every_length_and_distance_boundary() {
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn prepared_run_prices_refuse_unencodable_fresh_distances() {
-    let prepared = OptimalMatchPrices::new(None);
     let state = EncoderMatchState::default();
     for (distance, size) in [
         (1usize << 40, DISTANCE_TABLE_SIZE_50),
         ((1usize << 40) + 1, DISTANCE_TABLE_SIZE_70),
     ] {
-        assert!(prepared.run(&state, distance, size, None).is_err());
+        let prepared = OptimalMatchPrices::new(None, size);
+        assert!(prepared.run(&state, distance).is_none());
         assert!(estimated_match_cost(&state, 5, distance, size).is_err());
     }
 }
 
 #[derive(Debug, PartialEq)]
 struct Paths {
-    price: Vec<u32>,
+    price: Vec<i32>,
     length: Vec<u32>,
     distance: Vec<u32>,
     reps: Vec<[u32; 4]>,
@@ -88,7 +88,7 @@ struct Paths {
 
 impl Paths {
     fn new(span: usize) -> Self {
-        let mut price = vec![u32::MAX; span + 1];
+        let mut price = vec![UNREACHED; span + 1];
         price[0] = 0;
         Self {
             price,
@@ -99,7 +99,7 @@ impl Paths {
         }
     }
 
-    fn paths(&self) -> (&[u32], &[u32], &[u32]) {
+    fn paths(&self) -> (&[i32], &[u32], &[u32]) {
         (&self.price, &self.length, &self.distance)
     }
 
@@ -373,12 +373,12 @@ fn reference_price_optimal_paths(
         }
         // Every priced position extends a literal path to its successor;
         // a committed match skips only to an already priced endpoint. Blocks
-        // are at most 1 MiB, so even all 15-bit literals stay below u32::MAX.
+        // are at most 1 MiB, so even all 15-bit literals stay below UNREACHED.
         let here = price[index];
         let literal_cost = prices.map_or(ESTIMATED_LITERAL_COST, |prices| {
-            prices.literal(combined[pos]) as u32
+            prices.literal(combined[pos]) as i32
         });
-        let literal = here.saturating_add(literal_cost);
+        let literal = here + literal_cost;
         if literal < price[index + 1] {
             price[index + 1] = literal;
             arrive_length[index + 1] = 0;
@@ -458,7 +458,7 @@ fn reference_price_optimal_paths(
                     None => estimated_match_cost(&state, reach, distance, distance_size),
                 };
                 if let Ok(cost) = cost {
-                    let reached = here.saturating_add(cost as u32);
+                    let reached = here + cost as i32;
                     let target = index + reach;
                     if reached < price[target] {
                         price[target] = reached;
