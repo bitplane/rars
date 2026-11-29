@@ -79,7 +79,7 @@ impl Seek for Watched {
 fn bytes_in(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
         .unwrap()
-        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .map(|entry| std::fs::metadata(entry.unwrap().path()).unwrap().len())
         .sum()
 }
 
