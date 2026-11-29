@@ -17,6 +17,31 @@ fn failure(message: String) -> Error {
     io::Error::other(message).into()
 }
 
+fn exists(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("volume destination '{}' already exists", path.display()),
+    )
+}
+
+/// Names a staged volume without replacing a file that appeared since the
+/// destinations were checked. A link cannot clobber; a file system without
+/// links falls back to a rename.
+fn publish_without_replacing(staged: &Path, destination: &Path) -> io::Result<()> {
+    match fs::hard_link(staged, destination) {
+        Ok(()) => fs::remove_file(staged).inspect_err(|_| {
+            let _ = fs::remove_file(destination);
+        }),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(exists(destination)),
+        Err(_) => {
+            if fs::symlink_metadata(destination).is_ok() {
+                return Err(exists(destination));
+            }
+            fs::rename(staged, destination)
+        }
+    }
+}
+
 pub(crate) struct VolumeFiles<'a> {
     first: &'a Path,
     naming: VolumeNaming,
@@ -33,29 +58,32 @@ impl<'a> VolumeFiles<'a> {
     }
 
     fn part_path(&self, index: usize, total: usize) -> Result<PathBuf> {
-        volume_name::for_writing(self.first, self.naming, index, total).ok_or_else(|| {
-            failure(
-                match self.naming {
-                    VolumeNaming::Old => "old-style volume names run out after .z99",
-                    VolumeNaming::Part => "RAR 5 volume path needs a file name",
-                }
-                .into(),
-            )
-        })
+        volume_name::for_writing(self.first, self.naming, index, total).ok_or(
+            Error::InvalidArgument(match self.naming {
+                VolumeNaming::Old => "old-style volume names run out after .z99",
+                VolumeNaming::Part => "RAR 5 volume path needs a file name",
+            }),
+        )
     }
 
     /// Moves the staged volumes onto their names, once `result` says the set
-    /// was written, and returns those names in order.
-    pub(crate) fn finish(self, result: Result<()>) -> Result<Vec<PathBuf>> {
-        self.finish_with_rename(result, |source, destination| {
-            fs::rename(source, destination)
-        })
+    /// was written, and returns those names in order. With `replace_existing`
+    /// an existing part is replaced; without it any existing part refuses the
+    /// whole set before one is moved.
+    pub(crate) fn finish(self, result: Result<()>, replace_existing: bool) -> Result<Vec<PathBuf>> {
+        let publish: fn(&Path, &Path) -> io::Result<()> = if replace_existing {
+            |source, destination| fs::rename(source, destination)
+        } else {
+            publish_without_replacing
+        };
+        self.finish_with_publish(result, replace_existing, publish)
     }
 
-    fn finish_with_rename(
+    fn finish_with_publish(
         mut self,
         result: Result<()>,
-        mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+        replace_existing: bool,
+        mut publish: impl FnMut(&Path, &Path) -> io::Result<()>,
     ) -> Result<Vec<PathBuf>> {
         result?;
         let total = self.staged.len();
@@ -65,11 +93,13 @@ impl<'a> VolumeFiles<'a> {
         // Check every destination before moving any existing archive out of the way.
         for path in &paths {
             match fs::symlink_metadata(path) {
+                Ok(_) if !replace_existing => return Err(exists(path).into()),
                 Ok(meta) if meta.is_dir() => {
-                    return Err(failure(format!(
-                        "volume destination '{}' is a directory",
-                        path.display()
-                    )))
+                    return Err(io::Error::new(
+                        io::ErrorKind::IsADirectory,
+                        format!("volume destination '{}' is a directory", path.display()),
+                    )
+                    .into())
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -94,24 +124,29 @@ impl<'a> VolumeFiles<'a> {
         let mut backups = Vec::new();
         let mut published = 0;
         let publication = (|| -> Result<()> {
-            for path in &paths {
-                match fs::symlink_metadata(path) {
-                    Ok(_) => {
-                        let (mut backup, file) = PendingArchive::with_admission(path, |_| Ok(()))?;
-                        drop(file);
-                        let backup_path = backup.path.take().expect("a new backup has a path");
-                        if let Err(error) = fs::rename(path, &backup_path) {
-                            let _ = fs::remove_file(&backup_path);
-                            return Err(error.into());
+            // Without `replace_existing` nothing is moved aside, so a file that
+            // appears after the check is refused rather than replaced.
+            if replace_existing {
+                for path in &paths {
+                    match fs::symlink_metadata(path) {
+                        Ok(_) => {
+                            let (mut backup, file) =
+                                PendingArchive::with_admission(path, |_| Ok(()))?;
+                            drop(file);
+                            let backup_path = backup.path.take().expect("a new backup has a path");
+                            if let Err(error) = fs::rename(path, &backup_path) {
+                                let _ = fs::remove_file(&backup_path);
+                                return Err(error.into());
+                            }
+                            backups.push((path.clone(), backup_path));
                         }
-                        backups.push((path.clone(), backup_path));
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
                 }
             }
             for (index, path) in paths.iter().enumerate() {
-                rename(&staged[index], path)?;
+                publish(&staged[index], path)?;
                 self.staged[index].path = None;
                 published += 1;
             }
@@ -193,7 +228,7 @@ impl VolumeSink for VolumeFiles<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::VolumeFiles;
+    use super::{publish_without_replacing, VolumeFiles};
     use crate::rar50::VolumeSink;
     use crate::volume_name::{for_writing, VolumeNaming};
     use std::fs;
@@ -222,7 +257,7 @@ mod tests {
         for index in 0..2 {
             fs::write(part(&first, index), b"old").unwrap();
         }
-        let paths = stage_two_volumes(&first).finish(Ok(())).unwrap();
+        let paths = stage_two_volumes(&first).finish(Ok(()), true).unwrap();
         for (index, path) in paths.iter().enumerate() {
             assert_eq!(fs::read(path).unwrap(), format!("new {index}").as_bytes());
         }
@@ -239,7 +274,7 @@ mod tests {
             .staged
             .iter()
             .all(|staged| two.staged.iter().all(|other| other.path != staged.path)));
-        assert!(one.finish(Err(crate::Error::Cancelled)).is_err());
+        assert!(one.finish(Err(crate::Error::Cancelled), true).is_err());
         drop(two);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
@@ -250,11 +285,58 @@ mod tests {
         let first = root.join("archive.rar");
         fs::write(part(&first, 0), b"old").unwrap();
         fs::create_dir(part(&first, 1)).unwrap();
-        let error = stage_two_volumes(&first).finish(Ok(())).unwrap_err();
+        let error = stage_two_volumes(&first).finish(Ok(()), true).unwrap_err();
+        assert_eq!(io_kind(&error), Some(std::io::ErrorKind::IsADirectory));
         assert!(error.to_string().contains("is a directory"), "{error}");
         assert_eq!(fs::read(part(&first, 0)).unwrap(), b"old");
         assert!(part(&first, 1).is_dir());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    fn io_kind(error: &crate::Error) -> Option<std::io::ErrorKind> {
+        match error.root_cause() {
+            crate::Error::Io(error) => Some(error.kind),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn without_replacement_an_existing_part_refuses_the_set_untouched() {
+        let root = crate::scratch::case("volume-files-refuse");
+        let first = root.join("archive.rar");
+        fs::write(part(&first, 1), b"old").unwrap();
+        let error = stage_two_volumes(&first).finish(Ok(()), false).unwrap_err();
+        assert_eq!(io_kind(&error), Some(std::io::ErrorKind::AlreadyExists));
+        let named = part(&first, 1).display().to_string();
+        assert!(error.to_string().contains(&named), "{error}");
+        assert_eq!(fs::read(part(&first, 1)).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        fs::remove_file(part(&first, 1)).unwrap();
+        let paths = stage_two_volumes(&first).finish(Ok(()), false).unwrap();
+        for (index, path) in paths.iter().enumerate() {
+            assert_eq!(fs::read(path).unwrap(), format!("new {index}").as_bytes());
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn without_replacement_a_part_that_appears_late_is_refused_and_rolled_back() {
+        let root = crate::scratch::case("volume-files-refuse-race");
+        let first = root.join("archive.rar");
+        let paths = [part(&first, 0), part(&first, 1)];
+        let error = stage_two_volumes(&first)
+            .finish_with_publish(Ok(()), false, |source, destination| {
+                if destination == paths[1] {
+                    fs::write(destination, b"raced")?;
+                }
+                publish_without_replacing(source, destination)
+            })
+            .unwrap_err();
+        assert_eq!(io_kind(&error), Some(std::io::ErrorKind::AlreadyExists));
+        assert!(!paths[0].exists());
+        assert_eq!(fs::read(&paths[1]).unwrap(), b"raced");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     }
 
     #[test]
@@ -267,13 +349,16 @@ mod tests {
             if second_exists {
                 fs::write(&paths[1], b"old 1").unwrap();
             }
-            let result =
-                stage_two_volumes(&first).finish_with_rename(Ok(()), |source, destination| {
+            let result = stage_two_volumes(&first).finish_with_publish(
+                Ok(()),
+                true,
+                |source, destination| {
                     if destination == paths[1] {
                         return Err(std::io::Error::other("injected publication failure"));
                     }
                     fs::rename(source, destination)
-                });
+                },
+            );
             assert!(result.is_err());
             assert_eq!(fs::read(&paths[0]).unwrap(), b"old 0");
             if second_exists {
@@ -295,7 +380,7 @@ mod tests {
         let paths = [part(&first, 0), part(&first, 1)];
         fs::write(&paths[0], b"old archive").unwrap();
         let error = stage_two_volumes(&first)
-            .finish_with_rename(Ok(()), |source, destination| {
+            .finish_with_publish(Ok(()), true, |source, destination| {
                 if destination == paths[1] {
                     // Simulate an external change that prevents rollback too.
                     fs::remove_file(&paths[0])?;
@@ -325,7 +410,7 @@ mod tests {
         let retained = root.join("retained-original");
         let mut blocked_backup = None;
         let error = stage_two_volumes(&first)
-            .finish_with_rename(Ok(()), |source, destination| {
+            .finish_with_publish(Ok(()), true, |source, destination| {
                 if blocked_backup.is_none() {
                     let backup = fs::read_dir(&root)?
                         .map(|entry| entry.unwrap().path())
@@ -358,7 +443,7 @@ mod tests {
         std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
         let mut sink = stage_two_volumes(&first);
         sink.first = &blocked;
-        assert!(sink.finish(Ok(())).is_err());
+        assert!(sink.finish(Ok(()), true).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         assert!(fs::symlink_metadata(root.join("loop"))
             .unwrap()
@@ -371,7 +456,10 @@ mod tests {
         let first = root.join("archive.rar");
         let mut old = VolumeFiles::new(&first, VolumeNaming::Old);
         let error = old.expect_volumes(902).unwrap_err();
-        assert!(error.to_string().contains("run out after .z99"), "{error}");
+        assert!(
+            matches!(error, crate::Error::InvalidArgument(message) if message.contains("run out after .z99")),
+            "{error}"
+        );
         assert!(old.start_volume(901).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }

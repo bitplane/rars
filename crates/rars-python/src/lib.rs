@@ -2926,180 +2926,8 @@ fn member_infos(
 #[derive(Debug, Clone)]
 struct RarBuilder {
     inner: rars_rs::Builder,
-    format: rars_rs::ArchiveVersion,
     rewrite: Option<RewriteInput>,
     resources: rars_rs::WriterResources,
-}
-
-/// Writes each volume of a set to a file beside it as the volume fills, then
-/// names the parts once the count is known, since that decides how they are
-/// numbered. Only the volume being written is open; nothing is held.
-struct PythonVolumeSink<'a> {
-    first_path: &'a Path,
-    volume_naming: rars_rs::volume_name::VolumeNaming,
-    /// Staged volumes not yet published, in order.
-    temporaries: Vec<PathBuf>,
-    /// A part name that cannot exist, raised as Python sees it rather than as I/O.
-    naming: Option<PyErr>,
-}
-
-impl<'a> PythonVolumeSink<'a> {
-    fn new(first_path: &'a Path, volume_naming: rars_rs::volume_name::VolumeNaming) -> Self {
-        Self {
-            first_path,
-            volume_naming,
-            temporaries: Vec::new(),
-            naming: None,
-        }
-    }
-
-    fn part_path(&self, index: usize, total: usize) -> PyResult<PathBuf> {
-        use rars_rs::volume_name::{for_writing, VolumeNaming};
-        for_writing(self.first_path, self.volume_naming, index, total).ok_or_else(|| {
-            PyValueError::new_err(match self.volume_naming {
-                VolumeNaming::Old => "old-style volume names run out after .z99",
-                VolumeNaming::Part => "RAR 5 volume path needs a file name",
-            })
-        })
-    }
-
-    fn check_name(&mut self, index: usize, total: usize) -> rars_rs::Result<()> {
-        self.part_path(index, total).map(drop).map_err(|error| {
-            let message = error.to_string();
-            self.naming = Some(error);
-            io::Error::other(message).into()
-        })
-    }
-
-    /// Moves the staged volumes to their names. Every name is checked before
-    /// any is used, so a refusal leaves existing files as they were.
-    fn publish(
-        mut self,
-        overwrite: bool,
-        cancellation: Option<&CancellationToken>,
-    ) -> PyResult<Vec<PathBuf>> {
-        let total = self.temporaries.len();
-        let paths = (0..total)
-            .map(|index| self.part_path(index, total))
-            .collect::<PyResult<Vec<_>>>()?;
-        for path in &paths {
-            refuse_existing(path, overwrite)?;
-            if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
-                return Err(PyIsADirectoryError::new_err(format!(
-                    "{} is a directory",
-                    path.display()
-                )));
-            }
-        }
-        let staged = std::mem::take(&mut self.temporaries);
-        let mut remaining = staged.iter();
-        for (temporary, path) in remaining.by_ref().zip(&paths) {
-            if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                self.temporaries = std::iter::once(temporary.clone())
-                    .chain(remaining.cloned())
-                    .collect();
-                return Err(map_error(rars_rs::Error::Cancelled));
-            }
-            if let Err(error) = publish_volume(temporary, path, overwrite) {
-                self.temporaries = std::iter::once(temporary.clone())
-                    .chain(remaining.cloned())
-                    .collect();
-                return Err(match error.kind() {
-                    io::ErrorKind::AlreadyExists => exists_error(path),
-                    _ => map_io_error(error),
-                });
-            }
-        }
-        Ok(paths)
-    }
-}
-
-/// Names a staged volume, synced first if it replaces an existing file. Without
-/// `overwrite` a link cannot replace a file that appeared since the names were
-/// checked; a file system without links renames.
-fn publish_volume(temporary: &Path, path: &Path, overwrite: bool) -> io::Result<()> {
-    rars_rs::publish::sync_staged_if_replacing(temporary, path)?;
-    if overwrite {
-        return fs::rename(temporary, path);
-    }
-    match fs::hard_link(temporary, path) {
-        Ok(()) => fs::remove_file(temporary),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
-        Err(_) => {
-            if fs::symlink_metadata(path).is_ok() {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            fs::rename(temporary, path)
-        }
-    }
-}
-
-impl Drop for PythonVolumeSink<'_> {
-    fn drop(&mut self) {
-        for temporary in &self.temporaries {
-            let _ = fs::remove_file(temporary);
-        }
-    }
-}
-
-impl rars_rs::rar50::VolumeSink for PythonVolumeSink<'_> {
-    fn expect_volumes(&mut self, total: u64) -> rars_rs::Result<()> {
-        // Names only get harder to form as the index grows.
-        let total = usize::try_from(total).unwrap_or(usize::MAX);
-        for index in [0, total.saturating_sub(1)] {
-            self.check_name(index, total)?;
-        }
-        Ok(())
-    }
-
-    fn start_volume(
-        &mut self,
-        index: u64,
-    ) -> rars_rs::Result<Box<dyn rars_rs::rar50::VolumeOutput>> {
-        Ok(Box::new(self.stage_volume(index)?))
-    }
-
-    fn start_readable_volume(
-        &mut self,
-        index: u64,
-    ) -> rars_rs::Result<Option<Box<dyn rars_rs::rar50::ReadableVolumeOutput>>> {
-        Ok(Some(Box::new(self.stage_volume(index)?)))
-    }
-}
-
-impl PythonVolumeSink<'_> {
-    fn stage_volume(&mut self, index: u64) -> rars_rs::Result<fs::File> {
-        // Refuse a name that cannot exist before writing a volume that would need it.
-        let part = usize::try_from(index).unwrap_or(usize::MAX);
-        self.check_name(part, part.saturating_add(1))?;
-        let file_name = self
-            .first_path
-            .file_name()
-            .ok_or_else(|| io::Error::other("volume path needs a file name"))?;
-        for sequence in 0..128u8 {
-            let mut name = std::ffi::OsString::from(".");
-            name.push(file_name);
-            name.push(format!(
-                ".rars-volume-{}-{index:06}-{sequence:02x}",
-                std::process::id()
-            ));
-            let temporary = self.first_path.with_file_name(name);
-            match fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-            {
-                Ok(file) => {
-                    self.temporaries.push(temporary);
-                    return Ok(file);
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err(io::Error::other("could not allocate a unique temporary volume file").into())
-    }
 }
 
 /// Original identity follows edits; verified payload sources belong to one write.
@@ -3308,7 +3136,6 @@ impl RarBuilder {
                 .comment(comment)
                 .recovery_percent(recovery_percent)
                 .volume_size(volume_size),
-            format,
             rewrite: None,
             resources: resources.map_or_else(rars_rs::WriterResources::default, |resources| {
                 resources.core()
@@ -3421,7 +3248,6 @@ impl RarBuilder {
             })
             .map_err(map_builder_error)?;
         Ok(Self {
-            format: inner.format(),
             inner,
             resources: rars_rs::WriterResources::default(),
             rewrite: Some(RewriteInput {
@@ -3660,31 +3486,24 @@ impl RarBuilder {
         progress: Option<&Bound<'_, PyAny>>,
         cancellation: Option<&CancellationToken>,
     ) -> PyResult<Vec<PathBuf>> {
-        let naming = rars_rs::volume_name::VolumeNaming::of(self.format);
-        // Volumes stream to files beside the set, so none is held in memory
-        // and the budget only charges the coding, as for one archive.
-        let (sink, result) = self.detached(
+        let directory = output_directory(&first_path);
+        // Spools go beside the set, as a single archive's do.
+        let resources = self.resources.clone().with_temp_dir(directory);
+        let result = self.detached(
             py,
             progress,
             cancellation,
-            output_directory(&first_path),
+            directory,
             |builder, progress| {
-                // Spools go beside the set, as a single archive's do.
-                let resources = self
-                    .resources
-                    .clone()
-                    .with_temp_dir(output_directory(&first_path));
-                let mut sink = PythonVolumeSink::new(&first_path, naming);
-                let result = builder.write_volumes_to(&mut sink, &resources, progress);
-                Ok((sink, result))
+                Ok(builder.write_volumes_to_path(&first_path, overwrite, &resources, progress))
             },
         )?;
-        py.detach(|| {
-            let mut sink = sink;
-            if let Err(error) = result {
-                return Err(sink.naming.take().unwrap_or_else(|| map_error(error)));
+        result.map_err(|error| {
+            if io_errno(&error) == Some(libc::EEXIST) {
+                map_error_with(error, "; pass overwrite=True to replace it")
+            } else {
+                map_error(error)
             }
-            sink.publish(overwrite, cancellation)
         })
     }
 
@@ -5221,6 +5040,7 @@ fn io_errno(error: &rars_rs::Error) -> Option<i32> {
             io::ErrorKind::AlreadyExists => Some(libc::EEXIST),
             io::ErrorKind::NotFound => Some(libc::ENOENT),
             io::ErrorKind::PermissionDenied => Some(libc::EACCES),
+            io::ErrorKind::IsADirectory => Some(libc::EISDIR),
             _ => None,
         })
 }

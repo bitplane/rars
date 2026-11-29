@@ -1631,7 +1631,8 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         if to_stdout {
             return Err("volume sets cannot be written to stdout".into());
         }
-        let paths = builder.write_volumes_to_path(&archive_path, &resources, Some(&progress))?;
+        let paths =
+            builder.write_volumes_to_path(&archive_path, true, &resources, Some(&progress))?;
         progress.finish("Volumes written");
         print_created_volumes(&paths);
         return Ok(());
