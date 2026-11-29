@@ -198,13 +198,18 @@ fn limit_failure_preserves_existing_files_and_cleans_staging() {
     assert_eq!(fs::read_dir(destination).unwrap().count(), 1);
 }
 
+fn folds_case(root: &Path) -> bool {
+    let probe = root.join("CaseProbe");
+    fs::write(&probe, []).unwrap();
+    let folds = root.join("caseprobe").exists();
+    fs::remove_file(probe).unwrap();
+    folds
+}
+
 #[test]
 fn case_aliases_are_refused_on_insensitive_filesystems_and_kept_on_sensitive_ones() {
     let root = scratch::case("extraction-case-collision");
-    let probe = root.join("CaseProbe");
-    fs::write(&probe, []).unwrap();
-    let insensitive = root.join("caseprobe").exists();
-    fs::remove_file(probe).unwrap();
+    let insensitive = folds_case(&root);
     let archive = root.join("archive.rar");
     write_archive(
         &archive,
@@ -635,6 +640,52 @@ fn a_file_landing_on_an_earlier_members_directory_is_refused_alike() {
             "{overwrite}: {}",
             run.2
         );
+    }
+}
+
+#[test]
+fn a_case_alias_is_refused_alike_under_overwrite_never() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let root = scratch::case("extraction-case-alias-never");
+        let folds = folds_case(&root);
+        let archive = root.join("archive.rar");
+        write_archive(
+            &archive,
+            version,
+            &[
+                (b"x.txt", b"first"),
+                (b"y.txt", b"middle"),
+                (b"X.TXT", b"second"),
+            ],
+        );
+        for args in [
+            &["--overwrite=never"][..],
+            &["--overwrite=never", "--in-place"],
+        ] {
+            let run = extract_at_thread_counts(&archive, &root, args, |out| {
+                let _ = fs::remove_dir_all(out);
+            });
+            let mut expected = vec![
+                ("x.txt".to_string(), b"first".to_vec()),
+                ("y.txt".to_string(), b"middle".to_vec()),
+            ];
+            if folds {
+                assert_ne!(run.0, Some(0), "{version:?} {args:?}: {}", run.2);
+                // In place the earlier member's file is refused as any existing file is.
+                assert!(
+                    args.contains(&"--in-place")
+                        || run
+                            .2
+                            .contains("multiple archive entries map to the same output path"),
+                    "{version:?} {args:?}: {}",
+                    run.2
+                );
+            } else {
+                assert_eq!(run.0, Some(0), "{version:?} {args:?}: {}", run.2);
+                expected.insert(0, ("X.TXT".to_string(), b"second".to_vec()));
+            }
+            assert_eq!(run.3, expected, "{version:?} {args:?}: {}", run.2);
+        }
     }
 }
 
