@@ -392,7 +392,7 @@ impl Archive {
                 let blake2sp = archive.files().any(|file| file.hash.is_some());
                 crate::Builder::new(version)
                     .compression_level(Some(3))
-                    .rar50_dictionary_size(rar7_dictionary_size)
+                    .dictionary_size(rar7_dictionary_size)
                     .solid(archive.main.is_solid())
                     .blake2sp(blake2sp)
                     .password(password.clone())

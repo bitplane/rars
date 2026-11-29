@@ -148,6 +148,8 @@ pub use file_times::{FileTimes, Timestamp};
 mod tzif;
 pub mod version;
 mod volume_extract;
+#[cfg(feature = "write")]
+mod volume_files;
 pub mod volume_name;
 #[cfg(feature = "write")]
 mod volume_sink;

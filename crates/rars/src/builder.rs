@@ -260,7 +260,10 @@ pub struct Builder {
     archive_metadata: Option<rar50::ArchiveMetadataRecord>,
     legacy_archive_comment_metadata: Option<(u32, u8)>,
     legacy_unpack_version: Option<u8>,
-    rar50_dictionary_size: Option<u64>,
+    dictionary_size: Option<u64>,
+    filter_policy: Option<crate::FilterPolicy>,
+    compression_method: Option<rar15_40::Rar29Method>,
+    archive_name: Option<Vec<u8>>,
     volume_size: Option<usize>,
     entries: Vec<BuilderEntry>,
     next_entry_id: usize,
@@ -286,7 +289,10 @@ impl Builder {
             archive_metadata: None,
             legacy_archive_comment_metadata: None,
             legacy_unpack_version: None,
-            rar50_dictionary_size: None,
+            dictionary_size: None,
+            filter_policy: None,
+            compression_method: None,
+            archive_name: None,
             volume_size: None,
             entries: Vec::new(),
             next_entry_id: 0,
@@ -354,8 +360,58 @@ impl Builder {
         self
     }
 
-    pub(crate) fn rar50_dictionary_size(mut self, size: Option<u64>) -> Self {
-        self.rar50_dictionary_size = size;
+    /// Dictionary size in bytes, for the formats that let a writer choose
+    /// one: RAR 1.5 to 4.x and RAR 5 and later. `None` leaves the writer's
+    /// default, which follows the compression level. RAR 1.3 has a fixed
+    /// window, so writing it with a size set is refused, and so is a size the
+    /// format cannot encode.
+    pub fn dictionary_size(mut self, size: Option<u64>) -> Self {
+        self.dictionary_size = size;
+        self
+    }
+
+    /// How members are filtered before they are compressed. `None` leaves
+    /// the choice to the writer: RAR 5 and later look for a filter, and the
+    /// RAR 2.9 family decides member by member.
+    ///
+    /// [`FilterPolicy::None`](crate::FilterPolicy::None) turns the search
+    /// off, and on a format with no filters asks for what happens anyway.
+    /// [`Auto`](crate::FilterPolicy::Auto) or an explicit filter on a format
+    /// or volume set that cannot carry one is refused when writing. Stored
+    /// members are never filtered. In the RAR 2.9 family an explicit filter
+    /// codes with LZ unless [`compression_method`](Self::compression_method)
+    /// says otherwise, since PPMd cannot carry a filter.
+    pub fn filter_policy(mut self, policy: Option<crate::FilterPolicy>) -> Self {
+        self.filter_policy = policy;
+        self
+    }
+
+    /// The compression engine for RAR 2.9 to 4.x members: LZ, PPMd, or
+    /// [`Auto`](rar15_40::Rar29Method::Auto) to try PPMd on text. `None` is
+    /// `Auto`, or LZ under an explicit [`filter_policy`](Self::filter_policy).
+    /// Asking for LZ or PPMd from any other format, or across a volume set,
+    /// is refused when writing.
+    pub fn compression_method(mut self, method: Option<rar15_40::Rar29Method>) -> Self {
+        self.compression_method = method;
+        self
+    }
+
+    /// Write a quick-open record, a copy of the headers at the end of the
+    /// archive that lets a reader list it without walking every member, as
+    /// rar's `-qo` does. RAR 5 and later, single archives only; it cannot be
+    /// combined with header encryption.
+    pub fn quick_open(mut self, quick_open: bool) -> Self {
+        self.quick_open = quick_open;
+        self
+    }
+
+    /// Record `name` as the archive's original name, with the time it is
+    /// written as its creation time, as rar's `-ams` does. RAR 5 and later,
+    /// single archives only. It replaces nothing set by
+    /// [`archive_metadata`](Self::archive_metadata); asking for both is
+    /// refused when writing.
+    pub fn archive_name(mut self, name: Option<Vec<u8>>) -> Self {
+        self.archive_name = name;
         self
     }
 
@@ -512,9 +568,9 @@ impl Builder {
                 "RAR1.x directory output requires DOS attributes",
             ));
         }
-        if self.format.family() != ArchiveFamily::Rar50Plus && self.volume_size.is_some() {
+        if self.format.family() == ArchiveFamily::Rar13 && self.volume_size.is_some() {
             return Err(Error::InvalidArgument(
-                "explicit directories require RAR5/7 or single-archive RAR1.3–4.x output",
+                "explicit directories require RAR 1.5 or later, or single-archive RAR 1.3 output",
             ));
         }
         let times = self.stored_mtime(mtime)?;
@@ -1076,10 +1132,11 @@ impl Builder {
     }
 
     fn index_by_id(&self, id: usize) -> Result<usize> {
+        // Members keep the order they were queued in, and IDs are handed out
+        // in that order, so the queue is sorted by ID.
         self.entries
-            .iter()
-            .position(|entry| entry.id == id)
-            .ok_or(Error::EntryNotFound)
+            .binary_search_by_key(&id, |entry| entry.id)
+            .map_err(|_| Error::EntryNotFound)
     }
 
     /// Drop the uniquely named member. Ambiguous names are rejected.
@@ -1425,9 +1482,36 @@ impl Builder {
         )
     }
 
+    /// Write the volume set to disk, the parts named from `first` as
+    /// [`VolumeNaming::of`](crate::volume_name::VolumeNaming::of) names them
+    /// for this format: `name.part1.rar`, `name.part2.rar`, ... for RAR 5 and
+    /// later, `name.rar`, `name.r00`, ... before that. Returns the parts'
+    /// paths in order.
+    ///
+    /// Each volume is written to a temporary file beside `first`, and the set
+    /// is renamed into place only once every volume is written; a part that
+    /// replaces an existing file is synced first. A set of files cannot be
+    /// replaced atomically: when a rename fails part way, the files it moved
+    /// aside are put back, and when that fails too, the error says where
+    /// they were kept. Writing goes as [`write_volumes_to`](Self::write_volumes_to).
+    pub fn write_volumes_to_path(
+        &self,
+        first: &Path,
+        resources: &WriterResources,
+        progress: Option<&dyn WriteProgress>,
+    ) -> Result<Vec<std::path::PathBuf>> {
+        let mut sink = crate::volume_files::VolumeFiles::new(
+            first,
+            crate::volume_name::VolumeNaming::of(self.format),
+        );
+        let result = self.write_volumes_to(&mut sink, resources, progress);
+        sink.finish(result)
+    }
+
     fn volume_payload_size(&self) -> Result<usize> {
         self.check_encryption_option()?;
         self.check_recovery_option()?;
+        self.check_coding_options()?;
         if self.legacy_unpack_version.is_some() {
             return Err(Error::InvalidArgument(
                 "retained legacy unpacker version requires single-archive output",
@@ -1448,8 +1532,21 @@ impl Builder {
                 "legacy per-entry encryption is unsupported in volume output",
             ));
         }
-        if self.format.family() != ArchiveFamily::Rar50Plus && self.entries.iter().any(|entry| entry.is_directory || matches!(entry.attributes, EntryAttributes::Unix(mode) if mode & 0o170000 == 0o120000)) {
-            return Err(Error::InvalidArgument("legacy directories and symbolic links are unsupported in volume output"));
+        if self.format.family() != ArchiveFamily::Rar50Plus
+            && self.entries.iter().any(|entry| {
+                matches!(entry.attributes, EntryAttributes::Unix(mode) if mode & 0o170000 == 0o120000)
+            })
+        {
+            return Err(Error::InvalidArgument(
+                "legacy symbolic links are unsupported in volume output",
+            ));
+        }
+        if self.format.family() == ArchiveFamily::Rar13
+            && self.entries.iter().any(|entry| entry.is_directory)
+        {
+            return Err(Error::InvalidArgument(
+                "RAR 1.3 volume sets hold one regular file",
+            ));
         }
         let volume_size = self
             .volume_size
@@ -1468,7 +1565,11 @@ impl Builder {
         if self.entries.is_empty() {
             return Err(Error::InvalidArgument("archive builder has no entries"));
         }
-        if self.archive_metadata.is_some() || self.locked || self.quick_open {
+        if self.archive_metadata.is_some()
+            || self.archive_name.is_some()
+            || self.locked
+            || self.quick_open
+        {
             return Err(Error::InvalidArgument(
                 "archive metadata settings are not supported in volume output",
             ));
@@ -1500,6 +1601,39 @@ impl Builder {
         Ok(())
     }
 
+    /// The coding options a format may not have, checked against the shape
+    /// of what is being written.
+    fn check_coding_options(&self) -> Result<()> {
+        use crate::write_plan::WriterOption;
+        let shape = self.plan_shape();
+        let asked = [
+            (WriterOption::DictionarySize, self.dictionary_size.is_some()),
+            (
+                WriterOption::Filter,
+                self.filter_policy
+                    .as_ref()
+                    .is_some_and(|policy| *policy != crate::FilterPolicy::None),
+            ),
+            (
+                WriterOption::CompressionMethod,
+                self.compression_method
+                    .is_some_and(|method| method != rar15_40::Rar29Method::Auto),
+            ),
+        ];
+        for (option, wanted) in asked {
+            if wanted {
+                crate::write_plan::validate_option(self.format, option, shape)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_shape(&self) -> crate::write_plan::PlanShape {
+        crate::write_plan::PlanShape::new()
+            .compressed(!self.store)
+            .volumes(self.volume_size.is_some())
+    }
+
     fn check_encryption_option(&self) -> Result<()> {
         if cfg!(feature = "encryption") {
             return Ok(());
@@ -1528,9 +1662,13 @@ impl Builder {
     fn check_single(&self) -> Result<()> {
         self.check_encryption_option()?;
         self.check_recovery_option()?;
+        self.check_coding_options()?;
         self.check_redirection_targets()?;
         if !self.streams_rar50()
-            && (self.archive_metadata.is_some() || self.locked || self.quick_open)
+            && (self.archive_metadata.is_some()
+                || self.archive_name.is_some()
+                || self.locked
+                || self.quick_open)
         {
             return Err(Error::InvalidArgument(
                 "archive metadata settings require the RAR5/7 streaming writer",
@@ -1634,7 +1772,7 @@ impl Builder {
     /// over any level the caller asked for.
     fn rar50_options(&self) -> rar50::WriterOptions {
         let mut options = rar50::WriterOptions::new(self.format, self.features());
-        if let Some(size) = self.rar50_dictionary_size {
+        if let Some(size) = self.dictionary_size {
             options = options.with_dictionary_size(size);
         }
         if let Some(level) = self.compression {
@@ -1654,7 +1792,9 @@ impl Builder {
         if self.store {
             rar50::FilterPolicy::None
         } else {
-            rar50::FilterPolicy::Auto
+            self.filter_policy
+                .clone()
+                .unwrap_or(rar50::FilterPolicy::Auto)
         }
     }
 
@@ -1766,6 +1906,12 @@ impl Builder {
             .with_recovery_percent(self.recovery_percent)
             .with_filter_policy(self.rar50_filter_policy());
         extras.metadata_record = self.archive_metadata.as_ref();
+        if let Some(name) = self.archive_name.as_deref() {
+            extras = extras.with_metadata(rar50::ArchiveMetadataEntry {
+                name: Some(name),
+                creation_time: Some(crate::timestamp::current_filetime()),
+            });
+        }
         extras.locked = self.locked;
         if self.encrypt_headers {
             extras.header_password = self.password.as_deref();
@@ -1803,14 +1949,42 @@ impl Builder {
         if let Some(level) = self.compression {
             options = options.with_compression_level(level);
         }
-        options
+        if let Some(size) = self.dictionary_size {
+            // Past usize the writer refuses it as it would any size it can't encode.
+            options = options.with_dictionary_size(usize::try_from(size).unwrap_or(usize::MAX));
+        }
+        let named_filter = matches!(
+            self.coding(),
+            crate::write_plan::MemberCoding::Filtered(crate::FilterPolicy::Explicit(_))
+        );
+        options.with_method(self.compression_method.unwrap_or(if named_filter {
+            // A named filter is a request for that filter, not an invitation
+            // to weigh it against an engine that cannot carry it.
+            rar15_40::Rar29Method::Lz
+        } else {
+            rar15_40::Rar29Method::Auto
+        }))
     }
 
+    /// A filter policy becomes one only where there is a filter search for it
+    /// to steer; elsewhere `FilterPolicy::None` asks for what happens anyway,
+    /// and anything else has been refused by `check_coding_options`.
     fn coding(&self) -> crate::write_plan::MemberCoding {
+        use crate::write_plan::{MemberCoding, WriterOption};
         if self.store {
-            crate::write_plan::MemberCoding::Stored
-        } else {
-            crate::write_plan::MemberCoding::Compressed
+            return MemberCoding::Stored;
+        }
+        match &self.filter_policy {
+            Some(policy)
+                if crate::write_plan::supports(
+                    self.format,
+                    WriterOption::Filter,
+                    self.plan_shape(),
+                ) =>
+            {
+                MemberCoding::Filtered(policy.clone())
+            }
+            _ => MemberCoding::Compressed,
         }
     }
 
@@ -2118,7 +2292,7 @@ mod tests {
     fn builder_rejects_legacy_volume_directory_and_metadata_settings() {
         use crate::{ArchiveVersion, Builder, ErrorKind};
 
-        let mut volume = Builder::new(ArchiveVersion::Rar29).volume_size(Some(64));
+        let mut volume = Builder::new(ArchiveVersion::Rar14).volume_size(Some(64));
         assert_eq!(
             volume
                 .add_directory(b"dir".to_vec(), None, None)
@@ -2924,6 +3098,247 @@ mod tests {
             .build_volumes(None)
             .unwrap();
         assert!(volumes.len() > 1, "expected a split, got {}", volumes.len());
+    }
+
+    /// Text that compresses, with an x86 call pattern a filter can find.
+    fn filterable() -> Vec<u8> {
+        let mut data = b"the quick brown fox jumps over the lazy dog\n".repeat(400);
+        for at in (0..data.len() - 5).step_by(97) {
+            data[at] = 0xE8;
+        }
+        data
+    }
+
+    fn one_member(format: ArchiveVersion, data: &[u8]) -> Builder {
+        let mut builder = Builder::new(format);
+        builder
+            .add_bytes(b"member.bin".to_vec(), data.to_vec(), None, None)
+            .unwrap();
+        builder
+    }
+
+    fn round_trips(archive: Vec<u8>, data: &[u8]) {
+        let read = crate::ArchiveReader::read_owned(archive).unwrap();
+        assert_eq!(
+            read.read_member(b"member.bin", None).unwrap().unwrap(),
+            data
+        );
+    }
+
+    fn refused_option(error: Error) -> crate::WriterOption {
+        match error {
+            Error::UnsupportedWriterOption { option, .. } => option,
+            other => panic!("expected an unsupported option, got {other}"),
+        }
+    }
+
+    #[test]
+    fn dictionary_size_reaches_every_family_that_has_one() {
+        let data = filterable();
+        let archive = one_member(ArchiveVersion::Rar50, &data)
+            .dictionary_size(Some(256 * 1024))
+            .to_bytes()
+            .unwrap();
+        let parsed = rar50::Archive::parse(&archive).unwrap();
+        let info = parsed
+            .files()
+            .next()
+            .unwrap()
+            .decoded_compression_info()
+            .unwrap();
+        assert_eq!(info.dictionary_size, 256 * 1024);
+        round_trips(archive, &data);
+
+        let default = one_member(ArchiveVersion::Rar29, &data).to_bytes().unwrap();
+        let small = one_member(ArchiveVersion::Rar29, &data)
+            .dictionary_size(Some(64 * 1024))
+            .to_bytes()
+            .unwrap();
+        assert_ne!(small, default, "the RAR 2.9 header records the window");
+        round_trips(small, &data);
+
+        let error = one_member(ArchiveVersion::Rar14, &data)
+            .dictionary_size(Some(64 * 1024))
+            .to_bytes()
+            .unwrap_err();
+        assert_eq!(refused_option(error), crate::WriterOption::DictionarySize);
+    }
+
+    #[test]
+    fn filter_policy_steers_the_search_where_there_is_one() {
+        use crate::{FilterKind, FilterPolicy};
+        let data = filterable();
+        for format in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+            let off = one_member(format, &data)
+                .filter_policy(Some(FilterPolicy::None))
+                .to_bytes()
+                .unwrap();
+            let forced = one_member(format, &data)
+                .filter_policy(Some(FilterPolicy::explicit(FilterKind::E8)))
+                .to_bytes()
+                .unwrap();
+            assert_ne!(off, forced, "{format}");
+            round_trips(off, &data);
+            round_trips(forced, &data);
+        }
+        // RAR 2.0 has no search to turn off, so `None` changes nothing there.
+        assert_eq!(
+            one_member(ArchiveVersion::Rar20, &data)
+                .filter_policy(Some(FilterPolicy::None))
+                .to_bytes()
+                .unwrap(),
+            one_member(ArchiveVersion::Rar20, &data).to_bytes().unwrap()
+        );
+        let error = one_member(ArchiveVersion::Rar20, &data)
+            .filter_policy(Some(FilterPolicy::Auto))
+            .to_bytes()
+            .unwrap_err();
+        assert_eq!(refused_option(error), crate::WriterOption::Filter);
+        // A stored member is never filtered.
+        assert_eq!(
+            one_member(ArchiveVersion::Rar50, &data)
+                .store(true)
+                .filter_policy(Some(FilterPolicy::explicit(FilterKind::E8)))
+                .to_bytes()
+                .unwrap(),
+            one_member(ArchiveVersion::Rar50, &data)
+                .store(true)
+                .to_bytes()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_named_rar29_filter_codes_with_lz_unless_told_otherwise() {
+        use crate::{FilterKind, FilterPolicy};
+        use rar15_40::Rar29Method;
+        let data = filterable();
+        let filtered = || {
+            one_member(ArchiveVersion::Rar29, &data)
+                .filter_policy(Some(FilterPolicy::explicit(FilterKind::E8)))
+        };
+        assert_eq!(
+            filtered().to_bytes().unwrap(),
+            filtered()
+                .compression_method(Some(Rar29Method::Lz))
+                .to_bytes()
+                .unwrap()
+        );
+        let ppmd = one_member(ArchiveVersion::Rar29, &data)
+            .compression_method(Some(Rar29Method::Ppmd))
+            .to_bytes()
+            .unwrap();
+        let lz = one_member(ArchiveVersion::Rar29, &data)
+            .compression_method(Some(Rar29Method::Lz))
+            .to_bytes()
+            .unwrap();
+        assert_ne!(ppmd, lz);
+        round_trips(ppmd, &data);
+        let error = one_member(ArchiveVersion::Rar50, &data)
+            .compression_method(Some(Rar29Method::Ppmd))
+            .to_bytes()
+            .unwrap_err();
+        assert_eq!(
+            refused_option(error),
+            crate::WriterOption::CompressionMethod
+        );
+        // Auto is what every format does already.
+        assert_eq!(
+            one_member(ArchiveVersion::Rar50, &data)
+                .compression_method(Some(Rar29Method::Auto))
+                .to_bytes()
+                .unwrap(),
+            one_member(ArchiveVersion::Rar50, &data).to_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn quick_open_writes_its_record_on_rar5_only() {
+        let data = filterable();
+        let archive = one_member(ArchiveVersion::Rar50, &data)
+            .quick_open(true)
+            .to_bytes()
+            .unwrap();
+        let parsed = rar50::Archive::parse(&archive).unwrap();
+        assert!(parsed.main.locator().unwrap().quick_open_offset.is_some());
+        round_trips(archive, &data);
+        assert!(one_member(ArchiveVersion::Rar29, &data)
+            .quick_open(true)
+            .to_bytes()
+            .is_err());
+        assert!(one_member(ArchiveVersion::Rar50, &data)
+            .quick_open(true)
+            .volume_size(Some(4096))
+            .build_volumes(None)
+            .is_err());
+    }
+
+    #[test]
+    fn archive_name_is_recorded_with_a_creation_time() {
+        let data = filterable();
+        let archive = one_member(ArchiveVersion::Rar50, &data)
+            .archive_name(Some(b"original.rar".to_vec()))
+            .to_bytes()
+            .unwrap();
+        let parsed = rar50::Archive::parse(&archive).unwrap();
+        let metadata = parsed.main.archive_metadata().unwrap();
+        assert_eq!(metadata.name.as_deref(), Some(&b"original.rar"[..]));
+        assert!(metadata.creation_time.is_some());
+        round_trips(archive, &data);
+        for builder in [
+            one_member(ArchiveVersion::Rar29, &data),
+            one_member(ArchiveVersion::Rar50, &data).volume_size(Some(4096)),
+        ] {
+            let builder = builder.archive_name(Some(b"original.rar".to_vec()));
+            let result = if builder.splits_into_volumes() {
+                builder.build_volumes(None).map(|_| ())
+            } else {
+                builder.to_bytes().map(|_| ())
+            };
+            assert!(result.is_err(), "{}", builder.format());
+        }
+    }
+
+    #[test]
+    fn volume_sets_are_written_under_their_format_names() {
+        let root = crate::scratch::case("builder-volume-paths");
+        let data: Vec<u8> = (0..40_000u32).flat_map(u32::to_le_bytes).collect();
+        for (format, naming) in [
+            (ArchiveVersion::Rar29, crate::volume_name::VolumeNaming::Old),
+            (
+                ArchiveVersion::Rar50,
+                crate::volume_name::VolumeNaming::Part,
+            ),
+        ] {
+            let first = root.join(format!("{format}.rar"));
+            let builder = one_member(format, &data)
+                .store(true)
+                .volume_size(Some(64 * 1024));
+            let expected = builder.build_volumes(None).unwrap();
+            let paths = builder
+                .write_volumes_to_path(&first, &WriterResources::default(), None)
+                .unwrap();
+            assert_eq!(paths.len(), expected.len(), "{format}");
+            for (index, (path, volume)) in paths.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    path,
+                    &crate::volume_name::for_writing(&first, naming, index, paths.len()).unwrap()
+                );
+                assert_eq!(&fs::read(path).unwrap(), volume, "{format} volume {index}");
+            }
+        }
+        let staged = fs::read_dir(&root)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with('.')
+            })
+            .count();
+        assert_eq!(staged, 0, "no staging files are left behind");
     }
 }
 
