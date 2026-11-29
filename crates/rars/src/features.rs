@@ -46,7 +46,7 @@ impl Feature {
             Self::Solid => "solid compression",
             Self::HeaderEncryption => "header encryption",
             Self::QuickOpen => "a quick-open index",
-            Self::Blake2sp => "BLAKE2sp file hashes",
+            Self::Blake2sp => "a BLAKE2sp file hash",
         }
     }
 

@@ -19,11 +19,14 @@ pub enum WriterOption {
     ArchiveMetadata,
     Password,
     MemoryLimit,
+    /// A hard ceiling on what the writer allocates, as
+    /// [`crate::WriterResources::with_max_memory_bytes`] sets.
+    MaxMemory,
     TempDir,
 }
 
 impl WriterOption {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Feature(Feature::Solid),
         Self::Feature(Feature::HeaderEncryption),
         Self::Feature(Feature::QuickOpen),
@@ -39,6 +42,7 @@ impl WriterOption {
         Self::ArchiveMetadata,
         Self::Password,
         Self::MemoryLimit,
+        Self::MaxMemory,
         Self::TempDir,
     ];
 
@@ -58,6 +62,7 @@ impl WriterOption {
             Self::ArchiveMetadata => "archive metadata",
             Self::Password => "encryption",
             Self::MemoryLimit => "a memory limit",
+            Self::MaxMemory => "a hard memory limit",
             Self::TempDir => "a temporary directory",
         }
     }

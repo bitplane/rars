@@ -1636,10 +1636,9 @@ fn slash_path(path: &std::path::Path) -> String {
     slashed
 }
 
-/// The member's stored and output paths, `/`-separated, by the rules Python's extraction
-/// uses: RAR 5 names are made native, older ones decoded, and the name is rewritten to stay
-/// inside the output directory. They differ only when flattening. `None` when nothing is left
-/// of the name.
+/// The member's stored and output paths, `/`-separated, as the library's extraction maps
+/// them for the host Node runs on. They differ only when flattening. `None` when nothing is
+/// left of the name.
 fn output_paths(
     meta: &rars_rs::ExtractedEntryMeta,
     family: rars_rs::ArchiveFamily,
@@ -1647,16 +1646,8 @@ fn output_paths(
     flatten: bool,
     posix: bool,
 ) -> rars_rs::Result<Option<(String, String)>> {
-    let rar50 = family == rars_rs::ArchiveFamily::Rar50Plus;
-    let name = if !rar50 {
-        rars_rs::filename::decoded_name(&meta.name, meta.name_is_unicode, encoding)?.into_owned()
-    } else if posix && meta.attr_source == rars_rs::AttrSource::Unix {
-        rars_rs::filename::decode_rar50(&meta.name).into_owned()
-    } else {
-        rars_rs::output_links::rar50_native_name(&meta.name, false)
-    };
-    let Some(stored) =
-        rars_rs::filename::output_relative_path(&name, !rar50, meta.is_directory, !posix)?
+    let Some((_, stored)) =
+        rars_rs::extract_engine::member_output_path(meta, family, encoding, !posix)?
     else {
         return Ok(None);
     };

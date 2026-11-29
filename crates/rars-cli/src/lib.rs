@@ -1443,11 +1443,6 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         base_dir,
         input_paths,
     } = build_add_command(args)?;
-    if max_memory.is_some() && target.family() != rars::ArchiveFamily::Rar50Plus {
-        return Err(CliError::usage(
-            "--max-memory is supported only for RAR5/7 writers",
-        ));
-    }
     let input_paths = input_paths.as_slice();
     let base_dir = base_dir.as_deref();
     let compress = !store;
@@ -1509,6 +1504,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
             (rars::WriterOption::ArchiveMetadata, archive_name.is_some()),
             (rars::WriterOption::Password, password.is_some()),
             (rars::WriterOption::MemoryLimit, memory_limit.is_some()),
+            (rars::WriterOption::MaxMemory, max_memory.is_some()),
             (rars::WriterOption::TempDir, temp_dir.is_some()),
         ],
     )?;

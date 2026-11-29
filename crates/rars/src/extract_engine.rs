@@ -13,6 +13,7 @@ pub use publisher::PublishReport;
 use publisher::{InPlace, Pending, Publisher, Staged, Unpublished};
 use staged::open_output_writer;
 pub use staged::{restore_output_metadata, ExtractedOutput};
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
@@ -45,13 +46,35 @@ const STAGED_FILES: &str = "files";
 /// Where links stage in a staging storage walked by descriptor.
 const STAGED_LINKS: &str = "links";
 
+/// Where a member goes under the output directory, with the name it goes by:
+/// a RAR 5 name made native, an older one decoded with `encoding`, then
+/// rewritten by [`crate::filename::output_relative_path`] to stay inside the
+/// directory. `windows` says whose path rules the destination follows, so a
+/// binding can ask for the host it runs on rather than the one it was built
+/// for. `None` when nothing is left of the name.
+pub fn member_output_path<'a>(
+    meta: &'a crate::ExtractedEntryMeta,
+    family: crate::ArchiveFamily,
+    encoding: Option<crate::filename::LegacyNameEncoding>,
+    windows: bool,
+) -> crate::Result<Option<(Cow<'a, [u8]>, PathBuf)>> {
+    if family == crate::ArchiveFamily::Rar50Plus {
+        let unix_host = meta.attr_source == crate::AttrSource::Unix;
+        let path = rar50_relative_path(&meta.name, unix_host, meta.is_directory, windows)?;
+        return Ok(path.map(|path| (Cow::Borrowed(meta.name.as_slice()), path)));
+    }
+    let name = crate::filename::decoded_name(&meta.name, meta.name_is_unicode, encoding)?;
+    let path = crate::filename::output_relative_path(&name, true, meta.is_directory, windows)?;
+    Ok(path.map(|path| (name, path)))
+}
+
 /// RAR 5.0 uses `/` as the separator for every host, so a backslash that
 /// survives into a stored name is a literal character and not a delimiter.
 /// Splitting on it would invent directory levels the archive never declared,
 /// turning one entry into a tree.
 ///
 /// Windows cannot hold a backslash in a filename, so it becomes `_` there
-/// whatever the archive says. On Unix it is an ordinary character: the
+/// whatever the archive says. Elsewhere it is an ordinary character: the
 /// reference keeps it verbatim for a Unix-host entry, and flattens it to `_`
 /// for a Windows-host one, where the byte came from a platform that meant it
 /// as a separator. Measured on RAR 7.12 and WinRAR 7.21's Rar.exe.
@@ -62,9 +85,14 @@ fn rar50_relative_path(
     name: &[u8],
     unix_host: bool,
     directory: bool,
+    windows: bool,
 ) -> crate::Result<Option<PathBuf>> {
-    let native = crate::output_links::rar50_native_name(name, unix_host);
-    crate::filename::output_relative_path(&native, false, directory, cfg!(windows))
+    let native = if unix_host && !windows {
+        crate::filename::decode_rar50(name)
+    } else {
+        Cow::Owned(crate::output_links::rar50_native_name(name, false))
+    };
+    crate::filename::output_relative_path(&native, false, directory, windows)
 }
 
 /// Extraction into a directory: a member's output is published only once it settles verified.
@@ -392,28 +420,9 @@ impl<'a> ExtractEngine<'a> {
         &self,
         meta: &crate::ExtractedEntryMeta,
     ) -> crate::Result<Option<(Vec<u8>, PathBuf)>> {
-        let unsafe_path = |error| refused_output(error, &meta.name);
-        if self.family == crate::ArchiveFamily::Rar50Plus {
-            let unix_host = meta.attr_source == crate::AttrSource::Unix;
-            let path = rar50_relative_path(&meta.name, unix_host, meta.is_directory)
-                .map_err(unsafe_path)?;
-            Ok(path.map(|path| (meta.name.clone(), path)))
-        } else {
-            let name = crate::filename::decoded_name(
-                &meta.name,
-                meta.name_is_unicode,
-                self.legacy_name_encoding,
-            )?
-            .into_owned();
-            let path = crate::filename::output_relative_path(
-                &name,
-                true,
-                meta.is_directory,
-                cfg!(windows),
-            )
-            .map_err(unsafe_path)?;
-            Ok(path.map(|path| (name, path)))
-        }
+        let path = member_output_path(meta, self.family, self.legacy_name_encoding, cfg!(windows))
+            .map_err(|error| refused_output(error, &meta.name))?;
+        Ok(path.map(|(name, path)| (name.into_owned(), path)))
     }
 
     fn open_entry(
