@@ -2074,7 +2074,7 @@ mod tests {
             assert_eq!(options.max_match_distance as u64, window);
             assert_eq!(
                 crate::codec::rar50::run_trees_workspace(options),
-                links * slots + (1 << 17) * 4,
+                links * slots + (1 << 17) * 4 + window.div_ceil(1024),
                 "{window}-byte tree allocation"
             );
             let charges = [

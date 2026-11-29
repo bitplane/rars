@@ -29,6 +29,9 @@
 //! both: no reach that crosses a cell boundary is noise, and runs start and
 //! end on cell boundaries.
 
+#[cfg(feature = "write")]
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+
 /// How many bytes from a position are judged.
 pub(crate) const REACH: usize = 2048;
 
@@ -72,6 +75,158 @@ const KEPT: usize = 64;
 /// of strides from one plain count of half a reach, where sliding the
 /// histogram a byte at a time costs a few times as much.
 const STRIDE: usize = REACH / 2;
+
+/// Whether the bytes the [`STRIDE`] positions from `pos` all reach say none
+/// of them is noise, as [`NoiseScan`] clears a stride. `false` says nothing.
+fn stride_is_clear(input: &[u8], pos: usize) -> bool {
+    input
+        .get(pos + STRIDE - 1..pos + REACH)
+        .is_some_and(|shared| shared_squares(shared) > MAX_SQUARES)
+}
+
+/// What a stride of [`StrideVerdicts`] holds.
+#[cfg(feature = "write")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StrideKind {
+    /// No position is noise.
+    Clear,
+    /// Every position is noise.
+    Noise,
+    /// Some are, or nobody could say in time; ask a [`NoiseScan`].
+    Mixed,
+}
+
+#[cfg(feature = "write")]
+impl StrideKind {
+    /// Whether a match finder leaves out `pos` of a stride of this kind, as
+    /// [`NoiseScan::skips`] says, asking `scan` only for a mixed stride.
+    #[inline]
+    pub(crate) fn skips(self, scan: &mut NoiseScan, input: &[u8], pos: usize) -> bool {
+        match self {
+            Self::Clear => false,
+            Self::Noise => !is_anchor(input, pos),
+            Self::Mixed => scan.skips(input, pos),
+        }
+    }
+}
+
+/// The noise verdicts on the [`STRIDE`]-long strides of a range, for several
+/// threads that each want some positions of nearly every stride, in order,
+/// such as the hash shares seeding one tree. Each stride is judged once
+/// between them, rather than once by each.
+///
+/// Threads that start together arrive at each stride together, so a thread
+/// that finds its stride unjudged judges the next unclaimed [`Self::CHUNK`]
+/// strides rather than the one it is at, and the threads arriving with it take
+/// the chunks after. The verdicts are a property of the bytes, so which thread
+/// judges what never changes them.
+#[cfg(feature = "write")]
+pub(crate) struct StrideVerdicts {
+    /// `0` for a stride not yet judged, then a [`StrideKind`] plus one.
+    kinds: crate::codec::workspace::Buffer<AtomicU8>,
+    /// The next chunk of strides nobody has claimed.
+    next: AtomicUsize,
+    /// Where the first stride starts.
+    start: usize,
+    /// Where the positions judged end.
+    end: usize,
+    /// The origin of the cells, as [`NoiseScan::with_cells`] takes it.
+    cells: usize,
+}
+
+#[cfg(feature = "write")]
+impl StrideVerdicts {
+    /// How many strides one claim judges, so a scan judging them slides
+    /// through most of them rather than starting over at each.
+    const CHUNK: usize = 8;
+    /// How many times a thread checks on a stride another is judging before
+    /// asking its own scan instead, in case the other was preempted.
+    const PATIENCE: usize = 1024;
+
+    /// What [`Self::with_allowance`] allocates for `positions`.
+    pub(crate) fn bytes_for(positions: usize) -> usize {
+        positions.div_ceil(STRIDE)
+    }
+
+    /// Verdicts on `positions` of an input, judged in cells counted from
+    /// `cells` ([`NoiseScan::with_cells`]).
+    pub(crate) fn with_allowance(
+        positions: std::ops::Range<usize>,
+        cells: usize,
+        allowance: &crate::codec::workspace::Allowance,
+    ) -> crate::codec::Result<Self> {
+        Ok(Self {
+            kinds: crate::codec::workspace::Buffer::filled_with(
+                Self::bytes_for(positions.len()),
+                || AtomicU8::new(0),
+                allowance,
+            )?,
+            next: AtomicUsize::new(0),
+            start: positions.start,
+            end: positions.end,
+            cells,
+        })
+    }
+
+    /// The kind of the stride holding `pos`, judging it, or strides after it,
+    /// with `scan` when nobody has. `scan` is the caller's to judge with and
+    /// should be made with the same cells and used for nothing else.
+    pub(crate) fn kind(&self, input: &[u8], pos: usize, scan: &mut NoiseScan) -> StrideKind {
+        let stride = (pos - self.start) / STRIDE;
+        let chunks = self.kinds.len().div_ceil(Self::CHUNK);
+        let mut patience = Self::PATIENCE;
+        loop {
+            if let Some(kind) = self.known(stride) {
+                return kind;
+            }
+            let chunk = self.next.fetch_add(1, Relaxed);
+            if chunk < chunks {
+                let strides =
+                    chunk * Self::CHUNK..((chunk + 1) * Self::CHUNK).min(self.kinds.len());
+                for index in strides {
+                    let kind = self.judge(input, index, scan);
+                    self.kinds[index].store(kind as u8 + 1, Relaxed);
+                }
+            } else if patience == 0 {
+                return StrideKind::Mixed;
+            } else {
+                patience -= 1;
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    fn known(&self, stride: usize) -> Option<StrideKind> {
+        match self.kinds[stride].load(Relaxed) {
+            1 => Some(StrideKind::Clear),
+            2 => Some(StrideKind::Noise),
+            3 => Some(StrideKind::Mixed),
+            _ => None,
+        }
+    }
+
+    fn judge(&self, input: &[u8], stride: usize, scan: &mut NoiseScan) -> StrideKind {
+        let first = self.start + stride * STRIDE;
+        debug_assert_eq!(scan.cells, self.cells);
+        if stride_is_clear(input, first) {
+            return StrideKind::Clear;
+        }
+        let mut positions = first..(first + STRIDE).min(self.end);
+        let Some(pos) = positions.next() else {
+            return StrideKind::Clear;
+        };
+        let noise = scan.is_noise(input, pos);
+        if positions.all(|pos| scan.is_noise(input, pos) == noise) {
+            if noise {
+                StrideKind::Noise
+            } else {
+                StrideKind::Clear
+            }
+        } else {
+            StrideKind::Mixed
+        }
+    }
+}
 
 /// A sliding histogram over the input, answering for positions in about
 /// increasing order.
@@ -162,7 +317,7 @@ impl NoiseScan {
     /// when they say enough, and slides the histogram through it otherwise.
     #[cold]
     fn stride(&mut self, input: &[u8], pos: usize) -> bool {
-        if shared_squares(&input[pos + STRIDE - 1..pos + REACH]) > MAX_SQUARES {
+        if stride_is_clear(input, pos) {
             self.clear = pos..pos + STRIDE;
             return false;
         }
@@ -299,6 +454,48 @@ mod tests {
         }
         assert!((0..input.len()).any(|pos| reference(&input, pos)));
         assert!((0..input.len() - REACH).any(|pos| !reference(&input, pos)));
+    }
+
+    /// Threads asking for every position side by side, as hash shares do,
+    /// each get the verdict a scan of their own gives, on every kind of
+    /// stride and in a short one at the end.
+    #[test]
+    #[cfg(all(feature = "write", feature = "parallel"))]
+    fn shared_stride_verdicts_are_each_scans_own() {
+        let mut input = noise(3 * CELL + 333, 9);
+        input[CELL / 2..CELL / 2 + 3 * STRIDE].fill(b'x');
+        input[2 * CELL + 100..2 * CELL + 140].copy_from_slice(&[0; 40]);
+        let positions = 17..input.len() - 3;
+        let cells = input.len() - 1000;
+        for threads in [1, 2, 8] {
+            let verdicts = StrideVerdicts::with_allowance(
+                positions.clone(),
+                cells,
+                &crate::codec::workspace::Allowance::default(),
+            )
+            .unwrap();
+            crate::parallel::private_pool(threads).install(|| {
+                crate::parallel::spread(16, |share| {
+                    let mut judging = NoiseScan::with_cells(cells);
+                    let mut asked = NoiseScan::with_cells(cells);
+                    let mut reference = NoiseScan::with_cells(cells);
+                    for pos in positions.clone().skip(share % 3) {
+                        let kind = verdicts.kind(&input, pos, &mut judging);
+                        assert_eq!(
+                            kind.skips(&mut asked, &input, pos),
+                            reference.skips(&input, pos),
+                            "{threads} threads, share {share}, position {pos}"
+                        );
+                    }
+                });
+            });
+            let kinds: Vec<_> = (0..verdicts.kinds.len())
+                .map(|stride| verdicts.known(stride))
+                .collect();
+            for kind in [StrideKind::Clear, StrideKind::Noise, StrideKind::Mixed] {
+                assert!(kinds.contains(&Some(kind)), "no {kind:?} stride");
+            }
+        }
     }
 
     #[test]
