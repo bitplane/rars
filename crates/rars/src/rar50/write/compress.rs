@@ -29,8 +29,9 @@ use crate::codec::packed_chain::SharedPackedIndex;
 use crate::codec::rar50::EncodeOptions;
 use crate::codec::rar50::{
     filter_streaming_blocks_in_place, filtered_run_cuts, run_trees_workspace, seed_chain,
-    seed_chains, seed_run_tree, streaming_blocks_in_window, streaming_blocks_with_finder,
-    streaming_blocks_with_tree, BlockSplitter, EncodeFilter, RunFinder,
+    seed_chains, seed_run_tree, streaming_blocks_handing_on, streaming_blocks_in_window,
+    streaming_blocks_with_finder, streaming_blocks_with_tree, BlockSplitter, EncodeFilter,
+    HandedTree, RunFinder,
 };
 use crate::codec::workspace::{Allowance, Buffer};
 use crate::crc32::Crc32;
@@ -232,6 +233,11 @@ struct BlockJob {
     /// Searches a tree whatever its length: a tail cut from the run before it,
     /// which would have parsed it on that run's tree.
     tree: bool,
+    /// Hands the tree its last run parses on to the member's next job, which
+    /// a later wave codes, so that job need not seed one.
+    hand_on: bool,
+    /// The tree the member's job before this one handed on.
+    handed: Option<HandedTree>,
 }
 
 /// A run's part of its group's window, and a finder standing where the run's
@@ -1512,6 +1518,8 @@ struct WaveWorkspace {
     /// last piece of a run is often far shorter than the others.
     piece_searches: Vec<u64>,
     coding: u64,
+    /// A tree handed on from the wave before, held until its job codes.
+    carried: u64,
 }
 
 impl WaveWorkspace {
@@ -1595,6 +1603,7 @@ impl WaveWorkspace {
             filter_search: self.filter_search.saturating_add(search),
             piece_searches: self.piece_searches,
             coding: self.coding.saturating_add(coding),
+            carried: self.carried,
         }
     }
 
@@ -1612,8 +1621,11 @@ impl WaveWorkspace {
             .fold(0u64, |sum, &search| sum.saturating_add(search))
             .max(self.filter_search);
         let filters = self.filter_inputs.saturating_add(search);
+        // The job a carried tree is for codes on it rather than on a tree of
+        // its own, so only the phases before coding hold it besides.
         self.assembly
             .max(filters)
+            .saturating_add(self.carried)
             .max(self.coding.saturating_add(seed))
             .saturating_add(retained)
     }
@@ -1629,6 +1641,11 @@ struct BlockWave {
     /// Whether a member has two jobs that seed trees, which may then share a
     /// seed tree ([`seed_group_trees`]).
     shared_seed: bool,
+    /// How many jobs it has admitted.
+    jobs: usize,
+    /// What the last admission held besides the jobs' workspace.
+    retained: u64,
+    seed: u64,
 }
 
 impl BlockWave {
@@ -1673,21 +1690,71 @@ impl BlockWave {
             (0..filter_pieces).map(|_| len.min(filter_search_bytes() as u64)),
             single_pass_tree_chunk(plan, filter_runs, min_len, history),
         );
-        let charge = workspace.peak(retained, seed, crate::parallel::threads() as u64);
+        let mut charge = workspace.peak(retained, seed, crate::parallel::threads() as u64);
+        if self.jobs == 0 {
+            // A first job is admitted alone whatever it is charged.
+            charge = charge.min(resources.memory_limit());
+        }
         if let Some(permit) = &mut self.permit {
             if !permit.try_grow_to(charge) {
                 return Ok(false);
             }
         } else {
             self.permit = Some(resources.acquire_cancellable(
-                charge.min(resources.memory_limit()),
+                charge,
                 plan.dictionary_size,
                 &|| advance.is_cancelled(),
             )?);
         }
         self.seeding = seeding;
         self.shared_seed = shared_seed;
+        self.jobs += 1;
+        self.retained = retained;
+        self.seed = seed;
         Ok(true)
+    }
+
+    /// Opens the wave holding a tree the wave before handed on, `bytes` long,
+    /// under `permit`.
+    fn carrying(permit: crate::streaming::MemoryPermit, bytes: u64) -> Self {
+        Self {
+            permit: Some(permit),
+            workspace: WaveWorkspace {
+                carried: bytes,
+                ..WaveWorkspace::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Grows the charge for the job just recorded to hand its tree on,
+    /// keeping what [`crate::codec::rar50::hand_on_workspace`] says beside
+    /// its coding. Says whether it fits.
+    fn hand_on(&mut self, plan: &CompressPlan, resources: &WriterResources) -> bool {
+        let Some(permit) = &mut self.permit else {
+            return false;
+        };
+        let mut workspace = self.workspace.clone();
+        workspace.coding = workspace
+            .coding
+            .saturating_add(crate::codec::rar50::hand_on_workspace(plan.encode_options));
+        let mut charge =
+            workspace.peak(self.retained, self.seed, crate::parallel::threads() as u64);
+        if self.jobs == 1 {
+            charge = charge.min(resources.memory_limit());
+        }
+        if !permit.try_grow_to(charge) {
+            return false;
+        }
+        self.workspace = workspace;
+        true
+    }
+
+    /// Ends the wave keeping only the charge for the tree its job handed on.
+    fn into_carried(mut self, tree: &HandedTree) -> Option<crate::streaming::MemoryPermit> {
+        let mut permit = self.permit.take()?;
+        permit.shrink_to(tree.bytes());
+        Some(permit)
     }
 
     /// Grows the charge for the tail of the job just recorded, `len` bytes
@@ -2276,9 +2343,15 @@ fn compress_independent_members(
             .collect::<Result<Vec<_>>>()?;
         let mut cursor = 0usize;
         let mut handed = 0usize;
+        // A tree a member's job handed on to its next job, the member, and
+        // its charge.
+        let mut carried: Option<(usize, HandedTree, crate::streaming::MemoryPermit)> = None;
         let goes_straight = |stream: &MemberStream| straight(stream.member, stream.input_size);
         while streams.iter().any(MemberStream::has_more) {
             // Between waves, so writing a whole member holds no workspace.
+            if streams.get(handed).is_some_and(|stream| stream.done) {
+                carried = None;
+            }
             hand_on_done(&mut streams, &mut handed, consume)?;
             // A member that goes straight out opens a wave of its own, once
             // every member before it is out.
@@ -2291,7 +2364,14 @@ fn compress_independent_members(
                     consume(stream.member, Packing::Opening(stream.input_size))?;
                 }
             }
-            let mut wave = BlockWave::default();
+            let (mut wave, mut carry) = match carried.take() {
+                Some((member, tree, permit)) => {
+                    let bytes = tree.bytes();
+                    (BlockWave::carrying(permit, bytes), Some((member, tree)))
+                }
+                None => (BlockWave::default(), None),
+            };
+            let mut hands_on = None;
             let mut jobs = Vec::with_capacity(batch_capacity);
             let mut misses = 0usize;
             // Tails to be cut off into jobs of their own once filters are chosen.
@@ -2311,18 +2391,27 @@ fn compress_independent_members(
 
                 let history = offsets[member].min(plan.encode_options.max_match_distance) as u64;
                 let len = job_size_bound(plan, runs_per_job, stream.unread());
-                if !wave.admit(
-                    plan,
-                    filter_runs,
-                    len,
-                    stream.unread().min(member_run_size(plan) as u64),
-                    history,
-                    plan.encode_options.max_match_distance as u64,
-                    resources,
-                    advance,
-                    // Only a run with history seeds a tree.
-                    (history > 0).then_some(member),
-                )? {
+                let admitted = loop {
+                    let admitted = wave.admit(
+                        plan,
+                        filter_runs,
+                        len,
+                        stream.unread().min(member_run_size(plan) as u64),
+                        history,
+                        plan.encode_options.max_match_distance as u64,
+                        resources,
+                        advance,
+                        // Only a run with history seeds a tree.
+                        (history > 0).then_some(member),
+                    )?;
+                    // Where the budget cannot hold a carried tree beside the
+                    // job's reading and filter search, the job seeds its own.
+                    if admitted || !jobs.is_empty() || carry.take().is_none() {
+                        break admitted;
+                    }
+                    wave = BlockWave::default();
+                };
+                if !admitted {
                     break;
                 }
 
@@ -2345,6 +2434,11 @@ fn compress_independent_members(
                     shared: None,
                     tail: None,
                     tree: false,
+                    hand_on: false,
+                    handed: carry
+                        .take()
+                        .filter(|(owner, _)| jobs.is_empty() && *owner == member)
+                        .map(|(_, tree)| tree),
                 };
                 let mut run_start = 0;
                 // Where the last run would have ended had it not taken the tail.
@@ -2396,6 +2490,18 @@ fn compress_independent_members(
                         tails += 1;
                     }
                 }
+                // On one thread the member's next job is coded in the next
+                // wave, and can take this one's tree rather than seed its own.
+                if batch_capacity == 1
+                    && plan.encode_options.optimal_parse
+                    && job.tail.is_none()
+                    && stream.has_more()
+                    && next_run_searches_tree(plan, stream.unread())
+                    && wave.hand_on(plan, resources)
+                {
+                    job.hand_on = true;
+                    hands_on = Some(member);
+                }
                 offsets[member] += job.data.len();
                 if filter_runs {
                     // Histories are kept below, once the filters are known.
@@ -2443,7 +2549,7 @@ fn compress_independent_members(
             }
 
             let seeding = share_member_windows(&mut jobs, plan, false, allowance)?;
-            compress_wave(
+            let tree = compress_wave(
                 jobs,
                 seeding,
                 plan,
@@ -2453,6 +2559,10 @@ fn compress_independent_members(
                 error_context,
                 consume,
             )?;
+            carried = tree.zip(hands_on).and_then(|(tree, member)| {
+                let permit = wave.into_carried(&tree)?;
+                Some((member, tree, permit))
+            });
         }
 
         hand_on_done(&mut streams, &mut handed, consume)?;
@@ -2555,6 +2665,8 @@ fn compress_solid_chain(
                 shared: None,
                 tail: None,
                 tree: false,
+                hand_on: false,
+                handed: None,
             };
             while job.data.len() < run_size(plan) {
                 while next < streams.len() && !streams[next].has_more() {
@@ -2867,6 +2979,8 @@ fn split_tail(
         shared: None,
         tail: None,
         tree: true,
+        hand_on: false,
+        handed: None,
     }))
 }
 
@@ -2987,7 +3101,8 @@ fn search_filter_piece(
 }
 
 /// Compresses a wave of blocks in parallel, then appends the results to their
-/// members in job order so output does not depend on scheduling.
+/// members in job order so output does not depend on scheduling. Returns the
+/// tree a job that hands one on handed on.
 #[allow(clippy::too_many_arguments)]
 fn compress_wave(
     jobs: Vec<BlockJob>,
@@ -2998,7 +3113,9 @@ fn compress_wave(
     advance: &dyn CompressionProgress,
     error_context: &(dyn Fn(usize, Error) -> Error + Sync),
     consume: &mut ConsumePacked<'_>,
-) -> Result<()> {
+) -> Result<Option<HandedTree>> {
+    debug_assert!(jobs.iter().filter(|job| job.hand_on).count() <= 1);
+    let handed = std::sync::Mutex::new(None);
     let jobs = prepare_block_jobs(jobs);
     let output = Vec::with_capacity(jobs.len());
     let slots = (jobs.into_iter().map(|job| Ok((Some(job), None)))).collect::<Result<Vec<_>>>()?;
@@ -3012,11 +3129,14 @@ fn compress_wave(
             if job.0.shared.is_some() {
                 return encode_shared_block_job(job, plan, progress, &allowance);
             }
-            encode_block_job(job, plan, progress, &allowance)
+            encode_block_job(job, plan, progress, &handed, &allowance)
         },
         |slots, run| code_seeded_wave(slots, &seeding, plan.encode_options, run),
     )?;
-    append_packed_runs(packed_runs, plan, streams, advance, error_context, consume)
+    append_packed_runs(packed_runs, plan, streams, advance, error_context, consume)?;
+    Ok(handed
+        .into_inner()
+        .expect("no job panicked holding the tree"))
 }
 
 type WaveSlot = JobSlot<PreparedBlockJob, PackedBlocks>;
@@ -3175,6 +3295,7 @@ fn encode_block_job(
     (job, boundaries, mut output): PreparedBlockJob,
     plan: &CompressPlan,
     progress: &dyn CompressionProgress,
+    handed: &std::sync::Mutex<Option<HandedTree>>,
     allowance: &Allowance,
 ) -> Result<PackedBlocks> {
     if !job.filters.is_empty() && job.seams.is_empty() && !job.tree {
@@ -3185,11 +3306,12 @@ fn encode_block_job(
             reported = reported.max(position);
             progress.advance(delta as u64)
         };
-        let packed = crate::codec::rar50::encode_filtered_run(
+        let packed = crate::codec::rar50::encode_filtered_run_on(
             &job.data,
             &job.filters,
             &job.history,
             job.offset,
+            job.handed,
             last,
             plan.algorithm_version,
             plan.encode_options,
@@ -3253,16 +3375,26 @@ fn encode_block_job(
             allowance,
         )?
     } else {
-        streaming_blocks_in_window(
+        // Only an independent member's jobs hand trees on, and their
+        // histories never reach back past the member's start.
+        let offset = job.offset.checked_sub(start);
+        let (packed, tree) = streaming_blocks_handing_on(
             &window,
             start,
+            offset.unwrap_or(0),
+            job.handed.take().filter(|_| offset.is_some()),
+            job.hand_on && offset.is_some(),
             cuts,
             records,
             plan.algorithm_version,
             plan.encode_options,
             Some(&mut block_done),
             allowance,
-        )?
+        )?;
+        if tree.is_some() {
+            *handed.lock().expect("no job panicked holding the tree") = tree;
+        }
+        packed
     };
     drop(window);
     if filtered.is_some() {
@@ -5756,7 +5888,8 @@ mod tests {
     /// threads, which join them four, two and one to a job, and the short
     /// tail joins the run before it (#546). With their filters searched, the
     /// pieces are searched side by side, and a run whose job follows an
-    /// unshared one has its tree seeded before the jobs start.
+    /// unshared one has its tree seeded before the jobs start. On one thread
+    /// the second job codes on the tree the first handed on.
     #[cfg(all(
         feature = "parallel",
         not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -5782,7 +5915,7 @@ mod tests {
                 candidates: vec![options],
                 blake2sp: true,
             };
-            let code = |threads: usize| -> Vec<u8> {
+            let code = |threads: usize| -> (Vec<u8>, usize) {
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
@@ -5791,6 +5924,7 @@ mod tests {
                         super::super::plan::with_filter_search_bytes(MIB, || {
                             assert_eq!(member_run_size(&plan), MIB);
                             let resources = WriterResources::default().with_temp_dir(&*scratch);
+                            let adopted = crate::codec::rar50::adopted_trees();
                             let mut members = compress_members_reporting(
                                 &sources,
                                 plan.clone(),
@@ -5798,18 +5932,27 @@ mod tests {
                                 &|_| true,
                             )
                             .unwrap();
+                            let adopted = crate::codec::rar50::adopted_trees() - adopted;
                             let mut packed = Vec::new();
                             members[0].packed.copy_to(&mut packed).unwrap();
                             drop(members);
                             assert_eq!(resources.workspace_in_use(), 0);
-                            packed
+                            (packed, adopted)
                         })
                     })
             };
-            let one = code(1);
+            let (one, adopted) = code(1);
+            // One job of four runs, then the last run with the tail. A member
+            // this short that searches filters is coded whole on one thread.
+            let jobs = if filter_policy == FilterPolicy::None {
+                2
+            } else {
+                1
+            };
+            assert_eq!(adopted, jobs - 1, "{filter_policy:?}");
             for threads in [2, 4, 8] {
                 assert!(
-                    code(threads) == one,
+                    code(threads).0 == one,
                     "{threads} threads changed the member, {filter_policy:?}"
                 );
             }
@@ -5873,25 +6016,32 @@ mod tests {
             candidates: vec![options],
             blake2sp: true,
         };
-        let code = |threads: usize| -> (Vec<u8>, usize) {
+        let code = |threads: usize| -> (Vec<u8>, usize, usize) {
             crate::parallel::private_pool(threads).install(|| {
                 super::super::plan::with_filter_search_bytes(MIB, || {
                     assert_eq!(member_run_size(&plan), MIB);
                     let resources = WriterResources::default().with_temp_dir(&*scratch);
                     let cut = TAILS_CUT.load(Ordering::Relaxed);
+                    let adopted = crate::codec::rar50::adopted_trees();
                     let mut members =
                         compress_members_reporting(&sources, plan.clone(), &resources, &|_| true)
                             .unwrap();
                     let cut = TAILS_CUT.load(Ordering::Relaxed) - cut;
+                    let adopted = crate::codec::rar50::adopted_trees() - adopted;
                     let mut packed = Vec::new();
                     members[0].packed.copy_to(&mut packed).unwrap();
-                    (packed, cut)
+                    drop(members);
+                    assert_eq!(resources.workspace_in_use(), 0);
+                    (packed, cut, adopted)
                 })
             })
         };
-        let (one, _) = code(1);
+        // On one thread the job of the last run and the tail codes on the tree
+        // the job of the four runs before it handed on.
+        let (one, _, adopted) = code(1);
+        assert_eq!(adopted, 1);
         for threads in [2, 4, 8] {
-            let (packed, cut) = code(threads);
+            let (packed, cut, _) = code(threads);
             // Tests running beside this one may cut tails too, but none take
             // one away.
             assert!(cut > 0, "{threads} threads coded the tail with its run");

@@ -21,6 +21,8 @@ mod members_ahead;
 ))]
 pub(crate) use members_ahead::{Claimed, MembersAhead, Offered};
 mod filter_thread;
+#[cfg(all(test, feature = "write", feature = "parallel"))]
+pub(crate) use encoder::adopted_trees;
 #[cfg(feature = "write")]
 pub use encoder::{
     encode_compressed_block, encode_literal_only, encode_lz_member, encode_lz_member_with_history,
@@ -29,13 +31,13 @@ pub use encoder::{
 };
 #[cfg(feature = "write")]
 pub(crate) use encoder::{
-    encode_filtered_run, encode_owned_member, filter_run_in_place,
+    encode_filtered_run, encode_filtered_run_on, encode_owned_member, filter_run_in_place,
     filter_streaming_blocks_in_place, filtered_owned_member, filtered_run_bytes, filtered_run_cuts,
-    lazy_parse_workspace, packed_index_fits, packed_most, run_trees_workspace, searches_tree,
-    seed_chain, seed_chains, seed_run_tree, single_pass_tree_workspace, streaming_blocks_in_window,
-    streaming_blocks_with_finder, streaming_blocks_with_tree, tree_link_bytes, BlockSplitter,
-    EncodeFilter, FilteredRunBlocks, RunFinder, LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS,
-    MAX_LZ_BLOCK_SIZE,
+    hand_on_workspace, lazy_parse_workspace, packed_index_fits, packed_most, run_trees_workspace,
+    searches_tree, seed_chain, seed_chains, seed_run_tree, single_pass_tree_workspace,
+    streaming_blocks_handing_on, streaming_blocks_in_window, streaming_blocks_with_finder,
+    streaming_blocks_with_tree, tree_link_bytes, BlockSplitter, EncodeFilter, FilteredRunBlocks,
+    HandedTree, RunFinder, LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS, MAX_LZ_BLOCK_SIZE,
 };
 #[cfg(all(test, feature = "write"))]
 pub(crate) use encoder::{
