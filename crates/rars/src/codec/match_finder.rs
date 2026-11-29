@@ -980,6 +980,112 @@ impl TreeMatchFinder {
         self.matches_with_extension::<true>(input, pos, len_limit, max_distance, cut, out)
     }
 
+    /// Whether [`Self::matches_journaled`] can journal this tree's descents
+    /// and [`Self::rebase`] can hand it on: its links are distances.
+    #[cfg(feature = "write")]
+    pub(crate) fn journals(&self) -> bool {
+        matches!(self.son, Links::Narrow(_))
+    }
+
+    /// [`Self::matches`], noting every link it writes in `journal`, which
+    /// must have room for this descent. Only a tree that
+    /// [`Self::journals`] can.
+    #[cfg(feature = "write")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matches_journaled(
+        &mut self,
+        input: &[u8],
+        pos: usize,
+        len_limit: usize,
+        max_distance: usize,
+        cut: usize,
+        out: &mut Buffer<(u32, u32)>,
+        journal: &mut TreeJournal,
+    ) -> std::result::Result<(), crate::codec::Error> {
+        let Links::Narrow(son) = &self.son else {
+            unreachable!("only a tree of distances journals");
+        };
+        let writes = &mut journal.writes;
+        assert!(
+            writes.capacity() - writes.len() >= cut + 3,
+            "a journal with room"
+        );
+        let hash = self.hash(input, pos);
+        writes.push_admitted((
+            hash as u32 | TreeJournal::HEAD,
+            self.head[hash].load(Relaxed),
+        ));
+        let son = Journaled {
+            son,
+            writes: std::cell::RefCell::new(writes),
+        };
+        self.descend_in::<true, _>(
+            &son,
+            input,
+            pos,
+            hash,
+            len_limit,
+            max_distance,
+            cut,
+            Some(out),
+        )
+    }
+
+    /// Puts back every link `journal` noted, newest first, leaving the tree as
+    /// it was before the first descent it journaled.
+    #[cfg(feature = "write")]
+    pub(crate) fn take_back(&mut self, journal: TreeJournal) {
+        let Links::Narrow(son) = &self.son else {
+            unreachable!("only a tree of distances journals");
+        };
+        for &(index, raw) in journal.writes.iter().rev() {
+            if index & TreeJournal::HEAD != 0 {
+                self.head[(index & !TreeJournal::HEAD) as usize].store(raw, Relaxed);
+            } else {
+                son.set_raw(index as usize, raw);
+            }
+        }
+    }
+
+    /// Counts the tree's positions from `base` on, as a window starting
+    /// there does: positions before it drop out, and slots stay where they
+    /// are, offset from the new positions. `newest` is the newest position
+    /// it holds, as it counted them. Only a tree that [`Self::journals`] can
+    /// be rebased, since its links are distances, which need no rebasing.
+    #[cfg(feature = "write")]
+    pub(crate) fn rebase(&mut self, base: usize, newest: usize) {
+        debug_assert!(self.journals());
+        for head in self.head.iter() {
+            let link = match resolve(newest, head.load(Relaxed)) {
+                NO_POSITION => NO_LINK,
+                pos if pos < base => NO_LINK,
+                pos => (pos - base) as u32,
+            };
+            head.store(link, Relaxed);
+        }
+        self.shift = self.shift.wrapping_add(base) & self.mask;
+        self.oldest = 0;
+    }
+
+    /// Inserts the positions of `range` as [`Self::seeded`] puts history in,
+    /// on this thread, for a run whose window ends after `range`.
+    #[cfg(feature = "write")]
+    pub(crate) fn insert(
+        &self,
+        input: &[u8],
+        range: std::ops::Range<usize>,
+        len_limit: impl Fn(usize) -> usize + Sync,
+        cut: usize,
+    ) {
+        self.insert_range(input, range, &len_limit, cut, 1);
+    }
+
+    /// The window the tree remembers, a power of two.
+    #[cfg(feature = "write")]
+    pub(crate) fn window(&self) -> usize {
+        self.mask + 1
+    }
+
     // The scalar specialization is retained for differential tests only.
     fn matches_with_extension<const FAST: bool>(
         &mut self,
@@ -1164,6 +1270,12 @@ trait Son {
     fn hang(&self, owner: usize, index: usize, child: usize);
     /// [`Self::hang`] for a child less than a window older than `owner`.
     fn hang_near(&self, owner: usize, index: usize, child: usize);
+    /// The link at `index` as stored.
+    #[cfg(feature = "write")]
+    fn raw(&self, index: usize) -> u32;
+    /// Puts back a link [`Self::raw`] read.
+    #[cfg(feature = "write")]
+    fn set_raw(&self, index: usize, raw: u32);
 }
 
 impl Son for Buffer<AtomicU32> {
@@ -1190,6 +1302,16 @@ impl Son for Buffer<AtomicU32> {
     #[inline(always)]
     fn hang_near(&self, owner: usize, index: usize, child: usize) {
         self.hang(owner, index, child);
+    }
+
+    #[cfg(feature = "write")]
+    fn raw(&self, index: usize) -> u32 {
+        self[index].load(Relaxed)
+    }
+
+    #[cfg(feature = "write")]
+    fn set_raw(&self, index: usize, raw: u32) {
+        self[index].store(raw, Relaxed);
     }
 }
 
@@ -1258,6 +1380,100 @@ impl Son for NarrowLinks {
     fn hang_near(&self, owner: usize, index: usize, child: usize) {
         debug_assert!(child < owner && owner - child < Self::MAX_WINDOW);
         self.store(index, owner - child);
+    }
+
+    #[cfg(feature = "write")]
+    fn raw(&self, index: usize) -> u32 {
+        self.stored(index) as u32
+    }
+
+    #[cfg(feature = "write")]
+    fn set_raw(&self, index: usize, raw: u32) {
+        self.store(index, raw as usize);
+    }
+}
+
+/// The links a tree's descents overwrite, oldest first, so that
+/// [`TreeMatchFinder::take_back`] can put them back.
+#[cfg(feature = "write")]
+#[derive(Debug)]
+pub(crate) struct TreeJournal {
+    /// Each overwritten link's index, or a head's hash with [`Self::HEAD`]
+    /// set, and what it held.
+    writes: Buffer<(u32, u32)>,
+}
+
+#[cfg(feature = "write")]
+impl TreeJournal {
+    const HEAD: u32 = 1 << 31;
+
+    /// What a journal for `descents` descents of at most `cut` nodes holds:
+    /// a link per node, the two a descent ends by sealing or handing on, and
+    /// the head.
+    pub(crate) fn bytes_for(descents: usize, cut: usize) -> usize {
+        Self::writes_for(descents, cut) * size_of::<(u32, u32)>()
+    }
+
+    fn writes_for(descents: usize, cut: usize) -> usize {
+        descents.saturating_mul(cut.saturating_add(3))
+    }
+
+    pub(crate) fn with_allowance(
+        descents: usize,
+        cut: usize,
+        allowance: &Allowance,
+    ) -> Result<Self> {
+        Ok(Self {
+            writes: Buffer::with_capacity(Self::writes_for(descents, cut), allowance)?,
+        })
+    }
+}
+
+/// A tree's links seen through a journal of every link a descent writes.
+#[cfg(feature = "write")]
+struct Journaled<'a, S> {
+    son: &'a S,
+    writes: std::cell::RefCell<&'a mut Buffer<(u32, u32)>>,
+}
+
+#[cfg(feature = "write")]
+impl<S: Son> Journaled<'_, S> {
+    fn log(&self, index: usize) {
+        let raw = self.son.raw(index);
+        self.writes.borrow_mut().push_admitted((index as u32, raw));
+    }
+}
+
+#[cfg(feature = "write")]
+impl<S: Son> Son for Journaled<'_, S> {
+    #[inline(always)]
+    fn child(&self, reference: usize, owner: usize, index: usize) -> usize {
+        self.son.child(reference, owner, index)
+    }
+
+    #[inline(always)]
+    fn next(&self, reference: usize, owner: usize, index: usize) -> usize {
+        self.son.next(reference, owner, index)
+    }
+
+    #[inline(always)]
+    fn hang(&self, owner: usize, index: usize, child: usize) {
+        self.log(index);
+        self.son.hang(owner, index, child);
+    }
+
+    #[inline(always)]
+    fn hang_near(&self, owner: usize, index: usize, child: usize) {
+        self.log(index);
+        self.son.hang_near(owner, index, child);
+    }
+
+    fn raw(&self, index: usize) -> u32 {
+        self.son.raw(index)
+    }
+
+    fn set_raw(&self, index: usize, raw: u32) {
+        self.son.set_raw(index, raw);
     }
 }
 
@@ -1487,17 +1703,7 @@ impl SeedTree {
         {
             return self.copy(input, history, window, allowance);
         }
-        let base = history.start;
-        for head in self.tree.head.iter() {
-            let link = match resolve(newest, head.load(Relaxed)) {
-                NO_POSITION => NO_LINK,
-                pos if pos < base => NO_LINK,
-                pos => (pos - base) as u32,
-            };
-            head.store(link, Relaxed);
-        }
-        self.tree.shift = base & self.tree.mask;
-        self.tree.oldest = 0;
+        self.tree.rebase(history.start, newest);
         Ok(self.tree)
     }
 
@@ -2259,6 +2465,39 @@ mod tests {
         input.copy_within(0..len / 8, len / 3);
         input.copy_within(len / 3..len / 3 + len / 8, len / 2);
         input
+    }
+
+    /// Taking back journaled descents leaves the tree link for link as it
+    /// was before them, after descents that hit the cut, hand a node's
+    /// children to the new position and report runs.
+    #[test]
+    #[cfg(feature = "write")]
+    fn taking_back_journaled_descents_restores_every_link() {
+        let input = busy_input(256 * 1024);
+        let (nice, cut) = (48, 12);
+        let mut tree = TreeMatchFinder::new(64 * 1024);
+        assert!(tree.journals());
+        let mut out = super::Buffer::new(&super::Allowance::default());
+        let end = input.len() - 4;
+        let from = end - 3000;
+        let limit = |pos: usize| (input.len() - pos).min(nice);
+        for pos in 0..from {
+            tree.matches(&input, pos, limit(pos), pos, cut, &mut out)
+                .unwrap();
+        }
+        let before = tree.links();
+        let mut journal =
+            super::TreeJournal::with_allowance(end - from, cut, &super::Allowance::default())
+                .unwrap();
+        out.clear();
+        for pos in from..end {
+            tree.matches_journaled(&input, pos, limit(pos), pos, cut, &mut out, &mut journal)
+                .unwrap();
+        }
+        assert!(!out.is_empty(), "the journaled descents found nothing");
+        assert!(tree.links() != before);
+        tree.take_back(journal);
+        assert!(tree.links() == before);
     }
 
     /// Each run's tree, seeded alone with its history split between threads

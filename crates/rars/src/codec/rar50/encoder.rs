@@ -876,16 +876,12 @@ pub(crate) fn streaming_blocks_in_window(
     block_done: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<Buffer<u8>>> {
-    if start > window.len() {
-        return Err(Error::InvalidData(
-            "RAR 5 streaming run starts past its window",
-        ));
-    }
-    let skip = start.saturating_sub(options.max_match_distance);
-    streaming_blocks_from(
-        &window[skip..],
-        start - skip,
+    streaming_blocks_handing_on(
+        window,
+        start,
+        0,
         None,
+        false,
         blocks,
         records,
         algorithm_version,
@@ -893,6 +889,141 @@ pub(crate) fn streaming_blocks_in_window(
         block_done,
         allowance,
     )
+    .map(|(blocks, _)| blocks)
+}
+
+/// A run's tree, handed on to the next run of its member so that the next
+/// run need not seed its own ([`streaming_blocks_handing_on`]).
+pub(crate) struct HandedTree {
+    tree: Rar50TreeMatchFinder,
+    /// Where the window the tree counts its positions from starts, in the
+    /// member.
+    origin: usize,
+    /// Where the positions start whose descents were taken back, since a
+    /// window running on past the run's end compares further there
+    /// ([`OptimalCollector::hand_on_from`]), in the member.
+    from: usize,
+    /// Where the run that built it ends, in the member.
+    end: usize,
+}
+
+impl HandedTree {
+    /// What the tree allocates.
+    pub(crate) fn bytes(&self) -> u64 {
+        Rar50TreeMatchFinder::bytes_for_window(self.tree.window()) as u64
+    }
+
+    /// The tree a run of `combined` from `start` would seed, where `combined`
+    /// starts `origin` into the member, or `None` where this one cannot stand
+    /// for it: the run must start where the one that built it ended, in a
+    /// window as wide.
+    ///
+    /// The run that built it parsed every position up to its end with the
+    /// descent seeding makes, except that its window ended there, so the
+    /// positions within `nice` of the end compared less, and its last three
+    /// went in not at all. Those were taken back, and go in again here as
+    /// seeding puts them in.
+    fn adopt(
+        self,
+        combined: &[u8],
+        start: usize,
+        origin: usize,
+        options: EncodeOptions,
+    ) -> Option<Rar50TreeMatchFinder> {
+        let Self {
+            mut tree,
+            origin: built,
+            from,
+            end,
+        } = self;
+        let fits = end == origin + start
+            && origin >= built
+            && from >= origin
+            && searches_tree(combined.len(), start, options)
+            && tree.window() == finder_window(options, combined.len()).next_power_of_two();
+        if !fits {
+            return None;
+        }
+        #[cfg(test)]
+        ADOPTED.set(ADOPTED.get() + 1);
+        tree.rebase(origin - built, end - built - 1);
+        tree.insert(
+            combined,
+            from - origin..start,
+            |pos| tree_len_limit(combined, pos, options),
+            options.max_match_candidates,
+        );
+        Some(tree)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many handed-on trees this thread's runs have parsed on.
+    static ADOPTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many handed-on trees runs on this thread have parsed on.
+#[cfg(test)]
+pub(crate) fn adopted_trees() -> usize {
+    ADOPTED.get()
+}
+
+/// What a run that hands its tree on holds besides what it parses with: the
+/// journal of its last descents ([`OptimalCollector::hand_on_from`]).
+pub(crate) fn hand_on_workspace(options: EncodeOptions) -> u64 {
+    match_finder::TreeJournal::bytes_for(options.nice(), options.max_match_candidates) as u64
+}
+
+/// [`streaming_blocks_in_window`] for a run of a member whose window starts
+/// `offset` into it. The run parses on `handed`, the tree the run before it
+/// handed on, where that can stand for the one it would seed, and with
+/// `hand_on` hands its own on where it can. The output does not change.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn streaming_blocks_handing_on(
+    window: &[u8],
+    start: usize,
+    offset: usize,
+    handed: Option<HandedTree>,
+    hand_on: bool,
+    blocks: &[(usize, bool)],
+    records: Option<&[Buffer<EncodeFilter>]>,
+    algorithm_version: u8,
+    options: EncodeOptions,
+    block_done: Option<&mut dyn FnMut(usize) -> bool>,
+    allowance: &Allowance,
+) -> Result<(Buffer<Buffer<u8>>, Option<HandedTree>)> {
+    if start > window.len() {
+        return Err(Error::InvalidData(
+            "RAR 5 streaming run starts past its window",
+        ));
+    }
+    let skip = start.saturating_sub(options.max_match_distance);
+    let combined = &window[skip..];
+    let origin = offset + skip;
+    let finder = handed
+        .filter(|_| options.optimal_parse)
+        .and_then(|handed| handed.adopt(combined, start - skip, origin, options))
+        .map(RunFinder::Tree);
+    let (blocks, tree) = streaming_blocks_from(
+        combined,
+        start - skip,
+        finder,
+        hand_on && options.optimal_parse,
+        blocks,
+        records,
+        algorithm_version,
+        options,
+        block_done,
+        allowance,
+    )?;
+    let handed = tree.map(|(tree, from)| HandedTree {
+        tree,
+        origin,
+        from: origin + from,
+        end: origin + combined.len(),
+    });
+    Ok((blocks, handed))
 }
 
 /// [`streaming_blocks_in_window`] for a run whose window is one job's part of
@@ -930,6 +1061,7 @@ pub(crate) fn streaming_blocks_with_finder(
         window,
         start,
         Some(RunFinder::Packed(finder)),
+        false,
         blocks,
         records,
         algorithm_version,
@@ -937,6 +1069,7 @@ pub(crate) fn streaming_blocks_with_finder(
         block_done,
         allowance,
     )
+    .map(|(blocks, _)| blocks)
 }
 
 /// [`streaming_blocks_in_window`] for a run whose tree its group seeded,
@@ -963,6 +1096,7 @@ pub(crate) fn streaming_blocks_with_tree(
         &window[skip..],
         start - skip,
         Some(RunFinder::Tree(tree)),
+        false,
         blocks,
         records,
         algorithm_version,
@@ -970,20 +1104,27 @@ pub(crate) fn streaming_blocks_with_tree(
         block_done,
         allowance,
     )
+    .map(|(blocks, _)| blocks)
 }
+
+/// The coded blocks, and with `hand_on` the run's tree as it was before the
+/// descents a run after it would make differently, and where those start
+/// ([`OptimalCollector::hand_on_from`]).
+type CodedRun = (Buffer<Buffer<u8>>, Option<(Rar50TreeMatchFinder, usize)>);
 
 #[allow(clippy::too_many_arguments)]
 fn streaming_blocks_from(
     combined: &[u8],
     start: usize,
     mut finder: Option<RunFinder>,
+    hand_on: bool,
     blocks: &[(usize, bool)],
     records: Option<&[Buffer<EncodeFilter>]>,
     algorithm_version: u8,
     options: EncodeOptions,
     mut block_done: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
-) -> Result<Buffer<Buffer<u8>>> {
+) -> Result<CodedRun> {
     let data = &combined[start..];
     check_streaming_blocks(data.len(), blocks, records)?;
     let records_of =
@@ -1005,10 +1146,18 @@ fn streaming_blocks_from(
         }
     };
     if blocks.is_empty() {
-        return Ok(output);
+        return Ok((output, None));
     }
+    let collector = |finder: Option<RunFinder>| -> Result<OptimalCollector> {
+        let mut collector = collector_at(combined, at, finder, options, allowance)?;
+        if hand_on {
+            collector.hand_on_from(combined, start, options, allowance)?;
+        }
+        Ok(collector)
+    };
     if pipelines(options) {
         let mut block_start = at;
+        let mut collector = collector(finder.take())?;
         pipelined_optimal_blocks(
             combined,
             blocks.iter().enumerate().map(|(index, &(end, is_last))| {
@@ -1016,7 +1165,7 @@ fn streaming_blocks_from(
                 block_start = block.end;
                 (block, records_of(index), is_last)
             }),
-            collector_at(combined, at, finder.take(), options, allowance)?,
+            &mut collector,
             algorithm_version,
             options,
             &mut |block, packed| {
@@ -1028,16 +1177,10 @@ fn streaming_blocks_from(
             },
             allowance,
         )?;
-        return Ok(output);
+        return Ok((output, collector.into_handed()));
     }
     let mut search = if options.optimal_parse {
-        SharedMemberSearch::Optimal(collector_at(
-            combined,
-            at,
-            finder.take(),
-            options,
-            allowance,
-        )?)
+        SharedMemberSearch::Optimal(collector(finder.take())?)
     } else {
         SharedMemberSearch::Lazy(member_finder_with_allowance(
             combined, at, options, allowance,
@@ -1061,7 +1204,11 @@ fn streaming_blocks_from(
             return Err(Error::Cancelled);
         }
     }
-    Ok(output)
+    let handed = match search {
+        SharedMemberSearch::Optimal(collector) => collector.into_handed(),
+        SharedMemberSearch::Lazy(_) => None,
+    };
+    Ok((output, handed))
 }
 
 pub fn encode_lz_member_with_history_and_options(
@@ -1152,11 +1299,41 @@ pub(crate) fn encode_filtered_run(
     progress: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
-    filtered_lz_blocks(
+    filtered_lz_blocks_on(
         data,
         filters,
         history,
         file_offset,
+        None,
+        is_last,
+        algorithm_version,
+        options,
+        progress,
+        allowance,
+    )
+}
+
+/// [`encode_filtered_run`] parsing on `handed`, the tree the member's run
+/// before it handed on, where that can stand for the one it would seed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_filtered_run_on(
+    data: &[u8],
+    filters: &[crate::FilterSpec],
+    history: &[u8],
+    file_offset: usize,
+    handed: Option<HandedTree>,
+    is_last: bool,
+    algorithm_version: u8,
+    options: EncodeOptions,
+    progress: Option<&mut dyn FnMut(usize) -> bool>,
+    allowance: &Allowance,
+) -> Result<Buffer<u8>> {
+    filtered_lz_blocks_on(
+        data,
+        filters,
+        history,
+        file_offset,
+        handed,
         is_last,
         algorithm_version,
         options,
@@ -1251,6 +1428,33 @@ fn filtered_lz_blocks(
     is_last: bool,
     algorithm_version: u8,
     options: EncodeOptions,
+    progress: Option<&mut dyn FnMut(usize) -> bool>,
+    allowance: &Allowance,
+) -> Result<Buffer<u8>> {
+    filtered_lz_blocks_on(
+        data,
+        filters,
+        history,
+        file_offset,
+        None,
+        is_last,
+        algorithm_version,
+        options,
+        progress,
+        allowance,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filtered_lz_blocks_on(
+    data: &[u8],
+    filters: &[crate::FilterSpec],
+    history: &[u8],
+    file_offset: usize,
+    handed: Option<HandedTree>,
+    is_last: bool,
+    algorithm_version: u8,
+    options: EncodeOptions,
     mut progress: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
@@ -1258,6 +1462,14 @@ fn filtered_lz_blocks(
     let start = history.len();
     let mut combined = Buffer::from_slices(&[history, data], allowance)?;
     let blocks = filter_blocks_in_place(&mut combined[start..], filters, file_offset, allowance)?;
+    let tree = handed
+        .filter(|_| options.optimal_parse)
+        .zip(file_offset.checked_sub(start))
+        .and_then(|(handed, origin)| handed.adopt(&combined, start, origin, options));
+    let collector = |tree: Option<Rar50TreeMatchFinder>| match tree {
+        Some(tree) => OptimalCollector::with_tree(&combined, start, tree, options, allowance),
+        None => OptimalCollector::with_allowance(&combined, start, options, allowance),
+    };
     if pipelines(options) {
         let mut out = Buffer::new(allowance);
         let end = combined.len();
@@ -1268,7 +1480,7 @@ fn filtered_lz_blocks(
                 let last = is_last && block.end == end;
                 (block, records, last)
             }),
-            OptimalCollector::with_allowance(&combined, start, options, allowance)?,
+            &mut collector(tree)?,
             algorithm_version,
             options,
             &mut |block, packed| {
@@ -1282,9 +1494,7 @@ fn filtered_lz_blocks(
 
     // One search state for the whole member, as the unfiltered path has.
     let mut search = if options.optimal_parse {
-        SharedMemberSearch::Optimal(OptimalCollector::with_allowance(
-            &combined, start, options, allowance,
-        )?)
+        SharedMemberSearch::Optimal(collector(tree)?)
     } else {
         SharedMemberSearch::Lazy(member_finder_with_allowance(
             &combined, start, options, allowance,
@@ -1548,7 +1758,7 @@ fn encode_member_with_allowance(
                 combined,
                 MemberBlocks::new(combined, start)
                     .map(|block| (block.clone(), NO_RECORDS, block.end == combined.len())),
-                OptimalCollector::with_allowance(combined, start, options, allowance)?,
+                &mut OptimalCollector::with_allowance(combined, start, options, allowance)?,
                 algorithm_version,
                 options,
                 &mut |block, packed| {
@@ -1669,7 +1879,7 @@ const PIPELINED_BLOCK_BYTES: usize = MAX_LZ_BLOCK_SIZE;
 fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
     combined: &[u8],
     blocks: impl Iterator<Item = (std::ops::Range<usize>, R, bool)> + Send,
-    mut collector: OptimalCollector,
+    collector: &mut OptimalCollector,
     algorithm_version: u8,
     options: EncodeOptions,
     emit: &mut dyn FnMut(std::ops::Range<usize>, Buffer<u8>) -> Result<()>,
@@ -1745,7 +1955,7 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
             Ok::<_, Error>((block, packed))
         };
 
-    let mut pending = collect(&mut collector, PIPELINED_BLOCK_BYTES / 2, true)?;
+    let mut pending = collect(collector, PIPELINED_BLOCK_BYTES / 2, true)?;
     while !pending.is_empty() {
         let held: usize = pending
             .iter()
@@ -1755,7 +1965,7 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
             .saturating_sub(held)
             .min(PIPELINED_BLOCK_BYTES / 2);
         let (collected, (packed, failure)) = crate::parallel::join(
-            || collect(&mut collector, room, false),
+            || collect(collector, room, false),
             || crate::parallel::map_prefix(pending, price),
         );
         for (block, packed) in packed {
@@ -1766,7 +1976,7 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
         }
         pending = collected?;
         if pending.is_empty() {
-            pending = collect(&mut collector, PIPELINED_BLOCK_BYTES / 2, true)?;
+            pending = collect(collector, PIPELINED_BLOCK_BYTES / 2, true)?;
         }
     }
     Ok(())
@@ -2212,6 +2422,7 @@ fn collector_at(
             Ok(OptimalCollector {
                 finder: CollectorFinder::Packed(finder),
                 noise: NoiseScan::with_cells(at),
+                journal: None,
             })
         }
         Some(RunFinder::Tree(tree)) => {
@@ -2277,6 +2488,9 @@ struct OptimalCollector {
     /// collect the same whether its window ends with it or runs on into the
     /// next run, and its tree holds what a tree seeded there would.
     noise: NoiseScan,
+    /// Where the tree's descents start being journaled, and the journal, for
+    /// a tree handed on to the next run ([`Self::hand_on_from`]).
+    journal: Option<(usize, match_finder::TreeJournal)>,
 }
 
 #[test]
@@ -2307,6 +2521,7 @@ fn packed_collector_preserves_frontiers_across_committed_interiors_and_blocks() 
             member_finder_with_allowance(&input, start, options, &allowance).unwrap(),
         ),
         noise: NoiseScan::with_cells(start),
+        journal: None,
     };
     for block in [
         start..start + LZ_BLOCK_SIZE,
@@ -2402,6 +2617,96 @@ fn a_seeded_tree_collects_what_a_tree_that_parsed_the_history_does() {
         found += actual.runs.len();
     }
     assert!(found > 0);
+}
+
+/// A run's tree handed on to the next run of its member codes that run as
+/// the tree it would seed does, for a run whose window starts with the member
+/// and one a dictionary in, which takes the tree on again, and a filtered run
+/// coded on its own. Noise and long copies cross each seam, and the parse
+/// prices more than once.
+#[test]
+fn a_handed_tree_codes_the_next_run_as_a_seeded_one() {
+    const KIB: usize = 1024;
+    let run = 256 * KIB;
+    let mut state = 0x0b5e_55ed_7ee5_1234u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut input: Vec<u8> = (0..3 * run)
+        .map(|_| b"abcd"[(next() % 4) as usize])
+        .collect();
+    for seam in [run, 2 * run] {
+        for byte in &mut input[seam - 20 * KIB..seam + 20 * KIB] {
+            *byte = next() as u8;
+        }
+        input.copy_within(seam - 100 * KIB..seam - 90 * KIB, seam - 5 * KIB);
+        input.copy_within(seam - 60 * KIB..seam - 59 * KIB, seam - 300);
+        input.copy_within(seam - 80 * KIB..seam - 79 * KIB, seam - 40);
+    }
+    let options = EncodeOptions {
+        max_match_distance: run,
+        max_match_candidates: 16,
+        optimal_parse: true,
+        ..EncodeOptions::default()
+    }
+    .with_nice_match_length(64)
+    .with_parse_passes(2);
+    let allowance = Allowance::default();
+    let blocks: Vec<(usize, bool)> = (1..=run / LZ_BLOCK_SIZE)
+        .map(|block| (block * LZ_BLOCK_SIZE, false))
+        .collect();
+    let code = |window: &[u8], start: usize, offset: usize, handed: Option<HandedTree>| {
+        streaming_blocks_handing_on(
+            window, start, offset, handed, true, &blocks, None, 0, options, None, &allowance,
+        )
+        .unwrap()
+    };
+    let seeded = |window: &[u8], start: usize| {
+        streaming_blocks_in_window(window, start, &blocks, None, 0, options, None, &allowance)
+            .unwrap()
+    };
+    let same = |a: &Buffer<Buffer<u8>>, b: &Buffer<Buffer<u8>>| {
+        a.iter()
+            .map(|block| &block[..])
+            .eq(b.iter().map(|block| &block[..]))
+    };
+    let adopted = adopted_trees();
+    let (first, handed) = code(&input[..run], 0, 0, None);
+    assert!(same(&first, &seeded(&input[..run], 0)));
+    let (second, handed) = code(&input[..2 * run], run, 0, handed);
+    assert!(same(&second, &seeded(&input[..2 * run], run)));
+    let (third, handed) = code(&input[run..], run, run, handed);
+    assert!(same(&third, &seeded(&input[run..], run)));
+    assert!(handed.is_some());
+    assert_eq!(adopted_trees() - adopted, 2);
+    // A tree is taken only by the run that starts where its own ended.
+    let (_, handed) = code(&input[..run], 0, 0, None);
+    let (_, handed) = code(&input[run..], run, run, handed);
+    assert!(handed.is_some());
+    assert_eq!(adopted_trees() - adopted, 2);
+    // A filtered run coded on its own takes one too.
+    let (_, handed) = code(&input[..run], 0, 0, None);
+    let filters = [crate::FilterSpec::range(crate::FilterKind::E8, 0..run)];
+    let filtered = |handed: Option<HandedTree>| {
+        encode_filtered_run_on(
+            &input[run..2 * run],
+            &filters,
+            &input[..run],
+            run,
+            handed,
+            true,
+            0,
+            options,
+            None,
+            &allowance,
+        )
+        .unwrap()
+    };
+    assert!(filtered(handed)[..] == filtered(None)[..]);
+    assert_eq!(adopted_trees() - adopted, 3);
 }
 
 /// Runs whose histories overlap share one seed tree when the hash of a run
@@ -2603,6 +2908,7 @@ impl OptimalCollector {
             return Ok(Self {
                 finder: CollectorFinder::Packed(finder),
                 noise: NoiseScan::with_cells(start),
+                journal: None,
             });
         }
 
@@ -2611,6 +2917,7 @@ impl OptimalCollector {
                 combined, start, options, allowance,
             )?),
             noise: NoiseScan::with_cells(start),
+            journal: None,
         })
     }
 
@@ -2639,7 +2946,48 @@ impl OptimalCollector {
         Ok(Self {
             finder: CollectorFinder::Tree(tree, stretches),
             noise: NoiseScan::with_cells(start),
+            journal: None,
         })
+    }
+
+    /// Journals the descents from where a run parsed next, in a window that
+    /// runs on past this one's end, would compare further than this one can,
+    /// so that [`Self::into_handed`] can take them back. Says whether it
+    /// does: only a tree of distances that a run at least `nice` long
+    /// searches, from `start` to the end of `combined`, whose noise cells
+    /// line up with the next run's.
+    fn hand_on_from(
+        &mut self,
+        combined: &[u8],
+        start: usize,
+        options: EncodeOptions,
+        allowance: &Allowance,
+    ) -> Result<bool> {
+        let CollectorFinder::Tree(tree, _) = &self.finder else {
+            return Ok(false);
+        };
+        let run = combined.len() - start;
+        if !tree.journals() || run < options.nice() || !run.is_multiple_of(noise::CELL) {
+            return Ok(false);
+        }
+        let journal = match_finder::TreeJournal::with_allowance(
+            options.nice(),
+            options.max_match_candidates,
+            allowance,
+        )?;
+        self.journal = Some((combined.len() + 1 - options.nice(), journal));
+        Ok(true)
+    }
+
+    /// The tree as it stood before the first journaled descent, and where
+    /// that descent was, once every block up to the window's end is in.
+    fn into_handed(self) -> Option<(Rar50TreeMatchFinder, usize)> {
+        let (from, journal) = self.journal?;
+        let CollectorFinder::Tree(mut tree, _) = self.finder else {
+            return None;
+        };
+        tree.take_back(journal);
+        Some((tree, from))
     }
 
     /// Finds the matches the parse will price at each position of `block`,
@@ -2719,7 +3067,9 @@ impl OptimalCollector {
                         // hole the length of the match, and a third copy of
                         // something then finds only the first, which may have
                         // left the window.
-                        tree.matches(
+                        descend(
+                            tree,
+                            &mut self.journal,
                             combined,
                             pos,
                             len_limit,
@@ -2729,7 +3079,9 @@ impl OptimalCollector {
                         )?;
                         continue;
                     }
-                    tree.matches(
+                    descend(
+                        tree,
+                        &mut self.journal,
                         combined,
                         pos,
                         len_limit,
@@ -2797,6 +3149,27 @@ impl OptimalCollector {
         }
         matches.starts.push_admitted(matches.runs.len() as u32);
         Ok(matches)
+    }
+}
+
+/// [`Rar50TreeMatchFinder::matches`], journaled from where `journal` starts.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn descend(
+    tree: &mut Rar50TreeMatchFinder,
+    journal: &mut Option<(usize, match_finder::TreeJournal)>,
+    combined: &[u8],
+    pos: usize,
+    len_limit: usize,
+    max_distance: usize,
+    cut: usize,
+    runs: &mut Buffer<(u32, u32)>,
+) -> std::result::Result<(), crate::codec::Error> {
+    match journal {
+        Some((from, journal)) if pos >= *from => {
+            tree.matches_journaled(combined, pos, len_limit, max_distance, cut, runs, journal)
+        }
+        _ => tree.matches(combined, pos, len_limit, max_distance, cut, runs),
     }
 }
 
