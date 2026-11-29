@@ -514,8 +514,12 @@ fn a_symlink_planted_in_a_directory_the_run_made_is_refused_as_one() {
         OverwritePolicy::Always,
         OverwritePolicy::Rename,
     ] {
-        for in_place in [false, true] {
-            let case = format!("{overwrite:?} in_place={in_place}");
+        for (in_place, threads) in [false, true]
+            .into_iter()
+            .flat_map(|in_place| THREADS.map(|threads| (in_place, threads)))
+        {
+            let _cap = crate::parallel::ThreadCap::set(Some(threads));
+            let case = format!("{overwrite:?} in_place={in_place} threads={threads}");
             let root = crate::scratch::case("dir-extraction-planted");
             let victim = root.with_extension("victim");
             fs::write(&victim, b"victim").unwrap();

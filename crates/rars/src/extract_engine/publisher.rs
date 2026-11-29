@@ -525,6 +525,11 @@ impl Publisher {
         self.queued
     }
 
+    /// Publishes run so far, without waiting for any.
+    pub(crate) fn finished(&self) -> usize {
+        self.queue.finished()
+    }
+
     /// Whether outputs publish on a thread of their own: only where nothing
     /// opening does depends on the publishes before it.
     pub(crate) fn publish_on_thread(&mut self, allowed: bool) {

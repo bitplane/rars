@@ -115,6 +115,7 @@ pub struct ExtractEngine<'a> {
     staging_tree: Option<OutputTree>,
     /// [`STAGED_FILES`], once a file has staged there, and its path.
     staging_files: Option<(crate::output_tree::FileDir, PathBuf)>,
+    look_tree: LookTree,
     /// Names taken in [`STAGED_FILES`].
     staged_count: u64,
     /// Which permission bits files created in [`STAGED_FILES`] keep.
@@ -188,6 +189,7 @@ impl<'a> ExtractEngine<'a> {
             staging_at: None,
             staging_tree: None,
             staging_files: None,
+            look_tree: LookTree::default(),
             staged_count: 0,
             created_modes: Default::default(),
             restore_modes: true,
@@ -719,6 +721,7 @@ impl<'a> ExtractEngine<'a> {
             self.made_links.remove(&link);
         }
         self.publisher.state().forget_walks();
+        self.look_tree.forget();
         Ok(())
     }
 
@@ -773,25 +776,16 @@ impl<'a> ExtractEngine<'a> {
         &mut self,
         relative: &Path,
     ) -> crate::Result<(PathBuf, Option<TreeEntry>)> {
-        let mut publisher = self.publisher.state();
-        let Some(tree) = publisher.tree()? else {
-            return Ok((
-                crate::filename::checked_output_path(self.out_dir, relative)?,
-                None,
-            ));
-        };
         // Skipping existing files needs to see this run's own directories.
-        let entry = if self.skip_existing || self.look_in_made_directories {
-            tree.lstat(relative)?
-        } else {
-            tree.lstat_unless_created(relative)?
-        };
-        match entry {
-            TreeEntry::Symlink => Err(crate::Error::UnsafePath(
-                "unsafe archive path crosses symlink",
-            )),
-            entry => Ok((self.out_dir.join(relative), Some(entry))),
+        let look_everywhere = self.skip_existing || self.look_in_made_directories;
+        if look_everywhere && !self.in_place {
+            let staging = self.staging_tree.as_ref().map(OutputTree::identity);
+            let finished = self.publisher.finished();
+            let tree = self.look_tree.tree(self.out_dir, staging, finished)?;
+            return look_at_destination(self.out_dir, relative, tree, true);
         }
+        let mut publisher = self.publisher.state();
+        look_at_destination(self.out_dir, relative, publisher.tree()?, look_everywhere)
     }
 
     /// Whether a member is left unwritten: not selected, or kept out by an existing file,
@@ -920,6 +914,7 @@ impl<'a> ExtractEngine<'a> {
                 self.staging_tree = OutputTree::open(&staging.root)?;
                 if let Some(staging_tree) = &self.staging_tree {
                     out_tree.forbid(staging_tree.identity());
+                    self.look_tree.forbid(staging_tree.identity());
                 }
             }
             let by_descriptor = self.staging_tree.is_some();
@@ -1138,6 +1133,80 @@ impl<'a> ExtractEngine<'a> {
     pub fn publish(mut self) -> crate::Result<Vec<ExtractedOutput>> {
         self.publish_verified()?;
         self.publisher.finish()
+    }
+}
+
+/// What is at `relative`, refusing a symlink on the way; by path without a tree.
+fn look_at_destination(
+    out_dir: &Path,
+    relative: &Path,
+    tree: Option<&mut OutputTree>,
+    everywhere: bool,
+) -> crate::Result<(PathBuf, Option<TreeEntry>)> {
+    let Some(tree) = tree else {
+        return Ok((
+            crate::filename::checked_output_path(out_dir, relative)?,
+            None,
+        ));
+    };
+    let entry = if everywhere {
+        tree.lstat(relative)?
+    } else {
+        tree.lstat_unless_created(relative)?
+    };
+    match entry {
+        TreeEntry::Symlink => Err(crate::Error::UnsafePath(
+            "unsafe archive path crosses symlink",
+        )),
+        entry => Ok((out_dir.join(relative), Some(entry))),
+    }
+}
+
+/// The output directory walked apart from the publisher's, so a look never
+/// waits for a publish under way. The directories it holds stay held: a
+/// publish removes one only for a file, which a look still finds missing,
+/// or for a link the run made, which [`ExtractEngine::replace_made_links`]
+/// forgets before a member crosses it.
+#[derive(Default)]
+struct LookTree {
+    tree: Option<OutputTree>,
+    /// Publishes finished at the last look: any since may have made what it found missing.
+    finished: usize,
+}
+
+impl LookTree {
+    fn tree(
+        &mut self,
+        out_dir: &Path,
+        staging: Option<FileIdentity>,
+        finished: usize,
+    ) -> crate::Result<Option<&mut OutputTree>> {
+        if self.tree.is_none() {
+            self.tree = OutputTree::open(out_dir)?;
+            if let Some(staging) = staging {
+                self.forbid(staging);
+            }
+        }
+        let Some(tree) = &mut self.tree else {
+            return Ok(None);
+        };
+        if finished != self.finished {
+            tree.forget_missing();
+            self.finished = finished;
+        }
+        Ok(Some(tree))
+    }
+
+    fn forbid(&mut self, directory: FileIdentity) {
+        if let Some(tree) = &mut self.tree {
+            tree.forbid(directory);
+        }
+    }
+
+    fn forget(&mut self) {
+        if let Some(tree) = &mut self.tree {
+            tree.forget();
+        }
     }
 }
 
