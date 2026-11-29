@@ -67,10 +67,10 @@ impl StoredTimestamp {
     }
 }
 
-pub fn current_filetime() -> u64 {
-    const FILETIME_UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
-    const FILETIME_TICKS_PER_SECOND: u64 = 10_000_000;
+const FILETIME_UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
+const FILETIME_TICKS_PER_SECOND: u64 = 10_000_000;
 
+pub fn current_filetime() -> u64 {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -82,7 +82,7 @@ pub fn current_filetime() -> u64 {
 }
 
 pub fn format_filetime_utc(filetime: u64) -> String {
-    format_filetime_utc_fields(filetime).unwrap_or_else(|| format!("{filetime:#018x}"))
+    try_format_filetime_utc(filetime).unwrap_or_else(|| format!("{filetime:#018x}"))
 }
 
 /// UTC calendar fields for a RAR5 whole-second timestamp, including Unix epoch.
@@ -195,12 +195,8 @@ fn dos_time_to_system_time(time: u32) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(instant).ok()?))
 }
 
-/// Formats from the integer rather than through `SystemTime`, whose range is
-/// platform-dependent: Windows cannot hold the far end of FILETIME.
-fn format_filetime_utc_fields(filetime: u64) -> Option<String> {
-    const FILETIME_UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
-    const FILETIME_TICKS_PER_SECOND: u64 = 10_000_000;
-
+/// Avoids `SystemTime`: Windows cannot represent the far end of FILETIME.
+fn try_format_filetime_utc(filetime: u64) -> Option<String> {
     let unix_seconds =
         (filetime / FILETIME_TICKS_PER_SECOND).checked_sub(FILETIME_UNIX_EPOCH_SECONDS)?;
     let days = i64::try_from(unix_seconds / 86_400).ok()?;
