@@ -76,11 +76,24 @@ fn mix(value: u32, bits: u32) -> usize {
 /// most`. `bytes` runs three past the last position.
 ///
 /// It takes no branch per position, since a share owns about one position
-/// in as many as there are shares and no branch predicts that, and a whole
-/// 64 vectorizes.
+/// in as many as there are shares and no branch predicts that. A whole 64
+/// goes to [`crate::simd::products_in_range`] where the CPU allows.
 #[cfg(feature = "write")]
 #[inline]
 fn owned_positions(bytes: &[u8], low: u32, most: u32) -> u64 {
+    if let Ok(block) = <&[u8; 67]>::try_from(bytes) {
+        if let Some(owned) = crate::simd::products_in_range(block, MIX, low, most) {
+            return owned;
+        }
+    }
+    owned_positions_portably(bytes, low, most)
+}
+
+/// [`owned_positions`] on any target. A whole 64 vectorizes on baseline
+/// SSE2.
+#[cfg(feature = "write")]
+#[inline]
+fn owned_positions_portably(bytes: &[u8], low: u32, most: u32) -> u64 {
     let owns = |word: &[u8]| {
         let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
         word.wrapping_mul(MIX).wrapping_sub(low) <= most
@@ -2711,6 +2724,55 @@ mod tests {
                     }
                 }
                 assert_eq!(seen, u64::MAX >> (64 - (last - block)));
+            }
+        }
+    }
+
+    /// Whatever path this CPU takes agrees bit for bit with the portable
+    /// one, for ranges that are empty but for one product, that wrap past
+    /// zero, that cover everything and that sit on either edge, in whole
+    /// blocks at every alignment and in short ones.
+    #[test]
+    #[cfg(feature = "write")]
+    fn owned_positions_agree_with_the_portable_path() {
+        let mut input = skewed_input(4096);
+        // Words whose products are the edges of the ranges below.
+        let inverse = (0..4).fold(super::MIX, |inverse, _| {
+            inverse.wrapping_mul(2u32.wrapping_sub(super::MIX.wrapping_mul(inverse)))
+        });
+        assert_eq!(super::MIX.wrapping_mul(inverse), 1);
+        let edges = [
+            0,
+            1,
+            0x0FFF_FFFF,
+            0x1000_0000,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            u32::MAX,
+        ];
+        for (index, &product) in edges.iter().enumerate() {
+            let word = product.wrapping_mul(inverse).to_le_bytes();
+            for at in [64 * index + 7, 64 * index + 63, 64 * index + 64] {
+                input[at..at + 4].copy_from_slice(&word);
+            }
+        }
+        let mut ranges = vec![(0, 0), (0, u32::MAX), (u32::MAX, 0), (u32::MAX, 1)];
+        for &low in &edges {
+            for most in [0, 1, 0x0FFF_FFFF, 0x7FFF_FFFF, u32::MAX - 1] {
+                ranges.push((low, most));
+                ranges.push((low.wrapping_sub(most), most));
+            }
+        }
+        for (low, most) in ranges {
+            for start in 0..input.len() - 67 {
+                for len in [1, 2, 31, 32, 33, 63, 64] {
+                    let bytes = &input[start..start + len + 3];
+                    assert_eq!(
+                        super::owned_positions(bytes, low, most),
+                        super::owned_positions_portably(bytes, low, most),
+                        "low {low:#x}, most {most:#x}, at {start}, {len} positions"
+                    );
+                }
             }
         }
     }
