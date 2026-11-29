@@ -1144,12 +1144,7 @@ impl RarFile {
                 let Some((entry, stored, path)) = describe(meta)? else {
                     return Ok(());
                 };
-                if symlinks == SymlinkPolicy::Skip
-                    && matches!(
-                        link,
-                        ExtractedLink::Symlink { .. } | ExtractedLink::Junction { .. }
-                    )
-                {
+                if symlinks == SymlinkPolicy::Skip && link.is_symlink() {
                     skipped_symlinks.borrow_mut().insert(stored);
                     return Ok(());
                 }
@@ -1162,22 +1157,18 @@ impl RarFile {
                     family,
                     flatten,
                 )?;
-                let target = match (target, link) {
-                    (
-                        None,
-                        ExtractedLink::Symlink { target, .. } | ExtractedLink::Junction { target },
-                    ) if symlinks == SymlinkPolicy::All => {
-                        rars_rs::output_links::stored_symlink_target(
-                            target,
-                            family,
-                            meta.attr_source == rars_rs::AttrSource::Unix,
-                        )
+                let target = match target {
+                    None if symlinks == SymlinkPolicy::All => {
+                        rars_rs::output_links::stored_symlink_target(link, family)
                     }
-                    (target, _) => target,
+                    target => target,
                 };
                 // A kind this build doesn't know is skipped like an unsafe one.
                 let kind = match link {
-                    ExtractedLink::Symlink { directory, .. } => Some(("symlink", directory)),
+                    ExtractedLink::Symlink { directory, .. }
+                    | ExtractedLink::WindowsSymlink { directory, .. } => {
+                        Some(("symlink", directory))
+                    }
                     ExtractedLink::Junction { .. } => Some(("junction", true)),
                     ExtractedLink::HardLink { .. } => Some(("hardlink", false)),
                     ExtractedLink::FileCopy { .. } => Some(("copy", false)),

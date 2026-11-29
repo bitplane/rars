@@ -636,6 +636,10 @@ fn rar50_redirections_keep_backslash_names_distinct_from_directories() {
             } else {
                 ("sub_file", "links_item")
             };
+            // A Unix symlink's target is a Unix path whatever the host, so from
+            // another host it names no member written here.
+            let dangling = kind == FSREDIR_UNIX_SYMLINK && host_os != 1;
+            let source = if dangling { r"sub\file" } else { source };
             if kind != FSREDIR_UNIX_SYMLINK {
                 // Redirections must also be recorded under the same path rules.
                 meta.name = b"chain".to_vec();
@@ -645,7 +649,9 @@ fn rar50_redirections_keep_backslash_names_distinct_from_directories() {
                     .unwrap();
             }
             state.publish().unwrap();
-            assert_eq!(fs::read(dir.join(destination)).unwrap(), b"literal");
+            if !dangling {
+                assert_eq!(fs::read(dir.join(destination)).unwrap(), b"literal");
+            }
             assert_eq!(fs::read(dir.join("sub/file")).unwrap(), b"nested");
             assert_eq!(
                 fs::read(dir.join("links/item")).unwrap(),

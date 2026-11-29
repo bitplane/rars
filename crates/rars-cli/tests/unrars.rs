@@ -690,6 +690,11 @@ type HandMember<'a> = (&'a [u8], &'a [u8], &'a [u8], u64);
 /// headers rars doesn't write: file version records, hard links, or
 /// compression methods from later versions. Each member's CRC32 is of its data.
 fn rar5_by_hand(path: &Path, members: &[HandMember<'_>]) {
+    rar5_by_hand_as(path, 1, 0o100644, members);
+}
+
+/// [`rar5_by_hand`] with every member from `host` with `attributes`.
+fn rar5_by_hand_as(path: &Path, host: u64, attributes: u64, members: &[HandMember<'_>]) {
     fn vint(mut value: u64, out: &mut Vec<u8>) {
         loop {
             let byte = (value & 0x7f) as u8;
@@ -723,13 +728,13 @@ fn rar5_by_hand(path: &Path, members: &[HandMember<'_>]) {
             vint(extra.len() as u64, &mut header);
         }
         vint(data.len() as u64, &mut header);
-        // Flags (CRC32 present), size, attributes, CRC32, compression, Unix host.
+        // Flags (CRC32 present), size, attributes, CRC32, compression, host.
         vint(0x04, &mut header);
         vint(data.len() as u64, &mut header);
-        vint(0o100644, &mut header);
+        vint(attributes, &mut header);
         header.extend_from_slice(&rars::crc32::crc32(data).to_le_bytes());
         vint(compression, &mut header);
-        vint(1, &mut header);
+        vint(host, &mut header);
         vint(name.len() as u64, &mut header);
         header.extend_from_slice(name);
         header.extend_from_slice(&extra);
@@ -1590,6 +1595,37 @@ fn ol_minus_leaves_symlinks_out() {
         .unwrap()
         .file_type()
         .is_symlink());
+}
+
+/// A Windows host's symlink target separates its parts with `\`: `-ol` skips
+/// one that leads out, and `-ola` makes it as stored.
+#[test]
+fn windows_host_link_targets_are_windows_paths() {
+    let dir = scratch::case("unrars-windows-host-links");
+    for (archive, target) in [("up.rar", r"..\x"), ("in.rar", r"sub\x")] {
+        // A symlink record: Windows symlink kind, no flags, the target.
+        let mut record = vec![5, 2, 0, target.len() as u8];
+        record.extend_from_slice(target.as_bytes());
+        rar5_by_hand_as(&dir.join(archive), 0, 0x420, &[(b"lnk", b"", &record, 0)]);
+    }
+    let link = |out: &str| fs::read_link(dir.join(out).join("lnk"));
+
+    let output = unrars(&dir, &["x", "-idq", "up.rar", "up/"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains(r"'..\x'"), "{}", stderr(&output));
+    assert!(fs::symlink_metadata(dir.join("up/lnk")).is_err());
+
+    let output = unrars(&dir, &["x", "-idq", "-ola", "up.rar", "all/"]);
+    if stderr(&output).contains("os error 1314") {
+        // This account may not make symbolic links.
+        return;
+    }
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(link("all").unwrap().as_os_str(), &*native("../x"));
+
+    let output = unrars(&dir, &["x", "-idq", "in.rar", "in/"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(link("in").unwrap().as_os_str(), &*native("sub/x"));
 }
 
 /// Issue #568: `-ierr` sends every message to stderr, listings included;

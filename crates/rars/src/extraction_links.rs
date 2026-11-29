@@ -13,29 +13,55 @@ use std::io::Write;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExtractedLink<'a> {
-    Symlink { target: &'a [u8], directory: bool },
-    Junction { target: &'a [u8] },
-    HardLink { target: &'a [u8] },
-    FileCopy { target: &'a [u8] },
+    /// A Unix symbolic link: its target is a Unix path, whatever the host.
+    Symlink {
+        target: &'a [u8],
+        directory: bool,
+    },
+    /// A Windows symbolic link: its target is a Windows path, separated by `\`
+    /// and perhaps starting with the NT `\??\` prefix, whatever the host.
+    WindowsSymlink {
+        target: &'a [u8],
+        directory: bool,
+    },
+    /// A Windows junction, whose target is a Windows path like a
+    /// [`WindowsSymlink`](Self::WindowsSymlink)'s.
+    Junction {
+        target: &'a [u8],
+    },
+    HardLink {
+        target: &'a [u8],
+    },
+    FileCopy {
+        target: &'a [u8],
+    },
 }
 
 impl<'a> ExtractedLink<'a> {
     pub fn target(self) -> &'a [u8] {
         match self {
             Self::Symlink { target, .. }
+            | Self::WindowsSymlink { target, .. }
             | Self::Junction { target }
             | Self::HardLink { target }
             | Self::FileCopy { target } => target,
         }
     }
 
+    /// Whether it is a symbolic link or junction, which a symlink policy governs.
+    pub fn is_symlink(self) -> bool {
+        matches!(
+            self,
+            Self::Symlink { .. } | Self::WindowsSymlink { .. } | Self::Junction { .. }
+        )
+    }
+
     pub(crate) fn rar50(link: &'a crate::rar50::FileRedirection) -> Result<Self> {
         let target = link.target_name.as_slice();
+        let directory = link.flags & 1 != 0;
         Ok(match link.redirection_type {
-            1 | 2 => Self::Symlink {
-                target,
-                directory: link.flags & 1 != 0,
-            },
+            1 => Self::Symlink { target, directory },
+            2 => Self::WindowsSymlink { target, directory },
             3 => Self::Junction { target },
             4 => Self::HardLink { target },
             5 => Self::FileCopy { target },
@@ -333,7 +359,7 @@ mod tests {
             (
                 2,
                 0,
-                ExtractedLink::Symlink {
+                ExtractedLink::WindowsSymlink {
                     target,
                     directory: false,
                 },
@@ -341,7 +367,7 @@ mod tests {
             (
                 2,
                 1,
-                ExtractedLink::Symlink {
+                ExtractedLink::WindowsSymlink {
                     target,
                     directory: true,
                 },
