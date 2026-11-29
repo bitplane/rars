@@ -1,4 +1,4 @@
-use crate::{CliResult, DOS_ARCHIVE_ATTR};
+use crate::CliResult;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -8,43 +8,14 @@ pub(crate) struct LazyInput {
     pub(crate) path: PathBuf,
     pub(crate) name: Vec<u8>,
     pub(crate) size: u64,
-    pub(crate) file_attr: u8,
     pub(crate) unix_mode: Option<u32>,
     /// Whole seconds: the writers below store no finer.
     pub(crate) mtime: Option<rars::Timestamp>,
 }
 
-/// An input's time as each family's writer stores it.
-pub(crate) trait StoredTime {
-    fn mtime(&self) -> Option<rars::Timestamp>;
-
-    /// RAR 1.3–4.x: a DOS time, or 0 where the file's time doesn't fit.
-    fn dos_time(&self) -> u32 {
-        self.mtime()
-            .and_then(rars::timestamp::dos_time)
-            .unwrap_or(0)
-    }
-
-    /// RAR5/7: Unix seconds, where they fit the 32-bit field.
-    fn unix_seconds(&self) -> Option<u32> {
-        self.mtime()
-            .and_then(|time| u32::try_from(time.unix_seconds()).ok())
-    }
-}
-
-impl StoredTime for LazyInput {
-    fn mtime(&self) -> Option<rars::Timestamp> {
-        self.mtime
-    }
-}
-
 impl LazyInput {
     pub(crate) fn source(&self) -> rars::EntrySource {
-        if self.is_directory {
-            rars::EntrySource::from_bytes(Vec::new())
-        } else {
-            rars::EntrySource::from_path(self.path.clone())
-        }
+        rars::EntrySource::from_path(self.path.clone())
     }
 }
 
@@ -99,11 +70,6 @@ fn collect_input(path: &Path, archive_name: &Path, out: &mut Vec<LazyInput>) -> 
             path: path.to_path_buf(),
             name: archive_path_bytes(archive_name)?,
             size: if meta.is_dir() { 0 } else { meta.len() },
-            file_attr: if meta.is_dir() {
-                0x10
-            } else {
-                DOS_ARCHIVE_ATTR
-            },
             unix_mode: source_unix_mode(&meta),
             mtime: meta
                 .modified()
@@ -190,12 +156,6 @@ fn source_unix_mode(_metadata: &fs::Metadata) -> Option<u32> {
     None
 }
 
-/// The attribute word the RAR 1.5+ writers record, preferring the Unix mode
-/// where there is one.
-pub(crate) fn rar15_file_attr(unix_mode: Option<u32>, file_attr: u8) -> u32 {
-    unix_mode.unwrap_or_else(|| u32::from(file_attr))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,11 +226,6 @@ mod tests {
             error.to_string(),
             "multiple input entries map to archive name 'same'"
         );
-        assert_eq!(
-            rar15_file_attr(None, DOS_ARCHIVE_ATTR),
-            u32::from(DOS_ARCHIVE_ATTR)
-        );
-        assert_eq!(rar15_file_attr(Some(0o100640), DOS_ARCHIVE_ATTR), 0o100640);
     }
 
     #[test]
@@ -316,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn collects_inputs_sorted_with_their_sizes_and_attributes() {
+    fn collects_inputs_sorted_with_their_sizes_and_kinds() {
         let root = crate::scratch::case("input-collection-order");
         let input = root.join("input");
         fs::create_dir_all(input.join("nested")).unwrap();
@@ -325,15 +280,15 @@ mod tests {
         let inputs = collect_inputs(std::slice::from_ref(&input), None).unwrap();
         let seen: Vec<_> = inputs
             .iter()
-            .map(|entry| (entry.name.as_slice(), entry.size, entry.file_attr))
+            .map(|entry| (entry.name.as_slice(), entry.size, entry.is_directory))
             .collect();
         assert_eq!(
             seen,
             [
-                (b"input".as_slice(), 0, 0x10),
-                (b"input/a-empty".as_slice(), 0, DOS_ARCHIVE_ATTR),
-                (b"input/nested".as_slice(), 0, 0x10),
-                (b"input/nested/z-data".as_slice(), 17, DOS_ARCHIVE_ATTR),
+                (b"input".as_slice(), 0, true),
+                (b"input/a-empty".as_slice(), 0, false),
+                (b"input/nested".as_slice(), 0, true),
+                (b"input/nested/z-data".as_slice(), 17, false),
             ]
         );
     }

@@ -86,6 +86,18 @@ pub(crate) fn create_named_with_sequence<C>(
                 return Ok((path, file, path_charge));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            #[cfg(any(feature = "write", feature = "recovery"))]
+            Err(error) if kind == TemporaryKind::Archive => {
+                // Say where: the caller named the archive, not this file.
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to create temporary archive '{}': {error}",
+                        path.display()
+                    ),
+                )
+                .into());
+            }
             Err(error) => return Err(error.into()),
         }
     }

@@ -22,19 +22,35 @@ fn empty_legacy_builder_refuses_single_archive_output() {
 }
 
 #[test]
-fn legacy_volume_builder_refuses_existing_directories_and_symlinks() {
+fn legacy_volume_builder_carries_directories_and_refuses_symlinks() {
     let mut directory = Builder::new(ArchiveVersion::Rar29);
     directory
-        .add_directory(b"dir".to_vec(), None, None)
+        .add_directory(b"dir".to_vec(), None, Some(0o755))
         .unwrap();
+    directory
+        .add_bytes(b"dir/file".to_vec(), vec![7; 300], None, Some(0o644))
+        .unwrap();
+    let volumes = directory
+        .store(true)
+        .volume_size(Some(256))
+        .build_volumes(None)
+        .unwrap();
+    assert!(volumes.len() > 1);
+    let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
+    let kinds: Vec<_> = first
+        .members()
+        .map(|member| (member.meta.name_bytes().to_vec(), member.meta.is_directory))
+        .collect();
     assert_eq!(
-        directory
-            .volume_size(Some(64))
-            .build_volumes(None)
-            .unwrap_err(),
-        rars::Error::InvalidArgument(
-            "legacy directories and symbolic links are unsupported in volume output"
-        )
+        kinds,
+        [(b"dir".to_vec(), true), (b"dir/file".to_vec(), false)]
+    );
+
+    let mut rar13 = Builder::new(ArchiveVersion::Rar14);
+    rar13.add_directory(b"dir".to_vec(), None, None).unwrap();
+    assert_eq!(
+        rar13.volume_size(Some(64)).build_volumes(None).unwrap_err(),
+        rars::Error::InvalidArgument("RAR 1.3 volume sets hold one regular file")
     );
 
     let mut symlink = Builder::new(ArchiveVersion::Rar29);
@@ -46,9 +62,7 @@ fn legacy_volume_builder_refuses_existing_directories_and_symlinks() {
             .volume_size(Some(64))
             .build_volumes(None)
             .unwrap_err(),
-        rars::Error::InvalidArgument(
-            "legacy directories and symbolic links are unsupported in volume output"
-        )
+        rars::Error::InvalidArgument("legacy symbolic links are unsupported in volume output")
     );
 }
 
@@ -365,20 +379,6 @@ fn volume_builder_rejects_unsupported_settings_before_opening_sources() {
         locked.build_volumes(None),
         Err(rars::Error::InvalidArgument(
             "archive metadata settings are not supported in volume output"
-        ))
-    ));
-
-    let mut directory = Builder::new(ArchiveVersion::Rar20);
-    directory
-        .add_directory(b"directory".to_vec(), None, None)
-        .unwrap();
-    directory
-        .add_source(b"file".to_vec(), source(), None, None)
-        .unwrap();
-    assert!(matches!(
-        directory.volume_size(Some(1024)).build_volumes(None),
-        Err(rars::Error::InvalidArgument(
-            "legacy directories and symbolic links are unsupported in volume output"
         ))
     ));
 

@@ -77,9 +77,9 @@ pub fn write_volumes_with_comment_to(
     )
 }
 
-/// The Builder's members, each read from its source as it is packed, as the
-/// CLI's are. The Builder refuses retained metadata in a volume set, as the
-/// fragment headers have nowhere to carry it.
+/// The Builder's members, each read from its source as it is packed. The
+/// Builder refuses retained metadata other than the directory flag in a
+/// volume set, as the fragment headers have nowhere to carry it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_retained_volumes_to(
     entries: &[RetainedFileEntry<'_>],
@@ -98,6 +98,7 @@ pub(crate) fn write_retained_volumes_to(
             if let Some(source) = entry.source {
                 member.bytes = MemberBytes::NamedSource(source, entry.file.name);
             }
+            member.is_directory = entry.metadata.is_directory;
             member
         })
         .collect();
