@@ -117,20 +117,42 @@ fn a_directory_over_a_file_a_member_wrote_fails_to_publish() {
             let root = crate::scratch::case("dir-extraction-directory-over-file");
             let mut outputs = outputs(&root, mode(OverwritePolicy::Always));
             write(&mut outputs, &file("taken"), b"file");
-            // Repeats may land under `Always`, so publishing it finds the file.
-            drop(outputs.open(&dir("taken")).unwrap());
-            outputs.settle(Settled::Verified).unwrap();
-            let settled = outputs.settle(Settled::Verified);
-            let finished = outputs.finish(Ok(()));
-            let error = settled
-                .err()
-                .or(finished.err())
-                .expect("the directory is refused");
-            assert_eq!(
-                error.kind(),
-                crate::ErrorKind::Io,
-                "threads={threads}: {error}"
-            );
+            match outputs.open(&dir("taken")) {
+                // Repeats may land under `Always`, so publishing it finds the file.
+                Ok(writer) => {
+                    drop(writer);
+                    outputs.settle(Settled::Verified).unwrap();
+                    let settled = outputs.settle(Settled::Verified);
+                    let finished = outputs.finish(Ok(()));
+                    let error = settled
+                        .err()
+                        .or(finished.err())
+                        .expect("the directory is refused");
+                    assert_eq!(
+                        error.kind(),
+                        crate::ErrorKind::Io,
+                        "threads={threads}: {error}"
+                    );
+                }
+                // Without an output tree members stage at their own paths, so
+                // the directory can't stage where the unsettled file is.
+                Err(error) => {
+                    if cfg!(any(
+                        target_vendor = "apple",
+                        target_os = "linux",
+                        target_os = "android"
+                    )) {
+                        panic!("staged by descriptor, only publishing refuses it: {error}");
+                    }
+                    assert!(
+                        error.to_string().contains("same output path"),
+                        "threads={threads}: {error}"
+                    );
+                    outputs.settle(Settled::Verified).unwrap();
+                    outputs.settle(Settled::Failed).unwrap();
+                    outputs.finish(Ok(())).unwrap();
+                }
+            }
             assert_eq!(fs::read(root.join("taken")).unwrap(), b"file");
         });
     }
