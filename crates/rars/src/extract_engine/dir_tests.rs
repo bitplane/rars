@@ -111,26 +111,43 @@ fn a_repeated_path_is_refused_as_it_opens_whatever_becomes_of_the_first() {
 }
 
 #[test]
-fn a_directory_over_a_file_a_member_wrote_fails_to_publish() {
+fn a_directory_over_a_file_a_member_wrote_is_refused() {
     for threads in THREADS {
         capped(threads, || {
             let root = crate::scratch::case("dir-extraction-directory-over-file");
             let mut outputs = outputs(&root, mode(OverwritePolicy::Always));
             write(&mut outputs, &file("taken"), b"file");
-            // Repeats may land under `Always`, so publishing it finds the file.
-            drop(outputs.open(&dir("taken")).unwrap());
-            outputs.settle(Settled::Verified).unwrap();
-            let settled = outputs.settle(Settled::Verified);
-            let finished = outputs.finish(Ok(()));
-            let error = settled
-                .err()
-                .or(finished.err())
-                .expect("the directory is refused");
-            assert_eq!(
-                error.kind(),
-                crate::ErrorKind::Io,
-                "threads={threads}: {error}"
-            );
+            let opened = outputs.open(&dir("taken"));
+            if crate::output_tree::AVAILABLE {
+                // Repeats may land under `Always`, so publishing it finds the file.
+                drop(opened.unwrap());
+                outputs.settle(Settled::Verified).unwrap();
+                let settled = outputs.settle(Settled::Verified);
+                let finished = outputs.finish(Ok(()));
+                let error = settled
+                    .err()
+                    .or(finished.err())
+                    .expect("the directory is refused");
+                assert_eq!(
+                    error.kind(),
+                    crate::ErrorKind::Io,
+                    "threads={threads}: {error}"
+                );
+            } else {
+                // Without an output tree members stage at their own paths, so
+                // the directory can't stage where the unsettled file is.
+                let Err(error) = opened else {
+                    panic!("threads={threads}: the directory opened");
+                };
+                assert!(
+                    matches!(error, crate::Error::InvalidHeader(message)
+                        if message.contains("same output path")),
+                    "threads={threads}: {error}"
+                );
+                outputs.settle(Settled::Verified).unwrap();
+                outputs.settle(Settled::Failed).unwrap();
+                outputs.finish(Ok(())).unwrap();
+            }
             assert_eq!(fs::read(root.join("taken")).unwrap(), b"file");
         });
     }
