@@ -25,8 +25,8 @@ fn reference_optimal_tokens(
         arrive_reps,
         arrive_last_length,
     } = workspace;
-    price.resize(span + 1, u32::MAX)?;
-    price.fill(u32::MAX);
+    price.resize(span + 1, UNREACHED)?;
+    price.fill(UNREACHED);
     arrive_length.resize(span + 1, 0)?;
     arrive_length.fill(0);
     arrive_distance.resize(span + 1, 0)?;
@@ -230,7 +230,7 @@ fn empty_matches(span: usize, allowance: &Allowance) -> Result<BlockMatches> {
 
 #[derive(Debug, PartialEq, Eq)]
 struct WorkspaceState {
-    price: Vec<u32>,
+    price: Vec<i32>,
     length: Vec<u32>,
     distance: Vec<u32>,
     reps: Vec<[u32; 4]>,
@@ -795,12 +795,12 @@ fn reference_price_optimal_paths(
         }
         // Every priced position extends a literal path to its successor;
         // a committed match skips only to an already priced endpoint. Blocks
-        // are at most 1 MiB, so even all 15-bit literals stay below u32::MAX.
+        // are at most 1 MiB, so even all 15-bit literals stay below UNREACHED.
         let here = price[index];
         let literal_cost = prices.map_or(ESTIMATED_LITERAL_COST, |prices| {
-            prices.literal(combined[pos]) as u32
+            prices.literal(combined[pos]) as i32
         });
-        let literal = here.saturating_add(literal_cost);
+        let literal = here + literal_cost;
         if literal < price[index + 1] {
             price[index + 1] = literal;
             arrive_length[index + 1] = 0;
@@ -880,7 +880,7 @@ fn reference_price_optimal_paths(
                     None => estimated_match_cost(&state, reach, distance, distance_size),
                 };
                 if let Ok(cost) = cost {
-                    let reached = here.saturating_add(cost as u32);
+                    let reached = here + cost as i32;
                     let target = index + reach;
                     if reached < price[target] {
                         price[target] = reached;

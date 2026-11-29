@@ -3729,7 +3729,7 @@ fn token_stream_bits_after_tables(
 }
 
 struct OptimalWorkspace {
-    price: Buffer<u32>,
+    price: Buffer<i32>,
     arrive_length: Buffer<u32>,
     arrive_distance: Buffer<u32>,
     arrive_reps: Buffer<[u32; 4]>,
@@ -3756,7 +3756,14 @@ impl OptimalWorkspace {
 /// same bit units [`estimated_match_cost`] reports. A literal is one main-table
 /// symbol out of 256 plus the odds that the table is skewed, so eight is the
 /// floor and nine is what real blocks measure.
-const ESTIMATED_LITERAL_COST: u32 = 9;
+const ESTIMATED_LITERAL_COST: i32 = 9;
+
+/// The price of a position no path has reached yet. Prices are signed so the
+/// parse compares them with plain signed vector compares. A path costs at most
+/// 15 bits a byte, which keeps every price of a block of up to
+/// [`MAX_LZ_BLOCK_SIZE`] bytes far below this, with no saturating add.
+const UNREACHED: i32 = i32::MAX;
+const _: () = assert!(MAX_LZ_BLOCK_SIZE * 64 < UNREACHED as usize);
 
 /// How many times the optimal parse runs over a block. The first pass guesses
 /// prices; the rest reprice against the tables the pass before produced.
@@ -3840,16 +3847,26 @@ struct OptimalMatchPrices {
     new_lengths: [u8; MAX_ENCODER_MATCH_LENGTH + 1],
     /// What a remembered distance's match length costs, by length.
     repeat_lengths: [u8; MAX_ENCODER_MATCH_LENGTH + 1],
-    repeats: [u32; 4],
-    last_repeat: u32,
+    repeats: [i32; 4],
+    last_repeat: i32,
+    /// What each literal costs.
+    literals: [i32; 256],
+    /// What a fresh distance costs by slot, less its align code. A slot the
+    /// table cannot code costs [`UNREACHED`].
+    distances: [i32; DISTANCE_TABLE_SIZE_70],
+    /// What a fresh distance's low four bits cost when its slot codes them
+    /// through the align table, by those bits.
+    aligns: [i32; ALIGN_TABLE_SIZE],
+    /// All ones for a slot whose low four bits go through the align table.
+    align_masks: [i32; DISTANCE_TABLE_SIZE_70],
 }
 
 struct MatchRunPrice<'a> {
     lengths: &'a [u8; MAX_ENCODER_MATCH_LENGTH + 1],
-    distance: u32,
+    distance: i32,
     bonus: usize,
     last_length: Option<usize>,
-    last_repeat: u32,
+    last_repeat: i32,
 }
 
 /// The cost of every encodable length under one length table, indexed by the
@@ -3870,8 +3887,40 @@ fn length_costs(slot_code: impl Fn(usize) -> usize) -> [u8; MAX_ENCODER_MATCH_LE
 }
 
 impl OptimalMatchPrices {
-    fn new(prices: Option<&TokenPrices<'_>>) -> Self {
+    fn new(prices: Option<&TokenPrices<'_>>, distance_size: usize) -> Self {
+        let distances = std::array::from_fn(|slot| {
+            if slot >= distance_size {
+                return UNREACHED;
+            }
+            let bits = distance_slot_bit_count_valid(slot);
+            let cost = match prices {
+                None => 10 + bits,
+                Some(prices) => {
+                    TokenPrices::code(prices.lengths.distance[slot])
+                        + if bits >= 4 { bits - 4 } else { bits }
+                }
+            };
+            cost as i32
+        });
         Self {
+            literals: std::array::from_fn(|byte| {
+                prices.map_or(ESTIMATED_LITERAL_COST, |prices| {
+                    prices.literal(byte as u8) as i32
+                })
+            }),
+            distances,
+            aligns: std::array::from_fn(|bits| {
+                prices.map_or(0, |prices| {
+                    TokenPrices::code(prices.lengths.align[bits]) as i32
+                })
+            }),
+            align_masks: std::array::from_fn(|slot| {
+                if distance_slot_bit_count_valid(slot) >= 4 {
+                    -1
+                } else {
+                    0
+                }
+            }),
             new_lengths: length_costs(|slot| {
                 prices.map_or(0, |prices| {
                     TokenPrices::code(prices.lengths.main[262 + slot])
@@ -3882,29 +3931,25 @@ impl OptimalMatchPrices {
             }),
             repeats: std::array::from_fn(|index| {
                 prices.map_or(5, |prices| {
-                    TokenPrices::code(prices.lengths.main[258 + index]) as u32
+                    TokenPrices::code(prices.lengths.main[258 + index]) as i32
                 })
             }),
             last_repeat: prices.map_or(2, |prices| {
-                TokenPrices::code(prices.lengths.main[257]) as u32
+                TokenPrices::code(prices.lengths.main[257]) as i32
             }),
         }
     }
 
+    /// The prices of a run of matches at `distance`, or `None` when the
+    /// tables cannot code it.
     #[inline(always)]
-    fn run(
-        &self,
-        state: &EncoderMatchState,
-        distance: usize,
-        distance_size: usize,
-        prices: Option<&TokenPrices<'_>>,
-    ) -> Result<MatchRunPrice<'_>> {
+    fn run(&self, state: &EncoderMatchState, distance: usize) -> Option<MatchRunPrice<'_>> {
         if let Some(index) = state
             .reps
             .iter()
             .position(|&repeat| repeat == distance && repeat != 0)
         {
-            return Ok(MatchRunPrice {
+            return Some(MatchRunPrice {
                 lengths: &self.repeat_lengths,
                 distance: self.repeats[index],
                 bonus: 0,
@@ -3912,19 +3957,17 @@ impl OptimalMatchPrices {
                 last_repeat: self.last_repeat,
             });
         }
-        let (slot, extra) = distance_slot_for_match(distance, distance_size)?;
-        let bits = distance_slot_bit_count(slot)?;
-        let cost = prices.map_or(10 + bits, |prices| {
-            TokenPrices::code(prices.lengths.distance[slot])
-                + if bits >= 4 {
-                    bits - 4 + TokenPrices::code(prices.lengths.align[extra & 0x0f])
-                } else {
-                    bits
-                }
-        });
-        Ok(MatchRunPrice {
+        if distance == 0 {
+            return None;
+        }
+        let (slot, extra) = distance_slot_for_valid_match(distance);
+        let cost = *self.distances.get(slot)?;
+        if cost == UNREACHED {
+            return None;
+        }
+        Some(MatchRunPrice {
             lengths: &self.new_lengths,
-            distance: cost as u32,
+            distance: cost + (self.aligns[extra & 0x0f] & self.align_masks[slot]),
             bonus: length_bonus(distance),
             last_length: None,
             last_repeat: self.last_repeat,
@@ -3936,7 +3979,7 @@ impl OptimalMatchPrices {
 /// and the length and distance of the match that reached it, zero for a
 /// literal.
 struct Arrivals<'a> {
-    price: &'a mut [u32],
+    price: &'a mut [i32],
     length: &'a mut [u32],
     distance: &'a mut [u32],
 }
@@ -3949,7 +3992,7 @@ impl MatchRunPrice<'_> {
     #[inline(always)]
     fn relax(
         &self,
-        here: u32,
+        here: i32,
         index: usize,
         lengths: std::ops::RangeInclusive<usize>,
         distance: u32,
@@ -3961,13 +4004,13 @@ impl MatchRunPrice<'_> {
         if first > last {
             return;
         }
-        let base = here.saturating_add(self.distance);
+        let base = here + self.distance;
         match self.last_length {
             // The remembered last length is coded on its own, for its own
             // price, and the lengths either side of it as usual.
             Some(repeat) if (first..=last).contains(&repeat) => {
                 self.relax_lengths(base, index, first, repeat - 1, distance, &mut paths);
-                let reached = here.saturating_add(self.last_repeat);
+                let reached = here + self.last_repeat;
                 let target = index + repeat;
                 if reached < paths.price[target] {
                     paths.price[target] = reached;
@@ -3991,7 +4034,7 @@ impl MatchRunPrice<'_> {
     #[inline(always)]
     fn relax_lengths(
         &self,
-        base: u32,
+        base: i32,
         index: usize,
         first: usize,
         last: usize,
@@ -4009,7 +4052,7 @@ impl MatchRunPrice<'_> {
         let arrive_distance = &mut paths.distance[at..at + count];
         if count < RELAX_GROUP {
             for offset in 0..count {
-                let reached = base.saturating_add(u32::from(costs[offset]));
+                let reached = base + i32::from(costs[offset]);
                 if reached < price[offset] {
                     price[offset] = reached;
                     // Lengths stop at MAX_ENCODER_MATCH_LENGTH, far inside a u32.
@@ -4040,7 +4083,7 @@ impl MatchRunPrice<'_> {
 
     #[cfg(test)]
     #[inline]
-    fn cost(&self, length: usize) -> Option<u32> {
+    fn cost(&self, length: usize) -> Option<i32> {
         if self.last_length == Some(length) {
             return Some(self.last_repeat);
         }
@@ -4049,7 +4092,7 @@ impl MatchRunPrice<'_> {
             return None;
         }
         debug_assert!(length <= MAX_ENCODER_MATCH_LENGTH);
-        Some(self.distance + u32::from(self.lengths[encoded]))
+        Some(self.distance + i32::from(self.lengths[encoded]))
     }
 }
 
@@ -4061,23 +4104,23 @@ const RELAX_GROUP: usize = 8;
 /// the match of length `length`.
 #[inline(always)]
 fn relax_group(
-    base: u32,
+    base: i32,
     length: usize,
     distance: u32,
     costs: &[u8; RELAX_GROUP],
-    price: &mut [u32; RELAX_GROUP],
+    price: &mut [i32; RELAX_GROUP],
     arrive_length: &mut [u32; RELAX_GROUP],
     arrive_distance: &mut [u32; RELAX_GROUP],
 ) {
     let mut wins = false;
     for (&cost, &price) in costs.iter().zip(price.iter()) {
-        wins |= base.saturating_add(u32::from(cost)) < price;
+        wins |= base + i32::from(cost) < price;
     }
     if !wins {
         return;
     }
     for lane in 0..RELAX_GROUP {
-        let reached = base.saturating_add(u32::from(costs[lane]));
+        let reached = base + i32::from(costs[lane]);
         if reached < price[lane] {
             price[lane] = reached;
             // Lengths stop at MAX_ENCODER_MATCH_LENGTH, far inside a u32.
@@ -4088,7 +4131,7 @@ fn relax_group(
 }
 
 struct OptimalSlices<'a> {
-    price: &'a mut [u32],
+    price: &'a mut [i32],
     arrive_length: &'a mut [u32],
     arrive_distance: &'a mut [u32],
     arrive_reps: &'a mut [[u32; 4]],
@@ -4185,8 +4228,13 @@ fn price_optimal_paths_with_state<const RING: bool>(
     // parse's own commit ends, and the collector's commit to look at next.
     let mut landed_until = 0usize;
     let mut commit = 0usize;
-    let match_prices = OptimalMatchPrices::new(prices);
+    let match_prices = OptimalMatchPrices::new(prices, distance_size);
     let nice = options.nice();
+    // Where the last long match measured at a remembered distance really
+    // ends. Every later position before that end matches at that distance up
+    // to it, and no further, so its length needs no measuring.
+    let mut known_distance = 0usize;
+    let mut known_end = 0usize;
 
     for index in 0..span {
         let pos = start + index;
@@ -4221,13 +4269,10 @@ fn price_optimal_paths_with_state<const RING: bool>(
             state
         };
         // Every priced position extends a literal path to its successor;
-        // a committed match skips only to an already priced endpoint. Blocks
-        // are at most 1 MiB, so even all 15-bit literals stay below u32::MAX.
+        // a committed match skips only to an already priced endpoint, so
+        // `here` is never UNREACHED.
         let here = price[index];
-        let literal_cost = prices.map_or(ESTIMATED_LITERAL_COST, |prices| {
-            prices.literal(combined[pos]) as u32
-        });
-        let literal = here.saturating_add(literal_cost);
+        let literal = here + match_prices.literals[usize::from(combined[pos])];
         if literal < price[index + 1] {
             price[index + 1] = literal;
             arrive_length[index + 1] = 0;
@@ -4253,16 +4298,40 @@ fn price_optimal_paths_with_state<const RING: bool>(
             if repeat == 0 || repeat > max_distance {
                 continue;
             }
-            let length = if RING {
+            let length = if repeat == known_distance && pos < known_end {
+                let length = (known_end - pos).min(max_length);
+                debug_assert_eq!(length, match_length(combined, pos, repeat, max_length));
+                length
+            } else if RING {
                 // Only matches of at least four bytes reach the price graph.
                 // Reject shorter repeats before calling the extension kernel;
                 // the guard above proves both prefixes and the suffix fit.
                 if combined[pos..pos + 4] != combined[pos - repeat..pos - repeat + 4] {
                     continue;
                 }
-                4 + match_length(combined, pos + 4, repeat, max_length - 4)
+                let length = 4 + match_length(combined, pos + 4, repeat, max_length - 4);
+                remember_end(
+                    &mut known_distance,
+                    &mut known_end,
+                    repeat,
+                    pos,
+                    length,
+                    max_length,
+                    end,
+                );
+                length
             } else {
-                match_length(combined, pos, repeat, max_length)
+                let length = match_length(combined, pos, repeat, max_length);
+                remember_end(
+                    &mut known_distance,
+                    &mut known_end,
+                    repeat,
+                    pos,
+                    length,
+                    max_length,
+                    end,
+                );
+                length
             };
             if length >= 4 {
                 reaches[reaches_len] = (4, length, repeat);
@@ -4323,7 +4392,7 @@ fn price_optimal_paths_with_state<const RING: bool>(
                 }
                 length = committed;
             }
-            let Ok(run_price) = match_prices.run(&state, distance, distance_size, prices) else {
+            let Some(run_price) = match_prices.run(&state, distance) else {
                 continue;
             };
             run_price.relax(
@@ -4346,6 +4415,28 @@ fn price_optimal_paths_with_state<const RING: bool>(
             committed_through = index + reach;
             landed_until = committed_through + MAX_ENCODER_MATCH_LENGTH;
         }
+    }
+}
+
+/// The shortest measured match worth remembering the end of.
+const KNOWN_END_LENGTH: usize = 16;
+
+/// Remembers where the match of `length` at `distance` from `pos` ends, if
+/// it ended on a mismatch or at the end of the block rather than at the
+/// encoder's length cap, which it may run on past.
+#[inline(always)]
+fn remember_end(
+    known_distance: &mut usize,
+    known_end: &mut usize,
+    distance: usize,
+    pos: usize,
+    length: usize,
+    max_length: usize,
+    end: usize,
+) {
+    if length >= KNOWN_END_LENGTH && (length < max_length || pos + length == end) {
+        *known_distance = distance;
+        *known_end = pos + length;
     }
 }
 
@@ -4439,9 +4530,10 @@ fn price_optimal_tokens<T: From<EncodeToken>, const BOUNDED: bool>(
         arrive_reps,
         arrive_last_length,
     } = workspace;
+    debug_assert!(span <= MAX_LZ_BLOCK_SIZE);
     let state_length = (span + 1).min(OPTIMAL_STATE_RING_SIZE);
-    price.resize(span + 1, u32::MAX)?;
-    price.fill(u32::MAX);
+    price.resize(span + 1, UNREACHED)?;
+    price.fill(UNREACHED);
     arrive_length.resize(span + 1, 0)?;
     arrive_length.fill(0);
     arrive_distance.resize(span + 1, 0)?;
