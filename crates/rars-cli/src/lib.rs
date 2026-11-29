@@ -21,7 +21,7 @@ mod volumes;
 
 use cli::{AddArgs, Command, ExtractArgs, InfoArgs, PasswordArgs, TestArgs};
 use error::{CliError, CliResult};
-use input::{collect_inputs, rar15_file_attr, StoredTime};
+use input::collect_inputs;
 use output::{
     damaged_member_warning, incomplete_member_warning, kept_broken_warning, print_ok_entry,
     print_ok_name, restore_output_metadata, warn_archive_structure, warn_rar50_redirections,
@@ -37,11 +37,9 @@ use rars::extract_engine::ExtractEngine;
 use rars::filename::LegacyNameEncoding;
 use rars::output_links::Settled;
 use rars::output_staging::failed_entry_name;
-use rars::rar13::{self, WriterOptions as Rar13WriterOptions};
-use rars::rar15_40::WriterOptions as Rar15WriterOptions;
 use rars::{
     test_volumes_with_options_and_callback, Archive as DetectedArchive, ArchiveReadOptions,
-    ArchiveReader, ArchiveVersion, FeatureSet, MemberCoding,
+    ArchiveReader, ArchiveVersion,
 };
 use repair::cmd_repair;
 use std::fs;
@@ -49,21 +47,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use time::{current_filetime, format_filetime_utc};
-use volumes::{
-    discover_sibling_volumes, rar50_volume_part_path, sort_volume_paths, split_at_gaps,
-    volume_part_path,
-};
+use time::format_filetime_utc;
+use volumes::{discover_sibling_volumes, sort_volume_paths, split_at_gaps};
 
-const DOS_ARCHIVE_ATTR: u8 = 0x20;
-#[cfg(windows)]
-const RAR15_HOST_NATIVE: u8 = 2;
-#[cfg(not(windows))]
-const RAR15_HOST_NATIVE: u8 = 3;
-#[cfg(windows)]
-const RAR50_HOST_NATIVE: u64 = 0;
-#[cfg(not(windows))]
-const RAR50_HOST_NATIVE: u64 = 1;
 const RAR50_STRUCTURAL_RR_WARNING: &str =
     "warning: RAR 5 recovery writer emits validation-ready RR metadata; WinRAR recovery layout matching is not expected";
 
@@ -1328,28 +1314,6 @@ fn looks_like_archive_path(path: &Path) -> CliResult<bool> {
     Ok(ArchiveReader::detect(&bytes).is_ok())
 }
 
-/// Which of the two in-memory legacy writers a target uses. RAR 5 and RAR 7
-/// return through the streaming engine before this is reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AddWritePlan {
-    Rar13,
-    Rar15To40,
-}
-
-impl AddWritePlan {
-    fn for_target(target: ArchiveVersion) -> CliResult<Self> {
-        match target {
-            ArchiveVersion::Rar14 => Ok(Self::Rar13),
-            ArchiveVersion::Rar15
-            | ArchiveVersion::Rar20
-            | ArchiveVersion::Rar29
-            | ArchiveVersion::Rar30
-            | ArchiveVersion::Rar40 => Ok(Self::Rar15To40),
-            _ => Err(format!("unsupported writer target: {target:?}").into()),
-        }
-    }
-}
-
 struct AddCommand {
     password: Option<Password>,
     target: ArchiveVersion,
@@ -1444,6 +1408,8 @@ fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
         input_paths: args.files,
     })
 }
+
+const RAR13_VOLUME_INPUTS: &str = "RAR 1.3 volume sets hold one regular input file";
 
 fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
     let AddCommand {
@@ -1562,222 +1528,187 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
             "--encrypt-headers needs a --password to encrypt them with",
         ));
     }
+    let family = target.family();
     // The RAR 1.3 writer splits a single packed payload, so its sets hold one member.
-    if matches!(AddWritePlan::for_target(target), Ok(AddWritePlan::Rar13))
-        && volume_size.is_some()
-        && input_paths.len() != 1
-    {
+    let rar13_volumes = family == rars::ArchiveFamily::Rar13 && volume_size.is_some();
+    if rar13_volumes && input_paths.len() != 1 {
         return Err(RAR13_VOLUME_INPUTS.into());
     }
-    if matches!(target, ArchiveVersion::Rar50 | ArchiveVersion::Rar70) {
-        // Quick-open indexes plaintext headers, so the two cannot combine.
-        if quick_open && header_encryption {
-            return Err("RAR 5 quick-open cannot be combined with header encryption".into());
-        }
-        return write_plain_rar50_streaming(
-            input_paths,
-            base_dir,
-            &archive_path,
-            target,
-            if store { Some(0) } else { compression_level },
-            dictionary_size,
-            memory_limit,
-            max_memory,
-            temp_dir.as_deref(),
-            password_bytes(&password),
-            solid,
-            header_encryption,
-            recovery_percent,
-            rar50_filter_policy(no_filter, store, delta_filter, e8_filter, arm_filter),
-            quick_open,
-            blake2sp,
-            archive_comment.as_deref(),
-            file_comment.as_deref(),
-            archive_name.as_deref(),
-            volume_size.map(|size| size as u64),
-            &progress,
-        );
-    }
-    let write_plan = AddWritePlan::for_target(target)?;
-
-    // A large member written to a pipe, or into a RAR 1.3 set, is spooled;
-    // like RAR 5, beside the archive.
-    let default_temp = archive_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let temp_dir = temp_dir.as_deref().or(default_temp);
-    // Every legacy set is written a volume at a time.
-    if let Some(volume_size) = volume_size {
-        let resources = match temp_dir {
-            Some(directory) => rars::WriterResources::default().with_temp_dir(directory),
-            None => rars::WriterResources::default(),
-        };
-        return write_legacy_volumes(
-            LegacyVolumeWrite {
-                write_plan,
-                input_paths,
-                base_dir,
-                archive_path: &archive_path,
-                target,
-                compression_level,
-                dictionary_size,
-                password: password_bytes(&password),
-                solid,
-                header_encryption,
-                archive_comment: archive_comment.as_deref(),
-                file_comment: file_comment.as_deref(),
-                volume_size,
-                compress,
-                resources,
-            },
-            &progress,
-        );
+    // Quick-open indexes plaintext headers, so the two cannot combine.
+    if family == rars::ArchiveFamily::Rar50Plus && quick_open && header_encryption {
+        return Err("RAR 5 quick-open cannot be combined with header encryption".into());
     }
 
     progress.spinner("Scanning inputs");
     let inputs = collect_inputs(input_paths, base_dir)?;
+    if rar13_volumes && (inputs.len() != 1 || inputs[0].is_directory) {
+        return Err(RAR13_VOLUME_INPUTS.into());
+    }
     let total: u64 = inputs.iter().map(|entry| entry.size).sum();
-    progress.finish(format!(
-        "Found {} entries ({})",
-        inputs.len(),
-        indicatif::HumanBytes(total)
-    ));
-    progress.spinner(if compress {
-        "Preparing compression"
+    progress.finish(if rar13_volumes {
+        format!("Found 1 entry ({})", indicatif::HumanBytes(total))
     } else {
-        "Preparing archive"
+        format!(
+            "Found {} entries ({})",
+            inputs.len(),
+            indicatif::HumanBytes(total)
+        )
     });
 
-    let coding = if store {
-        MemberCoding::Stored
-    } else if let Some(policy) = legacy_filter_policy(
-        target,
-        auto_filter,
-        no_filter,
-        delta_filter,
-        e8_filter,
-        itanium_filter,
-        rgb_filter,
-        audio_filter,
-    ) {
-        MemberCoding::Filtered(policy)
-    } else {
-        MemberCoding::Compressed
-    };
-    let mut features = FeatureSet::store_only();
-    features.solid = solid;
-    features.header_encryption = header_encryption;
-    let password = password_bytes(&password);
-    let mut resources = writer_resources(memory_limit);
-    if let Some(directory) = temp_dir {
+    let builder = add_builder(
+        rars::Builder::new(target)
+            .compression_level(compression_level)
+            .store(store)
+            .solid(solid)
+            .password(password.as_deref().map(|password| password.to_vec()))
+            .header_encryption(header_encryption)
+            .blake2sp(blake2sp)
+            .quick_open(quick_open)
+            .comment(archive_comment)
+            .archive_name(archive_name)
+            .recovery_percent(recovery_percent)
+            .volume_size(volume_size)
+            .dictionary_size(dictionary_size.map(|size| size as u64))
+            .filter_policy(filter_policy(
+                auto_filter,
+                no_filter,
+                delta_filter,
+                e8_filter,
+                itanium_filter,
+                rgb_filter,
+                audio_filter,
+                arm_filter,
+            ))
+            .compression_method(ppmd.then_some(rars::rar15_40::Rar29Method::Ppmd)),
+        inputs,
+        file_comment,
+        password_bytes(&password),
+    )?;
+
+    // Spooling goes beside the archive unless --temp-dir says otherwise.
+    let default_temp = archive_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let mut resources = rars::WriterResources::default();
+    if let Some(limit) = memory_limit {
+        // Raising the limit only lets more jobs run at once; each job stays
+        // planned within the default, so the archive does not change.
+        resources = resources.with_memory_limit(limit as u64);
+    }
+    if let Some(limit) = max_memory {
+        resources = resources.with_max_memory_bytes(limit as u64);
+    }
+    if let Some(directory) = temp_dir.as_deref().or(default_temp) {
         resources = resources.with_temp_dir(directory);
     }
-    progress.bar("Compressing archive", total);
+    let rar50 = family == rars::ArchiveFamily::Rar50Plus;
+    if rar50 {
+        if recovery_percent.is_some() {
+            eprintln!("{RAR50_STRUCTURAL_RR_WARNING}");
+        }
+        progress.spinner("Preparing compression");
+        progress.bar("Compressing archive", total);
+    } else if volume_size.is_some() {
+        progress.bar(
+            if compress {
+                "Compressing volumes"
+            } else {
+                "Writing volumes"
+            },
+            total,
+        );
+    } else {
+        progress.spinner(if compress {
+            "Preparing compression"
+        } else {
+            "Preparing archive"
+        });
+        progress.bar("Compressing archive", total);
+    }
 
-    write_archive_streaming(&archive_path, |output| {
-        let written = match write_plan {
-            AddWritePlan::Rar15To40 => {
-                let entries: Vec<_> = inputs
-                    .iter()
-                    .map(|input| rar15_streaming_entry(input, file_comment.as_deref(), password))
-                    .collect();
-                let mut options = Rar15WriterOptions::new(target, features);
-                if let Some(level) = compression_level {
-                    options = options.with_compression_level(level);
-                }
-                if let Some(size) = dictionary_size {
-                    options = options.with_dictionary_size(size);
-                }
-                options = options.with_method(if ppmd {
-                    rars::rar15_40::Rar29Method::Ppmd
-                } else if coding.is_filtered() && !auto_filter && !no_filter {
-                    // A named filter is a request for that filter, not an
-                    // invitation to weigh it against another engine.
-                    rars::rar15_40::Rar29Method::Lz
-                } else {
-                    rars::rar15_40::Rar29Method::Auto
-                });
-                match output {
-                    ArchiveDestination::File(file) => rars::rar15_40::write_seekable_archive_to(
-                        &entries,
-                        options,
-                        coding.clone(),
-                        archive_comment.as_deref(),
-                        &resources,
-                        Some(&progress),
-                        file,
-                    ),
-                    ArchiveDestination::Pipe(pipe) => rars::rar15_40::write_streaming_archive_to(
-                        &entries,
-                        options,
-                        coding.clone(),
-                        archive_comment.as_deref(),
-                        &resources,
-                        Some(&progress),
-                        pipe,
-                    ),
-                }
-            }
-            AddWritePlan::Rar13 => {
-                let entries: Vec<_> = inputs
-                    .iter()
-                    .map(|input| {
-                        let entry =
-                            rars::rar13::StreamingEntry::new(input.name.clone(), input.source())
-                                .with_file_time(input.dos_time())
-                                .with_file_attr(input.file_attr);
-                        let entry = match file_comment.as_deref() {
-                            Some(comment) => entry.with_file_comment(comment.to_vec()),
-                            None => entry,
-                        };
-                        match password {
-                            Some(password) => entry.with_password(password.to_vec()),
-                            None => entry,
-                        }
-                    })
-                    .collect();
-                let mut options = Rar13WriterOptions::new(target, features);
-                if let Some(level) = compression_level {
-                    options = options.with_compression_level(level);
-                }
-                match output {
-                    ArchiveDestination::File(file) => rars::rar13::write_seekable_archive_to(
-                        &entries,
-                        options,
-                        coding.clone(),
-                        archive_comment.as_deref(),
-                        &resources,
-                        Some(&progress),
-                        file,
-                    ),
-                    ArchiveDestination::Pipe(pipe) => rars::rar13::write_streaming_archive_to(
-                        &entries,
-                        options,
-                        coding.clone(),
-                        archive_comment.as_deref(),
-                        &resources,
-                        Some(&progress),
-                        pipe,
-                    ),
-                }
-            }
-        };
-        written.map_err(|error| add_plan::map_write_error(error, shape, &asked_filters))
-    })?;
-    progress.finish("100%");
+    let to_stdout = archive_path == Path::new("-") || archive_path == Path::new("/dev/stdout");
+    if volume_size.is_some() {
+        if to_stdout {
+            return Err("volume sets cannot be written to stdout".into());
+        }
+        let paths = builder.write_volumes_to_path(&archive_path, &resources, Some(&progress))?;
+        progress.finish("Volumes written");
+        print_created_volumes(&paths);
+        return Ok(());
+    }
+    let written = if to_stdout {
+        builder.write_to(&mut std::io::stdout(), &resources, Some(&progress))
+    } else {
+        builder.write_to_path_with_resources(&archive_path, &resources, Some(&progress))
+    };
+    if rar50 {
+        written?;
+        progress.finish("Archive written");
+    } else {
+        written.map_err(|error| add_plan::map_write_error(error, shape, &asked_filters))?;
+        progress.finish("100%");
+    }
     eprintln!("created {}", archive_path.display());
     Ok(())
 }
 
+/// Queues `inputs` as the format stores them: whole seconds where its time
+/// field holds them and none where it doesn't, Unix modes where it keeps them.
+fn add_builder(
+    mut builder: rars::Builder,
+    inputs: Vec<input::LazyInput>,
+    file_comment: Option<Vec<u8>>,
+    password: Option<&[u8]>,
+) -> CliResult<rars::Builder> {
+    let rar50 = builder.format().family() == rars::ArchiveFamily::Rar50Plus;
+    // collect_inputs has refused duplicate names already, and checking again
+    // costs a scan of the queue per member.
+    builder = builder.allow_duplicate_names(true);
+    for input in inputs {
+        let mtime = input.mtime.filter(|&time| {
+            if rar50 {
+                u32::try_from(time.unix_seconds()).is_ok()
+            } else {
+                rars::timestamp::dos_time(time).is_some()
+            }
+        });
+        let source = input.source();
+        let name = if rar50 && cfg!(unix) {
+            rars::filename::encode_rar50(&input.name).into_owned()
+        } else {
+            input.name
+        };
+        if input.is_directory {
+            // RAR 1.3 to 1.5 keep DOS attributes for a directory.
+            let mode = input.unix_mode.filter(|_| {
+                !matches!(
+                    builder.format(),
+                    ArchiveVersion::Rar13 | ArchiveVersion::Rar14 | ArchiveVersion::Rar15
+                )
+            });
+            builder.add_directory(name, mtime, mode)?;
+        } else {
+            builder.add_source(name, source, mtime, input.unix_mode)?;
+        }
+    }
+    if let Some(comment) = file_comment {
+        let ids: Vec<_> = builder.member_ids().collect();
+        for id in ids {
+            builder.set_file_comment_by_id(id, Some(comment.clone()))?;
+            if rar50 && password.is_some() {
+                // The member's data is encrypted; its comment stays readable.
+                builder.set_entry_encryption_by_id(id, password.map(<[u8]>::to_vec), None)?;
+            }
+        }
+    }
+    Ok(builder)
+}
+
 /// The filter policy the flags ask for, or `None` when nothing filter-related
-/// was asked and the writer should choose for itself.
-///
-/// `--no-filter` only becomes a policy where there is a search to turn off. On
-/// RAR 1.3 to 2.0 there is none, so the flag asks for what already happens and
-/// passes without comment.
+/// was asked and the writer should choose for itself. Flags a format cannot
+/// honour have been refused already.
 #[allow(clippy::too_many_arguments)]
-fn legacy_filter_policy(
-    target: ArchiveVersion,
+fn filter_policy(
     auto_filter: bool,
     no_filter: bool,
     delta_filter: Option<usize>,
@@ -1785,588 +1716,34 @@ fn legacy_filter_policy(
     itanium_filter: bool,
     rgb_filter: Option<usize>,
     audio_filter: Option<usize>,
+    arm_filter: bool,
 ) -> Option<rars::FilterPolicy> {
-    use rars::{FilterKind, FilterSpec};
+    use rars::{FilterKind, FilterPolicy};
 
     let kind = if let Some(channels) = delta_filter {
         FilterKind::Delta { channels }
-    } else if e8_filter == Some(true) {
-        FilterKind::E8E9
-    } else if e8_filter == Some(false) {
-        FilterKind::E8
+    } else if let Some(include_e9) = e8_filter {
+        if include_e9 {
+            FilterKind::E8E9
+        } else {
+            FilterKind::E8
+        }
     } else if itanium_filter {
         FilterKind::Itanium
     } else if let Some(width) = rgb_filter {
         FilterKind::Rgb { width, pos_r: 0 }
     } else if let Some(channels) = audio_filter {
         FilterKind::Audio { channels }
+    } else if arm_filter {
+        FilterKind::Arm
     } else if auto_filter {
-        return Some(rars::FilterPolicy::Auto);
-    } else if no_filter
-        && rars::supports(
-            target,
-            rars::WriterOption::Filter,
-            rars::PlanShape::new().compressed(true),
-        )
-    {
-        return Some(rars::FilterPolicy::None);
+        return Some(FilterPolicy::Auto);
+    } else if no_filter {
+        return Some(FilterPolicy::None);
     } else {
         return None;
     };
-    Some(rars::FilterPolicy::Explicit(FilterSpec::whole(kind)))
-}
-
-const RAR13_VOLUME_INPUTS: &str = "RAR 1.3 volume sets hold one regular input file";
-
-/// What a legacy volume set needs.
-struct LegacyVolumeWrite<'a> {
-    write_plan: AddWritePlan,
-    input_paths: &'a [PathBuf],
-    base_dir: Option<&'a Path>,
-    archive_path: &'a Path,
-    target: ArchiveVersion,
-    compression_level: Option<u8>,
-    dictionary_size: Option<usize>,
-    password: Option<&'a [u8]>,
-    solid: bool,
-    header_encryption: bool,
-    archive_comment: Option<&'a [u8]>,
-    file_comment: Option<&'a [u8]>,
-    volume_size: usize,
-    compress: bool,
-    /// Where a large compressed RAR 1.3 member is packed before it is split.
-    resources: rars::WriterResources,
-}
-
-/// Every legacy set is written a volume at a time; members are read from
-/// their files as they are packed.
-fn write_legacy_volumes(plan: LegacyVolumeWrite<'_>, progress: &CliProgress) -> CliResult<()> {
-    progress.spinner("Scanning inputs");
-    let inputs = collect_inputs(plan.input_paths, plan.base_dir)?;
-    if matches!(plan.write_plan, AddWritePlan::Rar15To40) {
-        return write_rar15_legacy_volumes(&plan, &inputs, progress);
-    }
-    let [input] = inputs.as_slice() else {
-        return Err(RAR13_VOLUME_INPUTS.into());
-    };
-    if input.is_directory {
-        return Err(RAR13_VOLUME_INPUTS.into());
-    }
-    progress.finish(format!(
-        "Found 1 entry ({})",
-        indicatif::HumanBytes(input.size)
-    ));
-    let entry = rar13::StreamingEntry::new(input.name.clone(), input.source())
-        .with_file_time(input.dos_time())
-        .with_file_attr(input.file_attr);
-    // The plan has already refused both of these for a RAR 1.3 set; passing
-    // them on leaves the writer's own refusal as the backstop.
-    let entry = match plan.file_comment {
-        Some(comment) => entry.with_file_comment(comment.to_vec()),
-        None => entry,
-    };
-    let entry = match plan.password {
-        Some(password) => entry.with_password(password.to_vec()),
-        None => entry,
-    };
-    let mut options = Rar13WriterOptions::new(plan.target, plan.features());
-    if let Some(level) = plan.compression_level {
-        options = options.with_compression_level(level);
-    }
-    plan.write_volume_set(progress, input.size, |sink| {
-        rar13::write_volumes_to(
-            &entry,
-            options,
-            plan.coding(),
-            plan.volume_size,
-            sink,
-            &plan.resources,
-            Some(progress),
-        )
-    })
-}
-
-/// Stored members copy straight from their sources; a compressed one is held only while it is coded.
-fn write_rar15_legacy_volumes(
-    plan: &LegacyVolumeWrite<'_>,
-    inputs: &[input::LazyInput],
-    progress: &CliProgress,
-) -> CliResult<()> {
-    let total: u64 = inputs.iter().map(|input| input.size).sum();
-    progress.finish(format!(
-        "Found {} entries ({})",
-        inputs.len(),
-        indicatif::HumanBytes(total)
-    ));
-    let entries: Vec<_> = inputs
-        .iter()
-        .map(|input| rar15_streaming_entry(input, plan.file_comment, plan.password))
-        .collect();
-    let mut options = Rar15WriterOptions::new(plan.target, plan.features());
-    if let Some(level) = plan.compression_level {
-        options = options.with_compression_level(level);
-    }
-    if let Some(size) = plan.dictionary_size {
-        options = options.with_dictionary_size(size);
-    }
-    plan.write_volume_set(progress, total, |sink| {
-        rars::rar15_40::write_volumes_with_comment_to(
-            &entries,
-            options,
-            plan.coding(),
-            plan.archive_comment,
-            plan.volume_size,
-            sink,
-            &plan.resources,
-            Some(progress),
-        )
-    })
-}
-
-fn rar15_streaming_entry(
-    input: &input::LazyInput,
-    file_comment: Option<&[u8]>,
-    password: Option<&[u8]>,
-) -> rars::rar15_40::StreamingEntry {
-    let entry = rars::rar15_40::StreamingEntry::new(input.name.clone(), input.source())
-        .with_file_time(input.dos_time())
-        .with_file_attr(rar15_file_attr(input.unix_mode, input.file_attr))
-        .with_host_os(RAR15_HOST_NATIVE);
-    let entry = match file_comment {
-        Some(comment) => entry.with_file_comment(comment.to_vec()),
-        None => entry,
-    };
-    match password {
-        Some(password) => entry.with_password(password.to_vec()),
-        None => entry,
-    }
-}
-
-impl LegacyVolumeWrite<'_> {
-    fn features(&self) -> FeatureSet {
-        let mut features = FeatureSet::store_only();
-        features.solid = self.solid;
-        features.header_encryption = self.header_encryption;
-        features
-    }
-
-    fn coding(&self) -> MemberCoding {
-        if self.compress {
-            MemberCoding::Compressed
-        } else {
-            MemberCoding::Stored
-        }
-    }
-
-    /// Hands volumes to disk as `write` finishes each one, and names the set
-    /// once it is complete.
-    fn write_volume_set(
-        &self,
-        progress: &CliProgress,
-        total: u64,
-        write: impl FnOnce(&mut CliVolumeSink<'_>) -> rars::Result<()>,
-    ) -> CliResult<()> {
-        progress.bar(
-            if self.compress {
-                "Compressing volumes"
-            } else {
-                "Writing volumes"
-            },
-            total,
-        );
-        let mut sink = CliVolumeSink::new(self.archive_path, |first, index, _| {
-            volume_part_path(first, index)
-        });
-        let result = write(&mut sink);
-        let paths = sink.finish(result)?;
-        progress.finish("Volumes written");
-        print_created_volumes(&paths);
-        Ok(())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_plain_rar50_streaming(
-    input_paths: &[PathBuf],
-    base_dir: Option<&Path>,
-    archive_path: &Path,
-    target: ArchiveVersion,
-    compression_level: Option<u8>,
-    dictionary_size: Option<usize>,
-    memory_limit: Option<usize>,
-    max_memory: Option<usize>,
-    temp_dir: Option<&Path>,
-    password: Option<&[u8]>,
-    solid: bool,
-    header_encryption: bool,
-    recovery_percent: Option<u64>,
-    filter_policy: rars::rar50::FilterPolicy,
-    quick_open: bool,
-    blake2sp: bool,
-    archive_comment: Option<&[u8]>,
-    file_comment: Option<&[u8]>,
-    archive_name: Option<&[u8]>,
-    volume_size: Option<u64>,
-    progress: &CliProgress,
-) -> CliResult<()> {
-    progress.spinner("Scanning inputs");
-    let inputs = collect_inputs(input_paths, base_dir)?;
-    let total: u64 = inputs.iter().map(|entry| entry.size).sum();
-    progress.finish(format!(
-        "Found {} entries ({})",
-        inputs.len(),
-        indicatif::HumanBytes(total)
-    ));
-    let entries: Vec<_> = inputs
-        .into_iter()
-        .map(|entry| {
-            let source = entry.source();
-            let mtime = entry.unix_seconds();
-            let name = if cfg!(unix) {
-                rars::filename::encode_rar50(&entry.name).into_owned()
-            } else {
-                entry.name
-            };
-            let entry = rars::rar50::ArchiveEntry::new(name, source)
-                .with_directory(entry.is_directory)
-                .with_mtime(mtime)
-                .with_attributes(u64::from(
-                    entry
-                        .unix_mode
-                        .unwrap_or_else(|| u32::from(entry.file_attr)),
-                ))
-                .with_host_os(RAR50_HOST_NATIVE);
-            let entry = match file_comment {
-                Some(comment) => entry.with_service(rars::rar50::ServiceEntry::new(
-                    b"CMT".to_vec(),
-                    comment.to_vec(),
-                )),
-                None => entry,
-            };
-            match password {
-                Some(password) => entry.with_password(password.to_vec()),
-                None => entry,
-            }
-        })
-        .collect();
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = header_encryption;
-    features.solid = solid;
-    features.quick_open = quick_open;
-    features.blake2sp = blake2sp;
-    let mut options = rars::rar50::WriterOptions::new(target, features);
-    if let Some(level) = compression_level {
-        options = options.with_compression_level(level);
-    }
-    if let Some(size) = dictionary_size {
-        options = options.with_dictionary_size(size as u64);
-    }
-    let default_temp = archive_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let mut resources = writer_resources(memory_limit);
-    if let Some(limit) = max_memory {
-        resources = resources.with_max_memory_bytes(limit as u64);
-    }
-    if let Some(directory) = temp_dir.or(default_temp) {
-        resources = resources.with_temp_dir(directory);
-    }
-    if recovery_percent.is_some() {
-        eprintln!("{RAR50_STRUCTURAL_RR_WARNING}");
-    }
-    let metadata = archive_name.map(|name| rars::rar50::ArchiveMetadataEntry {
-        name: Some(name),
-        creation_time: Some(current_filetime()),
-    });
-    let extras = streaming_extras(recovery_percent, filter_policy, archive_comment, metadata);
-    progress.spinner("Preparing compression");
-    progress.bar("Compressing archive", total);
-    if let Some(volume_size) = volume_size {
-        if archive_path == Path::new("-") || archive_path == Path::new("/dev/stdout") {
-            return Err("volume sets cannot be written to stdout".into());
-        }
-        let mut sink = CliVolumeSink::new(archive_path, rar50_volume_part_path);
-        let result = rars::rar50::write_streaming_volumes_with_progress(
-            &entries,
-            options,
-            extras,
-            volume_size,
-            &mut sink,
-            &resources,
-            Some(progress),
-        );
-        let paths = sink.finish(result)?;
-        progress.finish("Volumes written");
-        print_created_volumes(&paths);
-        return Ok(());
-    }
-    write_archive_streaming(archive_path, |output| {
-        match output {
-            ArchiveDestination::File(file) => rars::rar50::write_seekable_archive_with_progress(
-                &entries,
-                options,
-                extras.clone(),
-                &resources,
-                Some(progress),
-                file,
-            ),
-            ArchiveDestination::Pipe(pipe) => rars::rar50::write_streaming_archive_with_progress(
-                &entries,
-                options,
-                extras.clone(),
-                &resources,
-                Some(progress),
-                pipe,
-            ),
-        }?;
-        Ok(())
-    })?;
-    progress.finish("Archive written");
-    eprintln!("created {}", archive_path.display());
-    Ok(())
-}
-
-/// Writes each volume to a temporary file, then renames the set once the
-/// number of volumes is known, since that decides how the parts are numbered.
-/// Only a volume that replaces an existing file is synced.
-struct CliVolumeSink<'a> {
-    first_path: &'a Path,
-    temporaries: Vec<PathBuf>,
-    /// Names part `index` of a set of `total`.
-    part_path: fn(&Path, usize, usize) -> CliResult<PathBuf>,
-}
-
-impl<'a> CliVolumeSink<'a> {
-    fn new(first_path: &'a Path, part_path: fn(&Path, usize, usize) -> CliResult<PathBuf>) -> Self {
-        Self {
-            first_path,
-            temporaries: Vec::new(),
-            part_path,
-        }
-    }
-
-    fn finish(self, result: rars::Result<()>) -> CliResult<Vec<PathBuf>> {
-        self.finish_with_rename(result, |source, destination| {
-            fs::rename(source, destination)
-        })
-    }
-
-    fn finish_with_rename(
-        self,
-        result: rars::Result<()>,
-        mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
-    ) -> CliResult<Vec<PathBuf>> {
-        result?;
-        let paths = (0..self.temporaries.len())
-            .map(|index| (self.part_path)(self.first_path, index, self.temporaries.len()))
-            .collect::<CliResult<Vec<_>>>()?;
-        // Check every destination before moving any existing archive out of the way.
-        for path in &paths {
-            match fs::symlink_metadata(path) {
-                Ok(meta) if meta.is_dir() => {
-                    return Err(
-                        format!("volume destination '{}' is a directory", path.display()).into(),
-                    )
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        // A volume that replaces an existing one is synced first, as a single
-        // archive is; a new one is not.
-        for (temporary, path) in self.temporaries.iter().zip(&paths) {
-            rars::publish::sync_staged_if_replacing(temporary, path)?;
-        }
-        let mut backups = Vec::new();
-        let mut published = 0;
-        let publication = (|| -> CliResult<()> {
-            for path in &paths {
-                match fs::symlink_metadata(path) {
-                    Ok(_) => {
-                        let (backup, file) = create_streaming_archive_temp(path)?;
-                        drop(file);
-                        if let Err(error) = fs::rename(path, &backup) {
-                            let _ = fs::remove_file(&backup);
-                            return Err(error.into());
-                        }
-                        backups.push((path.clone(), backup));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            for (temporary, path) in self.temporaries.iter().zip(&paths) {
-                rename(temporary, path)?;
-                published += 1;
-            }
-            Ok(())
-        })();
-        if let Err(error) = publication {
-            // A volume set cannot be published atomically. Recover from ordinary
-            // rename failures; if recovery itself fails, retain backups and report
-            // their locations instead of deleting the user's previous archives.
-            let mut failures = Vec::new();
-            for path in paths[..published].iter().rev() {
-                if let Err(error) = fs::remove_file(path) {
-                    failures.push(format!("cannot remove '{}': {error}", path.display()));
-                }
-            }
-            for (path, backup) in backups.iter().rev() {
-                if let Err(error) = fs::rename(backup, path) {
-                    failures.push(format!(
-                        "cannot restore '{}': {error}; backup retained at '{}'",
-                        path.display(),
-                        backup.display()
-                    ));
-                }
-            }
-            if failures.is_empty() {
-                return Err(error);
-            }
-            return Err(format!(
-                "{error}; volume rollback incomplete: {}",
-                failures.join("; ")
-            )
-            .into());
-        }
-        let mut cleanup_errors = Vec::new();
-        for (_, backup) in backups {
-            if let Err(error) = fs::remove_file(&backup) {
-                cleanup_errors.push(format!("'{}': {error}", backup.display()));
-            }
-        }
-        if !cleanup_errors.is_empty() {
-            return Err(format!(
-                "volumes published, but cannot remove backups: {}",
-                cleanup_errors.join("; ")
-            )
-            .into());
-        }
-        Ok(paths)
-    }
-}
-
-impl Drop for CliVolumeSink<'_> {
-    fn drop(&mut self) {
-        for temporary in &self.temporaries {
-            let _ = fs::remove_file(temporary);
-        }
-    }
-}
-
-impl rars::rar50::VolumeSink for CliVolumeSink<'_> {
-    fn expect_volumes(&mut self, total: u64) -> rars::Result<()> {
-        // Names only get harder to form as the index grows.
-        let total = usize::try_from(total).unwrap_or(usize::MAX);
-        for index in [0, total.saturating_sub(1)] {
-            (self.part_path)(self.first_path, index, total)
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    fn start_volume(&mut self, index: u64) -> rars::Result<Box<dyn rars::rar50::VolumeOutput>> {
-        Ok(Box::new(self.stage_volume(index)?))
-    }
-
-    fn start_readable_volume(
-        &mut self,
-        index: u64,
-    ) -> rars::Result<Option<Box<dyn rars::rar50::ReadableVolumeOutput>>> {
-        Ok(Some(Box::new(self.stage_volume(index)?)))
-    }
-}
-
-impl CliVolumeSink<'_> {
-    fn stage_volume(&mut self, index: u64) -> rars::Result<fs::File> {
-        // Refuse a name that cannot exist before writing a volume that would need it.
-        let part = usize::try_from(index).unwrap_or(usize::MAX);
-        (self.part_path)(self.first_path, part, part.saturating_add(1))
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let base = self
-            .first_path
-            .with_file_name(format!("rars-volume-{index:06}"));
-        // Exclusive creation prevents concurrent writers from sharing or
-        // truncating each other's staging files, even within one process.
-        let (temporary, file) = create_streaming_archive_temp(&base)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        self.temporaries.push(temporary);
-        Ok(file)
-    }
-}
-
-/// Archive-level options for a streaming write.
-/// RAR 5 looks for a data filter by default, because it usually pays and the
-/// cost is compression time rather than memory. That holds for solid archives
-/// too, which choose filters run by run. Stored members are not compressed at
-/// all, so they take none.
-fn rar50_filter_policy(
-    no_filter: bool,
-    store: bool,
-    delta_filter: Option<usize>,
-    e8_filter: Option<bool>,
-    arm_filter: bool,
-) -> rars::rar50::FilterPolicy {
-    use rars::rar50::{FilterKind, FilterPolicy};
-    if let Some(channels) = delta_filter {
-        return FilterPolicy::explicit(FilterKind::Delta { channels });
-    }
-    if let Some(include_e9) = e8_filter {
-        return FilterPolicy::explicit(if include_e9 {
-            FilterKind::E8E9
-        } else {
-            FilterKind::E8
-        });
-    }
-    if arm_filter {
-        return FilterPolicy::explicit(FilterKind::Arm);
-    }
-    if no_filter || store {
-        return FilterPolicy::None;
-    }
-    FilterPolicy::Auto
-}
-
-/// Quick open is deliberately absent: it rides on the feature set, which is
-/// what `validate_plan` reads, and saying it twice is how the streaming writer
-/// came to accept it in one place and drop it in the other.
-fn streaming_extras<'a>(
-    recovery_percent: Option<u64>,
-    filter_policy: rars::rar50::FilterPolicy,
-    comment: Option<&'a [u8]>,
-    metadata: Option<rars::rar50::ArchiveMetadataEntry<'a>>,
-) -> rars::rar50::ArchiveExtras<'a> {
-    let mut extras = rars::rar50::ArchiveExtras::default()
-        .with_recovery_percent(recovery_percent)
-        .with_filter_policy(filter_policy);
-    if let Some(comment) = comment {
-        extras = extras.with_comment(comment);
-    }
-    if let Some(metadata) = metadata {
-        extras = extras.with_metadata(metadata);
-    }
-    extras
-}
-
-/// Writes an archive to its final path through a temporary file, so a write
-/// that fails part way leaves no half-finished archive behind. `-` and
-/// `/dev/stdout` go straight out, where there is nothing to rename.
-fn write_archive_streaming(
-    archive_path: &Path,
-    write: impl FnOnce(ArchiveDestination<'_>) -> CliResult<()>,
-) -> CliResult<()> {
-    if archive_path == Path::new("-") || archive_path == Path::new("/dev/stdout") {
-        return write(ArchiveDestination::Pipe(&mut std::io::stdout()));
-    }
-    write_archive_file(archive_path, |file| write(ArchiveDestination::File(file)))
-}
-
-/// Where an archive goes: a file a writer can go back in to finish a header, or
-/// a pipe it cannot.
-enum ArchiveDestination<'a> {
-    File(&'a mut fs::File),
-    Pipe(&'a mut dyn Write),
+    Some(FilterPolicy::explicit(kind))
 }
 
 /// Replaces the destination entry only after writing succeeds. The archive is
@@ -2505,20 +1882,6 @@ pub(crate) fn resolve_password_args(args: &PasswordArgs) -> CliResult<Option<Pas
     resolve_password(args.password.as_deref(), args.password_file.as_deref())
 }
 
-/// The writer's resources under `--memory-limit`, which sets working memory.
-///
-/// Each job stays planned within the default limit, or within `limit` when
-/// that is lower, so raising it only lets more jobs run at once and never
-/// changes the archive. Planning a member within a raised limit codes it
-/// whole (#316).
-fn writer_resources(memory_limit: Option<usize>) -> rars::WriterResources {
-    let resources = rars::WriterResources::default();
-    match memory_limit {
-        Some(limit) => resources.with_memory_limit(limit as u64),
-        None => resources,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2570,23 +1933,6 @@ mod tests {
         assert!(panic.is_err());
         assert!(sibling_finished.load(Ordering::SeqCst));
         assert_eq!((0..16usize).into_par_iter().sum::<usize>(), 120);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn volume_preflight_reports_parent_symlink_loops_and_cleans_staging() {
-        let root = crate::scratch::case("volume-preflight-symlink-loop");
-        let first = root.join("archive.rar");
-        let blocked = root.join("loop/archive.rar");
-        std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
-        let mut sink = stage_two_volumes(&first);
-        sink.first_path = &blocked;
-        let error = sink.finish(Ok(())).unwrap_err();
-        assert_eq!(error.exit_code(), 1);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-        assert!(std::fs::symlink_metadata(root.join("loop"))
-            .unwrap()
-            .is_symlink());
     }
 
     fn append_rar50_test_header(bytes: &mut Vec<u8>, body: &[u8]) {
@@ -2840,41 +2186,6 @@ mod tests {
     }
 
     #[test]
-    fn volume_publication_reports_backup_cleanup_failure_after_success() {
-        let root = crate::scratch::case("volume-backup-cleanup-failure");
-        let first = root.join("archive.rar");
-        let paths: Vec<_> = (0..2)
-            .map(|i| super::rar50_volume_part_path(&first, i, 2).unwrap())
-            .collect();
-        std::fs::write(&paths[0], b"old archive").unwrap();
-        let retained = root.join("retained-original");
-        let mut blocked_backup = None;
-        let error = stage_two_volumes(&first)
-            .finish_with_rename(Ok(()), |source, destination| {
-                if blocked_backup.is_none() {
-                    let backup = std::fs::read_dir(&root)?
-                        .map(|entry| entry.unwrap().path())
-                        .find(|path| std::fs::read(path).is_ok_and(|bytes| bytes == b"old archive"))
-                        .unwrap();
-                    // Simulate an external replacement after backup creation. The
-                    // real cleanup must report its error without undoing publication.
-                    std::fs::rename(&backup, &retained)?;
-                    std::fs::create_dir(&backup)?;
-                    blocked_backup = Some(backup);
-                }
-                std::fs::rename(source, destination)
-            })
-            .unwrap_err();
-        let error = error.to_string();
-        assert!(error.contains("volumes published, but cannot remove backups"));
-        assert!(error.contains(&blocked_backup.unwrap().display().to_string()));
-        assert_eq!(std::fs::read(retained).unwrap(), b"old archive");
-        for (i, path) in paths.iter().enumerate() {
-            assert_eq!(std::fs::read(path).unwrap(), format!("new {i}").as_bytes());
-        }
-    }
-
-    #[test]
     fn add_command_validation_and_filter_selection_preserve_explicit_requests() {
         use clap::Parser;
         let arguments = || {
@@ -2912,26 +2223,22 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("solid output requires compression"));
-        for target in [
-            super::ArchiveVersion::Rar13,
-            super::ArchiveVersion::Rar50,
-            super::ArchiveVersion::Rar70,
-        ] {
-            assert!(super::AddWritePlan::for_target(target).is_err());
-        }
-        use rars::rar50::FilterPolicy;
-        assert!(matches!(
-            super::rar50_filter_policy(false, false, None, None, false),
-            FilterPolicy::Auto
-        ));
-        assert!(matches!(
-            super::rar50_filter_policy(true, false, None, None, false),
-            FilterPolicy::None
-        ));
-        assert!(matches!(
-            super::rar50_filter_policy(false, true, None, None, false),
-            FilterPolicy::None
-        ));
+        use rars::{FilterKind, FilterPolicy};
+        let none = super::filter_policy(false, false, None, None, false, None, None, false);
+        assert_eq!(none, None, "nothing asked leaves the writer's choice");
+        assert_eq!(
+            super::filter_policy(false, true, None, None, false, None, None, false),
+            Some(FilterPolicy::None)
+        );
+        assert_eq!(
+            super::filter_policy(true, false, None, None, false, None, None, false),
+            Some(FilterPolicy::Auto)
+        );
+        // A named filter wins over --no-filter.
+        assert_eq!(
+            super::filter_policy(false, true, Some(2), None, false, None, None, false),
+            Some(FilterPolicy::explicit(FilterKind::Delta { channels: 2 }))
+        );
     }
 
     #[test]
@@ -3089,134 +2396,10 @@ mod tests {
         }
     }
 
-    fn stage_two_volumes(first_path: &std::path::Path) -> super::CliVolumeSink<'_> {
-        use rars::rar50::VolumeSink;
-        use std::io::Write;
-        let mut sink = super::CliVolumeSink::new(first_path, super::rar50_volume_part_path);
-        for index in 0..2 {
-            sink.start_volume(index)
-                .unwrap()
-                .write_all(format!("new {index}").as_bytes())
-                .unwrap();
-        }
-        sink
-    }
-
-    #[test]
-    fn volume_publication_rolls_back_after_a_later_rename_fails() {
-        use std::fs;
-        for second_exists in [false, true] {
-            let root = crate::scratch::case("volume-rollback");
-            let first = root.join("archive.rar");
-            let paths: Vec<_> = (0..2)
-                .map(|i| rar50_volume_part_path(&first, i, 2).unwrap())
-                .collect();
-            fs::write(&paths[0], b"old 0").unwrap();
-            if second_exists {
-                fs::write(&paths[1], b"old 1").unwrap();
-            }
-            let result =
-                stage_two_volumes(&first).finish_with_rename(Ok(()), |source, destination| {
-                    if destination == paths[1] {
-                        return Err(std::io::Error::other("injected publication failure"));
-                    }
-                    fs::rename(source, destination)
-                });
-            assert!(result.is_err());
-            assert_eq!(fs::read(&paths[0]).unwrap(), b"old 0");
-            if second_exists {
-                assert_eq!(fs::read(&paths[1]).unwrap(), b"old 1");
-            } else {
-                assert!(!paths[1].exists());
-            }
-            assert_eq!(
-                fs::read_dir(&root).unwrap().count(),
-                1 + usize::from(second_exists)
-            );
-        }
-    }
-
-    #[test]
-    fn volume_publication_checks_destinations_before_replacing_any() {
-        use std::fs;
-        let root = crate::scratch::case("volume-preflight");
-        let first = root.join("archive.rar");
-        let paths: Vec<_> = (0..2)
-            .map(|i| rar50_volume_part_path(&first, i, 2).unwrap())
-            .collect();
-        fs::write(&paths[0], b"old").unwrap();
-        fs::create_dir(&paths[1]).unwrap();
-        assert!(stage_two_volumes(&first).finish(Ok(())).is_err());
-        assert_eq!(fs::read(&paths[0]).unwrap(), b"old");
-        assert!(paths[1].is_dir());
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn failed_volume_rollback_retains_and_reports_the_old_archive_backup() {
-        use std::fs;
-        let root = crate::scratch::case("volume-rollback-failure");
-        let first = root.join("archive.rar");
-        let paths: Vec<_> = (0..2)
-            .map(|i| rar50_volume_part_path(&first, i, 2).unwrap())
-            .collect();
-        fs::write(&paths[0], b"old archive").unwrap();
-        let error = stage_two_volumes(&first)
-            .finish_with_rename(Ok(()), |source, destination| {
-                if destination == paths[1] {
-                    // Simulate an external change that prevents rollback too.
-                    fs::remove_file(&paths[0])?;
-                    fs::create_dir(&paths[0])?;
-                    return Err(std::io::Error::other("injected publication failure"));
-                }
-                fs::rename(source, destination)
-            })
-            .unwrap_err();
-        let remaining: Vec<_> = fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(remaining.len(), 2);
-        let backup = remaining.iter().find(|path| path.is_file()).unwrap();
-        assert_eq!(fs::read(backup).unwrap(), b"old archive");
-        assert!(error.to_string().contains("rollback incomplete"));
-        assert!(error.to_string().contains(&backup.display().to_string()));
-    }
-
-    #[test]
-    fn volume_staging_is_exclusive_and_cleaned_on_failure_or_drop() {
-        let root = crate::scratch::case("volume-cleanup");
-        let first = root.join("archive.rar");
-        let one = stage_two_volumes(&first);
-        let two = stage_two_volumes(&first);
-        assert!(one
-            .temporaries
-            .iter()
-            .all(|path| !two.temporaries.contains(path)));
-        assert!(one.finish(Err(Error::Cancelled)).is_err());
-        drop(two);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn volume_publication_replaces_existing_set_and_removes_backups() {
-        use std::fs;
-        let root = crate::scratch::case("volume-success");
-        let first = root.join("archive.rar");
-        for index in 0..2 {
-            fs::write(rar50_volume_part_path(&first, index, 2).unwrap(), b"old").unwrap();
-        }
-        let paths = stage_two_volumes(&first).finish(Ok(())).unwrap();
-        for (index, path) in paths.iter().enumerate() {
-            assert_eq!(fs::read(path).unwrap(), format!("new {index}").as_bytes());
-        }
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
-    }
-
     use super::{display_text, parse_size, retry_hint};
     use crate::output::redirection_warning;
     use crate::password::{error_needs_password, should_prompt_password};
-    use crate::volumes::{infer_part_index, rar50_volume_part_path, volume_part_path};
+    use crate::volumes::{infer_part_index, volume_part_path};
     use rars::Error;
     use std::path::{Path, PathBuf};
 
@@ -3318,22 +2501,6 @@ mod tests {
     fn password_prompt_is_gated_on_terminal_stdin() {
         assert!(!should_prompt_password(false));
         assert!(should_prompt_password(true));
-    }
-
-    #[test]
-    fn rar50_volume_part_path_does_not_duplicate_existing_part_suffix() {
-        assert_eq!(
-            rar50_volume_part_path(Path::new("archive.part01.rar"), 0, 20).unwrap(),
-            PathBuf::from("archive.part01.rar")
-        );
-        assert_eq!(
-            rar50_volume_part_path(Path::new("archive.part01.rar"), 1, 20).unwrap(),
-            PathBuf::from("archive.part02.rar")
-        );
-        assert_eq!(
-            rar50_volume_part_path(Path::new("archive.rar"), 0, 20).unwrap(),
-            PathBuf::from("archive.part01.rar")
-        );
     }
 
     #[test]

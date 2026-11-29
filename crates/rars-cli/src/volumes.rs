@@ -10,17 +10,6 @@ pub(crate) fn volume_part_path(first_path: &Path, index: usize) -> CliResult<Pat
         .ok_or("old-style volume names run out after .z99")?)
 }
 
-pub(crate) fn rar50_volume_part_path(
-    first_path: &Path,
-    index: usize,
-    total_parts: usize,
-) -> CliResult<PathBuf> {
-    Ok(
-        volume_name::for_writing(first_path, VolumeNaming::Part, index, total_parts)
-            .ok_or("RAR 5 volume path needs a file name")?,
-    )
-}
-
 pub(crate) fn sort_volume_paths(paths: &mut [PathBuf]) {
     paths.sort_by(|a, b| {
         volume_sort_key(Path::new(a))
@@ -232,15 +221,15 @@ mod tests {
             ("set.part2.part3.rar", "set.part2.part01.rar"),
         ] {
             assert_eq!(
-                rar50_volume_part_path(Path::new(input), 0, 2).unwrap(),
+                volume_name::for_writing(Path::new(input), VolumeNaming::Part, 0, 2).unwrap(),
                 Path::new(expected)
             );
         }
         assert_eq!(
-            rar50_volume_part_path(first, 9, 100).unwrap(),
+            volume_name::for_writing(first, VolumeNaming::Part, 9, 100).unwrap(),
             Path::new("dir/set.part010.rar")
         );
-        assert!(rar50_volume_part_path(Path::new("/"), 0, 1).is_err());
+        assert!(volume_name::for_writing(Path::new("/"), VolumeNaming::Part, 0, 1).is_none());
     }
 
     #[test]
@@ -508,7 +497,10 @@ mod tests {
             discover_sibling_volumes(&first),
             vec![first.clone(), second.clone()]
         );
-        assert_eq!(rar50_volume_part_path(&first, 1, 2).unwrap(), second);
+        assert_eq!(
+            volume_name::for_writing(&first, VolumeNaming::Part, 1, 2).unwrap(),
+            second
+        );
         assert_eq!(discover_sibling_volumes(&other), vec![other]);
     }
 
