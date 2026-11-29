@@ -2083,6 +2083,10 @@ pub(crate) fn seed_chains(
 /// The run need not search a tree in a window of its own
 /// ([`searches_tree`]): the tail of a run that does is coded on the tree
 /// that run's parse has built, which holds what this one does.
+///
+/// The noise verdicts the shares hold, a byte per 1 KiB of history, are freed
+/// before the run's parse allocates anything, so the run's coding charge
+/// covers them.
 pub(crate) fn seed_run_tree(
     window: &[u8],
     run: Range<usize>,

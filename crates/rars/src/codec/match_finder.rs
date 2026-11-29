@@ -32,6 +32,8 @@
 //! gigabytes keep only their low half; `resolve` measures back from the newest
 //! position inserted to recover the rest.
 
+#[cfg(feature = "write")]
+use super::noise::{NoiseScan, StrideKind, StrideVerdicts};
 use super::workspace::{Allowance, Buffer};
 use super::Result;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
@@ -61,9 +63,42 @@ fn resolve(newest: usize, link: u32) -> usize {
     newest - (newest as u32).wrapping_sub(link) as usize
 }
 
+/// The multiplier of [`mix`].
+const MIX: u32 = 0x9E37_79B1;
+
 /// The multiplicative mix every finder hashes with.
 fn mix(value: u32, bits: u32) -> usize {
-    (value.wrapping_mul(0x9E37_79B1) >> (32 - bits)) as usize
+    (value.wrapping_mul(MIX) >> (32 - bits)) as usize
+}
+
+/// Which of up to 64 positions a hash share owns, as bits from the first:
+/// those whose four bytes of `bytes`, times [`MIX`], are from `low` to `low +
+/// most`. `bytes` runs three past the last position.
+///
+/// It takes no branch per position, since a share owns about one position
+/// in as many as there are shares and no branch predicts that, and a whole
+/// 64 vectorizes.
+#[cfg(feature = "write")]
+#[inline]
+fn owned_positions(bytes: &[u8], low: u32, most: u32) -> u64 {
+    let owns = |word: &[u8]| {
+        let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        word.wrapping_mul(MIX).wrapping_sub(low) <= most
+    };
+    let mut flags = [false; 64];
+    if let Ok(bytes) = <&[u8; 67]>::try_from(bytes) {
+        for (bit, flag) in flags.iter_mut().enumerate() {
+            *flag = owns(&bytes[bit..bit + 4]);
+        }
+    } else {
+        for (flag, word) in flags.iter_mut().zip(bytes.windows(4)) {
+            *flag = owns(word);
+        }
+    }
+    flags
+        .iter()
+        .enumerate()
+        .fold(0, |owned, (bit, &flag)| owned | u64::from(flag) << bit)
 }
 
 #[derive(Debug)]
@@ -803,21 +838,45 @@ impl TreeMatchFinder {
             .end
             .min(input.len().saturating_sub(Self::MIN_MATCH - 1));
         let split = HashShares::balanced(input, range.start..end, shares);
+        // The tree collector leaves the same positions out, in cells counted
+        // from the run the history is for.
+        let cells = range.end;
+        // Without room for the shared verdicts, each share judges its own.
+        let verdicts = (split.len() > 1)
+            .then(|| {
+                StrideVerdicts::with_allowance(range.start..end, cells, &self.allowance()).ok()
+            })
+            .flatten();
         let insert = |share: usize| {
-            let owned = split.owned(share);
-            // The tree collector leaves the same positions out, in cells
-            // counted from the run the history is for.
-            let mut noise = super::noise::NoiseScan::with_cells(range.end);
-            for pos in range.start..end {
-                let hash = self.hash(input, pos);
-                if owned.contains(&HashShares::bucket(hash)) && !noise.skips(input, pos) {
-                    let inserted =
-                        self.descend::<true>(input, pos, hash, len_limit(pos), 0, cut, None);
-                    debug_assert!(
-                        inserted.is_ok(),
-                        "a descent reporting nothing allocates nothing"
-                    );
+            let (low, most) = split.owned_products(share);
+            let mut noise = NoiseScan::with_cells(cells);
+            let mut judging = NoiseScan::with_cells(cells);
+            let mut block = range.start;
+            while block < end {
+                let last = (block + 64).min(end);
+                let mut owned =
+                    owned_positions(&input[block..last + Self::MIN_MATCH - 1], low, most);
+                if owned == 0 {
+                    block = last;
+                    continue;
                 }
+                let kind = verdicts.as_ref().map_or(StrideKind::Mixed, |verdicts| {
+                    verdicts.kind(input, block, &mut judging)
+                });
+                while owned != 0 {
+                    let pos = block + owned.trailing_zeros() as usize;
+                    owned &= owned - 1;
+                    if !kind.skips(&mut noise, input, pos) {
+                        let hash = self.hash(input, pos);
+                        let inserted =
+                            self.descend::<true>(input, pos, hash, len_limit(pos), 0, cut, None);
+                        debug_assert!(
+                            inserted.is_ok(),
+                            "a descent reporting nothing allocates nothing"
+                        );
+                    }
+                }
+                block = last;
             }
         };
         crate::parallel::spread(split.len(), insert);
@@ -1319,6 +1378,18 @@ impl HashShares {
         self.bounds.len() - 1
     }
 
+    /// The products of a four-byte word and [`MIX`] that hash into the
+    /// buckets share `share` owns, as the lowest and how far past it the
+    /// highest is.
+    fn owned_products(&self, share: usize) -> (u32, u32) {
+        let owned = self.owned(share);
+        let shift = 32 - Self::BUCKET_BITS;
+        (
+            (owned.start as u32) << shift,
+            (((owned.len() as u64) << shift) - 1) as u32,
+        )
+    }
+
     /// The buckets share `share` owns.
     fn owned(&self, share: usize) -> std::ops::Range<usize> {
         let range = match share {
@@ -1358,9 +1429,11 @@ pub(crate) struct SeedTree {
 
 #[cfg(feature = "write")]
 impl SeedTree {
-    /// What [`Self::with_allowance`] allocates for a dictionary of `reach`.
+    /// What [`Self::with_allowance`] allocates for a dictionary of `reach`,
+    /// with the noise verdicts its shares hold while they put a history in
+    /// ([`StrideVerdicts`]).
     pub(crate) fn bytes_for_reach(reach: usize) -> usize {
-        TreeMatchFinder::bytes_for_window(reach)
+        TreeMatchFinder::bytes_for_window(reach) + StrideVerdicts::bytes_for(reach)
     }
 
     /// A seed tree for histories up to `reach` long.
@@ -2344,6 +2417,100 @@ mod tests {
                 &input,
                 0..input.len() - 3,
                 |pos| (input.len() - pos).min(nice),
+                cut,
+                shares,
+                &allowance,
+            )
+            .unwrap()
+            .links()
+        };
+        let expected = seed(1);
+        for threads in [1, 2, 8] {
+            crate::parallel::private_pool(threads).install(|| {
+                for shares in [2, 5, 16] {
+                    assert!(
+                        seed(shares) == expected,
+                        "{shares} shares at {threads} threads differ"
+                    );
+                }
+            });
+        }
+    }
+
+    /// Every position belongs to exactly one share, the one owning its
+    /// hash's bucket, in whole blocks and in a short one at the end.
+    #[test]
+    #[cfg(feature = "write")]
+    fn each_position_is_owned_by_the_share_owning_its_bucket() {
+        let input = skewed_input(64 * 1024 + 1000);
+        let positions = 0..input.len() - 3;
+        for shares in [1, 3, 16] {
+            let split = super::HashShares::balanced(&input, positions.clone(), shares);
+            for block in positions.clone().step_by(64) {
+                let last = (block + 64).min(positions.end);
+                let bytes = &input[block..last + 3];
+                let mut seen = 0u64;
+                for share in 0..split.len() {
+                    let (low, most) = split.owned_products(share);
+                    let owned = super::owned_positions(bytes, low, most);
+                    assert_eq!(seen & owned, 0, "{shares} shares, block {block}");
+                    seen |= owned;
+                    for pos in block..last {
+                        let word = u32::from_le_bytes([
+                            input[pos],
+                            input[pos + 1],
+                            input[pos + 2],
+                            input[pos + 3],
+                        ]);
+                        let bucket =
+                            super::HashShares::bucket(super::mix(word, TreeMatchFinder::HASH_BITS));
+                        assert_eq!(
+                            owned >> (pos - block) & 1 != 0,
+                            split.owned(share).contains(&bucket),
+                            "{shares} shares, share {share}, position {pos}"
+                        );
+                    }
+                }
+                assert_eq!(seen, u64::MAX >> (64 - (last - block)));
+            }
+        }
+    }
+
+    /// A tree seeded from history with noise in it, between cells and in
+    /// strides of every kind, is the one seeded on one thread, link for link,
+    /// however many shares and threads it splits between.
+    #[test]
+    #[cfg(all(feature = "write", feature = "parallel"))]
+    fn a_split_leaves_out_the_noise_one_thread_leaves_out() {
+        use crate::codec::noise::{CELL, REACH};
+        let mut state = 0x0dd_ba11_u64;
+        let mut input = busy_input(6 * CELL + 777);
+        // Noise from mid-cell over a cell boundary, a cell of it with text in
+        // the middle, and noise that runs to the end.
+        let mut noise = |bytes: &mut [u8]| {
+            for byte in bytes {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *byte = (state >> 56) as u8;
+            }
+        };
+        noise(&mut input[CELL / 2 + 100..CELL + 5 * REACH]);
+        noise(&mut input[2 * CELL..3 * CELL]);
+        input[2 * CELL + 3 * REACH..2 * CELL + 4 * REACH + 50].fill(b'e');
+        let len = input.len();
+        noise(&mut input[5 * CELL + 123..len]);
+        let (nice, cut) = (48, 12);
+        let allowance = super::Allowance::default();
+        // History from part way into the input, its cells counted from where
+        // it ends.
+        let history = 333..len - 3;
+        let seed = |shares| {
+            TreeMatchFinder::seeded(
+                len,
+                &input,
+                history.clone(),
+                |pos| (len - pos).min(nice),
                 cut,
                 shares,
                 &allowance,
