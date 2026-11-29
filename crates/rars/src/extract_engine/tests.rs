@@ -21,7 +21,7 @@ fn rar50_entry_name(name: &[u8], host_os: u64) -> Vec<u8> {
 }
 
 fn rar50_output_relative_path(name: &[u8], host_os: u64) -> crate::Result<PathBuf> {
-    rar50_relative_path(name, host_os == HOST5_UNIX, false)?
+    rar50_relative_path(name, host_os == HOST5_UNIX, false, cfg!(windows))?
         .ok_or(crate::Error::UnsafePath("nothing left of the name"))
 }
 
@@ -1333,5 +1333,85 @@ fn a_directory_with_no_time_keeps_its_old_one_unless_told_to_leave_it() {
         restore_output_metadata(&outputs).unwrap();
         let modified = fs::metadata(root.join("dir")).unwrap().modified().unwrap();
         assert_eq!(modified == old, keep);
+    }
+}
+
+/// The member name mapping the engine and the npm worker share, under both
+/// destinations' rules. Not run on a Windows build, where `Path` parses a kept
+/// backslash or drive by Windows rules whatever `windows` says; no caller asks
+/// for POSIX rules there.
+#[cfg(not(windows))]
+#[test]
+fn member_output_path_follows_the_destination_rules_it_is_given() {
+    use crate::AttrSource;
+    const RAR5_UNIX: (ArchiveFamily, AttrSource) = (ArchiveFamily::Rar50Plus, AttrSource::Unix);
+    const RAR5_WINDOWS: (ArchiveFamily, AttrSource) = (ArchiveFamily::Rar50Plus, AttrSource::Dos);
+    const RAR4: (ArchiveFamily, AttrSource) = (ArchiveFamily::Rar15To40, AttrSource::Dos);
+    // The name, who wrote it, then where it goes on POSIX and on Windows, `/`-joined:
+    // empty when nothing is left of it, `!` when it is refused.
+    type Case = (
+        &'static [u8],
+        (ArchiveFamily, AttrSource),
+        &'static str,
+        &'static str,
+    );
+    let cases: &[Case] = &[
+        // RAR 5: a backslash is a character, kept only for a Unix-host entry on POSIX.
+        (br"sub\nam.t", RAR5_UNIX, r"sub\nam.t", "sub_nam.t"),
+        (br"sub\nam.t", RAR5_WINDOWS, "sub_nam.t", "sub_nam.t"),
+        (br"..\..\pwn", RAR5_UNIX, r"..\..\pwn", ".._.._pwn"),
+        (br"..\..\pwn", RAR5_WINDOWS, ".._.._pwn", ".._.._pwn"),
+        (b"../../etc/passwd", RAR5_UNIX, "etc/passwd", "etc/passwd"),
+        (b"C:/x.txt", RAR5_UNIX, "C:/x.txt", "!"),
+        (br"C:\x.txt", RAR5_WINDOWS, "C:_x.txt", "!"),
+        (b"//server/share/x", RAR5_WINDOWS, "x", "x"),
+        (b"a/..", RAR5_UNIX, "", ""),
+        (b"..", RAR5_UNIX, "!", "!"),
+        // RAR 1.5-4.x: a backslash separates.
+        (br"sub\nam.t", RAR4, "sub/nam.t", "sub/nam.t"),
+        (br"..\..\pwn", RAR4, "pwn", "pwn"),
+        (br"C:\x.txt", RAR4, "C:/x.txt", "!"),
+        (br"\\server\share\x", RAR4, "x", "x"),
+    ];
+    for &(name, (family, source), posix, windows) in cases {
+        let meta = ExtractedEntryMeta::new(name.to_vec(), None, 0, false).with_attr_source(source);
+        for (rules, expected) in [(false, posix), (true, windows)] {
+            assert_eq!(
+                mapped_path(&meta, family, rules),
+                expected,
+                "{} {family:?} {source:?} windows={rules}",
+                String::from_utf8_lossy(name)
+            );
+        }
+    }
+    // A directory may end in a separator; a file may not.
+    for rules in [false, true] {
+        let directory = ExtractedEntryMeta::new(b"dir/".to_vec(), None, 0, true);
+        assert_eq!(
+            mapped_path(&directory, ArchiveFamily::Rar50Plus, rules),
+            "dir"
+        );
+        let file = ExtractedEntryMeta::new(b"dir/".to_vec(), None, 0, false);
+        assert_eq!(mapped_path(&file, ArchiveFamily::Rar50Plus, rules), "!");
+    }
+}
+
+/// Where `member_output_path` puts a member, `/`-joined, checking a RAR 5 member
+/// keeps its stored name; empty for nothing left, `!` for a refused name.
+#[cfg(not(windows))]
+fn mapped_path(meta: &ExtractedEntryMeta, family: ArchiveFamily, windows: bool) -> String {
+    match member_output_path(meta, family, None, windows) {
+        Ok(Some((name, path))) => {
+            if family == ArchiveFamily::Rar50Plus {
+                assert_eq!(&*name, meta.name.as_slice());
+            }
+            path.components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        }
+        Ok(None) => String::new(),
+        Err(Error::UnsafePath(_)) => "!".to_string(),
+        Err(error) => panic!("{error}"),
     }
 }
