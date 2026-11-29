@@ -159,7 +159,7 @@ impl PublishState {
         self.identities.contains(identity)
     }
 
-    /// Whether this run published or made the directory `identity`.
+    /// Whether this run published `identity`, or made it as a directory.
     pub(crate) fn made_here(&self, identity: &FileIdentity) -> bool {
         self.identities.contains(identity)
             || self
@@ -314,8 +314,7 @@ impl PublishState {
         let name = &output.meta.name;
         let refuse = |error| output::refused_path(error, name);
         let directory = output.meta.is_directory;
-        // Under `Never` an existing file already stops the rename, so only
-        // `Always` needs to know which files this run wrote.
+        // Only `Always` refuses here a file this run wrote.
         let tracked = !repeats_allowed && self.overwrite == OverwritePolicy::Always;
         let repeated = || {
             Err(crate::Error::InvalidHeader(
@@ -388,7 +387,8 @@ impl PublishState {
         let Some(published) = published else {
             return Ok(false);
         };
-        if tracked {
+        // `Never` asks of a file in a later member's way whether it was ours.
+        if tracked || self.overwrite == OverwritePolicy::Never {
             if let Some(identity) = out_tree.identity_of(relative).map_err(refuse)? {
                 self.identities.insert(identity);
             }

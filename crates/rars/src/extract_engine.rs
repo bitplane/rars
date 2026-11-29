@@ -848,19 +848,28 @@ impl<'a> ExtractEngine<'a> {
                 None => fs::symlink_metadata(destination).is_ok(),
             }
         {
-            // As publishing it would find, if it opened before the
-            // directory there was made.
+            // As publishing would say, had this opened before the run's own
+            // output there was published.
             let made_here = match existing {
-                Some(TreeEntry::Directory(identity)) => self.publisher.state().made_here(identity),
+                Some(TreeEntry::Directory(identity) | TreeEntry::Other(identity)) => {
+                    self.publisher.state().made_here(identity)
+                }
                 Some(_) => false,
                 // By path the run's own directories aren't known: one is, if an earlier
                 // member's path runs through it, whether or not it is published yet.
-                None => {
-                    fs::metadata(destination).is_ok_and(|metadata| metadata.is_dir())
-                        && self.planned_paths.iter().any(|planned| {
-                            planned != destination && planned.starts_with(destination)
-                        })
-                }
+                None => match fs::metadata(destination) {
+                    Ok(metadata) if metadata.is_dir() => self
+                        .planned_paths
+                        .iter()
+                        .any(|planned| planned != destination && planned.starts_with(destination)),
+                    // Not through a symlink that was there before the run.
+                    Ok(_) => {
+                        fs::symlink_metadata(destination).is_ok_and(|metadata| metadata.is_file())
+                            && FileIdentity::of(destination)
+                                .is_ok_and(|identity| self.publisher.state().published(&identity))
+                    }
+                    Err(_) => false,
+                },
             };
             if made_here {
                 return Err(crate::Error::InvalidHeader(
