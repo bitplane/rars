@@ -103,6 +103,7 @@ fn rewrite_rar5_name(archive: &[u8], placeholder: &[u8], replacement: &[u8]) -> 
 
 /// A RAR 5 archive with directories, files, symbolic links, Unix and Windows
 /// attributes, and a member named `../escape.txt` between the others.
+#[cfg(unix)]
 fn mixed_rar5() -> Vec<u8> {
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
     builder
@@ -792,6 +793,7 @@ fn mode_of(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
 }
 
+#[cfg(unix)]
 fn unix_modes_rar5() -> Vec<u8> {
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
     for (name, mode) in [
@@ -932,6 +934,7 @@ fn modes_are_left_alone_when_asked() {
     assert_eq!(mode_of(&out.join("private")), dir_default);
 }
 
+#[cfg(unix)]
 fn copies_of_a_file_at_rar5(mode: u32) -> Vec<u8> {
     let payload = b"locked".to_vec();
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
@@ -1007,10 +1010,17 @@ fn files_later_members_copy_keep_their_modes_even_unreadable_ones() {
 }
 
 const SYMLINK: u64 = 1;
+const JUNCTION: u64 = 3;
 const HARD_LINK: u64 = 4;
+#[cfg(unix)]
 const FILE_COPY: u64 = 5;
 
 fn rar5_links(links: &[(&str, u64, &str)]) -> Vec<u8> {
+    rar5_links_from(1, links)
+}
+
+/// [`rar5_links`] as stored by a Unix (1) or Windows (0) host.
+fn rar5_links_from(host: u64, links: &[(&str, u64, &str)]) -> Vec<u8> {
     // The RAR 5 writer, unlike Builder, takes a link whose target is a symlink.
     use rars::rar50::{self, ArchiveEntry, ArchiveExtras, Block, WriterOptions};
     use rars::EntrySource;
@@ -1031,7 +1041,17 @@ fn rar5_links(links: &[(&str, u64, &str)]) -> Vec<u8> {
             _ => None,
         })
         .unwrap();
-    let unix = |entry: ArchiveEntry, mode: u64| entry.with_host_os(1).with_attributes(mode);
+    let unix = |entry: ArchiveEntry, mode: u64| {
+        // A Windows host stores attributes: directory, archive, reparse point.
+        let attributes = match (host, mode & 0o170000) {
+            (1, _) => mode,
+            (_, 0o040000) => 0x10,
+            (_, 0o120000) if entry.is_directory => 0x410,
+            (_, 0o120000) => 0x420,
+            _ => 0x20,
+        };
+        entry.with_host_os(host).with_attributes(attributes)
+    };
     let mut entries = vec![
         unix(
             ArchiveEntry::new("d", EntrySource::from_bytes(Vec::new())).with_directory(true),
@@ -1045,11 +1065,18 @@ fn rar5_links(links: &[(&str, u64, &str)]) -> Vec<u8> {
     for &(name, kind, target) in links {
         let mut redirection = symlink.clone();
         redirection.redirection_type = kind;
-        redirection.flags = u64::from(target == "d");
+        // A Windows host's symlink is its own kind, and it and a junction
+        // to a directory are directories themselves.
+        if host == 0 && kind == SYMLINK {
+            redirection.redirection_type = 2;
+        }
+        let directory = target == "d" || kind == JUNCTION;
+        redirection.flags = u64::from(directory);
         redirection.target_name = target.as_bytes().to_vec();
         let entry = ArchiveEntry::new(name, EntrySource::from_bytes(Vec::new()))
+            .with_directory(host == 0 && directory)
             .with_redirection(Some(redirection));
-        entries.push(if kind == SYMLINK {
+        entries.push(if kind < HARD_LINK {
             unix(entry, 0o120777)
         } else {
             // A link has its target's size, and a symlink has none.
@@ -1071,6 +1098,123 @@ fn rar5_links(links: &[(&str, u64, &str)]) -> Vec<u8> {
     )
     .unwrap();
     out
+}
+
+/// Whether this account may make symbolic links: on Windows without Developer
+/// Mode or the privilege, every one fails with error 1314.
+#[cfg(windows)]
+fn symlinks_allowed(root: &Path) -> bool {
+    match std::os::windows::fs::symlink_file("x", root.join("probe-link")) {
+        Err(error) if error.raw_os_error() == Some(1314) => false,
+        result => {
+            result.unwrap();
+            fs::remove_file(root.join("probe-link")).unwrap();
+            true
+        }
+    }
+}
+
+#[cfg(unix)]
+fn symlinks_allowed(_root: &Path) -> bool {
+    true
+}
+
+/// `path` with this platform's separator.
+#[cfg(any(unix, windows))]
+fn native(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_owned()
+    } else {
+        path.replace('\\', "/")
+    }
+}
+
+/// A Windows host's symlink and junction targets are Windows paths: `\`
+/// separates their parts and `\??\` starts an absolute one, so `Inside` judges
+/// where they lead and `All` makes them as stored.
+#[cfg(any(unix, windows))]
+#[test]
+fn windows_host_link_targets_are_windows_paths() {
+    let root = scratch::case("extract-to-dir-windows-host-links");
+    if !symlinks_allowed(&root) {
+        return;
+    }
+    let leaving = [
+        ("up", SYMLINK, r"..\x"),
+        ("rooted", SYMLINK, r"\x"),
+        ("share", SYMLINK, r"\\srv\sh\x"),
+        ("drive", SYMLINK, r"C:\x"),
+        ("nt", SYMLINK, r"\??\C:\x"),
+        ("junction", JUNCTION, r"\??\C:\x"),
+    ];
+    let mut links = vec![("inside", SYMLINK, r"d\x")];
+    links.extend(leaving);
+    let bytes = rar5_links_from(0, &links);
+
+    let out = root.join("inside");
+    let extracted = read(bytes.clone())
+        .extract_to_dir(&out, &ExtractDirOptions::new())
+        .unwrap();
+    assert_eq!(tree(&out), paths(&["d", "f", "inside"]));
+    assert_eq!(
+        fs::read_link(out.join("inside")).unwrap().as_os_str(),
+        &*native(r"d\x")
+    );
+    let skipped: Vec<_> = extracted
+        .skipped_links
+        .iter()
+        .map(|link| &link.name[..])
+        .collect();
+    let names: Vec<_> = leaving.iter().map(|(name, ..)| name.as_bytes()).collect();
+    assert_eq!(skipped, names);
+
+    let out = root.join("all");
+    read(bytes)
+        .extract_to_dir(
+            &out,
+            &ExtractDirOptions::new().with_symlinks(SymlinkPolicy::All),
+        )
+        .unwrap();
+    // Windows reads an absolute target without its `\\?\` prefix; elsewhere
+    // `\??\` is dropped.
+    for (name, target) in [
+        ("inside", r"d\x"),
+        ("up", r"..\x"),
+        ("rooted", r"\x"),
+        ("share", r"\\srv\sh\x"),
+        ("drive", r"C:\x"),
+        ("nt", r"C:\x"),
+        ("junction", r"C:\x"),
+    ] {
+        assert_eq!(
+            fs::read_link(out.join(name)).unwrap().as_os_str(),
+            &*native(target),
+            "{name}"
+        );
+    }
+}
+
+/// On Windows a Unix host's `/` is written as `\`.
+#[cfg(windows)]
+#[test]
+fn unix_host_link_targets_are_written_with_backslashes() {
+    let root = scratch::case("extract-to-dir-unix-host-links-on-windows");
+    if !symlinks_allowed(&root) {
+        return;
+    }
+    let bytes = rar5_links_from(1, &[("inside", SYMLINK, "d/x"), ("up", SYMLINK, "../x")]);
+    let out = root.join("all");
+    read(bytes)
+        .extract_to_dir(
+            &out,
+            &ExtractDirOptions::new().with_symlinks(SymlinkPolicy::All),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read_link(out.join("inside")).unwrap().as_os_str(),
+        r"d\x"
+    );
+    assert_eq!(fs::read_link(out.join("up")).unwrap().as_os_str(), r"..\x");
 }
 
 fn policy(skip: bool) -> SymlinkPolicy {

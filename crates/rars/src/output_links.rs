@@ -17,17 +17,26 @@ pub fn rar50_native_name(name: &[u8], unix_host: bool) -> Vec<u8> {
         .collect()
 }
 
-/// A symlink's target as stored, for a link made wherever it leads.
-pub fn stored_symlink_target(
-    target: &[u8],
-    family: ArchiveFamily,
-    unix_host: bool,
-) -> Option<PathBuf> {
-    let target = native_target(target, family, unix_host);
+/// A symlink or junction's target as stored, for a link made wherever it
+/// leads; `None` for any other link.
+pub fn stored_symlink_target(link: ExtractedLink<'_>, family: ArchiveFamily) -> Option<PathBuf> {
+    let (target, windows) = symlink_parts(link)?;
+    let target = symlink_target(target, family, windows);
     if target.is_empty() || target.contains(&0) {
         return None;
     }
     native_str(&target).ok().map(PathBuf::from)
+}
+
+/// A symlink or junction's target, and whether it is a Windows path.
+fn symlink_parts(link: ExtractedLink<'_>) -> Option<(&[u8], bool)> {
+    match link {
+        ExtractedLink::Symlink { target, .. } => Some((target, false)),
+        ExtractedLink::WindowsSymlink { target, .. } | ExtractedLink::Junction { target } => {
+            Some((target, true))
+        }
+        ExtractedLink::HardLink { .. } | ExtractedLink::FileCopy { .. } => None,
+    }
 }
 
 fn native_target(target: &[u8], family: ArchiveFamily, unix_host: bool) -> Cow<'_, [u8]> {
@@ -37,6 +46,37 @@ fn native_target(target: &[u8], family: ArchiveFamily, unix_host: bool) -> Cow<'
     } else {
         Cow::Borrowed(target)
     }
+}
+
+/// A symlink or junction target as native bytes. Unlike a member name, its
+/// rule follows the link's kind, not the host. A Windows path's `\` separates,
+/// and the NT `\??\` prefix it may carry becomes the Win32 `\\?\` on Windows
+/// and is dropped elsewhere, so `\??\C:\x` reads `C:/x`. A Unix target's `\` is
+/// part of a name except on Windows, which writes every target with `\`.
+fn symlink_target(target: &[u8], family: ArchiveFamily, windows: bool) -> Cow<'_, [u8]> {
+    // Legacy targets are native Unix bytes.
+    if family != ArchiveFamily::Rar50Plus {
+        return Cow::Borrowed(target);
+    }
+    let mut native = match target.strip_prefix(br"\??\") {
+        Some(path) if windows && cfg!(windows) => [br"\\?\".as_slice(), path].concat(),
+        Some(path) if windows => path.to_vec(),
+        _ if windows || cfg!(windows) => target.to_vec(),
+        _ => rar50_native_name(target, true),
+    };
+    let (from, to) = if cfg!(windows) {
+        (b'/', b'\\')
+    } else if windows {
+        (b'\\', b'/')
+    } else {
+        return Cow::Owned(native);
+    };
+    for byte in &mut native {
+        if *byte == from {
+            *byte = to;
+        }
+    }
+    Cow::Owned(native)
 }
 
 pub fn is_legacy_symlink_member(meta: &crate::ArchiveMemberMeta) -> bool {
@@ -577,28 +617,25 @@ pub fn link_target_in(
     family: ArchiveFamily,
     flat: bool,
 ) -> Result<Option<PathBuf>> {
-    let unix_host = meta.attr_source == crate::AttrSource::Unix;
-    match link {
+    let Some((target, windows)) = symlink_parts(link) else {
         // Hard links and copies name an earlier member, so they follow member-name rules.
-        ExtractedLink::HardLink { target } | ExtractedLink::FileCopy { target } => {
-            let target = native_target(target, family, unix_host);
-            match crate::filename::output_relative_path(
-                &target,
-                false,
-                false,
-                crate::filename::NameRules::host(),
-            ) {
-                Ok(Some(path)) => Ok(Some(path)),
-                _ => Err(Error::InvalidHeader("unsafe archive redirection target")),
-            }
-        }
-        ExtractedLink::Symlink { target, .. } | ExtractedLink::Junction { target } if flat => {
-            Ok(flat_symlink_target(tree, root, target, family, unix_host)?)
-        }
-        ExtractedLink::Symlink { target, .. } | ExtractedLink::Junction { target } => Ok(
-            safe_symlink_target(tree, root, relative, target, family, unix_host)?,
-        ),
-    }
+        let unix_host = meta.attr_source == crate::AttrSource::Unix;
+        let target = native_target(link.target(), family, unix_host);
+        return match crate::filename::output_relative_path(
+            &target,
+            false,
+            false,
+            crate::filename::NameRules::host(),
+        ) {
+            Ok(Some(path)) => Ok(Some(path)),
+            _ => Err(Error::InvalidHeader("unsafe archive redirection target")),
+        };
+    };
+    Ok(if flat {
+        flat_symlink_target(tree, root, target, family, windows)?
+    } else {
+        safe_symlink_target(tree, root, relative, target, family, windows)?
+    })
 }
 
 /// A bare name can still lead out through a link already in `root`, as in nested output.
@@ -607,9 +644,9 @@ fn flat_symlink_target(
     root: &Path,
     target: &[u8],
     family: ArchiveFamily,
-    unix_host: bool,
+    windows: bool,
 ) -> std::io::Result<Option<PathBuf>> {
-    let Some(name) = flat_target(target, family, unix_host) else {
+    let Some(name) = flat_target(target, family, windows) else {
         return Ok(None);
     };
     let step = Step::Down(name.clone().into_os_string());
@@ -617,12 +654,8 @@ fn flat_symlink_target(
 }
 
 /// Flat output has no directories, so only a symlink to a bare name still means what it did.
-fn flat_target(target: &[u8], family: ArchiveFamily, unix_host: bool) -> Option<PathBuf> {
-    // Other hosts' RAR5 backslashes were separators, though the native name turns them into `_`.
-    if family == ArchiveFamily::Rar50Plus && !unix_host && target.contains(&b'\\') {
-        return None;
-    }
-    let target = native_target(target, family, unix_host);
+fn flat_target(target: &[u8], family: ArchiveFamily, windows: bool) -> Option<PathBuf> {
+    let target = symlink_target(target, family, windows);
     if target.contains(&0)
         || target
             .iter()
@@ -645,9 +678,9 @@ fn safe_symlink_target(
     relative: &Path,
     target: &[u8],
     family: ArchiveFamily,
-    unix_host: bool,
+    windows: bool,
 ) -> std::io::Result<Option<PathBuf>> {
-    let target = native_target(target, family, unix_host);
+    let target = symlink_target(target, family, windows);
     if target.contains(&0)
         || (target.len() >= 2 && target[0].is_ascii_alphabetic() && target[1] == b':')
     {
@@ -786,7 +819,9 @@ pub fn create_link_output(
         ExtractedLink::HardLink { .. } | ExtractedLink::FileCopy { .. } => {
             Some(link_source_path(target, created_paths)?)
         }
-        ExtractedLink::Symlink { .. } | ExtractedLink::Junction { .. } => None,
+        ExtractedLink::Symlink { .. }
+        | ExtractedLink::WindowsSymlink { .. }
+        | ExtractedLink::Junction { .. } => None,
     };
     let checked = |root: &Path| crate::filename::checked_output_path(root, relative);
     let mut out_path = checked(out_dir)?;
@@ -799,7 +834,8 @@ pub fn create_link_output(
     prepare_link_destination(&out_path, overwrite)?;
     // Each refuses an existing destination, so `Rename` can claim a free name.
     let create = |out_path: &Path| match link {
-        ExtractedLink::Symlink { directory, .. } => {
+        ExtractedLink::Symlink { directory, .. }
+        | ExtractedLink::WindowsSymlink { directory, .. } => {
             create_symlink(target, out_path, directory).map(|()| MadeLink::Symlink)
         }
         ExtractedLink::Junction { .. } => {
@@ -919,7 +955,7 @@ mod tests {
             Path::new(link),
             target,
             ArchiveFamily::Rar50Plus,
-            true,
+            false,
         )
         .unwrap()
     }
@@ -1022,11 +1058,9 @@ mod tests {
 
     #[test]
     fn flat_extraction_keeps_only_bare_targets() {
-        let flat = |target: &[u8], unix_host: bool| {
-            flat_target(target, ArchiveFamily::Rar50Plus, unix_host)
-        };
+        let flat = |target: &[u8], unix: bool| flat_target(target, ArchiveFamily::Rar50Plus, !unix);
         assert_eq!(flat(b"local.txt", true), Some(PathBuf::from("local.txt")));
-        // A Unix host's backslash is a literal character.
+        // A Unix symlink's backslash is a literal character.
         assert_eq!(flat(br"odd\name", true), Some(PathBuf::from(r"odd\name")));
         for target in [
             b"../c/target.txt".as_slice(),
@@ -1047,6 +1081,60 @@ mod tests {
         ] {
             assert_eq!(flat(target, false), None, "{target:?}");
         }
+    }
+
+    #[test]
+    fn windows_symlink_targets_are_windows_paths() {
+        let root = crate::scratch::case("links-windows-kinds");
+        let inside = |target: &[u8], windows: bool| {
+            safe_symlink_target(
+                &Filesystem,
+                &root,
+                Path::new("sym"),
+                target,
+                ArchiveFamily::Rar50Plus,
+                windows,
+            )
+            .unwrap()
+            .map(PathBuf::into_os_string)
+        };
+        assert_eq!(inside(br"sub\x", true), Some("sub/x".into()));
+        for target in [
+            br"..\x".as_slice(),
+            br"\x",
+            br"\\srv\sh\x",
+            br"C:\x",
+            br"\??\C:\x",
+        ] {
+            assert_eq!(inside(target, true), None, "{target:?}");
+        }
+        // A Unix symlink's backslash is part of a name, whatever the host.
+        assert_eq!(inside(br"..\x", false), Some(r"..\x".into()));
+
+        let stored = |link: ExtractedLink<'_>| {
+            stored_symlink_target(link, ArchiveFamily::Rar50Plus).map(PathBuf::into_os_string)
+        };
+        let windows = |target| ExtractedLink::WindowsSymlink {
+            target,
+            directory: false,
+        };
+        assert_eq!(stored(windows(br"..\x")), Some("../x".into()));
+        assert_eq!(stored(windows(br"\\srv\sh\x")), Some("//srv/sh/x".into()));
+        assert_eq!(stored(windows(br"\??\C:\x")), Some("C:/x".into()));
+        assert_eq!(
+            stored(ExtractedLink::Junction {
+                target: br"\??\C:\x"
+            }),
+            Some("C:/x".into())
+        );
+        assert_eq!(
+            stored(ExtractedLink::Symlink {
+                target: br"odd\name",
+                directory: false
+            }),
+            Some(r"odd\name".into())
+        );
+        assert_eq!(stored(ExtractedLink::HardLink { target: b"x" }), None);
     }
 
     #[test]
@@ -1083,7 +1171,7 @@ mod tests {
             Path::new("sym"),
             br"C:\Windows",
             ArchiveFamily::Rar50Plus,
-            false,
+            true,
         )
         .unwrap();
         assert_eq!(windows, None);
@@ -1093,7 +1181,7 @@ mod tests {
             Path::new("a/sym"),
             b"../../outside",
             ArchiveFamily::Rar15To40,
-            true,
+            false,
         )
         .unwrap();
         assert_eq!(legacy, None);
@@ -1131,7 +1219,8 @@ mod tests {
         symlink("/", root.join("escape")).unwrap();
         symlink("local", root.join("inside")).unwrap();
         let flat = |target: &[u8]| {
-            flat_symlink_target(&Filesystem, &root, target, ArchiveFamily::Rar50Plus, true).unwrap()
+            flat_symlink_target(&Filesystem, &root, target, ArchiveFamily::Rar50Plus, false)
+                .unwrap()
         };
         assert_eq!(flat(b"escape"), None);
         assert_eq!(flat(b"inside"), Some(PathBuf::from("inside")));

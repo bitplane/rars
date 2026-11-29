@@ -562,11 +562,7 @@ impl<'a> ExtractEngine<'a> {
         let Some((name, stored)) = self.entry_path(meta)? else {
             return Ok(());
         };
-        if let (
-            Some(skipped),
-            crate::ExtractedLink::Symlink { .. } | crate::ExtractedLink::Junction { .. },
-        ) = (&mut self.skipped_symlinks, link)
-        {
+        if let Some(skipped) = self.skipped_symlinks.as_mut().filter(|_| link.is_symlink()) {
             skipped.insert(stored);
             return Ok(());
         }
@@ -586,17 +582,9 @@ impl<'a> ExtractEngine<'a> {
             self.flatten,
         )? {
             Some(target) => Some(target),
-            None if self.every_link => match link {
-                crate::ExtractedLink::Symlink { target, .. }
-                | crate::ExtractedLink::Junction { target } => {
-                    crate::output_links::stored_symlink_target(
-                        target,
-                        self.family,
-                        meta.attr_source == crate::AttrSource::Unix,
-                    )
-                }
-                _ => None,
-            },
+            None if self.every_link => {
+                crate::output_links::stored_symlink_target(link, self.family)
+            }
             None => None,
         };
         let Some(target) = target else {
