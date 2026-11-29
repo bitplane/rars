@@ -1,6 +1,7 @@
 #![cfg(feature = "write")]
 
 use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
+#[cfg(unix)]
 #[path = "support/scratch.rs"]
 mod scratch;
 #[path = "support/sinks.rs"]

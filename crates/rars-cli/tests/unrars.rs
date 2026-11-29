@@ -1837,6 +1837,7 @@ fn listings_show_rar5_times_in_local_time() {
 
 /// Runs `unrars` with stdout piped, reads `keep` bytes of it, then closes
 /// the pipe, as `| head -c` does. Returns the exit code and stderr.
+#[cfg(unix)]
 fn unrars_into_closed_pipe(dir: &Path, args: &[&str], keep: usize) -> (Option<i32>, String) {
     use std::io::Read;
     let mut child = Command::new(env!("CARGO_BIN_EXE_unrars"))

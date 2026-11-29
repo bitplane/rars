@@ -1,6 +1,5 @@
 use super::*;
 use std::fs;
-use std::io;
 use std::path::PathBuf;
 
 fn mode(overwrite: OverwritePolicy) -> DirMode {
@@ -332,7 +331,7 @@ fn a_staged_file_that_cant_be_created_fails_its_write_not_its_open() {
                 .unwrap_err();
             assert_eq!(
                 error.kind(),
-                io::ErrorKind::AlreadyExists,
+                std::io::ErrorKind::AlreadyExists,
                 "threads={threads}"
             );
             outputs.settle(Settled::Verified).unwrap();

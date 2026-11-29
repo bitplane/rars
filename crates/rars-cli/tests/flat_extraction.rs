@@ -183,6 +183,7 @@ fn rename_without_flatten_renames_only_against_files_on_disk() {
     }
 }
 
+#[cfg(unix)]
 fn fixture(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../rars/tests/fixtures/rar50")

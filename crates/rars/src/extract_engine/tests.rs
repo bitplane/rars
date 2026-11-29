@@ -1,4 +1,6 @@
-use super::staged::{checked_output_path, open_output_writer, StagedFile};
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+use super::staged::StagedFile;
+use super::staged::{checked_output_path, open_output_writer};
 use super::*;
 use crate::{ArchiveFamily, Error, ExtractedEntryMeta};
 use std::collections::HashMap;
@@ -984,6 +986,7 @@ fn open_output_writer_rejects_existing_symlink_components() {
     assert!(!outside.join("escape.txt").exists());
 }
 
+#[cfg(unix)]
 fn write_settled(
     state: &mut ExtractEngine<'_>,
     meta: &crate::ExtractedEntryMeta,
