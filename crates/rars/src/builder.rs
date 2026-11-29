@@ -1489,14 +1489,24 @@ impl Builder {
     /// paths in order.
     ///
     /// Each volume is written to a temporary file beside `first`, and the set
-    /// is renamed into place only once every volume is written; a part that
-    /// replaces an existing file is synced first. A set of files cannot be
-    /// replaced atomically: when a rename fails part way, the files it moved
-    /// aside are put back, and when that fails too, the error says where
-    /// they were kept. Writing goes as [`write_volumes_to`](Self::write_volumes_to).
+    /// is renamed into place only once every volume is written. A set of
+    /// files cannot be published atomically: when a rename fails part way,
+    /// the parts already published are removed and the files moved aside are
+    /// put back, and when that fails too, the error says where they were
+    /// kept. Writing goes as [`write_volumes_to`](Self::write_volumes_to).
+    ///
+    /// With `replace_existing`, a part replaces an existing file, which is
+    /// synced first. Without it, an existing part refuses the set before any
+    /// is moved, with an [`AlreadyExists`](std::io::ErrorKind::AlreadyExists)
+    /// I/O error naming it, and each part is published without replacing a
+    /// file that appears meanwhile. Either way a directory in a part's place
+    /// refuses the set ([`IsADirectory`](std::io::ErrorKind::IsADirectory)
+    /// when replacing), and so does a set larger than its naming scheme can
+    /// number ([`Error::InvalidArgument`], before that volume is written).
     pub fn write_volumes_to_path(
         &self,
         first: &Path,
+        replace_existing: bool,
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<Vec<std::path::PathBuf>> {
@@ -1505,7 +1515,7 @@ impl Builder {
             crate::volume_name::VolumeNaming::of(self.format),
         );
         let result = self.write_volumes_to(&mut sink, resources, progress);
-        sink.finish(result)
+        sink.finish(result, replace_existing)
     }
 
     fn volume_payload_size(&self) -> Result<usize> {
@@ -3316,8 +3326,19 @@ mod tests {
                 .volume_size(Some(64 * 1024));
             let expected = builder.build_volumes(None).unwrap();
             let paths = builder
-                .write_volumes_to_path(&first, &WriterResources::default(), None)
+                .write_volumes_to_path(&first, false, &WriterResources::default(), None)
                 .unwrap();
+            let refused = builder
+                .write_volumes_to_path(&first, false, &WriterResources::default(), None)
+                .unwrap_err();
+            assert!(
+                matches!(refused.root_cause(), Error::Io(error) if error.kind == std::io::ErrorKind::AlreadyExists),
+                "{format}: {refused}"
+            );
+            let replaced = builder
+                .write_volumes_to_path(&first, true, &WriterResources::default(), None)
+                .unwrap();
+            assert_eq!(replaced, paths, "{format}");
             assert_eq!(paths.len(), expected.len(), "{format}");
             for (index, (path, volume)) in paths.iter().zip(&expected).enumerate() {
                 assert_eq!(

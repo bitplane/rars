@@ -579,7 +579,7 @@ def test_a_volume_set_is_written_to_disk_as_it_fills(tmp_path, format):
     def watch(event):
         if event.phase == "writing":
             staged_while_writing.append(
-                sum(path.stat().st_size for path in tmp_path.iterdir() if ".rars-volume-" in path.name)
+                sum(path.stat().st_size for path in tmp_path.iterdir() if ".rars-writing" in path.name)
             )
 
     parts = builder.write(first, progress=watch)
