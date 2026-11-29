@@ -1646,8 +1646,16 @@ fn output_paths(
     flatten: bool,
     posix: bool,
 ) -> rars_rs::Result<Option<(String, String)>> {
-    let Some((_, stored)) =
-        rars_rs::extract_engine::member_output_path(meta, family, encoding, !posix)?
+    let Some((_, stored)) = rars_rs::extract_engine::member_output_path(
+        meta,
+        family,
+        encoding,
+        if posix {
+            rars_rs::filename::NameRules::ANY
+        } else {
+            rars_rs::filename::NameRules::WINDOWS
+        },
+    )?
     else {
         return Ok(None);
     };

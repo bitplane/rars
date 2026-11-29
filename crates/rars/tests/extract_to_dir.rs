@@ -251,11 +251,11 @@ fn mixed_archive_extracts_as_extractall_does() {
 #[test]
 fn hostile_member_names_are_rewritten_inside_as_unrar_does() {
     let root = scratch::case("extract-to-dir-hostile");
-    let drive = if cfg!(windows) {
-        None
+    let drive = Some(if cfg!(windows) {
+        "C__windows_x"
     } else {
-        Some("C:_windows_x")
-    };
+        "C:_windows_x"
+    });
     for (index, (name, expected)) in [
         (b"../escape.txt".as_slice(), Some("escape.txt")),
         (b"a/../../escape.txt", Some("escape.txt")),
@@ -302,6 +302,43 @@ fn hostile_member_names_are_rewritten_inside_as_unrar_does() {
             tree(&case).iter().all(|path| path.starts_with("out")),
             "{label}"
         );
+    }
+}
+
+#[test]
+fn names_windows_cannot_create_are_renamed_there_and_kept_elsewhere() {
+    let root = scratch::case("extract-to-dir-windows-names");
+    for (index, (name, windows)) in [
+        ("a<b>c:d\"e|f?g*h.txt", "a_b_c_d_e_f_g_h.txt"),
+        ("notes: part 1.txt", "notes_ part 1.txt"),
+        ("CON", "_CON"),
+        ("NUL.txt", "_NUL.txt"),
+        ("trailing.", "trailing_"),
+        ("dir?/x.txt", "dir_/x.txt"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let placeholder = vec![b'p'; name.len()];
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        builder
+            .add_bytes(placeholder.clone(), b"owned\n".to_vec(), None, None)
+            .unwrap();
+        let archive = read(rewrite_rar5_name(
+            &builder.to_bytes().unwrap(),
+            &placeholder,
+            name.as_bytes(),
+        ));
+        let out = root.join(index.to_string());
+        fs::create_dir_all(&out).unwrap();
+
+        let extracted = archive
+            .extract_to_dir(&out, &ExtractDirOptions::default())
+            .unwrap();
+
+        let expected = out.join(if cfg!(windows) { windows } else { name });
+        assert_eq!(extracted.paths, std::slice::from_ref(&expected), "{name}");
+        assert_eq!(fs::read(&expected).unwrap(), b"owned\n", "{name}");
     }
 }
 
@@ -1036,7 +1073,6 @@ fn rar5_links(links: &[(&str, u64, &str)]) -> Vec<u8> {
     out
 }
 
-#[cfg(unix)]
 fn policy(skip: bool) -> SymlinkPolicy {
     if skip {
         SymlinkPolicy::Skip

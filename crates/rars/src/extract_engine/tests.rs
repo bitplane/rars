@@ -21,8 +21,13 @@ fn rar50_entry_name(name: &[u8], host_os: u64) -> Vec<u8> {
 }
 
 fn rar50_output_relative_path(name: &[u8], host_os: u64) -> crate::Result<PathBuf> {
-    rar50_relative_path(name, host_os == HOST5_UNIX, false, cfg!(windows))?
-        .ok_or(crate::Error::UnsafePath("nothing left of the name"))
+    rar50_relative_path(
+        name,
+        host_os == HOST5_UNIX,
+        false,
+        crate::filename::NameRules::host(),
+    )?
+    .ok_or(crate::Error::UnsafePath("nothing left of the name"))
 }
 
 #[cfg(unix)]
@@ -1343,6 +1348,7 @@ fn a_directory_with_no_time_keeps_its_old_one_unless_told_to_leave_it() {
 #[cfg(not(windows))]
 #[test]
 fn member_output_path_follows_the_destination_rules_it_is_given() {
+    use crate::filename::NameRules;
     use crate::AttrSource;
     const RAR5_UNIX: (ArchiveFamily, AttrSource) = (ArchiveFamily::Rar50Plus, AttrSource::Unix);
     const RAR5_WINDOWS: (ArchiveFamily, AttrSource) = (ArchiveFamily::Rar50Plus, AttrSource::Dos);
@@ -1362,30 +1368,30 @@ fn member_output_path_follows_the_destination_rules_it_is_given() {
         (br"..\..\pwn", RAR5_UNIX, r"..\..\pwn", ".._.._pwn"),
         (br"..\..\pwn", RAR5_WINDOWS, ".._.._pwn", ".._.._pwn"),
         (b"../../etc/passwd", RAR5_UNIX, "etc/passwd", "etc/passwd"),
-        (b"C:/x.txt", RAR5_UNIX, "C:/x.txt", "!"),
-        (br"C:\x.txt", RAR5_WINDOWS, "C:_x.txt", "!"),
+        (b"C:/x.txt", RAR5_UNIX, "C:/x.txt", "C_/x.txt"),
+        (br"C:\x.txt", RAR5_WINDOWS, "C:_x.txt", "C__x.txt"),
         (b"//server/share/x", RAR5_WINDOWS, "x", "x"),
         (b"a/..", RAR5_UNIX, "", ""),
         (b"..", RAR5_UNIX, "!", "!"),
         // RAR 1.5-4.x: a backslash separates.
         (br"sub\nam.t", RAR4, "sub/nam.t", "sub/nam.t"),
         (br"..\..\pwn", RAR4, "pwn", "pwn"),
-        (br"C:\x.txt", RAR4, "C:/x.txt", "!"),
+        (br"C:\x.txt", RAR4, "C:/x.txt", "C_/x.txt"),
         (br"\\server\share\x", RAR4, "x", "x"),
     ];
     for &(name, (family, source), posix, windows) in cases {
         let meta = ExtractedEntryMeta::new(name.to_vec(), None, 0, false).with_attr_source(source);
-        for (rules, expected) in [(false, posix), (true, windows)] {
+        for (rules, expected) in [(NameRules::ANY, posix), (NameRules::WINDOWS, windows)] {
             assert_eq!(
                 mapped_path(&meta, family, rules),
                 expected,
-                "{} {family:?} {source:?} windows={rules}",
+                "{} {family:?} {source:?} {rules:?}",
                 String::from_utf8_lossy(name)
             );
         }
     }
     // A directory may end in a separator; a file may not.
-    for rules in [false, true] {
+    for rules in [NameRules::ANY, NameRules::WINDOWS] {
         let directory = ExtractedEntryMeta::new(b"dir/".to_vec(), None, 0, true);
         assert_eq!(
             mapped_path(&directory, ArchiveFamily::Rar50Plus, rules),
@@ -1399,8 +1405,12 @@ fn member_output_path_follows_the_destination_rules_it_is_given() {
 /// Where `member_output_path` puts a member, `/`-joined, checking a RAR 5 member
 /// keeps its stored name; empty for nothing left, `!` for a refused name.
 #[cfg(not(windows))]
-fn mapped_path(meta: &ExtractedEntryMeta, family: ArchiveFamily, windows: bool) -> String {
-    match member_output_path(meta, family, None, windows) {
+fn mapped_path(
+    meta: &ExtractedEntryMeta,
+    family: ArchiveFamily,
+    rules: crate::filename::NameRules,
+) -> String {
+    match member_output_path(meta, family, None, rules) {
         Ok(Some((name, path))) => {
             if family == ArchiveFamily::Rar50Plus {
                 assert_eq!(&*name, meta.name.as_slice());

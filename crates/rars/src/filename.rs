@@ -94,14 +94,14 @@ pub fn relative_path(name: &[u8], backslash_separator: bool) -> Result<PathBuf> 
 /// leave it as the reference does rather than refusing it: the name ends at a NUL;
 /// a leading `//server/share/`, leading separators and leading runs of dots go;
 /// everything up to the last `..` goes; `.` and repeated separators vanish.
-/// `None` when nothing is left, which extraction passes over. A bare `.` or `..`,
-/// a file name ending in a separator, and on `windows` a drive prefix, are refused,
-/// as the reference can't create them either.
+/// Each part left then follows `rules`. `None` when nothing is left, which
+/// extraction passes over. A bare `.` or `..`, and a file name ending in a
+/// separator, are refused, as the reference can't create them either.
 pub fn output_relative_path(
     name: &[u8],
     backslash_separator: bool,
     directory: bool,
-    windows: bool,
+    rules: NameRules,
 ) -> Result<Option<PathBuf>> {
     let name = name.split(|&byte| byte == 0).next().unwrap_or_default();
     let bytes: Cow<'_, [u8]> = if backslash_separator && name.contains(&b'\\') {
@@ -152,18 +152,84 @@ pub fn output_relative_path(
     if trailing && !directory {
         return Err(unsafe_path());
     }
-    if windows && parts[0].len() >= 2 && parts[0][0].is_ascii_alphabetic() && parts[0][1] == b':' {
-        return Err(unsafe_path());
-    }
     let mut out = PathBuf::new();
-    for part in parts {
-        let part = native_str(part)?;
+    for &part in parts {
+        let part = rules.component(part);
+        let part = native_str(&part)?;
         match Path::new(part).components().collect::<Vec<_>>()[..] {
             [Component::Normal(normal)] => out.push(normal),
             _ => return Err(unsafe_path()),
         }
     }
     Ok(Some(out))
+}
+
+/// The file names a destination can hold. [`output_relative_path`] rewrites
+/// each part of a member's path to follow them once the path stays inside.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NameRules {
+    windows: bool,
+}
+
+impl NameRules {
+    /// Any name: only the rewriting that keeps a path inside applies.
+    pub const ANY: Self = Self { windows: false };
+    /// Names any version of Windows creates as asked, so a device name with an
+    /// extension is renamed too, though Windows 11 would create it.
+    pub const WINDOWS: Self = Self { windows: true };
+
+    /// The rules of the platform this was built for.
+    pub const fn host() -> Self {
+        if cfg!(windows) {
+            Self::WINDOWS
+        } else {
+            Self::ANY
+        }
+    }
+
+    pub(crate) const fn windows(self) -> bool {
+        self.windows
+    }
+
+    fn component(self, part: &[u8]) -> Cow<'_, [u8]> {
+        if self.windows {
+            Cow::Owned(windows_component(part))
+        } else {
+            Cow::Borrowed(part)
+        }
+    }
+}
+
+/// Names that open a device rather than a file on Windows, whatever their case,
+/// and on older versions with an extension or trailing spaces too.
+const WINDOWS_DEVICES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+    "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+    "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+];
+
+/// A path part as the reference would write it on Windows, decided up front rather
+/// than after Windows refuses it: a character Windows can't hold, or a final `.` or
+/// space it would drop, becomes `_`, and a device name gains a `_` prefix.
+fn windows_component(part: &[u8]) -> Vec<u8> {
+    let mut part: Vec<u8> = part
+        .iter()
+        .map(|&byte| match byte {
+            b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*' | 0..=31 => b'_',
+            byte => byte,
+        })
+        .collect();
+    let stem = part.split(|&byte| byte == b'.').next().unwrap_or_default();
+    if WINDOWS_DEVICES.iter().any(|device| {
+        stem.trim_ascii_end()
+            .eq_ignore_ascii_case(device.as_bytes())
+    }) {
+        part.insert(0, b'_');
+    }
+    if let Some(last @ (b'.' | b' ')) = part.last_mut() {
+        *last = b'_';
+    }
+    part
 }
 
 /// Joins normal relative components to a caller-selected, trusted root.
@@ -593,7 +659,7 @@ mod tests {
     #[test]
     fn unsafe_names_are_rewritten_as_the_reference_rewrites_them() {
         let rewritten = |name: &[u8], separator: bool| {
-            output_relative_path(name, separator, false, false)
+            output_relative_path(name, separator, false, NameRules::ANY)
                 .map(|path| path.map(|path| path.to_string_lossy().replace('\\', "/")))
         };
         for separator in [false, true] {
@@ -626,8 +692,6 @@ mod tests {
                 (b".a/x.txt", Some(".a/x.txt")),
                 (b"..x/y.txt", Some("..x/y.txt")),
                 (b"a/..b/c.txt", Some("a/..b/c.txt")),
-                (b"C:/w/x.txt", Some("C:/w/x.txt")),
-                (b"C:x.txt", Some("C:x.txt")),
                 (b"with\0nul.txt", Some("with")),
                 (b"x\0/../../y", Some("x")),
                 (b"../", None),
@@ -652,7 +716,7 @@ mod tests {
             assert!(matches!(rewritten(name, true), Err(Error::UnsafePath(_))));
         }
         assert_eq!(
-            output_relative_path(b"a/b/", false, true, false).unwrap(),
+            output_relative_path(b"a/b/", false, true, NameRules::ANY).unwrap(),
             Some(PathBuf::from("a").join("b"))
         );
         // Legacy names separate on backslashes; a RAR 5 one keeps it as a character.
@@ -666,7 +730,85 @@ mod tests {
             rewritten(b"\\\\srv\\sh\\x.txt", true).unwrap().as_deref(),
             Some("x.txt")
         );
-        assert!(output_relative_path(b"C:/x.txt", false, false, true).is_err());
+        // A Windows build's `Path` reads a drive whatever the rules asked for.
+        #[cfg(not(windows))]
+        for name in ["C:/w/x.txt", "C:x.txt"] {
+            assert_eq!(
+                rewritten(name.as_bytes(), true).unwrap().as_deref(),
+                Some(name)
+            );
+        }
+    }
+
+    #[test]
+    fn windows_rules_rename_what_windows_cannot_create() {
+        let rewritten = |name: &[u8], separator: bool| {
+            output_relative_path(name, separator, false, NameRules::WINDOWS)
+                .map(|path| path.map(|path| path.to_string_lossy().replace('\\', "/")))
+        };
+        for separator in [false, true] {
+            for (name, expected) in [
+                (&b"C:/x.txt"[..], Some("C_/x.txt")),
+                (b"C:x.txt", Some("C_x.txt")),
+                (b"c:/d/x.txt", Some("c_/d/x.txt")),
+                (b"1:/x.txt", Some("1_/x.txt")),
+                (b"CC:/x.txt", Some("CC_/x.txt")),
+                (b"C:", Some("C_")),
+                (b"C:.", Some("C__")),
+                (b"a/C:/x.txt", Some("a/C_/x.txt")),
+                (b"a:b.txt", Some("a_b.txt")),
+                (b"d:/e:/f:g.txt", Some("d_/e_/f_g.txt")),
+                (b"C:/../x.txt", Some("x.txt")),
+                (b"//?/C:/x.txt", Some("x.txt")),
+                (b"dot.", Some("dot_")),
+                (b"sp ", Some("sp_")),
+                (b"x..", Some("x._")),
+                (b"x. .", Some("x. _")),
+                (b"...", Some(".._")),
+                (b"a/...", Some("a/.._")),
+                (b"a./b.txt", Some("a_/b.txt")),
+                (b"a ./b.txt", Some("a _/b.txt")),
+                (b"a/x:..", Some("a/x_._")),
+                (b".../x.txt", Some("x.txt")),
+                (b"../x.txt", Some("x.txt")),
+                (b"a<b>c.txt", Some("a_b_c.txt")),
+                (b"a\"b|c.txt", Some("a_b_c.txt")),
+                (b"a?b*c.txt", Some("a_b_c.txt")),
+                (b"a\x01b\x1fc.txt", Some("a_b_c.txt")),
+                (b"a\x7fb.txt", Some("a\x7fb.txt")),
+                (b"d?r/x*.txt", Some("d_r/x_.txt")),
+                (b"CON", Some("_CON")),
+                (b"con", Some("_con")),
+                (b"NUL.txt", Some("_NUL.txt")),
+                (b"nul.tar.gz", Some("_nul.tar.gz")),
+                (b"NUL .txt", Some("_NUL .txt")),
+                (b"aux.", Some("_aux_")),
+                (b"CON/x.txt", Some("_CON/x.txt")),
+                (b"COM1", Some("_COM1")),
+                ("LPT³.log".as_bytes(), Some("_LPT³.log")),
+                (b"CONIN$", Some("_CONIN$")),
+                (b"COM0", Some("COM0")),
+                (b"COM10", Some("COM10")),
+                (b"NULL", Some("NULL")),
+                (b"CONx.txt", Some("CONx.txt")),
+                (b"x.CON", Some("x.CON")),
+            ] {
+                let label = String::from_utf8_lossy(name);
+                assert_eq!(
+                    rewritten(name, separator).unwrap().as_deref(),
+                    expected,
+                    "{label} separator={separator}"
+                );
+            }
+        }
+        assert_eq!(
+            rewritten(b"C:\\x.txt", true).unwrap().as_deref(),
+            Some("C_/x.txt")
+        );
+        assert!(matches!(
+            rewritten(b"C:/", false),
+            Err(Error::UnsafePath(_))
+        ));
     }
 
     #[test]

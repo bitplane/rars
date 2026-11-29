@@ -49,22 +49,21 @@ const STAGED_LINKS: &str = "links";
 /// Where a member goes under the output directory, with the name it goes by:
 /// a RAR 5 name made native, an older one decoded with `encoding`, then
 /// rewritten by [`crate::filename::output_relative_path`] to stay inside the
-/// directory. `windows` says whose path rules the destination follows, so a
-/// binding can ask for the host it runs on rather than the one it was built
-/// for. `None` when nothing is left of the name.
+/// directory and follow `rules`, which a binding can take from the host it
+/// runs on rather than the one it was built for. `None` when nothing is left of the name.
 pub fn member_output_path<'a>(
     meta: &'a crate::ExtractedEntryMeta,
     family: crate::ArchiveFamily,
     encoding: Option<crate::filename::LegacyNameEncoding>,
-    windows: bool,
+    rules: crate::filename::NameRules,
 ) -> crate::Result<Option<(Cow<'a, [u8]>, PathBuf)>> {
     if family == crate::ArchiveFamily::Rar50Plus {
         let unix_host = meta.attr_source == crate::AttrSource::Unix;
-        let path = rar50_relative_path(&meta.name, unix_host, meta.is_directory, windows)?;
+        let path = rar50_relative_path(&meta.name, unix_host, meta.is_directory, rules)?;
         return Ok(path.map(|path| (Cow::Borrowed(meta.name.as_slice()), path)));
     }
     let name = crate::filename::decoded_name(&meta.name, meta.name_is_unicode, encoding)?;
-    let path = crate::filename::output_relative_path(&name, true, meta.is_directory, windows)?;
+    let path = crate::filename::output_relative_path(&name, true, meta.is_directory, rules)?;
     Ok(path.map(|path| (name, path)))
 }
 
@@ -85,14 +84,14 @@ fn rar50_relative_path(
     name: &[u8],
     unix_host: bool,
     directory: bool,
-    windows: bool,
+    rules: crate::filename::NameRules,
 ) -> crate::Result<Option<PathBuf>> {
-    let native = if unix_host && !windows {
+    let native = if unix_host && !rules.windows() {
         crate::filename::decode_rar50(name)
     } else {
         Cow::Owned(crate::output_links::rar50_native_name(name, false))
     };
-    crate::filename::output_relative_path(&native, false, directory, windows)
+    crate::filename::output_relative_path(&native, false, directory, rules)
 }
 
 /// Extraction into a directory: a member's output is published only once it settles verified.
@@ -422,8 +421,13 @@ impl<'a> ExtractEngine<'a> {
         &self,
         meta: &crate::ExtractedEntryMeta,
     ) -> crate::Result<Option<(Vec<u8>, PathBuf)>> {
-        let path = member_output_path(meta, self.family, self.legacy_name_encoding, cfg!(windows))
-            .map_err(|error| refused_output(error, &meta.name))?;
+        let path = member_output_path(
+            meta,
+            self.family,
+            self.legacy_name_encoding,
+            crate::filename::NameRules::host(),
+        )
+        .map_err(|error| refused_output(error, &meta.name))?;
         Ok(path.map(|(name, path)| (name.into_owned(), path)))
     }
 

@@ -308,11 +308,11 @@ fn flat_legacy_symlinks_keep_only_bare_targets() {
 #[test]
 fn flatten_cannot_escape_the_output_directory() {
     use rars::rar13::{write_stored_archive, StoredEntry, WriterOptions};
-    let drive = if cfg!(windows) {
-        None
+    let drive = Some(if cfg!(windows) {
+        "C_evil.txt"
     } else {
-        Some("C:evil.txt")
-    };
+        "C:evil.txt"
+    });
     for (name, landed) in [
         (&b"../evil.txt"[..], Some("evil.txt")),
         (b"a/../../evil.txt", Some("evil.txt")),

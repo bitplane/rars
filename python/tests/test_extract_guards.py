@@ -108,7 +108,7 @@ def test_the_rewriter_produces_an_archive_that_still_reads():
     archive.testrar()
 
 
-DRIVE = None if os.name == "nt" else "C:_windows_x"
+DRIVE = "C__windows_x" if os.name == "nt" else "C:_windows_x"
 
 
 @pytest.mark.parametrize(
@@ -138,6 +138,29 @@ def test_a_hostile_member_name_is_rewritten_inside_as_unrar_does(tmp_path, name,
         assert (out / expected).read_bytes() == b"owned\n"
     # A rewrite that wrote outside would still be a hole, so check the disk.
     assert all(path.parts[0] == "out" for path in tree(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("name", "on_windows"),
+    [
+        ('a<b>c:d"e|f?g*h.txt', "a_b_c_d_e_f_g_h.txt"),
+        ("notes: part 1.txt", "notes_ part 1.txt"),
+        ("CON", "_CON"),
+        ("NUL.txt", "_NUL.txt"),
+        ("trailing.", "trailing_"),
+    ],
+)
+def test_a_name_windows_cannot_create_is_renamed_there_and_kept_elsewhere(
+    tmp_path, name, on_windows
+):
+    out = tmp_path / "out"
+    out.mkdir()
+    expected = out / (on_windows if os.name == "nt" else name)
+
+    written = rars.RarFile(hostile_archive(name.encode())).extractall(out)
+
+    assert written == [expected]
+    assert expected.read_bytes() == b"owned\n"
 
 
 def test_a_member_whose_name_rewrites_to_nothing_is_passed_over(tmp_path):
