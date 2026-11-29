@@ -2826,10 +2826,19 @@ fn extract_restores_directory_mtime_after_child_files() {
     .unwrap();
     fs::write(&archive, bytes).unwrap();
 
-    // A DOS timestamp is a wall-clock reading, so what instant it names
-    // depends on the zone. Pin the zone or these constants only hold in UTC.
+    // A DOS timestamp is a wall-clock reading, so the instant it names depends
+    // on the local zone, which `TZ` can't pin on Windows. Ask the library what
+    // instant each entry names here, the same conversion extraction uses.
+    let reader = rars::ArchiveReader::read_path(&archive).unwrap();
+    let expected: Vec<u64> = reader
+        .members()
+        .map(|member| {
+            u64::try_from(member.meta.modification_time().unwrap().unix_seconds()).unwrap()
+        })
+        .collect();
+    assert_eq!(expected.len(), 2);
+
     let extract = rars()
-        .env("TZ", "UTC")
         .arg("x")
         .arg(&archive)
         .arg(&out_dir)
@@ -2841,26 +2850,19 @@ fn extract_restores_directory_mtime_after_child_files() {
         b"child data\n"
     );
 
-    assert_eq!(
-        fs::metadata(out_dir.join("subdir"))
-            .unwrap()
-            .modified()
-            .unwrap()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-        1_620_284_890
-    );
-    assert_eq!(
-        fs::metadata(out_dir.join("subdir/child.txt"))
-            .unwrap()
-            .modified()
-            .unwrap()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-        1_704_164_646
-    );
+    for (path, expected) in ["subdir", "subdir/child.txt"].into_iter().zip(expected) {
+        assert_eq!(
+            fs::metadata(out_dir.join(path))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            expected,
+            "{path}"
+        );
+    }
 }
 
 #[test]
