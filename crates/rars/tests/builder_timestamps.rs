@@ -8,16 +8,17 @@ mod scratch;
 
 #[test]
 fn timestamps_convert_to_and_from_system_time_on_both_sides_of_the_epoch() {
+    // Sub-second offsets are multiples of 100ns, the finest step Windows `SystemTime` holds.
     for (instant, expected) in [
         (UNIX_EPOCH - Duration::new(1, 0), Timestamp::new(-1, 0)),
         (
-            UNIX_EPOCH - Duration::new(0, 1),
-            Timestamp::new(-1, 999_999_999),
+            UNIX_EPOCH - Duration::new(0, 100),
+            Timestamp::new(-1, 999_999_900),
         ),
         (UNIX_EPOCH, Timestamp::new(0, 0)),
         (
-            UNIX_EPOCH + Duration::new(1_594_771_200, 5),
-            Timestamp::new(1_594_771_200, 5),
+            UNIX_EPOCH + Duration::new(1_594_771_200, 500),
+            Timestamp::new(1_594_771_200, 500),
         ),
     ] {
         let time = Timestamp::try_from(instant).unwrap();

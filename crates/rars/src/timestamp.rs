@@ -67,10 +67,10 @@ impl StoredTimestamp {
     }
 }
 
-pub fn current_filetime() -> u64 {
-    const FILETIME_UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
-    const FILETIME_TICKS_PER_SECOND: u64 = 10_000_000;
+const FILETIME_UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
+const FILETIME_TICKS_PER_SECOND: u64 = 10_000_000;
 
+pub fn current_filetime() -> u64 {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -82,9 +82,7 @@ pub fn current_filetime() -> u64 {
 }
 
 pub fn format_filetime_utc(filetime: u64) -> String {
-    filetime_to_system_time(filetime)
-        .and_then(format_system_time_utc)
-        .unwrap_or_else(|| format!("{filetime:#018x}"))
+    try_format_filetime_utc(filetime).unwrap_or_else(|| format!("{filetime:#018x}"))
 }
 
 /// UTC calendar fields for a RAR5 whole-second timestamp, including Unix epoch.
@@ -197,20 +195,12 @@ fn dos_time_to_system_time(time: u32) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(instant).ok()?))
 }
 
-fn filetime_to_system_time(filetime: u64) -> Option<SystemTime> {
-    const FILETIME_UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
-    const FILETIME_TICKS_PER_SECOND: u64 = 10_000_000;
-
-    let seconds = filetime / FILETIME_TICKS_PER_SECOND;
-    let ticks = filetime % FILETIME_TICKS_PER_SECOND;
-    let unix_seconds = seconds.checked_sub(FILETIME_UNIX_EPOCH_SECONDS)?;
-    Some(UNIX_EPOCH + Duration::from_secs(unix_seconds) + Duration::from_nanos(ticks * 100))
-}
-
-fn format_system_time_utc(time: SystemTime) -> Option<String> {
-    let duration = time.duration_since(UNIX_EPOCH).ok()?;
-    let days = i64::try_from(duration.as_secs() / 86_400).ok()?;
-    let seconds_of_day = duration.as_secs() % 86_400;
+/// Avoids `SystemTime`: Windows cannot represent the far end of FILETIME.
+fn try_format_filetime_utc(filetime: u64) -> Option<String> {
+    let unix_seconds =
+        (filetime / FILETIME_TICKS_PER_SECOND).checked_sub(FILETIME_UNIX_EPOCH_SECONDS)?;
+    let days = i64::try_from(unix_seconds / 86_400).ok()?;
+    let seconds_of_day = unix_seconds % 86_400;
     let (year, month, day) = civil_from_days(days);
     let hour = seconds_of_day / 3_600;
     let minute = (seconds_of_day % 3_600) / 60;
