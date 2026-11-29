@@ -153,25 +153,6 @@ for stale in out.glob("*/*/package.json"):
 (out / "node" / "wasm" / "package.json").write_text('{ "type": "commonjs" }\n')
 PY
 
-# The facade checks writer options on the calling thread, which never loads the
-# engine, so the library's capability table is baked into each copy of it.
-node - "$OUT" <<'JS'
-const fs = require("node:fs");
-const path = require("node:path");
-const out = process.argv[2];
-const { writerRefusals } = require(path.join(out, "node", "wasm", "rars_wasm.js"));
-const placeholder = "/* __RARS_WRITER_REFUSALS__ */ {}";
-const table = JSON.stringify(writerRefusals());
-for (const file of ["browser/api.js", "node/api.js", "node/api.cjs"]) {
-  const target = path.join(out, file);
-  const source = fs.readFileSync(target, "utf8");
-  if (source.split(placeholder).length !== 2) {
-    throw new Error(`${file} must hold the writer refusal placeholder exactly once`);
-  }
-  fs.writeFileSync(target, source.replace(placeholder, () => table));
-}
-JS
-
 echo
 du -sh "$OUT"/*/ | sed 's/^/  /'
 echo

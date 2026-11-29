@@ -111,79 +111,6 @@ pub fn formats() -> Vec<String> {
         .collect()
 }
 
-/// The `RarWriter` options the npm facade checks, by its names for them.
-const WRITER_OPTIONS: [(&str, rars_rs::WriterOption); 5] = [
-    ("recoveryPercent", rars_rs::WriterOption::RecoveryRecord),
-    (
-        "encryptHeaders",
-        rars_rs::WriterOption::Feature(rars_rs::Feature::HeaderEncryption),
-    ),
-    (
-        "blake2sp",
-        rars_rs::WriterOption::Feature(rars_rs::Feature::Blake2sp),
-    ),
-    ("comment", rars_rs::WriterOption::ArchiveComment),
-    ("maxMemoryBytes", rars_rs::WriterOption::MaxMemory),
-];
-
-/// The archive shapes a `RarWriter` can ask for, by the keys `writerRefusals` uses.
-const WRITER_SHAPES: [(&str, bool, bool); 4] = [
-    ("compressed", true, false),
-    ("stored", false, false),
-    ("compressed volumes", true, true),
-    ("stored volumes", false, true),
-];
-
-/// Every `RarWriter` option each version refuses, in the library's words:
-/// `{ rar29: { "compressed volumes": { recoveryPercent: "a recovery record is ..." } } }`.
-///
-/// The facade checks writer options on the calling thread, which never loads this module,
-/// so `scripts/build-npm.sh` calls this once and bakes the answer into it.
-#[wasm_bindgen(js_name = writerRefusals)]
-pub fn writer_refusals() -> JsValue {
-    let table = js_sys::Object::new();
-    for version in ArchiveVersion::ALL {
-        let shapes = js_sys::Object::new();
-        for (key, compressed, volumes) in WRITER_SHAPES {
-            let shape = rars_rs::PlanShape::new()
-                .compressed(compressed)
-                .volumes(volumes);
-            let refused = js_sys::Object::new();
-            for (name, option) in WRITER_OPTIONS {
-                if let Some(message) = writer_refusal(version, option, shape) {
-                    set_error_field(&refused, name, &message.into());
-                }
-            }
-            set_error_field(&shapes, key, &refused);
-        }
-        set_error_field(&table, version.as_str(), &shapes);
-    }
-    table.into()
-}
-
-/// Why `version` can't write `option` into an archive of this shape, naming the volume set
-/// when splitting is the reason, as the command line does.
-fn writer_refusal(
-    version: ArchiveVersion,
-    option: rars_rs::WriterOption,
-    shape: rars_rs::PlanShape,
-) -> Option<String> {
-    if rars_rs::supports(version, option, shape) {
-        return None;
-    }
-    let unsplit = rars_rs::PlanShape::new().compressed(shape.compressed);
-    let because =
-        (shape.volumes && rars_rs::supports(version, option, unsplit)).then_some("in a volume set");
-    Some(
-        rars_rs::Error::UnsupportedWriterOption {
-            target: version,
-            option,
-            because,
-        }
-        .to_string(),
-    )
-}
-
 fn set_error_field(object: &JsValue, name: &str, value: &JsValue) {
     js_sys::Reflect::set(object, &JsValue::from_str(name), value)
         .expect("new error records are extensible");
@@ -2574,34 +2501,6 @@ mod host_tests {
             incomplete: Vec::new(),
         };
         assert_eq!(file.get_info("same").unwrap().size, 6.0);
-    }
-
-    #[test]
-    fn writer_refusals_are_the_library_capability_table() {
-        use super::writer_refusal;
-        use rars_rs::{ArchiveVersion::*, PlanShape, WriterOption};
-        let single = PlanShape::new().compressed(true);
-        let volumes = single.volumes(true);
-        assert_eq!(
-            writer_refusal(Rar29, WriterOption::RecoveryRecord, single).as_deref(),
-            Some("a recovery record is not supported by rar29")
-        );
-        assert_eq!(
-            writer_refusal(Rar50, WriterOption::ArchiveComment, volumes).as_deref(),
-            Some("an archive comment is not supported by rar50 (in a volume set)")
-        );
-        assert_eq!(
-            writer_refusal(Rar40, WriterOption::ArchiveComment, volumes),
-            None
-        );
-        assert_eq!(
-            writer_refusal(Rar40, WriterOption::MaxMemory, single).as_deref(),
-            Some("a hard memory limit is not supported by rar40")
-        );
-        assert_eq!(
-            writer_refusal(Rar70, WriterOption::MaxMemory, volumes),
-            None
-        );
     }
 
     #[test]
