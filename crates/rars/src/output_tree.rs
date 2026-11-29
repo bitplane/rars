@@ -446,6 +446,11 @@ mod imp {
             self.missing.clear();
         }
 
+        /// Drops only what walks found missing, after something else may have made it.
+        pub fn forget_missing(&mut self) {
+            self.missing.clear();
+        }
+
         fn check(&self, identity: FileIdentity) -> crate::Result<()> {
             check(self.forbidden, identity)
         }
@@ -771,6 +776,10 @@ mod unsupported {
         }
 
         pub fn forget(&mut self) {
+            match self.0 {}
+        }
+
+        pub fn forget_missing(&mut self) {
             match self.0 {}
         }
 
