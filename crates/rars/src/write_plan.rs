@@ -194,6 +194,9 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
         // flight. A legacy volume set is the exception: it writes one member
         // at a time, streaming a large one into the volumes.
         WriterOption::MemoryLimit => family == ArchiveFamily::Rar50Plus || !shape.volumes,
+        // Only the RAR 5 writer charges its codec and source allocations to
+        // the ceiling, so only it can promise to stay under one.
+        WriterOption::MaxMemory => family == ArchiveFamily::Rar50Plus,
         // RAR 5 spools its members; RAR 1.5 to 4.x spool a large one when the
         // output cannot seek back to patch its header, RAR 1.3 whatever the
         // output, a volume set included. A RAR 1.5 to 4.x set can always seek.

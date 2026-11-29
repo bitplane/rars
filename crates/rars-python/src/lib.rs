@@ -3113,14 +3113,8 @@ impl RarBuilder {
         if comment.is_some() {
             refuse_unless(rars_rs::write_plan::WriterOption::ArchiveComment)?;
         }
-        // Only the RAR 5 writer keeps its allocations to a quota.
-        if resources.is_some_and(|resources| resources.max_memory_bytes.is_some())
-            && format.family() != rars_rs::ArchiveFamily::Rar50Plus
-        {
-            return Err(PyValueError::new_err(format!(
-                "{} cannot write to a memory limit; only rar50 and rar70 can",
-                format.as_str()
-            )));
+        if resources.is_some_and(|resources| resources.max_memory_bytes.is_some()) {
+            refuse_unless(rars_rs::write_plan::WriterOption::MaxMemory)?;
         }
         if volume_size == Some(0) {
             return Err(PyValueError::new_err("volume_size must be more than 0"));

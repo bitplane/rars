@@ -9,6 +9,11 @@ const WRITER_OPTIONS = Object.freeze([
   "recoveryPercent", "maxMemoryBytes", "volumeSize",
 ]);
 
+// What each version's writer refuses, from the library's capability table: version, then
+// archive shape, then option, to the library's message. scripts/build-npm.sh fills it in;
+// the source copy is empty, so tests that load it unbuilt refuse nothing here.
+const WRITER_REFUSALS = /* __RARS_WRITER_REFUSALS__ */ {};
+
 export function createApi(runtime) {
   class RarError extends Error {
     constructor(code, message, details) {
@@ -429,10 +434,15 @@ export function createApi(runtime) {
     // A wrong type is a TypeError; a value the version can't write is refused here,
     // before anything is added, as an INVALID_OPTION RarError.
     const invalid = (message) => new RarError("INVALID_OPTION", message);
-    const modern = version === "rar50" || version === "rar70";
     const level = options.level ?? 3;
     if (!Number.isInteger(level)) throw new TypeError("level must be an integer");
     if (level < 0 || level > 5) throw invalid("level must be from 0 to 5");
+    const shape = (level === 0 ? "stored" : "compressed")
+      + (options.volumeSize === undefined ? "" : " volumes");
+    const refuse = (key) => {
+      const refusal = WRITER_REFUSALS[version]?.[shape]?.[key];
+      if (refusal !== undefined) throw invalid(refusal);
+    };
     for (const key of ["solid", "encryptHeaders", "blake2sp"]) {
       if (options[key] !== undefined && typeof options[key] !== "boolean") {
         throw new TypeError(`${key} must be a boolean`);
@@ -442,32 +452,24 @@ export function createApi(runtime) {
       if (!Number.isInteger(options.recoveryPercent)) {
         throw new TypeError("recoveryPercent must be an integer");
       }
-      if (!modern) throw invalid(`${version} cannot write a recovery record`);
+      refuse("recoveryPercent");
       if (options.recoveryPercent < 1 || options.recoveryPercent > 100) {
         throw invalid("recoveryPercent must be from 1 to 100");
       }
     }
     if (options.encryptHeaders) {
       if (options.password == null) throw invalid("encryptHeaders needs a password");
-      if (!["rar29", "rar30", "rar40", "rar50", "rar70"].includes(version)) {
-        throw invalid(`${version} cannot write header encryption`);
-      }
+      refuse("encryptHeaders");
     }
-    if (options.blake2sp && !modern) {
-      throw invalid(`${version} cannot write BLAKE2sp file hashes`);
-    }
+    if (options.blake2sp) refuse("blake2sp");
     if (options.volumeSize !== undefined) {
       if (!Number.isSafeInteger(options.volumeSize)) {
         throw new TypeError("volumeSize must be a safe integer");
       }
       if (options.volumeSize <= 0) throw invalid("volumeSize must be more than 0");
-      if (options.comment != null && !["rar29", "rar30", "rar40"].includes(version)) {
-        throw invalid(`${version} cannot write an archive comment in a volume set`);
-      }
     }
-    if (options.maxMemoryBytes != null && !modern) {
-      throw invalid(`${version} cannot write to a memory limit; only rar50 and rar70 can`);
-    }
+    if (options.comment != null) refuse("comment");
+    if (options.maxMemoryBytes != null) refuse("maxMemoryBytes");
     return { ...options, version, level };
   }
 
