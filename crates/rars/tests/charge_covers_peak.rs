@@ -1,6 +1,6 @@
 #![cfg(feature = "write")]
 // A counting global allocator has to implement `GlobalAlloc`, an unsafe
-// trait. Every method forwards to `System` unchanged.
+// trait. Every method it implements forwards to `System` unchanged.
 #![allow(unsafe_code)]
 
 //! Every writer's memory charge against what it allocates.
@@ -55,6 +55,11 @@ const MIB: u64 = 1024 * KIB;
 /// the default planning limit, so the archive is the default one.
 const LARGE_BUDGET: u64 = 8 * 1024 * MIB;
 
+/// `realloc` is left to the trait's default, which allocates the new block,
+/// copies and frees the old one through the methods here. A realloc that
+/// moves holds both blocks while it copies, and whether `System` grows a block
+/// in place depends on the heap around it, so every realloc is counted as one
+/// that moves: old plus new size at its peak, then the new size.
 struct Counting;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -91,18 +96,6 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         unsafe { System.dealloc(pointer, layout) };
         shrank(layout.size());
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let moved = unsafe { System.realloc(pointer, layout, new_size) };
-        if !moved.is_null() {
-            if new_size >= layout.size() {
-                grew(new_size - layout.size());
-            } else {
-                shrank(layout.size() - new_size);
-            }
-        }
-        moved
     }
 }
 
