@@ -2908,8 +2908,7 @@ fn reports_missing_input_path_with_context() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = stderr(&output);
-    assert!(stderr.contains("failed to stat input"));
-    assert!(stderr.contains("missing.txt"));
+    assert!(stderr.contains("while adding entry 'missing.txt'"));
 }
 
 #[test]
