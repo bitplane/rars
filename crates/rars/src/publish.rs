@@ -41,10 +41,12 @@ pub fn write_file(destination: &Path, bytes: &[u8]) -> crate::Result<()> {
     sync_if_replacing(&output, destination)?;
     // Closed before the rename, which Windows refuses on an open file.
     drop(output);
+    // Dropping `pending` removes the new file unless the rename took it.
     fs::rename(
-        pending.path.take().expect("a new pending file"),
+        pending.path.as_ref().expect("a new pending file"),
         destination,
     )?;
+    pending.path = None;
     Ok(())
 }
 

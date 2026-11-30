@@ -1535,6 +1535,14 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         return Err("RAR 5 quick-open cannot be combined with header encryption".into());
     }
 
+    if rar13_volumes {
+        let input = &input_paths[0];
+        let input = base_dir.map_or_else(|| input.clone(), |base| base.join(input));
+        if fs::symlink_metadata(&input).is_ok_and(|meta| !meta.is_file()) {
+            return Err(RAR13_VOLUME_INPUTS.into());
+        }
+    }
+
     progress.spinner("Scanning inputs");
     let mut builder = rars::Builder::new(target)
         .compression_level(compression_level)
