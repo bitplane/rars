@@ -1313,13 +1313,15 @@ pub(crate) fn encode_filtered_run(
     )
 }
 
-/// [`encode_filtered_run`] parsing on `handed`, the tree the member's run
-/// before it handed on, where that can stand for the one it would seed.
+/// [`encode_filtered_run`] over a `window` that holds the history, no more
+/// than a dictionary of it, and then the run from `start`, which is filtered
+/// where it lies. Parses on `handed`, the tree the member's run before it
+/// handed on, where that can stand for the one it would seed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_filtered_run_on(
-    data: &[u8],
+    window: &mut [u8],
+    start: usize,
     filters: &[crate::FilterSpec],
-    history: &[u8],
     file_offset: usize,
     handed: Option<HandedTree>,
     is_last: bool,
@@ -1328,10 +1330,11 @@ pub(crate) fn encode_filtered_run_on(
     progress: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
-    filtered_lz_blocks_on(
-        data,
+    debug_assert!(start <= options.max_match_distance);
+    filtered_window_blocks_on(
+        window,
+        start,
         filters,
-        history,
         file_offset,
         handed,
         is_last,
@@ -1455,26 +1458,56 @@ fn filtered_lz_blocks_on(
     is_last: bool,
     algorithm_version: u8,
     options: EncodeOptions,
-    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
+    progress: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
     let history = &history[history.len().saturating_sub(options.max_match_distance)..];
-    let start = history.len();
     let mut combined = Buffer::from_slices(&[history, data], allowance)?;
+    filtered_window_blocks_on(
+        &mut combined,
+        history.len(),
+        filters,
+        file_offset,
+        handed,
+        is_last,
+        algorithm_version,
+        options,
+        progress,
+        allowance,
+    )
+}
+
+/// [`filtered_lz_blocks_on`] over a window already holding the history and
+/// then the run from `start`.
+#[allow(clippy::too_many_arguments)]
+fn filtered_window_blocks_on(
+    combined: &mut [u8],
+    start: usize,
+    filters: &[crate::FilterSpec],
+    file_offset: usize,
+    handed: Option<HandedTree>,
+    is_last: bool,
+    algorithm_version: u8,
+    options: EncodeOptions,
+    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
+    allowance: &Allowance,
+) -> Result<Buffer<u8>> {
     let blocks = filter_blocks_in_place(&mut combined[start..], filters, file_offset, allowance)?;
+    let combined = &*combined;
+    let data_len = combined.len() - start;
     let tree = handed
         .filter(|_| options.optimal_parse)
         .zip(file_offset.checked_sub(start))
-        .and_then(|(handed, origin)| handed.adopt(&combined, start, origin, options));
+        .and_then(|(handed, origin)| handed.adopt(combined, start, origin, options));
     let collector = |tree: Option<Rar50TreeMatchFinder>| match tree {
-        Some(tree) => OptimalCollector::with_tree(&combined, start, tree, options, allowance),
-        None => OptimalCollector::with_allowance(&combined, start, options, allowance),
+        Some(tree) => OptimalCollector::with_tree(combined, start, tree, options, allowance),
+        None => OptimalCollector::with_allowance(combined, start, options, allowance),
     };
     if pipelines(options) {
         let mut out = Buffer::new(allowance);
         let end = combined.len();
         pipelined_optimal_blocks(
-            &combined,
+            combined,
             blocks.into_iter().map(|(block, records)| {
                 let block = start + block.start..start + block.end;
                 let last = is_last && block.end == end;
@@ -1497,7 +1530,7 @@ fn filtered_lz_blocks_on(
         SharedMemberSearch::Optimal(collector(tree)?)
     } else {
         SharedMemberSearch::Lazy(member_finder_with_allowance(
-            &combined, start, options, allowance,
+            combined, start, options, allowance,
         )?)
     };
 
@@ -1509,13 +1542,13 @@ fn filtered_lz_blocks_on(
                 .is_none_or(|report| report(block.start.saturating_add(position)))
         };
         let packed = encode_lz_block_with_allowance(
-            &combined,
+            combined,
             start + block.start..start + block.end,
             search.borrow(),
             algorithm_version,
             &records,
             options,
-            is_last && block.end == data.len(),
+            is_last && block.end == data_len,
             Some(&mut chunk_progress),
             allowance,
         )?;
@@ -2692,9 +2725,9 @@ fn a_handed_tree_codes_the_next_run_as_a_seeded_one() {
     let filters = [crate::FilterSpec::range(crate::FilterKind::E8, 0..run)];
     let filtered = |handed: Option<HandedTree>| {
         encode_filtered_run_on(
-            &input[run..2 * run],
+            &mut input[..2 * run].to_vec(),
+            run,
             &filters,
-            &input[..run],
             run,
             handed,
             true,

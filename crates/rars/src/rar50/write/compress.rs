@@ -201,32 +201,38 @@ use super::plan::{filter_search_bytes, Execution, ExecutionPlan, MemberPlan};
 
 /// A bounded run of adjacent blocks, sharing one copy of the preceding input.
 struct BlockJob {
-    data: Buffer<u8>,
-    history: Buffer<u8>,
-    /// Member index, end within `data`, and final-block flag.
+    /// The run's history and then, from `start`, the run itself, which is
+    /// read straight in behind it. A run whose history is not known when it
+    /// is read starts the window, with room left for the history to be put
+    /// in front ([`Self::fill_history`]).
+    window: Buffer<u8>,
+    start: usize,
+    /// Set while the history is still to be put in front of the run.
+    history_pending: bool,
+    /// Member index, end within the run, and final-block flag.
     blocks: Vec<(usize, usize, bool)>,
-    /// Where `data` starts in its member. Only filtered runs read it.
+    /// Where the run starts in its member. Only filtered runs read it.
     offset: usize,
-    /// Where one run ends and the next starts in `data`, when the job codes
+    /// Where one run ends and the next starts in [`Self::data`], when the job codes
     /// several runs of its member back to back: see [`runs_per_job`]. Each
     /// run keeps its own filter search, filters and blocks, so only the tree
     /// it would have seeded is saved.
     seams: Vec<usize>,
-    /// Filters ranged over `data`, each inside one run. A run with any is
+    /// Filters ranged over [`Self::data`], each inside one run. A run with any is
     /// coded as one filtered stream, cut where its filter records fit rather
     /// than at `blocks`.
     filters: Vec<crate::FilterSpec>,
-    /// In a solid run, where each member's bytes lie in `data` and how far
+    /// In a solid run, where each member's bytes lie in [`Self::data`] and how far
     /// into the member they start. A solid run can hold several members, and
     /// a filter converts by position in its own.
     segments: Vec<(std::ops::Range<usize>, usize)>,
-    /// In a solid run that was filtered, each block's filter records. `data`
+    /// In a solid run that was filtered, each block's filter records. [`Self::data`]
     /// already holds the filtered bytes, and the blocks stay as they were.
     records: Option<Buffer<Buffer<EncodeFilter>>>,
     /// The run's part of a window and index it shares with other runs of its
-    /// member in the wave. `data` and `history` are empty when this is set.
+    /// member in the wave. `window` is empty when this is set.
     shared: Option<SharedRun>,
-    /// Where in `data` the member's short tail starts, when it was joined to
+    /// Where in the run the member's short tail starts, when it was joined to
     /// the last run and is to be coded as a job of its own once the filters
     /// are chosen ([`split_tail`]).
     tail: Option<usize>,
@@ -302,10 +308,10 @@ fn share_member_windows(
         return Ok(Vec::new());
     }
     let dictionary = options.max_match_distance;
-    let own_window = |job: &BlockJob| job.history.len().min(dictionary) + job.data.len();
+    let own_window = |job: &BlockJob| job.start.min(dictionary) + job.data().len();
     let shareable = |job: &BlockJob| {
         let plain = job.filters.is_empty() && job.records.is_none();
-        let (window, start) = (own_window(job), job.history.len().min(dictionary));
+        let (window, start) = (own_window(job), job.start.min(dictionary));
         (plain || start != 0)
             && (job.tree
                 || crate::codec::rar50::searches_tree(window, start, options)
@@ -315,14 +321,14 @@ fn share_member_windows(
     // history is still worth a group of its own: the wave seeds it on threads
     // its own job would leave idle.
     let seeds_alone = |job: &BlockJob| {
-        let (window, start) = (own_window(job), job.history.len().min(dictionary));
+        let (window, start) = (own_window(job), job.start.min(dictionary));
         !chain
             && start != 0
             && crate::parallel::threads() > 1
             && (job.tree || crate::codec::rar50::searches_tree(window, start, options))
     };
     let next_to = |before: &BlockJob, after: &BlockJob| {
-        chain || before.offset + before.data.len() == after.offset
+        chain || before.offset + before.data().len() == after.offset
     };
     let mut members: Vec<usize> = jobs.iter().map(|job| job.blocks[0].0).collect();
     members.sort_unstable();
@@ -345,7 +351,7 @@ fn share_member_windows(
                     None => own_window(&jobs[index]) <= SHARED_WINDOW_LIMIT,
                     Some(&last) => {
                         next_to(&jobs[last], &jobs[index])
-                            && window_len + jobs[index].data.len() <= SHARED_WINDOW_LIMIT
+                            && window_len + jobs[index].data().len() <= SHARED_WINDOW_LIMIT
                     }
                 }
             };
@@ -353,7 +359,7 @@ fn share_member_windows(
                 window_len += if group.is_empty() {
                     own_window(&jobs[index])
                 } else {
-                    jobs[index].data.len()
+                    jobs[index].data().len()
                 };
                 group.push(index);
                 continue;
@@ -455,20 +461,31 @@ fn share_group(
 ) -> Result<()> {
     let dictionary = options.max_match_distance;
     let first = &group[0];
-    let history = &first.history[first.history.len().saturating_sub(dictionary)..];
+    let history = &first.history()[first.start.saturating_sub(dictionary)..];
     let mut window = Buffer::with_capacity(window_len, allowance)?;
     window.extend_from_slice(history)?;
     let mut bounds = Vec::with_capacity(group.len());
     let mut at = Vec::with_capacity(group.len());
+    // Each run's history, checked against the window once the runs before it
+    // are filtered there.
+    #[cfg(debug_assertions)]
+    let mut histories = Vec::with_capacity(group.len());
     for job in group.iter_mut() {
+        debug_assert!(!job.history_pending);
         let start = window.len();
-        window.extend_from_slice(&job.data)?;
+        window.extend_from_slice(job.data())?;
         let end = window.len();
         // Where the run's own collector would start: at the run, never past
         // where the run's window can insert.
         at.push(start.min(end.saturating_sub(3)));
         bounds.push((start, end));
-        job.data = Buffer::new(allowance);
+        #[cfg(debug_assertions)]
+        histories.push(Buffer::copied(
+            &job.history()[job.start.saturating_sub(dictionary)..],
+            allowance,
+        )?);
+        job.window = Buffer::new(allowance);
+        job.start = 0;
     }
 
     // Filtered runs are filtered where they lie, each on its own thread, as
@@ -500,13 +517,12 @@ fn share_group(
         .map(|piece| piece.filtered.transpose())
         .collect::<crate::codec::Result<Vec<_>>>()?;
 
-    for (job, &(start, _)) in group.iter_mut().zip(&bounds) {
-        debug_assert!(
-            job.history[job.history.len().saturating_sub(dictionary)..]
-                == window[start.saturating_sub(dictionary.min(job.history.len()))..start],
+    #[cfg(debug_assertions)]
+    for (history, &(start, _)) in histories.iter().zip(&bounds) {
+        assert!(
+            history[..] == window[start - history.len()..start],
             "a grouped run's history is the window before it"
         );
-        job.history = Buffer::new(allowance);
     }
     // Only the runs that walk chains want the index; a run that searches a
     // tree seeds its own from the window.
@@ -555,17 +571,93 @@ fn share_group(
 }
 
 impl BlockJob {
-    fn append(&mut self, data: Buffer<u8>) -> Result<()> {
-        if self.data.is_empty() {
-            self.data = data;
-        } else {
-            self.data.extend_from_slice(&data)?;
+    /// A job behind `history`, `history_len` bytes of it, with room for a run
+    /// of up to `len` bytes. Without `history`, the history is put in front
+    /// once it is known.
+    fn new(
+        history: Option<Buffer<u8>>,
+        history_len: usize,
+        len: u64,
+        offset: usize,
+        handed: Option<HandedTree>,
+        allowance: &Allowance,
+    ) -> Result<Self> {
+        let len = usize::try_from(len)
+            .map_err(|_| Error::InvalidArgument("RAR 5 run size overflows usize"))?;
+        let capacity = history_len
+            .checked_add(len)
+            .ok_or(Error::InvalidArgument("RAR 5 run size overflows usize"))?;
+        let mut window = Buffer::with_capacity(capacity, allowance)?;
+        let history_pending = history.is_none();
+        if let Some(history) = history {
+            debug_assert_eq!(history.len(), history_len);
+            window.extend_from_slice(&history)?;
         }
+        Ok(Self {
+            start: window.len(),
+            window,
+            history_pending,
+            blocks: Vec::with_capacity(0),
+            offset,
+            seams: Vec::with_capacity(0),
+            filters: Vec::with_capacity(0),
+            segments: Vec::with_capacity(0),
+            records: None,
+            shared: None,
+            tail: None,
+            tree: false,
+            hand_on: false,
+            handed,
+        })
+    }
+
+    /// The run.
+    fn data(&self) -> &[u8] {
+        &self.window[self.start..]
+    }
+
+    fn history(&self) -> &[u8] {
+        &self.window[..self.start]
+    }
+
+    fn append(&mut self, data: Buffer<u8>) -> Result<()> {
+        self.window.extend_from_slice(&data)?;
         Ok(())
     }
 
-    /// The runs this job codes, over `len` bytes of them: its `data`, or its
-    /// part of a shared window once `data` has gone there.
+    /// Gives back the room the run was read into but did not fill, keeping
+    /// `history_len` for a history still to be put in front. The room is
+    /// sized for the longest run the job can take, which a run seldom is.
+    fn fit(&mut self, history_len: usize) -> Result<()> {
+        let pending = if self.history_pending { history_len } else { 0 };
+        Ok(self.window.shrink_to(self.window.len() + pending)?)
+    }
+
+    /// Puts `history` in front of a run read before it was known.
+    fn fill_history(&mut self, history: &[u8]) -> Result<()> {
+        debug_assert!(self.history_pending && self.start == 0);
+        let len = self.window.len();
+        self.window.extend_from_slice(history)?;
+        self.window.copy_within(0..len, history.len());
+        self.window[..history.len()].copy_from_slice(history);
+        self.start = history.len();
+        self.history_pending = false;
+        Ok(())
+    }
+
+    /// The last `dictionary` bytes of the window, the history of the run
+    /// after this one where this one's bytes are coded as they are.
+    fn window_tail(&self, dictionary: usize, allowance: &Allowance) -> Result<Buffer<u8>> {
+        debug_assert!(!self.history_pending);
+        let window = &self.window[..];
+        Ok(Buffer::copied(
+            &window[window.len().saturating_sub(dictionary)..],
+            allowance,
+        )?)
+    }
+
+    /// The runs this job codes, over `len` bytes of them: its run, or its
+    /// part of a shared window once the run has gone there.
     fn runs(&self, len: usize) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         let mut start = 0;
         self.seams
@@ -1822,13 +1914,13 @@ impl BlockWave {
         let searched = filter_runs && plan.filter_policy == FilterPolicy::Auto;
         self.workspace = std::mem::take(&mut self.workspace).add_job(
             plan.encode_options,
-            job.data.len() as u64,
+            job.data().len() as u64,
             history,
             block,
             filter_pieces(job)
                 .filter(|_| searched)
                 .map(|(piece, _)| piece.len() as u64),
-            single_pass_tree_chunk(plan, filter_runs, job.data.len() as u64, history),
+            single_pass_tree_chunk(plan, filter_runs, job.data().len() as u64, history),
         );
     }
 }
@@ -1853,22 +1945,26 @@ fn single_pass_tree_chunk(
 /// The last block of a run can cross its nominal boundary, and a short
 /// independent tail can be absorbed by the preceding run.
 fn job_size_bound(plan: &CompressPlan, joined: usize, unread: u64) -> u64 {
+    let tail = if !plan.solid && member_run_size(plan) < run_size(plan) {
+        plan.encode_options.max_match_distance / 4
+    } else {
+        0
+    };
+    unread.min(job_runs_bound(plan, joined).saturating_add(tail as u64))
+}
+
+/// [`job_size_bound`] without a tail: what a job's window is first given
+/// room for, since few jobs take one.
+fn job_runs_bound(plan: &CompressPlan, joined: usize) -> u64 {
     let run = if plan.solid {
         run_size(plan)
     } else {
         member_run_size(plan)
     };
     let end_slack = crate::codec::rar50::MAX_LZ_BLOCK_SIZE.saturating_sub(plan.block_size);
-    let tail = if !plan.solid && run < run_size(plan) {
-        plan.encode_options.max_match_distance / 4
-    } else {
-        0
-    };
-    let nominal = (run as u64).saturating_mul(joined as u64);
-    let bound = nominal
-        .saturating_add((end_slack as u64).saturating_mul(joined as u64))
-        .saturating_add(tail as u64);
-    unread.min(bound)
+    (run as u64)
+        .saturating_add(end_slack as u64)
+        .saturating_mul(joined as u64)
 }
 
 /// Compresses independent whole members concurrently, with each workspace
@@ -2415,48 +2511,49 @@ fn compress_independent_members(
                     break;
                 }
 
-                let mut job = BlockJob {
-                    data: Buffer::new(allowance),
-                    // A filtered run's history is the window the decoder will
-                    // hold, which is not known until the runs before it have
-                    // chosen their filters.
-                    history: if filter_runs {
-                        Buffer::new(allowance)
-                    } else {
-                        Buffer::copied(&histories[member], allowance)?
-                    },
-                    blocks: Vec::with_capacity(0),
-                    offset: offsets[member],
-                    seams: Vec::with_capacity(0),
-                    filters: Vec::with_capacity(0),
-                    segments: Vec::with_capacity(0),
-                    records: None,
-                    shared: None,
-                    tail: None,
-                    tree: false,
-                    hand_on: false,
-                    handed: carry
+                // A filtered run's history is the window the decoder will
+                // hold, which is not known while a run of the member before
+                // it in the wave has yet to choose its filters. Otherwise the
+                // job takes the member's history, and gives back what the
+                // next job needs once it is read.
+                let pending =
+                    filter_runs && jobs.iter().any(|job: &BlockJob| job.blocks[0].0 == member);
+                let mut job = BlockJob::new(
+                    (!pending)
+                        .then(|| std::mem::replace(&mut histories[member], Buffer::new(allowance))),
+                    history as usize,
+                    len.min(job_runs_bound(plan, runs_per_job)),
+                    offsets[member],
+                    carry
                         .take()
                         .filter(|(owner, _)| jobs.is_empty() && *owner == member)
                         .map(|(_, tree)| tree),
-                };
+                    allowance,
+                )?;
                 let mut run_start = 0;
                 // Where the last run would have ended had it not taken the tail.
                 let mut tail = None;
                 loop {
                     while stream.has_more()
-                        && (job.data.len() - run_start < member_run_size(plan)
+                        && (job.data().len() - run_start < member_run_size(plan)
                             || absorbs_tail(plan, stream.unread()))
                     {
-                        if job.data.len() - run_start >= member_run_size(plan) {
-                            tail.get_or_insert(job.data.len());
+                        if job.data().len() - run_start >= member_run_size(plan) {
+                            if tail.is_none() {
+                                // The rest of the member joins this run.
+                                let unread = usize::try_from(stream.unread()).map_err(|_| {
+                                    Error::InvalidArgument("RAR 5 run size overflows usize")
+                                })?;
+                                job.window.grow_exact(job.window.len() + unread)?;
+                            }
+                            tail.get_or_insert(job.data().len());
                         }
                         job.append(
                             read_block(stream, plan.block_size, advance)
                                 .map_err(|error| error_context(stream.member, error))?,
                         )?;
                         job.blocks
-                            .push((member, job.data.len(), !stream.has_more()));
+                            .push((member, job.data().len(), !stream.has_more()));
                     }
                     if job.seams.len() + 1 >= runs_per_job
                         || !stream.has_more()
@@ -2464,9 +2561,10 @@ fn compress_independent_members(
                     {
                         break;
                     }
-                    run_start = job.data.len();
+                    run_start = job.data().len();
                     job.seams.push(run_start);
                 }
+                job.fit(history as usize)?;
                 wave.record(&job, plan, filter_runs, history);
                 // A tail worth a thread of its own, where there is one, is coded
                 // on a tree seeded from its own history rather than after the
@@ -2474,7 +2572,7 @@ fn compress_independent_members(
                 let tail = tail.filter(|&at| {
                     crate::parallel::threads() > 1
                         && jobs.len() + tails + 2 <= batch_capacity
-                        && job.data.len() - at >= member_run_size(plan) / 4
+                        && job.data().len() - at >= member_run_size(plan) / 4
                 });
                 if let Some(at) = tail {
                     let dictionary = plan.encode_options.max_match_distance;
@@ -2482,7 +2580,7 @@ fn compress_independent_members(
                         plan,
                         filter_runs,
                         member,
-                        (job.data.len() - at) as u64,
+                        (job.data().len() - at) as u64,
                         (history as usize).saturating_add(at).min(dictionary) as u64,
                         dictionary as u64,
                     ) {
@@ -2502,17 +2600,12 @@ fn compress_independent_members(
                     job.hand_on = true;
                     hands_on = Some(member);
                 }
-                offsets[member] += job.data.len();
+                offsets[member] += job.data().len();
                 if filter_runs {
                     // Histories are kept below, once the filters are known.
                 } else if stream.has_more() {
-                    histories[member]
-                        .remember(&job.data, plan.encode_options.max_match_distance)?;
-                } else {
-                    // The final job already owns its input and preceding
-                    // history. No later job can read this member's retained
-                    // buffer, so release it instead of copying terminal bytes.
-                    histories[member] = Buffer::new(allowance);
+                    histories[member] =
+                        job.window_tail(plan.encode_options.max_match_distance, allowance)?;
                 }
                 jobs.push(job);
             }
@@ -2533,17 +2626,32 @@ fn compress_independent_members(
                 for job in jobs.iter_mut() {
                     let (member, _, _) = job.blocks[0];
                     let last = job.blocks.last().is_some_and(|&(_, _, last)| last);
-                    job.history = Buffer::copied(&histories[member], allowance)?;
+                    let dictionary = plan.encode_options.max_match_distance;
+                    // Where the job took the member's history, the next one
+                    // starts from the end of this one's window; otherwise the
+                    // member's history is still this job's, and moves on.
+                    let took = !job.history_pending;
+                    if job.history_pending {
+                        job.fill_history(&histories[member])?;
+                    }
+                    let history = &mut histories[member];
                     if last {
-                        histories[member] = Buffer::new(allowance);
+                        *history = Buffer::new(allowance);
                     } else if job.filters.is_empty() {
-                        histories[member]
-                            .remember(&job.data, plan.encode_options.max_match_distance)?;
+                        if took {
+                            *history = job.window_tail(dictionary, allowance)?;
+                        } else {
+                            history.remember(job.data(), dictionary)?;
+                        }
                     } else {
-                        let mut window = Buffer::copied(&job.data, allowance)?;
-                        job.filter_in_place(&mut window, allowance)?;
-                        histories[member]
-                            .remember(&window, plan.encode_options.max_match_distance)?;
+                        let mut run = Buffer::copied(job.data(), allowance)?;
+                        job.filter_in_place(&mut run, allowance)?;
+                        if took {
+                            let keep = dictionary.saturating_sub(run.len()).min(job.start);
+                            *history =
+                                Buffer::copied(&job.history()[job.start - keep..], allowance)?;
+                        }
+                        history.remember(&run, dictionary)?;
                     }
                 }
             }
@@ -2633,10 +2741,11 @@ fn compress_solid_chain(
                 break;
             }
             let dictionary = plan.encode_options.max_match_distance as u64;
+            let len = job_size_bound(plan, 1, remaining);
             if !wave.admit(
                 plan,
                 filter_runs,
-                job_size_bound(plan, 1, remaining),
+                len,
                 0,
                 placed.min(dictionary),
                 dictionary,
@@ -2646,29 +2755,19 @@ fn compress_solid_chain(
             )? {
                 break;
             }
-            let mut job = BlockJob {
-                data: Buffer::new(allowance),
-                // A filtered run's history is the window the decoder will
-                // hold, which is not known until the runs before it have
-                // chosen their filters.
-                history: if filter_runs {
-                    Buffer::new(allowance)
-                } else {
-                    Buffer::copied(&history, allowance)?
-                },
-                blocks: Vec::with_capacity(0),
-                offset: 0,
-                seams: Vec::with_capacity(0),
-                filters: Vec::with_capacity(0),
-                segments: Vec::with_capacity(0),
-                records: None,
-                shared: None,
-                tail: None,
-                tree: false,
-                hand_on: false,
-                handed: None,
-            };
-            while job.data.len() < run_size(plan) {
+            // A filtered run's history is the window the decoder will hold,
+            // which is not known while a run before it in the wave has yet to
+            // choose its filters.
+            let pending = filter_runs && !jobs.is_empty();
+            let mut job = BlockJob::new(
+                (!pending).then(|| std::mem::replace(&mut history, Buffer::new(allowance))),
+                placed.min(dictionary) as usize,
+                len,
+                0,
+                None,
+                allowance,
+            )?;
+            while job.data().len() < run_size(plan) {
                 while next < streams.len() && !streams[next].has_more() {
                     next += 1;
                 }
@@ -2676,15 +2775,15 @@ fn compress_solid_chain(
                     break;
                 };
                 opens |= goes_straight(stream);
-                let start = job.data.len();
+                let start = job.data().len();
                 job.append(
                     read_block(stream, plan.block_size, advance)
                         .map_err(|error| error_context(stream.member, error))?,
                 )?;
                 job.blocks
-                    .push((stream.member, job.data.len(), !stream.has_more()));
+                    .push((stream.member, job.data().len(), !stream.has_more()));
                 if filter_runs {
-                    let block = job.data.len() - start;
+                    let block = job.data().len() - start;
                     match job.segments.last_mut() {
                         Some((segment, _)) if stream.placed != 0 && segment.end == start => {
                             segment.end += block;
@@ -2694,14 +2793,15 @@ fn compress_solid_chain(
                     stream.placed += block;
                 }
             }
+            job.fit(placed.min(dictionary) as usize)?;
             // The outer loop found a stream with data, so this job contains
             // at least that stream's next block.
             if !filter_runs {
-                history.remember(&job.data, plan.encode_options.max_match_distance)?;
+                history = job.window_tail(plan.encode_options.max_match_distance, allowance)?;
             }
             wave.record(&job, plan, filter_runs, placed.min(dictionary));
-            remaining = remaining.saturating_sub(job.data.len() as u64);
-            placed = placed.saturating_add(job.data.len() as u64);
+            remaining = remaining.saturating_sub(job.data().len() as u64);
+            placed = placed.saturating_add(job.data().len() as u64);
             jobs.push(job);
         }
 
@@ -2709,12 +2809,18 @@ fn compress_solid_chain(
             // A solid run can hold many members, each searched on its own.
             choose_run_filters(&mut jobs, plan, resources, advance)?;
             for job in jobs.iter_mut() {
-                job.history = Buffer::copied(&history, allowance)?;
+                // As in `compress_independent_members`: a job that took the
+                // history hands on the end of its window, and otherwise the
+                // history moves on over the job's bytes.
+                let took = !job.history_pending;
+                if job.history_pending {
+                    job.fill_history(&history)?;
+                }
                 if !job.filters.is_empty() {
                     let boundaries = (job.blocks.iter().map(|&(_, end, last)| Ok((end, last))))
                         .collect::<Result<Vec<_>>>()?;
                     job.records = Some(filter_streaming_blocks_in_place(
-                        &mut job.data,
+                        &mut job.window[job.start..],
                         &boundaries,
                         &job.filters,
                         &job.segments,
@@ -2724,7 +2830,12 @@ fn compress_solid_chain(
                     // send the run down the one-member filtered path.
                     job.filters = Vec::with_capacity(0);
                 }
-                history.remember(&job.data, plan.encode_options.max_match_distance)?;
+                let dictionary = plan.encode_options.max_match_distance;
+                if took {
+                    history = job.window_tail(dictionary, allowance)?;
+                } else {
+                    history.remember(job.data(), dictionary)?;
+                }
             }
         }
 
@@ -2909,7 +3020,7 @@ fn split_tail(
     plan: &CompressPlan,
     allowance: &Allowance,
 ) -> Result<Option<BlockJob>> {
-    let len = job.data.len();
+    let len = job.data().len();
     let run = job.seams.last().copied().unwrap_or(0);
     debug_assert!(run < at && at < len);
     let filtered = job
@@ -2922,7 +3033,7 @@ fn split_tail(
             .iter()
             .filter(|&&(_, end, _)| end > run)
             .map(|&(_, end, _)| end - run);
-        if !filtered_run_cuts(&job.data[run..]).eq(ends) {
+        if !filtered_run_cuts(&job.data()[run..]).eq(ends) {
             return Ok(None);
         }
     }
@@ -2953,41 +3064,41 @@ fn split_tail(
             ));
         }
     }
-    let data = Buffer::copied(&job.data[at..], allowance)?;
-    job.data.truncate(at);
+    let dictionary = plan.encode_options.max_match_distance;
+    let end = job.start + at;
+    let history = if filter_runs {
+        None
+    } else {
+        Some(Buffer::copied(
+            &job.window[end.saturating_sub(dictionary)..end],
+            allowance,
+        )?)
+    };
+    let mut tail = BlockJob::new(
+        history,
+        (job.offset + at).min(dictionary),
+        (len - at) as u64,
+        job.offset + at,
+        None,
+        allowance,
+    )?;
+    tail.window.extend_from_slice(&job.data()[at..])?;
+    tail.blocks = blocks;
+    tail.filters = filters;
+    tail.tree = true;
+    job.window.truncate(end);
     job.blocks = head;
     job.filters = kept;
-    let history = if filter_runs {
-        Buffer::new(allowance)
-    } else {
-        let mut history = Buffer::copied(&job.history, allowance)?;
-        history.remember(&job.data, plan.encode_options.max_match_distance)?;
-        history
-    };
-    debug_assert_eq!(member, blocks[0].0);
+    debug_assert_eq!(member, tail.blocks[0].0);
     #[cfg(test)]
     TAILS_CUT.fetch_add(1, Ordering::Relaxed);
-    Ok(Some(BlockJob {
-        data,
-        history,
-        blocks,
-        offset: job.offset + at,
-        seams: Vec::with_capacity(0),
-        filters,
-        segments: Vec::with_capacity(0),
-        records: None,
-        shared: None,
-        tail: None,
-        tree: true,
-        hand_on: false,
-        handed: None,
-    }))
+    Ok(Some(tail))
 }
 
 /// The part of an explicit filter that falls in a job's run, ranged over it.
 fn explicit_run_filter(job: &mut BlockJob, spec: &crate::FilterSpec) -> Result<()> {
     let mut found = Vec::new();
-    for run in job.runs(job.data.len()) {
+    for run in job.runs(job.data().len()) {
         let offset = job.offset + run.start;
         if let Some(range) = explicit_run_range(spec, offset..job.offset + run.end) {
             found.push(run.start + range.start..run.start + range.end);
@@ -3051,7 +3162,7 @@ fn choose_run_filters(
 /// its file. A joined job searches on the same grid as its runs would alone.
 fn filter_pieces(job: &BlockJob) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
     let segments: Vec<(std::ops::Range<usize>, usize)> = if job.segments.is_empty() {
-        job.runs(job.data.len())
+        job.runs(job.data().len())
             .map(|run| {
                 let offset = job.offset + run.start;
                 (run, offset)
@@ -3083,7 +3194,7 @@ fn search_filter_piece(
     allowance: &Allowance,
 ) -> Result<Vec<crate::FilterSpec>> {
     let specs = super::filter_policy::run_filters_with_allowance(
-        &job.data[range.clone()],
+        &job.data()[range.clone()],
         offset,
         plan.algorithm_version,
         plan.encode_options,
@@ -3125,7 +3236,7 @@ fn compress_wave(
         resources,
         advance,
         |_, job, progress| {
-            let allowance = job.0.data.allowance();
+            let allowance = job.0.window.allowance();
             if job.0.shared.is_some() {
                 return encode_shared_block_job(job, plan, progress, &allowance);
             }
@@ -3298,8 +3409,11 @@ fn encode_block_job(
     handed: &std::sync::Mutex<Option<HandedTree>>,
     allowance: &Allowance,
 ) -> Result<PackedBlocks> {
+    let mut job = job;
+    debug_assert!(!job.history_pending);
     if !job.filters.is_empty() && job.seams.is_empty() && !job.tree {
         let (member, _, last) = *job.blocks.last().expect("a job holds a block");
+        let len = job.data().len();
         let mut reported = 0usize;
         let mut run_progress = |position: usize| {
             let delta = position.saturating_sub(reported);
@@ -3307,9 +3421,9 @@ fn encode_block_job(
             progress.advance(delta as u64)
         };
         let packed = crate::codec::rar50::encode_filtered_run_on(
-            &job.data,
+            &mut job.window,
+            job.start,
             &job.filters,
-            &job.history,
             job.offset,
             job.handed,
             last,
@@ -3318,7 +3432,7 @@ fn encode_block_job(
             Some(&mut run_progress),
             allowance,
         )?;
-        if reported < job.data.len() && !progress.advance((job.data.len() - reported) as u64) {
+        if reported < len && !progress.advance((len - reported) as u64) {
             return Err(Error::Cancelled);
         }
         output.push((member, packed, last));
@@ -3334,22 +3448,8 @@ fn encode_block_job(
         )?),
         None => None,
     };
-    let mut job = job;
-    let empty = Buffer::new(&job.data.allowance());
-    let data = std::mem::replace(&mut job.data, empty);
-    // The encoder parses history and run as one window. Grow the history into
-    // it and let the run go, rather than have the encoder copy both into a
-    // third buffer for the whole encode.
-    let start = job.history.len();
-    let mut window = if start == 0 {
-        data
-    } else {
-        let empty = Buffer::new(&data.allowance());
-        let mut window = std::mem::replace(&mut job.history, empty);
-        window.extend_from_slice(&data)?;
-        drop(data);
-        window
-    };
+    let start = job.start;
+    let mut window = std::mem::replace(&mut job.window, Buffer::new(allowance));
     // A job of several runs with filters among them is coded as each run would
     // be on its own, filtered runs as one stream cut where their records fit.
     let filtered = if job.filters.is_empty() {
