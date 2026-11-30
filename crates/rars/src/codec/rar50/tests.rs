@@ -53,6 +53,11 @@ fn rar70_repeated_byte_runs_ladder() {
 fn assert_each_allocation_refusal<T>(
     mut work: impl FnMut(&Allowance) -> crate::codec::Result<T>,
 ) -> usize {
+    // One thread, so every run takes the same walk: whether a member's parse
+    // is pipelined otherwise turns on windows other tests open, and the
+    // pipelined walk allocates a parse scratch per block where the
+    // sequential one reuses its collector's.
+    let _one = crate::parallel::ThreadCap::set(Some(1));
     let baseline = Allowance::refusing(usize::MAX);
     drop(work(&baseline).unwrap());
     let attempts = baseline.attempts();
@@ -882,6 +887,24 @@ fn member_history_and_large_output_refusals_release_storage() {
         assert_each_allocation_refusal(|budget| {
             let mut state = EncoderState::new(options, budget);
             state.encode(&data, 0, None, None)
+        });
+        #[cfg(feature = "parallel")]
+        crate::parallel::private_pool(4).install(|| {
+            let pipelined = |budget: &Allowance| {
+                assert!(crate::parallel::may_nest());
+                streaming_blocks_with_allowance(&data, &history, &blocks, 0, options, None, budget)
+            };
+            let baseline = Allowance::refusing(usize::MAX);
+            drop(pipelined(&baseline).unwrap());
+            assert_eq!(baseline.used(), 0);
+            for fail_at in 0..baseline.attempts() {
+                let budget = Allowance::refusing(fail_at);
+                assert!(
+                    matches!(pipelined(&budget), Err(Error::Cancelled)),
+                    "failure at allocation {fail_at}"
+                );
+                assert_eq!(budget.used(), 0, "failure at allocation {fail_at}");
+            }
         });
     }
 
