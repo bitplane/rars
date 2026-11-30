@@ -33,7 +33,7 @@
 //! position inserted to recover the rest.
 
 #[cfg(feature = "write")]
-use super::noise::{NoiseScan, StrideKind, StrideVerdicts};
+use super::noise::{NoiseScan, Stride, StrideVerdicts};
 use super::workspace::{Allowance, Buffer};
 use super::Result;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
@@ -873,7 +873,7 @@ impl TreeMatchFinder {
                     block = last;
                     continue;
                 }
-                let kind = verdicts.as_ref().map_or(StrideKind::Mixed, |verdicts| {
+                let kind = verdicts.as_ref().map_or(Stride::Unjudged, |verdicts| {
                     verdicts.kind(input, block, &mut judging)
                 });
                 while owned != 0 {
