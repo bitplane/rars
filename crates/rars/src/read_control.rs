@@ -369,6 +369,19 @@ impl Poller {
 mod tests {
     use super::*;
 
+    /// Block workers decode ahead of a failure, so a salvaged member's bytes
+    /// would depend on how far they got.
+    #[test]
+    fn salvage_decodes_serially_whatever_workers_are_asked_for() {
+        let options = crate::ArchiveReadOptions::new()
+            .with_rar50_decode_workers(8)
+            .with_salvage(true);
+        assert_eq!(
+            ReadControl::for_options(&options).decode_workers(),
+            DecodeWorkers::Serial
+        );
+    }
+
     #[test]
     fn child_cancellation_is_local_but_parent_cancellation_propagates() {
         let parent = ReadCancellation::new();

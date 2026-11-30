@@ -725,7 +725,7 @@ fn the_rar50_scratch_path_delivers_a_failed_member() {
     // when a later block fails: the bytes before it are final, and its own
     // aren't, until it is applied.
     let code = e8_code(&members[0].1, 1_000_000);
-    let mut bytes = e8_filtered(&code, 6000, 2);
+    let mut bytes = e8_filtered(&code, Some(6000), 2);
     let (_, packed) = member_ranges(&bytes, 0);
     let blocks = rar50_blocks(&bytes[packed.clone()]);
     assert!(blocks.len() > 2, "the member needs a later block to damage");
@@ -776,9 +776,10 @@ fn e8_code(prefix: &[u8], len: usize) -> Vec<u8> {
     code
 }
 
-/// A RAR 5 archive of `code.bin`, E8-filtered from `filtered_from` on.
+/// A RAR 5 archive of `code.bin`, E8-filtered from `filtered_from` on, or
+/// with no filters at all.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn e8_filtered(code: &[u8], filtered_from: usize, level: u8) -> Vec<u8> {
+fn e8_filtered(code: &[u8], filtered_from: Option<usize>, level: u8) -> Vec<u8> {
     let entry = ArchiveEntry::new(
         b"code.bin".to_vec(),
         EntrySource::from_bytes(Arc::<[u8]>::from(code)),
@@ -788,10 +789,10 @@ fn e8_filtered(code: &[u8], filtered_from: usize, level: u8) -> Vec<u8> {
             .with_compression_level(level),
     )
     .entries([entry])
-    .filter_policy(FilterPolicy::Explicit(FilterSpec::range(
-        FilterKind::E8,
-        filtered_from..code.len(),
-    )))
+    .filter_policy(match filtered_from {
+        Some(start) => FilterPolicy::Explicit(FilterSpec::range(FilterKind::E8, start..code.len())),
+        None => FilterPolicy::None,
+    })
     .finish()
     .unwrap()
 }
@@ -799,40 +800,54 @@ fn e8_filtered(code: &[u8], filtered_from: usize, level: u8) -> Vec<u8> {
 /// A last block cut short can still decode cleanly to its new end, so the
 /// stream ends before the declared size with a filter open. That is a
 /// truncated member, not one that ended early: what it delivers stops at the
-/// filter, on every path. Where the cut ends cleanly depends on the block's
-/// symbols, so a spread of cuts is tried.
+/// filter, on every path. A byte flipped in the block may decode to wrong
+/// bytes rather than fail, so it only has to be reported, and delivered
+/// alike, on every path. Where either lands depends on the block's symbols,
+/// which the writer chooses, so the damage is swept across the block rather
+/// than placed.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
-fn a_rar50_stream_that_ends_inside_a_filter_delivers_only_the_bytes_before_it() {
+fn damage_anywhere_in_a_rar50_last_block_is_delivered_alike_on_every_path() {
     let code = e8_code(&members(6000)[0].1, 50_000);
-    for level in [1, 2] {
-        let original = e8_filtered(&code, 6000, level);
-        let (_, packed) = member_ranges(&original, 0);
-        let blocks = rar50_blocks(&original[packed.clone()]);
-        let last = packed.start + blocks[blocks.len() - 1];
-        let flags = original[last];
-        let width = usize::from((flags >> 3) & 3) + 1;
-        let size_at = last + 2..last + 2 + width;
-        let size = original[size_at.clone()]
-            .iter()
-            .rev()
-            .fold(0usize, |size, &byte| size << 8 | usize::from(byte));
-        for cut in (1..16).map(|step| size * step / 16) {
-            let mut bytes = original.clone();
-            bytes[size_at.clone()].copy_from_slice(&cut.to_le_bytes()[..width]);
-            bytes[last + 1] = bytes[size_at.clone()]
+    for filtered_from in [Some(6000), None] {
+        for level in [1, 3, 5] {
+            let original = e8_filtered(&code, filtered_from, level);
+            let (_, packed) = member_ranges(&original, 0);
+            let blocks = rar50_blocks(&original[packed.clone()]);
+            let last = packed.start + blocks[blocks.len() - 1];
+            let flags = original[last];
+            let width = usize::from((flags >> 3) & 3) + 1;
+            let size_at = last + 2..last + 2 + width;
+            let size = original[size_at.clone()]
                 .iter()
-                .fold(0x5a ^ flags, |sum, &byte| sum ^ byte);
-            let mut first = None;
-            for path in [Rar50Path::Buffered, Rar50Path::Scratch] {
-                let case = format!("level={level} cut={cut}/{size} {path:?}");
-                let (_, outputs, failed) = salvage_on(&bytes, path, 1024);
-                assert_eq!(failed.len(), 1, "{case}: {failed:?}");
-                let delivered = output(&outputs, b"code.bin");
-                assert!(code.starts_with(delivered), "{case}");
-                match &first {
-                    None => first = Some(delivered.to_vec()),
-                    Some(first) => assert_eq!(delivered.len(), first.len(), "{case}"),
+                .rev()
+                .fold(0usize, |size, &byte| size << 8 | usize::from(byte));
+            let payload = size_at.end;
+            for point in (1..16).map(|step| size * step / 16) {
+                let mut cut = original.clone();
+                cut[size_at.clone()].copy_from_slice(&point.to_le_bytes()[..width]);
+                cut[last + 1] = cut[size_at.clone()]
+                    .iter()
+                    .fold(0x5a ^ flags, |sum, &byte| sum ^ byte);
+                let mut flipped = original.clone();
+                flipped[payload + point] ^= 0x10;
+                for (damage, bytes) in [("cut", &cut), ("flip", &flipped)] {
+                    let mut first: Option<Vec<u8>> = None;
+                    for &path in RAR50_PATHS {
+                        let case = format!(
+                            "filtered={filtered_from:?} level={level} {damage}={point}/{size} {path:?}"
+                        );
+                        let (_, outputs, failed) = salvage_on(bytes, path, 1024);
+                        assert_eq!(failed.len(), 1, "{case}: {failed:?}");
+                        let delivered = output(&outputs, b"code.bin");
+                        if damage == "cut" {
+                            assert!(code.starts_with(delivered), "{case}");
+                        }
+                        match &first {
+                            None => first = Some(delivered.to_vec()),
+                            Some(first) => assert!(first == delivered, "{case}"),
+                        }
+                    }
                 }
             }
         }
