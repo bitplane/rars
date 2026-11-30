@@ -259,15 +259,17 @@ fn salvage(
     bytes: &[u8],
     buffered_limit: Option<u64>,
 ) -> (Archive, Outputs, Vec<(Vec<u8>, String)>) {
-    salvage_with(bytes, buffered_limit, None)
+    salvage_with(bytes, buffered_limit, None, None)
 }
 
 /// [`salvage`], decoding RAR 5 members past the buffered limit through
-/// `scratch` if given.
+/// `scratch` if given, and asking for `threads` threads and block decoders
+/// if given.
 fn salvage_with(
     bytes: &[u8],
     buffered_limit: Option<u64>,
     scratch: Option<&Rar50Scratch>,
+    threads: Option<usize>,
 ) -> (Archive, Outputs, Vec<(Vec<u8>, String)>) {
     let failures = Failures::default();
     let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
@@ -279,6 +281,11 @@ fn salvage_with(
     }
     if let Some(scratch) = scratch {
         options = options.with_rar50_scratch(scratch);
+    }
+    if let Some(threads) = threads {
+        options = options
+            .with_threads(threads)
+            .with_rar50_decode_workers(threads);
     }
     let archive = ArchiveReader::read_with_options(bytes, options).unwrap();
     let outputs = extract(&archive, options).unwrap();
@@ -485,14 +492,24 @@ fn salvage_on(
     path: Rar50Path,
     streamed_above: u64,
 ) -> (Archive, Outputs, Vec<(Vec<u8>, String)>) {
+    salvage_on_threads(bytes, path, streamed_above, None)
+}
+
+/// [`salvage_on`], asking for `threads` threads and block decoders if given.
+fn salvage_on_threads(
+    bytes: &[u8],
+    path: Rar50Path,
+    streamed_above: u64,
+    threads: Option<usize>,
+) -> (Archive, Outputs, Vec<(Vec<u8>, String)>) {
     match path {
-        Rar50Path::Buffered => salvage(bytes, None),
-        Rar50Path::Streaming => salvage(bytes, Some(streamed_above)),
+        Rar50Path::Buffered => salvage_with(bytes, None, None, threads),
+        Rar50Path::Streaming => salvage_with(bytes, Some(streamed_above), None, threads),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         Rar50Path::Scratch => {
             let dir = scratch::case("reader-salvage-mode");
             let policy = Rar50Scratch::new(&*dir, 64 * 1024 * 1024);
-            salvage_with(bytes, Some(streamed_above), Some(&policy))
+            salvage_with(bytes, Some(streamed_above), Some(&policy), threads)
         }
     }
 }
@@ -761,7 +778,6 @@ fn the_rar50_scratch_path_delivers_a_failed_member() {
 }
 
 /// `prefix`, then `len` bytes that read like x86 code to an E8 filter.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn e8_code(prefix: &[u8], len: usize) -> Vec<u8> {
     let mut seed = 488u32;
     let mut code = prefix.to_vec();
@@ -779,64 +795,246 @@ fn e8_code(prefix: &[u8], len: usize) -> Vec<u8> {
 /// A RAR 5 archive of `code.bin`, E8-filtered from `filtered_from` on.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn e8_filtered(code: &[u8], filtered_from: usize, level: u8) -> Vec<u8> {
+    rar50_member(
+        b"code.bin",
+        code,
+        level,
+        FilterPolicy::Explicit(FilterSpec::range(FilterKind::E8, filtered_from..code.len())),
+    )
+}
+
+/// A RAR 5 archive of `data` alone, as `name`, written at `level` under
+/// `filters`.
+fn rar50_member(name: &[u8], data: &[u8], level: u8, filters: FilterPolicy) -> Vec<u8> {
     let entry = ArchiveEntry::new(
-        b"code.bin".to_vec(),
-        EntrySource::from_bytes(Arc::<[u8]>::from(code)),
+        name.to_vec(),
+        EntrySource::from_bytes(Arc::<[u8]>::from(data)),
     );
     Rar50Writer::new(
         Rar50WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
             .with_compression_level(level),
     )
     .entries([entry])
-    .filter_policy(FilterPolicy::Explicit(FilterSpec::range(
-        FilterKind::E8,
-        filtered_from..code.len(),
-    )))
+    .filter_policy(filters)
     .finish()
     .unwrap()
 }
 
-/// A last block cut short can still decode cleanly to its new end, so the
-/// stream ends before the declared size with a filter open. That is a
-/// truncated member, not one that ended early: what it delivers stops at the
-/// filter, on every path. Where the cut ends cleanly depends on the block's
-/// symbols, so a spread of cuts is tried.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[test]
-fn a_rar50_stream_that_ends_inside_a_filter_delivers_only_the_bytes_before_it() {
-    let code = e8_code(&members(6000)[0].1, 50_000);
-    for level in [1, 2] {
-        let original = e8_filtered(&code, 6000, level);
-        let (_, packed) = member_ranges(&original, 0);
-        let blocks = rar50_blocks(&original[packed.clone()]);
-        let last = packed.start + blocks[blocks.len() - 1];
-        let flags = original[last];
-        let width = usize::from((flags >> 3) & 3) + 1;
-        let size_at = last + 2..last + 2 + width;
-        let size = original[size_at.clone()]
-            .iter()
-            .rev()
-            .fold(0usize, |size, &byte| size << 8 | usize::from(byte));
-        for cut in (1..16).map(|step| size * step / 16) {
-            let mut bytes = original.clone();
-            bytes[size_at.clone()].copy_from_slice(&cut.to_le_bytes()[..width]);
-            bytes[last + 1] = bytes[size_at.clone()]
-                .iter()
-                .fold(0x5a ^ flags, |sum, &byte| sum ^ byte);
-            let mut first = None;
-            for path in [Rar50Path::Buffered, Rar50Path::Scratch] {
-                let case = format!("level={level} cut={cut}/{size} {path:?}");
-                let (_, outputs, failed) = salvage_on(&bytes, path, 1024);
-                assert_eq!(failed.len(), 1, "{case}: {failed:?}");
-                let delivered = output(&outputs, b"code.bin");
-                assert!(code.starts_with(delivered), "{case}");
-                match &first {
-                    None => first = Some(delivered.to_vec()),
-                    Some(first) => assert_eq!(delivered.len(), first.len(), "{case}"),
-                }
+/// Where the last compressed block of a RAR 5 archive's first member sits:
+/// its header's start, its size field, and its payload's size.
+struct LastBlock {
+    start: usize,
+    size_at: Range<usize>,
+    size: usize,
+}
+
+fn last_block(bytes: &[u8]) -> LastBlock {
+    let (_, packed) = member_ranges(bytes, 0);
+    let blocks = rar50_blocks(&bytes[packed.clone()]);
+    let start = packed.start + blocks[blocks.len() - 1];
+    let width = usize::from((bytes[start] >> 3) & 3) + 1;
+    let size_at = start + 2..start + 2 + width;
+    let size = bytes[size_at.clone()]
+        .iter()
+        .rev()
+        .fold(0usize, |size, &byte| size << 8 | usize::from(byte));
+    LastBlock {
+        start,
+        size_at,
+        size,
+    }
+}
+
+/// Damage to the last compressed block of a RAR 5 archive's first member.
+#[derive(Debug, Clone, Copy)]
+enum Damage {
+    /// The block's payload size lowered to this, its header resealed: the
+    /// block still checks out, and can decode cleanly to its new end.
+    Shortened(usize),
+    /// The file ends this many bytes into the block's payload.
+    FileEnds(usize),
+    /// The byte this far into the block, header included, flipped.
+    Flipped(usize),
+}
+
+impl Damage {
+    /// `count` points of each kind of damage, spread over a block of `size`
+    /// bytes, and its header's checksum flipped.
+    fn spread(size: usize, count: usize) -> Vec<Self> {
+        let points = (1..=count).map(move |step| size * step / (count + 1));
+        points
+            .clone()
+            .map(Self::Shortened)
+            .chain(points.clone().map(Self::FileEnds))
+            .chain(std::iter::once(Self::Flipped(1)))
+            .chain(points.map(|at| Self::Flipped(at + 2)))
+            .collect()
+    }
+
+    fn apply(self, original: &[u8]) -> Vec<u8> {
+        let block = last_block(original);
+        let mut bytes = original.to_vec();
+        match self {
+            Self::Shortened(size) => {
+                let width = block.size_at.len();
+                bytes[block.size_at.clone()].copy_from_slice(&size.to_le_bytes()[..width]);
+                bytes[block.start + 1] = bytes[block.size_at.clone()]
+                    .iter()
+                    .fold(0x5a ^ bytes[block.start], |sum, &byte| sum ^ byte);
             }
+            Self::FileEnds(at) => bytes.truncate(block.size_at.end + at),
+            Self::Flipped(at) => bytes[block.start + at] ^= 0x55,
+        }
+        bytes
+    }
+}
+
+/// Members of about `size` bytes to damage, each alone in an archive as
+/// `m.bin` at each of `levels`: text with no filter, code E8-filtered after
+/// a stretch of text, and samples delta-filtered whole. Each comes with its
+/// case name and contents.
+fn damage_sweep_members(size: usize, levels: &[u8]) -> Vec<(String, Vec<u8>, Vec<u8>)> {
+    let text = members(size).swap_remove(0).1;
+    let code = e8_code(&text[..6000], size);
+    let mut seed = 845u32;
+    let samples: Vec<u8> = (0..size as u32)
+        .map(|index| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (index / 3 * (index % 3 + 1)) as u8 ^ (seed >> 29) as u8
+        })
+        .collect();
+    let kinds = [
+        ("text", &text, FilterPolicy::None),
+        (
+            "e8",
+            &code,
+            FilterPolicy::Explicit(FilterSpec::range(FilterKind::E8, 6000..code.len())),
+        ),
+        (
+            "delta",
+            &samples,
+            FilterPolicy::explicit(FilterKind::Delta { channels: 3 }),
+        ),
+    ];
+    let mut cases = Vec::new();
+    for &level in levels {
+        for (kind, data, filters) in &kinds {
+            let archive = rar50_member(b"m.bin", data, level, filters.clone());
+            cases.push((format!("{kind} level={level}"), data.to_vec(), archive));
         }
     }
+    cases
+}
+
+/// Salvages `bytes`, damaged by `damage`, down each of `ways`: a path, and
+/// the threads and block decoders asked for if any. Lists every way they
+/// break the rules: every way reports the member failed
+/// unless it delivered `data` exactly, a member cut short delivers a prefix
+/// of `data`, nothing delivers more than `data`, and every way delivers the
+/// same bytes. A flipped byte can decode to wrong bytes before it fails, so
+/// what it delivers needn't be a prefix.
+fn check_damage(
+    case: &str,
+    damage: Damage,
+    data: &[u8],
+    bytes: &[u8],
+    ways: &[(Rar50Path, Option<usize>)],
+) -> Vec<String> {
+    let mut broken = Vec::new();
+    let mut first: Option<(String, Vec<u8>)> = None;
+    for &(path, threads) in ways {
+        let way = format!("{path:?} threads={threads:?}");
+        let case = format!("{case} {damage:?} {way}");
+        let (_, outputs, failed) = salvage_on_threads(bytes, path, 1024, threads);
+        let delivered = outputs
+            .iter()
+            .find(|(name, _)| name == b"m.bin")
+            .map(|(_, data)| data.clone())
+            .unwrap_or_default();
+        if delivered != data && failed.len() != 1 {
+            broken.push(format!("{case}: reported {failed:?}"));
+        }
+        let cut = matches!(damage, Damage::Shortened(_) | Damage::FileEnds(_));
+        if (cut && !data.starts_with(&delivered)) || delivered.len() > data.len() {
+            broken.push(format!(
+                "{case}: {} of {} bytes delivered, not a prefix",
+                delivered.len(),
+                data.len()
+            ));
+        }
+        match &first {
+            None => first = Some((way, delivered)),
+            Some((first_way, first)) if *first != delivered => broken.push(format!(
+                "{case}: {} bytes delivered, {first_way} {}",
+                delivered.len(),
+                first.len()
+            )),
+            Some(_) => {}
+        }
+    }
+    broken
+}
+
+/// [`check_damage`] for `points` of each kind of damage across the last
+/// block of each of [`damage_sweep_members`], down each of `ways`.
+fn sweep_damage(
+    size: usize,
+    levels: &[u8],
+    points: usize,
+    ways: &[(Rar50Path, Option<usize>)],
+) -> Vec<String> {
+    let mut broken = Vec::new();
+    for (case, data, archive) in damage_sweep_members(size, levels) {
+        let block = last_block(&archive);
+        for damage in Damage::spread(block.size, points) {
+            broken.extend(check_damage(
+                &case,
+                damage,
+                &data,
+                &damage.apply(&archive),
+                ways,
+            ));
+        }
+    }
+    broken
+}
+
+/// Damage at points across a member's last block, which may still decode
+/// cleanly to an early end, or decode wrongly before failing. Every RAR 5
+/// reader path delivers the same bytes before the damage and reports it.
+/// Where a cut ends cleanly depends on the block's symbols, so this is a
+/// sweep: a fixed case stops covering it when the writer's blocks change.
+#[test]
+fn damage_to_a_rar50_member_s_last_block_is_salvaged_alike_on_every_path() {
+    let ways: Vec<_> = RAR50_PATHS.iter().map(|&path| (path, None)).collect();
+    let broken = sweep_damage(30_000, &[1, 2, 3, 5], 7, &ways);
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
+/// [`damage_to_a_rar50_member_s_last_block_is_salvaged_alike_on_every_path`]
+/// at every level, with members that span several blocks, at many more
+/// points.
+#[test]
+#[ignore = "a wide sweep, for when salvage or the RAR 5 writer changes"]
+fn damage_to_a_rar50_member_s_last_block_is_salvaged_alike_on_every_path_widely() {
+    let ways: Vec<_> = RAR50_PATHS.iter().map(|&path| (path, None)).collect();
+    let mut broken = sweep_damage(30_000, &[1, 2, 3, 4, 5], 101, &ways);
+    broken.extend(sweep_damage(600_000, &[1, 3, 5], 41, &ways));
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
+/// Salvage decodes a member on one thread whatever is asked for, so what a
+/// failed member delivers doesn't depend on how far ahead block decoders
+/// had got. The parallel block decoder doesn't deliver what decoded before
+/// a failure, so a streamed member salvaged through it would come up short.
+#[test]
+fn rar50_salvage_delivers_the_same_at_any_thread_count() {
+    let ways: Vec<_> = [None, Some(1), Some(2), Some(8)]
+        .into_iter()
+        .flat_map(|threads| RAR50_PATHS.iter().map(move |&path| (path, threads)))
+        .collect();
+    let broken = sweep_damage(30_000, &[1, 3], 3, &ways);
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
 }
 
 /// Lowers RAR 1.5-4 member `index`'s declared size to `size`, and reseals
