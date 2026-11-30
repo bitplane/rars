@@ -872,6 +872,21 @@ fn next_run_searches_tree(plan: &CompressPlan, unread: u64) -> bool {
         && crate::codec::rar50::searches_tree(dictionary.saturating_add(run), dictionary, options)
 }
 
+/// Whether a solid chain's next run, after `placed` bytes with `remaining`
+/// still to read, would search a tree.
+fn next_solid_run_searches_tree(plan: &CompressPlan, placed: u64, remaining: u64) -> bool {
+    let options = plan.encode_options;
+    let dictionary = options.max_match_distance as u64;
+    let history = placed.min(dictionary);
+    let run = remaining.min(run_size(plan) as u64);
+    let (Ok(history), Ok(run)) = (usize::try_from(history), usize::try_from(run)) else {
+        return false;
+    };
+    run > 0
+        && options.optimal_parse
+        && crate::codec::rar50::searches_tree(history.saturating_add(run), history, options)
+}
+
 /// A member being read, and the packed bytes it has produced so far.
 struct MemberStream {
     member: usize,
@@ -2709,6 +2724,8 @@ fn compress_solid_chain(
     };
     let mut remaining = 0u64;
     let mut placed = 0u64;
+    // A tree the job before handed on, and its charge.
+    let mut carried: Option<(HandedTree, crate::streaming::MemoryPermit)> = None;
     while handed < sources.len() {
         if handed == streams.len() {
             // Empty members can open during preparation. Admit their sources
@@ -2730,7 +2747,14 @@ fn compress_solid_chain(
                 remaining = remaining.saturating_add(size);
             }
         }
-        let mut wave = BlockWave::default();
+        let (mut wave, mut carry) = match carried.take() {
+            Some((tree, permit)) => {
+                let bytes = tree.bytes();
+                (BlockWave::carrying(permit, bytes), Some(tree))
+            }
+            None => (BlockWave::default(), None),
+        };
+        let mut hands_on = false;
         let mut jobs = Vec::with_capacity(batch_capacity);
         let mut opens = false;
         while jobs.len() < batch_capacity && !opens {
@@ -2742,29 +2766,40 @@ fn compress_solid_chain(
             }
             let dictionary = plan.encode_options.max_match_distance as u64;
             let len = job_size_bound(plan, 1, remaining);
-            if !wave.admit(
-                plan,
-                filter_runs,
-                len,
-                0,
-                placed.min(dictionary),
-                dictionary,
-                resources,
-                advance,
-                None,
-            )? {
+            let admitted = loop {
+                let admitted = wave.admit(
+                    plan,
+                    filter_runs,
+                    len,
+                    0,
+                    placed.min(dictionary),
+                    dictionary,
+                    resources,
+                    advance,
+                    None,
+                )?;
+                // As for an independent member: where the budget cannot hold
+                // the carried tree beside the job, the job seeds its own.
+                if admitted || !jobs.is_empty() || carry.take().is_none() {
+                    break admitted;
+                }
+                wave = BlockWave::default();
+            };
+            if !admitted {
                 break;
             }
             // A filtered run's history is the window the decoder will hold,
             // which is not known while a run before it in the wave has yet to
             // choose its filters.
             let pending = filter_runs && !jobs.is_empty();
+            let offset = usize::try_from(placed)
+                .map_err(|_| Error::InvalidArgument("RAR 5 solid stream overflows usize"))?;
             let mut job = BlockJob::new(
                 (!pending).then(|| std::mem::replace(&mut history, Buffer::new(allowance))),
                 placed.min(dictionary) as usize,
                 len,
-                0,
-                None,
+                offset,
+                carry.take().filter(|_| jobs.is_empty()),
                 allowance,
             )?;
             while job.data().len() < run_size(plan) {
@@ -2802,6 +2837,19 @@ fn compress_solid_chain(
             wave.record(&job, plan, filter_runs, placed.min(dictionary));
             remaining = remaining.saturating_sub(job.data().len() as u64);
             placed = placed.saturating_add(job.data().len() as u64);
+            // On one thread the next run is coded in the next wave, and can
+            // take this one's tree rather than seed its own. Not across a
+            // member's end: the member is handed on between the waves, and
+            // the writer may need workspace for it.
+            if batch_capacity == 1
+                && !opens
+                && !job.blocks.iter().any(|&(_, _, last)| last)
+                && next_solid_run_searches_tree(plan, placed, remaining)
+                && wave.hand_on(plan, resources)
+            {
+                job.hand_on = true;
+                hands_on = true;
+            }
             jobs.push(job);
         }
 
@@ -2839,7 +2887,9 @@ fn compress_solid_chain(
             }
         }
 
-        if !jobs.is_empty() {
+        let tree = if jobs.is_empty() {
+            None
+        } else {
             share_member_windows(&mut jobs, plan, true, allowance)?;
             compress_wave(
                 jobs,
@@ -2850,10 +2900,26 @@ fn compress_solid_chain(
                 advance,
                 error_context,
                 consume,
-            )?;
+            )?
+        };
+        // The writer may need workspace of its own for what it is handed, so
+        // the wave keeps only the charge for a tree it hands on, and not even
+        // that where a member goes out.
+        carried = match tree.filter(|_| hands_on) {
+            Some(tree) => wave.into_carried(&tree).map(|permit| (tree, permit)),
+            None => {
+                drop(wave);
+                None
+            }
+        };
+        if streams.get(handed).is_some_and(|stream| {
+            stream.done
+                || (stream.started
+                    && !stream.straight
+                    && straight(stream.member, stream.input_size))
+        }) {
+            carried = None;
         }
-        // The writer may need workspace of its own for what it is handed.
-        drop(wave);
         hand_on_opening(&mut streams, &mut handed, straight, consume)?;
     }
     debug_assert_eq!(handed, streams.len(), "every member is handed on");
@@ -3475,8 +3541,8 @@ fn encode_block_job(
             allowance,
         )?
     } else {
-        // Only an independent member's jobs hand trees on, and their
-        // histories never reach back past the member's start.
+        // A job's offset is in the stream its history comes from: its member,
+        // or a solid chain.
         let offset = job.offset.checked_sub(start);
         let (packed, tree) = streaming_blocks_handing_on(
             &window,
@@ -6059,6 +6125,72 @@ mod tests {
             if filter_policy == FilterPolicy::None {
                 let decoded = crate::codec::rar50::decode_lz(&one, 0, data.len()).unwrap();
                 assert!(decoded == data, "the member does not round-trip");
+            }
+        }
+    }
+
+    /// A solid chain codes the same members at 1, 2 and 8 threads. On one
+    /// thread each run codes on the tree the run before it handed on, except
+    /// the run after a member's end, which seeds its own.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn solid_runs_code_alike_on_any_thread_count() {
+        const MIB: usize = 1024 * 1024;
+        let options = EncodeOptions::new(8)
+            .with_max_match_distance(MIB)
+            .with_optimal_parse(true);
+        let data = joined_runs_input(MIB, 300 * 1024);
+        // Runs of a dictionary each: three in the first member, then two
+        // and the short tail in the second.
+        let sources = [
+            EntrySource::from_bytes(data[..3 * MIB].to_vec()),
+            EntrySource::from_bytes(data[3 * MIB..].to_vec()),
+        ];
+        let scratch = crate::scratch::case("solid-runs-threads");
+        for filter_policy in [FilterPolicy::None, FilterPolicy::Auto] {
+            let plan = CompressPlan {
+                algorithm_version: 0,
+                encode_options: options,
+                dictionary_size: MIB as u64,
+                block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+                solid: true,
+                method: 1,
+                filter_policy: filter_policy.clone(),
+                candidates: vec![options],
+                blake2sp: true,
+            };
+            let code = |threads: usize| -> (Vec<Vec<u8>>, usize) {
+                crate::parallel::private_pool(threads).install(|| {
+                    assert_eq!(run_size(&plan), MIB);
+                    let resources = WriterResources::default().with_temp_dir(&*scratch);
+                    let adopted = crate::codec::rar50::adopted_trees();
+                    let mut members =
+                        compress_members_reporting(&sources, plan.clone(), &resources, &|_| true)
+                            .unwrap();
+                    let adopted = crate::codec::rar50::adopted_trees() - adopted;
+                    let packed = members
+                        .iter_mut()
+                        .map(|member| {
+                            let mut packed = Vec::new();
+                            member.packed.copy_to(&mut packed).unwrap();
+                            packed
+                        })
+                        .collect();
+                    drop(members);
+                    assert_eq!(resources.workspace_in_use(), 0);
+                    (packed, adopted)
+                })
+            };
+            let (one, adopted) = code(1);
+            assert_eq!(adopted, 4, "{filter_policy:?}");
+            for threads in [2, 8] {
+                assert!(
+                    code(threads).0 == one,
+                    "{threads} threads changed the members, {filter_policy:?}"
+                );
             }
         }
     }
