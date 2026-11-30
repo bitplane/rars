@@ -21,31 +21,26 @@ pub(crate) fn cmd_repair(args: RepairArgs) -> CliResult<()> {
         return cmd_repair_volumes(&paths);
     }
     let archive = read_archive_path_prompting(&paths[0], &mut password);
+    let options = match crate::password::password_bytes(&password) {
+        Some(password) => rars::ArchiveReadOptions::with_password(password),
+        None => rars::ArchiveReadOptions::new(),
+    };
     match archive {
         Ok(archive) => {
-            let report = crate::write_archive_file(&paths[1], |output| {
-                archive
-                    .repair_recovery_to_with_report(
-                        output,
-                        crate::password::password_bytes(&password),
-                    )
-                    .map_err(|err| {
-                        CliError::general(format!(
-                            "failed to repair archive '{}': {err}",
-                            paths[0].display()
-                        ))
-                    })
-            })?;
+            let report = archive
+                .repair_recovery_to_path_with_options(&paths[1], options)
+                .map_err(|err| {
+                    CliError::general(format!(
+                        "failed to repair archive '{}': {err}",
+                        paths[0].display()
+                    ))
+                })?;
             print_repair_report(&paths[1], report);
         }
         Err(parse_error) => {
             if !path_starts_with(&paths[0], RAR50_SIGNATURE)? {
                 return Err(parse_error);
             }
-            let options = match crate::password::password_bytes(&password) {
-                Some(password) => rars::ArchiveReadOptions::with_password(password),
-                None => rars::ArchiveReadOptions::new(),
-            };
             // Read as needed and published only once the repair parses.
             let report = rars::rar50::repair_inline_recovery_to_path_with_options(
                 fs::File::open(&paths[0])?,
@@ -146,7 +141,7 @@ fn cmd_repair_rev5(paths: &[PathBuf]) -> CliResult<()> {
     rars::rar50::repair_rev5_volumes_to(&slots, &recovery, |index, bytes| {
         let path =
             repaired_volume_path(&out_dir, &data_inputs, index, usize::from(first.data_count));
-        write_repaired_volume(&path, bytes)?;
+        rars::publish::write_file(&path, bytes)?;
         println!("repaired {}", path.display());
         Ok(())
     })
@@ -199,20 +194,12 @@ fn cmd_repair_rev3(paths: &[PathBuf]) -> CliResult<()> {
         .collect();
     rars::rar15_40::repair_rev3_volumes_to(&slots, recovery_count, &recovery, |index, bytes| {
         let path = repaired_volume_path(&out_dir, &data_inputs, index, data_count);
-        write_repaired_volume(&path, bytes)?;
+        rars::publish::write_file(&path, bytes)?;
         println!("repaired {}", path.display());
         Ok(())
     })
     .map_err(|err| CliError::general(format!("failed to repair RAR 3 REV volume set: {err}")))?;
     Ok(())
-}
-
-fn write_repaired_volume(path: &Path, bytes: &[u8]) -> rars::Result<()> {
-    crate::write_archive_file(path, |output| {
-        output.write_all(bytes)?;
-        Ok(())
-    })
-    .map_err(|error| Error::from(std::io::Error::other(error)))
 }
 
 fn repaired_volume_path(

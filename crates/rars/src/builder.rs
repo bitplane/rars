@@ -1043,9 +1043,10 @@ impl Builder {
         Ok(())
     }
 
-    /// Queue a file, or every file under a directory, named `archive_name` in
-    /// the archive. Children are added in sorted order so the same tree gives
-    /// the same archive twice.
+    /// Queue a file, or a directory and everything under it, named
+    /// `archive_name` in the archive. A directory is queued ahead of its
+    /// children, empty or not, and the children follow in sorted order so the
+    /// same tree gives the same archive twice.
     /// `archive_name` and child names use native filename bytes on Unix and
     /// UTF-8 elsewhere. Legacy output preserves these bytes; RAR5/7 applies
     /// the reversible Unix byte mapping. Member lookup uses the encoded name.
@@ -1054,51 +1055,57 @@ impl Builder {
     /// level below it: a link is a name for someone else's file, and copying
     /// what it points at is not what the caller asked for.
     /// Other special files are refused instead of being silently omitted.
-    /// Each file keeps its modification time where the format can hold it.
+    /// Each entry keeps its modification time, in whole seconds, where the
+    /// format can hold it, and its Unix mode where the format keeps one.
+    /// A failure names the entry it happened at; entries queued before it
+    /// stay queued.
     pub fn add_path(&mut self, path: &Path, archive_name: &[u8]) -> Result<()> {
-        let link_meta = fs::symlink_metadata(path)?;
-        if link_meta.file_type().is_symlink() {
-            return Err(Error::AtEntry {
-                name: archive_name.to_vec(),
-                operation: "adding",
-                source: Box::new(Error::InputSymlink),
-            });
+        let at_entry = |error: Error| error.at_entry(archive_name.to_vec(), "adding");
+        let meta = fs::symlink_metadata(path).map_err(|error| at_entry(error.into()))?;
+        if meta.file_type().is_symlink() {
+            return Err(at_entry(Error::InputSymlink));
         }
-        let meta = fs::metadata(path)?;
-        if meta.is_dir() {
-            let mut children = fs::read_dir(path)?.collect::<std::result::Result<Vec<_>, _>>()?;
-            children.sort_by_key(|entry| entry.file_name());
-            for child in children {
-                let file_name = child.file_name();
-                let file_name = crate::filename::native_bytes(&file_name)?;
-                let mut child_name = archive_name.to_vec();
-                child_name.push(b'/');
-                child_name.extend_from_slice(file_name);
-                self.add_path(&child.path(), &child_name)?;
-            }
-        } else if meta.is_file() {
-            // Validate native path syntax before a RAR5 mapping marker can
-            // precede the first component of the encoded archive name.
-            crate::filename::validate_relative(archive_name)?;
-            let name = if cfg!(unix) && self.format.family() == ArchiveFamily::Rar50Plus {
-                crate::filename::encode_rar50(archive_name).into_owned()
-            } else {
-                archive_name.to_vec()
-            };
-            // As the CLI does: whole seconds, and no time where the format
-            // can't store the file's.
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|time| crate::Timestamp::try_from(time).ok())
-                .map(|time| crate::Timestamp::from_unix_seconds(time.unix_seconds()))
-                .filter(|&time| self.stored_mtime(Some(time)).is_ok());
-            self.add_source(name, EntrySource::from_path(path), mtime, unix_mode(&meta))?;
+        if !meta.is_dir() && !meta.is_file() {
+            return Err(at_entry(Error::InvalidArgument(
+                "input path is not a regular file or directory",
+            )));
+        }
+        // Validate native path syntax before a RAR5 mapping marker can
+        // precede the first component of the encoded archive name.
+        crate::filename::validate_relative(archive_name)?;
+        let name = if cfg!(unix) && self.format.family() == ArchiveFamily::Rar50Plus {
+            crate::filename::encode_rar50(archive_name).into_owned()
         } else {
-            return Err(
-                Error::InvalidArgument("input path is not a regular file or directory")
-                    .at_entry(archive_name.to_vec(), "adding"),
-            );
+            archive_name.to_vec()
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|time| crate::Timestamp::try_from(time).ok())
+            .map(|time| crate::Timestamp::from_unix_seconds(time.unix_seconds()))
+            .filter(|&time| self.stored_mtime(Some(time)).is_ok());
+        if meta.is_file() {
+            return self.add_source(name, EntrySource::from_path(path), mtime, unix_mode(&meta));
+        }
+        // RAR 1.3 to 1.5 keep DOS attributes for a directory.
+        let mode = unix_mode(&meta).filter(|_| {
+            !matches!(
+                self.format,
+                ArchiveVersion::Rar13 | ArchiveVersion::Rar14 | ArchiveVersion::Rar15
+            )
+        });
+        self.add_directory(name, mtime, mode)?;
+        let mut children = fs::read_dir(path)
+            .and_then(|children| children.collect::<std::io::Result<Vec<_>>>())
+            .map_err(|error| at_entry(error.into()))?;
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children {
+            let file_name = child.file_name();
+            let file_name = crate::filename::native_bytes(&file_name)?;
+            let mut child_name = archive_name.to_vec();
+            child_name.push(b'/');
+            child_name.extend_from_slice(file_name);
+            self.add_path(&child.path(), &child_name)?;
         }
         Ok(())
     }
@@ -2937,9 +2944,47 @@ mod tests {
             builder.add_path(&source, b"explicit").unwrap();
             assert_eq!(
                 builder.names().collect::<Vec<_>>(),
-                vec![name.as_slice(), &b"explicit"[..]]
+                vec![&b"root"[..], name.as_slice(), &b"explicit"[..]]
             );
         }
+    }
+
+    #[test]
+    fn add_path_queues_directories_ahead_of_their_sorted_children() {
+        let root = crate::scratch::case("builder-add-path-tree");
+        let input = root.join("input");
+        fs::create_dir_all(input.join("nested")).unwrap();
+        fs::create_dir(input.join("empty")).unwrap();
+        fs::write(input.join("a-file"), b"a").unwrap();
+        fs::write(input.join("nested/z-file"), [7; 17]).unwrap();
+        for format in ArchiveVersion::ALL {
+            let mut builder = Builder::new(format);
+            builder.add_path(&input, b"input").unwrap();
+            let queued: Vec<_> = builder
+                .entries
+                .iter()
+                .map(|entry| (entry.name.as_slice(), entry.is_directory))
+                .collect();
+            assert_eq!(
+                queued,
+                [
+                    (b"input".as_slice(), true),
+                    (b"input/a-file", false),
+                    (b"input/empty", true),
+                    (b"input/nested", true),
+                    (b"input/nested/z-file", false),
+                ],
+                "{format:?}"
+            );
+            let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            assert_eq!(archive.members().count(), 5, "{format:?}");
+        }
+        let mut builder = Builder::new(ArchiveVersion::Rar50);
+        let error = builder
+            .add_path(&root.join("missing"), b"missing")
+            .unwrap_err();
+        assert_eq!(error.entry_context(), Some((&b"missing"[..], "adding")));
+        assert_eq!(error.kind(), crate::ErrorKind::Io);
     }
 
     #[test]

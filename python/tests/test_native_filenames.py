@@ -43,7 +43,8 @@ def test_native_filename_round_trip(tmp_path, format, raw_names, request):
     archive = rars.RarFile(builder.to_bytes())
     # Lookups continue to use exact archive identity, including RAR5 mapping.
     for info in archive.infolist():
-        assert archive.read(info) in names
+        if not info.is_dir():
+            assert archive.read(info) in names
     output = tmp_path / "out"
     archive.extractall(output)
     for name in names:
