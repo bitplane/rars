@@ -92,25 +92,26 @@ fn copy(
     control.check()
 }
 
-/// Where a member that failed after `decoded` bytes stops being final: the
-/// start of the first filter its output doesn't cover.
+/// The start of the first filter that the first `decoded` bytes of output
+/// don't cover, if any: where a member that stopped there stops being final.
 fn first_unfinished_filter(
     records: &mut ScratchFile,
     decoded: u64,
     output_size: usize,
     filter_memory_limit: u64,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
     records.rewind()?;
-    let mut cut = decoded;
+    let mut first = None::<u64>;
     while records.pos < records.len {
         let mut bytes = [0; 24];
         records.read_exact(&mut bytes)?;
         let filter = decode_filter(bytes, output_size, filter_memory_limit)?;
         if (filter.start + filter.length) as u64 > decoded {
-            cut = cut.min(filter.start as u64);
+            let start = filter.start as u64;
+            first = Some(first.map_or(start, |first| first.min(start)));
         }
     }
-    Ok(cut)
+    Ok(first)
 }
 
 fn verify(
@@ -286,24 +287,37 @@ pub(super) fn decode(
             StreamDecodeError::Sink(error) => error,
             StreamDecodeError::FilteredMember => unreachable!("scratch supplies a filter handler"),
         });
+    // A stream that ends before the declared size with a filter still open
+    // is truncated, as the decoder's own filter stage would judge it: the
+    // filter's bytes never arrived, so the stream didn't simply end early.
+    let salvage = control.salvage();
+    let short = match &decoded {
+        Ok(()) => raw.len < file.unpacked_size,
+        Err(_) => salvage,
+    };
+    let unfinished = if short {
+        first_unfinished_filter(
+            &mut records,
+            raw.len,
+            output_size,
+            policy.filter_memory_limit,
+        )?
+    } else {
+        None
+    };
+    let decoded = match (decoded, unfinished) {
+        (Ok(()), Some(_)) => Err(Error::from(crate::codec::Error::NeedMoreInput)),
+        (decoded, _) => decoded,
+    };
     // Salvage delivers what decoded before a failure, short of a filter's
     // block that never completed, and a member that fails its checksum
     // whole; then the error.
-    let salvage = control.salvage();
     let failed = match decoded {
         Ok(()) => None,
         Err(error) if salvage => Some(error),
         Err(error) => return Err(error),
     };
-    let cut = match failed {
-        Some(_) => first_unfinished_filter(
-            &mut records,
-            raw.len,
-            output_size,
-            policy.filter_memory_limit,
-        )?,
-        None => raw.len,
-    };
+    let cut = unfinished.map_or(raw.len, |start| start.min(raw.len));
     let deliver = |source: &mut ScratchFile, writer: &mut dyn Write| -> Result<()> {
         if let Some(error) = failed {
             copy(source, writer, cut, &control)?;

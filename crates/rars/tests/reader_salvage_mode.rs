@@ -724,31 +724,8 @@ fn the_rar50_scratch_path_delivers_a_failed_member() {
     // E8 filters over all but the start of the member, so one is still open
     // when a later block fails: the bytes before it are final, and its own
     // aren't, until it is applied.
-    let mut seed = 488u32;
-    let mut code = members[0].1.clone();
-    code.extend((0..1_000_000).map(|index| {
-        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-        match index % 7 {
-            0 => 0xe8,
-            1 | 2 => (seed >> 16) as u8 & 0x0f,
-            _ => (seed >> 24) as u8 & 0x3f,
-        }
-    }));
-    let entry = ArchiveEntry::new(
-        b"code.bin".to_vec(),
-        EntrySource::from_bytes(Arc::<[u8]>::from(code.clone())),
-    );
-    let mut bytes = Rar50Writer::new(
-        Rar50WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
-            .with_compression_level(2),
-    )
-    .entries([entry])
-    .filter_policy(FilterPolicy::Explicit(FilterSpec::range(
-        FilterKind::E8,
-        6000..code.len(),
-    )))
-    .finish()
-    .unwrap();
+    let code = e8_code(&members[0].1, 1_000_000);
+    let mut bytes = e8_filtered(&code, 6000, 2);
     let (_, packed) = member_ranges(&bytes, 0);
     let blocks = rar50_blocks(&bytes[packed.clone()]);
     assert!(blocks.len() > 2, "the member needs a later block to damage");
@@ -779,6 +756,85 @@ fn the_rar50_scratch_path_delivers_a_failed_member() {
         match &first {
             None => first = Some(delivered.to_vec()),
             Some(first) => assert_eq!(delivered, first, "{path:?}"),
+        }
+    }
+}
+
+/// `prefix`, then `len` bytes that read like x86 code to an E8 filter.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn e8_code(prefix: &[u8], len: usize) -> Vec<u8> {
+    let mut seed = 488u32;
+    let mut code = prefix.to_vec();
+    code.extend((0..len).map(|index| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        match index % 7 {
+            0 => 0xe8,
+            1 | 2 => (seed >> 16) as u8 & 0x0f,
+            _ => (seed >> 24) as u8 & 0x3f,
+        }
+    }));
+    code
+}
+
+/// A RAR 5 archive of `code.bin`, E8-filtered from `filtered_from` on.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn e8_filtered(code: &[u8], filtered_from: usize, level: u8) -> Vec<u8> {
+    let entry = ArchiveEntry::new(
+        b"code.bin".to_vec(),
+        EntrySource::from_bytes(Arc::<[u8]>::from(code)),
+    );
+    Rar50Writer::new(
+        Rar50WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
+            .with_compression_level(level),
+    )
+    .entries([entry])
+    .filter_policy(FilterPolicy::Explicit(FilterSpec::range(
+        FilterKind::E8,
+        filtered_from..code.len(),
+    )))
+    .finish()
+    .unwrap()
+}
+
+/// A last block cut short can still decode cleanly to its new end, so the
+/// stream ends before the declared size with a filter open. That is a
+/// truncated member, not one that ended early: what it delivers stops at the
+/// filter, on every path. Where the cut ends cleanly depends on the block's
+/// symbols, so a spread of cuts is tried.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn a_rar50_stream_that_ends_inside_a_filter_delivers_only_the_bytes_before_it() {
+    let code = e8_code(&members(6000)[0].1, 50_000);
+    for level in [1, 2] {
+        let original = e8_filtered(&code, 6000, level);
+        let (_, packed) = member_ranges(&original, 0);
+        let blocks = rar50_blocks(&original[packed.clone()]);
+        let last = packed.start + blocks[blocks.len() - 1];
+        let flags = original[last];
+        let width = usize::from((flags >> 3) & 3) + 1;
+        let size_at = last + 2..last + 2 + width;
+        let size = original[size_at.clone()]
+            .iter()
+            .rev()
+            .fold(0usize, |size, &byte| size << 8 | usize::from(byte));
+        for cut in (1..16).map(|step| size * step / 16) {
+            let mut bytes = original.clone();
+            bytes[size_at.clone()].copy_from_slice(&cut.to_le_bytes()[..width]);
+            bytes[last + 1] = bytes[size_at.clone()]
+                .iter()
+                .fold(0x5a ^ flags, |sum, &byte| sum ^ byte);
+            let mut first = None;
+            for path in [Rar50Path::Buffered, Rar50Path::Scratch] {
+                let case = format!("level={level} cut={cut}/{size} {path:?}");
+                let (_, outputs, failed) = salvage_on(&bytes, path, 1024);
+                assert_eq!(failed.len(), 1, "{case}: {failed:?}");
+                let delivered = output(&outputs, b"code.bin");
+                assert!(code.starts_with(delivered), "{case}");
+                match &first {
+                    None => first = Some(delivered.to_vec()),
+                    Some(first) => assert_eq!(delivered.len(), first.len(), "{case}"),
+                }
+            }
         }
     }
 }
