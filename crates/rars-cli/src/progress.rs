@@ -96,30 +96,6 @@ impl CliProgress {
         }
     }
 
-    pub(crate) fn bar(&self, message: impl Into<String>, total: u64) {
-        let message = message.into();
-        self.set_plain_state(true, &message);
-        self.determinate.store(true, Ordering::Relaxed);
-        self.reset_plain_percent();
-        if self.mode == RenderMode::Terminal {
-            self.bar.reset();
-            self.bar.disable_steady_tick();
-            self.bar.set_length(total);
-            self.bar.set_position(0);
-            self.bar.reset_elapsed();
-            self.bar.set_style(
-                ProgressStyle::with_template(
-                    "[{elapsed_precise}] {bar:32.cyan/blue} {bytes}/{total_bytes} {bytes_per_sec} ETA {eta} {wide_msg}",
-                )
-                .expect("valid progress bar template")
-                .progress_chars("=>-"),
-            );
-            self.bar.set_message(message);
-        } else if matches!(self.mode, RenderMode::Milestones | RenderMode::Periodic) {
-            eprintln!("progress: {message}");
-        }
-    }
-
     fn work_bar(&self, message: String, total: u64) {
         self.set_plain_state(true, &message);
         self.determinate.store(true, Ordering::Relaxed);
@@ -347,7 +323,7 @@ mod tests {
     fn plain_percent_is_monotonic_and_exact_at_u64_boundaries() {
         let mut progress = CliProgress::new(ProgressMode::Never);
         progress.mode = RenderMode::Milestones;
-        progress.bar("work", 100);
+        progress.work_bar("work".into(), 100);
         for (completed, total, expected) in [
             (0, 0, 0),
             (24, 100, 0),
@@ -360,7 +336,7 @@ mod tests {
             assert_eq!(progress.plain.0.lock().unwrap().last_percent, expected);
         }
         progress.mode = RenderMode::Periodic;
-        progress.bar("next", 100);
+        progress.work_bar("next".into(), 100);
         progress.report_plain_percent(19, 100);
         assert_eq!(progress.plain.0.lock().unwrap().last_percent, 10);
         progress.report_plain_percent(u64::MAX, 1);
@@ -371,7 +347,7 @@ mod tests {
     fn terminal_restart_and_entry_events_preserve_work_accounting() {
         let mut progress = CliProgress::new(ProgressMode::Never);
         progress.mode = RenderMode::Terminal;
-        progress.bar("reading", 100);
+        progress.work_bar("reading".into(), 100);
         progress.bar.inc(30);
         assert_eq!(progress.bar.position(), 30);
         progress.set_message("source");

@@ -28,6 +28,28 @@ pub fn sync_if_replacing(output: &fs::File, destination: &Path) -> io::Result<()
     Ok(())
 }
 
+/// Writes `bytes` to `destination` as an archive is published: into a new
+/// file beside it, synced if it replaces an existing file, then renamed over
+/// it. On failure the destination is untouched and the new file removed.
+#[cfg(any(feature = "write", feature = "recovery"))]
+pub fn write_file(destination: &Path, bytes: &[u8]) -> crate::Result<()> {
+    use std::io::Write;
+
+    let (mut pending, mut output) =
+        crate::pending_archive::PendingArchive::with_admission(destination, |_| Ok(()))?;
+    output.write_all(bytes)?;
+    sync_if_replacing(&output, destination)?;
+    // Closed before the rename, which Windows refuses on an open file.
+    drop(output);
+    // Dropping `pending` removes the new file unless the rename took it.
+    fs::rename(
+        pending.path.as_ref().expect("a new pending file"),
+        destination,
+    )?;
+    pending.path = None;
+    Ok(())
+}
+
 /// Syncs the closed file at `staged` if renaming it onto `destination`
 /// replaces an existing file.
 pub fn sync_staged_if_replacing(staged: &Path, destination: &Path) -> io::Result<()> {
@@ -44,6 +66,22 @@ pub fn sync_staged_if_replacing(staged: &Path, destination: &Path) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::replaces_existing;
+
+    #[cfg(any(feature = "write", feature = "recovery"))]
+    #[test]
+    fn write_file_replaces_only_on_success_and_leaves_nothing_behind() {
+        let root = crate::scratch::case("publish-write-file");
+        let file = root.join("volume.rar");
+        std::fs::write(&file, b"old").unwrap();
+        super::write_file(&file, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        let directory = root.join("directory.rar");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(super::write_file(&directory, b"new").is_err());
+        assert!(directory.is_dir());
+        assert!(super::write_file(&root.join("missing/volume.rar"), b"new").is_err());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+    }
 
     #[test]
     fn only_an_existing_destination_is_replaced() {
