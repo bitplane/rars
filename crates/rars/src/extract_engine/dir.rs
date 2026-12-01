@@ -126,6 +126,8 @@ pub trait Outputs {
     fn can_open_ahead(&self) -> bool;
     /// See [`ExtractEngine::written_elsewhere`].
     fn written_elsewhere(&mut self, elsewhere: bool);
+    /// See [`ExtractEngine::opens_in_parallel`].
+    fn opens_in_parallel(&mut self, parallel: bool);
 }
 
 impl Outputs for DirExtraction<'_> {
@@ -153,6 +155,10 @@ impl Outputs for DirExtraction<'_> {
     fn written_elsewhere(&mut self, elsewhere: bool) {
         self.engine.written_elsewhere(elsewhere);
     }
+
+    fn opens_in_parallel(&mut self, parallel: bool) {
+        self.engine.opens_in_parallel(parallel);
+    }
 }
 
 /// The one choice of decode path for directory extraction, so the library, Python and the CLI agree.
@@ -167,13 +173,12 @@ pub fn extract_archive(
     let link = |meta: &crate::ExtractedEntryMeta, made: ExtractedLink<'_>| lock().link(meta, made);
     let settled = |_: &crate::ExtractedEntryMeta, outcome| lock().settle(outcome);
     let ahead = lock().can_open_ahead();
-    // Only RAR 5's write lane hands outputs to other threads.
-    lock().written_elsewhere(
-        ahead
-            && select.is_none()
-            && !read.salvage
-            && matches!(archive, crate::Archive::Rar50Plus(_)),
-    );
+    let settling_all = ahead && select.is_none() && !read.salvage;
+    let on_workers = settling_all && archive.settles_on_workers(&read);
+    // RAR 5's write lane hands outputs to other threads even where members open one at a time.
+    let lane = settling_all && matches!(archive, crate::Archive::Rar50Plus(_));
+    lock().written_elsewhere(on_workers || lane);
+    lock().opens_in_parallel(on_workers);
     if select.is_none() && !ahead {
         return crate::output_links::settle_in_order(
             read,
@@ -227,6 +232,7 @@ fn settle_volumes(
 ) -> crate::Result<()> {
     let lock = || outputs.lock().expect("outputs lock poisoned");
     lock().written_elsewhere(false);
+    lock().opens_in_parallel(false);
     crate::output_links::settle_in_order(
         read,
         |meta| lock().open(meta),

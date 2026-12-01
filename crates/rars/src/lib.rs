@@ -967,6 +967,15 @@ impl Archive {
         }
     }
 
+    /// Whether settled extraction opens members on the decode workers, side by side.
+    pub(crate) fn settles_on_workers(&self, options: &ArchiveReadOptions<'_>) -> bool {
+        match self {
+            Self::Rar13(archive) => member_batches::settles_on_workers(archive, options),
+            Self::Rar15To40(archive) => member_batches::settles_on_workers(archive, options),
+            Self::Rar50Plus(archive) => member_batches::settles_on_workers(archive, options),
+        }
+    }
+
     /// Whether this archive is one volume of a set.
     pub fn is_volume(&self) -> bool {
         match self {
@@ -1412,11 +1421,11 @@ impl Archive {
     /// file bytes before replaying writes in archive order, with the writer
     /// flushing semantics of [`Self::extract_to`].
     /// Batches are published before decoding the next batch, so a later failure
-    /// can leave earlier output published. Legacy RAR 1.5–4.0 batches retain at
+    /// can leave earlier output published. Legacy RAR 1.3–4.0 batches retain at
     /// most one result per worker; this is not a byte or total-memory ceiling.
     ///
-    /// Solid archives, split members, multivolume sets, and RAR 1.3/1.4
-    /// archives use the regular streaming extractor. Links are left out, as
+    /// Solid archives, split members and multivolume sets use the regular
+    /// streaming extractor. Links are left out, as
     /// with [`Self::extract_to`].
     pub fn extract_to_parallel_buffered<F>(&self, password: Option<&[u8]>, open: F) -> Result<()>
     where
@@ -1440,7 +1449,7 @@ impl Archive {
         options.check_cancelled()?;
         match self {
             Self::Rar13(archive) => {
-                archive.extract_to_with_options(options, |meta| open(&rar13_meta(meta)))
+                archive.extract_parallel(options, &mut |meta| open(&rar13_meta(meta)))
             }
             Self::Rar15To40(archive) => {
                 archive.extract_to_parallel_buffered(options, |meta| open(&rar15_40_meta(meta)))

@@ -106,7 +106,7 @@ impl Archive {
         options.check_cancelled()?;
         match self {
             Self::Rar13(archive) => {
-                archive.extract_to_with_options(options, |meta| open(&crate::rar13_meta(meta)))
+                archive.extract_parallel(options, &mut |meta| open(&crate::rar13_meta(meta)))
             }
             Self::Rar15To40(archive) => archive.extract_parallel_with_links(
                 options,

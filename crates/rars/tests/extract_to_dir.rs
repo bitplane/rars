@@ -636,7 +636,11 @@ fn overwrite_policies() {
 
 /// A stored archive whose second member's data fails its checksum.
 fn with_a_corrupt_member() -> Vec<u8> {
-    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    corrupt_member_in(ArchiveVersion::Rar50)
+}
+
+fn corrupt_member_in(format: ArchiveVersion) -> Vec<u8> {
+    let mut builder = Builder::new(format).store(true);
     for (name, data) in [
         (b"first.txt".as_slice(), b"first payload".as_slice()),
         (b"broken.txt", b"broken payload"),
@@ -679,7 +683,16 @@ fn a_member_the_handler_goes_past_leaves_no_file() {
 #[test]
 fn a_member_that_fails_verification_leaves_nothing_at_any_thread_count() {
     let root = scratch::case("extract-to-dir-unverified");
-    for threads in [1, 2, 8] {
+    for (format, threads) in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ]
+    .into_iter()
+    .flat_map(|format| [1, 2, 8].map(|threads| (format, threads)))
+    {
+        let with_a_corrupt_member = || corrupt_member_in(format);
+        let root = root.join(format.to_string());
         let out = root.join(threads.to_string());
         let options = ExtractDirOptions::new()
             .with_read_options(ArchiveReadOptions::new().with_threads(threads));
@@ -1321,4 +1334,171 @@ fn links_to_a_skipped_symlink_fail_as_their_own_members() {
         error.to_string().contains("symbolic link left out"),
         "{error}"
     );
+}
+
+#[test]
+fn solid_and_non_solid_trees_extract_alike_at_any_thread_count() {
+    let root = scratch::case("extract-to-dir-thread-counts");
+    let content = |n: usize| format!("member {n} ").repeat(n % 7 + 1).into_bytes();
+    for (version, solid) in [
+        (ArchiveVersion::Rar50, false),
+        (ArchiveVersion::Rar50, true),
+        (ArchiveVersion::Rar29, false),
+        (ArchiveVersion::Rar29, true),
+        (ArchiveVersion::Rar13, false),
+        (ArchiveVersion::Rar13, true),
+    ] {
+        let root = root.join(version.to_string());
+        let mut builder = Builder::new(version).solid(solid);
+        for n in 0..40 {
+            builder
+                .add_bytes(
+                    format!("d{}/f{n}.txt", n % 4).into_bytes(),
+                    content(n),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let archive = read(builder.to_bytes().unwrap());
+        for threads in [1, 2, 8] {
+            let out = root.join(format!("solid-{solid}-threads-{threads}"));
+            let options = ExtractDirOptions::new()
+                .with_read_options(ArchiveReadOptions::new().with_threads(threads));
+            archive.extract_to_dir(&out, &options).unwrap();
+            for n in 0..40 {
+                let path = out.join(format!("d{}/f{n}.txt", n % 4));
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    content(n),
+                    "solid={solid} threads={threads}"
+                );
+            }
+            assert_eq!(tree(&out).len(), 44, "solid={solid} threads={threads}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_symlinks_between_files_extract_alike_at_any_thread_count() {
+    let root = scratch::case("extract-to-dir-legacy-link-threads");
+    let mut builder = Builder::new(ArchiveVersion::Rar29);
+    for n in 0..12 {
+        builder
+            .add_bytes(format!("f{n}").into_bytes(), vec![b'a' + n; 64], None, None)
+            .unwrap();
+        if n % 4 == 1 {
+            builder
+                .add_unix_symlink(
+                    format!("l{n}").into_bytes(),
+                    format!("f{n}").into_bytes(),
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+    }
+    let archive = read(builder.to_bytes().unwrap());
+    for threads in [1, 2, 8] {
+        let out = root.join(threads.to_string());
+        let options = ExtractDirOptions::new()
+            .with_read_options(ArchiveReadOptions::new().with_threads(threads));
+        let extracted = archive.extract_to_dir(&out, &options).unwrap();
+        assert!(extracted.skipped_links.is_empty(), "threads={threads}");
+        for n in 0..12u8 {
+            assert_eq!(
+                fs::read(out.join(format!("f{n}"))).unwrap(),
+                [b'a' + n; 64],
+                "threads={threads}"
+            );
+            if n % 4 == 1 {
+                let link = out.join(format!("l{n}"));
+                assert_eq!(
+                    fs::read_link(&link).unwrap(),
+                    Path::new(&format!("f{n}")),
+                    "threads={threads}"
+                );
+            }
+        }
+        assert_eq!(tree(&out).len(), 15, "threads={threads}");
+    }
+}
+
+#[test]
+fn legacy_refused_outputs_match_at_any_thread_count() {
+    let root = scratch::case("extract-to-dir-legacy-refused-threads");
+    let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+    for (name, data) in [("a", "a"), ("b", "b"), ("taken", "new"), ("c", "c")] {
+        builder
+            .add_bytes(name.into(), data.into(), None, None)
+            .unwrap();
+    }
+    let archive = read(builder.to_bytes().unwrap());
+    for threads in [1, 2, 8] {
+        let read_options = ArchiveReadOptions::new().with_threads(threads);
+
+        let out = root.join(format!("always-{threads}"));
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("taken"), b"old").unwrap();
+        archive
+            .extract_to_dir(
+                &out,
+                &ExtractDirOptions::new()
+                    .with_read_options(read_options)
+                    .with_overwrite(OverwritePolicy::Always),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read(out.join("taken")).unwrap(),
+            b"new",
+            "threads={threads}"
+        );
+        assert_eq!(
+            tree(&out),
+            paths(&["a", "b", "taken", "c"]),
+            "threads={threads}"
+        );
+
+        let out = root.join(format!("refused-{threads}"));
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("taken"), b"old").unwrap();
+        let renamed = archive
+            .extract_to_dir(
+                &out,
+                &ExtractDirOptions::new()
+                    .with_read_options(read_options)
+                    .with_overwrite(OverwritePolicy::Rename),
+            )
+            .map(|extracted| extracted.paths)
+            .unwrap();
+        assert_eq!(
+            renamed,
+            [
+                out.join("a"),
+                out.join("b"),
+                out.join("taken(1)"),
+                out.join("c"),
+            ],
+            "threads={threads}"
+        );
+
+        let out = root.join(format!("never-{threads}"));
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("taken"), b"old").unwrap();
+        let error = archive
+            .extract_to_dir(
+                &out,
+                &ExtractDirOptions::new().with_read_options(read_options),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert_eq!(
+            fs::read(out.join("taken")).unwrap(),
+            b"old",
+            "threads={threads}"
+        );
+        assert!(!out.join("c").exists(), "threads={threads}");
+    }
 }

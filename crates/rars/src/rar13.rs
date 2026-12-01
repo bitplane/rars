@@ -28,6 +28,7 @@ use crate::crypto::rar13::{Rar13Cipher, Rar13DecryptReader};
 use crate::detect::{find_archive_start, ArchiveSignature, RAR13_SIGNATURE, SFX_SCAN_LIMIT};
 use crate::error::{Error, Result};
 use crate::io_util::{read_exact_at, read_u16, read_u32};
+use crate::member_batches;
 pub(crate) use crate::source::ArchiveSource;
 use crate::truncation::{TruncatedBlock, Truncation};
 use crate::version::ArchiveFamily;
@@ -307,6 +308,172 @@ impl FileHeader {
         ))
     }
 }
+
+impl member_batches::Family for Archive {
+    type File = Entry;
+    type Meta = ExtractedEntryMeta;
+    type Links<'l> = ();
+
+    fn needs_one_session(&self, _: &crate::ArchiveReadOptions<'_>) -> bool {
+        self.main.is_solid()
+    }
+
+    fn capacity(&self, _: &crate::ArchiveReadOptions<'_>) -> u64 {
+        member_batches::LEGACY_BATCH_BYTES
+    }
+
+    fn plan(&self, entry: &Entry, run: &member_batches::Run<'_>) -> member_batches::Plan {
+        member_batches::legacy_plan(
+            entry.is_split_before() || entry.is_split_after(),
+            entry.is_directory(),
+            u64::from(entry.header.unp_size),
+            run,
+        )
+    }
+
+    fn hint(&self, entry: &Entry, run: &member_batches::Run<'_>) -> u64 {
+        let streamed = run.verification || run.on_workers;
+        let size = u64::from(entry.header.unp_size);
+        if entry.is_directory() || (streamed && entry.is_stored()) {
+            return 0;
+        }
+        if entry.is_stored() {
+            return size;
+        }
+        let output = if streamed {
+            size.min(DECODER_WINDOW)
+        } else {
+            size
+        };
+        // Packed input is read through a fixed window, not whole.
+        let packed = u64::from(entry.header.pack_size)
+            .min(crate::codec::packed_window::PACKED_WINDOW as u64);
+        output
+            .saturating_add(packed)
+            .saturating_add(DECODER_WINDOW)
+            .saturating_add(8192)
+    }
+
+    fn is_link(&self, _: &Entry, _: &member_batches::Run<'_>) -> bool {
+        false
+    }
+
+    fn link(
+        &self,
+        _: &Entry,
+        _: &member_batches::Run<'_>,
+        _: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        _: Option<&mut ()>,
+    ) -> Result<()> {
+        unreachable!("RAR 1.3 has no links")
+    }
+
+    fn meta(&self, entry: &Entry) -> ExtractedEntryMeta {
+        entry.metadata()
+    }
+
+    fn name(meta: &ExtractedEntryMeta) -> &[u8] {
+        &meta.name
+    }
+
+    fn check(
+        &self,
+        entry: &Entry,
+        meta: &ExtractedEntryMeta,
+        run: &member_batches::Run<'_>,
+    ) -> Result<()> {
+        if meta.is_directory {
+            return Ok(());
+        }
+        crate::output_limit::OutputBudget::new(run.options)
+            .check(u64::from(entry.header.unp_size), &meta.name)
+    }
+
+    fn write(
+        &self,
+        entry: &Entry,
+        meta: &ExtractedEntryMeta,
+        writer: Box<dyn Write + Send>,
+        run: &member_batches::Run<'_>,
+    ) -> Result<()> {
+        let options = run.options;
+        options.check_cancelled()?;
+        if meta.is_directory {
+            return Ok(());
+        }
+        let mut budget = crate::output_limit::OutputBudget::new(options);
+        let mut decoder = Decoder15::with_allowance(&run.allowance);
+        decoder.read_control = budget.control.clone();
+        budget.run_verified(&meta.name, writer, |mut writer| {
+            self.decode_entry(entry, options.password, &mut decoder, false, &mut writer)
+        })?;
+        options.check_cancelled()
+    }
+
+    fn decode(
+        &self,
+        entry: &Entry,
+        run: &member_batches::Run<'_>,
+        allowance: &Allowance,
+    ) -> Result<member_batches::Decoded<ExtractedEntryMeta>> {
+        let options = run.options;
+        options.check_cancelled()?;
+        // Split entries are planned inline, never onto a worker.
+        let meta = entry.metadata();
+        if meta.is_directory {
+            return Ok(member_batches::Decoded::Opened(meta));
+        }
+        let mut budget = crate::output_limit::OutputBudget::new(options);
+        budget.check(u64::from(entry.header.unp_size), &meta.name)?;
+        let mut decoder = Decoder15::with_allowance(allowance);
+        decoder.read_control = budget.control.clone();
+        let mut data = Buffer::new(allowance);
+        budget.run(&meta.name, &mut data, |mut writer| {
+            self.decode_entry(entry, options.password, &mut decoder, false, &mut writer)?;
+            options.check_cancelled()
+        })?;
+        Ok(member_batches::Decoded::File { meta, data })
+    }
+
+    fn inline(
+        &self,
+        entry: &Entry,
+        run: &member_batches::Run<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        _: Option<&mut ()>,
+    ) -> Result<()> {
+        let options = run.options;
+        options.check_cancelled()?;
+        if entry.is_split_before() || entry.is_split_after() {
+            return Err(Error::InvalidHeader(
+                "RAR 1.3 split entry requires multivolume extraction",
+            ));
+        }
+        let meta = entry.metadata();
+        if meta.is_directory {
+            options.check_cancelled()?;
+            open(&meta)?;
+            return options.check_cancelled();
+        }
+        let mut budget = crate::output_limit::OutputBudget::new(options);
+        budget.check(u64::from(entry.header.unp_size), &meta.name)?;
+        options.check_cancelled()?;
+        let writer = open(&meta)?;
+        options.check_cancelled()?;
+        let mut decoder = Decoder15::with_allowance(&run.allowance);
+        decoder.read_control = budget.control.clone();
+        budget.run_verified(&meta.name, writer, |mut writer| {
+            self.decode_entry(entry, options.password, &mut decoder, false, &mut writer)
+        })
+    }
+
+    fn member(entry: &Entry) -> crate::ArchiveMember {
+        crate::rar13_member(entry)
+    }
+}
+
+/// RAR 1.3's sliding window, which a compressed entry's decoder holds.
+const DECODER_WINDOW: u64 = 0x10000;
 
 /// Stored members need no dictionary. Delay model allocation until the first
 /// compressed member, retaining the same allowance throughout a solid chain.
@@ -658,26 +825,9 @@ impl Archive {
                     None => open(&meta)?,
                 };
                 options.check_cancelled()?;
+                let solid = self.main.is_solid() && extracted_count != 0;
                 budget.run_verified(&meta.name, writer, |mut writer| {
-                    if entry.is_stored() && !entry.is_encrypted() {
-                        let result =
-                            entry.write_stored_to(self, password, &mut writer, &unpack15.allowance);
-                        entry
-                            .cut_short_result(result)
-                            .map_err(|error| entry.entry_error("extracting", error))?;
-                    } else {
-                        let result = entry.write_compressed_to(
-                            self,
-                            password,
-                            &mut unpack15,
-                            self.main.is_solid() && extracted_count != 0,
-                            &mut writer,
-                        );
-                        entry
-                            .cut_short_result(result)
-                            .map_err(|error| entry.entry_error("extracting", error))?;
-                    }
-                    Ok(())
+                    self.decode_entry(entry, password, &mut unpack15, solid, &mut writer)
                 })?;
                 extracted_count += 1;
                 Ok(())
@@ -700,6 +850,58 @@ impl Archive {
         }
         options.check_cancelled()?;
         Ok(crate::ExtractionOutcome::Complete)
+    }
+
+    fn decode_entry(
+        &self,
+        entry: &Entry,
+        password: Option<&[u8]>,
+        decoder: &mut Decoder15,
+        solid: bool,
+        writer: &mut impl Write,
+    ) -> Result<()> {
+        let result = if entry.is_stored() && !entry.is_encrypted() {
+            entry.write_stored_to(self, password, writer, &decoder.allowance)
+        } else {
+            entry.write_compressed_to(self, password, decoder, solid, writer)
+        };
+        entry
+            .cut_short_result(result)
+            .map_err(|error| entry.entry_error("extracting", error))
+    }
+
+    /// Decodes entries side by side unless they are a solid chain, publishing in archive order.
+    pub(crate) fn extract_parallel(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    ) -> Result<()> {
+        options.check_cancelled()?;
+        if member_batches::decodes_in_one_session(self, &options) {
+            return self.extract_impl(options, open, None, None).map(|_| ());
+        }
+        member_batches::extract_parallel(self, &self.entries, options, open, None, false, None)
+    }
+
+    /// [`Self::extract_parallel`] with each output written on its worker and settled in archive order.
+    pub(crate) fn extract_settled(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut member_batches::OpenSend<'_, ExtractedEntryMeta>,
+        settled: &mut member_batches::Settle<'_, ExtractedEntryMeta>,
+    ) -> Result<()> {
+        debug_assert!(member_batches::settles_on_workers(self, &options));
+        options.check_cancelled()?;
+        let settling = member_batches::Settling::new(open, settled);
+        member_batches::extract_parallel(
+            self,
+            &self.entries,
+            options,
+            &mut |meta| settling.open_tracked(meta),
+            None,
+            false,
+            Some(&settling),
+        )
     }
 
     #[cfg(feature = "write")]

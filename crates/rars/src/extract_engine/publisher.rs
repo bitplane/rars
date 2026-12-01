@@ -536,6 +536,11 @@ impl Publisher {
         self.queue.publish_on_thread(allowed);
     }
 
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn on_thread(&self) -> bool {
+        self.queue.on_thread()
+    }
+
     /// Locks the state; a publish under way holds it, so keep this brief.
     pub(crate) fn state(&self) -> MutexGuard<'_, PublishState> {
         self.queue.state()

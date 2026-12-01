@@ -1233,6 +1233,10 @@ impl rars::extract_engine::Outputs for RunOutputs<'_, '_, '_> {
     fn written_elsewhere(&mut self, elsewhere: bool) {
         self.engine.written_elsewhere(elsewhere);
     }
+
+    fn opens_in_parallel(&mut self, parallel: bool) {
+        self.engine.opens_in_parallel(parallel);
+    }
 }
 
 fn extract_archives(

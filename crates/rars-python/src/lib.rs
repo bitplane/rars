@@ -4473,6 +4473,10 @@ impl Outputs for ExtractOutputs<'_> {
     fn written_elsewhere(&mut self, elsewhere: bool) {
         self.outputs.written_elsewhere(elsewhere);
     }
+
+    fn opens_in_parallel(&mut self, parallel: bool) {
+        self.outputs.opens_in_parallel(parallel);
+    }
 }
 
 fn extract_archive<S: Selection>(

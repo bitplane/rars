@@ -145,21 +145,33 @@ fn archive(version: ArchiveVersion, members: &[(&str, &[u8])]) -> rars::Archive 
 #[test]
 fn every_member_opened_settles_verified_in_archive_order() {
     let archive = archive(ArchiveVersion::Rar29, &[("a", b"first"), ("b", b"second")]);
+    for threads in threads() {
+        let run = run(
+            SettledSource::Archive(&archive),
+            ArchiveReadOptions::new().with_threads(threads),
+        );
 
-    let run = run(SettledSource::Archive(&archive), ArchiveReadOptions::new());
-
-    assert_eq!(run.result, Ok(()));
-    assert_eq!(
-        run.events,
-        ["open a", "settle a Verified", "open b", "settle b Verified"]
-    );
-    assert_eq!(
-        run.kept,
-        [
-            ("a".to_string(), b"first".to_vec()),
-            ("b".to_string(), b"second".to_vec())
-        ]
-    );
+        assert_eq!(run.result, Ok(()), "threads={threads}");
+        if threads == 1 {
+            assert_eq!(
+                run.events,
+                ["open a", "settle a Verified", "open b", "settle b Verified"]
+            );
+        }
+        assert_eq!(
+            settled_order(&run.events),
+            ["settle a Verified", "settle b Verified"],
+            "threads={threads}"
+        );
+        assert_eq!(
+            run.kept,
+            [
+                ("a".to_string(), b"first".to_vec()),
+                ("b".to_string(), b"second".to_vec())
+            ],
+            "threads={threads}"
+        );
+    }
 }
 
 const FAMILIES: [ArchiveVersion; 5] = [
