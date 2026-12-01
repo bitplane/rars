@@ -66,6 +66,25 @@ fn is_anchor(input: &[u8], pos: usize) -> bool {
     word.wrapping_mul(0x9E37_79B1) >> (32 - ANCHOR_RATE.trailing_zeros()) == 0
 }
 
+/// Whether scans made [`NoiseScan::with_cells`] from `one` and from `other`
+/// call the same of `positions` noise. Each position must have a whole
+/// [`REACH`] of `input` after it.
+pub(crate) fn cells_agree(
+    input: &[u8],
+    positions: std::ops::Range<usize>,
+    one: usize,
+    other: usize,
+) -> bool {
+    let (one, other) = (NoiseScan::with_cells(one), NoiseScan::with_cells(other));
+    if one.cells.wrapping_sub(other.cells) & (CELL - 1) == 0 {
+        return true;
+    }
+    let mut scan = NoiseScan::new();
+    positions
+        .into_iter()
+        .all(|pos| one.crosses_cells(pos) == other.crosses_cells(pos) || !scan.is_noise(input, pos))
+}
+
 /// How many of the latest verdicts a scan keeps, so a caller can step back,
 /// as a lazy parse does after looking ahead.
 const KEPT: usize = 256;
@@ -696,6 +715,38 @@ mod tests {
                 assert_eq!(scan.is_noise(&random, pos), !crosses, "{origin} {pos}");
             }
         }
+    }
+
+    /// Two counts of cells agree wherever they would call the same positions
+    /// noise: when they line up, and over input with no noise in it.
+    #[test]
+    fn cells_agree_where_their_verdicts_do() {
+        let mut input = b"the same words again and again, ".repeat(3 * CELL / 32);
+        let positions = 0..input.len() - REACH;
+        let agree = |input: &[u8], one: usize, other: usize| {
+            let mut one = NoiseScan::with_cells(one);
+            let mut other = NoiseScan::with_cells(other);
+            positions
+                .clone()
+                .all(|pos| one.is_noise(input, pos) == other.is_noise(input, pos))
+        };
+        for (one, other) in [(0, CELL), (7, 7 + 2 * CELL), (0, 5), (CELL + 77, REACH)] {
+            assert!(cells_agree(&input, positions.clone(), one, other));
+            assert_eq!(
+                cells_agree(&input, positions.clone(), one, other),
+                agree(&input, one, other)
+            );
+        }
+        input[CELL / 2..CELL + CELL / 2].copy_from_slice(&noise(CELL, 3));
+        for (one, other) in [(0, CELL), (7, 7 + 2 * CELL), (0, 5), (CELL + 77, REACH)] {
+            assert_eq!(
+                cells_agree(&input, positions.clone(), one, other),
+                agree(&input, one, other),
+                "{one} {other}"
+            );
+        }
+        assert!(cells_agree(&input, positions.clone(), 3, 3 + CELL));
+        assert!(!cells_agree(&input, positions.clone(), 0, 5));
     }
 
     #[test]
