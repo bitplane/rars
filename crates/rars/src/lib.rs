@@ -1172,7 +1172,7 @@ impl Archive {
         V::IntoIter: Send,
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
-        self.extract_arriving(volumes, options, &mut open, None)
+        self.extract_arriving(volumes, options, &mut open, extraction_links::Links::Skip)
     }
 
     /// Extracts as [`Self::extract_with_volumes`] does and reports spent volumes.
@@ -1199,7 +1199,7 @@ impl Archive {
             volumes,
             options,
             &mut open,
-            None,
+            extraction_links::Links::Skip,
             volume_extract::VolumeInput::Arriving(Some(Box::new(completed))),
         )
     }
@@ -1209,7 +1209,7 @@ impl Archive {
         volumes: V,
         options: ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        link: Option<&mut extraction_links::ArchiveLink<'_>>,
+        links: extraction_links::Links<'_>,
     ) -> Result<()>
     where
         V: IntoIterator<Item = Result<Archive>>,
@@ -1219,7 +1219,7 @@ impl Archive {
             volumes,
             options,
             open,
-            link,
+            links,
             volume_extract::VolumeInput::Arriving(None),
         )
     }
@@ -1229,7 +1229,7 @@ impl Archive {
         volumes: V,
         options: ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        mut link: Option<&mut extraction_links::ArchiveLink<'_>>,
+        links: extraction_links::Links<'_>,
         input: volume_extract::VolumeInput<'_>,
     ) -> Result<()>
     where
@@ -1254,8 +1254,13 @@ impl Archive {
                     _ => None,
                 });
                 let mut feed = input.feed(&mut set, options);
-                rar13::extract_from_feed(&mut feed, options, &mut |meta| open(&rar13_meta(meta)))
-                    .map_err(|error| annotate(error, feed.current_index()))
+                rar13::extract_from_feed(
+                    &mut feed,
+                    options,
+                    &mut |meta| open(&rar13_meta(meta)),
+                    links,
+                )
+                .map_err(|error| annotate(error, feed.current_index()))
             }
             Self::Rar15To40(first) => {
                 let mut set = with_later_volumes(first, &mut volumes, |volume| match volume {
@@ -1263,33 +1268,12 @@ impl Archive {
                     _ => None,
                 });
                 let mut feed = input.feed(&mut set, options);
-                let mut legacy = link.map(|link| {
-                    move |meta: &rar15_40::ExtractedEntryMeta, target: &[u8]| {
-                        link(
-                            &rar15_40_meta(meta),
-                            ExtractedLink::Symlink {
-                                target,
-                                directory: false,
-                            },
-                        )
-                    }
-                });
-                let mut open = |meta: &rar15_40::ExtractedEntryMeta| open(&rar15_40_meta(meta));
-                match legacy.as_mut() {
-                    Some(link) => rar15_40::extract_from_feed(
-                        &mut feed,
-                        options,
-                        &mut open,
-                        Some(link as &mut extraction_links::LegacyLink<'_>),
-                    ),
-                    None if arriving => rar15_40::extract_from_feed(
-                        &mut feed,
-                        options,
-                        &mut extraction_links::skip_legacy_links(&mut open),
-                        None,
-                    ),
-                    None => rar15_40::extract_from_feed(&mut feed, options, &mut open, None),
-                }
+                rar15_40::extract_from_feed(
+                    &mut feed,
+                    options,
+                    &mut |meta| open(&rar15_40_meta(meta)),
+                    links,
+                )
                 .map_err(|error| annotate(error, feed.current_index()))
             }
             Self::Rar50Plus(first) => {
@@ -1309,16 +1293,11 @@ impl Archive {
                     _ => None,
                 });
                 let mut feed = input.feed(&mut set, options);
-                let emit = link.is_some();
                 rar50::extract_from_feed(
                     &mut feed,
                     options,
                     &mut |meta| open(&rar50_meta(meta)),
-                    &mut |meta, redirection| match link.as_mut() {
-                        Some(link) => extraction_links::emit_rar50_link(meta, redirection, link),
-                        None => Ok(()),
-                    },
-                    rar50::Redirections::emit(emit),
+                    links,
                 )
                 .map_err(|error| annotate(error, feed.current_index()))
             }
@@ -1448,9 +1427,11 @@ impl Archive {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
         options.check_cancelled()?;
         match self {
-            Self::Rar13(archive) => {
-                archive.extract_parallel(options, &mut |meta| open(&rar13_meta(meta)))
-            }
+            Self::Rar13(archive) => archive.extract_parallel(
+                options,
+                &mut |meta| open(&rar13_meta(meta)),
+                extraction_links::Links::Skip,
+            ),
             Self::Rar15To40(archive) => {
                 archive.extract_to_parallel_buffered(options, |meta| open(&rar15_40_meta(meta)))
             }
@@ -2277,25 +2258,14 @@ pub fn extract_volumes_to_with_options<F>(
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 {
-    extract_volumes_impl(archives, options, &mut open, true)
+    extract_volumes_impl(archives, options, &mut open, extraction_links::Links::Skip)
 }
 
-/// Streams a volume set as [`extract_volumes_to_with_options`] does, but hands
-/// RAR 1.5-4.x Unix symbolic links to `open` as ordinary members whose data is
-/// the target, for callers that read or verify every payload.
-pub(crate) fn extract_volume_payloads(
+pub(crate) fn extract_volumes_impl(
     archives: &[Archive],
     options: ArchiveReadOptions<'_>,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-) -> Result<()> {
-    extract_volumes_impl(archives, options, open, false)
-}
-
-fn extract_volumes_impl(
-    archives: &[Archive],
-    options: ArchiveReadOptions<'_>,
-    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    skip_links: bool,
+    links: extraction_links::Links<'_>,
 ) -> Result<()> {
     let _cap = crate::parallel::ThreadCap::set(options.threads);
     options.check_cancelled()?;
@@ -2303,25 +2273,30 @@ fn extract_volumes_impl(
         return Err(Error::InvalidHeader("volume set is empty"));
     };
     volume_order::check_set(archives)?;
-
     match first.family() {
         ArchiveFamily::Rar13 => {
             let typed = rar13_volumes(archives)?;
-            rar13::extract_volumes_to_with_options(&typed, options, |meta| open(&rar13_meta(meta)))
+            let mut volumes = typed.iter().cloned().map(Ok);
+            let mut feed = volume_extract::VolumeFeed::complete(&mut volumes, options);
+            rar13::extract_from_feed(
+                &mut feed,
+                options,
+                &mut |meta| open(&rar13_meta(meta)),
+                links,
+            )
         }
-        ArchiveFamily::Rar15To40 => {
-            let typed = rar15_40_volumes(archives)?;
-            let mut open = |meta: &rar15_40::ExtractedEntryMeta| open(&rar15_40_meta(meta));
-            if skip_links {
-                rar15_40::extract_volumes_to(&typed, options, &mut open)
-            } else {
-                rar15_40::extract_volume_payloads(&typed, options, &mut open)
-            }
-        }
-        ArchiveFamily::Rar50Plus => {
-            let typed = rar50_volumes(archives)?;
-            rar50::extract_volumes_to(&typed, options, |meta| open(&rar50_meta(meta)))
-        }
+        ArchiveFamily::Rar15To40 => rar15_40::extract_volumes(
+            &rar15_40_volumes(archives)?,
+            options,
+            &mut |meta| open(&rar15_40_meta(meta)),
+            links,
+        ),
+        ArchiveFamily::Rar50Plus => rar50::extract_volumes(
+            &rar50_volumes(archives)?,
+            options,
+            &mut |meta| open(&rar50_meta(meta)),
+            links,
+        ),
     }
 }
 
@@ -2346,20 +2321,15 @@ pub fn test_volumes_with_options_and_callback<F>(
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<()>,
 {
-    let _cap = crate::parallel::ThreadCap::set(options.threads);
-    options.check_cancelled()?;
-    let Some(first) = archives.first() else {
-        return Err(Error::InvalidHeader("volume set is empty"));
-    };
-    if first.family() == ArchiveFamily::Rar50Plus {
-        volume_order::check_set(archives)?;
-        let typed = rar50_volumes(archives)?;
-        return rar50::test_volumes_to(&typed, options, &mut |meta| tested(&rar50_meta(meta)));
-    }
-    extract_volume_payloads(archives, options, &mut |meta| {
-        tested(meta)?;
-        Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-    })
+    extract_volumes_impl(
+        archives,
+        options,
+        &mut |meta| {
+            tested(meta)?;
+            Ok(Box::new(std::io::sink()) as Box<dyn Write>)
+        },
+        extraction_links::Links::AsPayload,
+    )
 }
 
 /// Returns the logical members in a volume set in archive order.
@@ -2485,7 +2455,7 @@ pub fn read_volume_member_at_with_options(
             *sink.lock() = Some(Vec::new());
             Ok(Box::new(sink) as Box<dyn Write>)
         },
-        None,
+        extraction_links::Links::AsPayload,
         volume_extract::VolumeInput::Selected(selection),
     )?;
     let taken = collected

@@ -158,15 +158,24 @@ pub(crate) fn predecessor_decision(solid: bool) -> ExtractionDecision {
     }
 }
 
-// Redirections have logical indices but do not open volume extraction writers.
-// Continuation headers share the logical index of their first fragment.
+// Redirections have logical indices but open a writer only for a data area,
+// as links read as payloads do. Continuation headers share the logical index
+// of their first fragment.
 pub(crate) fn volume_output_indices(archives: &[Archive]) -> impl Iterator<Item = usize> + '_ {
     archives
         .iter()
         .flat_map(Archive::member_refs)
         .filter(|member| !member.is_split_before())
         .enumerate()
-        .filter_map(|(index, member)| (!member.is_redirection()).then_some(index))
+        .filter_map(|(index, member)| {
+            let opened = match member {
+                crate::ArchiveMemberRef::Rar50Plus(file) => {
+                    !file.is_redirection() || file.packed_size() > 0
+                }
+                _ => true,
+            };
+            opened.then_some(index)
+        })
 }
 
 /// Reads several logical volume members in one traversal of the volume set.
@@ -198,14 +207,19 @@ pub fn read_volume_members_at_with_options(
     options.check_cancelled()?;
     let batch = ReadBatch::new(indices);
     let mut output_indices = volume_output_indices(archives);
-    crate::extract_volume_payloads(archives, options, &mut |meta| {
-        let index = output_indices.next();
-        if !meta.is_directory {
-            if let Some(writer) = index.and_then(|index| batch.writer(index)) {
-                return Ok(writer);
+    crate::extract_volumes_impl(
+        archives,
+        options,
+        &mut |meta| {
+            let index = output_indices.next();
+            if !meta.is_directory {
+                if let Some(writer) = index.and_then(|index| batch.writer(index)) {
+                    return Ok(writer);
+                }
             }
-        }
-        Ok(Box::new(std::io::sink()))
-    })?;
+            Ok(Box::new(std::io::sink()))
+        },
+        crate::extraction_links::Links::AsPayload,
+    )?;
     Ok(batch.finish())
 }

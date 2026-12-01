@@ -1,3 +1,4 @@
+use crate::extraction_links::Links;
 use crate::output_links::{MakeLink, OpenOutput};
 use crate::{Archive, ArchiveReadOptions, Error, ExtractedEntryMeta, Result};
 use std::cell::Cell;
@@ -50,7 +51,7 @@ impl Volumes for Arriving<'_> {
         link: &mut MakeLink<'_>,
     ) -> Result<()> {
         self.first
-            .extract_arriving(self.later, read, open, Some(link))
+            .extract_arriving(self.later, read, open, Links::Emit(link))
     }
 }
 
@@ -177,7 +178,7 @@ fn walk_selected(
                 Ok(Box::new(std::io::sink()))
             }
         },
-        Some(&mut |meta, made| {
+        Links::Emit(&mut |meta, made| {
             if selected.contains(&advance()?) {
                 link(meta, made)
             } else {

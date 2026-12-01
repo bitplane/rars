@@ -19,8 +19,9 @@ mod write_lane;
     not(all(target_arch = "wasm32", target_os = "unknown"))
 )))]
 mod write_lane {
-    use super::{Archive, DecoderSession, FileHeader, Redirections, Settling};
+    use super::{Archive, DecoderSession, FileHeader, Settling};
     use crate::error::Result;
+    use crate::extraction_links::LinkMode;
     use crate::output_limit::OutputBudget;
     use std::convert::Infallible;
     use std::marker::PhantomData;
@@ -47,7 +48,7 @@ mod write_lane {
             _: &Archive,
             _: &'f FileHeader,
             _: crate::ArchiveReadOptions<'_>,
-            _: Redirections,
+            _: LinkMode,
             _: u64,
             _: &OutputBudget,
             _: &mut DecoderSession<'_>,
@@ -79,6 +80,7 @@ use crate::crc32::{crc32, Crc32};
 use crate::crypto::rar50::Rar50Cipher;
 use crate::crypto::rar50::Rar50Keys;
 use crate::error::{Error, Result};
+use crate::extraction_links::{LinkMode, Links};
 use crate::member_batches::{self, settled, Plan};
 use crate::output_pipeline::{self, PipeError};
 use crate::volume_extract::{LazyChain, VolumeFeed};
@@ -975,31 +977,28 @@ fn write_repeated_chunk_with_optional_crc(
     Ok(())
 }
 
-/// What extraction does with a redirection entry.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Redirections {
-    /// Leaves it out.
-    Skip,
-    /// Reports it to the redirect callback.
-    Emit,
-    /// Leaves it out, but decodes and checks a data area it carries, as
-    /// testing does. Extraction never writes one.
-    Verify,
+/// A redirection with a data area is decoded like a regular member when `links` asks.
+fn redirects(links: LinkMode, file: &FileHeader) -> bool {
+    file.redirection.is_some() && !(links == LinkMode::AsPayload && file.packed_size() > 0)
 }
 
-impl Redirections {
-    pub(crate) fn emit(emit: bool) -> Self {
-        if emit {
-            Self::Emit
-        } else {
-            Self::Skip
+/// Recovers the record behind each link from `files`, as links arrive in archive order.
+fn redirection_records<'f, R>(
+    files: impl Iterator<Item = &'f FileHeader> + 'f,
+    mut redirect: R,
+) -> impl FnMut(&crate::ExtractedEntryMeta, crate::ExtractedLink<'_>) -> Result<()> + 'f
+where
+    R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()> + 'f,
+{
+    let mut files = files.filter(|file| file.redirection.is_some() && !file.is_split_before());
+    move |meta, _| {
+        let file = files
+            .find(|file| file.name == meta.name)
+            .ok_or(Error::InvalidArgument("link has no redirection record"))?;
+        match &file.redirection {
+            Some(redirection) => redirect(&file.metadata(), redirection),
+            None => Ok(()),
         }
-    }
-
-    /// Whether `file` is a redirection handled as such, rather than decoded
-    /// like a regular member.
-    fn redirects(self, file: &FileHeader) -> bool {
-        file.redirection.is_some() && !(self == Self::Verify && file.packed_size() > 0)
     }
 }
 
@@ -1009,39 +1008,25 @@ impl Archive {
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
         options.check_cancelled()?;
-        self.extract_to_impl(
-            options,
-            &mut open,
-            &mut |_, _| Ok(()),
-            Redirections::Skip,
-            None,
-            None,
-            None,
-        )
-        .map(|_| ())
+        self.extract_to_impl(options, &mut open, Links::Skip, None, None, None)
+            .map(|_| ())
     }
 
+    /// A redirection type [`crate::ExtractedLink`] has no form for fails as unsupported.
     pub fn extract_to_with_redirections<F, R>(
         &self,
         options: crate::ArchiveReadOptions<'_>,
         mut open: F,
-        mut redirect: R,
+        redirect: R,
     ) -> Result<()>
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
         R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
     {
         options.check_cancelled()?;
-        self.extract_to_impl(
-            options,
-            &mut open,
-            &mut redirect,
-            Redirections::Emit,
-            None,
-            None,
-            None,
-        )
-        .map(|_| ())
+        let mut link = redirection_records(self.files(), redirect);
+        self.extract_to_impl(options, &mut open, Links::Emit(&mut link), None, None, None)
+            .map(|_| ())
     }
 
     pub(crate) fn extract_controlled(
@@ -1053,8 +1038,7 @@ impl Archive {
         self.extract_to_impl(
             options,
             &mut |_| unreachable!("controlled selection supplies writer"),
-            &mut |_, _| Ok(()),
-            Redirections::Skip,
+            Links::Skip,
             Some(selector),
             on_error,
             None,
@@ -1066,8 +1050,7 @@ impl Archive {
         &self,
         options: crate::ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        redirect: &mut dyn FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-        redirections: Redirections,
+        mut links: Links<'_>,
         mut selector: Option<&mut crate::extraction_control::Selector<'_>>,
         mut on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
         settling: Option<&Settling<'_>>,
@@ -1123,7 +1106,7 @@ impl Archive {
                         self,
                         file,
                         options,
-                        redirections,
+                        links.mode(),
                         buffered_decode_limit,
                         &budget,
                         &mut session,
@@ -1159,7 +1142,7 @@ impl Archive {
                         if let Some(redirection) = file
                             .redirection
                             .as_ref()
-                            .filter(|_| redirections.redirects(file))
+                            .filter(|_| redirects(links.mode(), file))
                         {
                             if selected_writer.is_some() {
                                 return Err(file.entry_error(
@@ -1171,12 +1154,7 @@ impl Archive {
                                     },
                                 ));
                             }
-                            if redirections == Redirections::Emit {
-                                options.check_cancelled()?;
-                                redirect(&file.metadata(), redirection)?;
-                                options.check_cancelled()?;
-                            }
-                            return Ok(());
+                            return links.emit_rar50(file, redirection, &options);
                         }
                         self.stream_member(file, options, &mut budget, &mut session, |meta| {
                             match selected_writer {
@@ -1249,16 +1227,13 @@ impl Archive {
         buffered_decode_limit: u64,
         allowance: &Allowance,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        redirect: Option<&mut Redirect<'_>>,
+        mut links: Links<'_>,
     ) -> Result<()> {
         options.check_cancelled()?;
         file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
         if let Some(redirection) = &file.redirection {
             // As sequential extraction does, before any split check.
-            return match redirect {
-                Some(redirect) => publish_redirection(file, redirection, redirect, &options),
-                None => Ok(()),
-            };
+            return links.emit_rar50(file, redirection, &options);
         }
         let mut budget = crate::output_limit::OutputBudget::new(options);
         let mut session =
@@ -1279,22 +1254,10 @@ impl Archive {
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
-        self.parallel_to_impl(options, &mut open, None, false, None)
+        self.parallel_to_impl(options, &mut open, Links::Skip, false, None)
     }
 
-    /// As [`Self::extract_to_parallel_buffered`], and reports each redirection
-    /// to `redirect` in archive order, as [`Self::extract_to_with_redirections`]
-    /// does.
-    pub(crate) fn extract_parallel_with_redirections(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        redirect: &mut dyn FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-    ) -> Result<()> {
-        self.parallel_to_impl(options, open, Some(redirect), false, None)
-    }
-
-    /// As [`Self::extract_parallel_with_redirections`], and tells `settled`
+    /// As [`Self::parallel_to_impl`] with links emitted, and tells `settled`
     /// about every member `open` was called for, in archive order: `true` once
     /// its output is written and verified and its writer dropped, `false` when
     /// the open or the member failed, before the member error handler hears of
@@ -1307,14 +1270,14 @@ impl Archive {
         &self,
         options: crate::ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write + Send>>,
-        redirect: &mut dyn FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
+        link: &mut crate::output_links::MakeLink<'_>,
         settled: &mut dyn FnMut(&ExtractedEntryMeta, bool) -> Result<()>,
     ) -> Result<()> {
         let settling = Settling::new(open, settled);
         self.parallel_to_impl(
             options,
             &mut |meta| settling.open_tracked(meta),
-            Some(redirect),
+            Links::Emit(link),
             false,
             Some(&settling),
         )
@@ -1331,40 +1294,24 @@ impl Archive {
                 tested(meta)?;
                 Ok(Box::new(std::io::sink()) as Box<dyn Write>)
             },
-            None,
+            Links::AsPayload,
             true,
             None,
         )
     }
 
-    fn parallel_to_impl(
+    pub(crate) fn parallel_to_impl(
         &self,
         options: crate::ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        mut redirect: Option<&mut Redirect<'_>>,
+        links: Links<'_>,
         verification: bool,
         settling: Option<&Settling<'_>>,
     ) -> Result<()> {
         options.check_cancelled()?;
         if member_batches::decodes_in_one_session(self, &options) {
-            let redirections = match &redirect {
-                Some(_) => Redirections::Emit,
-                None if verification => Redirections::Verify,
-                None => Redirections::Skip,
-            };
             return self
-                .extract_to_impl(
-                    options,
-                    open,
-                    &mut |meta, redirection| match redirect.as_deref_mut() {
-                        Some(redirect) => redirect(meta, redirection),
-                        None => Ok(()),
-                    },
-                    redirections,
-                    None,
-                    None,
-                    settling,
-                )
+                .extract_to_impl(options, open, links, None, None, settling)
                 .map(|_| ());
         }
         member_batches::extract_parallel(
@@ -1372,27 +1319,16 @@ impl Archive {
             self.files(),
             options,
             open,
-            redirect,
+            links,
             verification,
             settling,
         )
     }
 }
 
-/// Verification checks a redirection's data; extraction skips it.
-fn run_redirections(run: &member_batches::Run<'_>) -> Redirections {
-    if run.verification {
-        Redirections::Verify
-    } else {
-        Redirections::Skip
-    }
-}
-
 impl member_batches::Family for Archive {
     type File = FileHeader;
     type Meta = ExtractedEntryMeta;
-    type Links<'l> = Redirect<'l>;
-
     // Solid chains and the shared scratch need one session in archive order.
     fn needs_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool {
         options.rar50_scratch.is_some()
@@ -1412,7 +1348,7 @@ impl member_batches::Family for Archive {
             // Fails inline, as sequential extraction does.
             Plan::Inline
         } else if file.is_directory()
-            || run_redirections(run).redirects(file)
+            || redirects(run.links, file)
             || ((run.verification || run.on_workers)
                 && (file.is_stored() || file.should_stream_decode(buffered_decode_limit)))
         {
@@ -1427,7 +1363,7 @@ impl member_batches::Family for Archive {
     }
 
     fn hint(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> u64 {
-        if file.is_directory() || run_redirections(run).redirects(file) {
+        if file.is_directory() || redirects(run.links, file) {
             0
         } else if file.is_stored() {
             // Verified as it is read; otherwise buffered whole.
@@ -1455,15 +1391,13 @@ impl member_batches::Family for Archive {
         file: &FileHeader,
         run: &member_batches::Run<'_>,
         _: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        links: Option<&mut Redirect<'_>>,
+        mut links: Links<'_>,
     ) -> Result<()> {
         run.options.check_cancelled()?;
         self.check(file, &file.metadata(), run)?;
-        match (&file.redirection, links) {
-            (Some(redirection), Some(redirect)) => {
-                publish_redirection(file, redirection, redirect, &run.options)
-            }
-            _ => Ok(()),
+        match &file.redirection {
+            Some(redirection) => links.emit_rar50(file, redirection, &run.options),
+            None => Ok(()),
         }
     }
 
@@ -1514,6 +1448,7 @@ impl member_batches::Family for Archive {
             file,
             run.capacity,
             run.options,
+            run.links,
             run.verification,
             allowance,
         )
@@ -1525,15 +1460,15 @@ impl member_batches::Family for Archive {
         decoded: ParallelExtractedEntry,
         run: &member_batches::Run<'_>,
         open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        links: Option<&mut Redirect<'_>>,
+        mut links: Links<'_>,
     ) -> Result<()> {
         let redirection = file
             .redirection
             .as_ref()
-            .filter(|_| run_redirections(run).redirects(file));
-        match (redirection, links) {
-            (Some(redirection), Some(redirect)) => {
-                publish_redirection(file, redirection, redirect, &run.options)
+            .filter(|_| redirects(run.links, file));
+        match (redirection, run.links) {
+            (Some(redirection), LinkMode::Emit) => {
+                links.emit_rar50(file, redirection, &run.options)
             }
             _ => member_batches::publish(
                 decoded,
@@ -1550,7 +1485,7 @@ impl member_batches::Family for Archive {
         file: &FileHeader,
         run: &member_batches::Run<'_>,
         open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        links: Option<&mut Redirect<'_>>,
+        links: Links<'_>,
     ) -> Result<()> {
         self.extract_inline(file, run.options, run.capacity, &run.allowance, open, links)
     }
@@ -1622,21 +1557,6 @@ fn finish_solid_member<'a>(
     Ok(())
 }
 
-type Redirect<'a> = dyn FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()> + 'a;
-
-/// Reports a redirection between the cancellation checks sequential
-/// extraction makes around it.
-fn publish_redirection(
-    file: &FileHeader,
-    redirection: &FileRedirection,
-    redirect: &mut Redirect<'_>,
-    options: &crate::ArchiveReadOptions<'_>,
-) -> Result<()> {
-    options.check_cancelled()?;
-    redirect(&file.metadata(), redirection)?;
-    options.check_cancelled()
-}
-
 type ParallelExtractedEntry = member_batches::Decoded<ExtractedEntryMeta>;
 
 fn decode_parallel_entry(
@@ -1644,6 +1564,7 @@ fn decode_parallel_entry(
     file: &FileHeader,
     buffered_decode_limit: u64,
     options: crate::ArchiveReadOptions<'_>,
+    links: LinkMode,
     verification: bool,
     allowance: &Allowance,
 ) -> Result<ParallelExtractedEntry> {
@@ -1651,12 +1572,7 @@ fn decode_parallel_entry(
     let mut budget = crate::output_limit::OutputBudget::new(options);
     file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
     file.check_output_limit(&budget)?;
-    let redirections = if verification {
-        Redirections::Verify
-    } else {
-        Redirections::Skip
-    };
-    if redirections.redirects(file) {
+    if redirects(links, file) {
         // Redirections are not extracted here, as in sequential extraction.
         return Ok(ParallelExtractedEntry::Nothing);
     }
@@ -1981,80 +1897,43 @@ where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 {
     options.check_cancelled()?;
-    extract_volumes_to_impl(
-        volumes,
-        options,
-        &mut open,
-        &mut |_, _| Ok(()),
-        Redirections::Skip,
-    )
+    extract_volumes(volumes, options, &mut open, Links::Skip)
 }
 
-pub(crate) fn test_volumes_to(
-    volumes: &[Archive],
-    options: crate::ArchiveReadOptions<'_>,
-    tested: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<()>,
-) -> Result<()> {
-    options.check_cancelled()?;
-    extract_volumes_to_impl(
-        volumes,
-        options,
-        &mut |meta| {
-            tested(meta)?;
-            Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-        },
-        &mut |_, _| Ok(()),
-        Redirections::Verify,
-    )
-}
-
+/// Reports each redirection as [`Archive::extract_to_with_redirections`] does.
 pub fn extract_volumes_to_with_redirections<F, R>(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
     mut open: F,
-    mut redirect: R,
+    redirect: R,
 ) -> Result<()>
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
 {
     options.check_cancelled()?;
-    extract_volumes_to_impl(
-        volumes,
-        options,
-        &mut open,
-        &mut redirect,
-        Redirections::Emit,
-    )
+    let mut link = redirection_records(volumes.iter().flat_map(Archive::files), redirect);
+    extract_volumes(volumes, options, &mut open, Links::Emit(&mut link))
 }
 
-fn extract_volumes_to_impl(
+pub(crate) fn extract_volumes(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    redirect: &mut dyn FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-    redirections: Redirections,
+    links: Links<'_>,
 ) -> Result<()> {
     let mut volumes = volumes.iter().cloned().map(Ok);
     let mut feed = VolumeFeed::complete(&mut volumes, options);
-    extract_from_feed(&mut feed, options, open, redirect, redirections)
+    extract_from_feed(&mut feed, options, open, links)
 }
 
 pub(crate) fn extract_from_feed(
     feed: &mut VolumeFeed<'_, '_, Archive>,
     options: crate::ArchiveReadOptions<'_>,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    redirect: &mut dyn FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-    redirections: Redirections,
+    links: Links<'_>,
 ) -> Result<()> {
-    volumes::extract(
-        feed,
-        options,
-        open,
-        redirect,
-        redirections,
-        &options.reader_allowance(),
-    )
+    volumes::extract(feed, options, open, links, &options.reader_allowance())
 }
 
 fn validate_split_fragment(file: &FileHeader, password: Option<&[u8]>) -> Result<()> {
@@ -4288,6 +4167,31 @@ mod tests {
         assert_eq!(seen, vec![(b"link".to_vec(), b"target".to_vec())]);
     }
 
+    #[test]
+    fn reading_volume_members_counts_a_redirection_that_carries_data() {
+        let stored = |name: &[u8], data: &[u8], at: usize| {
+            let mut file = plain_file(name, data, None);
+            file.block.data_range = at..at + data.len();
+            file.block.data_size = Some(data.len() as u64);
+            file.data_crc32 = Some(crc32(data));
+            file
+        };
+        let mut link = stored(b"link", b"x", 0);
+        link.redirection = Some(super::super::FileRedirection {
+            redirection_type: 1,
+            flags: 0,
+            target_name: b"target".to_vec(),
+        });
+        let volumes = vec![crate::Archive::Rar50Plus(archive_with_blocks(
+            vec![Block::File(link), Block::File(stored(b"b.txt", b"bee", 1))],
+            b"xbee".to_vec(),
+        ))];
+
+        let read = crate::read_volume_members_at(&volumes, &[1], None).unwrap();
+
+        assert_eq!(read, vec![Some(b"bee".to_vec())]);
+    }
+
     fn stored_split_result(payload: &[u8], last: impl FnOnce(&mut FileHeader)) -> Result<()> {
         let mut first = split_fragment_file(b"a.txt", HFL_SPLIT_AFTER);
         first.block.data_range = 0..payload.len();
@@ -4566,6 +4470,7 @@ mod key_cache_tests {
                             file,
                             BUFFERED_DECODE_LIMIT,
                             crate::ArchiveReadOptions::with_password(b"password"),
+                            LinkMode::Skip,
                             false,
                             &Allowance::default(),
                         )

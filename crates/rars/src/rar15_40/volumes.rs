@@ -1,6 +1,6 @@
 use super::*;
 use crate::extraction_control::{finish_member, finish_split_member, Resume};
-use crate::extraction_links::{decode_legacy_output, legacy_meta_is_link};
+use crate::extraction_links::{decode_legacy_output, legacy_meta_is_link, LinkMode};
 use crate::output_limit::OutputBudget;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::volume_extract::{
@@ -12,7 +12,7 @@ pub(super) fn extract(
     feed: &mut VolumeFeed<'_, '_, Archive>,
     options: crate::ArchiveReadOptions<'_>,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    mut links: Option<&mut LegacyLink<'_>>,
+    mut links: Links<'_>,
     allowance: &Allowance,
 ) -> Result<()> {
     options.check_cancelled()?;
@@ -95,7 +95,7 @@ pub(super) fn extract(
             let result = (|| {
                 budget.check(file.unp_size, &file.name)?;
                 options.check_cancelled()?;
-                check_legacy_size(&meta, file.unp_size, links.is_some())?;
+                check_legacy_size(&meta, file.unp_size, links.mode())?;
                 let control = budget.control.clone();
                 legacy_output(
                     &meta,
@@ -188,7 +188,7 @@ fn extract_split(
     session: &mut DecoderSession<'_>,
     budget: &mut OutputBudget,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    links: &mut Option<&mut LegacyLink<'_>>,
+    links: &mut Links<'_>,
 ) -> std::result::Result<Archive, SplitFailure<Archive>> {
     validate_split_fragment(first, session.password)?;
     let allowance = session.allowance.clone();
@@ -231,7 +231,7 @@ fn extract_split_walk(
     session: &mut DecoderSession<'_>,
     budget: &mut OutputBudget,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    links: &mut Option<&mut LegacyLink<'_>>,
+    links: &mut Links<'_>,
 ) -> Result<Option<Box<dyn Write>>> {
     let password = session.password;
     let allowance = session.allowance.clone();
@@ -246,7 +246,11 @@ fn extract_split_walk(
     };
     // Parts written before the size was known record it only in the last header.
     let lazy = first.known_unp_size().is_none()
-        && decodes_unsized(first, budget, links.is_some() && legacy_meta_is_link(&meta));
+        && decodes_unsized(
+            first,
+            budget,
+            links.mode() == LinkMode::Emit && legacy_meta_is_link(&meta),
+        );
     let sized;
     let first = if lazy {
         // Its volumes are fetched as the decoder reaches them, and its size
@@ -270,7 +274,7 @@ fn extract_split_walk(
         first
     };
     budget.check(first.unp_size, &first.name)?;
-    check_legacy_size(&meta, first.unp_size, links.is_some())?;
+    check_legacy_size(&meta, first.unp_size, links.mode())?;
     let first_reader = volume
         .source
         .owned_range_reader(first.packed_range.clone())?;
