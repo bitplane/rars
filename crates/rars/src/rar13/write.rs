@@ -392,15 +392,7 @@ fn write_archive_to(
             crate::write_stream::member_error(error, member.name, "reading source")
         })? as u64);
     }
-    // Without a solid chain the writer tries each fallback setting in turn, so
-    // its progress total counts every byte once per attempt.
-    let attempts =
-        if !coding.compresses() || options.features.solid || options.compression_level == Some(0) {
-            1
-        } else {
-            rar15_encode_fallback_options(encode_options).len() as u64
-        };
-    let total_work = total_bytes.saturating_mul(attempts);
+    let total_work = total_bytes;
     let reporting = &control as &dyn WriteProgress;
     report_compression_operation(reporting, true, total_work, members.len());
     let work = WorkTracker::new(
@@ -662,7 +654,7 @@ fn encode_member<'a>(
 
     let solid = solid_encoder.is_some();
     let mut last = 0usize;
-    let mut advance = |position: usize| advance_rar15_attempt(&mut last, work, position);
+    let mut advance = |position: usize| advance_rar15_position(&mut last, work, position);
     // Every arm that ends up stored hands the payload back below, so none of
     // them builds a copy of the member to be thrown away. At level zero and
     // where the encoder gave nothing back, that copy was the whole member.
@@ -735,9 +727,9 @@ fn samples_say_store(
     })
 }
 
-/// [`encode_member`] for a member packed into a spool: the same attempts,
-/// verification and stored fallback, reading the member from its source each
-/// time instead of holding it.
+/// [`encode_member`] for a member packed into a spool: the same verification
+/// and stored fallback, reading the member from its source again to check it
+/// instead of holding it.
 fn encode_spooled_member<'a>(
     member: &Member<'a>,
     source: &'a EntrySource,
@@ -748,7 +740,7 @@ fn encode_spooled_member<'a>(
     work: &WorkTracker<'_>,
 ) -> Result<EncodedMember<'a>> {
     let mut last = 0usize;
-    let mut advance = |position: usize| advance_rar15_attempt(&mut last, work, position);
+    let mut advance = |position: usize| advance_rar15_position(&mut last, work, position);
     // A solid member is not verified or stored, as in memory.
     if let Some(encoder) = solid_encoder {
         let mut checksum = Rar13Checksum::new();
@@ -770,46 +762,41 @@ fn encode_spooled_member<'a>(
             held: None,
         });
     }
-    // The first attempt reads the member for its checksum too.
-    let mut file_crc = None;
-    for candidate in rar15_encode_fallback_options(encode_options) {
-        let mut sum = Rar13Checksum::new();
-        let mut spool = spool_attempt(
-            member,
+    let mut checksum = Rar13Checksum::new();
+    let mut spool = spool_attempt(
+        member,
+        unpacked_size,
+        resources,
+        work,
+        Some(&mut checksum),
+        &mut |input, out| {
+            Unpack15Encoder::with_options(encode_options).encode_member_streamed(
+                input,
+                unpacked_size,
+                &mut advance,
+                out,
+            )
+        },
+    )?;
+    let file_crc = Some(checksum.finish());
+    work.check()?;
+    // Stored when packing did not help, as `select_verified_payload` does.
+    if spool.len() < unpacked_size as u64
+        && spooled_payload_matches(&mut spool, member, unpacked_size)?
+    {
+        return Ok(EncodedMember {
+            payload: Payload::Spooled(spool),
+            method: METHOD_BEST,
             unpacked_size,
-            resources,
-            work,
-            file_crc.is_none().then_some(&mut sum),
-            &mut |input, out| {
-                Unpack15Encoder::with_options(candidate).encode_member_streamed(
-                    input,
-                    unpacked_size,
-                    &mut advance,
-                    out,
-                )
-            },
-        )?;
-        let crc = *file_crc.get_or_insert_with(|| sum.finish());
-        work.check()?;
-        if spooled_payload_matches(&mut spool, member, unpacked_size)? {
-            // Stored when packing did not help, as `select_verified_payload` does.
-            if spool.len() < unpacked_size as u64 {
-                return Ok(EncodedMember {
-                    payload: Payload::Spooled(spool),
-                    method: METHOD_BEST,
-                    unpacked_size,
-                    file_crc: Some(crc),
-                    held: None,
-                });
-            }
-            break;
-        }
+            file_crc,
+            held: None,
+        });
     }
     Ok(EncodedMember {
         payload: Payload::Shared(MemberPayload::Copied(source)),
         method: METHOD_STORE,
         unpacked_size,
-        file_crc: Some(file_crc.expect("every attempt list has a first attempt")),
+        file_crc,
         held: None,
     })
 }
@@ -1096,7 +1083,7 @@ fn write_in_place(
     let mut last = 0usize;
     let coded = {
         let mut sink = payload_writer(output, member_cipher(member)?);
-        let mut advance = |position: usize| advance_rar15_attempt(&mut last, work, position);
+        let mut advance = |position: usize| advance_rar15_position(&mut last, work, position);
         let mut encoder = solid_encoder;
         let mut independent = Unpack15Encoder::with_options(encode_options);
         code_from_source(
@@ -1417,15 +1404,12 @@ fn split_member(
 
     let compresses = coding.compresses();
     let encode_options = rar15_encode_options_for_level(options.compression_level);
-    let (operation, total_work) = if compresses {
-        (
-            WriteOperation::Compression,
-            (unpacked_size as u64)
-                .saturating_mul(rar15_encode_fallback_options(encode_options).len() as u64),
-        )
+    let operation = if compresses {
+        WriteOperation::Compression
     } else {
-        (WriteOperation::Emission, unpacked_size as u64)
+        WriteOperation::Emission
     };
+    let total_work = unpacked_size as u64;
     report_volume_operation(reporting, operation, true, total_work);
     let work = WorkTracker::new(Some(ProgressReporter(reporting)), operation, total_work);
     report_volume_entry(reporting, operation, true, member, unpacked_size);
@@ -1538,7 +1522,7 @@ fn pack_volume_member(
         .load_exact_with_progress(unpacked_size as u64, work.reporter())?;
     let file_crc = file_checksum(&data);
     let mut last = 0usize;
-    let mut advance = |position: usize| advance_rar15_attempt(&mut last, work, position);
+    let mut advance = |position: usize| advance_rar15_position(&mut last, work, position);
     let packed = encode_verified_rar15_payload_with_progress(&data, encode_options, &mut advance)?;
     let packed = match packed {
         Some(packed)
@@ -1878,12 +1862,9 @@ fn rar15_encode_options_for_level(level: Option<u8>) -> Rar15EncodeOptions {
     }
 }
 
-/// The encoder reports positions within each attempt, restarting at zero for
-/// a verification fallback. Account only the new bytes in that attempt.
-fn advance_rar15_attempt(last: &mut usize, work: &WorkTracker<'_>, position: usize) -> bool {
-    if position < *last {
-        *last = 0;
-    }
+/// The encoder reports how far into the member it is; account only the bytes
+/// since its last report.
+fn advance_rar15_position(last: &mut usize, work: &WorkTracker<'_>, position: usize) -> bool {
     let delta = position.saturating_sub(*last);
     *last = position;
     work.advance(delta as u64)
@@ -1931,32 +1912,11 @@ fn encode_verified_rar15_payload_using(
         &mut dyn FnMut(usize) -> bool,
     ) -> crate::codec::Result<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>> {
-    for candidate_options in rar15_encode_fallback_options(options) {
-        let packed = match encode(data, candidate_options, progress) {
-            Err(crate::codec::Error::Cancelled) => return Err(Error::Cancelled),
-            result => result?,
-        };
-        if unpack15_payload_matches(&packed, data)? {
-            return Ok(Some(packed));
-        }
-    }
-    Ok(None)
-}
-
-fn rar15_encode_fallback_options(options: Rar15EncodeOptions) -> Vec<Rar15EncodeOptions> {
-    let mut candidates = vec![options];
-    let distance_limited = options.with_max_long_match_distance(24 * 1024);
-    if distance_limited != options {
-        candidates.push(distance_limited);
-    }
-    let conservative = options
-        .with_lazy_matching(false)
-        .with_stmode_literal_runs(false)
-        .with_max_long_match_distance(8 * 1024);
-    if !candidates.contains(&conservative) {
-        candidates.push(conservative);
-    }
-    candidates
+    let packed = match encode(data, options, progress) {
+        Err(crate::codec::Error::Cancelled) => return Err(Error::Cancelled),
+        result => result?,
+    };
+    Ok(unpack15_payload_matches(&packed, data)?.then_some(packed))
 }
 
 /// Decodes `packed` and checks it against `data` as it comes out, so the check
@@ -4820,74 +4780,6 @@ mod tests {
     }
 
     #[test]
-    fn verified_encoder_retries_corrupt_payload_then_accepts_valid_fallback() {
-        let data = b"legacy archive payload legacy archive payload";
-        let valid = unpack15_encode(data).unwrap();
-        let options = Rar15EncodeOptions::new();
-        let mut attempts = 0;
-        let packed =
-            encode_verified_rar15_payload_using(data, options, &mut |_| true, |_, _, _| {
-                attempts += 1;
-                Ok(if attempts == 1 {
-                    Vec::new()
-                } else {
-                    valid.clone()
-                })
-            })
-            .unwrap();
-        assert_eq!(packed, Some(valid));
-        assert_eq!(attempts, 2);
-    }
-
-    #[test]
-    fn verified_encoder_progress_counts_each_retry_once() {
-        let data = b"legacy fallback progress payload";
-        let valid = unpack15_encode(data).unwrap();
-        let completed = std::sync::Mutex::new(Vec::new());
-        let reporter = |event: WriteProgressEvent<'_>| {
-            if let WriteProgressEvent::Advanced {
-                completed_bytes, ..
-            } = event
-            {
-                completed.lock().unwrap().push(completed_bytes);
-            }
-        };
-        let work = WorkTracker::new(
-            Some(ProgressReporter(&reporter)),
-            WriteOperation::Compression,
-            (data.len() * 3) as u64,
-        );
-        let mut last = 0;
-        let mut progress = |position| advance_rar15_attempt(&mut last, &work, position);
-        let mut attempts = 0;
-        let packed = encode_verified_rar15_payload_using(
-            data,
-            Rar15EncodeOptions::new(),
-            &mut progress,
-            |input, _, report| {
-                attempts += 1;
-                assert!(report(0));
-                assert!(report(input.len() / 2));
-                assert!(report(input.len()));
-                Ok(if attempts == 1 {
-                    Vec::new()
-                } else {
-                    valid.clone()
-                })
-            },
-        )
-        .unwrap();
-        assert_eq!(packed, Some(valid));
-        assert_eq!(attempts, 2);
-        let half = (data.len() / 2) as u64;
-        let full = data.len() as u64;
-        assert_eq!(
-            *completed.lock().unwrap(),
-            [0, half, full, full, full + half, full * 2]
-        );
-    }
-
-    #[test]
     fn verified_payload_selection_preserves_storage_and_solid_history() {
         let data = b"original payload";
         let (payload, method) =
@@ -4914,7 +4806,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_encoder_stores_when_every_candidate_fails_verification() {
+    fn verified_encoder_stores_a_payload_that_fails_verification() {
         let data = b"legacy archive payload";
         let mut attempts = 0;
         let packed = encode_verified_rar15_payload_using(
@@ -4932,32 +4824,19 @@ mod tests {
             select_verified_payload(std::borrow::Cow::Borrowed(data), packed, false);
         assert_eq!(payload, data);
         assert_eq!(method, METHOD_STORE);
-        assert_eq!(
-            attempts,
-            rar15_encode_fallback_options(Rar15EncodeOptions::new()).len()
-        );
+        assert_eq!(attempts, 1);
     }
 
     #[test]
-    fn verified_encoder_propagates_cancellation_during_fallback() {
-        let data = b"legacy archive payload";
-        let mut attempts = 0;
+    fn verified_encoder_propagates_cancellation() {
         let error = encode_verified_rar15_payload_using(
-            data,
+            b"legacy archive payload",
             Rar15EncodeOptions::new(),
             &mut |_| true,
-            |_, _, _| {
-                attempts += 1;
-                if attempts == 1 {
-                    Ok(Vec::new())
-                } else {
-                    Err(crate::codec::Error::Cancelled)
-                }
-            },
+            |_, _, _| Err(crate::codec::Error::Cancelled),
         )
         .unwrap_err();
         assert_eq!(error, Error::Cancelled);
-        assert_eq!(attempts, 2);
     }
 
     #[test]
