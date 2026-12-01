@@ -355,12 +355,8 @@ fn block_workspace(options: EncodeOptions, fixed_table: bool, len: u64, span: us
         let near = window.min(LONGER_FRESH_OFFSET);
         let tree = match_finder::TreeMatchFinder::bytes_for_window(window);
         let chain = Rar20MatchFinder::bytes_for_reach(near, near) as usize;
-        // Each position can keep one chain match alongside the tree's runs.
         // The list lives through collection, parsing and bit emission.
-        let runs = 1 + options
-            .max_match_candidates
-            .min(match_finder::TREE_MAX_RUNS);
-        let lists = span + (span * runs).max(4).next_power_of_two() * size_of::<FoundMatch>();
+        let lists = span + span * runs_per_position(options) * size_of::<FoundMatch>();
         let steps = (span + 1) * size_of::<EncodeToken>();
         let shortest_path = steps + pairs + size_of::<EdgePrices>() + packed;
         let writing = steps.max(tokens) + 3 * packed;
@@ -1052,6 +1048,13 @@ struct MatchLists {
     runs: Vec<FoundMatch>,
 }
 
+/// Most runs a position keeps: one chain match alongside the tree's runs.
+fn runs_per_position(options: EncodeOptions) -> usize {
+    1 + options
+        .max_match_candidates
+        .min(match_finder::TREE_MAX_RUNS)
+}
+
 /// A length and an offset in four bytes, since there is one per match found.
 #[derive(Debug, Clone, Copy)]
 struct FoundMatch(u32);
@@ -1100,7 +1103,9 @@ fn collect_match_lists(
     let candidates = options.max_match_candidates;
     let mut lists = MatchLists {
         counts: Vec::with_capacity(end - start),
-        runs: Vec::new(),
+        // Reserved whole: growing by doubling would hold the old list and its
+        // copy at once, half again the list's size.
+        runs: Vec::with_capacity((end - start) * runs_per_position(options)),
     };
     for pos in 0..end {
         let max_offset = pos.min(options.max_match_distance);
