@@ -35,7 +35,8 @@
 //! level's fitted dictionary, are `#[ignore]`d and run by hand.
 //!
 //! Resident memory (what the allocator keeps after a free, glibc's arenas)
-//! is not counted here. A PPMd model's pool is an anonymous mapping of its own
+//! is not counted by the allocator; on Linux, `resident` measures it a cell
+//! at a time, by hand. A PPMd model's pool is an anonymous mapping of its own
 //! on Unix and Windows rather than a heap allocation, and commits its pages as
 //! the model reaches them. It is counted at its mapped size, the most it can
 //! commit, since the inputs here reach only part of it and a charge has to
@@ -791,4 +792,182 @@ fn charges_cover_what_writers_allocate_at_a_one_mib_dictionary() {
 #[ignore = "hours in a release build; run by hand"]
 fn charges_cover_what_writers_allocate_at_fitted_dictionaries() {
     check(Tier::Fitted, all_cases(Tier::Fitted));
+}
+
+/// Resident memory against the charge, which the counter above can't see:
+/// allocator slack and fragmentation, pages a free hands back late, and
+/// whatever bypasses the global allocator. `ru_maxrss` can't be reset, and
+/// the heap one case frees stays resident for the next, so each cell runs in
+/// a process of its own: the test binary again, running [`rss_cell_child`]
+/// with [`RSS_CELL`] naming the cell.
+#[cfg(target_os = "linux")]
+mod resident {
+    use super::*;
+
+    /// The cell a child process measures, an index into [`rss_cells`].
+    const RSS_CELL: &str = "RARS_CHARGE_RSS_CELL";
+    const REPORT: &str = "RSS_CELL";
+
+    /// What a cell may hold resident past its charge for things no charge
+    /// covers: worker stacks, and allocator bookkeeping. Pages of the test
+    /// binary's code are file-backed and left out by measuring them apart.
+    const ALLOWANCE: u64 = 8 * MIB;
+
+    fn rss_cells() -> Vec<(Case, Tier)> {
+        let cell = |writer, path, level, threads, input, tier| {
+            (
+                Case {
+                    writer,
+                    path,
+                    level,
+                    threads,
+                    input,
+                },
+                tier,
+            )
+        };
+        use Input::{Binary, Text, ThreeSymbol, TwoSymbol};
+        use Path::{Blocks, FiltersAuto, Ppmd, Solid, Streamed, Whole};
+        use Tier::{Fitted, Small};
+        use Writer::{Rar13, Rar15, Rar20, Rar4, Rar5, Rar7};
+        vec![
+            cell(Rar13, Whole, 1, 1, TwoSymbol, Small),
+            cell(Rar13, Whole, 5, 4, Text, Small),
+            cell(Rar15, Whole, 5, 1, TwoSymbol, Small),
+            cell(Rar15, Whole, 5, 4, Text, Small),
+            cell(Rar20, Whole, 5, 1, TwoSymbol, Small),
+            cell(Rar20, Whole, 5, 4, TwoSymbol, Fitted),
+            cell(Rar20, Solid, 1, 4, Text, Fitted),
+            cell(Rar4, Whole, 3, 1, TwoSymbol, Small),
+            cell(Rar4, FiltersAuto, 3, 4, Binary, Fitted),
+            cell(Rar4, Ppmd, 5, 4, Text, Small),
+            cell(Rar4, Solid, 1, 4, TwoSymbol, Fitted),
+            cell(Rar4, Streamed, 1, 4, Binary, Small),
+            cell(Rar5, Blocks, 3, 1, TwoSymbol, Small),
+            cell(Rar5, Blocks, 3, 4, TwoSymbol, Small),
+            cell(Rar5, FiltersAuto, 5, 1, ThreeSymbol, Fitted),
+            cell(Rar5, Blocks, 4, 4, Text, Fitted),
+            cell(Rar5, Solid, 2, 4, TwoSymbol, Small),
+            cell(Rar7, Blocks, 5, 4, TwoSymbol, Fitted),
+        ]
+    }
+
+    /// A `/proc/self/status` field, in bytes.
+    fn status(field: &str) -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+            .and_then(|value| value.trim().strip_suffix("kB"))
+            .map(|kib| kib.trim().parse::<u64>().unwrap() * KIB)
+            .unwrap_or_else(|| panic!("no {field} in /proc/self/status"))
+    }
+
+    /// One cell's numbers, as the child prints them.
+    struct Resident {
+        charged: u64,
+        counted: u64,
+        /// The high-water mark of resident memory during the write, above
+        /// what was resident when it began.
+        rss: u64,
+        /// How much of that is the binary's own code, paged in as the write
+        /// first runs it.
+        code: u64,
+    }
+
+    #[test]
+    fn rss_cell_child() {
+        let Ok(index) = std::env::var(RSS_CELL) else {
+            return;
+        };
+        let (case, tier) = rss_cells()[index.parse::<usize>().unwrap()];
+        let members = members(&case, tier);
+        let dictionary = case.writer.dictionary(tier, case.level);
+        let ((charged, rss, code), counted) = measure(case.threads, || {
+            // Writing 5 resets VmHWM to what is resident now.
+            std::fs::write("/proc/self/clear_refs", "5").unwrap();
+            let (baseline, code_before) = (status("VmRSS"), status("RssFile"));
+            let resources = WriterResources::default().with_memory_limit(LARGE_BUDGET);
+            write(&case, dictionary, &members, &resources);
+            (
+                resources.workspace_peak(),
+                status("VmHWM").saturating_sub(baseline),
+                status("RssFile").saturating_sub(code_before),
+            )
+        });
+        println!("{REPORT} {charged} {counted} {rss} {code}");
+    }
+
+    fn run_cell(index: usize) -> Resident {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "resident::rss_cell_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RSS_CELL, index.to_string())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let numbers: Vec<u64> = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(REPORT))
+            .unwrap_or_else(|| {
+                panic!(
+                    "cell {index} reported nothing:\n{stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })
+            .split_whitespace()
+            .map(|number| number.parse().unwrap())
+            .collect();
+        let [charged, counted, rss, code] = numbers[..] else {
+            panic!("cell {index} reported {numbers:?}");
+        };
+        Resident {
+            charged,
+            counted,
+            rss,
+            code,
+        }
+    }
+
+    /// Each cell's resident high-water mark, less the code it paged in, is
+    /// within its charge and [`ALLOWANCE`]. A cell that goes over reports how
+    /// far, and how much of its resident memory the counted heap doesn't
+    /// account for.
+    #[test]
+    #[ignore = "minutes in a release build, one process per cell; run by hand"]
+    fn resident_memory_stays_within_the_charge() {
+        let mut problems = Vec::new();
+        for (index, (case, tier)) in rss_cells().into_iter().enumerate() {
+            let cell = run_cell(index);
+            let anonymous = cell.rss.saturating_sub(cell.code);
+            let unseen = anonymous as i64 - cell.counted as i64;
+            eprintln!(
+                "{:?} {:?} L{} t{} {:?} {tier:?}: charged {} counted {} resident {} \
+                 (code {}) MiB, {:+.1} MiB resident past the counted heap",
+                case.writer,
+                case.path,
+                case.level,
+                case.threads,
+                case.input,
+                mib(cell.charged),
+                mib(cell.counted),
+                mib(anonymous),
+                mib(cell.code),
+                unseen as f64 / MIB as f64,
+            );
+            if anonymous > cell.charged + ALLOWANCE {
+                problems.push(format!(
+                    "{case:?} {tier:?}: resident {} MiB > charged {} MiB + {} MiB",
+                    mib(anonymous),
+                    mib(cell.charged),
+                    mib(ALLOWANCE)
+                ));
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
 }
