@@ -1338,6 +1338,9 @@ impl member_batches::Family for Archive {
                 .any(|file| file.decoded_compression_info().is_ok_and(|info| info.solid))
     }
 
+    // The write lane hands outputs to other threads even where members open one at a time.
+    const OFF_WORKERS: member_batches::Settles = member_batches::Settles::Lane;
+
     fn capacity(&self, options: &crate::ArchiveReadOptions<'_>) -> u64 {
         rar50_buffered_decode_limit(*options)
     }

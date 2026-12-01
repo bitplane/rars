@@ -543,6 +543,19 @@ pub(crate) trait Family: Sync {
 
     /// What the family alone needs one session in archive order for, as a solid chain does.
     fn needs_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool;
+    /// Where outputs settle when members can't open on the workers.
+    const OFF_WORKERS: Settles = Settles::InOrder;
+    fn settles(&self, options: &crate::ArchiveReadOptions<'_>) -> Settles
+    where
+        Self: Sized,
+    {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
+        if !decodes_in_one_session(self, options) && opens_on_workers(&options.reader_allowance()) {
+            Settles::Workers
+        } else {
+            Self::OFF_WORKERS
+        }
+    }
     /// What decoded results not yet published may hold together.
     fn capacity(&self, options: &crate::ArchiveReadOptions<'_>) -> u64;
     fn plan(&self, file: &Self::File, run: &Run<'_>) -> Plan;
@@ -623,13 +636,15 @@ pub(crate) fn decodes_in_one_session<F: Family>(
     options.max_total_output_bytes.is_some() || options.salvage || family.needs_one_session(options)
 }
 
-/// Whether settled extraction opens members on the decode workers, side by side.
-pub(crate) fn settles_on_workers<F: Family>(
-    family: &F,
-    options: &crate::ArchiveReadOptions<'_>,
-) -> bool {
-    let _cap = crate::parallel::ThreadCap::set(options.threads);
-    !decodes_in_one_session(family, options) && opens_on_workers(&options.reader_allowance())
+/// Where settled extraction writes members' outputs, for [`Family::settles`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settles {
+    /// Opened, written and dropped on the decode workers, side by side.
+    Workers,
+    /// Opened in archive order and handed to RAR 5's write lane to write.
+    Lane,
+    /// Opened, written and settled one at a time on the calling thread.
+    InOrder,
 }
 
 /// Extracts `files`, which decode independently, side by side; with `settling`, outputs open on the workers where they can.
