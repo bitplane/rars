@@ -912,7 +912,8 @@ mod resident {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let numbers: Vec<u64> = stdout
             .lines()
-            .find_map(|line| line.strip_prefix(REPORT))
+            // libtest prints the test's name on the same line, ahead of it.
+            .find_map(|line| Some(line.split_once(REPORT)?.1))
             .unwrap_or_else(|| {
                 panic!(
                     "cell {index} reported nothing:\n{stdout}\n{}",
