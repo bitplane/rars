@@ -249,6 +249,7 @@ fn independent_history_worker_limited_keeps_original_attempts_callbacks_and_erro
                     file,
                     u64::MAX,
                     actual_options,
+                    crate::extraction_links::LinkMode::Skip,
                     false,
                     &actual,
                 ));

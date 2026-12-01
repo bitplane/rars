@@ -8,6 +8,7 @@
 //! inside their own decode.
 
 use crate::codec::workspace::{Buffer, Limited};
+use crate::extraction_links::{LinkMode, Links};
 use crate::read_control::ReadControl;
 use crate::{Error, Result};
 use std::cell::Cell;
@@ -442,7 +443,7 @@ fn write_on_workers<F: Family>(
     members: &[(&F::File, u64)],
     run: &Run<'_>,
     open: &mut OpenOn<'_, F::Meta>,
-    mut links: Option<&mut F::Links<'_>>,
+    mut links: Links<'_>,
     settling: &Settling<'_, F::Meta>,
 ) -> Result<usize> {
     use crate::extraction_control::{finish_independent, holds_for_handler};
@@ -456,7 +457,7 @@ fn write_on_workers<F: Family>(
     let failed = Cell::new(false);
     let mut admit = |file: &F::File| {
         if family.is_link(file, run) {
-            return Ticket::Linked(family.link(file, run, &mut *open, links.as_deref_mut()));
+            return Ticket::Linked(family.link(file, run, &mut *open, links.reborrow()));
         }
         let meta = family.meta(file);
         let checked = options
@@ -528,7 +529,7 @@ pub(crate) struct Run<'r> {
     pub(crate) capacity: u64,
     /// Members are decoded to a sink; nothing is opened.
     pub(crate) verification: bool,
-    pub(crate) reports_links: bool,
+    pub(crate) links: LinkMode,
     /// Outputs are opened as members are admitted and written on the workers.
     pub(crate) on_workers: bool,
 }
@@ -539,7 +540,6 @@ pub(crate) type OpenOn<'a, M> = dyn FnMut(&M) -> Result<Box<dyn Write>> + 'a;
 pub(crate) trait Family: Sync {
     type File: Sync;
     type Meta: Clone + Send;
-    type Links<'l>: ?Sized;
 
     /// What the family alone needs one session in archive order for, as a solid chain does.
     fn needs_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool;
@@ -555,7 +555,7 @@ pub(crate) trait Family: Sync {
         file: &Self::File,
         run: &Run<'_>,
         open: &mut OpenOn<'_, Self::Meta>,
-        links: Option<&mut Self::Links<'_>>,
+        links: Links<'_>,
     ) -> Result<()>;
     fn meta(&self, file: &Self::File) -> Self::Meta;
     fn name(meta: &Self::Meta) -> &[u8];
@@ -581,7 +581,7 @@ pub(crate) trait Family: Sync {
         decoded: Decoded<Self::Meta>,
         run: &Run<'_>,
         open: &mut OpenOn<'_, Self::Meta>,
-        _: Option<&mut Self::Links<'_>>,
+        _: Links<'_>,
     ) -> Result<()> {
         publish(decoded, open, &run.publication, Self::name, |_, _| {
             Ok(false)
@@ -593,7 +593,7 @@ pub(crate) trait Family: Sync {
         file: &Self::File,
         run: &Run<'_>,
         open: &mut OpenOn<'_, Self::Meta>,
-        links: Option<&mut Self::Links<'_>>,
+        links: Links<'_>,
     ) -> Result<()>;
     fn member(file: &Self::File) -> crate::ArchiveMember;
 }
@@ -638,7 +638,7 @@ pub(crate) fn extract_parallel<'f, F: Family>(
     files: impl IntoIterator<Item = &'f F::File>,
     options: crate::ArchiveReadOptions<'_>,
     open: &mut OpenOn<'_, F::Meta>,
-    mut links: Option<&mut F::Links<'_>>,
+    mut links: Links<'_>,
     verification: bool,
     settling: Option<&Settling<'_, F::Meta>>,
 ) -> Result<()>
@@ -654,7 +654,7 @@ where
         capacity: family.capacity(&options),
         allowance,
         verification,
-        reports_links: links.is_some(),
+        links: links.mode(),
         on_workers: on_workers.is_some(),
     };
     let run = &run;
@@ -669,7 +669,7 @@ where
                     members,
                     run,
                     &mut **open,
-                    links.as_deref_mut(),
+                    links.reborrow(),
                     settling,
                 );
             }
@@ -686,14 +686,14 @@ where
                 },
                 |(open, links), (file, decoded)| {
                     let published = decoded.and_then(|decoded| {
-                        family.publish(file, decoded, run, &mut ***open, links.as_deref_mut())
+                        family.publish(file, decoded, run, &mut ***open, links.reborrow())
                     });
                     finish_independent(options, || F::member(file), settled(settling, published))
                 },
             )
         },
         |(open, links), file| {
-            let extracted = family.inline(file, run, &mut **open, links.as_deref_mut());
+            let extracted = family.inline(file, run, &mut **open, links.reborrow());
             finish_independent(options, || F::member(file), settled(settling, extracted))
         },
     )?;

@@ -12,8 +12,7 @@ pub(super) fn extract(
     feed: &mut VolumeFeed<'_, '_, Archive>,
     options: crate::ArchiveReadOptions<'_>,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    redirect: &mut dyn FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-    redirections: Redirections,
+    mut links: Links<'_>,
     allowance: &Allowance,
 ) -> Result<()> {
     options.check_cancelled()?;
@@ -98,11 +97,10 @@ pub(super) fn extract(
             if let Some(redirection) = file
                 .redirection
                 .as_ref()
-                .filter(|_| redirections.redirects(file))
+                .filter(|_| redirects(links.mode(), file))
             {
-                if redirections == Redirections::Emit {
-                    options.check_cancelled()?;
-                    let result = redirect(&file.metadata(), redirection);
+                if links.mode() == LinkMode::Emit {
+                    let result = links.emit_rar50(file, redirection, &options);
                     // A link decodes nothing, so the session carries on as it was.
                     finish_independent(options, || crate::rar50_member(file), result)?;
                     options.check_cancelled()?;

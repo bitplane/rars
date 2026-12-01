@@ -99,7 +99,12 @@ where
     F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write>>,
     L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
 {
-    first.extract_arriving(volumes, options, &mut open, Some(&mut link))
+    first.extract_arriving(
+        volumes,
+        options,
+        &mut open,
+        crate::extraction_links::Links::Emit(&mut link),
+    )
 }
 
 /// Extracts a RAR 5 archive as [`crate::Archive::extract_with_links`] does,
@@ -131,9 +136,7 @@ where
     archive.extract_settled(
         options,
         &mut |meta| open(&crate::rar50_meta(meta)),
-        &mut |meta, redirection| {
-            crate::extraction_links::emit_rar50_link(meta, redirection, &mut link)
-        },
+        &mut link,
         &mut |meta, verified| settled(&crate::rar50_meta(meta), verified),
     )
 }
@@ -389,15 +392,7 @@ where
     archive.extract_settled(
         options,
         &mut |meta| open(&crate::rar15_40_meta(meta)),
-        &mut |meta, target| {
-            link(
-                &crate::rar15_40_meta(meta),
-                ExtractedLink::Symlink {
-                    target,
-                    directory: false,
-                },
-            )
-        },
+        &mut link,
         &mut |meta, verified| settled(&crate::rar15_40_meta(meta), verified),
     )
 }

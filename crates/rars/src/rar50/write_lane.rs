@@ -1,7 +1,8 @@
-use super::{Archive, DecoderSession, ExtractedEntryMeta, FileHeader, Redirections, Settling};
+use super::{redirects, Archive, DecoderSession, ExtractedEntryMeta, FileHeader, Settling};
 use crate::codec::rar50::HistoryRetention;
 use crate::codec::workspace::Buffer;
 use crate::error::{Error, Result};
+use crate::extraction_links::LinkMode;
 use crate::output_limit::OutputBudget;
 use crate::read_control::ReadControl;
 use std::io::Write;
@@ -122,7 +123,7 @@ impl<'s, 'a, 'f> Lane<'s, 'a, 'f> {
         archive: &Archive,
         file: &'f FileHeader,
         options: crate::ArchiveReadOptions<'_>,
-        redirections: Redirections,
+        links: LinkMode,
         buffered_decode_limit: u64,
         budget: &OutputBudget,
         session: &mut DecoderSession<'_>,
@@ -132,7 +133,7 @@ impl<'s, 'a, 'f> Lane<'s, 'a, 'f> {
             || file.is_split_before()
             || file.is_split_after()
             || file.should_stream_decode(buffered_decode_limit)
-            || redirections.redirects(file)
+            || redirects(links, file)
         {
             return None;
         }

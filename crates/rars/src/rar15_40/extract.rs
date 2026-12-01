@@ -11,7 +11,7 @@ use crate::codec::rar29::Reader29State;
 ))]
 use crate::codec::workspace::Buffer;
 use crate::codec::workspace::{Allowance, Boxed};
-use crate::extraction_links::{check_legacy_size, legacy_output, skip_legacy_links, LegacyLink};
+use crate::extraction_links::{check_legacy_size, legacy_output, Links};
 use crate::volume_extract::{LazyChain, VolumeFeed};
 use std::io::{Read, Write};
 
@@ -409,24 +409,14 @@ pub fn extract_volumes_to<F>(
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 {
-    extract_volumes_with_links(volumes, options, &mut skip_legacy_links(&mut open), None)
+    extract_volumes(volumes, options, &mut open, Links::Skip)
 }
 
-/// Streams a multivolume archive set as [`extract_volumes_to`] does, but hands
-/// Unix symbolic links to `open` as ordinary members whose data is the target.
-pub(crate) fn extract_volume_payloads(
+pub(crate) fn extract_volumes(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-) -> Result<()> {
-    extract_volumes_with_links(volumes, options, open, None)
-}
-
-pub(crate) fn extract_volumes_with_links(
-    volumes: &[Archive],
-    options: crate::ArchiveReadOptions<'_>,
-    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    links: Option<&mut LegacyLink<'_>>,
+    links: Links<'_>,
 ) -> Result<()> {
     let allowance = &options.reader_allowance();
     let mut volumes = volumes.iter().cloned().map(Ok);
@@ -438,7 +428,7 @@ pub(crate) fn extract_from_feed(
     feed: &mut VolumeFeed<'_, '_, Archive>,
     options: crate::ArchiveReadOptions<'_>,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    links: Option<&mut LegacyLink<'_>>,
+    links: Links<'_>,
 ) -> Result<()> {
     volumes::extract(feed, options, open, links, &options.reader_allowance())
 }

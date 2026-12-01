@@ -312,7 +312,6 @@ impl FileHeader {
 impl member_batches::Family for Archive {
     type File = Entry;
     type Meta = ExtractedEntryMeta;
-    type Links<'l> = ();
 
     fn needs_one_session(&self, _: &crate::ArchiveReadOptions<'_>) -> bool {
         self.main.is_solid()
@@ -363,7 +362,7 @@ impl member_batches::Family for Archive {
         _: &Entry,
         _: &member_batches::Run<'_>,
         _: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        _: Option<&mut ()>,
+        _: crate::extraction_links::Links<'_>,
     ) -> Result<()> {
         unreachable!("RAR 1.3 has no links")
     }
@@ -440,7 +439,7 @@ impl member_batches::Family for Archive {
         entry: &Entry,
         run: &member_batches::Run<'_>,
         open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        _: Option<&mut ()>,
+        _: crate::extraction_links::Links<'_>,
     ) -> Result<()> {
         let options = run.options;
         options.check_cancelled()?;
@@ -871,16 +870,18 @@ impl Archive {
     }
 
     /// Decodes entries side by side unless they are a solid chain, publishing in archive order.
+    /// RAR 1.3 has no links, so `links` never emits.
     pub(crate) fn extract_parallel(
         &self,
         options: crate::ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+        links: crate::extraction_links::Links<'_>,
     ) -> Result<()> {
         options.check_cancelled()?;
         if member_batches::decodes_in_one_session(self, &options) {
             return self.extract_impl(options, open, None, None).map(|_| ());
         }
-        member_batches::extract_parallel(self, &self.entries, options, open, None, false, None)
+        member_batches::extract_parallel(self, &self.entries, options, open, links, false, None)
     }
 
     /// [`Self::extract_parallel`] with each output written on its worker and settled in archive order.
@@ -898,7 +899,7 @@ impl Archive {
             &self.entries,
             options,
             &mut |meta| settling.open_tracked(meta),
-            None,
+            crate::extraction_links::Links::Skip,
             false,
             Some(&settling),
         )
@@ -1323,10 +1324,12 @@ where
     volumes::extract(&mut feed, options, &mut open, allowance)
 }
 
+/// RAR 1.3 has no links, so `_links` never emits.
 pub(crate) fn extract_from_feed(
     feed: &mut VolumeFeed<'_, '_, Archive>,
     options: crate::ArchiveReadOptions<'_>,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    _links: crate::extraction_links::Links<'_>,
 ) -> Result<()> {
     volumes::extract(feed, options, open, &options.reader_allowance())
 }

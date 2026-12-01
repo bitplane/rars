@@ -39,8 +39,7 @@ mod vm_work_tests;
 #[cfg(feature = "write")]
 mod write;
 use crate::extraction_links::{
-    check_legacy_size, emit_legacy_link, is_legacy_symlink, legacy_output, skip_legacy_links,
-    LegacyLink,
+    check_legacy_size, divert_legacy_link, is_legacy_symlink, legacy_output, LinkMode, Links,
 };
 use crate::resync::{salvage_skips, salvage_stops, unreadable, Resync, SIZES_PAST_END};
 #[cfg(feature = "write")]
@@ -51,7 +50,7 @@ pub use crate::volume_sink::{CollectedVolumes, VolumeOutput, VolumeSink};
 #[cfg(feature = "write")]
 pub use crate::write_plan::MemberCoding;
 pub use extract::extract_volumes_to;
-pub(crate) use extract::{extract_from_feed, extract_volume_payloads, extract_volumes_with_links};
+pub(crate) use extract::{extract_from_feed, extract_volumes};
 use extract::{DecoderSession, DecryptingReader, PackedReader};
 #[cfg(feature = "write")]
 pub(crate) use write::write_retained_volumes_to;
@@ -1697,7 +1696,7 @@ impl Archive {
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
-        self.extract_impl(options, &mut skip_legacy_links(&mut open), None, None, None)
+        self.extract_impl(options, &mut open, None, None, Links::Skip)
             .map(|_| ())
     }
 
@@ -1712,7 +1711,7 @@ impl Archive {
             &mut |_| unreachable!("controlled selection supplies writer"),
             Some(selector),
             on_error,
-            None,
+            Links::AsPayload,
         )
     }
 
@@ -1722,10 +1721,10 @@ impl Archive {
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
         mut selector: Option<&mut crate::extraction_control::Selector<'_>>,
         mut on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-        mut links: Option<&mut LegacyLink<'_>>,
+        mut links: Links<'_>,
     ) -> Result<crate::ExtractionOutcome> {
         let allowance = &options.reader_allowance();
-        debug_assert!(links.is_none() || selector.is_none());
+        debug_assert!(links.mode() != LinkMode::Emit || selector.is_none());
         options.check_cancelled()?;
         let password = options.password;
         let mut budget = crate::output_limit::OutputBudget::new(options);
@@ -1794,7 +1793,7 @@ impl Archive {
         budget: &mut crate::output_limit::OutputBudget,
         session: &mut DecoderSession<'_>,
         allowance: &Allowance,
-        links: &mut Option<&mut LegacyLink<'_>>,
+        links: &mut Links<'_>,
         open: impl FnOnce(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     ) -> Result<()> {
         options.check_cancelled()?;
@@ -1812,7 +1811,7 @@ impl Archive {
         }
         budget.check(file.unp_size, &file.name)?;
         options.check_cancelled()?;
-        check_legacy_size(&meta, file.unp_size, links.is_some())?;
+        check_legacy_size(&meta, file.unp_size, links.mode())?;
         let control = budget.control.clone();
         legacy_output(
             &meta,
@@ -1836,7 +1835,7 @@ impl Archive {
         shared: &crate::read_control::ReadControl,
         allowance: &Allowance,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        links: &mut Option<&mut LegacyLink<'_>>,
+        links: &mut Links<'_>,
     ) -> Result<()> {
         let mut budget = crate::output_limit::OutputBudget::new(options);
         budget.control.share_vm_work(shared);
@@ -1867,16 +1866,7 @@ impl Archive {
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
-        self.extract_parallel_with_links(options, &mut skip_legacy_links(&mut open), None)
-    }
-
-    pub(crate) fn extract_parallel_with_links(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        links: Option<&mut LegacyLink<'_>>,
-    ) -> Result<()> {
-        self.parallel_impl(options, open, links, false)
+        self.parallel_impl(options, &mut open, Links::Skip, false)
     }
 
     /// Verifies member payloads on workers without buffering their output.
@@ -1891,17 +1881,17 @@ impl Archive {
                 tested(meta)?;
                 Ok(Box::new(std::io::sink()) as Box<dyn Write>)
             },
-            None,
+            Links::AsPayload,
             true,
         )
     }
 
-    /// [`Self::extract_parallel_with_links`] with each output written on its worker and settled in archive order.
+    /// [`Self::parallel_impl`] with each output written on its worker and settled in archive order.
     pub(crate) fn extract_settled(
         &self,
         options: crate::ArchiveReadOptions<'_>,
         open: &mut member_batches::OpenSend<'_, ExtractedEntryMeta>,
-        links: &mut LegacyLink<'_>,
+        links: &mut crate::output_links::MakeLink<'_>,
         settled: &mut member_batches::Settle<'_, ExtractedEntryMeta>,
     ) -> Result<()> {
         debug_assert!(member_batches::settles_on_workers(self, &options));
@@ -1912,17 +1902,17 @@ impl Archive {
             self.files(),
             options,
             &mut |meta| settling.open_tracked(meta),
-            Some(links),
+            Links::Emit(links),
             false,
             Some(&settling),
         )
     }
 
-    fn parallel_impl(
+    pub(crate) fn parallel_impl(
         &self,
         options: crate::ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        links: Option<&mut LegacyLink<'_>>,
+        links: Links<'_>,
         verification: bool,
     ) -> Result<()> {
         options.check_cancelled()?;
@@ -2003,7 +1993,6 @@ impl Archive {
 impl member_batches::Family for Archive {
     type File = FileHeader;
     type Meta = ExtractedEntryMeta;
-    type Links<'l> = LegacyLink<'l>;
 
     fn needs_one_session(&self, _: &crate::ArchiveReadOptions<'_>) -> bool {
         self.main.is_solid() || self.files().any(|file| file.is_solid())
@@ -2027,7 +2016,7 @@ impl member_batches::Family for Archive {
     }
 
     fn is_link(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> bool {
-        run.reports_links
+        run.links == LinkMode::Emit
             && is_legacy_symlink(
                 u64::from(file.host_os),
                 u64::from(file.attr),
@@ -2040,7 +2029,7 @@ impl member_batches::Family for Archive {
         file: &FileHeader,
         run: &member_batches::Run<'_>,
         open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        links: Option<&mut LegacyLink<'_>>,
+        links: Links<'_>,
     ) -> Result<()> {
         // The target is the member's data, decoded here before any later member opens.
         self.inline(file, run, open, links)
@@ -2064,7 +2053,7 @@ impl member_batches::Family for Archive {
             return Ok(());
         }
         crate::output_limit::OutputBudget::new(run.options).check(file.unp_size, &file.name)?;
-        check_legacy_size(meta, file.unp_size, run.reports_links)
+        check_legacy_size(meta, file.unp_size, run.links)
     }
 
     fn write(
@@ -2108,7 +2097,7 @@ impl member_batches::Family for Archive {
             run.options,
             &run.publication,
             allowance,
-            run.reports_links,
+            run.links,
             run.verification,
         )
     }
@@ -2119,14 +2108,14 @@ impl member_batches::Family for Archive {
         decoded: ParallelExtractedEntry,
         run: &member_batches::Run<'_>,
         open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        mut links: Option<&mut LegacyLink<'_>>,
+        mut links: Links<'_>,
     ) -> Result<()> {
         member_batches::publish(
             decoded,
             open,
             &run.publication,
             |meta| &meta.name,
-            |meta, data| emit_legacy_link(meta, data, &mut links, &run.publication),
+            |meta, data| divert_legacy_link(meta, data, &mut links, &run.publication),
         )
     }
 
@@ -2135,7 +2124,7 @@ impl member_batches::Family for Archive {
         file: &FileHeader,
         run: &member_batches::Run<'_>,
         open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        mut links: Option<&mut LegacyLink<'_>>,
+        mut links: Links<'_>,
     ) -> Result<()> {
         self.extract_inline(
             file,
@@ -2184,7 +2173,7 @@ fn decode_parallel_entry(
     options: crate::ArchiveReadOptions<'_>,
     shared: &crate::read_control::ReadControl,
     allowance: &Allowance,
-    links: bool,
+    links: LinkMode,
     verification: bool,
 ) -> Result<ParallelExtractedEntry> {
     options.check_cancelled()?;
