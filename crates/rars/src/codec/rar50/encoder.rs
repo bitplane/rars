@@ -3058,10 +3058,18 @@ impl OptimalCollector {
             CollectorFinder::Chains(finder) => finder.allowance(),
         };
         let span = block.end - block.start;
+        // The tree reports up to `TREE_MAX_RUNS` runs a position, and its
+        // whole bound is reserved, so the list is never copied as it grows:
+        // a copy would hold the old list and the new one at once. Pages the
+        // runs never reach are never touched. The other finders' lists start
+        // at one run per position, which is where data that matches at all
+        // lands, so the common case grows them once.
+        let runs = match &self.finder {
+            CollectorFinder::Tree(..) => span.saturating_mul(match_finder::TREE_MAX_RUNS),
+            _ => span,
+        };
         let mut matches = BlockMatches {
-            // One run per position to start with, which is where data that
-            // matches at all lands, so the common case grows this once.
-            runs: Buffer::with_capacity(span, &allowance)?,
+            runs: Buffer::with_capacity(runs, &allowance)?,
             starts: Buffer::with_capacity(span + 1, &allowance)?,
             commits: Buffer::new(&allowance),
         };
