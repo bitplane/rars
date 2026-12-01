@@ -1965,15 +1965,22 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
                 )?;
                 return Ok((block, packed));
             }
-            let mut tokens = optimal_tokens_for_matches(
+            // A fresh scratch, dropped but for the winning tokens before
+            // coding. One kept across batches for each block in flight would
+            // stay resident for the whole member, beside every other
+            // member's, while this pipeline is only collecting.
+            let mut scratch = ParseScratch::new(allowance);
+            let tokens = optimal_tokens_for_matches(
                 combined,
                 block.clone(),
                 options,
                 distance_size,
                 &records,
                 &matches,
-                allowance,
+                &mut scratch,
             )?;
+            let mut tokens = std::mem::replace(tokens, Buffer::new(allowance));
+            drop(scratch);
             drop(matches);
             if !records.is_empty() {
                 tokens.prepend(records.iter().copied().map(EncodeToken::Filter))?;
@@ -2456,6 +2463,7 @@ fn collector_at(
                 finder: CollectorFinder::Packed(finder),
                 noise: NoiseScan::with_cells(at),
                 journal: None,
+                scratch: ParseScratch::new(allowance),
             })
         }
         Some(RunFinder::Tree(tree)) => {
@@ -2524,6 +2532,9 @@ struct OptimalCollector {
     /// Where the tree's descents start being journaled, and the journal, for
     /// a tree handed on to the next run ([`Self::hand_on_from`]).
     journal: Option<(usize, match_finder::TreeJournal)>,
+    /// What the optimal parse of its blocks works in, when they are priced
+    /// on the collector's thread rather than pipelined.
+    scratch: ParseScratch,
 }
 
 #[test]
@@ -2555,6 +2566,7 @@ fn packed_collector_preserves_frontiers_across_committed_interiors_and_blocks() 
         ),
         noise: NoiseScan::with_cells(start),
         journal: None,
+        scratch: ParseScratch::new(&allowance),
     };
     for block in [
         start..start + LZ_BLOCK_SIZE,
@@ -2942,6 +2954,7 @@ impl OptimalCollector {
                 finder: CollectorFinder::Packed(finder),
                 noise: NoiseScan::with_cells(start),
                 journal: None,
+                scratch: ParseScratch::new(allowance),
             });
         }
 
@@ -2951,6 +2964,7 @@ impl OptimalCollector {
             )?),
             noise: NoiseScan::with_cells(start),
             journal: None,
+            scratch: ParseScratch::new(allowance),
         })
     }
 
@@ -2980,6 +2994,7 @@ impl OptimalCollector {
             finder: CollectorFinder::Tree(tree, stretches),
             noise: NoiseScan::with_cells(start),
             journal: None,
+            scratch: ParseScratch::new(allowance),
         })
     }
 
@@ -3462,7 +3477,8 @@ fn encode_lz_block_with_allowance(
         );
     }
 
-    let mut tokens = encode_optimal_tokens(
+    let mut own = None;
+    let tokens = encode_optimal_tokens(
         combined,
         block,
         search,
@@ -3471,17 +3487,12 @@ fn encode_lz_block_with_allowance(
         initial_filters,
         progress,
         allowance,
+        &mut own,
     )?;
     if !initial_filters.is_empty() {
         tokens.prepend(initial_filters.iter().copied().map(EncodeToken::Filter))?;
     }
-    encode_token_block_with_allowance(
-        &tokens,
-        algorithm_version,
-        distance_size,
-        is_last,
-        allowance,
-    )
+    encode_token_block_with_allowance(tokens, algorithm_version, distance_size, is_last, allowance)
 }
 
 #[cfg(test)]
@@ -4136,6 +4147,24 @@ fn token_stream_bits_after_tables(
         }
     }
     Ok(bits)
+}
+
+/// What one block's optimal parse works in: the pricing arrays, and the
+/// current, next and best token streams of its passes. A run keeps one across
+/// its blocks, so each block reuses the pages the last one touched rather than
+/// having the allocator return them and fault them back in.
+struct ParseScratch {
+    workspace: OptimalWorkspace,
+    tokens: [Buffer<EncodeToken>; 3],
+}
+
+impl ParseScratch {
+    fn new(allowance: &Allowance) -> Self {
+        Self {
+            workspace: OptimalWorkspace::new(allowance),
+            tokens: std::array::from_fn(|_| Buffer::new(allowance)),
+        }
+    }
 }
 
 struct OptimalWorkspace {
@@ -4883,6 +4912,7 @@ fn committed_tail(
 /// Does no searching of its own: `matches` holds what an [`OptimalCollector`]
 /// found at each position of this block, and prices never change what a
 /// search would find, so every pass prices the same collection.
+#[cfg(test)]
 fn optimal_tokens_in_workspace(
     combined: &[u8],
     block: Range<usize>,
@@ -4892,6 +4922,7 @@ fn optimal_tokens_in_workspace(
     matches: &BlockMatches,
     workspace: &mut OptimalWorkspace,
 ) -> Result<Buffer<EncodeToken>> {
+    let mut tokens = Buffer::new(&workspace.price.allowance());
     price_optimal_tokens::<EncodeToken, false>(
         combined,
         block,
@@ -4900,9 +4931,12 @@ fn optimal_tokens_in_workspace(
         prices,
         matches,
         workspace,
-    )
+        &mut tokens,
+    )?;
+    Ok(tokens)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn price_optimal_tokens<T: From<EncodeToken>, const BOUNDED: bool>(
     combined: &[u8],
     block: Range<usize>,
@@ -4911,7 +4945,8 @@ fn price_optimal_tokens<T: From<EncodeToken>, const BOUNDED: bool>(
     prices: Option<&TokenPrices<'_>>,
     matches: impl std::borrow::Borrow<BlockMatches>,
     workspace: &mut OptimalWorkspace,
-) -> Result<Buffer<T>> {
+    tokens: &mut Buffer<T>,
+) -> Result<()> {
     #[cfg(test)]
     convergence_tests::record_pricing_pass();
     let start = block.start;
@@ -4924,14 +4959,12 @@ fn price_optimal_tokens<T: From<EncodeToken>, const BOUNDED: bool>(
         // Every parse starts with empty distance memory. Without a collected
         // match, literals cannot introduce a remembered distance, so they are
         // the only path through this block under any set of table prices.
-        return Buffer::collect(
-            combined[block]
-                .iter()
-                .copied()
-                .map(EncodeToken::Literal)
-                .map(T::from),
-            &allowance,
-        );
+        tokens.clear();
+        tokens.reserve_total_capacity(span)?;
+        for &byte in &combined[block] {
+            tokens.push_admitted(T::from(EncodeToken::Literal(byte)));
+        }
+        return Ok(());
     }
     let OptimalWorkspace {
         price,
@@ -4995,7 +5028,8 @@ fn price_optimal_tokens<T: From<EncodeToken>, const BOUNDED: bool>(
         *arrive_last_length = Buffer::new(&allowance);
         drop(reaches);
     }
-    let mut reversed = Buffer::new(&allowance);
+    let reversed = tokens;
+    reversed.clear();
     let mut index = span;
     while index > 0 {
         if BOUNDED && reversed.len() == reversed.capacity() {
@@ -5014,7 +5048,7 @@ fn price_optimal_tokens<T: From<EncodeToken>, const BOUNDED: bool>(
         }
     }
     reversed.reverse();
-    Ok(reversed)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5070,7 +5104,9 @@ fn encode_tokens_with_allowance(
             initial_filters,
             progress,
             allowance,
+            &mut None,
         )
+        .map(|tokens| std::mem::replace(tokens, Buffer::new(allowance)))
     } else {
         lazy_tokens::<EncodeToken>(
             combined,
@@ -5084,19 +5120,31 @@ fn encode_tokens_with_allowance(
     }
 }
 
+/// Parses in the collector's [`ParseScratch`] when the member has one, and
+/// in `own` otherwise.
 #[allow(clippy::too_many_arguments)]
-fn encode_optimal_tokens(
+fn encode_optimal_tokens<'a>(
     combined: &[u8],
     block: std::ops::Range<usize>,
-    search: MemberSearch<'_>,
+    search: MemberSearch<'a>,
     options: EncodeOptions,
     distance_size: usize,
     initial_filters: &[EncodeFilter],
     progress: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
-) -> Result<Buffer<EncodeToken>> {
+    own: &'a mut Option<ParseScratch>,
+) -> Result<&'a mut Buffer<EncodeToken>> {
     let block_len = block.len();
-    let matches = collect_optimal_matches(combined, block.clone(), search, options, allowance)?;
+    let (matches, scratch) = match search {
+        MemberSearch::Optimal(collector) => (
+            collector.collect(combined, block.clone(), options)?,
+            &mut collector.scratch,
+        ),
+        search => (
+            collect_optimal_matches(combined, block.clone(), search, options, allowance)?,
+            own.insert(ParseScratch::new(allowance)),
+        ),
+    };
     let tokens = optimal_tokens_for_matches(
         combined,
         block,
@@ -5104,7 +5152,7 @@ fn encode_optimal_tokens(
         distance_size,
         initial_filters,
         &matches,
-        allowance,
+        scratch,
     )?;
     if progress.is_some_and(|report| !report(block_len)) {
         return Err(Error::Cancelled);
@@ -5144,7 +5192,8 @@ fn encode_single_pass_block(
     allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
     let span = block.len();
-    let tokens = price_optimal_tokens::<PackedToken, true>(
+    let mut tokens = Buffer::new(allowance);
+    price_optimal_tokens::<PackedToken, true>(
         combined,
         block,
         options,
@@ -5152,6 +5201,7 @@ fn encode_single_pass_block(
         None,
         matches,
         &mut OptimalWorkspace::new(allowance),
+        &mut tokens,
     )?;
     if progress.is_some_and(|report| !report(span)) {
         return Err(Error::Cancelled);
@@ -5394,31 +5444,37 @@ fn greedy_tokens<T: From<EncodeToken>>(
 /// distance memory, and its prices come from its own passes. That is what lets
 /// a member's blocks be priced on several threads once the collector, which is
 /// sequential, has been through them.
-fn optimal_tokens_for_matches(
+fn optimal_tokens_for_matches<'a>(
     combined: &[u8],
     block: std::ops::Range<usize>,
     options: EncodeOptions,
     distance_size: usize,
     initial_filters: &[EncodeFilter],
     matches: &BlockMatches,
-    allowance: &Allowance,
-) -> Result<Buffer<EncodeToken>> {
+    scratch: &'a mut ParseScratch,
+) -> Result<&'a mut Buffer<EncodeToken>> {
+    let ParseScratch {
+        workspace,
+        tokens: [tokens, next, best],
+    } = scratch;
+    let allowance = &workspace.price.allowance();
     // The prices come from the Huffman tables, and the tables come from
     // the parse, so the first pass has to guess. Each pass after it prices
     // against what the pass before actually produced.
-    let mut workspace = OptimalWorkspace::new(allowance);
-    let mut tokens = optimal_tokens_in_workspace(
+    price_optimal_tokens::<EncodeToken, false>(
         combined,
         block.clone(),
         options,
         distance_size,
         None,
         matches,
-        &mut workspace,
+        workspace,
+        tokens,
     )?;
+    let (mut tokens, mut next, mut best) = (tokens, next, best);
     let mut lengths =
-        table_lengths_with_allowance(&tokens, initial_filters, distance_size, allowance)?;
-    let mut best_bits = token_stream_bits(&tokens, initial_filters, &lengths, distance_size)?;
+        table_lengths_with_allowance(tokens, initial_filters, distance_size, allowance)?;
+    let mut best_bits = token_stream_bits(tokens, initial_filters, &lengths, distance_size)?;
     // Without a collected match, every pass starts with no remembered
     // distance and can only produce the same literals. Keep the first
     // tables and stream validation before skipping the equal reparse.
@@ -5427,36 +5483,38 @@ fn optimal_tokens_for_matches(
     } else {
         options.parse_passes.max(1)
     };
-    let mut best = None;
+    let mut kept_best = false;
     for _ in 1..passes {
         let prices = TokenPrices {
             lengths: lengths.slices(),
         };
-        let next = optimal_tokens_in_workspace(
+        price_optimal_tokens::<EncodeToken, false>(
             combined,
             block.clone(),
             options,
             distance_size,
             Some(&prices),
             matches,
-            &mut workspace,
+            &mut *workspace,
+            &mut *next,
         )?;
-        if next == tokens {
+        if next[..] == tokens[..] {
             break;
         }
         let next_lengths =
-            table_lengths_with_allowance(&next, initial_filters, distance_size, allowance)?;
+            table_lengths_with_allowance(next, initial_filters, distance_size, allowance)?;
         let tables_converged = lengths.slices() == next_lengths.slices();
         lengths = next_lengths;
-        let bits = token_stream_bits(&next, initial_filters, &lengths, distance_size)?;
+        let bits = token_stream_bits(next, initial_filters, &lengths, distance_size)?;
         if bits < best_bits {
             best_bits = bits;
-            best = None;
-        } else if best.is_none() {
+            kept_best = false;
+        } else if !kept_best {
             // Keep an earlier winner only when repricing actually loses.
-            best = Some(std::mem::replace(&mut tokens, Buffer::new(allowance)));
+            std::mem::swap(&mut tokens, &mut best);
+            kept_best = true;
         }
-        tokens = next;
+        std::mem::swap(&mut tokens, &mut next);
         if tables_converged {
             // With the same matches, initial state and table prices, the
             // next pass would reproduce these tokens and stop above. Keep
@@ -5464,7 +5522,7 @@ fn optimal_tokens_for_matches(
             break;
         }
     }
-    Ok(best.unwrap_or(tokens))
+    Ok(if kept_best { best } else { tokens })
 }
 
 #[cfg(test)]

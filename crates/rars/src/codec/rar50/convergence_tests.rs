@@ -325,3 +325,40 @@ fn converged_pricing_keeps_the_final_progress_and_cancellation_boundary() {
         }
     }
 }
+
+#[test]
+fn a_reused_parse_scratch_parses_each_block_as_a_fresh_one_does() {
+    // Blocks long and short, and one with no match at all, through one
+    // scratch: nothing a block leaves behind may reach the next.
+    let options = EncodeOptions::new(16).with_optimal_parse(true);
+    let allowance = Allowance::default();
+    let mut scratch = ParseScratch::new(&allowance);
+    let distinct: Vec<u8> = (0..=255).collect();
+    let mut inputs: Vec<Vec<u8>> = (0..8)
+        .map(|seed| generated_noise(seed, 4096 >> (seed % 4), 2 + (seed % 3) as u8))
+        .collect();
+    inputs.insert(3, distinct);
+    for input in &inputs {
+        let block = 0..input.len();
+        let reference =
+            reference_pipeline(input, block.clone(), options, DISTANCE_TABLE_SIZE_50, &[]);
+        let mut collector = OptimalCollector::new(input, 0, options);
+        let matches = collector.collect(input, block.clone(), options).unwrap();
+        let tokens = optimal_tokens_for_matches(
+            input,
+            block,
+            options,
+            DISTANCE_TABLE_SIZE_50,
+            &[],
+            &matches,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            &tokens[..],
+            &reference.selected[..],
+            "{} bytes",
+            input.len()
+        );
+    }
+}
