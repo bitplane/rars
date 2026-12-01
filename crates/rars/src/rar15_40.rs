@@ -12,7 +12,7 @@ use crate::crypto::rar30::Error as Rar30Error;
 use crate::crypto::rar30::Rar30Cipher;
 use crate::detect::{find_archive_start, ArchiveSignature, RAR15_SIGNATURE, SFX_SCAN_LIMIT};
 use crate::error::{Error, Result};
-use crate::extraction_control::{finish_independent, holds_for_handler, Resume};
+use crate::extraction_control::Resume;
 use crate::io_util::{read_exact_at, read_u32};
 use crate::key_cache::KeyCache;
 use crate::member_batches::{self, Plan};
@@ -1896,10 +1896,7 @@ impl Archive {
         )
     }
 
-    /// As [`Self::extract_parallel_with_links`], with outputs that are `Send`
-    /// so they are written and closed on the workers, and `settled` told about
-    /// every member `open` was called for, as `rar50::Archive::extract_settled`
-    /// does. Only for archives where [`Self::settles_on_workers`] holds.
+    /// [`Self::extract_parallel_with_links`] with each output written on its worker and settled in archive order.
     pub(crate) fn extract_settled(
         &self,
         options: crate::ArchiveReadOptions<'_>,
@@ -1907,33 +1904,18 @@ impl Archive {
         links: &mut LegacyLink<'_>,
         settled: &mut member_batches::Settle<'_, ExtractedEntryMeta>,
     ) -> Result<()> {
-        debug_assert!(self.settles_on_workers(&options));
+        debug_assert!(member_batches::settles_on_workers(self, &options));
         options.check_cancelled()?;
         let settling = member_batches::Settling::new(open, settled);
-        self.parallel_with(
+        member_batches::extract_parallel(
+            self,
+            self.files(),
             options,
             &mut |meta| settling.open_tracked(meta),
             Some(links),
             false,
             Some(&settling),
-            &options.reader_allowance(),
-        )?;
-        options.check_cancelled()
-    }
-
-    // Solid chains, ordered total-output charging and salvage need one session.
-    fn decodes_in_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool {
-        options.max_total_output_bytes.is_some()
-            || options.salvage
-            || self.main.is_solid()
-            || self.files().any(|file| file.is_solid())
-    }
-
-    /// Whether settled extraction opens members on the decode workers, side by side.
-    pub(crate) fn settles_on_workers(&self, options: &crate::ArchiveReadOptions<'_>) -> bool {
-        let _cap = crate::parallel::ThreadCap::set(options.threads);
-        !self.decodes_in_one_session(options)
-            && member_batches::opens_on_workers(&options.reader_allowance())
+        )
     }
 
     fn parallel_impl(
@@ -1944,145 +1926,19 @@ impl Archive {
         verification: bool,
     ) -> Result<()> {
         options.check_cancelled()?;
-        if self.decodes_in_one_session(&options) {
+        if member_batches::decodes_in_one_session(self, &options) {
             return self
                 .extract_impl(options, open, None, None, links)
                 .map(|_| ());
         }
-
-        self.parallel_with(
+        member_batches::extract_parallel(
+            self,
+            self.files(),
             options,
             open,
             links,
             verification,
             None,
-            &options.reader_allowance(),
-        )?;
-        options.check_cancelled()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn parallel_with(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        mut links: Option<&mut LegacyLink<'_>>,
-        verification: bool,
-        settling: Option<&Settling<'_>>,
-        allowance: &Allowance,
-    ) -> Result<()> {
-        let emit_links = links.is_some();
-        let publication = crate::read_control::ReadControl::for_options(&options);
-        // Outputs opened as members start and written on the workers, so
-        // nothing is buffered.
-        let on_workers = settling.filter(|_| member_batches::opens_on_workers(allowance));
-        let plan = |file: &FileHeader| {
-            if file.is_split_before() || file.is_split_after() {
-                // Fails inline, as sequential extraction does.
-                Plan::Inline
-            } else if file.is_directory() || verification || on_workers.is_some() {
-                // Streamed to a sink or to an output opened for it, so only
-                // the decoder is held.
-                Plan::Batch(0)
-            } else if file.unp_size > member_batches::LEGACY_BATCH_BYTES {
-                Plan::Inline
-            } else {
-                Plan::Batch(file.unp_size)
-            }
-        };
-        let is_link = |file: &FileHeader| {
-            emit_links
-                && is_legacy_symlink(
-                    u64::from(file.host_os),
-                    u64::from(file.attr),
-                    file.is_directory(),
-                )
-        };
-        member_batches::run(
-            self.files(),
-            &mut (open, &mut links),
-            plan,
-            |ctx, members| {
-                if let Some(settling) = on_workers {
-                    let (open, links) = ctx;
-                    return member_batches::write_on_workers(
-                        members,
-                        options,
-                        member_batches::LEGACY_BATCH_BYTES,
-                        |file| parallel_hint(file, true),
-                        is_link,
-                        |file| {
-                            if is_link(file) {
-                                // The target is decoded here, before any later member opens.
-                                return member_batches::Ticket::Linked(self.extract_inline(
-                                    file,
-                                    options,
-                                    &publication,
-                                    allowance,
-                                    &mut **open,
-                                    links,
-                                ));
-                            }
-                            admit_member(file, options, settling, emit_links)
-                        },
-                        |file, meta, writer| {
-                            write_opened_entry(
-                                self,
-                                file,
-                                meta,
-                                writer,
-                                options,
-                                &publication,
-                                allowance,
-                            )
-                        },
-                        settling,
-                        crate::rar15_40_member,
-                    );
-                }
-                allowance.batches(
-                    members,
-                    member_batches::LEGACY_BATCH_BYTES,
-                    !verification,
-                    ctx,
-                    |file| parallel_hint(file, verification),
-                    || options.check_cancelled(),
-                    |file, local| {
-                        let decoded = decode_parallel_entry(
-                            self,
-                            file,
-                            options,
-                            &publication,
-                            local,
-                            emit_links,
-                            verification,
-                        );
-                        match decoded {
-                            Err(error) if !holds_for_handler(&options, &error) => Err(error),
-                            decoded => Ok((file, decoded)),
-                        }
-                    },
-                    |(open, links), (file, entry)| {
-                        let published = entry.and_then(|entry| {
-                            member_batches::publish(
-                                entry,
-                                &mut **open,
-                                &publication,
-                                |meta| &meta.name,
-                                |meta, data| emit_legacy_link(meta, data, links, &publication),
-                            )
-                        });
-                        let published = member_batches::settled(settling, published);
-                        finish_independent(options, || crate::rar15_40_member(file), published)
-                    },
-                )
-            },
-            |(open, links), file| {
-                let extracted =
-                    self.extract_inline(file, options, &publication, allowance, *open, links);
-                let extracted = member_batches::settled(settling, extracted);
-                finish_independent(options, || crate::rar15_40_member(file), extracted)
-            },
         )
     }
 
@@ -2144,6 +2000,158 @@ impl Archive {
     }
 }
 
+impl member_batches::Family for Archive {
+    type File = FileHeader;
+    type Meta = ExtractedEntryMeta;
+    type Links<'l> = LegacyLink<'l>;
+
+    fn needs_one_session(&self, _: &crate::ArchiveReadOptions<'_>) -> bool {
+        self.main.is_solid() || self.files().any(|file| file.is_solid())
+    }
+
+    fn capacity(&self, _: &crate::ArchiveReadOptions<'_>) -> u64 {
+        member_batches::LEGACY_BATCH_BYTES
+    }
+
+    fn plan(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> Plan {
+        member_batches::legacy_plan(
+            file.is_split_before() || file.is_split_after(),
+            file.is_directory(),
+            file.unp_size,
+            run,
+        )
+    }
+
+    fn hint(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> u64 {
+        parallel_hint(file, run.verification || run.on_workers)
+    }
+
+    fn is_link(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> bool {
+        run.reports_links
+            && is_legacy_symlink(
+                u64::from(file.host_os),
+                u64::from(file.attr),
+                file.is_directory(),
+            )
+    }
+
+    fn link(
+        &self,
+        file: &FileHeader,
+        run: &member_batches::Run<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        links: Option<&mut LegacyLink<'_>>,
+    ) -> Result<()> {
+        // The target is the member's data, decoded here before any later member opens.
+        self.inline(file, run, open, links)
+    }
+
+    fn meta(&self, file: &FileHeader) -> ExtractedEntryMeta {
+        file.metadata()
+    }
+
+    fn name(meta: &ExtractedEntryMeta) -> &[u8] {
+        &meta.name
+    }
+
+    fn check(
+        &self,
+        file: &FileHeader,
+        meta: &ExtractedEntryMeta,
+        run: &member_batches::Run<'_>,
+    ) -> Result<()> {
+        if meta.is_directory {
+            return Ok(());
+        }
+        crate::output_limit::OutputBudget::new(run.options).check(file.unp_size, &file.name)?;
+        check_legacy_size(meta, file.unp_size, run.reports_links)
+    }
+
+    fn write(
+        &self,
+        file: &FileHeader,
+        meta: &ExtractedEntryMeta,
+        writer: Box<dyn Write + Send>,
+        run: &member_batches::Run<'_>,
+    ) -> Result<()> {
+        let options = run.options;
+        options.check_cancelled()?;
+        if meta.is_directory {
+            return Ok(());
+        }
+        let mut budget = crate::output_limit::OutputBudget::new(options);
+        budget.control.share_vm_work(&run.publication);
+        let mut session = DecoderSession::with_allowance(false, options.password, &run.allowance);
+        session.read_control = budget.control.clone();
+        budget.run_verified(&file.name, writer, |writer| {
+            decode_member_into(
+                self,
+                file,
+                options.password,
+                &mut session,
+                &run.allowance,
+                writer,
+            )
+        })?;
+        options.check_cancelled()
+    }
+
+    fn decode(
+        &self,
+        file: &FileHeader,
+        run: &member_batches::Run<'_>,
+        allowance: &Allowance,
+    ) -> Result<ParallelExtractedEntry> {
+        decode_parallel_entry(
+            self,
+            file,
+            run.options,
+            &run.publication,
+            allowance,
+            run.reports_links,
+            run.verification,
+        )
+    }
+
+    fn publish(
+        &self,
+        _: &FileHeader,
+        decoded: ParallelExtractedEntry,
+        run: &member_batches::Run<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        mut links: Option<&mut LegacyLink<'_>>,
+    ) -> Result<()> {
+        member_batches::publish(
+            decoded,
+            open,
+            &run.publication,
+            |meta| &meta.name,
+            |meta, data| emit_legacy_link(meta, data, &mut links, &run.publication),
+        )
+    }
+
+    fn inline(
+        &self,
+        file: &FileHeader,
+        run: &member_batches::Run<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        mut links: Option<&mut LegacyLink<'_>>,
+    ) -> Result<()> {
+        self.extract_inline(
+            file,
+            run.options,
+            &run.publication,
+            &run.allowance,
+            open,
+            &mut links,
+        )
+    }
+
+    fn member(file: &FileHeader) -> crate::ArchiveMember {
+        crate::rar15_40_member(file)
+    }
+}
+
 /// Workspace admission hint for one worker. Verification keeps no output, so
 /// it holds the packed input and at most a 4 MiB window.
 fn parallel_hint(file: &FileHeader, verification: bool) -> u64 {
@@ -2166,64 +2174,6 @@ fn parallel_hint(file: &FileHeader, verification: bool) -> u64 {
         .saturating_add(packed)
         .saturating_add(if file.unp_ver == 15 { 65536 } else { 0 })
         .saturating_add(8192)
-}
-
-type Settling<'a> = member_batches::Settling<'a, ExtractedEntryMeta>;
-
-/// Checks a member and opens its output, with the checks sequential
-/// extraction makes first.
-fn admit_member(
-    file: &FileHeader,
-    options: crate::ArchiveReadOptions<'_>,
-    settling: &Settling<'_>,
-    links: bool,
-) -> member_batches::Ticket<ExtractedEntryMeta> {
-    let meta = file.metadata();
-    let checked = options.check_cancelled().and_then(|()| {
-        if meta.is_directory {
-            return Ok(());
-        }
-        crate::output_limit::OutputBudget::new(options).check(file.unp_size, &file.name)?;
-        check_legacy_size(&meta, file.unp_size, links)
-    });
-    if let Err(error) = checked {
-        return member_batches::Ticket::Refused(error);
-    }
-    let opened = settling
-        .open(&meta)
-        .and_then(|writer| options.check_cancelled().map(|()| writer));
-    member_batches::Ticket::Opened(meta, opened)
-}
-
-/// Writes one member to the output opened for it and closes it, on a worker.
-fn write_opened_entry(
-    archive: &Archive,
-    file: &FileHeader,
-    meta: &ExtractedEntryMeta,
-    writer: Box<dyn Write + Send>,
-    options: crate::ArchiveReadOptions<'_>,
-    shared: &crate::read_control::ReadControl,
-    allowance: &Allowance,
-) -> Result<()> {
-    options.check_cancelled()?;
-    if meta.is_directory {
-        return Ok(());
-    }
-    let mut budget = crate::output_limit::OutputBudget::new(options);
-    budget.control.share_vm_work(shared);
-    let mut session = DecoderSession::with_allowance(false, options.password, allowance);
-    session.read_control = budget.control.clone();
-    budget.run_verified(&file.name, writer, |writer| {
-        decode_member_into(
-            archive,
-            file,
-            options.password,
-            &mut session,
-            allowance,
-            writer,
-        )
-    })?;
-    options.check_cancelled()
 }
 
 type ParallelExtractedEntry = member_batches::Decoded<ExtractedEntryMeta>;

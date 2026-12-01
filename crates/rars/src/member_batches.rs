@@ -431,58 +431,71 @@ enum Written<M> {
 }
 
 /// Runs `members` as [`Limited::batches`] does for an unlimited workspace,
-/// except that `admit` opens each member's output on this thread as the
-/// member is admitted, in archive order, and `write` writes and closes it on
-/// its worker; publishing it only settles it. A member that `waits` (a link)
-/// is admitted only once every member before it has settled, so the caller
-/// sees each link once the members before it are verified and before any
-/// member after it is opened, as in sequential extraction.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_on_workers<T: Copy + Send, M: Clone + Send>(
-    members: &[(T, u64)],
-    options: crate::ArchiveReadOptions<'_>,
-    capacity: u64,
-    hint: impl Fn(T) -> u64,
-    waits: impl Fn(T) -> bool,
-    mut admit: impl FnMut(T) -> Ticket<M>,
-    write: impl Fn(T, &M, Box<dyn Write + Send>) -> Result<()> + Sync,
-    settling: &Settling<'_, M>,
-    member: impl Fn(T) -> crate::ArchiveMember,
+/// except that each member's output is opened on this thread as the member
+/// is admitted, in archive order, and written and closed on its worker;
+/// publishing it only settles it. A link is admitted only once every member
+/// before it has settled, so the caller sees each link once the members
+/// before it are verified and before any member after it is opened, as in
+/// sequential extraction.
+fn write_on_workers<F: Family>(
+    family: &F,
+    members: &[(&F::File, u64)],
+    run: &Run<'_>,
+    open: &mut OpenOn<'_, F::Meta>,
+    mut links: Option<&mut F::Links<'_>>,
+    settling: &Settling<'_, F::Meta>,
 ) -> Result<usize> {
     use crate::extraction_control::{finish_independent, holds_for_handler};
+    let options = run.options;
     options.check_cancelled()?;
     let window = crate::parallel::default_window().max(1);
     // Nothing is held once a member is written.
-    let room = Room::new(capacity, running_workspace());
+    let room = Room::new(run.capacity, running_workspace());
     // Once a member fails before it is decoded, as when its output cannot
     // be opened, nothing after it is opened until it has settled.
     let failed = Cell::new(false);
+    let mut admit = |file: &F::File| {
+        if family.is_link(file, run) {
+            return Ticket::Linked(family.link(file, run, &mut *open, links.as_deref_mut()));
+        }
+        let meta = family.meta(file);
+        let checked = options
+            .check_cancelled()
+            .and_then(|()| family.check(file, &meta, run));
+        if let Err(error) = checked {
+            return Ticket::Refused(error);
+        }
+        let opened = settling
+            .open(&meta)
+            .and_then(|writer| options.check_cancelled().map(|()| writer));
+        Ticket::Opened(meta, opened)
+    };
     crate::parallel::map_ordered_with_tickets(
         members,
         window,
-        |(item, cost), idle| {
-            let admitted =
-                (idle || (!failed.get() && !waits(item))) && room.admit(cost, hint(item), idle);
+        |(file, cost), idle| {
+            let admitted = (idle || (!failed.get() && !family.is_link(file, run)))
+                && room.admit(cost, family.hint(file, run), idle);
             if !admitted {
                 return None;
             }
-            let ticket = admit(item);
+            let ticket = admit(file);
             failed.set(ticket.failed());
             Some(ticket)
         },
-        |(item, cost)| room.finished(cost, hint(item), false),
+        |(file, cost)| room.finished(cost, family.hint(file, run), false),
         |_| {},
-        |(item, _), ticket| {
+        |(file, _), ticket| {
             let written = match ticket {
                 Ticket::Refused(error) => Written::Unopened(Err(error)),
                 Ticket::Linked(result) => Written::Unopened(result),
                 Ticket::Opened(meta, Ok(writer)) => {
-                    let result = write(item, &meta, writer);
+                    let result = family.write(file, &meta, writer, run);
                     Written::Opened(meta, result)
                 }
                 // Raised as the member settles, as when it was published.
                 Ticket::Opened(meta, Err(error)) => {
-                    return Ok((item, Written::Opened(meta, Err(error))))
+                    return Ok((file, Written::Opened(meta, Err(error))))
                 }
             };
             match written {
@@ -491,18 +504,200 @@ pub(crate) fn write_on_workers<T: Copy + Send, M: Clone + Send>(
                 {
                     Err(error)
                 }
-                written => Ok((item, written)),
+                written => Ok((file, written)),
             }
         },
-        |(item, written)| {
+        |(file, written)| {
             let result = match written {
                 Written::Unopened(result) => result,
                 Written::Opened(meta, result) => settling.settle(&meta, result),
             };
-            finish_independent(options, || member(item), result)
+            finish_independent(options, || F::member(file), result)
         },
     )?;
     Ok(members.len())
+}
+
+/// What a run of [`extract_parallel`] decides once, and every member sees.
+pub(crate) struct Run<'r> {
+    pub(crate) options: crate::ArchiveReadOptions<'r>,
+    /// Shared by the run's members, as sequential extraction shares one.
+    pub(crate) publication: ReadControl,
+    pub(crate) allowance: crate::codec::workspace::Allowance,
+    /// From [`Family::capacity`].
+    pub(crate) capacity: u64,
+    /// Members are decoded to a sink; nothing is opened.
+    pub(crate) verification: bool,
+    pub(crate) reports_links: bool,
+    /// Outputs are opened as members are admitted and written on the workers.
+    pub(crate) on_workers: bool,
+}
+
+pub(crate) type OpenOn<'a, M> = dyn FnMut(&M) -> Result<Box<dyn Write>> + 'a;
+
+/// What differs between format families in [`extract_parallel`], which owns the order members open, settle and publish in.
+pub(crate) trait Family: Sync {
+    type File: Sync;
+    type Meta: Clone + Send;
+    type Links<'l>: ?Sized;
+
+    /// What the family alone needs one session in archive order for, as a solid chain does.
+    fn needs_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool;
+    /// What decoded results not yet published may hold together.
+    fn capacity(&self, options: &crate::ArchiveReadOptions<'_>) -> u64;
+    fn plan(&self, file: &Self::File, run: &Run<'_>) -> Plan;
+    /// What a member holds while it decodes, for workspace admission.
+    fn hint(&self, file: &Self::File, run: &Run<'_>) -> u64;
+    /// Admitted only once every member before it has settled, and made as it is.
+    fn is_link(&self, file: &Self::File, run: &Run<'_>) -> bool;
+    fn link(
+        &self,
+        file: &Self::File,
+        run: &Run<'_>,
+        open: &mut OpenOn<'_, Self::Meta>,
+        links: Option<&mut Self::Links<'_>>,
+    ) -> Result<()>;
+    fn meta(&self, file: &Self::File) -> Self::Meta;
+    fn name(meta: &Self::Meta) -> &[u8];
+    /// What sequential extraction checks before it opens a member's output.
+    fn check(&self, file: &Self::File, meta: &Self::Meta, run: &Run<'_>) -> Result<()>;
+    /// Writes and closes a member's output on its worker.
+    fn write(
+        &self,
+        file: &Self::File,
+        meta: &Self::Meta,
+        writer: Box<dyn Write + Send>,
+        run: &Run<'_>,
+    ) -> Result<()>;
+    fn decode(
+        &self,
+        file: &Self::File,
+        run: &Run<'_>,
+        allowance: &crate::codec::workspace::Allowance,
+    ) -> Result<Decoded<Self::Meta>>;
+    fn publish(
+        &self,
+        _: &Self::File,
+        decoded: Decoded<Self::Meta>,
+        run: &Run<'_>,
+        open: &mut OpenOn<'_, Self::Meta>,
+        _: Option<&mut Self::Links<'_>>,
+    ) -> Result<()> {
+        publish(decoded, open, &run.publication, Self::name, |_, _| {
+            Ok(false)
+        })
+    }
+    /// Decodes and writes a member on this thread, as sequential extraction does.
+    fn inline(
+        &self,
+        file: &Self::File,
+        run: &Run<'_>,
+        open: &mut OpenOn<'_, Self::Meta>,
+        links: Option<&mut Self::Links<'_>>,
+    ) -> Result<()>;
+    fn member(file: &Self::File) -> crate::ArchiveMember;
+}
+
+/// [`Family::plan`] for the legacy families, whose buffered members are held whole.
+pub(crate) fn legacy_plan(split: bool, directory: bool, size: u64, run: &Run<'_>) -> Plan {
+    if split {
+        // Fails inline, as sequential extraction does.
+        Plan::Inline
+    } else if directory || run.verification || run.on_workers {
+        // Streamed to a sink or to an output opened for it, so only
+        // the decoder is held.
+        Plan::Batch(0)
+    } else if size > LEGACY_BATCH_BYTES {
+        Plan::Inline
+    } else {
+        Plan::Batch(size)
+    }
+}
+
+/// Whether members decode in one session in archive order rather than independently.
+pub(crate) fn decodes_in_one_session<F: Family>(
+    family: &F,
+    options: &crate::ArchiveReadOptions<'_>,
+) -> bool {
+    // Ordered total-output charging and salvage need it whatever the family.
+    options.max_total_output_bytes.is_some() || options.salvage || family.needs_one_session(options)
+}
+
+/// Whether settled extraction opens members on the decode workers, side by side.
+pub(crate) fn settles_on_workers<F: Family>(
+    family: &F,
+    options: &crate::ArchiveReadOptions<'_>,
+) -> bool {
+    let _cap = crate::parallel::ThreadCap::set(options.threads);
+    !decodes_in_one_session(family, options) && opens_on_workers(&options.reader_allowance())
+}
+
+/// Extracts `files`, which decode independently, side by side; with `settling`, outputs open on the workers where they can.
+pub(crate) fn extract_parallel<'f, F: Family>(
+    family: &F,
+    files: impl IntoIterator<Item = &'f F::File>,
+    options: crate::ArchiveReadOptions<'_>,
+    open: &mut OpenOn<'_, F::Meta>,
+    mut links: Option<&mut F::Links<'_>>,
+    verification: bool,
+    settling: Option<&Settling<'_, F::Meta>>,
+) -> Result<()>
+where
+    F::File: 'f,
+{
+    use crate::extraction_control::{finish_independent, holds_for_handler};
+    let allowance = options.reader_allowance();
+    let on_workers = settling.filter(|_| opens_on_workers(&allowance));
+    let run = Run {
+        options,
+        publication: ReadControl::for_options(&options),
+        capacity: family.capacity(&options),
+        allowance,
+        verification,
+        reports_links: links.is_some(),
+        on_workers: on_workers.is_some(),
+    };
+    let run = &run;
+    self::run(
+        files,
+        &mut (open, &mut links),
+        |file| family.plan(file, run),
+        |(open, links), members| {
+            if let Some(settling) = on_workers {
+                return write_on_workers(
+                    family,
+                    members,
+                    run,
+                    &mut **open,
+                    links.as_deref_mut(),
+                    settling,
+                );
+            }
+            run.allowance.batches(
+                members,
+                run.capacity,
+                !verification,
+                &mut (open, links),
+                |file| family.hint(file, run),
+                || options.check_cancelled(),
+                |file, local| match family.decode(file, run, local) {
+                    Err(error) if !holds_for_handler(&options, &error) => Err(error),
+                    decoded => Ok((file, decoded)),
+                },
+                |(open, links), (file, decoded)| {
+                    let published = decoded.and_then(|decoded| {
+                        family.publish(file, decoded, run, &mut ***open, links.as_deref_mut())
+                    });
+                    finish_independent(options, || F::member(file), settled(settling, published))
+                },
+            )
+        },
+        |(open, links), file| {
+            let extracted = family.inline(file, run, &mut **open, links.as_deref_mut());
+            finish_independent(options, || F::member(file), settled(settling, extracted))
+        },
+    )?;
+    options.check_cancelled()
 }
 
 #[cfg(test)]

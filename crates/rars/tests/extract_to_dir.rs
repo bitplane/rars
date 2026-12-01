@@ -683,9 +683,13 @@ fn a_member_the_handler_goes_past_leaves_no_file() {
 #[test]
 fn a_member_that_fails_verification_leaves_nothing_at_any_thread_count() {
     let root = scratch::case("extract-to-dir-unverified");
-    for (format, threads) in [ArchiveVersion::Rar29, ArchiveVersion::Rar50]
-        .into_iter()
-        .flat_map(|format| [1, 2, 8].map(|threads| (format, threads)))
+    for (format, threads) in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ]
+    .into_iter()
+    .flat_map(|format| [1, 2, 8].map(|threads| (format, threads)))
     {
         let with_a_corrupt_member = || corrupt_member_in(format);
         let root = root.join(format.to_string());
@@ -1341,6 +1345,8 @@ fn solid_and_non_solid_trees_extract_alike_at_any_thread_count() {
         (ArchiveVersion::Rar50, true),
         (ArchiveVersion::Rar29, false),
         (ArchiveVersion::Rar29, true),
+        (ArchiveVersion::Rar13, false),
+        (ArchiveVersion::Rar13, true),
     ] {
         let root = root.join(version.to_string());
         let mut builder = Builder::new(version).solid(solid);

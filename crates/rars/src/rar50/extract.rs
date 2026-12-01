@@ -79,8 +79,7 @@ use crate::crc32::{crc32, Crc32};
 use crate::crypto::rar50::Rar50Cipher;
 use crate::crypto::rar50::Rar50Keys;
 use crate::error::{Error, Result};
-use crate::extraction_control::{finish_independent, holds_for_handler};
-use crate::member_batches::{self, opens_on_workers, settled, Plan};
+use crate::member_batches::{self, settled, Plan};
 use crate::output_pipeline::{self, PipeError};
 use crate::volume_extract::{LazyChain, VolumeFeed};
 use std::io::{Read, Write};
@@ -1338,24 +1337,6 @@ impl Archive {
         )
     }
 
-    // Solid chains, ordered total-output charging and the shared scratch
-    // all need one session in archive order, as does salvage.
-    fn decodes_in_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool {
-        options.rar50_scratch.is_some()
-            || options.max_total_output_bytes.is_some()
-            || options.salvage
-            || self.main.is_solid()
-            || self
-                .files()
-                .any(|file| file.decoded_compression_info().is_ok_and(|info| info.solid))
-    }
-
-    /// Whether settled extraction opens members on the decode workers, side by side.
-    pub(crate) fn settles_on_workers(&self, options: &crate::ArchiveReadOptions<'_>) -> bool {
-        let _cap = crate::parallel::ThreadCap::set(options.threads);
-        !self.decodes_in_one_session(options) && opens_on_workers(&options.reader_allowance())
-    }
-
     fn parallel_to_impl(
         &self,
         options: crate::ArchiveReadOptions<'_>,
@@ -1365,7 +1346,7 @@ impl Archive {
         settling: Option<&Settling<'_>>,
     ) -> Result<()> {
         options.check_cancelled()?;
-        if self.decodes_in_one_session(&options) {
+        if member_batches::decodes_in_one_session(self, &options) {
             let redirections = match &redirect {
                 Some(_) => Redirections::Emit,
                 None if verification => Redirections::Verify,
@@ -1386,192 +1367,197 @@ impl Archive {
                 )
                 .map(|_| ());
         }
-
-        self.parallel_with(
+        member_batches::extract_parallel(
+            self,
+            self.files(),
             options,
             open,
             redirect,
             verification,
             settling,
-            &options.reader_allowance(),
-        )?;
-        options.check_cancelled()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn parallel_with(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        mut redirect: Option<&mut Redirect<'_>>,
-        verification: bool,
-        settling: Option<&Settling<'_>>,
-        allowance: &Allowance,
-    ) -> Result<()> {
-        let buffered_decode_limit = rar50_buffered_decode_limit(options);
-        let publication = crate::read_control::ReadControl::for_options(&options);
-        let redirections = if verification {
-            Redirections::Verify
-        } else {
-            Redirections::Skip
-        };
-        // Outputs opened as members start and written on the workers. A
-        // limited workspace keeps writing each member as it is published.
-        let on_workers = settling.filter(|_| opens_on_workers(allowance));
-        let plan = |file: &FileHeader| {
-            if file.is_split_before() || file.is_split_after() {
-                // Fails inline, as sequential extraction does.
-                Plan::Inline
-            } else if file.is_directory()
-                || redirections.redirects(file)
-                || ((verification || on_workers.is_some())
-                    && (file.is_stored() || file.should_stream_decode(buffered_decode_limit)))
-            {
-                // Nothing buffered: verified as it is read or streamed to a sink.
-                Plan::Batch(0)
-            } else if file.should_stream_decode(buffered_decode_limit) {
-                // Its writer has to be open while it streams.
-                Plan::Inline
-            } else {
-                Plan::Batch(file.unpacked_size)
-            }
-        };
-        // What a member holds while it decodes, for workspace admission.
-        let hint = |file: &FileHeader| {
-            if file.is_directory() || redirections.redirects(file) {
-                0
-            } else if file.is_stored() {
-                // Verified as it is read; otherwise buffered whole.
-                if verification || on_workers.is_some() {
-                    0
-                } else {
-                    file.unpacked_size
-                }
-            } else if file.should_stream_decode(buffered_decode_limit) {
-                file.streaming_workspace()
-            } else {
-                // A buffered decode holds the whole output, even for a sink.
-                file.unpacked_size
-                    .saturating_add(file.packed_size())
-                    .saturating_add(8192)
-            }
-        };
-        member_batches::run(
-            self.files(),
-            &mut (open, &mut redirect),
-            plan,
-            |ctx, members| {
-                if let Some(settling) = on_workers {
-                    let redirect = &mut ctx.1;
-                    return member_batches::write_on_workers(
-                        members,
-                        options,
-                        buffered_decode_limit,
-                        hint,
-                        |file| file.redirection.is_some(),
-                        |file| admit_member(file, options, settling, redirect.as_deref_mut()),
-                        |file, meta, writer| {
-                            write_opened_entry(
-                                self,
-                                file,
-                                meta,
-                                writer,
-                                buffered_decode_limit,
-                                options,
-                                allowance,
-                            )
-                        },
-                        settling,
-                        crate::rar50_member,
-                    );
-                }
-                allowance.batches(
-                    members,
-                    buffered_decode_limit,
-                    !verification,
-                    ctx,
-                    hint,
-                    || options.check_cancelled(),
-                    |file, local| {
-                        let decoded = decode_parallel_entry(
-                            self,
-                            file,
-                            buffered_decode_limit,
-                            options,
-                            verification,
-                            local,
-                        );
-                        match decoded {
-                            Err(error) if !holds_for_handler(&options, &error) => Err(error),
-                            decoded => Ok((file, decoded)),
-                        }
-                    },
-                    |(open, redirect), (file, entry)| {
-                        let published = entry.and_then(|entry| {
-                            let redirection = file
-                                .redirection
-                                .as_ref()
-                                .filter(|_| redirections.redirects(file));
-                            match (redirection, redirect.as_deref_mut()) {
-                                (Some(redirection), Some(redirect)) => {
-                                    publish_redirection(file, redirection, redirect, &options)
-                                }
-                                _ => member_batches::publish(
-                                    entry,
-                                    &mut **open,
-                                    &publication,
-                                    |meta| &meta.name,
-                                    |_, _| Ok(false),
-                                ),
-                            }
-                        });
-                        let published = settled(settling, published);
-                        finish_independent(options, || crate::rar50_member(file), published)
-                    },
-                )
-            },
-            |(open, redirect), file| {
-                let extracted = self.extract_inline(
-                    file,
-                    options,
-                    buffered_decode_limit,
-                    allowance,
-                    *open,
-                    redirect.as_deref_mut(),
-                );
-                let extracted = settled(settling, extracted);
-                finish_independent(options, || crate::rar50_member(file), extracted)
-            },
         )
     }
 }
 
-/// Checks a member and opens its output, or reports its redirection, with
-/// the checks sequential extraction makes first.
-fn admit_member(
-    file: &FileHeader,
-    options: crate::ArchiveReadOptions<'_>,
-    settling: &Settling<'_>,
-    redirect: Option<&mut Redirect<'_>>,
-) -> Ticket {
-    let checked = options.check_cancelled().and_then(|()| {
-        file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
-        file.check_output_limit(&crate::output_limit::OutputBudget::new(options))
-    });
-    if let Err(error) = checked {
-        return Ticket::Refused(error);
+/// Verification checks a redirection's data; extraction skips it.
+fn run_redirections(run: &member_batches::Run<'_>) -> Redirections {
+    if run.verification {
+        Redirections::Verify
+    } else {
+        Redirections::Skip
     }
-    if let Some(redirection) = &file.redirection {
-        return Ticket::Linked(match redirect {
-            Some(redirect) => publish_redirection(file, redirection, redirect, &options),
-            None => Ok(()),
-        });
+}
+
+impl member_batches::Family for Archive {
+    type File = FileHeader;
+    type Meta = ExtractedEntryMeta;
+    type Links<'l> = Redirect<'l>;
+
+    // Solid chains and the shared scratch need one session in archive order.
+    fn needs_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool {
+        options.rar50_scratch.is_some()
+            || self.main.is_solid()
+            || self
+                .files()
+                .any(|file| file.decoded_compression_info().is_ok_and(|info| info.solid))
     }
-    let meta = file.metadata();
-    let opened = settling
-        .open(&meta)
-        .and_then(|writer| options.check_cancelled().map(|()| writer));
-    Ticket::Opened(meta, opened)
+
+    fn capacity(&self, options: &crate::ArchiveReadOptions<'_>) -> u64 {
+        rar50_buffered_decode_limit(*options)
+    }
+
+    fn plan(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> Plan {
+        let buffered_decode_limit = run.capacity;
+        if file.is_split_before() || file.is_split_after() {
+            // Fails inline, as sequential extraction does.
+            Plan::Inline
+        } else if file.is_directory()
+            || run_redirections(run).redirects(file)
+            || ((run.verification || run.on_workers)
+                && (file.is_stored() || file.should_stream_decode(buffered_decode_limit)))
+        {
+            // Nothing buffered: verified as it is read or streamed to a sink.
+            Plan::Batch(0)
+        } else if file.should_stream_decode(buffered_decode_limit) {
+            // Its writer has to be open while it streams.
+            Plan::Inline
+        } else {
+            Plan::Batch(file.unpacked_size)
+        }
+    }
+
+    fn hint(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> u64 {
+        if file.is_directory() || run_redirections(run).redirects(file) {
+            0
+        } else if file.is_stored() {
+            // Verified as it is read; otherwise buffered whole.
+            if run.verification || run.on_workers {
+                0
+            } else {
+                file.unpacked_size
+            }
+        } else if file.should_stream_decode(run.capacity) {
+            file.streaming_workspace()
+        } else {
+            // A buffered decode holds the whole output, even for a sink.
+            file.unpacked_size
+                .saturating_add(file.packed_size())
+                .saturating_add(8192)
+        }
+    }
+
+    fn is_link(&self, file: &FileHeader, _: &member_batches::Run<'_>) -> bool {
+        file.redirection.is_some()
+    }
+
+    fn link(
+        &self,
+        file: &FileHeader,
+        run: &member_batches::Run<'_>,
+        _: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        links: Option<&mut Redirect<'_>>,
+    ) -> Result<()> {
+        run.options.check_cancelled()?;
+        self.check(file, &file.metadata(), run)?;
+        match (&file.redirection, links) {
+            (Some(redirection), Some(redirect)) => {
+                publish_redirection(file, redirection, redirect, &run.options)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn meta(&self, file: &FileHeader) -> ExtractedEntryMeta {
+        file.metadata()
+    }
+
+    fn name(meta: &ExtractedEntryMeta) -> &[u8] {
+        &meta.name
+    }
+
+    fn check(
+        &self,
+        file: &FileHeader,
+        _: &ExtractedEntryMeta,
+        run: &member_batches::Run<'_>,
+    ) -> Result<()> {
+        file.check_dictionary_limit(run.options.rar50_dictionary_size_limit)?;
+        file.check_output_limit(&crate::output_limit::OutputBudget::new(run.options))
+    }
+
+    fn write(
+        &self,
+        file: &FileHeader,
+        meta: &ExtractedEntryMeta,
+        writer: Box<dyn Write + Send>,
+        run: &member_batches::Run<'_>,
+    ) -> Result<()> {
+        write_opened_entry(
+            self,
+            file,
+            meta,
+            writer,
+            run.capacity,
+            run.options,
+            &run.allowance,
+        )
+    }
+
+    fn decode(
+        &self,
+        file: &FileHeader,
+        run: &member_batches::Run<'_>,
+        allowance: &Allowance,
+    ) -> Result<ParallelExtractedEntry> {
+        decode_parallel_entry(
+            self,
+            file,
+            run.capacity,
+            run.options,
+            run.verification,
+            allowance,
+        )
+    }
+
+    fn publish(
+        &self,
+        file: &FileHeader,
+        decoded: ParallelExtractedEntry,
+        run: &member_batches::Run<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        links: Option<&mut Redirect<'_>>,
+    ) -> Result<()> {
+        let redirection = file
+            .redirection
+            .as_ref()
+            .filter(|_| run_redirections(run).redirects(file));
+        match (redirection, links) {
+            (Some(redirection), Some(redirect)) => {
+                publish_redirection(file, redirection, redirect, &run.options)
+            }
+            _ => member_batches::publish(
+                decoded,
+                open,
+                &run.publication,
+                |meta| &meta.name,
+                |_, _| Ok(false),
+            ),
+        }
+    }
+
+    fn inline(
+        &self,
+        file: &FileHeader,
+        run: &member_batches::Run<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        links: Option<&mut Redirect<'_>>,
+    ) -> Result<()> {
+        self.extract_inline(file, run.options, run.capacity, &run.allowance, open, links)
+    }
+
+    fn member(file: &FileHeader) -> crate::ArchiveMember {
+        crate::rar50_member(file)
+    }
 }
 
 /// Writes one member to the output opened for it and closes it, on a worker.
@@ -1610,7 +1596,6 @@ fn write_opened_entry(
 }
 
 pub(crate) type Settling<'a> = member_batches::Settling<'a, ExtractedEntryMeta>;
-type Ticket = member_batches::Ticket<ExtractedEntryMeta>;
 
 /// Hands a failed member to the error handler and carries the session on as it chose.
 fn finish_solid_member<'a>(

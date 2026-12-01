@@ -738,8 +738,6 @@ fn publishing_leaves_the_calling_thread_only_where_members_open_one_at_a_time() 
             }
             extract_archive(&archive(solid), read, None, &outputs).unwrap();
             let outputs = outputs.into_inner().unwrap();
-            // RAR 1.3 has no parallel decode: its members always open one at a time.
-            let on_thread = on_thread || version == crate::ArchiveVersion::Rar13;
             assert_eq!(
                 outputs.engine.publisher.on_thread(),
                 on_thread,
@@ -750,7 +748,7 @@ fn publishing_leaves_the_calling_thread_only_where_members_open_one_at_a_time() 
                 assert_eq!(
                     fs::read(root.join(format!("f{n}"))).unwrap(),
                     [b'x'; 64],
-                    "{case}"
+                    "{version} {case}"
                 );
             }
         }
