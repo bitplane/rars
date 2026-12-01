@@ -705,7 +705,11 @@ fn a_member_under_a_link_the_run_made_replaces_it_with_a_directory() {
 #[cfg(all(feature = "parallel", feature = "write"))]
 #[test]
 fn publishing_leaves_the_calling_thread_only_where_members_open_one_at_a_time() {
-    for version in [crate::ArchiveVersion::Rar29, crate::ArchiveVersion::Rar50] {
+    for version in [
+        crate::ArchiveVersion::Rar13,
+        crate::ArchiveVersion::Rar29,
+        crate::ArchiveVersion::Rar50,
+    ] {
         let archive = |solid: bool| {
             let mut builder = crate::Builder::new(version).solid(solid);
             for n in 0..8 {
@@ -734,7 +738,14 @@ fn publishing_leaves_the_calling_thread_only_where_members_open_one_at_a_time() 
             }
             extract_archive(&archive(solid), read, None, &outputs).unwrap();
             let outputs = outputs.into_inner().unwrap();
-            assert_eq!(outputs.engine.publisher.on_thread(), on_thread, "{case}");
+            // RAR 1.3 has no parallel decode: its members always open one at a time.
+            let on_thread = on_thread || version == crate::ArchiveVersion::Rar13;
+            assert_eq!(
+                outputs.engine.publisher.on_thread(),
+                on_thread,
+                "{version} {case}"
+            );
+            outputs.finish(Ok(())).unwrap();
             for n in 0..8 {
                 assert_eq!(
                     fs::read(root.join(format!("f{n}"))).unwrap(),

@@ -967,6 +967,15 @@ impl Archive {
         }
     }
 
+    /// Whether settled extraction opens members on the decode workers, side by side.
+    pub(crate) fn settles_on_workers(&self, options: &ArchiveReadOptions<'_>) -> bool {
+        match self {
+            Self::Rar13(_) => false,
+            Self::Rar15To40(archive) => archive.settles_on_workers(options),
+            Self::Rar50Plus(archive) => archive.settles_on_workers(options),
+        }
+    }
+
     /// Whether this archive is one volume of a set.
     pub fn is_volume(&self) -> bool {
         match self {

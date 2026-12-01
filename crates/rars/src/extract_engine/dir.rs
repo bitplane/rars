@@ -174,18 +174,10 @@ pub fn extract_archive(
     let settled = |_: &crate::ExtractedEntryMeta, outcome| lock().settle(outcome);
     let ahead = lock().can_open_ahead();
     let settling_all = ahead && select.is_none() && !read.salvage;
-    // RAR 5's write lane and the decode workers hand outputs to other threads.
-    let (elsewhere, on_workers) = match archive {
-        crate::Archive::Rar50Plus(archive) if settling_all => {
-            (true, archive.settles_on_workers(&read))
-        }
-        crate::Archive::Rar15To40(archive) if settling_all => {
-            let on_workers = archive.settles_on_workers(&read);
-            (on_workers, on_workers)
-        }
-        _ => (false, false),
-    };
-    lock().written_elsewhere(elsewhere);
+    let on_workers = settling_all && archive.settles_on_workers(&read);
+    // RAR 5's write lane hands outputs to other threads even where members open one at a time.
+    let lane = settling_all && matches!(archive, crate::Archive::Rar50Plus(_));
+    lock().written_elsewhere(on_workers || lane);
     lock().opens_in_parallel(on_workers);
     if select.is_none() && !ahead {
         return crate::output_links::settle_in_order(
