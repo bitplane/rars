@@ -1,6 +1,6 @@
 [package]
 name = "rars-benches"
-version = "0.13.1"
+version = "0.13.2"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
