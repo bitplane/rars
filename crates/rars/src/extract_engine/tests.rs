@@ -1434,3 +1434,31 @@ fn mapped_path(
         Err(error) => panic!("{error}"),
     }
 }
+
+#[cfg(feature = "parallel")]
+#[test]
+fn members_opening_in_parallel_publish_on_the_calling_thread() {
+    let _cap = crate::parallel::ThreadCap::set(Some(8));
+    for parallel in [true, false] {
+        let root = scratch(&format!("opens-in-parallel-{parallel}"));
+        let mut state = ExtractEngine::new(
+            &root,
+            OverwritePolicy::Always,
+            false,
+            false,
+            ArchiveFamily::Rar50Plus,
+        );
+        state.opens_in_parallel(parallel);
+        write_verified(
+            &mut state,
+            &ExtractedEntryMeta::new(b"file.txt".to_vec(), None, 0, false),
+            b"data",
+        );
+        assert_eq!(state.publisher.on_thread(), !parallel);
+        if parallel {
+            assert_eq!(fs::read(root.join("file.txt")).unwrap(), b"data");
+        }
+        state.publish().unwrap();
+        assert_eq!(fs::read(root.join("file.txt")).unwrap(), b"data");
+    }
+}

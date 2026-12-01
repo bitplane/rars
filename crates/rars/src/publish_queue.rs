@@ -124,6 +124,11 @@ impl<P: PublishStep> PublishQueue<P> {
         self.threaded = allowed;
     }
 
+    #[cfg(test)]
+    pub(crate) fn on_thread(&self) -> bool {
+        self.worker.is_some()
+    }
+
     /// The state publishing changes; never hold it across [`Self::submit`], which can lock it.
     pub fn state(&self) -> MutexGuard<'_, P> {
         lock(&self.shared.state)
@@ -430,7 +435,7 @@ mod tests {
             queue.submit(7);
             // Published before `submit` returned, with no wait.
             assert_eq!(queue.state().published, vec![7]);
-            assert!(queue.worker.is_none());
+            assert!(!queue.on_thread());
         });
     }
 }

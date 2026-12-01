@@ -150,6 +150,8 @@ pub struct ExtractEngine<'a> {
     settled: usize,
     /// Staged files are created as they are written, since the library may write them on other threads.
     written_elsewhere: bool,
+    /// Publishing may leave the calling thread, as the opening mode and the caller allow.
+    may_publish_on_thread: bool,
     /// What each member opened and not yet settled left.
     unsettled: VecDeque<Opened>,
 }
@@ -210,20 +212,29 @@ impl<'a> ExtractEngine<'a> {
             look_in_made_directories: false,
             settled: 0,
             written_elsewhere: false,
+            // In place, opening writes the destination; flattened, it claims names publishing keeps.
+            may_publish_on_thread: !in_place && !flatten,
             unsettled: VecDeque::new(),
         };
         state
             .publisher
             .state()
             .set_repeats_allowed(state.repeats_allowed());
-        // In place, opening writes the destination; flattened, it claims names publishing keeps.
-        state.publisher.publish_on_thread(!in_place && !flatten);
+        let on_thread = state.may_publish_on_thread;
+        state.publisher.publish_on_thread(on_thread);
         state
     }
 
     /// For callers whose own output follows each publish as it happens.
     pub fn publish_on_calling_thread(&mut self) {
+        self.may_publish_on_thread = false;
         self.publisher.publish_on_thread(false);
+    }
+
+    /// Parallel opens already overlap publishing; a publish thread only contends with them for directories.
+    pub fn opens_in_parallel(&mut self, parallel: bool) {
+        self.publisher
+            .publish_on_thread(self.may_publish_on_thread && !parallel);
     }
 
     pub fn ignore_modes(&mut self) {

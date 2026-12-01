@@ -1342,6 +1342,24 @@ impl Archive {
         )
     }
 
+    // Solid chains, ordered total-output charging and the shared scratch
+    // all need one session in archive order, as does salvage.
+    fn decodes_in_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool {
+        options.rar50_scratch.is_some()
+            || options.max_total_output_bytes.is_some()
+            || options.salvage
+            || self.main.is_solid()
+            || self
+                .files()
+                .any(|file| file.decoded_compression_info().is_ok_and(|info| info.solid))
+    }
+
+    /// Whether settled extraction opens members on the decode workers, side by side.
+    pub(crate) fn settles_on_workers(&self, options: &crate::ArchiveReadOptions<'_>) -> bool {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
+        !self.decodes_in_one_session(options) && opens_on_workers(&options.reader_allowance())
+    }
+
     fn parallel_to_impl(
         &self,
         options: crate::ArchiveReadOptions<'_>,
@@ -1351,16 +1369,7 @@ impl Archive {
         settling: Option<&Settling<'_>>,
     ) -> Result<()> {
         options.check_cancelled()?;
-        // Solid chains, ordered total-output charging and the shared scratch
-        // all need one session in archive order, as does salvage.
-        if options.rar50_scratch.is_some()
-            || options.max_total_output_bytes.is_some()
-            || options.salvage
-            || self.main.is_solid()
-            || self
-                .files()
-                .any(|file| file.decoded_compression_info().is_ok_and(|info| info.solid))
-        {
+        if self.decodes_in_one_session(&options) {
             let redirections = match &redirect {
                 Some(_) => Redirections::Emit,
                 None if verification => Redirections::Verify,
@@ -1412,11 +1421,7 @@ impl Archive {
         };
         // Outputs opened as members start and written on the workers. A
         // limited workspace keeps writing each member as it is published.
-        let on_workers = settling.filter(|_| {
-            !allowance.is_limited()
-                && crate::parallel::default_window() > 1
-                && crate::parallel::may_spawn()
-        });
+        let on_workers = settling.filter(|_| opens_on_workers(allowance));
         let plan = |file: &FileHeader| {
             if file.is_split_before() || file.is_split_after() {
                 // Fails inline, as sequential extraction does.
@@ -1703,6 +1708,10 @@ fn write_opened_entry(
         session.write_file_to_with_history(archive, file, writer, history)
     })?;
     options.check_cancelled()
+}
+
+fn opens_on_workers(allowance: &Allowance) -> bool {
+    !allowance.is_limited() && crate::parallel::default_window() > 1 && crate::parallel::may_spawn()
 }
 
 /// The caller's callbacks for [`Archive::extract_settled`].

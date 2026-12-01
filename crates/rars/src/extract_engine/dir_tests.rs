@@ -701,3 +701,45 @@ fn a_member_under_a_link_the_run_made_replaces_it_with_a_directory() {
         }
     }
 }
+
+#[cfg(all(feature = "parallel", feature = "write"))]
+#[test]
+fn publishing_leaves_the_calling_thread_only_where_members_open_one_at_a_time() {
+    let archive = |solid: bool| {
+        let mut builder = crate::Builder::new(crate::ArchiveVersion::Rar50).solid(solid);
+        for n in 0..8 {
+            builder
+                .add_bytes(format!("f{n}").into_bytes(), vec![b'x'; 64], None, None)
+                .unwrap();
+        }
+        crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+    };
+    let cases = [
+        ("non-solid", false, None, false),
+        ("solid", true, None, true),
+        ("limited workspace", false, Some(64 << 20), true),
+    ];
+    for (case, solid, workspace, on_thread) in cases {
+        let root = crate::scratch::case(&format!("rars-dir-publish-thread-{case}"));
+        let outputs = Mutex::new(DirExtraction::new(
+            &root,
+            crate::ArchiveFamily::Rar50Plus,
+            None,
+            mode(OverwritePolicy::Always),
+        ));
+        let mut read = crate::ArchiveReadOptions::new().with_threads(8);
+        if let Some(limit) = workspace {
+            read = read.with_max_reader_workspace_bytes(limit);
+        }
+        extract_archive(&archive(solid), read, None, &outputs).unwrap();
+        let outputs = outputs.into_inner().unwrap();
+        assert_eq!(outputs.engine.publisher.on_thread(), on_thread, "{case}");
+        for n in 0..8 {
+            assert_eq!(
+                fs::read(root.join(format!("f{n}"))).unwrap(),
+                [b'x'; 64],
+                "{case}"
+            );
+        }
+    }
+}

@@ -1322,3 +1322,38 @@ fn links_to_a_skipped_symlink_fail_as_their_own_members() {
         "{error}"
     );
 }
+
+#[test]
+fn solid_and_non_solid_trees_extract_alike_at_any_thread_count() {
+    let root = scratch::case("extract-to-dir-thread-counts");
+    let content = |n: usize| format!("member {n} ").repeat(n % 7 + 1).into_bytes();
+    for solid in [false, true] {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).solid(solid);
+        for n in 0..40 {
+            builder
+                .add_bytes(
+                    format!("d{}/f{n}.txt", n % 4).into_bytes(),
+                    content(n),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let archive = read(builder.to_bytes().unwrap());
+        for threads in [1, 2, 8] {
+            let out = root.join(format!("solid-{solid}-threads-{threads}"));
+            let options = ExtractDirOptions::new()
+                .with_read_options(ArchiveReadOptions::new().with_threads(threads));
+            archive.extract_to_dir(&out, &options).unwrap();
+            for n in 0..40 {
+                let path = out.join(format!("d{}/f{n}.txt", n % 4));
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    content(n),
+                    "solid={solid} threads={threads}"
+                );
+            }
+            assert_eq!(tree(&out).len(), 44, "solid={solid} threads={threads}");
+        }
+    }
+}
