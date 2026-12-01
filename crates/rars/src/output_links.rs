@@ -175,10 +175,20 @@ where
     L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
     S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()> + Send,
 {
-    if let (SettledSource::Archive(crate::Archive::Rar50Plus(archive)), None, false) =
-        (source, select, options.salvage)
-    {
-        return extract_rar50_settling_all(archive, options, open, link, settled);
+    if let (SettledSource::Archive(archive), None, false) = (source, select, options.salvage) {
+        match archive {
+            crate::Archive::Rar50Plus(archive) => {
+                return settling_all(open, settled, |open, settled| {
+                    extract_rar50_settled_with_links(archive, options, open, link, settled)
+                });
+            }
+            crate::Archive::Rar15To40(archive) if archive.settles_on_workers(&options) => {
+                return settling_all(open, settled, |open, settled| {
+                    extract_rar15_40_settled(archive, options, open, link, settled)
+                });
+            }
+            _ => {}
+        }
     }
     settle_walk(
         options,
@@ -332,30 +342,58 @@ where
     result
 }
 
-/// Settles what the write lane left open when the call fails, so every member opened settles.
-fn extract_rar50_settling_all<F, L, S>(
-    archive: &crate::rar50::Archive,
+/// [`extract_rar50_settled_with_links`] for a non-solid RAR 1.5-4 archive whose members open on the workers.
+fn extract_rar15_40_settled<F, L, S>(
+    archive: &crate::rar15_40::Archive,
     options: crate::ArchiveReadOptions<'_>,
     mut open: F,
-    link: L,
-    settled: S,
+    mut link: L,
+    mut settled: S,
 ) -> Result<()>
 where
     F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
     L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
+    S: FnMut(&crate::ExtractedEntryMeta, bool) -> Result<()>,
+{
+    let _cap = crate::parallel::ThreadCap::set(options.threads);
+    options.check_cancelled()?;
+    archive.extract_settled(
+        options,
+        &mut |meta| open(&crate::rar15_40_meta(meta)),
+        &mut |meta, target| {
+            link(
+                &crate::rar15_40_meta(meta),
+                ExtractedLink::Symlink {
+                    target,
+                    directory: false,
+                },
+            )
+        },
+        &mut |meta, verified| settled(&crate::rar15_40_meta(meta), verified),
+    )
+}
+
+/// Settles what a run left open when it fails, so every member opened settles.
+fn settling_all<F, S>(
+    mut open: F,
+    settled: S,
+    run: impl FnOnce(
+        &mut dyn FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
+        &mut dyn FnMut(&crate::ExtractedEntryMeta, bool) -> Result<()>,
+    ) -> Result<()>,
+) -> Result<()>
+where
+    F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
     S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>,
 {
     let opened = std::cell::RefCell::new(std::collections::VecDeque::new());
     let settled = std::cell::RefCell::new(settled);
-    let result = extract_rar50_settled_with_links(
-        archive,
-        options,
-        |meta| {
+    let result = run(
+        &mut |meta| {
             opened.borrow_mut().push_back(meta.clone());
             open(meta)
         },
-        link,
-        |meta, verified| {
+        &mut |meta, verified| {
             opened.borrow_mut().pop_front();
             let outcome = if verified {
                 Settled::Verified

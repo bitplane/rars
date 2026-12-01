@@ -80,7 +80,7 @@ use crate::crypto::rar50::Rar50Cipher;
 use crate::crypto::rar50::Rar50Keys;
 use crate::error::{Error, Result};
 use crate::extraction_control::{finish_independent, holds_for_handler};
-use crate::member_batches::{self, Plan};
+use crate::member_batches::{self, opens_on_workers, settled, Plan};
 use crate::output_pipeline::{self, PipeError};
 use crate::volume_extract::{LazyChain, VolumeFeed};
 use std::io::{Read, Write};
@@ -1311,11 +1311,7 @@ impl Archive {
         redirect: &mut dyn FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
         settled: &mut dyn FnMut(&ExtractedEntryMeta, bool) -> Result<()>,
     ) -> Result<()> {
-        let settling = Settling {
-            open: std::cell::RefCell::new(open),
-            settled: std::cell::RefCell::new(settled),
-            opened: std::cell::RefCell::new(None),
-        };
+        let settling = Settling::new(open, settled);
         self.parallel_to_impl(
             options,
             &mut |meta| settling.open_tracked(meta),
@@ -1466,14 +1462,27 @@ impl Archive {
             plan,
             |ctx, members| {
                 if let Some(settling) = on_workers {
-                    return self.write_on_workers(
+                    let redirect = &mut ctx.1;
+                    return member_batches::write_on_workers(
                         members,
                         options,
                         buffered_decode_limit,
-                        allowance,
-                        &hint,
+                        hint,
+                        |file| file.redirection.is_some(),
+                        |file| admit_member(file, options, settling, redirect.as_deref_mut()),
+                        |file, meta, writer| {
+                            write_opened_entry(
+                                self,
+                                file,
+                                meta,
+                                writer,
+                                buffered_decode_limit,
+                                options,
+                                allowance,
+                            )
+                        },
                         settling,
-                        ctx.1.as_deref_mut(),
+                        crate::rar50_member,
                     );
                 }
                 allowance.batches(
@@ -1535,144 +1544,34 @@ impl Archive {
             },
         )
     }
+}
 
-    /// Runs `members` as [`Limited::batches`](crate::codec::workspace::Limited::batches) does for an
-    /// unlimited workspace, except that each member's output is opened on this
-    /// thread as the member is admitted, in archive order, and written and
-    /// closed on its worker; publishing it only settles it. A redirection
-    /// waits until every member before it has settled and is reported as it
-    /// is admitted, so the caller sees each link once the members before it
-    /// are verified and before any member after it is opened, as in
-    /// sequential extraction.
-    #[allow(clippy::too_many_arguments)]
-    fn write_on_workers(
-        &self,
-        members: &[(&FileHeader, u64)],
-        options: crate::ArchiveReadOptions<'_>,
-        buffered_decode_limit: u64,
-        allowance: &Allowance,
-        hint: &impl Fn(&FileHeader) -> u64,
-        settling: &Settling<'_>,
-        mut redirect: Option<&mut Redirect<'_>>,
-    ) -> Result<usize> {
-        options.check_cancelled()?;
-        let window = crate::parallel::default_window().max(1);
-        // Nothing is held once a member is written.
-        let room =
-            member_batches::Room::new(buffered_decode_limit, member_batches::running_workspace());
-        // Once a member fails before it is decoded, as when its output cannot
-        // be opened, nothing after it is opened until it has settled.
-        let failed = std::cell::Cell::new(false);
-        crate::parallel::map_ordered_with_tickets(
-            members,
-            window,
-            |(file, cost), idle| {
-                let admitted = (idle || (!failed.get() && file.redirection.is_none()))
-                    && room.admit(cost, hint(file), idle);
-                if !admitted {
-                    return None;
-                }
-                let ticket = Ticket::admit(file, options, settling, redirect.as_deref_mut());
-                failed.set(ticket.failed());
-                Some(ticket)
-            },
-            |(file, cost)| room.finished(cost, hint(file), false),
-            |_| {},
-            |(file, _), ticket| {
-                let written = match ticket {
-                    Ticket::Refused(error) => Written::Unopened(Err(error)),
-                    Ticket::Linked(result) => Written::Unopened(result),
-                    Ticket::Opened(meta, Ok(writer)) => {
-                        let result = write_opened_entry(
-                            self,
-                            file,
-                            &meta,
-                            writer,
-                            buffered_decode_limit,
-                            options,
-                            allowance,
-                        );
-                        Written::Opened(meta, result)
-                    }
-                    // Raised as the member settles, as when it was published.
-                    Ticket::Opened(meta, Err(error)) => {
-                        return Ok((file, Written::Opened(meta, Err(error))))
-                    }
-                };
-                match written {
-                    Written::Unopened(Err(error)) | Written::Opened(_, Err(error))
-                        if !holds_for_handler(&options, &error) =>
-                    {
-                        Err(error)
-                    }
-                    written => Ok((file, written)),
-                }
-            },
-            |(file, written)| {
-                let result = match written {
-                    Written::Unopened(result) => result,
-                    Written::Opened(meta, result) => settling.settle(&meta, result),
-                };
-                finish_independent(options, || crate::rar50_member(file), result)
-            },
-        )?;
-        Ok(members.len())
+/// Checks a member and opens its output, or reports its redirection, with
+/// the checks sequential extraction makes first.
+fn admit_member(
+    file: &FileHeader,
+    options: crate::ArchiveReadOptions<'_>,
+    settling: &Settling<'_>,
+    redirect: Option<&mut Redirect<'_>>,
+) -> Ticket {
+    let checked = options.check_cancelled().and_then(|()| {
+        file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
+        file.check_output_limit(&crate::output_limit::OutputBudget::new(options))
+    });
+    if let Err(error) = checked {
+        return Ticket::Refused(error);
     }
-}
-
-/// What a member admitted by [`Archive::write_on_workers`] takes to its worker.
-enum Ticket {
-    /// Failed before its output was opened.
-    Refused(Error),
-    /// A redirection, reported as it was admitted.
-    Linked(Result<()>),
-    /// Its output, or why that could not be opened.
-    Opened(ExtractedEntryMeta, Result<Box<dyn Write + Send>>),
-}
-
-impl Ticket {
-    /// Checks a member and opens its output, or reports its redirection, with
-    /// the checks sequential extraction makes first.
-    fn admit(
-        file: &FileHeader,
-        options: crate::ArchiveReadOptions<'_>,
-        settling: &Settling<'_>,
-        redirect: Option<&mut Redirect<'_>>,
-    ) -> Self {
-        let checked = options.check_cancelled().and_then(|()| {
-            file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
-            file.check_output_limit(&crate::output_limit::OutputBudget::new(options))
+    if let Some(redirection) = &file.redirection {
+        return Ticket::Linked(match redirect {
+            Some(redirect) => publish_redirection(file, redirection, redirect, &options),
+            None => Ok(()),
         });
-        if let Err(error) = checked {
-            return Self::Refused(error);
-        }
-        if let Some(redirection) = &file.redirection {
-            return Self::Linked(match redirect {
-                Some(redirect) => publish_redirection(file, redirection, redirect, &options),
-                None => Ok(()),
-            });
-        }
-        let meta = file.metadata();
-        let opened = settling
-            .open(&meta)
-            .and_then(|writer| options.check_cancelled().map(|()| writer));
-        Self::Opened(meta, opened)
     }
-
-    fn failed(&self) -> bool {
-        matches!(
-            self,
-            Self::Refused(_) | Self::Linked(Err(_)) | Self::Opened(_, Err(_))
-        )
-    }
-}
-
-/// What a worker hands back to [`Archive::write_on_workers`].
-enum Written {
-    /// A redirection, or a member that failed before its output was opened.
-    Unopened(Result<()>),
-    /// A member whose output was opened, and whether it was written and verified.
-    Opened(ExtractedEntryMeta, Result<()>),
+    let meta = file.metadata();
+    let opened = settling
+        .open(&meta)
+        .and_then(|writer| options.check_cancelled().map(|()| writer));
+    Ticket::Opened(meta, opened)
 }
 
 /// Writes one member to the output opened for it and closes it, on a worker.
@@ -1710,44 +1609,8 @@ fn write_opened_entry(
     options.check_cancelled()
 }
 
-fn opens_on_workers(allowance: &Allowance) -> bool {
-    !allowance.is_limited() && crate::parallel::default_window() > 1 && crate::parallel::may_spawn()
-}
-
-/// The caller's callbacks for [`Archive::extract_settled`].
-pub(crate) struct Settling<'a> {
-    open: std::cell::RefCell<&'a mut OpenSend<'a>>,
-    settled: std::cell::RefCell<&'a mut Settle<'a>>,
-    /// The member a path writing on this thread opened last, until it settles.
-    opened: std::cell::RefCell<Option<ExtractedEntryMeta>>,
-}
-
-type OpenSend<'a> = dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write + Send>> + 'a;
-type Settle<'a> = dyn FnMut(&ExtractedEntryMeta, bool) -> Result<()> + 'a;
-
-impl Settling<'_> {
-    fn open(&self, meta: &ExtractedEntryMeta) -> Result<Box<dyn Write + Send>> {
-        (self.open.borrow_mut())(meta)
-    }
-
-    /// Opens a member's output for a path that writes it on this thread, and
-    /// remembers to settle it.
-    fn open_tracked(&self, meta: &ExtractedEntryMeta) -> Result<Box<dyn Write>> {
-        *self.opened.borrow_mut() = Some(meta.clone());
-        self.open(meta).map(|writer| writer as Box<dyn Write>)
-    }
-
-    fn settle(&self, meta: &ExtractedEntryMeta, result: Result<()>) -> Result<()> {
-        let mut settled = self.settled.borrow_mut();
-        match result {
-            Ok(()) => settled(meta, true),
-            Err(error) => {
-                settled(meta, false)?;
-                Err(error)
-            }
-        }
-    }
-}
+pub(crate) type Settling<'a> = member_batches::Settling<'a, ExtractedEntryMeta>;
+type Ticket = member_batches::Ticket<ExtractedEntryMeta>;
 
 /// Hands a failed member to the error handler and carries the session on as it chose.
 fn finish_solid_member<'a>(
@@ -1772,18 +1635,6 @@ fn finish_solid_member<'a>(
         None => {}
     }
     Ok(())
-}
-
-/// Settles the member a path writing on this thread opened, if it opened one.
-fn settled(settling: Option<&Settling<'_>>, result: Result<()>) -> Result<()> {
-    let Some(settling) = settling else {
-        return result;
-    };
-    let opened = settling.opened.borrow_mut().take();
-    match opened {
-        Some(meta) => settling.settle(&meta, result),
-        None => result,
-    }
 }
 
 type Redirect<'a> = dyn FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()> + 'a;

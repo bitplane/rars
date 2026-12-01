@@ -173,15 +173,20 @@ pub fn extract_archive(
     let link = |meta: &crate::ExtractedEntryMeta, made: ExtractedLink<'_>| lock().link(meta, made);
     let settled = |_: &crate::ExtractedEntryMeta, outcome| lock().settle(outcome);
     let ahead = lock().can_open_ahead();
-    let rar50 = match archive {
-        crate::Archive::Rar50Plus(archive) if ahead && select.is_none() && !read.salvage => {
-            Some(archive)
+    let settling_all = ahead && select.is_none() && !read.salvage;
+    // RAR 5's write lane and the decode workers hand outputs to other threads.
+    let (elsewhere, on_workers) = match archive {
+        crate::Archive::Rar50Plus(archive) if settling_all => {
+            (true, archive.settles_on_workers(&read))
         }
-        _ => None,
+        crate::Archive::Rar15To40(archive) if settling_all => {
+            let on_workers = archive.settles_on_workers(&read);
+            (on_workers, on_workers)
+        }
+        _ => (false, false),
     };
-    // Only RAR 5's write lane hands outputs to other threads.
-    lock().written_elsewhere(rar50.is_some());
-    lock().opens_in_parallel(rar50.is_some_and(|archive| archive.settles_on_workers(&read)));
+    lock().written_elsewhere(elsewhere);
+    lock().opens_in_parallel(on_workers);
     if select.is_none() && !ahead {
         return crate::output_links::settle_in_order(
             read,

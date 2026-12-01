@@ -340,6 +340,171 @@ fn side_by_side<T: Copy + Send, O: Send>(
     Ok((published, None))
 }
 
+/// Whether settled extraction can open members as they are admitted and write them on the workers.
+pub(crate) fn opens_on_workers(allowance: &crate::codec::workspace::Allowance) -> bool {
+    !allowance.is_limited() && crate::parallel::default_window() > 1 && crate::parallel::may_spawn()
+}
+
+/// The caller's callbacks for settled extraction.
+pub(crate) struct Settling<'a, M> {
+    open: std::cell::RefCell<&'a mut OpenSend<'a, M>>,
+    settled: std::cell::RefCell<&'a mut Settle<'a, M>>,
+    /// The member a path writing on this thread opened last, until it settles.
+    opened: std::cell::RefCell<Option<M>>,
+}
+
+pub(crate) type OpenSend<'a, M> = dyn FnMut(&M) -> Result<Box<dyn Write + Send>> + 'a;
+pub(crate) type Settle<'a, M> = dyn FnMut(&M, bool) -> Result<()> + 'a;
+
+impl<'a, M: Clone> Settling<'a, M> {
+    pub(crate) fn new(open: &'a mut OpenSend<'a, M>, settled: &'a mut Settle<'a, M>) -> Self {
+        Self {
+            open: std::cell::RefCell::new(open),
+            settled: std::cell::RefCell::new(settled),
+            opened: std::cell::RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn open(&self, meta: &M) -> Result<Box<dyn Write + Send>> {
+        (self.open.borrow_mut())(meta)
+    }
+
+    /// Opens a member's output for a path that writes it on this thread, and
+    /// remembers to settle it.
+    pub(crate) fn open_tracked(&self, meta: &M) -> Result<Box<dyn Write>> {
+        *self.opened.borrow_mut() = Some(meta.clone());
+        self.open(meta).map(|writer| writer as Box<dyn Write>)
+    }
+
+    pub(crate) fn settle(&self, meta: &M, result: Result<()>) -> Result<()> {
+        let mut settled = self.settled.borrow_mut();
+        match result {
+            Ok(()) => settled(meta, true),
+            Err(error) => {
+                settled(meta, false)?;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Settles the member a path writing on this thread opened, if it opened one.
+pub(crate) fn settled<M: Clone>(
+    settling: Option<&Settling<'_, M>>,
+    result: Result<()>,
+) -> Result<()> {
+    let Some(settling) = settling else {
+        return result;
+    };
+    let opened = settling.opened.borrow_mut().take();
+    match opened {
+        Some(meta) => settling.settle(&meta, result),
+        None => result,
+    }
+}
+
+/// What a member admitted by [`write_on_workers`] takes to its worker.
+pub(crate) enum Ticket<M> {
+    /// Failed before its output was opened.
+    Refused(Error),
+    /// A link, made as it was admitted.
+    Linked(Result<()>),
+    /// Its output, or why that could not be opened.
+    Opened(M, Result<Box<dyn Write + Send>>),
+}
+
+impl<M> Ticket<M> {
+    fn failed(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused(_) | Self::Linked(Err(_)) | Self::Opened(_, Err(_))
+        )
+    }
+}
+
+/// What a worker hands back to [`write_on_workers`].
+enum Written<M> {
+    /// A link, or a member that failed before its output was opened.
+    Unopened(Result<()>),
+    /// A member whose output was opened, and whether it was written and verified.
+    Opened(M, Result<()>),
+}
+
+/// Runs `members` as [`Limited::batches`] does for an unlimited workspace,
+/// except that `admit` opens each member's output on this thread as the
+/// member is admitted, in archive order, and `write` writes and closes it on
+/// its worker; publishing it only settles it. A member that `waits` (a link)
+/// is admitted only once every member before it has settled, so the caller
+/// sees each link once the members before it are verified and before any
+/// member after it is opened, as in sequential extraction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_on_workers<T: Copy + Send, M: Clone + Send>(
+    members: &[(T, u64)],
+    options: crate::ArchiveReadOptions<'_>,
+    capacity: u64,
+    hint: impl Fn(T) -> u64,
+    waits: impl Fn(T) -> bool,
+    mut admit: impl FnMut(T) -> Ticket<M>,
+    write: impl Fn(T, &M, Box<dyn Write + Send>) -> Result<()> + Sync,
+    settling: &Settling<'_, M>,
+    member: impl Fn(T) -> crate::ArchiveMember,
+) -> Result<usize> {
+    use crate::extraction_control::{finish_independent, holds_for_handler};
+    options.check_cancelled()?;
+    let window = crate::parallel::default_window().max(1);
+    // Nothing is held once a member is written.
+    let room = Room::new(capacity, running_workspace());
+    // Once a member fails before it is decoded, as when its output cannot
+    // be opened, nothing after it is opened until it has settled.
+    let failed = Cell::new(false);
+    crate::parallel::map_ordered_with_tickets(
+        members,
+        window,
+        |(item, cost), idle| {
+            let admitted =
+                (idle || (!failed.get() && !waits(item))) && room.admit(cost, hint(item), idle);
+            if !admitted {
+                return None;
+            }
+            let ticket = admit(item);
+            failed.set(ticket.failed());
+            Some(ticket)
+        },
+        |(item, cost)| room.finished(cost, hint(item), false),
+        |_| {},
+        |(item, _), ticket| {
+            let written = match ticket {
+                Ticket::Refused(error) => Written::Unopened(Err(error)),
+                Ticket::Linked(result) => Written::Unopened(result),
+                Ticket::Opened(meta, Ok(writer)) => {
+                    let result = write(item, &meta, writer);
+                    Written::Opened(meta, result)
+                }
+                // Raised as the member settles, as when it was published.
+                Ticket::Opened(meta, Err(error)) => {
+                    return Ok((item, Written::Opened(meta, Err(error))))
+                }
+            };
+            match written {
+                Written::Unopened(Err(error)) | Written::Opened(_, Err(error))
+                    if !holds_for_handler(&options, &error) =>
+                {
+                    Err(error)
+                }
+                written => Ok((item, written)),
+            }
+        },
+        |(item, written)| {
+            let result = match written {
+                Written::Unopened(result) => result,
+                Written::Opened(meta, result) => settling.settle(&meta, result),
+            };
+            finish_independent(options, || member(item), result)
+        },
+    )?;
+    Ok(members.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
