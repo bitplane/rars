@@ -2838,12 +2838,10 @@ fn compress_solid_chain(
             remaining = remaining.saturating_sub(job.data().len() as u64);
             placed = placed.saturating_add(job.data().len() as u64);
             // On one thread the next run is coded in the next wave, and can
-            // take this one's tree rather than seed its own. Not across a
-            // member's end: the member is handed on between the waves, and
-            // the writer may need workspace for it.
+            // take this one's tree rather than seed its own, across a
+            // member's end too, since the stream runs on through it.
             if batch_capacity == 1
                 && !opens
-                && !job.blocks.iter().any(|&(_, _, last)| last)
                 && next_solid_run_searches_tree(plan, placed, remaining)
                 && wave.hand_on(plan, resources)
             {
@@ -2904,7 +2902,7 @@ fn compress_solid_chain(
         };
         // The writer may need workspace of its own for what it is handed, so
         // the wave keeps only the charge for a tree it hands on, and not even
-        // that where a member goes out.
+        // that where a member opens to go out straight.
         carried = match tree.filter(|_| hands_on) {
             Some(tree) => wave.into_carried(&tree).map(|permit| (tree, permit)),
             None => {
@@ -2913,10 +2911,7 @@ fn compress_solid_chain(
             }
         };
         if streams.get(handed).is_some_and(|stream| {
-            stream.done
-                || (stream.started
-                    && !stream.straight
-                    && straight(stream.member, stream.input_size))
+            stream.started && !stream.straight && straight(stream.member, stream.input_size)
         }) {
             carried = None;
         }
@@ -6130,8 +6125,10 @@ mod tests {
     }
 
     /// A solid chain codes the same members at 1, 2 and 8 threads. On one
-    /// thread each run codes on the tree the run before it handed on, except
-    /// the run after a member's end, which seeds its own.
+    /// thread each run codes on the tree the run before it handed on, across
+    /// a member's end too, where the runs no longer start on a cell of noise
+    /// verdicts, except after a run whose cells disagree with its own over
+    /// noise in its history.
     #[cfg(all(
         feature = "parallel",
         not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -6143,54 +6140,75 @@ mod tests {
             .with_max_match_distance(MIB)
             .with_optimal_parse(true);
         let data = joined_runs_input(MIB, 300 * 1024);
-        // Runs of a dictionary each: three in the first member, then two
-        // and the short tail in the second.
-        let sources = [
-            EntrySource::from_bytes(data[..3 * MIB].to_vec()),
-            EntrySource::from_bytes(data[3 * MIB..].to_vec()),
-        ];
+        let mut noisy = data.clone();
+        let mut state = 7u64;
+        for byte in &mut noisy[2 * MIB + 100_000..2 * MIB + 300_000] {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *byte = (state >> 56) as u8;
+        }
         let scratch = crate::scratch::case("solid-runs-threads");
-        for filter_policy in [FilterPolicy::None, FilterPolicy::Auto] {
-            let plan = CompressPlan {
-                algorithm_version: 0,
-                encode_options: options,
-                dictionary_size: MIB as u64,
-                block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
-                solid: true,
-                method: 1,
-                filter_policy: filter_policy.clone(),
-                candidates: vec![options],
-                blake2sp: true,
-            };
-            let code = |threads: usize| -> (Vec<Vec<u8>>, usize) {
-                crate::parallel::private_pool(threads).install(|| {
-                    assert_eq!(run_size(&plan), MIB);
-                    let resources = WriterResources::default().with_temp_dir(&*scratch);
-                    let adopted = crate::codec::rar50::adopted_trees();
-                    let mut members =
-                        compress_members_reporting(&sources, plan.clone(), &resources, &|_| true)
+        // The members, where they are cut, and how many of the six runs take
+        // a tree on one thread: all but the first, and but a tail too short
+        // to search a tree where the cuts leave one, and but a run whose
+        // cells disagree with the run's before over the noise.
+        let cases: [(&[u8], &[usize], usize); 3] = [
+            (&data, &[3 * MIB], 5),
+            (&data, &[700_001, 2_500_003], 4),
+            (&noisy, &[700_001, 2_500_003], 3),
+        ];
+        for (data, cuts, expected) in cases {
+            let mut sources = Vec::new();
+            let mut at = 0;
+            for &cut in cuts.iter().chain([&data.len()]) {
+                sources.push(EntrySource::from_bytes(data[at..cut].to_vec()));
+                at = cut;
+            }
+            for filter_policy in [FilterPolicy::None, FilterPolicy::Auto] {
+                let plan = CompressPlan {
+                    algorithm_version: 0,
+                    encode_options: options,
+                    dictionary_size: MIB as u64,
+                    block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+                    solid: true,
+                    method: 1,
+                    filter_policy: filter_policy.clone(),
+                    candidates: vec![options],
+                    blake2sp: true,
+                };
+                let code = |threads: usize| -> (Vec<Vec<u8>>, usize) {
+                    crate::parallel::private_pool(threads).install(|| {
+                        assert_eq!(run_size(&plan), MIB);
+                        let resources = WriterResources::default().with_temp_dir(&*scratch);
+                        let adopted = crate::codec::rar50::adopted_trees();
+                        let mut members =
+                            compress_members_reporting(&sources, plan.clone(), &resources, &|_| {
+                                true
+                            })
                             .unwrap();
-                    let adopted = crate::codec::rar50::adopted_trees() - adopted;
-                    let packed = members
-                        .iter_mut()
-                        .map(|member| {
-                            let mut packed = Vec::new();
-                            member.packed.copy_to(&mut packed).unwrap();
-                            packed
-                        })
-                        .collect();
-                    drop(members);
-                    assert_eq!(resources.workspace_in_use(), 0);
-                    (packed, adopted)
-                })
-            };
-            let (one, adopted) = code(1);
-            assert_eq!(adopted, 4, "{filter_policy:?}");
-            for threads in [2, 8] {
-                assert!(
-                    code(threads).0 == one,
-                    "{threads} threads changed the members, {filter_policy:?}"
-                );
+                        let adopted = crate::codec::rar50::adopted_trees() - adopted;
+                        let packed = members
+                            .iter_mut()
+                            .map(|member| {
+                                let mut packed = Vec::new();
+                                member.packed.copy_to(&mut packed).unwrap();
+                                packed
+                            })
+                            .collect();
+                        drop(members);
+                        assert_eq!(resources.workspace_in_use(), 0);
+                        (packed, adopted)
+                    })
+                };
+                let (one, adopted) = code(1);
+                assert_eq!(adopted, expected, "{cuts:?} {filter_policy:?}");
+                for threads in [2, 8] {
+                    assert!(
+                        code(threads).0 == one,
+                        "{threads} threads changed the members, {cuts:?} {filter_policy:?}"
+                    );
+                }
             }
         }
     }

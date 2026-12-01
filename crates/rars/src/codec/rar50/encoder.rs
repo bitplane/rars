@@ -905,6 +905,9 @@ pub(crate) struct HandedTree {
     from: usize,
     /// Where the run that built it ends, in the member.
     end: usize,
+    /// Where the run that built it starts, in the member, which its noise
+    /// cells are counted from.
+    cells: usize,
 }
 
 impl HandedTree {
@@ -923,6 +926,13 @@ impl HandedTree {
     /// positions within `nice` of the end compared less, and its last three
     /// went in not at all. Those were taken back, and go in again here as
     /// seeding puts them in.
+    ///
+    /// It left out the noise positions of its own cells, and the reach of
+    /// every position within [`noise::REACH`] of its end was cut short, so
+    /// none of those is noise. Seeding counts cells from `start`, where
+    /// those positions cross into the run's cell. So the trees agree where
+    /// the cells line up, and otherwise where no position is noise in one
+    /// count of cells and not the other.
     fn adopt(
         self,
         combined: &[u8],
@@ -935,12 +945,19 @@ impl HandedTree {
             origin: built,
             from,
             end,
+            cells,
         } = self;
         let fits = end == origin + start
             && origin >= built
             && from >= origin
             && searches_tree(combined.len(), start, options)
-            && tree.window() == finder_window(options, combined.len()).next_power_of_two();
+            && tree.window() == finder_window(options, combined.len()).next_power_of_two()
+            && noise::cells_agree(
+                combined,
+                0..(start + 1).saturating_sub(noise::REACH),
+                start,
+                cells.wrapping_sub(origin),
+            );
         if !fits {
             return None;
         }
@@ -1022,6 +1039,7 @@ pub(crate) fn streaming_blocks_handing_on(
         origin,
         from: origin + from,
         end: origin + combined.len(),
+        cells: offset + start,
     });
     Ok((blocks, handed))
 }
@@ -3002,8 +3020,7 @@ impl OptimalCollector {
     /// runs on past this one's end, would compare further than this one can,
     /// so that [`Self::into_handed`] can take them back. Says whether it
     /// does: only a tree of distances that a run at least `nice` long
-    /// searches, from `start` to the end of `combined`, whose noise cells
-    /// line up with the next run's.
+    /// searches, from `start` to the end of `combined`.
     fn hand_on_from(
         &mut self,
         combined: &[u8],
@@ -3015,7 +3032,7 @@ impl OptimalCollector {
             return Ok(false);
         };
         let run = combined.len() - start;
-        if !tree.journals() || run < options.nice() || !run.is_multiple_of(noise::CELL) {
+        if !tree.journals() || run < options.nice() {
             return Ok(false);
         }
         let journal = match_finder::TreeJournal::with_allowance(
