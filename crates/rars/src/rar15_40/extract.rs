@@ -248,7 +248,7 @@ impl CodecState {
     }
 }
 
-pub(super) struct DecoderSession<'a> {
+pub(crate) struct DecoderSession<'a> {
     pub(super) read_control: crate::read_control::ReadControl,
     codec: Option<CodecState>,
     solid: bool,
@@ -294,6 +294,14 @@ impl<'a> DecoderSession<'a> {
         file.cut_short_result(result)?;
         self.decoded_files += 1;
         Ok(())
+    }
+
+    pub(super) fn password(&self) -> Option<&'a [u8]> {
+        self.password
+    }
+
+    pub(super) fn allowance(&self) -> &Allowance {
+        &self.allowance
     }
 
     /// Carries on past a failed member: a solid successor continues from the

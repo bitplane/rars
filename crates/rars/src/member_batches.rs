@@ -460,9 +460,10 @@ fn write_on_workers<F: Family>(
             return Ticket::Linked(family.link(file, run, &mut *open, links.reborrow()));
         }
         let meta = family.meta(file);
-        let checked = options
-            .check_cancelled()
-            .and_then(|()| family.check(file, &meta, run));
+        let checked = options.check_cancelled().and_then(|()| {
+            let budget = crate::output_limit::OutputBudget::new(options);
+            family.check(file, &meta, &budget, run.links, &options)
+        });
         if let Err(error) = checked {
             return Ticket::Refused(error);
         }
@@ -544,7 +545,9 @@ pub(crate) trait Family: Sync {
     /// What the family alone needs one session in archive order for, as a solid chain does.
     fn needs_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool;
     /// Where outputs settle when members can't open on the workers.
-    const OFF_WORKERS: Settles = Settles::InOrder;
+    fn off_workers(&self, _options: &crate::ArchiveReadOptions<'_>) -> Settles {
+        Settles::InOrder
+    }
     fn settles(&self, options: &crate::ArchiveReadOptions<'_>) -> Settles
     where
         Self: Sized,
@@ -553,7 +556,7 @@ pub(crate) trait Family: Sync {
         if !decodes_in_one_session(self, options) && opens_on_workers(&options.reader_allowance()) {
             Settles::Workers
         } else {
-            Self::OFF_WORKERS
+            self.off_workers(options)
         }
     }
     /// What decoded results not yet published may hold together.
@@ -573,7 +576,14 @@ pub(crate) trait Family: Sync {
     fn meta(&self, file: &Self::File) -> Self::Meta;
     fn name(meta: &Self::Meta) -> &[u8];
     /// What sequential extraction checks before it opens a member's output.
-    fn check(&self, file: &Self::File, meta: &Self::Meta, run: &Run<'_>) -> Result<()>;
+    fn check(
+        &self,
+        file: &Self::File,
+        meta: &Self::Meta,
+        budget: &crate::output_limit::OutputBudget,
+        links: LinkMode,
+        options: &crate::ArchiveReadOptions<'_>,
+    ) -> Result<()>;
     /// Writes and closes a member's output on its worker.
     fn write(
         &self,
@@ -713,6 +723,264 @@ where
         },
     )?;
     options.check_cancelled()
+}
+
+/// What differs between format families in [`extract_sequential`], so selection, control, checks and resumption behave alike in each.
+pub(crate) trait Sequential: Family {
+    /// Decoder state carried from one member to the next, as a solid chain needs.
+    type Session<'o>;
+
+    /// Whether selection and the error handler treat members as one solid chain.
+    fn solid(&self) -> bool;
+    fn files(&self) -> Vec<&Self::File>;
+    fn bound_read_ahead(&self, bound: bool) -> Option<crate::source::FileReadAheadLimit<'_>>;
+    fn session<'o>(
+        &self,
+        options: &crate::ArchiveReadOptions<'o>,
+        allowance: &crate::codec::workspace::Allowance,
+        control: &ReadControl,
+    ) -> Self::Session<'o>;
+    /// Carries on past a failed member, keeping the history it left for a solid successor.
+    fn passed_over(session: &mut Self::Session<'_>);
+    fn is_split(file: &Self::File) -> bool;
+    fn split_error(&self) -> Error;
+    fn is_directory(meta: &Self::Meta) -> bool;
+    /// Decodes one member's payload through `session`, checking it as it goes.
+    fn decode_into(
+        &self,
+        file: &Self::File,
+        session: &mut Self::Session<'_>,
+        writer: &mut dyn Write,
+    ) -> Result<()>;
+    /// A member `links` takes in place of an output, before its split check; None to extract it as usual.
+    fn link_member(
+        &self,
+        _file: &Self::File,
+        _options: crate::ArchiveReadOptions<'_>,
+        _budget: &mut crate::output_limit::OutputBudget,
+        _session: &mut Self::Session<'_>,
+        _links: &mut Links<'_>,
+        _selected: bool,
+    ) -> Option<Result<()>> {
+        None
+    }
+    /// Prepares `session` for `files[index]`, as RAR 5 starts reading a solid member ahead.
+    fn read_ahead(&self, _session: &mut Self::Session<'_>, _files: &[&Self::File], _index: usize) {}
+}
+
+/// Writes a member decoded on the calling thread on another thread, while the next one decodes.
+pub(crate) trait Lane<'f, F: Sequential> {
+    type Decoded;
+    /// None for a member the lane doesn't take, which is extracted in place.
+    fn decode(
+        &self,
+        family: &F,
+        file: &'f F::File,
+        options: crate::ArchiveReadOptions<'_>,
+        links: LinkMode,
+        budget: &crate::output_limit::OutputBudget,
+        session: &mut F::Session<'_>,
+    ) -> Option<Self::Decoded>;
+    /// Opens a decoded member's output and queues its write; Some when it settled at once.
+    fn write(
+        &mut self,
+        decoded: Self::Decoded,
+        options: crate::ArchiveReadOptions<'_>,
+        budget: &crate::output_limit::OutputBudget,
+    ) -> Option<Result<()>>;
+    /// The member whose write is queued, once written.
+    fn settle(
+        &mut self,
+        budget: &crate::output_limit::OutputBudget,
+    ) -> Option<(&'f F::File, Result<()>)>;
+}
+
+/// The lane of a family without one.
+pub(crate) enum NoLane {}
+
+impl<'f, F: Sequential> Lane<'f, F> for NoLane {
+    type Decoded = NoLane;
+    fn decode(
+        &self,
+        _: &F,
+        _: &'f F::File,
+        _: crate::ArchiveReadOptions<'_>,
+        _: LinkMode,
+        _: &crate::output_limit::OutputBudget,
+        _: &mut F::Session<'_>,
+    ) -> Option<NoLane> {
+        match *self {}
+    }
+    fn write(
+        &mut self,
+        decoded: NoLane,
+        _: crate::ArchiveReadOptions<'_>,
+        _: &crate::output_limit::OutputBudget,
+    ) -> Option<Result<()>> {
+        match decoded {}
+    }
+    fn settle(
+        &mut self,
+        _: &crate::output_limit::OutputBudget,
+    ) -> Option<(&'f F::File, Result<()>)> {
+        match *self {}
+    }
+}
+
+/// Extracts members in archive order through one decoder session, as a solid chain needs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
+    family: &'f F,
+    options: crate::ArchiveReadOptions<'o>,
+    allowance: &crate::codec::workspace::Allowance,
+    open: &mut OpenOn<'_, F::Meta>,
+    mut links: Links<'_>,
+    mut selector: Option<&mut crate::extraction_control::Selector<'_>>,
+    mut on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
+    settling: Option<&Settling<'_, F::Meta>>,
+    lane: impl FnOnce(&crate::output_limit::OutputBudget) -> Option<L>,
+) -> Result<crate::ExtractionOutcome> {
+    use crate::extraction_control::select;
+    use crate::ExtractionDecision;
+    debug_assert!(links.mode() != LinkMode::Emit || selector.is_none());
+    options.check_cancelled()?;
+    let mut budget = crate::output_limit::OutputBudget::new(options);
+    let fresh =
+        |control: &ReadControl| -> F::Session<'o> { family.session(&options, allowance, control) };
+    let mut session = fresh(&budget.control);
+    let solid = family.solid();
+    let _read_ahead = family.bound_read_ahead(selector.is_some() && !solid);
+    let mut lane = lane(&budget);
+    let files = family.files();
+    let mut finish = |file: &F::File,
+                      result,
+                      session: &mut F::Session<'o>,
+                      budget: &crate::output_limit::OutputBudget| {
+        use crate::extraction_control::{finish_member, Resume};
+        match finish_member(&mut on_error, options, || F::member(file), solid, result)? {
+            Some(Resume::Fresh) => *session = fresh(&budget.control),
+            Some(Resume::Solid) => F::passed_over(session),
+            None => {}
+        }
+        Ok::<_, Error>(())
+    };
+    for (index, &file) in files.iter().enumerate() {
+        let selected = match select(
+            &mut selector,
+            options,
+            &mut budget,
+            || F::member(file),
+            solid,
+        )? {
+            Some(ExtractionDecision::Skip) => continue,
+            Some(ExtractionDecision::Stop) => return Ok(crate::ExtractionOutcome::Stopped),
+            Some(ExtractionDecision::Extract(writer)) => Some(writer),
+            None => None,
+        };
+        family.read_ahead(&mut session, &files, index);
+        let decoded = lane
+            .as_ref()
+            .filter(|_| selected.is_none())
+            .and_then(|lane| {
+                lane.decode(family, file, options, links.mode(), &budget, &mut session)
+            });
+        // The member on the lane settles before anything of this one is seen.
+        if let Some((written, result)) = lane.as_mut().and_then(|lane| lane.settle(&budget)) {
+            finish(written, result, &mut session, &budget)?;
+        }
+        let result = match decoded {
+            Some(decoded) => {
+                let lane = lane.as_mut().expect("decoded on the lane");
+                match lane.write(decoded, options, &budget) {
+                    Some(result) => result,
+                    None => continue,
+                }
+            }
+            None => {
+                let extracted = extract_member(
+                    family,
+                    file,
+                    options,
+                    &mut budget,
+                    &mut session,
+                    &mut links,
+                    selected,
+                    open,
+                );
+                settled(settling, extracted)
+            }
+        };
+        finish(file, result, &mut session, &budget)?;
+    }
+    if let Some((written, result)) = lane.as_mut().and_then(|lane| lane.settle(&budget)) {
+        finish(written, result, &mut session, &budget)?;
+    }
+    options.check_cancelled()?;
+    Ok(crate::ExtractionOutcome::Complete)
+}
+
+/// Extracts one member through `session` to the selector's writer, or else to one `open` returns.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_member<F: Sequential>(
+    family: &F,
+    file: &F::File,
+    options: crate::ArchiveReadOptions<'_>,
+    budget: &mut crate::output_limit::OutputBudget,
+    session: &mut F::Session<'_>,
+    links: &mut Links<'_>,
+    mut selected: Option<Box<dyn Write>>,
+    open: &mut OpenOn<'_, F::Meta>,
+) -> Result<()> {
+    options.check_cancelled()?;
+    if let Some(made) =
+        family.link_member(file, options, budget, session, links, selected.is_some())
+    {
+        return made;
+    }
+    if F::is_split(file) {
+        return Err(family.split_error());
+    }
+    let meta = family.meta(file);
+    let mut open = || match selected.take() {
+        Some(writer) => Ok(writer),
+        None => open(&meta),
+    };
+    if F::is_directory(&meta) {
+        options.check_cancelled()?;
+        open()?;
+        return options.check_cancelled();
+    }
+    family.check(file, &meta, budget, links.mode(), &options)?;
+    options.check_cancelled()?;
+    let writer = open()?;
+    options.check_cancelled()?;
+    budget.run_verified(F::name(&meta), writer, |writer| {
+        family.decode_into(file, session, writer)
+    })
+}
+
+/// [`Family::inline`] for a family whose sequential extraction can take one member alone.
+pub(crate) fn inline<F: Sequential>(
+    family: &F,
+    file: &F::File,
+    run: &Run<'_>,
+    open: &mut OpenOn<'_, F::Meta>,
+    mut links: Links<'_>,
+) -> Result<()> {
+    let mut budget = crate::output_limit::OutputBudget::new(run.options);
+    // Custom VM program work is drawn from one budget for the whole run.
+    budget.control.share_vm_work(&run.publication);
+    let mut session = family.session(&run.options, &run.allowance, &budget.control);
+    extract_member(
+        family,
+        file,
+        run.options,
+        &mut budget,
+        &mut session,
+        &mut links,
+        None,
+        open,
+    )
 }
 
 #[cfg(test)]

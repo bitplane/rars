@@ -379,13 +379,14 @@ impl member_batches::Family for Archive {
         &self,
         entry: &Entry,
         meta: &ExtractedEntryMeta,
-        run: &member_batches::Run<'_>,
+        budget: &crate::output_limit::OutputBudget,
+        _: crate::extraction_links::LinkMode,
+        _: &crate::ArchiveReadOptions<'_>,
     ) -> Result<()> {
         if meta.is_directory {
             return Ok(());
         }
-        crate::output_limit::OutputBudget::new(run.options)
-            .check(u64::from(entry.header.unp_size), &meta.name)
+        budget.check(u64::from(entry.header.unp_size), &meta.name)
     }
 
     fn write(
@@ -439,36 +440,85 @@ impl member_batches::Family for Archive {
         entry: &Entry,
         run: &member_batches::Run<'_>,
         open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        _: crate::extraction_links::Links<'_>,
+        links: crate::extraction_links::Links<'_>,
     ) -> Result<()> {
-        let options = run.options;
-        options.check_cancelled()?;
-        if entry.is_split_before() || entry.is_split_after() {
-            return Err(Error::InvalidHeader(
-                "RAR 1.3 split entry requires multivolume extraction",
-            ));
-        }
-        let meta = entry.metadata();
-        if meta.is_directory {
-            options.check_cancelled()?;
-            open(&meta)?;
-            return options.check_cancelled();
-        }
-        let mut budget = crate::output_limit::OutputBudget::new(options);
-        budget.check(u64::from(entry.header.unp_size), &meta.name)?;
-        options.check_cancelled()?;
-        let writer = open(&meta)?;
-        options.check_cancelled()?;
-        let mut decoder = Decoder15::with_allowance(&run.allowance);
-        decoder.read_control = budget.control.clone();
-        budget.run_verified(&meta.name, writer, |mut writer| {
-            self.decode_entry(entry, options.password, &mut decoder, false, &mut writer)
-        })
+        member_batches::inline(self, entry, run, open, links)
     }
 
     fn member(entry: &Entry) -> crate::ArchiveMember {
         crate::rar13_member(entry)
     }
+}
+
+impl member_batches::Sequential for Archive {
+    type Session<'o> = Session<'o>;
+
+    // From the main header alone: RAR 1.4 writes the per-file flag on every
+    // member of a solid archive, the first included, and readers ignore it.
+    fn solid(&self) -> bool {
+        self.main.is_solid()
+    }
+
+    fn files(&self) -> Vec<&Entry> {
+        self.entries.iter().collect()
+    }
+
+    fn bound_read_ahead(&self, bound: bool) -> Option<crate::source::FileReadAheadLimit<'_>> {
+        self.source.bound_file_read_ahead(bound)
+    }
+
+    fn session<'o>(
+        &self,
+        options: &crate::ArchiveReadOptions<'o>,
+        allowance: &Allowance,
+        control: &crate::read_control::ReadControl,
+    ) -> Session<'o> {
+        let mut decoder = Decoder15::with_allowance(allowance);
+        decoder.read_control = control.clone();
+        Session {
+            decoder,
+            password: options.password,
+            solid: self.main.is_solid(),
+        }
+    }
+
+    // A solid successor decodes on from the state the failed member left.
+    fn passed_over(_: &mut Session<'_>) {}
+
+    fn is_split(entry: &Entry) -> bool {
+        entry.is_split_before() || entry.is_split_after()
+    }
+
+    fn split_error(&self) -> Error {
+        Error::InvalidHeader("RAR 1.3 split entry requires multivolume extraction")
+    }
+
+    fn is_directory(meta: &ExtractedEntryMeta) -> bool {
+        meta.is_directory
+    }
+
+    fn decode_into(
+        &self,
+        entry: &Entry,
+        session: &mut Session<'_>,
+        mut writer: &mut dyn Write,
+    ) -> Result<()> {
+        // Until a compressed member has decoded there is no history to carry on from.
+        let solid = session.solid && session.decoder.state.is_some();
+        self.decode_entry(
+            entry,
+            session.password,
+            &mut session.decoder,
+            solid,
+            &mut writer,
+        )
+    }
+}
+
+pub(crate) struct Session<'o> {
+    decoder: Decoder15,
+    password: Option<&'o [u8]>,
+    solid: bool,
 }
 
 /// RAR 1.3's sliding window, which a compressed entry's decoder holds.
@@ -769,86 +819,21 @@ impl Archive {
         &self,
         options: crate::ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        mut selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        mut on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
+        selector: Option<&mut crate::extraction_control::Selector<'_>>,
+        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
         allowance: &Allowance,
     ) -> Result<crate::ExtractionOutcome> {
-        options.check_cancelled()?;
-        let password = options.password;
-        let mut budget = crate::output_limit::OutputBudget::new(options);
-        let mut unpack15 = Decoder15::with_allowance(allowance);
-        unpack15.read_control = budget.control.clone();
-        let mut extracted_count = 0usize;
-        let solid = self.main.is_solid();
-        let _read_ahead = self
-            .source
-            .bound_file_read_ahead(selector.is_some() && !solid);
-        for entry in &self.entries {
-            let selected = crate::extraction_control::select(
-                &mut selector,
-                options,
-                &mut budget,
-                || crate::rar13_member(entry),
-                solid,
-            )?;
-            let mut selected_writer = match selected {
-                Some(crate::ExtractionDecision::Skip) => continue,
-                Some(crate::ExtractionDecision::Stop) => {
-                    return Ok(crate::ExtractionOutcome::Stopped)
-                }
-                Some(crate::ExtractionDecision::Extract(writer)) => Some(writer),
-                None => None,
-            };
-            let result = (|| {
-                options.check_cancelled()?;
-                if entry.is_split_before() || entry.is_split_after() {
-                    return Err(Error::InvalidHeader(
-                        "RAR 1.3 split entry requires multivolume extraction",
-                    ));
-                }
-                let meta = entry.metadata();
-                if meta.is_directory {
-                    options.check_cancelled()?;
-                    let _ = match selected_writer.take() {
-                        Some(writer) => writer,
-                        None => open(&meta)?,
-                    };
-                    options.check_cancelled()?;
-                    extracted_count += 1;
-                    return Ok(());
-                }
-                budget.check(u64::from(entry.header.unp_size), &meta.name)?;
-                options.check_cancelled()?;
-                let writer = match selected_writer.take() {
-                    Some(writer) => writer,
-                    None => open(&meta)?,
-                };
-                options.check_cancelled()?;
-                let solid = self.main.is_solid() && extracted_count != 0;
-                budget.run_verified(&meta.name, writer, |mut writer| {
-                    self.decode_entry(entry, password, &mut unpack15, solid, &mut writer)
-                })?;
-                extracted_count += 1;
-                Ok(())
-            })();
-            match crate::extraction_control::finish_member(
-                &mut on_error,
-                options,
-                || crate::rar13_member(entry),
-                solid,
-                result,
-            )? {
-                Some(crate::extraction_control::Resume::Fresh) => {
-                    unpack15.reset();
-                    unpack15.read_control = budget.control.clone();
-                    extracted_count = 0;
-                }
-                Some(crate::extraction_control::Resume::Solid) => extracted_count += 1,
-                None => {}
-            }
-        }
-        options.check_cancelled()?;
-        Ok(crate::ExtractionOutcome::Complete)
+        member_batches::extract_sequential(
+            self,
+            options,
+            allowance,
+            open,
+            crate::extraction_links::Links::Skip,
+            selector,
+            on_error,
+            None,
+            |_| None::<member_batches::NoLane>,
+        )
     }
 
     fn decode_entry(
