@@ -12,7 +12,6 @@ use crate::crypto::rar30::Error as Rar30Error;
 use crate::crypto::rar30::Rar30Cipher;
 use crate::detect::{find_archive_start, ArchiveSignature, RAR15_SIGNATURE, SFX_SCAN_LIMIT};
 use crate::error::{Error, Result};
-use crate::extraction_control::Resume;
 use crate::io_util::{read_exact_at, read_u32};
 use crate::key_cache::KeyCache;
 use crate::member_batches::{self, Plan};
@@ -1719,136 +1718,20 @@ impl Archive {
         &self,
         options: crate::ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        mut selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        mut on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-        mut links: Links<'_>,
+        selector: Option<&mut crate::extraction_control::Selector<'_>>,
+        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
+        links: Links<'_>,
     ) -> Result<crate::ExtractionOutcome> {
-        let allowance = &options.reader_allowance();
-        debug_assert!(links.mode() != LinkMode::Emit || selector.is_none());
-        options.check_cancelled()?;
-        let password = options.password;
-        let mut budget = crate::output_limit::OutputBudget::new(options);
-        let mut session = DecoderSession::with_allowance(self.main.is_solid(), password, allowance);
-        session.read_control = budget.control.clone();
-        let archive_solid = self.main.is_solid() || self.files().any(|file| file.is_solid());
-        let solid = selector.is_some() && archive_solid;
-        let _read_ahead = self
-            .source
-            .bound_file_read_ahead(selector.is_some() && !archive_solid);
-        for file in self.files() {
-            let selected = crate::extraction_control::select(
-                &mut selector,
-                options,
-                &mut budget,
-                || crate::rar15_40_member(file),
-                solid,
-            )?;
-            let mut selected_writer = match selected {
-                Some(crate::ExtractionDecision::Skip) => continue,
-                Some(crate::ExtractionDecision::Stop) => {
-                    return Ok(crate::ExtractionOutcome::Stopped)
-                }
-                Some(crate::ExtractionDecision::Extract(writer)) => Some(writer),
-                None => None,
-            };
-            let result = self.stream_member(
-                file,
-                options,
-                &mut budget,
-                &mut session,
-                allowance,
-                &mut links,
-                |meta| match selected_writer.take() {
-                    Some(writer) => Ok(writer),
-                    None => open(meta),
-                },
-            );
-            match crate::extraction_control::finish_member(
-                &mut on_error,
-                options,
-                || crate::rar15_40_member(file),
-                archive_solid,
-                result,
-            )? {
-                Some(Resume::Fresh) => {
-                    session =
-                        DecoderSession::with_allowance(self.main.is_solid(), password, allowance);
-                    session.read_control = budget.control.clone();
-                }
-                Some(Resume::Solid) => session.passed_over(),
-                None => {}
-            }
-        }
-        options.check_cancelled()?;
-        Ok(crate::ExtractionOutcome::Complete)
-    }
-
-    /// Decodes one member straight to the writer `open` returns, or to the
-    /// link callback for a legacy symbolic link.
-    #[allow(clippy::too_many_arguments)]
-    fn stream_member(
-        &self,
-        file: &FileHeader,
-        options: crate::ArchiveReadOptions<'_>,
-        budget: &mut crate::output_limit::OutputBudget,
-        session: &mut DecoderSession<'_>,
-        allowance: &Allowance,
-        links: &mut Links<'_>,
-        open: impl FnOnce(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    ) -> Result<()> {
-        options.check_cancelled()?;
-        if file.is_split_before() || file.is_split_after() {
-            return Err(Error::InvalidHeader(
-                "RAR 1.5 split entry requires multivolume extraction",
-            ));
-        }
-        let meta = file.metadata();
-        if meta.is_directory {
-            options.check_cancelled()?;
-            let _ = open(&meta)?;
-            options.check_cancelled()?;
-            return Ok(());
-        }
-        budget.check(file.unp_size, &file.name)?;
-        options.check_cancelled()?;
-        check_legacy_size(&meta, file.unp_size, links.mode())?;
-        let control = budget.control.clone();
-        legacy_output(
-            &meta,
-            allowance,
-            &control,
-            links,
-            || open(&meta),
-            |writer| {
-                budget.run(&file.name, writer, |writer| {
-                    decode_member_into(self, file, options.password, session, allowance, writer)
-                })
-            },
-        )
-    }
-
-    /// Streams one independent member on the calling thread, between batches.
-    fn extract_inline(
-        &self,
-        file: &FileHeader,
-        options: crate::ArchiveReadOptions<'_>,
-        shared: &crate::read_control::ReadControl,
-        allowance: &Allowance,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        links: &mut Links<'_>,
-    ) -> Result<()> {
-        let mut budget = crate::output_limit::OutputBudget::new(options);
-        budget.control.share_vm_work(shared);
-        let mut session = DecoderSession::with_allowance(false, options.password, allowance);
-        session.read_control = budget.control.clone();
-        self.stream_member(
-            file,
+        member_batches::extract_sequential(
+            self,
             options,
-            &mut budget,
-            &mut session,
-            allowance,
+            &options.reader_allowance(),
+            open,
             links,
-            |meta| open(meta),
+            selector,
+            on_error,
+            None,
+            |_| None::<member_batches::NoLane>,
         )
     }
 
@@ -2050,13 +1933,15 @@ impl member_batches::Family for Archive {
         &self,
         file: &FileHeader,
         meta: &ExtractedEntryMeta,
-        run: &member_batches::Run<'_>,
+        budget: &crate::output_limit::OutputBudget,
+        links: LinkMode,
+        _: &crate::ArchiveReadOptions<'_>,
     ) -> Result<()> {
         if meta.is_directory {
             return Ok(());
         }
-        crate::output_limit::OutputBudget::new(run.options).check(file.unp_size, &file.name)?;
-        check_legacy_size(meta, file.unp_size, run.links)
+        budget.check(file.unp_size, &file.name)?;
+        check_legacy_size(meta, file.unp_size, links)
     }
 
     fn write(
@@ -2127,20 +2012,108 @@ impl member_batches::Family for Archive {
         file: &FileHeader,
         run: &member_batches::Run<'_>,
         open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        mut links: Links<'_>,
+        links: Links<'_>,
     ) -> Result<()> {
-        self.extract_inline(
-            file,
-            run.options,
-            &run.publication,
-            &run.allowance,
-            open,
-            &mut links,
-        )
+        member_batches::inline(self, file, run, open, links)
     }
 
     fn member(file: &FileHeader) -> crate::ArchiveMember {
         crate::rar15_40_member(file)
+    }
+}
+
+impl member_batches::Sequential for Archive {
+    type Session<'o> = DecoderSession<'o>;
+
+    fn solid(&self) -> bool {
+        self.main.is_solid() || self.files().any(|file| file.is_solid())
+    }
+
+    fn files(&self) -> Vec<&FileHeader> {
+        Archive::files(self).collect()
+    }
+
+    fn bound_read_ahead(&self, bound: bool) -> Option<crate::source::FileReadAheadLimit<'_>> {
+        self.source.bound_file_read_ahead(bound)
+    }
+
+    fn session<'o>(
+        &self,
+        options: &crate::ArchiveReadOptions<'o>,
+        allowance: &Allowance,
+        control: &crate::read_control::ReadControl,
+    ) -> DecoderSession<'o> {
+        let mut session =
+            DecoderSession::with_allowance(self.main.is_solid(), options.password, allowance);
+        session.read_control = control.clone();
+        session
+    }
+
+    fn passed_over(session: &mut DecoderSession<'_>) {
+        session.passed_over();
+    }
+
+    fn is_split(file: &FileHeader) -> bool {
+        file.is_split_before() || file.is_split_after()
+    }
+
+    fn split_error(&self) -> Error {
+        Error::InvalidHeader("RAR 1.5 split entry requires multivolume extraction")
+    }
+
+    fn is_directory(meta: &ExtractedEntryMeta) -> bool {
+        meta.is_directory
+    }
+
+    fn decode_into(
+        &self,
+        file: &FileHeader,
+        session: &mut DecoderSession<'_>,
+        mut writer: &mut dyn Write,
+    ) -> Result<()> {
+        let allowance = session.allowance().clone();
+        let password = session.password();
+        decode_member_into(self, file, password, session, &allowance, &mut writer)
+    }
+
+    // A legacy symbolic link's target is its payload, decoded to the link
+    // callback through the session, keeping solid history whether or not
+    // the link is made.
+    fn link_member(
+        &self,
+        file: &FileHeader,
+        options: crate::ArchiveReadOptions<'_>,
+        budget: &mut crate::output_limit::OutputBudget,
+        session: &mut DecoderSession<'_>,
+        links: &mut Links<'_>,
+        _: bool,
+    ) -> Option<Result<()>> {
+        let meta = file.metadata();
+        if links.mode() == LinkMode::AsPayload
+            || !crate::extraction_links::legacy_meta_is_link(&meta)
+            || <Self as member_batches::Sequential>::is_split(file)
+        {
+            return None;
+        }
+        Some((|| {
+            member_batches::Family::check(self, file, &meta, budget, links.mode(), &options)?;
+            options.check_cancelled()?;
+            let control = budget.control.clone();
+            let allowance = session.allowance().clone();
+            let password = session.password();
+            legacy_output(
+                &meta,
+                &allowance,
+                &control,
+                links,
+                || unreachable!("only a link extracted as its payload opens"),
+                |writer| {
+                    budget.run(&file.name, writer, |writer| {
+                        decode_member_into(self, file, password, session, &allowance, writer)
+                    })
+                },
+            )
+        })())
     }
 }
 

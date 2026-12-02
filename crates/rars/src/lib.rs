@@ -3256,21 +3256,50 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
+        let mut features = FeatureSet::store_only();
+        features.solid = true;
+        let solid50 = ArchiveReader::read_owned(
+            rar50::Rar50Writer::new(rar50_options_with_features(ArchiveVersion::Rar50, features))
+                .entries(
+                    [
+                        rar50_entry(b"a.txt", &b"solid rar50\n".repeat(64)),
+                        rar50_entry(b"b.txt", &b"solid rar50\n".repeat(64)),
+                    ]
+                    .to_vec(),
+                )
+                .finish()
+                .unwrap(),
+        )
+        .unwrap();
+        let many = ArchiveReadOptions::default().with_threads(8);
         let one = ArchiveReadOptions::default().with_threads(1);
-        assert_eq!(rar13.settles(&one), Settles::InOrder);
-        assert_eq!(rar15.settles(&one), Settles::InOrder);
-        assert_eq!(rar50.settles(&one), Settles::Lane);
-        let salvage = ArchiveReadOptions {
-            salvage: true,
-            ..ArchiveReadOptions::default().with_threads(8)
-        };
-        assert_eq!(rar50.settles(&salvage), Settles::Lane);
-        #[cfg(feature = "parallel")]
+        for archive in [&rar13, &rar15, &rar50, &solid50] {
+            assert_eq!(archive.settles(&one), Settles::InOrder);
+        }
+        // Where the write lane would not start, outputs settle as they are written.
+        for options in [
+            ArchiveReadOptions {
+                salvage: true,
+                ..many
+            },
+            many.with_max_member_output_bytes(1 << 20),
+            many.with_max_total_output_bytes(1 << 20),
+            ArchiveReadOptions {
+                max_reader_workspace_bytes: Some(1 << 30),
+                ..many
+            },
+        ] {
+            assert_eq!(solid50.settles(&options), Settles::InOrder);
+        }
+        #[cfg(all(
+            feature = "parallel",
+            not(all(target_arch = "wasm32", target_os = "unknown"))
+        ))]
         {
-            let many = ArchiveReadOptions::default().with_threads(8);
             for archive in [&rar13, &rar15, &rar50] {
                 assert_eq!(archive.settles(&many), Settles::Workers);
             }
+            assert_eq!(solid50.settles(&many), Settles::Lane);
         }
     }
 

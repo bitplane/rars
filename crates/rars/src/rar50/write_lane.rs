@@ -3,6 +3,7 @@ use crate::codec::rar50::HistoryRetention;
 use crate::codec::workspace::Buffer;
 use crate::error::{Error, Result};
 use crate::extraction_links::LinkMode;
+use crate::member_batches;
 use crate::output_limit::OutputBudget;
 use crate::read_control::ReadControl;
 use std::io::Write;
@@ -33,7 +34,7 @@ struct Done {
 }
 
 /// A member decoded on the calling thread while the one before it is written.
-pub(super) struct Decoded<'f> {
+pub(crate) struct Decoded<'f> {
     file: &'f FileHeader,
     // False when the member failed the checks made before its output opens.
     opens: bool,
@@ -47,7 +48,7 @@ struct Pending<'f> {
 }
 
 /// Writes each buffered solid member on its own thread so its successor decodes meanwhile.
-pub(super) struct Lane<'s, 'a, 'f> {
+pub(crate) struct Lane<'s, 'a, 'f> {
     settling: &'s Settling<'a>,
     jobs: Option<mpsc::Sender<Job>>,
     done: mpsc::Receiver<Done>,
@@ -55,23 +56,24 @@ pub(super) struct Lane<'s, 'a, 'f> {
     pending: Option<Pending<'f>>,
 }
 
+/// Whether a lane starts for settled extraction under `options`: only where nothing has to see a write as it happens.
+pub(super) fn starts(options: &crate::ArchiveReadOptions<'_>) -> bool {
+    !options.salvage
+        && options.rar50_scratch.is_none()
+        && options.max_member_output_bytes.is_none()
+        && options.max_total_output_bytes.is_none()
+        && !options.reader_allowance().is_limited()
+        && crate::parallel::may_spawn()
+}
+
 impl<'s, 'a, 'f> Lane<'s, 'a, 'f> {
-    /// Only where outputs can be sent and nothing has to see a write as it happens.
+    /// Only where outputs can be sent and [`starts`] says one does.
     pub(super) fn start(
         settling: Option<&'s Settling<'a>>,
-        selecting: bool,
         options: crate::ArchiveReadOptions<'_>,
         budget: &OutputBudget,
-        workspace_limited: bool,
     ) -> Option<Self> {
-        let settling = settling.filter(|_| {
-            !selecting
-                && !options.salvage
-                && options.rar50_scratch.is_none()
-                && !budget.is_limited()
-                && !workspace_limited
-                && crate::parallel::may_spawn()
-        })?;
+        let settling = settling.filter(|_| starts(&options))?;
         let control = budget.control.clone();
         let (jobs, queued) = mpsc::channel::<Job>();
         let (finished, done) = mpsc::channel();
@@ -116,18 +118,33 @@ impl<'s, 'a, 'f> Lane<'s, 'a, 'f> {
         })
     }
 
+    fn wait(&mut self) -> Done {
+        if let Ok(done) = self.done.recv() {
+            return done;
+        }
+        // The thread drops its sender only by panicking while it has a job.
+        let thread = self.thread.take().expect("joined only here or on drop");
+        match thread.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => unreachable!("the lane reports every job it takes"),
+        }
+    }
+}
+
+impl<'f> member_batches::Lane<'f, Archive> for Lane<'_, '_, 'f> {
+    type Decoded = Decoded<'f>;
+
     /// Decodes a member that only its write sets apart, before anything about it is seen.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn decode(
+    fn decode(
         &self,
         archive: &Archive,
         file: &'f FileHeader,
         options: crate::ArchiveReadOptions<'_>,
         links: LinkMode,
-        buffered_decode_limit: u64,
         budget: &OutputBudget,
         session: &mut DecoderSession<'_>,
     ) -> Option<Decoded<'f>> {
+        let buffered_decode_limit = session.buffered_decode_limit;
         if file.is_directory()
             || file.is_stored()
             || file.is_split_before()
@@ -156,8 +173,7 @@ impl<'s, 'a, 'f> Lane<'s, 'a, 'f> {
         })
     }
 
-    /// Opens a decoded member's output and queues its write; Some when it settled at once.
-    pub(super) fn write(
+    fn write(
         &mut self,
         decoded: Decoded<'f>,
         options: crate::ArchiveReadOptions<'_>,
@@ -208,8 +224,8 @@ impl<'s, 'a, 'f> Lane<'s, 'a, 'f> {
         None
     }
 
-    /// The member whose write is queued, once written, with its result as written in place.
-    pub(super) fn settle(&mut self, budget: &OutputBudget) -> Option<(&'f FileHeader, Result<()>)> {
+    // Its result reads as it would had it been written in place.
+    fn settle(&mut self, budget: &OutputBudget) -> Option<(&'f FileHeader, Result<()>)> {
         let Pending {
             file,
             meta,
@@ -224,18 +240,6 @@ impl<'s, 'a, 'f> Lane<'s, 'a, 'f> {
             Outcome::FlushFailed(error) => Err(error),
         };
         Some((file, self.settling.settle(&meta, result)))
-    }
-
-    fn wait(&mut self) -> Done {
-        if let Ok(done) = self.done.recv() {
-            return done;
-        }
-        // The thread drops its sender only by panicking while it has a job.
-        let thread = self.thread.take().expect("joined only here or on drop");
-        match thread.join() {
-            Err(panic) => std::panic::resume_unwind(panic),
-            Ok(()) => unreachable!("the lane reports every job it takes"),
-        }
     }
 }
 
