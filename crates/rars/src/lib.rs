@@ -967,12 +967,41 @@ impl Archive {
         }
     }
 
-    /// Whether settled extraction opens members on the decode workers, side by side.
-    pub(crate) fn settles_on_workers(&self, options: &ArchiveReadOptions<'_>) -> bool {
+    /// Settled extraction of every member, where [`Self::settles`] isn't [`member_batches::Settles::InOrder`].
+    pub(crate) fn extract_settled(
+        &self,
+        options: ArchiveReadOptions<'_>,
+        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
+        link: &mut output_links::MakeLink<'_>,
+        settled: &mut dyn FnMut(&ExtractedEntryMeta, bool) -> Result<()>,
+    ) -> Result<()> {
+        let _cap = parallel::ThreadCap::set(options.threads);
+        options.check_cancelled()?;
         match self {
-            Self::Rar13(archive) => member_batches::settles_on_workers(archive, options),
-            Self::Rar15To40(archive) => member_batches::settles_on_workers(archive, options),
-            Self::Rar50Plus(archive) => member_batches::settles_on_workers(archive, options),
+            Self::Rar13(archive) => archive.extract_settled(
+                options,
+                &mut |meta| open(&rar13_meta(meta)),
+                &mut |meta, verified| settled(&rar13_meta(meta), verified),
+            ),
+            Self::Rar15To40(archive) => archive.extract_settled(
+                options,
+                &mut |meta| open(&rar15_40_meta(meta)),
+                link,
+                &mut |meta, verified| settled(&rar15_40_meta(meta), verified),
+            ),
+            Self::Rar50Plus(archive) => output_links::extract_rar50_settled_with_links(
+                archive, options, open, link, settled,
+            ),
+        }
+    }
+
+    /// Where settled extraction writes and settles this archive's outputs.
+    pub(crate) fn settles(&self, options: &ArchiveReadOptions<'_>) -> member_batches::Settles {
+        use member_batches::Family;
+        match self {
+            Self::Rar13(archive) => archive.settles(options),
+            Self::Rar15To40(archive) => archive.settles(options),
+            Self::Rar50Plus(archive) => archive.settles(options),
         }
     }
 
@@ -3184,6 +3213,65 @@ mod tests {
             err,
             Error::UnsupportedVersion(ArchiveVersion::Rar15)
         ));
+    }
+
+    #[test]
+    fn each_family_says_how_its_outputs_settle() {
+        use member_batches::Settles;
+        let rar13 = ArchiveReader::read_owned(
+            rar13::write_stored_archive(
+                &[rar13::StoredEntry {
+                    name: b"old.txt",
+                    data: b"rar13\n",
+                    file_time: 0,
+                    file_attr: 0x20,
+                    password: None,
+                    file_comment: None,
+                }],
+                rar13_options(ArchiveVersion::Rar14),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let rar15 = ArchiveReader::read_owned(
+            rar15_40::write_stored_archive(
+                &[rar15_40::StoredEntry {
+                    name: b"mid.txt",
+                    data: b"rar15\n",
+                    file_time: 0,
+                    file_attr: 0x20,
+                    host_os: 3,
+                    password: None,
+                    file_comment: None,
+                }],
+                rar15_options(ArchiveVersion::Rar15),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let rar50 = ArchiveReader::read_owned(
+            rar50::Rar50Writer::new(rar50_options(ArchiveVersion::Rar50).with_compression_level(0))
+                .entries([rar50_entry(b"new.txt", b"rar50\n")].to_vec())
+                .finish()
+                .unwrap(),
+        )
+        .unwrap();
+        let one = ArchiveReadOptions::default().with_threads(1);
+        assert_eq!(rar13.settles(&one), Settles::InOrder);
+        assert_eq!(rar15.settles(&one), Settles::InOrder);
+        assert_eq!(rar50.settles(&one), Settles::Lane);
+        let salvage = ArchiveReadOptions {
+            salvage: true,
+            ..ArchiveReadOptions::default().with_threads(8)
+        };
+        assert_eq!(rar50.settles(&salvage), Settles::Lane);
+        #[cfg(feature = "parallel")]
+        {
+            let many = ArchiveReadOptions::default().with_threads(8);
+            for archive in [&rar13, &rar15, &rar50] {
+                assert_eq!(archive.settles(&many), Settles::Workers);
+            }
+        }
     }
 
     #[test]

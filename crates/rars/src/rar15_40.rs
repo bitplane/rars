@@ -1894,7 +1894,10 @@ impl Archive {
         links: &mut crate::output_links::MakeLink<'_>,
         settled: &mut member_batches::Settle<'_, ExtractedEntryMeta>,
     ) -> Result<()> {
-        debug_assert!(member_batches::settles_on_workers(self, &options));
+        debug_assert_eq!(
+            member_batches::Family::settles(self, &options),
+            member_batches::Settles::Workers
+        );
         options.check_cancelled()?;
         let settling = member_batches::Settling::new(open, settled);
         member_batches::extract_parallel(

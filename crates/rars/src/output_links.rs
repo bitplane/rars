@@ -170,7 +170,7 @@ pub fn extract_settled<F, L, S>(
     options: crate::ArchiveReadOptions<'_>,
     select: Option<&Select<'_>>,
     open: F,
-    link: L,
+    mut link: L,
     settled: S,
 ) -> Result<()>
 where
@@ -179,27 +179,10 @@ where
     S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()> + Send,
 {
     if let (SettledSource::Archive(archive), None, false) = (source, select, options.salvage) {
-        match archive {
-            crate::Archive::Rar50Plus(archive) => {
-                return settling_all(open, settled, |open, settled| {
-                    extract_rar50_settled_with_links(archive, options, open, link, settled)
-                });
-            }
-            crate::Archive::Rar15To40(archive)
-                if crate::member_batches::settles_on_workers(archive, &options) =>
-            {
-                return settling_all(open, settled, |open, settled| {
-                    extract_rar15_40_settled(archive, options, open, link, settled)
-                });
-            }
-            crate::Archive::Rar13(archive)
-                if crate::member_batches::settles_on_workers(archive, &options) =>
-            {
-                return settling_all(open, settled, |open, settled| {
-                    extract_rar13_settled(archive, options, open, settled)
-                });
-            }
-            _ => {}
+        if archive.settles(&options) != crate::member_batches::Settles::InOrder {
+            return settling_all(open, settled, |open, settled| {
+                archive.extract_settled(options, open, &mut link, settled)
+            });
         }
     }
     settle_walk(
@@ -352,49 +335,6 @@ where
         }
     }
     result
-}
-
-/// [`extract_rar15_40_settled`] for RAR 1.3, which has no links.
-fn extract_rar13_settled<F, S>(
-    archive: &crate::rar13::Archive,
-    options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
-    mut settled: S,
-) -> Result<()>
-where
-    F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
-    S: FnMut(&crate::ExtractedEntryMeta, bool) -> Result<()>,
-{
-    let _cap = crate::parallel::ThreadCap::set(options.threads);
-    options.check_cancelled()?;
-    archive.extract_settled(
-        options,
-        &mut |meta| open(&crate::rar13_meta(meta)),
-        &mut |meta, verified| settled(&crate::rar13_meta(meta), verified),
-    )
-}
-
-/// [`extract_rar50_settled_with_links`] for a non-solid RAR 1.5-4 archive whose members open on the workers.
-fn extract_rar15_40_settled<F, L, S>(
-    archive: &crate::rar15_40::Archive,
-    options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
-    mut link: L,
-    mut settled: S,
-) -> Result<()>
-where
-    F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
-    L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
-    S: FnMut(&crate::ExtractedEntryMeta, bool) -> Result<()>,
-{
-    let _cap = crate::parallel::ThreadCap::set(options.threads);
-    options.check_cancelled()?;
-    archive.extract_settled(
-        options,
-        &mut |meta| open(&crate::rar15_40_meta(meta)),
-        &mut link,
-        &mut |meta, verified| settled(&crate::rar15_40_meta(meta), verified),
-    )
 }
 
 /// Settles what a run left open when it fails, so every member opened settles.
