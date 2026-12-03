@@ -1695,44 +1695,16 @@ impl Archive {
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
-        self.extract_impl(options, &mut open, None, None, Links::Skip)
-            .map(|_| ())
-    }
-
-    pub(crate) fn extract_controlled(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        selector: &mut crate::extraction_control::Selector<'_>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-    ) -> Result<crate::ExtractionOutcome> {
-        self.extract_impl(
-            options,
-            &mut |_| unreachable!("controlled selection supplies writer"),
-            Some(selector),
-            on_error,
-            Links::AsPayload,
-        )
-    }
-
-    fn extract_impl(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-        links: Links<'_>,
-    ) -> Result<crate::ExtractionOutcome> {
-        member_batches::extract_sequential(
+        member_batches::Sequential::sequential(
             self,
             options,
-            &options.reader_allowance(),
-            open,
-            links,
-            selector,
-            on_error,
+            &mut open,
+            Links::Skip,
             None,
-            |_| None::<member_batches::NoLane>,
+            None,
+            None,
         )
+        .map(|_| ())
     }
 
     /// Decodes independent members on workers, emitting them in archive order.
@@ -1749,73 +1721,7 @@ impl Archive {
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
-        self.parallel_impl(options, &mut open, Links::Skip, false)
-    }
-
-    /// Verifies member payloads on workers without buffering their output.
-    pub(crate) fn test_to(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        tested: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<()>,
-    ) -> Result<()> {
-        self.parallel_impl(
-            options,
-            &mut |meta| {
-                tested(meta)?;
-                Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-            },
-            Links::AsPayload,
-            true,
-        )
-    }
-
-    /// [`Self::parallel_impl`] with each output written on its worker and settled in archive order.
-    pub(crate) fn extract_settled(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut member_batches::OpenSend<'_, ExtractedEntryMeta>,
-        links: &mut crate::output_links::MakeLink<'_>,
-        settled: &mut member_batches::Settle<'_, ExtractedEntryMeta>,
-    ) -> Result<()> {
-        debug_assert_eq!(
-            member_batches::Family::settles(self, &options),
-            member_batches::Settles::Workers
-        );
-        options.check_cancelled()?;
-        let settling = member_batches::Settling::new(open, settled);
-        member_batches::extract_parallel(
-            self,
-            self.files(),
-            options,
-            &mut |meta| settling.open_tracked(meta),
-            Links::Emit(links),
-            false,
-            Some(&settling),
-        )
-    }
-
-    pub(crate) fn parallel_impl(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        links: Links<'_>,
-        verification: bool,
-    ) -> Result<()> {
-        options.check_cancelled()?;
-        if member_batches::decodes_in_one_session(self, &options) {
-            return self
-                .extract_impl(options, open, None, None, links)
-                .map(|_| ());
-        }
-        member_batches::extract_parallel(
-            self,
-            self.files(),
-            options,
-            open,
-            links,
-            verification,
-            None,
-        )
+        member_batches::parallel(self, options, &mut open, Links::Skip, false, None)
     }
 
     pub fn archive_comment(&self) -> Result<Option<Vec<u8>>> {
@@ -2019,6 +1925,10 @@ impl member_batches::Family for Archive {
 
     fn member(file: &FileHeader) -> crate::ArchiveMember {
         crate::rar15_40_member(file)
+    }
+
+    fn common(meta: &ExtractedEntryMeta) -> crate::ExtractedEntryMeta {
+        crate::rar15_40_meta(meta)
     }
 }
 

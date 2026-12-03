@@ -977,8 +977,16 @@ impl Archive {
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
         options.check_cancelled()?;
-        self.extract_to_impl(options, &mut open, Links::Skip, None, None, None)
-            .map(|_| ())
+        member_batches::Sequential::sequential(
+            self,
+            options,
+            &mut open,
+            Links::Skip,
+            None,
+            None,
+            None,
+        )
+        .map(|_| ())
     }
 
     /// A redirection type [`crate::ExtractedLink`] has no form for fails as unsupported.
@@ -994,47 +1002,16 @@ impl Archive {
     {
         options.check_cancelled()?;
         let mut link = redirection_records(self.files(), redirect);
-        self.extract_to_impl(options, &mut open, Links::Emit(&mut link), None, None, None)
-            .map(|_| ())
-    }
-
-    pub(crate) fn extract_controlled(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        selector: &mut crate::extraction_control::Selector<'_>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-    ) -> Result<crate::ExtractionOutcome> {
-        self.extract_to_impl(
-            options,
-            &mut |_| unreachable!("controlled selection supplies writer"),
-            Links::AsPayload,
-            Some(selector),
-            on_error,
-            None,
-        )
-    }
-
-    fn extract_to_impl(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        links: Links<'_>,
-        selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-        settling: Option<&Settling<'_>>,
-    ) -> Result<crate::ExtractionOutcome> {
-        let selecting = selector.is_some();
-        member_batches::extract_sequential(
+        member_batches::Sequential::sequential(
             self,
             options,
-            &options.reader_allowance(),
-            open,
-            links,
-            selector,
-            on_error,
-            settling,
-            |budget| Lane::start(settling.filter(|_| !selecting), options, budget),
+            &mut open,
+            Links::Emit(&mut link),
+            None,
+            None,
+            None,
         )
+        .map(|_| ())
     }
 
     /// Decodes independent members in bounded batches, emitting in archive order.
@@ -1049,75 +1026,7 @@ impl Archive {
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
-        self.parallel_to_impl(options, &mut open, Links::Skip, false, None)
-    }
-
-    /// As [`Self::parallel_to_impl`] with links emitted, and tells `settled`
-    /// about every member `open` was called for, in archive order: `true` once
-    /// its output is written and verified and its writer dropped, `false` when
-    /// the open or the member failed, before the member error handler hears of
-    /// it. Writers can be written and dropped on worker threads, and members
-    /// after one can be opened before it settles, so a member is verified only
-    /// once it has settled. Redirections are reported only once every member
-    /// opened before them has settled. An error from `settled` is the member's
-    /// own. When the call fails, members opened and not settled are unverified.
-    pub(crate) fn extract_settled(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write + Send>>,
-        link: &mut crate::output_links::MakeLink<'_>,
-        settled: &mut dyn FnMut(&ExtractedEntryMeta, bool) -> Result<()>,
-    ) -> Result<()> {
-        let settling = Settling::new(open, settled);
-        self.parallel_to_impl(
-            options,
-            &mut |meta| settling.open_tracked(meta),
-            Links::Emit(link),
-            false,
-            Some(&settling),
-        )
-    }
-
-    pub(crate) fn test_to(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        tested: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<()>,
-    ) -> Result<()> {
-        self.parallel_to_impl(
-            options,
-            &mut |meta| {
-                tested(meta)?;
-                Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-            },
-            Links::AsPayload,
-            true,
-            None,
-        )
-    }
-
-    pub(crate) fn parallel_to_impl(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        links: Links<'_>,
-        verification: bool,
-        settling: Option<&Settling<'_>>,
-    ) -> Result<()> {
-        options.check_cancelled()?;
-        if member_batches::decodes_in_one_session(self, &options) {
-            return self
-                .extract_to_impl(options, open, links, None, None, settling)
-                .map(|_| ());
-        }
-        member_batches::extract_parallel(
-            self,
-            self.files(),
-            options,
-            open,
-            links,
-            verification,
-            settling,
-        )
+        member_batches::parallel(self, options, &mut open, Links::Skip, false, None)
     }
 }
 
@@ -1298,6 +1207,10 @@ impl member_batches::Family for Archive {
     fn member(file: &FileHeader) -> crate::ArchiveMember {
         crate::rar50_member(file)
     }
+
+    fn common(meta: &ExtractedEntryMeta) -> crate::ExtractedEntryMeta {
+        crate::rar50_meta(meta)
+    }
 }
 
 impl member_batches::Sequential for Archive {
@@ -1384,6 +1297,30 @@ impl member_batches::Sequential for Archive {
 
     fn read_ahead(&self, session: &mut DecoderSession<'_>, files: &[&FileHeader], index: usize) {
         session.read_ahead(self, files, index);
+    }
+
+    // Settled extraction writes buffered solid members on the lane, unless a selector supplies writers.
+    fn sequential(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        links: Links<'_>,
+        selector: Option<&mut crate::extraction_control::Selector<'_>>,
+        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
+        settling: Option<&Settling<'_>>,
+    ) -> Result<crate::ExtractionOutcome> {
+        let selecting = selector.is_some();
+        member_batches::extract_sequential(
+            self,
+            options,
+            &options.reader_allowance(),
+            open,
+            links,
+            selector,
+            on_error,
+            settling,
+            |budget| Lane::start(settling.filter(|_| !selecting), options, budget),
+        )
     }
 }
 
@@ -3742,8 +3679,8 @@ mod tests {
                 Box::new(std::io::sink()),
             ))
         };
-        let error = archive
-            .extract_controlled(crate::ArchiveReadOptions::new(), &mut select, None)
+        let error = crate::Archive::Rar50Plus(archive.clone())
+            .extract_with_control(crate::ArchiveReadOptions::new(), &mut select)
             .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::UnsupportedFeature);
         assert_eq!(error.entry_context().unwrap().0, b"link");

@@ -619,6 +619,8 @@ pub(crate) trait Family: Sync {
         links: Links<'_>,
     ) -> Result<()>;
     fn member(file: &Self::File) -> crate::ArchiveMember;
+    /// A member's details as every family reports them.
+    fn common(meta: &Self::Meta) -> crate::ExtractedEntryMeta;
 }
 
 /// [`Family::plan`] for the legacy families, whose buffered members are held whole.
@@ -766,6 +768,151 @@ pub(crate) trait Sequential: Family {
     }
     /// Prepares `session` for `files[index]`, as RAR 5 starts reading a solid member ahead.
     fn read_ahead(&self, _session: &mut Self::Session<'_>, _files: &[&Self::File], _index: usize) {}
+    /// [`extract_sequential`] over every member, through the family's write lane where it has one.
+    fn sequential(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut OpenOn<'_, Self::Meta>,
+        links: Links<'_>,
+        selector: Option<&mut crate::extraction_control::Selector<'_>>,
+        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
+        settling: Option<&Settling<'_, Self::Meta>>,
+    ) -> Result<crate::ExtractionOutcome>
+    where
+        Self: Sized,
+    {
+        extract_sequential(
+            self,
+            options,
+            &options.reader_allowance(),
+            open,
+            links,
+            selector,
+            on_error,
+            settling,
+            |_| None::<NoLane>,
+        )
+    }
+}
+
+/// Extracts members side by side where they decode independently, and in one session otherwise.
+pub(crate) fn parallel<F: Sequential>(
+    family: &F,
+    options: crate::ArchiveReadOptions<'_>,
+    open: &mut OpenOn<'_, F::Meta>,
+    links: Links<'_>,
+    verification: bool,
+    settling: Option<&Settling<'_, F::Meta>>,
+) -> Result<()> {
+    options.check_cancelled()?;
+    if decodes_in_one_session(family, &options) {
+        return family
+            .sequential(options, open, links, None, None, settling)
+            .map(|_| ());
+    }
+    extract_parallel(
+        family,
+        family.files(),
+        options,
+        open,
+        links,
+        verification,
+        settling,
+    )
+}
+
+/// One family's extraction drivers, reached through [`crate::Archive::drivers`]
+/// with members' details in the form every family shares.
+pub(crate) trait ReadFamily {
+    /// Every member in archive order; `selector` can supply writers, skip and stop.
+    fn sequential(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
+        links: Links<'_>,
+        selector: Option<&mut crate::extraction_control::Selector<'_>>,
+        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
+    ) -> Result<crate::ExtractionOutcome>;
+    /// [`parallel`]; `verification` decodes members to a sink after `open`.
+    fn parallel(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
+        links: Links<'_>,
+        verification: bool,
+    ) -> Result<()>;
+    /// [`parallel`] with links emitted, telling `settled` how each member
+    /// `open` was called for ended, in archive order.
+    fn settled(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut OpenSend<'_, crate::ExtractedEntryMeta>,
+        link: &mut crate::output_links::MakeLink<'_>,
+        settled: &mut Settle<'_, crate::ExtractedEntryMeta>,
+    ) -> Result<()>;
+    fn settles(&self, options: &crate::ArchiveReadOptions<'_>) -> Settles;
+}
+
+impl<F: Sequential> ReadFamily for F {
+    fn sequential(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
+        links: Links<'_>,
+        selector: Option<&mut crate::extraction_control::Selector<'_>>,
+        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
+    ) -> Result<crate::ExtractionOutcome> {
+        Sequential::sequential(
+            self,
+            options,
+            &mut |meta| open(&F::common(meta)),
+            links,
+            selector,
+            on_error,
+            None,
+        )
+    }
+
+    fn parallel(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
+        links: Links<'_>,
+        verification: bool,
+    ) -> Result<()> {
+        parallel(
+            self,
+            options,
+            &mut |meta| open(&F::common(meta)),
+            links,
+            verification,
+            None,
+        )
+    }
+
+    fn settled(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut OpenSend<'_, crate::ExtractedEntryMeta>,
+        link: &mut crate::output_links::MakeLink<'_>,
+        settled: &mut Settle<'_, crate::ExtractedEntryMeta>,
+    ) -> Result<()> {
+        let mut open = |meta: &F::Meta| open(&F::common(meta));
+        let mut settled = |meta: &F::Meta, verified| settled(&F::common(meta), verified);
+        let settling = Settling::new(&mut open, &mut settled);
+        parallel(
+            self,
+            options,
+            &mut |meta| settling.open_tracked(meta),
+            Links::Emit(link),
+            false,
+            Some(&settling),
+        )
+    }
+
+    fn settles(&self, options: &crate::ArchiveReadOptions<'_>) -> Settles {
+        Family::settles(self, options)
+    }
 }
 
 /// Writes a member decoded on the calling thread on another thread, while the next one decodes.

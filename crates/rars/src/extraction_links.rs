@@ -105,25 +105,8 @@ impl Archive {
     {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
         options.check_cancelled()?;
-        let links = Links::Emit(&mut link);
-        match self {
-            Self::Rar13(archive) => {
-                archive.extract_parallel(options, &mut |meta| open(&crate::rar13_meta(meta)), links)
-            }
-            Self::Rar15To40(archive) => archive.parallel_impl(
-                options,
-                &mut |meta| open(&crate::rar15_40_meta(meta)),
-                links,
-                false,
-            ),
-            Self::Rar50Plus(archive) => archive.parallel_to_impl(
-                options,
-                &mut |meta| open(&crate::rar50_meta(meta)),
-                links,
-                false,
-                None,
-            ),
-        }
+        self.drivers()
+            .parallel(options, &mut open, Links::Emit(&mut link), false)
     }
 }
 

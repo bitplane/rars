@@ -427,6 +427,13 @@ impl member_batches::Family for Archive {
         budget.check(u64::from(entry.header.unp_size), &meta.name)?;
         let mut decoder = Decoder15::with_allowance(allowance);
         decoder.read_control = budget.control.clone();
+        if run.verification {
+            budget.run(&meta.name, std::io::sink(), |mut writer| {
+                self.decode_entry(entry, options.password, &mut decoder, false, &mut writer)?;
+                options.check_cancelled()
+            })?;
+            return Ok(member_batches::Decoded::Opened(meta));
+        }
         let mut data = Buffer::new(allowance);
         budget.run(&meta.name, &mut data, |mut writer| {
             self.decode_entry(entry, options.password, &mut decoder, false, &mut writer)?;
@@ -447,6 +454,10 @@ impl member_batches::Family for Archive {
 
     fn member(entry: &Entry) -> crate::ArchiveMember {
         crate::rar13_member(entry)
+    }
+
+    fn common(meta: &ExtractedEntryMeta) -> crate::ExtractedEntryMeta {
+        crate::rar13_meta(meta)
     }
 }
 
@@ -781,41 +792,20 @@ impl Archive {
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
-        self.extract_impl(options, &mut open, None, None)
-            .map(|_| ())
-    }
-
-    pub(crate) fn extract_controlled(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        selector: &mut crate::extraction_control::Selector<'_>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-    ) -> Result<crate::ExtractionOutcome> {
-        self.extract_impl(
+        member_batches::Sequential::sequential(
+            self,
             options,
-            &mut |_| unreachable!("controlled selection supplies writer"),
-            Some(selector),
-            on_error,
+            &mut open,
+            crate::extraction_links::Links::Skip,
+            None,
+            None,
+            None,
         )
+        .map(|_| ())
     }
 
-    fn extract_impl(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-    ) -> Result<crate::ExtractionOutcome> {
-        self.extract_with_allowance(
-            options,
-            open,
-            selector,
-            on_error,
-            &options.reader_allowance(),
-        )
-    }
-
-    fn extract_with_allowance(
+    #[cfg(all(test, feature = "write"))]
+    pub(crate) fn extract_with_allowance(
         &self,
         options: crate::ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
@@ -852,45 +842,6 @@ impl Archive {
         entry
             .cut_short_result(result)
             .map_err(|error| entry.entry_error("extracting", error))
-    }
-
-    /// Decodes entries side by side unless they are a solid chain, publishing in archive order.
-    /// RAR 1.3 has no links, so `links` never emits.
-    pub(crate) fn extract_parallel(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        links: crate::extraction_links::Links<'_>,
-    ) -> Result<()> {
-        options.check_cancelled()?;
-        if member_batches::decodes_in_one_session(self, &options) {
-            return self.extract_impl(options, open, None, None).map(|_| ());
-        }
-        member_batches::extract_parallel(self, &self.entries, options, open, links, false, None)
-    }
-
-    /// [`Self::extract_parallel`] with each output written on its worker and settled in archive order.
-    pub(crate) fn extract_settled(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut member_batches::OpenSend<'_, ExtractedEntryMeta>,
-        settled: &mut member_batches::Settle<'_, ExtractedEntryMeta>,
-    ) -> Result<()> {
-        debug_assert_eq!(
-            member_batches::Family::settles(self, &options),
-            member_batches::Settles::Workers
-        );
-        options.check_cancelled()?;
-        let settling = member_batches::Settling::new(open, settled);
-        member_batches::extract_parallel(
-            self,
-            &self.entries,
-            options,
-            &mut |meta| settling.open_tracked(meta),
-            crate::extraction_links::Links::Skip,
-            false,
-            Some(&settling),
-        )
     }
 
     #[cfg(feature = "write")]

@@ -133,12 +133,7 @@ where
 {
     let _cap = crate::parallel::ThreadCap::set(options.threads);
     options.check_cancelled()?;
-    archive.extract_settled(
-        options,
-        &mut |meta| open(&crate::rar50_meta(meta)),
-        &mut link,
-        &mut |meta, verified| settled(&crate::rar50_meta(meta), verified),
-    )
+    crate::member_batches::ReadFamily::settled(archive, options, &mut open, &mut link, &mut settled)
 }
 
 /// How a member [`extract_settled`] opened ended.
