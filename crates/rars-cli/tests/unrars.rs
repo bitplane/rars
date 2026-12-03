@@ -1800,6 +1800,160 @@ fn a_listing_without_the_header_password_names_the_archive() {
     );
 }
 
+/// A made-up stub to put before an archive. unrar 7.20 takes an archive
+/// that starts 7 bytes or more into a file for an SFX, and a RAR 1.3 one
+/// only when `RSFX` sits at offset 28.
+fn sfx_stub() -> Vec<u8> {
+    let mut stub = vec![0; 64];
+    stub[..2].copy_from_slice(b"MZ");
+    stub[28..32].copy_from_slice(b"RSFX");
+    stub
+}
+
+fn write_sfx(dir: &Path, name: &str, archive: &[u8]) {
+    fs::write(dir.join(name), [sfx_stub().as_slice(), archive].concat()).unwrap();
+}
+
+/// Issue #983: an archive after a stub is an SFX, in every family, and
+/// unrar notes it after `solid`.
+#[test]
+fn details_note_an_sfx() {
+    let dir = scratch::case("unrars-details-sfx");
+    for (version, name, details) in [
+        (ArchiveVersion::Rar14, "rar14.exe", "RAR 1.4, solid, SFX"),
+        (ArchiveVersion::Rar29, "rar29.exe", "RAR 1.5, solid, SFX"),
+        (ArchiveVersion::Rar50, "rar50.exe", "RAR 5, solid, SFX"),
+    ] {
+        let mut builder = Builder::new(version).solid(true);
+        for name in ["a.txt", "b.txt"] {
+            builder
+                .add_bytes(name.into(), b"hello\n".to_vec(), None, None)
+                .unwrap();
+        }
+        write_sfx(&dir, name, &builder.to_bytes().unwrap());
+        let output = unrars(&dir, &["l", "-idc", name]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(text.contains(&format!("\nDetails: {details}\n")), "{text}");
+    }
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures/rar13");
+    let output = unrars(&fixture, &["l", "-idc", "SFXSRC.EXE"]);
+    let text = stdout(&output);
+    assert!(text.contains("\nDetails: RAR 1.4, SFX\n"), "{text}");
+}
+
+/// Sets `flags` in the main header of a RAR 1.5-4 archive that starts at
+/// offset 0, and the header's CRC to match.
+fn add_rar4_main_flags(archive: &mut [u8], flags: u16) {
+    let main = &mut archive[7..];
+    let old = u16::from_le_bytes([main[3], main[4]]);
+    main[3..5].copy_from_slice(&(old | flags).to_le_bytes());
+    let size = usize::from(u16::from_le_bytes([main[5], main[6]]));
+    let crc = rars::crc32::crc32(&main[2..size]) as u16;
+    main[..2].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Issue #983: RAR 1.5-4 keeps the main header in the clear, so a listing
+/// without the header password still notes what it says.
+#[test]
+fn details_without_the_header_password_read_the_rar4_main_header() {
+    let dir = scratch::case("unrars-details-locked-rar4");
+    let mut builder = Builder::new(ArchiveVersion::Rar29)
+        .password(Some(b"secret".to_vec()))
+        .header_encryption(true)
+        .solid(true);
+    // Noise, so the member spans volumes.
+    let mut state = 0x2545_f491_u32;
+    let noise = (0..20_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    builder
+        .add_bytes(b"big.bin".to_vec(), noise, None, None)
+        .unwrap();
+    let mut volumes = builder
+        .volume_size(Some(8 * 1024))
+        .build_volumes(None)
+        .unwrap();
+    assert!(volumes.len() >= 2);
+    for volume in &mut volumes {
+        // The writer makes neither, so mark them: recovery record, lock.
+        add_rar4_main_flags(volume, 0x0040 | 0x0004);
+    }
+    fs::write(dir.join("set.part1.rar"), &volumes[0]).unwrap();
+    fs::write(dir.join("set.part2.rar"), &volumes[1]).unwrap();
+    write_sfx(&dir, "set.exe", &volumes[0]);
+    for (name, details) in [
+        (
+            "set.part1.rar",
+            "RAR 1.5, solid, volume, recovery record, lock, encrypted headers",
+        ),
+        (
+            "set.part2.rar",
+            "RAR 1.5, solid, volume, recovery record, lock, encrypted headers",
+        ),
+        (
+            "set.exe",
+            "RAR 1.5, solid, SFX, volume, recovery record, lock, encrypted headers",
+        ),
+    ] {
+        let output = unrars(&dir, &["l", "-idc", "-p-", name]);
+        assert_eq!(
+            stderr(&output),
+            format!(
+                "Checksum error in the encrypted file {name}. Corrupt file or wrong password.\n"
+            )
+        );
+        assert_eq!(
+            stdout(&output),
+            format!("\nArchive: {name}\nDetails: {details}\n  0 files\n\n")
+        );
+        let output = unrars(&dir, &["l", "-idc", "-psecret", name]);
+        assert!(
+            stdout(&output).contains(&format!("\nDetails: {details}\n")),
+            "{}",
+            stdout(&output)
+        );
+    }
+
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures/rar15_40/rar300");
+    for name in [
+        "header_encrypted_multivol_rar300.rar",
+        "header_encrypted_newnaming_rar300.part02.rar",
+    ] {
+        let output = unrars(&fixture, &["l", "-idc", "-p-", name]);
+        assert!(
+            stdout(&output).contains("\nDetails: RAR 1.5, volume, encrypted headers\n"),
+            "{}",
+            stdout(&output)
+        );
+    }
+}
+
+/// Issue #983: RAR 5 encrypts its main header too, so without the password
+/// only the stub before it shows.
+#[test]
+fn details_without_the_header_password_note_a_rar5_sfx() {
+    let dir = scratch::case("unrars-details-locked-rar5");
+    let archive = builder(Some(b"secret"))
+        .header_encryption(true)
+        .to_bytes()
+        .unwrap();
+    write_sfx(&dir, "henc.exe", &archive);
+    let output = unrars(&dir, &["l", "-idc", "-p-", "henc.exe"]);
+    assert_eq!(stderr(&output), "Incorrect password for henc.exe\n");
+    assert_eq!(
+        stdout(&output),
+        "\nArchive: henc.exe\nDetails: RAR 5, SFX, encrypted headers\n  0 files\n\n"
+    );
+}
+
 /// Issue #567: RAR 5 times are UTC and listed in local time.
 #[cfg(unix)]
 #[test]
