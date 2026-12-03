@@ -78,20 +78,16 @@ done
 sed "s/__RARS_VERSION__/$VERSION/g" "$ROOT/npm-src/browser-index.js" > "$OUT/browser/index.js"
 cp "$ROOT/npm-src/browser-worker.js" "$OUT/browser/worker.js"
 sed "s/__RARS_VERSION__/$VERSION/g" "$ROOT/npm-src/node-index.js" > "$OUT/node/index.js"
-sed "s/__RARS_VERSION__/$VERSION/g" "$ROOT/npm-src/node-index.cjs" > "$OUT/node/index.cjs"
 cp "$ROOT/npm-src/node-worker.cjs" "$OUT/node/worker.cjs"
 cp "$ROOT/npm-src/index.d.ts" "$OUT/browser/index.d.ts"
 cp "$ROOT/npm-src/index.d.ts" "$OUT/node/base.d.ts"
 cp "$ROOT/npm-src/node.d.ts" "$OUT/node/index.d.ts"
 
-# These three sources use one named ESM export each. Produce their CommonJS
-# twins without introducing a bundler into the release toolchain.
-sed 's/^export function createApi/function createApi/' "$ROOT/npm-src/api.js" > "$OUT/node/api.cjs"
-echo 'module.exports = { createApi };' >> "$OUT/node/api.cjs"
-sed 's/^export function createClient/function createClient/' "$ROOT/npm-src/client.js" > "$OUT/node/client.cjs"
-echo 'module.exports = { createClient };' >> "$OUT/node/client.cjs"
-sed 's/^export function startWorker/function startWorker/' "$ROOT/npm-src/worker-engine.js" > "$OUT/node/worker-engine.cjs"
-echo 'module.exports = { startWorker };' >> "$OUT/node/worker-engine.cjs"
+# The CommonJS entry and its modules are generated from the ESM ones, so the
+# two can't drift apart.
+for file in api client worker-engine index; do
+    node "$ROOT/scripts/npm-cjs.mjs" < "$OUT/node/$file.js" > "$OUT/node/$file.cjs"
+done
 
 python3 - "$OUT" "$VERSION" <<'PY'
 import json
