@@ -2597,7 +2597,10 @@ mod tests {
     }
 
     fn check_in_place_archive(password: Option<&[u8]>) {
-        let contents = spooled_members();
+        let mut contents = spooled_members();
+        // Only the log is above the threshold: a large member behind it would
+        // be packed into a spool beside it, whatever the output.
+        contents[2].1.truncate(60_000);
         let entries: Vec<_> = contents
             .iter()
             .map(|(name, data)| {
