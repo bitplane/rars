@@ -2110,6 +2110,18 @@ fn table_encoder_validates_public_inputs() {
 }
 
 #[test]
+fn literal_only_encoder_returns_refused_allocations() {
+    let data = b"literal only: every byte is coded on its own".repeat(64);
+    let expected = encode_literal_only(&data, 0).unwrap();
+    let attempts = assert_each_allocation_refusal(|budget| {
+        let packed = encode_literal_only_with_allowance(&data, 0, budget)?;
+        assert_eq!(&*packed, expected);
+        Ok(packed)
+    });
+    assert!(attempts > 1);
+}
+
+#[test]
 fn member_encoders_reject_unknown_algorithm_version() {
     let expected = Error::InvalidData("RAR 5 unknown compression algorithm version");
     assert_eq!(encode_literal_only(b"AB", 2).unwrap_err(), expected);
