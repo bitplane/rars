@@ -4,7 +4,10 @@
 mod data;
 #[path = "support/scratch.rs"]
 mod scratch;
+#[path = "support/sinks.rs"]
+mod sinks;
 use data::{half_noise, noise};
+use sinks::SyncCapture;
 
 use rars::extract_engine::{
     extract_selected_volumes, extract_volumes, walk_selected_volumes, walk_volumes, Arriving,
@@ -60,20 +63,6 @@ fn parse(volumes: Vec<Vec<u8>>) -> Vec<Archive> {
         .collect()
 }
 
-struct Collect(Arc<Mutex<Members>>, usize);
-
-impl Write for Collect {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut members = self.0.lock().unwrap();
-        members.get_mut(&self.1).unwrap().1.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn walk(set: VolumeSet<'_>, select: Option<&VolumeSelection<'_>>) -> Members {
     try_walk(set, ArchiveReadOptions::new(), select).unwrap()
 }
@@ -83,19 +72,26 @@ fn try_walk(
     read: ArchiveReadOptions<'_>,
     select: Option<&VolumeSelection<'_>>,
 ) -> rars::Result<Members> {
-    let members = Arc::new(Mutex::new(Members::new()));
+    // Keyed by the index the walk numbers each member with.
+    let members = Mutex::new(BTreeMap::new());
     let mut open = |index, meta: &rars::ExtractedEntryMeta| {
+        let data = Arc::new(Mutex::new(Vec::new()));
         members
             .lock()
             .unwrap()
-            .insert(index, (meta.name.clone(), Vec::new()));
-        Ok(Box::new(Collect(Arc::clone(&members), index)) as Box<dyn Write>)
+            .insert(index, (meta.name.clone(), Arc::clone(&data)));
+        Ok(Box::new(SyncCapture(data)) as Box<dyn Write>)
     };
     match select {
         Some(select) => walk_selected_volumes(set, read, select, &mut open, &mut |_, _| Ok(())),
         None => walk_volumes(set, read, &mut open, &mut |_, _| Ok(())),
     }?;
-    Ok(Arc::try_unwrap(members).unwrap().into_inner().unwrap())
+    Ok(members
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|(index, (name, data))| (index, (name, std::mem::take(&mut *data.lock().unwrap()))))
+        .collect())
 }
 
 fn numbered(expected: &[Vec<u8>]) -> Members {
