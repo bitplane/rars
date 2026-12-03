@@ -34,9 +34,15 @@ def test_batch_link_metadata_leaves_unrelated_corrupt_payload_for_writing(tmp_pa
     editor = rars.RarBuilder.from_archive(archive, preserve=preserve, staging_dir=tmp_path)
     destination = tmp_path / "existing.rar"
     destination.write_bytes(b"keep")
-    with pytest.raises(rars.BadRarFile):
+    if preserve and not solid:
+        # Its packed data is copied as it is, so the bad checksum goes with it.
         editor.write(destination, overwrite=True)
-    assert destination.read_bytes() == b"keep"
+        with pytest.raises(rars.BadRarFile):
+            rars.RarFile(destination).read("file")
+    else:
+        with pytest.raises(rars.BadRarFile):
+            editor.write(destination, overwrite=True)
+        assert destination.read_bytes() == b"keep"
     assert list(tmp_path.iterdir()) == [destination]
     editor.remove("file")
     editor.rename("link2", "renamed")

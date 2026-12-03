@@ -18,8 +18,8 @@ def test_conversion_decodes_legacy_names_as_asked(tmp_path):
     assert rewritten.read("café.txt") == b"payload"
 
 
-def payload_archive():
-    builder = rars.RarBuilder(level=1)
+def payload_archive(solid=False):
+    builder = rars.RarBuilder(level=1, solid=solid)
     builder.add_bytes(b"payload" * 100, "payload.txt")
     return builder.to_bytes()
 
@@ -27,7 +27,10 @@ def payload_archive():
 @pytest.mark.parametrize("preserve", [True, False])
 def test_limits_apply_while_the_source_is_read(preserve):
     tight = rars.ReadOptions(max_member_output_bytes=10)
-    rewrite = rars.RarBuilder.from_archive(payload_archive(), options=tight, preserve=preserve)
+    # A preserved non-solid member keeps its packed data and is never decoded.
+    rewrite = rars.RarBuilder.from_archive(
+        payload_archive(solid=preserve), options=tight, preserve=preserve,
+    )
     with pytest.raises(rars.LimitExceeded):
         rewrite.to_bytes()
 
@@ -56,14 +59,14 @@ def test_a_rarfile_opened_with_a_token_does_not_stop_a_later_rewrite():
 
 def test_options_override_those_a_rarfile_was_opened_with():
     tight = rars.ReadOptions(max_member_output_bytes=10)
-    opened_tight = rars.RarFile(payload_archive(), options=tight)
+    opened_tight = rars.RarFile(payload_archive(solid=True), options=tight)
     with pytest.raises(rars.LimitExceeded):
         rars.RarBuilder.from_archive(opened_tight).to_bytes()
 
     loose = rars.RarBuilder.from_archive(opened_tight, options=rars.ReadOptions())
     assert rars.RarFile(loose.to_bytes()).read("payload.txt") == b"payload" * 100
 
-    opened = rars.RarFile(payload_archive())
+    opened = rars.RarFile(payload_archive(solid=True))
     with pytest.raises(rars.LimitExceeded):
         rars.RarBuilder.from_archive(opened, options=tight).to_bytes()
 

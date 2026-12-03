@@ -36,8 +36,9 @@ def test_another_python_thread_can_cancel_a_write(tmp_path, phase):
     payload = b"thread cancellation\n" * 10000
     builder.add_bytes(payload, "file")
     if phase == "staging":
+        # Converted, as a preserved non-solid member keeps its packed data unstaged.
         builder = rars.RarBuilder.from_archive(rars.RarFile(builder.to_bytes()),
-                                              staging_dir=tmp_path)
+                                              staging_dir=tmp_path, preserve=False)
     token = rars.CancellationToken()
     reached = threading.Event()
     resume = threading.Event()

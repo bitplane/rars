@@ -91,6 +91,7 @@ export class RarWriter {
    * Every member of `archive`, a volume set included, to edit and write again. `preserve`
    * (default true) keeps the source's format, settings and encryption; `false` writes RAR 5
    * at level 3. Data is decoded and verified when written, `maxStagedBytes` at most at once.
+   * With `preserve`, the files of a single non-solid archive keep their packed data instead.
    */
   static fromArchive(archive: RarArchive, options?: ReadOptions & { preserve?: boolean; maxStagedBytes?: number }): Promise<RarWriter>;
   readonly names: readonly RarName[];

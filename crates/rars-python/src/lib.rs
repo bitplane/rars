@@ -3150,14 +3150,17 @@ impl RarBuilder {
     /// Payload staging happens afresh during each write. staging_dir defaults
     /// to the output directory (current directory for to_bytes); max_staged_bytes
     /// defaults to the retained payloads' combined declared uncompressed size.
+    /// With preserve=True, the files of a non-solid archive keep their packed
+    /// data instead, read from the source as each write copies it, and are not
+    /// staged; an encrypted one only once the password is shown to open it.
     ///
     /// `options` reads the source as `RarFile` does, replacing a `RarFile` source's own,
     /// both here and while staging. `cancellation` covers what this call reads;
     /// a write's own `cancellation` covers staging.
     /// A volume set rewrites into one archive with `preserve=False`, its later
     /// volumes taken from `volumes` as in `extractall`, else found by name. They are
-    /// all read before this returns. Writing decodes every member up to the last one
-    /// kept, removed ones included, so those must still be readable.
+    /// all read before this returns. Writing decodes every staged member up to the
+    /// last one kept, removed ones included, so those must still be readable.
     #[pyo3(signature = (source, *, password = None, options = None, volumes = None, cancellation = None, preserve = true, staging_dir = None, max_staged_bytes = None))]
     #[allow(clippy::too_many_arguments)]
     fn from_archive(
@@ -3233,9 +3236,13 @@ impl RarBuilder {
         // Releases the GIL, which a file-object source takes from inside its lock.
         let (inner, payloads) = py
             .detach(|| {
-                archive
-                    .archive
-                    .rewrite_builder(&later_volumes, options, preserve)
+                if preserve && later_volumes.is_empty() {
+                    archive.archive.rewrite_builder_copying(options)
+                } else {
+                    archive
+                        .archive
+                        .rewrite_builder(&later_volumes, options, preserve)
+                }
             })
             .map_err(map_builder_error)?;
         Ok(Self {
