@@ -400,7 +400,7 @@ fn a_failed_add_leaves_the_archive_as_it_was() {
     );
     let private = src.join("private.txt");
     fs::write(&private, b"private").unwrap();
-    fs::set_permissions(&private, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o0)).unwrap();
     if fs::File::open(&private).is_ok() {
         return; // privileged runners bypass Unix file permissions
     }
