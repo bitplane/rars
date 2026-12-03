@@ -427,12 +427,12 @@ fn encoded_zero_fill_match_survives_member_boundaries() {
         bits.write_bits(u32::from(len), 4);
     }
     for token in tokens {
-        let code = codes[token.symbol].unwrap();
+        let code = codes.get(token.symbol).unwrap();
         bits.write_bits(u32::from(code.code), code.len);
         bits.write_bits(u32::from(token.extra_value), token.extra_bits);
     }
     for symbol in [b'A' as usize, b'B' as usize, 277] {
-        let code = main[symbol].unwrap();
+        let code = main.get(symbol).unwrap();
         bits.write_bits(u32::from(code.code), code.len);
     }
     bits.write_bits(0, 1); // The only offset code.
@@ -1113,7 +1113,7 @@ fn kept_audio_tables_survive_an_lz_block_between_them() {
         let main_codes = super::canonical_codes(&lz_lengths[..super::MAIN_COUNT]).unwrap();
         let symbols = text.iter().map(|&byte| usize::from(byte));
         for symbol in symbols.chain([269]) {
-            let code = main_codes[symbol].unwrap();
+            let code = main_codes.get(symbol).unwrap();
             bits.write_bits(u32::from(code.code), code.len);
         }
         let keep = keep_last_audio_tables;
@@ -1165,12 +1165,12 @@ fn write_audio_samples(bits: &mut BitWriter, lengths: &[u8], samples: usize, end
         .collect();
     for _ in 0..samples {
         for channel in &codes {
-            let code = channel[..256].iter().flatten().next().unwrap();
+            let code = channel.iter().take(256).flatten().next().unwrap();
             bits.write_bits(u32::from(code.code), code.len);
         }
     }
     if end {
-        let code = codes[0][256].unwrap();
+        let code = codes[0].get(256).unwrap();
         bits.write_bits(u32::from(code.code), code.len);
     }
 }
@@ -1212,16 +1212,16 @@ fn write_fresh_lz_zero_block(bits: &mut BitWriter, count: usize, end: bool) {
         bits.write_bits(len as u32, 4);
     }
     for token in level_tokens {
-        let code = level_codes[token.symbol].unwrap();
+        let code = level_codes.get(token.symbol).unwrap();
         bits.write_bits(code.code as u32, code.len);
         bits.write_bits(token.extra_value as u32, token.extra_bits);
     }
-    let zero = main_codes[0].unwrap();
+    let zero = main_codes.get(0).unwrap();
     for _ in 0..count {
         bits.write_bits(zero.code as u32, zero.len);
     }
     if end {
-        let end_code = main_codes[269].unwrap();
+        let end_code = main_codes.get(269).unwrap();
         bits.write_bits(end_code.code as u32, end_code.len);
     }
 }
