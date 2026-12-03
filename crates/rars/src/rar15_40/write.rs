@@ -2087,6 +2087,8 @@ struct Member<'a> {
     extended_times: Option<&'a [u8]>,
     is_directory: bool,
     is_symlink: bool,
+    /// [`Self::unpacked_size`], once asked.
+    size: std::sync::OnceLock<u64>,
 }
 
 impl<'a> Member<'a> {
@@ -2118,6 +2120,7 @@ impl<'a> Member<'a> {
             extended_times: None,
             is_directory: false,
             is_symlink: false,
+            size: std::sync::OnceLock::new(),
         }
     }
 
@@ -2155,11 +2158,19 @@ impl<'a> Member<'a> {
                 entry.file_attr & 0x10 != 0
             },
             is_symlink: false,
+            size: std::sync::OnceLock::new(),
         }
     }
 
+    /// Measured once and kept: a file source answers with a `stat`, and
+    /// every stage has to see the size the header was written with. A
+    /// source that changes size is still caught where it is read.
     fn unpacked_size(&self) -> Result<u64> {
-        self.bytes.len()
+        if let Some(&size) = self.size.get() {
+            return Ok(size);
+        }
+        let size = self.bytes.len()?;
+        Ok(*self.size.get_or_init(|| size))
     }
 }
 

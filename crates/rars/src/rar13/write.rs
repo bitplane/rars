@@ -264,6 +264,8 @@ struct Member<'a> {
     file_attr: u8,
     password: Option<&'a [u8]>,
     file_comment: Option<&'a [u8]>,
+    /// [`Self::unpacked_size`], once asked.
+    size: std::sync::OnceLock<u64>,
 }
 
 impl<'a> Member<'a> {
@@ -286,6 +288,7 @@ impl<'a> Member<'a> {
             file_attr: entry.file_attr,
             password: entry.password,
             file_comment: entry.file_comment,
+            size: std::sync::OnceLock::new(),
         }
     }
 
@@ -305,11 +308,22 @@ impl<'a> Member<'a> {
             file_attr: entry.file_attr,
             password: entry.password.as_deref(),
             file_comment: entry.file_comment.as_deref(),
+            size: std::sync::OnceLock::new(),
         }
     }
 
+    /// Measured once and kept: a file source answers with a `stat`, and
+    /// every stage has to see the size the header was written with. A
+    /// source that changes size is still caught where it is read.
     fn unpacked_size(&self) -> Result<usize> {
-        usize::try_from(self.bytes.len()?)
+        let size = match self.size.get() {
+            Some(&size) => size,
+            None => {
+                let size = self.bytes.len()?;
+                *self.size.get_or_init(|| size)
+            }
+        };
+        usize::try_from(size)
             .map_err(|_| Error::InvalidArgument("RAR 1.3 file is larger than 32-bit size fields"))
     }
 }
@@ -4658,40 +4672,44 @@ mod tests {
     }
 
     #[test]
-    fn streaming_writer_detects_source_size_change_between_passes() {
+    fn streaming_writer_measures_a_source_once_and_catches_a_change_where_it_is_read() {
         struct ChangingLength(AtomicUsize);
         impl crate::streaming::SourceFactory for ChangingLength {
             fn len(&self) -> Result<u64> {
-                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
-                    Ok(3)
-                } else {
-                    Err(Error::SourceChanged("source size changed"))
-                }
+                assert_eq!(
+                    self.0.fetch_add(1, Ordering::Relaxed),
+                    0,
+                    "the size is measured once"
+                );
+                Ok(3)
             }
 
             fn open(&self) -> Result<Box<dyn crate::EntryReader>> {
-                unreachable!("changed source must fail before opening")
+                Ok(Box::new(std::io::Cursor::new(b"grown".to_vec())))
             }
         }
-        let entry = StreamingEntry::new(
-            b"CHANGED.BIN".to_vec(),
-            EntrySource::from_factory(ChangingLength(AtomicUsize::new(0))),
-        );
-        let error = write_streaming_archive_to(
-            &[entry],
-            WriterOptions::default(),
-            MemberCoding::Stored,
-            None,
-            &WriterResources::default(),
-            None,
-            &mut Vec::new(),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), crate::ErrorKind::SourceChanged);
-        assert_eq!(
-            error.entry_context(),
-            Some((&b"CHANGED.BIN"[..], "reading source"))
-        );
+        for coding in [MemberCoding::Stored, MemberCoding::Compressed] {
+            let entry = StreamingEntry::new(
+                b"CHANGED.BIN".to_vec(),
+                EntrySource::from_factory(ChangingLength(AtomicUsize::new(0))),
+            );
+            let error = write_streaming_archive_to(
+                &[entry],
+                WriterOptions::default(),
+                coding.clone(),
+                None,
+                &WriterResources::default(),
+                None,
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::SourceChanged, "{coding:?}");
+            assert_eq!(
+                error.entry_context().map(|(name, _)| name),
+                Some(&b"CHANGED.BIN"[..]),
+                "{coding:?}"
+            );
+        }
     }
 
     #[test]

@@ -331,7 +331,10 @@ pub(super) fn split_members(
             CipherPlan::new(options.target, member.password, &mut data_keys).map_err(|error| {
                 crate::write_stream::member_error(error, name, "encrypting volume member")
             })?;
-        let packed_source_len = bytes.len()?;
+        let packed_source_len = match &packed {
+            Some(packed) => packed.len() as u64,
+            None => member.unpacked_size()?,
+        };
         let packed_len = cipher.packed_len(packed_source_len)?;
         let stored_work = (!codes || sampled_store).then_some(&work);
         let payload = PackedStream::open(
