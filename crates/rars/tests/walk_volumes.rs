@@ -353,3 +353,48 @@ fn opened_and_arriving_sets_write_the_same_directory() {
         assert_eq!(written[0], written[1], "{version:?}");
     }
 }
+
+#[test]
+fn a_selection_leaves_unchosen_whole_members_of_a_non_solid_set_undecoded() {
+    let (expected, mut bytes) = build_volume_bytes(ArchiveVersion::Rar50);
+    // `m0` lies whole in the first volume, so damage there fails only a read of it.
+    let needle = &expected[0][50..82];
+    let at = bytes[0]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .unwrap();
+    bytes[0][at] ^= 1;
+    let volumes = parse(bytes);
+    let last = expected.len() - 1;
+    let chosen = HashSet::from([last]);
+    let selection = VolumeSelection {
+        members: &chosen,
+        last_volume: None,
+    };
+    let mut wanted = numbered(&expected);
+    wanted.retain(|&index, _| index == last);
+    assert_eq!(walk(VolumeSet::Opened(&volumes), Some(&selection)), wanted);
+    assert_eq!(
+        rars::read_volume_members_at(&volumes, &[last], None).unwrap(),
+        [Some(expected[last].clone())]
+    );
+
+    let damaged = HashSet::from([0]);
+    let selection = VolumeSelection {
+        members: &damaged,
+        last_volume: None,
+    };
+    let error = try_walk(
+        VolumeSet::Opened(&volumes),
+        ArchiveReadOptions::new(),
+        Some(&selection),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ChecksumMismatch);
+    assert_eq!(
+        rars::read_volume_members_at(&volumes, &[0], None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ChecksumMismatch
+    );
+}

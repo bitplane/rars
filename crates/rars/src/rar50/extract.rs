@@ -1726,7 +1726,7 @@ fn extract_volumes(
 ) -> Result<()> {
     let mut volumes = volumes.iter().cloned().map(Ok);
     let mut feed = VolumeFeed::complete(&mut volumes, options);
-    crate::volume_extract::extract(&mut feed, options, open, links)
+    crate::volume_extract::extract(&mut feed, options, open, links, None)
 }
 
 fn validate_split_fragment(file: &FileHeader, password: Option<&[u8]>) -> Result<()> {

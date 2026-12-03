@@ -1261,6 +1261,7 @@ where
         options,
         &mut open,
         crate::extraction_links::Links::Skip,
+        None,
     )
 }
 

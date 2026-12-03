@@ -481,7 +481,7 @@ fn extract_selected<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>>
         .map(|_| ())
 }
 
-fn member_meta(member: &crate::ArchiveMember) -> crate::ExtractedEntryMeta {
+pub(crate) fn member_meta(member: &crate::ArchiveMember) -> crate::ExtractedEntryMeta {
     let meta = &member.meta;
     let mut extracted = crate::ExtractedEntryMeta::new(
         meta.name.clone(),

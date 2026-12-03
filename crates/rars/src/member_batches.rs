@@ -858,6 +858,7 @@ pub(crate) trait ReadFamily {
         options: crate::ArchiveReadOptions<'_>,
         open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
         links: Links<'_>,
+        selector: Option<&mut crate::extraction_control::Selector<'_>>,
         input: crate::volume_extract::VolumeInput<'_>,
     ) -> Result<()>;
 }
@@ -929,9 +930,10 @@ impl<F: crate::volume_extract::VolumeFamily> ReadFamily for F {
         options: crate::ArchiveReadOptions<'_>,
         open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
         links: Links<'_>,
+        selector: Option<&mut crate::extraction_control::Selector<'_>>,
         input: crate::volume_extract::VolumeInput<'_>,
     ) -> Result<()> {
-        let arriving = matches!(input, crate::volume_extract::VolumeInput::Arriving(_));
+        let arriving = input.is_arriving();
         let mut set = std::iter::once(Ok(self.clone())).chain(later.map(|volume| {
             F::of(volume?).ok_or(Error::InvalidHeader("mixed archive families in volume set"))
         }));
@@ -941,6 +943,7 @@ impl<F: crate::volume_extract::VolumeFamily> ReadFamily for F {
             options,
             &mut |meta| open(&F::common(meta)),
             links,
+            selector,
         )
         .map_err(|error| {
             if arriving {

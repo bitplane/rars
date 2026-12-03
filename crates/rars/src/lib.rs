@@ -1218,6 +1218,7 @@ impl Archive {
             options,
             &mut open,
             extraction_links::Links::Skip,
+            None,
             volume_extract::VolumeInput::Arriving(Some(Box::new(completed))),
         )
     }
@@ -1238,16 +1239,18 @@ impl Archive {
             options,
             open,
             links,
+            None,
             volume_extract::VolumeInput::Arriving(None),
         )
     }
 
-    fn extract_volume_feed<V>(
+    pub(crate) fn extract_volume_feed<V>(
         &self,
         volumes: V,
         options: ArchiveReadOptions<'_>,
         open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
         links: extraction_links::Links<'_>,
+        selector: Option<&mut extraction_control::Selector<'_>>,
         input: volume_extract::VolumeInput<'_>,
     ) -> Result<()>
     where
@@ -1257,7 +1260,7 @@ impl Archive {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
         let mut volumes = volumes.into_iter();
         options.check_cancelled()?;
-        if let (Self::Rar50Plus(_), volume_extract::VolumeInput::Arriving(_)) = (self, &input) {
+        if matches!(self, Self::Rar50Plus(_)) && input.is_arriving() {
             let mut order = volume_order::VolumeOrder::after(self);
             let mut checked = volumes.enumerate().map(|(index, volume)| {
                 let volume = volume?;
@@ -1269,10 +1272,10 @@ impl Archive {
             });
             return self
                 .drivers()
-                .volumes(&mut checked, options, open, links, input);
+                .volumes(&mut checked, options, open, links, selector, input);
         }
         self.drivers()
-            .volumes(&mut volumes, options, open, links, input)
+            .volumes(&mut volumes, options, open, links, selector, input)
     }
 
     /// Visits members in archive order, choosing whether to extract, skip or stop.
@@ -2214,8 +2217,18 @@ pub(crate) fn extract_volumes_impl(
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     links: extraction_links::Links<'_>,
 ) -> Result<()> {
-    let _cap = crate::parallel::ThreadCap::set(options.threads);
-    options.check_cancelled()?;
+    extract_volume_set(
+        archives,
+        options,
+        open,
+        links,
+        None,
+        volume_extract::VolumeInput::Complete,
+    )
+}
+
+/// The set's first volume, once the set is known not to be empty, mixed or out of order.
+pub(crate) fn check_volume_set(archives: &[Archive]) -> Result<&Archive> {
     let Some(first) = archives.first() else {
         return Err(Error::InvalidHeader("volume set is empty"));
     };
@@ -2226,12 +2239,28 @@ pub(crate) fn extract_volumes_impl(
     {
         return Err(Error::InvalidHeader("mixed archive families in volume set"));
     }
+    Ok(first)
+}
+
+/// [`extract_volumes_impl`] with a selector, and `input` saying how the volumes are fed.
+pub(crate) fn extract_volume_set(
+    archives: &[Archive],
+    options: ArchiveReadOptions<'_>,
+    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    links: extraction_links::Links<'_>,
+    selector: Option<&mut extraction_control::Selector<'_>>,
+    input: volume_extract::VolumeInput<'_>,
+) -> Result<()> {
+    let _cap = crate::parallel::ThreadCap::set(options.threads);
+    options.check_cancelled()?;
+    let first = check_volume_set(archives)?;
     first.drivers().volumes(
         &mut archives[1..].iter().cloned().map(Ok),
         options,
         open,
         links,
-        volume_extract::VolumeInput::Complete,
+        selector,
+        input,
     )
 }
 
@@ -2427,6 +2456,7 @@ pub fn read_volume_member_at_with_options(
             Ok(Box::new(sink) as Box<dyn Write>)
         },
         extraction_links::Links::AsPayload,
+        None,
         volume_extract::VolumeInput::Selected(selection),
     )?;
     let taken = collected
