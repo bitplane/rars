@@ -782,6 +782,11 @@ pub struct ArchiveMemberMeta {
 }
 
 impl ArchiveMemberMeta {
+    /// Whether reading the member gives bytes: a file, or a RAR 5 redirection that stores data.
+    pub(crate) fn has_payload(&self) -> bool {
+        !self.is_directory && (!self.is_redirection || self.packed_size > 0)
+    }
+
     /// Stored modification time with its encoding attached, before refinements.
     ///
     /// Legacy DOS values remain local wall-clock fields; RAR5 values are Unix
@@ -1446,9 +1451,7 @@ impl Archive {
         let index = self
             .member_refs()
             .enumerate()
-            .filter(|(_, member)| {
-                member.name_bytes() == name && !member.is_directory() && !member.is_redirection()
-            })
+            .filter(|(_, member)| member.name_bytes() == name && member.has_payload())
             .map(|(index, _)| index)
             .last();
         match index {
@@ -1461,8 +1464,9 @@ impl Archive {
     ///
     /// Unlike name lookup this remains unambiguous when an archive contains
     /// duplicate names or names that are not valid UTF-8.
-    /// Indices include directories and redirections, which return no file bytes.
-    /// Missing indices also return `None` without decoding. Only the selected
+    /// Directories and RAR 5 redirections without a data area return `None`; a
+    /// redirection that stores data returns that data, as controlled extraction
+    /// reads it. Missing indices also return `None` without decoding. Only the selected
     /// payload and solid predecessors are verified; later payloads are not read.
     pub fn read_member_at(&self, index: usize, password: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
         self.read_member_at_with_options(index, read_options(password))
@@ -1470,7 +1474,8 @@ impl Archive {
 
     /// Opens a payload by its archive-order index, as reported by [`Self::members`].
     ///
-    /// Missing indices, directories, redirections and split payloads are rejected.
+    /// Missing indices, directories, RAR 5 redirections without a data area and
+    /// split payloads are rejected.
     /// Stored, unencrypted payloads read directly from the source and can seek.
     /// They verify the checksum only when read sequentially to the end without
     /// any seek. Other payloads stream on native targets and can only seek to
@@ -1493,7 +1498,8 @@ impl Archive {
     /// Reads selected payloads of a single archive in order through one decoder session.
     ///
     /// Indices may be unsorted or repeated. Each selected payload is yielded once.
-    /// Missing indices, directories and redirections are ignored. Solid
+    /// Missing indices, directories and RAR 5 redirections without a data area
+    /// are ignored. Solid
     /// predecessors are decoded once and their discarded bytes count toward the
     /// ordinary output limits.
     ///
@@ -1515,7 +1521,7 @@ impl Archive {
     }
 
     /// Identity-based counterpart to [`read_member_with_options`](Self::read_member_with_options).
-    /// Indices include directories and redirections, which return `None`.
+    /// Directories and RAR 5 redirections without a data area return `None`.
     /// Cancellation is checked even for a missing or non-payload selection.
     /// A failed call returns no buffer; each call starts fresh output budgets.
     pub fn read_member_at_with_options(
@@ -2382,7 +2388,7 @@ pub fn read_volume_member_at(
 /// only the selected member is decoded and only its fragment sources are read.
 /// Solid sets also decode the preceding members to keep their compression
 /// history. Their discarded output counts against quotas. Missing members,
-/// directories and RAR 5 redirections return `None`.
+/// directories and RAR 5 redirections without a data area return `None`.
 pub fn read_volume_member_at_with_options(
     archives: &[Archive],
     index: usize,
@@ -2397,7 +2403,7 @@ pub fn read_volume_member_at_with_options(
     else {
         return Ok(None);
     };
-    if member.is_directory() || member.is_redirection() {
+    if !member.has_payload() {
         return Ok(None);
     }
 
