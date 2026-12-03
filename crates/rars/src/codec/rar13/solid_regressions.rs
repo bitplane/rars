@@ -334,7 +334,7 @@ fn zero_distance_after_window_wrap_retains_historical_zero_fill() {
 #[test]
 fn decoder_reads_stmode_short_match_token() {
     for length in [3, 4] {
-        let mut bits = BitWriter::new();
+        let mut bits = BitWriter::default();
         emit_decode_num(&mut bits, 0, 5, DEC_HF1, POS_HF1);
         bits.write_bits(0, 1); // ST-mode match rather than exit.
         bits.write_bits(u32::from(length == 4), 1); // Three- or four-byte match.
