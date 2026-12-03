@@ -677,11 +677,12 @@ await check("volumes out of order reject with VOLUME_ORDER and the volume's inde
       await assert.rejects(archive.extractAll(path.join(directory, `${version}-out`)), outOfOrder);
       archive.close();
     }
-    // RAR 2.0 volumes record no number, so a swap shows only as damage.
+    // RAR 2.0 volumes record no number, so a swap shows only as a broken split member.
     const parts = await new RarWriter({ version: "rar20", level: 0, volumeSize: 64 * 1024 })
       .add("large.bin", payload).volumes();
-    const unnumbered = await RarArchive.open([parts[0], parts[2], parts[1], ...parts.slice(3)]);
-    await assert.rejects(unnumbered.entries[0].bytes(), (error) => error.code === "INVALID_ARCHIVE");
+    await assert.rejects(RarArchive.open([parts[0], parts[2], parts[1], ...parts.slice(3)]),
+      (error) => error.code === "INVALID_ARCHIVE"
+        && error.details.contexts.some((context) => context.kind === "volume"));
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

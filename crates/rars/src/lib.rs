@@ -70,6 +70,7 @@ mod key_cache;
 mod member;
 mod member_batches;
 pub use member::{ArchiveIndex, ArchiveMemberRef, ArchiveMemberRefs};
+pub use volume_members::{VolumeMemberPlace, VolumeMembers};
 mod member_read;
 mod member_reader;
 pub use member_read::{read_volume_members_at, read_volume_members_at_with_options};
@@ -142,6 +143,7 @@ mod temp_file;
 pub mod timestamp;
 mod truncation;
 #[doc(hidden)]
+mod volume_members;
 pub mod volume_order;
 pub use file_times::{FileTimes, Timestamp};
 // Windows has no zone database, so there it is only built to be tested.
@@ -2315,31 +2317,26 @@ where
 /// volume. Packed sizes are accumulated across all fragments. The unpacked
 /// size and checksums come from the fragment that ends the member, the only
 /// one that records them for the whole file.
+///
+/// [`VolumeMembers`] does the same one volume at a time.
 pub fn volume_members(archives: &[Archive]) -> Result<Vec<ArchiveMember>> {
     check_volume_members(archives)?;
-    let mut members: Vec<ArchiveMember> = Vec::new();
-    for (_, _, fragment) in volume_fragments(archives) {
-        let member = fragment.to_owned();
-        if member.meta.is_split_before {
-            let previous = members.last_mut().expect("validated first fragment");
-            previous.meta.packed_size = previous
-                .meta
-                .packed_size
-                .saturating_add(member.meta.packed_size);
-            previous.meta.is_split_after = member.meta.is_split_after;
-            if !member.meta.is_split_after {
-                take_whole_member_checks(previous, member);
-            }
-        } else {
-            members.push(member);
-        }
+    let mut members = VolumeMembers::new();
+    for (index, archive) in archives.iter().enumerate() {
+        members.push(archive).map_err(|error| match index {
+            0 => error,
+            index => Error::InVolume {
+                index,
+                source: Box::new(error),
+            },
+        })?;
     }
-    Ok(members)
+    Ok(members.into_members())
 }
 
 /// Earlier fragments of a split member checksum only their own packed data,
 /// and a RAR5 one may leave its size unknown.
-fn take_whole_member_checks(merged: &mut ArchiveMember, last: ArchiveMember) {
+pub(crate) fn take_whole_member_checks(merged: &mut ArchiveMember, last: ArchiveMember) {
     merged.meta.unpacked_size = last.meta.unpacked_size;
     match (&mut merged.detail, last.detail) {
         (
