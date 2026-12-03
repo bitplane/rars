@@ -3,6 +3,7 @@
 
 use crate::error::{CliError, CliResult};
 use crate::password::{classify_rars_error, password_bytes, read_archive_to_rewrite, Password};
+use rars::filename::LegacyNameEncoding;
 use rars::{Archive, ArchiveReadOptions, Builder, RewritePayload};
 use std::collections::HashSet;
 use std::fs;
@@ -89,14 +90,37 @@ pub(crate) fn reject_settings(asked: &[(&str, bool)]) -> CliResult<()> {
 }
 
 impl Existing {
-    /// Drops each kept member that an added one replaces: same archive name.
-    /// Call once the new inputs are queued after the kept members.
-    pub(crate) fn replace_same_named(&mut self, builder: &mut Builder) -> CliResult<()> {
+    /// Drops each kept member that an added one replaces: same archive name,
+    /// or with `encoding`, the same name once a legacy name without Unicode is
+    /// read in it. Call once the new inputs are queued after the kept members.
+    pub(crate) fn replace_same_named(
+        &mut self,
+        builder: &mut Builder,
+        encoding: Option<LegacyNameEncoding>,
+    ) -> CliResult<()> {
+        let encoding = match encoding {
+            Some(LegacyNameEncoding::Detect) => self.archive.detect_legacy_name_encoding(),
+            encoding => encoding,
+        };
+        // The builder queues the kept members in archive order. A name the
+        // encoding cannot read is only ever matched as stored.
+        let decoded: Vec<Option<Vec<u8>>> = match encoding {
+            Some(encoding) => self
+                .archive
+                .member_refs()
+                .map(|member| {
+                    let name = member.decoded_name(Some(encoding));
+                    name.ok().map(std::borrow::Cow::into_owned)
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         let ids: Vec<usize> = builder.member_ids().collect();
         let names: Vec<Vec<u8>> = builder.names().map(<[u8]>::to_vec).collect();
         let added: HashSet<&[u8]> = names[self.kept..].iter().map(Vec::as_slice).collect();
-        for (id, name) in ids.iter().zip(&names).take(self.kept) {
-            if added.contains(name.as_slice()) {
+        for (index, (id, name)) in ids.iter().zip(&names).take(self.kept).enumerate() {
+            let decoded = decoded.get(index).and_then(Option::as_deref);
+            if added.contains(name.as_slice()) || decoded.is_some_and(|name| added.contains(name)) {
                 builder.remove_by_id(*id)?;
                 self.payloads.retain(|payload| payload.id != *id);
             }
