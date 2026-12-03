@@ -654,7 +654,8 @@ fn encode_member<'a>(
             &mut advance,
         )?)
     };
-    let (packed, method) = select_payload(data, packed, solid);
+    let caller_bytes = member.bytes.source().is_none();
+    let (packed, method) = select_payload(data, packed, solid, caller_bytes);
     Ok(Some(
         EncodedMember {
             payload: Payload::Shared(
@@ -1731,11 +1732,16 @@ fn advance_rar15_position(last: &mut usize, work: &WorkTracker<'_>, position: us
 }
 
 /// The packed form when it pays, and otherwise the member's bytes if they are
-/// already owned, or `None` to write them from the member as they stand.
+/// already owned, or `None` to write the caller's bytes as they stand.
+///
+/// Bytes borrowed from a source are copied instead: storing them from the
+/// source reads it again and sums it again on the way, which costs more than
+/// the copy.
 fn select_payload(
     data: std::borrow::Cow<'_, [u8]>,
     packed: Option<Vec<u8>>,
     solid: bool,
+    caller_bytes: bool,
 ) -> (Option<Vec<u8>>, u8) {
     match packed {
         Some(packed)
@@ -1749,7 +1755,8 @@ fn select_payload(
         }
         _ => match data {
             std::borrow::Cow::Owned(data) => (Some(data), METHOD_STORE),
-            std::borrow::Cow::Borrowed(_) => (None, METHOD_STORE),
+            std::borrow::Cow::Borrowed(_) if caller_bytes => (None, METHOD_STORE),
+            std::borrow::Cow::Borrowed(data) => (Some(data.to_vec()), METHOD_STORE),
         },
     }
 }
@@ -4607,8 +4614,12 @@ mod tests {
     #[test]
     fn payload_selection_preserves_storage_and_solid_history() {
         let data = b"original payload";
-        let (payload, method) =
-            select_payload(std::borrow::Cow::Borrowed(data), Some(vec![1, 2]), false);
+        let (payload, method) = select_payload(
+            std::borrow::Cow::Borrowed(data),
+            Some(vec![1, 2]),
+            false,
+            true,
+        );
         assert_eq!(payload.unwrap(), [1, 2]);
         assert_eq!(method, METHOD_BEST);
 
@@ -4617,6 +4628,7 @@ mod tests {
             std::borrow::Cow::Borrowed(data),
             Some(vec![0; data.len() + 1]),
             false,
+            true,
         );
         assert_eq!(payload, None);
         assert_eq!(method, METHOD_STORE);
@@ -4627,6 +4639,7 @@ mod tests {
             std::borrow::Cow::Owned(owned),
             Some(vec![0; data.len() + 1]),
             false,
+            false,
         );
         let payload = payload.unwrap();
         assert_eq!(payload, data);
@@ -4634,8 +4647,12 @@ mod tests {
         assert_eq!(method, METHOD_STORE);
 
         let packed = vec![0; data.len() + 1];
-        let (payload, method) =
-            select_payload(std::borrow::Cow::Borrowed(data), Some(packed.clone()), true);
+        let (payload, method) = select_payload(
+            std::borrow::Cow::Borrowed(data),
+            Some(packed.clone()),
+            true,
+            true,
+        );
         assert_eq!(payload.unwrap(), packed);
         assert_eq!(method, METHOD_BEST);
     }
@@ -5085,7 +5102,7 @@ mod tests {
                 )
                 .unwrap();
                 let (packed, method) =
-                    select_payload(std::borrow::Cow::Borrowed(data), Some(packed), false);
+                    select_payload(std::borrow::Cow::Borrowed(data), Some(packed), false, true);
                 let packed = packed.unwrap_or_else(|| data.to_vec());
                 let entry = StreamingEntry::new(
                     b"SET.BIN".to_vec(),

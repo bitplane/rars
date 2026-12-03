@@ -2743,9 +2743,13 @@ fn encode_measured<'a>(
         )?,
     };
     // A store verdict writes the member's own bytes: moved when this write
-    // loaded them, and from the caller's or the source's otherwise.
+    // loaded them, and the caller's as they stand. Bytes borrowed from a
+    // source are copied: storing them from the source reads it again.
     let mut packed = match (payload.method, data) {
         (0x30, std::borrow::Cow::Owned(data)) => data,
+        (0x30, std::borrow::Cow::Borrowed(data)) if member.bytes.source().is_some() => {
+            data.to_vec()
+        }
         (0x30, std::borrow::Cow::Borrowed(_)) => {
             if let Some(permit) = &mut held {
                 permit.shrink_to(WRITE_WORKSPACE);
