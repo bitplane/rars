@@ -1044,6 +1044,19 @@ fn every_reader_returns_the_data_a_rar5_redirection_stores() {
         archive.read_members_at(&[0, 1, 2], None).unwrap(),
         [stored.clone(), None, stored.clone()]
     );
+    let mut wrapped = Vec::new();
+    let read = archive
+        .read_members_at_wrapped(
+            &[2, 0, 1, 0],
+            ArchiveReadOptions::new(),
+            |member, writer| {
+                wrapped.push(member.meta.name.clone());
+                writer
+            },
+        )
+        .unwrap();
+    assert_eq!(read, [stored.clone(), stored.clone(), None, stored.clone()]);
+    assert_eq!(wrapped, [b"before".to_vec(), b"after".to_vec()]);
     let iterated: Vec<_> = archive
         .read_members_iter(&[0, 1, 2], ArchiveReadOptions::new())
         .unwrap()
