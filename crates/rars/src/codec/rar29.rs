@@ -30,6 +30,9 @@ use super::filters::DeltaErrorMessages;
 #[cfg(all(test, feature = "write"))]
 use super::filters::MAX_DELTA_CHANNELS;
 use super::lz_copy::{self, LITERAL_BURST};
+use super::lz_slots::{
+    LENGTH_BASES, LENGTH_BITS, LENGTH_COUNT, OFFSET_BASES, OFFSET_BITS, SHORT_BASES, SHORT_BITS,
+};
 use super::packed_window::DRAINED;
 use super::ppmd::{Ppmd7, PpmdByteReader};
 use super::rarvm;
@@ -41,7 +44,6 @@ use std::io::{Read, Write};
 const MAIN_COUNT: usize = 299;
 const OFFSET_COUNT: usize = 60;
 const LOW_OFFSET_COUNT: usize = 17;
-const LENGTH_COUNT: usize = 28;
 const LEVEL_COUNT: usize = 20;
 const TABLE_COUNT: usize = MAIN_COUNT + OFFSET_COUNT + LOW_OFFSET_COUNT + LENGTH_COUNT;
 const MAX_HISTORY: usize = 4 * 1024 * 1024;
@@ -63,27 +65,6 @@ const MAX_VM_FILTERS: usize = 8193;
 // A filter holds output until its block is decoded; a block larger than RARVM memory cannot be filtered.
 const MAX_VM_BLOCK_SIZE: usize = rarvm::MEMORY_SIZE;
 
-const LENGTH_BASES: [usize; LENGTH_COUNT] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128,
-    160, 192, 224,
-];
-const LENGTH_BITS: [u8; LENGTH_COUNT] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5,
-];
-const OFFSET_BASES: [usize; OFFSET_COUNT] = [
-    0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536,
-    2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608,
-    262144, 327680, 393216, 458752, 524288, 589824, 655360, 720896, 786432, 851968, 917504, 983040,
-    1048576, 1310720, 1572864, 1835008, 2097152, 2359296, 2621440, 2883584, 3145728, 3407872,
-    3670016, 3932160,
-];
-const OFFSET_BITS: [u8; OFFSET_COUNT] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13, 14, 14, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 18, 18, 18, 18, 18,
-    18, 18, 18, 18, 18, 18, 18,
-];
-const SHORT_BASES: [usize; 8] = [0, 4, 8, 16, 32, 64, 128, 192];
-const SHORT_BITS: [u8; 8] = [2, 2, 3, 4, 5, 6, 6, 6];
 const INVALID_MATCH_OFFSET: usize = usize::MAX;
 
 pub fn unpack29_decode(input: &[u8], output_size: usize) -> Result<Vec<u8>> {

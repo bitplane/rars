@@ -12,6 +12,7 @@ pub mod filters;
 #[cfg(any(test, feature = "write"))]
 mod huffman;
 mod lz_copy;
+mod lz_slots;
 #[cfg(any(test, feature = "write"))]
 mod match_finder;
 #[cfg(any(test, feature = "write"))]

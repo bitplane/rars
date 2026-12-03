@@ -2,7 +2,7 @@
 use super::super::ppmd::{PpmdEncoder, PpmdModel};
 use super::super::{
     filters::{self, FilterOp},
-    huffman, match_finder,
+    huffman, lz_slots, match_finder,
 };
 use super::standard_filters::rgb_predict;
 use super::*;
@@ -4515,20 +4515,10 @@ fn length_slot_for_match(length: usize) -> Result<(usize, usize)> {
     if length < 3 {
         return Err(Error::InvalidData("RAR 2.9 match length is too short"));
     }
-    let adjusted = length - 3;
-    for (slot, &base) in LENGTH_BASES.iter().enumerate() {
-        let extra_bits = LENGTH_BITS[slot];
-        let max = base
-            + if extra_bits == 0 {
-                0
-            } else {
-                (1usize << extra_bits) - 1
-            };
-        if adjusted <= max {
-            return Ok((slot, adjusted - base));
-        }
+    if length - 3 > 255 {
+        return Err(Error::InvalidData("RAR 2.9 match length is too long"));
     }
-    Err(Error::InvalidData("RAR 2.9 match length is too long"))
+    Ok(lz_slots::length_slot(length - 3))
 }
 
 fn length_slot_for_repeat_match(length: usize) -> Result<(usize, usize)> {
@@ -4537,58 +4527,34 @@ fn length_slot_for_repeat_match(length: usize) -> Result<(usize, usize)> {
             "RAR 2.9 repeat match length is too short",
         ));
     }
-    let adjusted = length - 2;
-    for (slot, &base) in LENGTH_BASES.iter().enumerate() {
-        let extra_bits = LENGTH_BITS[slot];
-        let max = base
-            + if extra_bits == 0 {
-                0
-            } else {
-                (1usize << extra_bits) - 1
-            };
-        if adjusted <= max {
-            return Ok((slot, adjusted - base));
-        }
+    if length - 2 > 255 {
+        return Err(Error::InvalidData(
+            "RAR 2.9 repeat match length is too long",
+        ));
     }
-    Err(Error::InvalidData(
-        "RAR 2.9 repeat match length is too long",
-    ))
+    Ok(lz_slots::length_slot(length - 2))
 }
 
 fn short_slot_for_match(offset: usize) -> Result<(usize, usize)> {
     let adjusted = offset
         .checked_sub(1)
         .ok_or(Error::InvalidData("RAR 2.9 match offset is zero"))?;
-    for (slot, &base) in SHORT_BASES.iter().enumerate() {
-        if adjusted < base + (1usize << SHORT_BITS[slot]) {
-            return Ok((slot, adjusted - base));
-        }
+    if adjusted > 255 {
+        return Err(Error::InvalidData(
+            "RAR 2.9 two-byte match offset is too large",
+        ));
     }
-    Err(Error::InvalidData(
-        "RAR 2.9 two-byte match offset is too large",
-    ))
+    Ok(lz_slots::short_slot(adjusted))
 }
 
 fn offset_slot_for_match(offset: usize) -> Result<(usize, usize)> {
     if offset == 0 {
         return Err(Error::InvalidData("RAR 2.9 match offset is zero"));
     }
-    // Worked out rather than searched for, since the shortest-path parse asks
-    // for every match it prices. Below 256 KiB two slots share each power of
-    // two, split by the bit below the top one. Past that the slots are 64 KiB
-    // wide up to 1 MiB, then 256 KiB wide.
-    let adjusted = offset - 1;
-    let slot = match adjusted {
-        0..4 => adjusted,
-        4..0x40000 => {
-            let top = adjusted.ilog2() as usize;
-            2 * top + ((adjusted >> (top - 1)) & 1)
-        }
-        0x40000..0x100000 => 32 + (adjusted >> 16),
-        0x100000..0x400000 => 44 + (adjusted >> 18),
-        _ => return Err(Error::InvalidData("RAR 2.9 match offset is too large")),
-    };
-    Ok((slot, adjusted - OFFSET_BASES[slot]))
+    if offset > 0x400000 {
+        return Err(Error::InvalidData("RAR 2.9 match offset is too large"));
+    }
+    Ok(lz_slots::offset_slot(offset - 1))
 }
 
 fn encode_table_level_tokens(lengths: &[u8; TABLE_COUNT]) -> Vec<LevelToken> {
