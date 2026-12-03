@@ -654,10 +654,13 @@ fn encode_member<'a>(
             &mut advance,
         )?)
     };
-    let (packed, method) = select_payload(data, packed, solid);
+    let caller_bytes = member.bytes.source().is_none();
+    let (packed, method) = select_payload(data, packed, solid, caller_bytes);
     Ok(Some(
         EncodedMember {
-            payload: Payload::Shared(MemberPayload::Packed(packed)),
+            payload: Payload::Shared(
+                packed.map_or_else(|| member.bytes.stored(), MemberPayload::Packed),
+            ),
             method,
             unpacked_size,
             file_crc: Some(file_crc),
@@ -1728,11 +1731,18 @@ fn advance_rar15_position(last: &mut usize, work: &WorkTracker<'_>, position: us
     work.advance(delta as u64)
 }
 
+/// The packed form when it pays, and otherwise the member's bytes if they are
+/// already owned, or `None` to write the caller's bytes as they stand.
+///
+/// Bytes borrowed from a source are copied instead: storing them from the
+/// source reads it again and sums it again on the way, which costs more than
+/// the copy.
 fn select_payload(
     data: std::borrow::Cow<'_, [u8]>,
     packed: Option<Vec<u8>>,
     solid: bool,
-) -> (Vec<u8>, u8) {
+    caller_bytes: bool,
+) -> (Option<Vec<u8>>, u8) {
     match packed {
         Some(packed)
             if !crate::write_plan::StoreFallback::new().applies(
@@ -1741,9 +1751,13 @@ fn select_payload(
                 packed.len() as u64,
             ) =>
         {
-            (packed, METHOD_BEST)
+            (Some(packed), METHOD_BEST)
         }
-        _ => (data.into_owned(), METHOD_STORE),
+        _ => match data {
+            std::borrow::Cow::Owned(data) => (Some(data), METHOD_STORE),
+            std::borrow::Cow::Borrowed(_) if caller_bytes => (None, METHOD_STORE),
+            std::borrow::Cow::Borrowed(data) => (Some(data.to_vec()), METHOD_STORE),
+        },
     }
 }
 
@@ -4600,10 +4614,24 @@ mod tests {
     #[test]
     fn payload_selection_preserves_storage_and_solid_history() {
         let data = b"original payload";
-        let (payload, method) =
-            select_payload(std::borrow::Cow::Borrowed(data), Some(vec![1, 2]), false);
-        assert_eq!(payload, [1, 2]);
+        let (payload, method) = select_payload(
+            std::borrow::Cow::Borrowed(data),
+            Some(vec![1, 2]),
+            false,
+            true,
+        );
+        assert_eq!(payload.unwrap(), [1, 2]);
         assert_eq!(method, METHOD_BEST);
+
+        // Borrowed bytes are written from where they are, never copied.
+        let (payload, method) = select_payload(
+            std::borrow::Cow::Borrowed(data),
+            Some(vec![0; data.len() + 1]),
+            false,
+            true,
+        );
+        assert_eq!(payload, None);
+        assert_eq!(method, METHOD_STORE);
 
         let owned = data.to_vec();
         let allocation = owned.as_ptr();
@@ -4611,15 +4639,21 @@ mod tests {
             std::borrow::Cow::Owned(owned),
             Some(vec![0; data.len() + 1]),
             false,
+            false,
         );
+        let payload = payload.unwrap();
         assert_eq!(payload, data);
         assert_eq!(payload.as_ptr(), allocation);
         assert_eq!(method, METHOD_STORE);
 
         let packed = vec![0; data.len() + 1];
-        let (payload, method) =
-            select_payload(std::borrow::Cow::Borrowed(data), Some(packed.clone()), true);
-        assert_eq!(payload, packed);
+        let (payload, method) = select_payload(
+            std::borrow::Cow::Borrowed(data),
+            Some(packed.clone()),
+            true,
+            true,
+        );
+        assert_eq!(payload.unwrap(), packed);
         assert_eq!(method, METHOD_BEST);
     }
 
@@ -5068,7 +5102,8 @@ mod tests {
                 )
                 .unwrap();
                 let (packed, method) =
-                    select_payload(std::borrow::Cow::Borrowed(data), Some(packed), false);
+                    select_payload(std::borrow::Cow::Borrowed(data), Some(packed), false, true);
+                let packed = packed.unwrap_or_else(|| data.to_vec());
                 let entry = StreamingEntry::new(
                     b"SET.BIN".to_vec(),
                     EntrySource::from_bytes(data.to_vec()),
