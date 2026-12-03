@@ -330,3 +330,141 @@ fn moving_a_member_cannot_retarget_a_file_copy() {
         b"payload"
     );
 }
+
+/// What `replace_by_ids` replaces: each replacement moved before the first of
+/// the members it replaces, in queue order, then those members removed.
+fn replace_one_at_a_time(builder: &mut Builder, replacements: &[(usize, Vec<usize>)]) {
+    let kept: Vec<usize> = builder.member_ids().collect();
+    let mut placed = std::collections::HashSet::new();
+    for id in kept {
+        if let Some((replacement, _)) = replacements
+            .iter()
+            .find(|(_, replaced)| replaced.contains(&id))
+        {
+            if placed.insert(*replacement) {
+                builder.move_before_by_id(*replacement, id).unwrap();
+            }
+            builder.remove_by_id(id).unwrap();
+        }
+    }
+}
+
+#[test]
+fn replacing_members_in_one_pass_matches_one_at_a_time_in_every_family() {
+    for format in ArchiveVersion::ALL {
+        let mut builder = Builder::new(format).store(true).allow_duplicate_names(true);
+        // IDs 0 to 5 are queued first, then 6 to 9 replace some of them.
+        for (name, data) in [
+            ("a", "a0"),
+            ("b", "b1"),
+            ("a", "a2"),
+            ("c", "c3"),
+            ("d", "d4"),
+            ("e", "e5"),
+            ("x", "x6"),
+            ("d", "d7"),
+            ("a", "a8"),
+            ("b", "b9"),
+        ] {
+            builder
+                .add_bytes(name.into(), data.into(), None, None)
+                .unwrap();
+        }
+        let replacements = [
+            // Out of queue order, and one replacing nothing stays put.
+            (8, vec![2, 0]),
+            (7, vec![4]),
+            (6, vec![]),
+            (9, vec![1]),
+        ];
+        let mut one_at_a_time = builder.clone();
+        replace_one_at_a_time(&mut one_at_a_time, &replacements);
+        builder.replace_by_ids(&replacements).unwrap();
+        assert_eq!(
+            builder.member_ids().collect::<Vec<_>>(),
+            [8, 9, 3, 7, 5, 6],
+            "{format:?}"
+        );
+        assert_eq!(
+            builder.member_ids().collect::<Vec<_>>(),
+            one_at_a_time.member_ids().collect::<Vec<_>>(),
+            "{format:?}"
+        );
+        // Each member is still found by its ID once the queue is out of order.
+        for id in [8, 9, 3, 7, 5, 6] {
+            builder
+                .set_source_by_id(id, EntrySource::from_bytes(vec![b'0' + id as u8]))
+                .unwrap();
+        }
+        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let members: Vec<_> = archive.members().map(|member| member.meta.name).collect();
+        assert_eq!(
+            members,
+            [&b"a"[..], b"b", b"c", b"d", b"e", b"x"],
+            "{format:?}"
+        );
+        assert_eq!(
+            archive.read_member_at(0, None).unwrap().unwrap(),
+            b"8",
+            "{format:?}"
+        );
+    }
+}
+
+#[test]
+fn replacing_members_is_refused_whole_and_cannot_retarget_a_file_copy() {
+    let copy = file_copy_member(b"copy", b"same");
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .allow_duplicate_names(true);
+    builder
+        .add_bytes(b"same".to_vec(), b"payload".to_vec(), None, None)
+        .unwrap();
+    builder.add_archive_redirection(&copy).unwrap();
+    builder
+        .add_bytes(b"other".to_vec(), b"payload".to_vec(), None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"same".to_vec(), b"another".to_vec(), None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"other".to_vec(), b"another".to_vec(), None, None)
+        .unwrap();
+    let ids = [0, 1, 2, 3, 4];
+    // The copy would read the replacement instead of the member it copies.
+    assert!(matches!(
+        builder.replace_by_ids(&[(4, vec![2]), (3, vec![0])]),
+        Err(rars::Error::InvalidArgument(
+            "these replacements would retarget a hard link or file copy"
+        ))
+    ));
+    assert_eq!(builder.member_ids().collect::<Vec<_>>(), ids);
+    for replacements in [
+        vec![(4, vec![2]), (3, vec![2])],
+        vec![(4, vec![4])],
+        vec![(4, vec![2]), (2, vec![])],
+    ] {
+        assert!(matches!(
+            builder.replace_by_ids(&replacements),
+            Err(rars::Error::InvalidArgument(
+                "a member appears more than once among the replacements"
+            ))
+        ));
+        assert_eq!(builder.member_ids().collect::<Vec<_>>(), ids);
+    }
+    for replacements in [vec![(4, vec![2]), (5, vec![0])], vec![(4, vec![2, 5])]] {
+        assert!(matches!(
+            builder.replace_by_ids(&replacements),
+            Err(rars::Error::EntryNotFound)
+        ));
+        assert_eq!(builder.member_ids().collect::<Vec<_>>(), ids);
+    }
+    // Replacing a member that no link resolves to leaves the copy alone.
+    builder.replace_by_ids(&[(4, vec![2])]).unwrap();
+    assert_eq!(builder.member_ids().collect::<Vec<_>>(), [0, 1, 4, 3]);
+    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    assert!(archive.rewrite_preservation_issues().is_empty());
+    for (index, data) in [(0, b"payload"), (2, b"another")] {
+        assert_eq!(archive.read_member_at(index, None).unwrap().unwrap(), data);
+    }
+}

@@ -129,8 +129,7 @@ impl Existing {
             .map(Vec::as_slice)
             .zip(ids[self.kept..].iter().copied())
             .collect();
-        let mut placed = HashSet::new();
-        let mut dropped = HashSet::new();
+        let mut replaced: HashMap<usize, Vec<usize>> = HashMap::new();
         for (index, (id, name)) in ids.iter().zip(&names).take(self.kept).enumerate() {
             let decoded = decoded
                 .get(index)
@@ -140,14 +139,13 @@ impl Existing {
                 .get(name.as_slice())
                 .or_else(|| decoded.and_then(|name| added.get(name)));
             if let Some(&replacement) = replacement {
-                // Of kept members sharing a name, the first takes the place.
-                if placed.insert(replacement) {
-                    builder.move_before_by_id(replacement, *id)?;
-                }
-                builder.remove_by_id(*id)?;
-                dropped.insert(*id);
+                replaced.entry(replacement).or_default().push(*id);
             }
         }
+        let dropped: HashSet<usize> = replaced.values().flatten().copied().collect();
+        let replacements: Vec<(usize, Vec<usize>)> = replaced.into_iter().collect();
+        // Of kept members sharing a name, the first takes the place.
+        builder.replace_by_ids(&replacements)?;
         self.payloads
             .retain(|payload| !dropped.contains(&payload.id));
         Ok(())

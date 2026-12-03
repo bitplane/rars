@@ -305,9 +305,9 @@ pub struct Builder {
     // entries are large.
     #[allow(clippy::vec_box)]
     entries: Vec<Box<BuilderEntry>>,
-    /// Each entry's ID, in queue order, so finding one reads this rather
-    /// than every entry.
-    ids: Vec<usize>,
+    /// Each entry's ID and its place in the queue, sorted by ID, so finding
+    /// one reads this rather than every entry.
+    positions: Vec<(usize, usize)>,
     next_entry_id: usize,
     allow_duplicate_names: bool,
 }
@@ -337,7 +337,7 @@ impl Builder {
             archive_name: None,
             volume_size: None,
             entries: Vec::new(),
-            ids: Vec::new(),
+            positions: Vec::new(),
             next_entry_id: 0,
             allow_duplicate_names: false,
         }
@@ -1227,13 +1227,20 @@ impl Builder {
     }
 
     fn index_by_id(&self, id: usize) -> Result<usize> {
-        // IDs are handed out in queue order, so they stay sorted until a
-        // member is moved. A hit is right even when it isn't sorted;
-        // only a miss needs the scan.
-        self.ids
-            .binary_search(&id)
-            .or_else(|_| self.ids.iter().position(|&each| each == id).ok_or(()))
+        self.positions
+            .binary_search_by_key(&id, |&(id, _)| id)
+            .map(|at| self.positions[at].1)
             .map_err(|_| Error::EntryNotFound)
+    }
+
+    /// Records where the entries in `span` now are.
+    fn reposition(&mut self, span: std::ops::Range<usize>) {
+        for index in span {
+            let id = self.entries[index].id;
+            if let Ok(at) = self.positions.binary_search_by_key(&id, |&(id, _)| id) {
+                self.positions[at].1 = index;
+            }
+        }
     }
 
     /// Drop the uniquely named member. Ambiguous names are rejected.
@@ -1266,7 +1273,12 @@ impl Builder {
             }
         }
         self.entries.remove(index);
-        self.ids.remove(index);
+        self.positions.retain_mut(|(each, at)| {
+            if *at > index {
+                *at -= 1;
+            }
+            *each != id
+        });
         Ok(())
     }
 
@@ -1296,31 +1308,127 @@ impl Builder {
             }
         }
         rotate(&mut self.entries[span.clone()], forward);
-        rotate(&mut self.ids[span.clone()], forward);
         if !targets.is_empty() && self.redirection_targets() != targets {
-            rotate(&mut self.entries[span.clone()], !forward);
-            rotate(&mut self.ids[span], !forward);
+            rotate(&mut self.entries[span], !forward);
             return Err(Error::InvalidArgument(
                 "moving this member would retarget a hard link or file copy",
             ));
         }
+        self.reposition(span);
         Ok(())
+    }
+
+    /// Put each replacement where the first, in queue order, of the members
+    /// it replaces is, and drop the members it replaces; the other members
+    /// keep their order. `replacements` pairs a replacement's ID with the IDs
+    /// of the members it replaces, and a replacement that replaces nothing
+    /// stays where it is. This is what
+    /// [`move_before_by_id`](Self::move_before_by_id) and
+    /// [`remove_by_id`](Self::remove_by_id) do one member at a time, in one
+    /// pass over the queue rather than one per member.
+    ///
+    /// Each ID may appear only once. Every hard link and file copy left must
+    /// resolve to the member it resolved to before, so dropping or moving
+    /// past the member one resolves to is rejected. Any error leaves the
+    /// builder as it was.
+    pub fn replace_by_ids(&mut self, replacements: &[(usize, Vec<usize>)]) -> Result<()> {
+        #[derive(Clone, Copy)]
+        enum Slot {
+            Keep,
+            Drop,
+            Place(usize),
+        }
+        let find = |id: usize| self.index_by_id(id);
+        let mut named = std::collections::HashSet::new();
+        let mut slots = vec![Slot::Keep; self.entries.len()];
+        for (replacement, replaced) in replacements {
+            for &id in std::iter::once(replacement).chain(replaced) {
+                if !named.insert(id) {
+                    return Err(Error::InvalidArgument(
+                        "a member appears more than once among the replacements",
+                    ));
+                }
+            }
+            let from = find(*replacement)?;
+            let mut first = None;
+            for &id in replaced {
+                let at = find(id)?;
+                slots[at] = Slot::Drop;
+                first = Some(first.map_or(at, |first: usize| first.min(at)));
+            }
+            if let Some(first) = first {
+                slots[from] = Slot::Drop;
+                slots[first] = Slot::Place(from);
+            }
+        }
+        let order: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(at, slot)| match *slot {
+                Slot::Keep => Some(at),
+                Slot::Drop => None,
+                Slot::Place(from) => Some(from),
+            })
+            .collect();
+        if self.has_redirection_targets() {
+            let mut placed = vec![false; self.entries.len()];
+            for &at in &order {
+                placed[at] = true;
+            }
+            let before: Vec<_> = Self::redirection_targets_of(self.entries.iter().map(Box::as_ref))
+                .into_iter()
+                .filter(|&(link, _)| self.index_by_id(link).is_ok_and(|at| placed[at]))
+                .collect();
+            let after =
+                Self::redirection_targets_of(order.iter().map(|&at| self.entries[at].as_ref()));
+            if before != after {
+                return Err(Error::InvalidArgument(
+                    "these replacements would retarget a hard link or file copy",
+                ));
+            }
+        }
+        let mut entries: Vec<_> = std::mem::take(&mut self.entries)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.entries = order
+            .iter()
+            .map(|&at| entries[at].take().expect("each member is placed once"))
+            .collect();
+        self.positions = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(at, entry)| (entry.id, at))
+            .collect();
+        self.positions.sort_unstable();
+        Ok(())
+    }
+
+    fn has_redirection_targets(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            entry
+                .redirection
+                .as_ref()
+                .is_some_and(|link| link.redirection_type >= 4)
+        })
     }
 
     /// Each hard link or file copy's ID with the ID of the nearest member
     /// before it that has its target's name, ordered by link ID.
     fn redirection_targets(&self) -> Vec<(usize, Option<usize>)> {
-        let mut targets = Vec::new();
-        if !self.entries.iter().any(|entry| {
-            entry
-                .redirection
-                .as_ref()
-                .is_some_and(|link| link.redirection_type >= 4)
-        }) {
-            return targets;
+        if !self.has_redirection_targets() {
+            return Vec::new();
         }
+        Self::redirection_targets_of(self.entries.iter().map(Box::as_ref))
+    }
+
+    fn redirection_targets_of<'a>(
+        entries: impl Iterator<Item = &'a BuilderEntry>,
+    ) -> Vec<(usize, Option<usize>)> {
+        let mut targets = Vec::new();
         let mut preceding = std::collections::HashMap::new();
-        for entry in &self.entries {
+        for entry in entries {
             let link = entry
                 .redirection
                 .as_ref()
@@ -1398,7 +1506,7 @@ impl Builder {
             .ok_or(Error::InvalidArgument("member ID overflow"))?;
         entry.id = self.next_entry_id;
         self.next_entry_id = next;
-        self.ids.push(entry.id);
+        self.positions.push((entry.id, self.entries.len()));
         self.entries.push(Box::new(entry));
         Ok(())
     }
