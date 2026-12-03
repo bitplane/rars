@@ -422,6 +422,11 @@ mod threaded {
                     // A task panicked; leaving the scope raises it.
                     return finish(Ok(()));
                 };
+                // With nothing running beside it, consuming may fan out.
+                #[cfg(any(test, feature = "write"))]
+                if running == 0 {
+                    fan_out = None;
+                }
                 match result.and_then(|output| consume(items[head], output)) {
                     Ok(()) => consumed(items[head]),
                     Err(error) => return finish(Err(error)),
