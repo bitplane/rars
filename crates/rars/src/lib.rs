@@ -1271,20 +1271,6 @@ impl Archive {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
         let mut volumes = volumes.into_iter();
         options.check_cancelled()?;
-        if matches!(self, Self::Rar50Plus(_)) && input.is_arriving() {
-            let mut order = volume_order::VolumeOrder::after(self);
-            let mut checked = volumes.enumerate().map(|(index, volume)| {
-                let volume = volume?;
-                order.next(&volume).map_err(|error| Error::InVolume {
-                    index: index + 1,
-                    source: Box::new(error),
-                })?;
-                Ok(volume)
-            });
-            return self
-                .drivers()
-                .volumes(&mut checked, options, open, links, selector, input);
-        }
         self.drivers()
             .volumes(&mut volumes, options, open, links, selector, input)
     }
@@ -2424,7 +2410,6 @@ pub fn read_volume_member_at_with_options(
     options: ArchiveReadOptions<'_>,
 ) -> Result<Option<Vec<u8>>> {
     options.check_cancelled()?;
-    volume_order::check_set(archives)?;
     check_volume_members(archives)?;
     let Some((volume, file, member)) = volume_fragments(archives)
         .filter(|(_, _, member)| !member.is_split_before())
