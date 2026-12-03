@@ -4932,40 +4932,44 @@ mod tests {
     }
 
     #[test]
-    fn streaming_writer_detects_source_size_change_between_passes() {
+    fn streaming_writer_measures_a_source_once_and_catches_a_change_where_it_is_read() {
         struct ChangingLength(AtomicUsize);
         impl crate::streaming::SourceFactory for ChangingLength {
             fn len(&self) -> Result<u64> {
-                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
-                    Ok(3)
-                } else {
-                    Err(Error::SourceChanged("source size changed"))
-                }
+                assert_eq!(
+                    self.0.fetch_add(1, Ordering::Relaxed),
+                    0,
+                    "the size is measured once"
+                );
+                Ok(3)
             }
 
             fn open(&self) -> Result<Box<dyn crate::EntryReader>> {
-                unreachable!("changed source must fail before opening")
+                Ok(Box::new(std::io::Cursor::new(b"grown".to_vec())))
             }
         }
-        let entry = StreamingEntry::new(
-            b"CHANGED.BIN".to_vec(),
-            EntrySource::from_factory(ChangingLength(AtomicUsize::new(0))),
-        );
-        let error = write_streaming_archive_to(
-            &[entry],
-            WriterOptions::default(),
-            MemberCoding::Stored,
-            None,
-            &WriterResources::default(),
-            None,
-            &mut Vec::new(),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), crate::ErrorKind::SourceChanged);
-        assert_eq!(
-            error.entry_context(),
-            Some((&b"CHANGED.BIN"[..], "reading source"))
-        );
+        for coding in [MemberCoding::Stored, MemberCoding::Compressed] {
+            let entry = StreamingEntry::new(
+                b"CHANGED.BIN".to_vec(),
+                EntrySource::from_factory(ChangingLength(AtomicUsize::new(0))),
+            );
+            let error = write_streaming_archive_to(
+                &[entry],
+                WriterOptions::default(),
+                coding.clone(),
+                None,
+                &WriterResources::default(),
+                None,
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::SourceChanged, "{coding:?}");
+            assert_eq!(
+                error.entry_context().map(|(name, _)| name),
+                Some(&b"CHANGED.BIN"[..]),
+                "{coding:?}"
+            );
+        }
     }
 
     #[test]
