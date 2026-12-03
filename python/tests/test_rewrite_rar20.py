@@ -7,7 +7,9 @@ import zlib
 import pytest
 import rars
 
-from test_rewrite_legacy import ROOT, file_metadata, headers, source_bytes, with_extended_times
+from test_rewrite_legacy import (
+    ROOT, extended_time_records, file_metadata, headers, source_bytes, with_extended_times,
+)
 
 
 def times(info):
@@ -56,25 +58,31 @@ def test_vintage_rar20_preserves_metadata_comments_and_payloads(tmp_path, fixtur
             assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("damage", ["unsupported_version", "salt", "extended"])
+@pytest.mark.parametrize("damage", ["unsupported_version", "salt"])
 def test_unsupported_rar20_combinations_leave_destination_untouched(tmp_path, damage):
-    data = source_bytes("rar20", level=0)
-    if damage == "extended":
-        data = with_extended_times(data, b"\0\0")
+    data = bytearray(source_bytes("rar20", level=0))
+    offset, _, flags, size = next(h for h in headers(data) if h[1] == 0x74)
+    if damage in ("unsupported_version"):
+        data[offset + 24] = 42
     else:
-        data = bytearray(data)
-        offset, _, flags, size = next(h for h in headers(data) if h[1] == 0x74)
-        if damage in ("unsupported_version"):
-            data[offset + 24] = 42
-        else:
-            data[offset + size:offset + size] = b"salt1234"
-            struct.pack_into("<H", data, offset + 3, flags | 0x400)
-            size += 8
-            struct.pack_into("<H", data, offset + 5, size)
-        struct.pack_into("<H", data, offset, zlib.crc32(data[offset + 2:offset + size]) & 0xffff)
+        data[offset + size:offset + size] = b"salt1234"
+        struct.pack_into("<H", data, offset + 3, flags | 0x400)
+        size += 8
+        struct.pack_into("<H", data, offset + 5, size)
+    struct.pack_into("<H", data, offset, zlib.crc32(data[offset + 2:offset + size]) & 0xffff)
     source = rars.RarFile(bytes(data))
     destination = tmp_path / "existing.rar"
     destination.write_bytes(b"keep")
     with pytest.raises(rars.UnsupportedRarFeature):
         rars.RarBuilder.from_archive(source).write(destination)
     assert destination.read_bytes() == b"keep"
+
+
+def test_unpacker_20_members_with_extended_times_are_rewritten_as_rar29():
+    # RAR 3.x stores files with unpacker 20, yet gives them extended times.
+    raw = b"\0\xc0"
+    source = rars.RarFile(with_extended_times(source_bytes("rar20", level=0), raw))
+    output = rars.RarBuilder.from_archive(source).to_bytes()
+    assert extended_time_records(output) == [raw, None]
+    assert [metadata[3] for metadata in file_metadata(output)] == [20, 20]
+    assert times(rars.RarFile(output).getinfo(b"raw-\xff")) == times(source.getinfo(b"raw-\xff"))

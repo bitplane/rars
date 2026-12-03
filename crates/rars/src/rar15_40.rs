@@ -1371,7 +1371,12 @@ impl Archive {
             .map(|sub| sub.file.unp_ver)
             .max()
             .unwrap_or(15);
-        let floor = if has_encrypted_headers || comment.is_some() {
+        // RAR 3.x and later give stored files unpacker 20 yet extended times,
+        // which only the RAR 2.9 format keeps.
+        let floor = if has_encrypted_headers
+            || comment.is_some()
+            || self.files().any(FileHeader::has_ext_time)
+        {
             29
         } else {
             15
@@ -1421,10 +1426,6 @@ impl Archive {
             issues.push("empty legacy archive (source format cannot be inferred)".into());
         }
         let version = self.preservation_version();
-        let supports_extended_times = matches!(
-            version,
-            ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-        );
         for (index, file) in self.files().enumerate() {
             let label = format!("legacy member {index} ({:?})", file.name_lossy());
             if !matches!(file.unp_ver, 15 | 20 | 26 | 29) {
@@ -1435,11 +1436,6 @@ impl Archive {
             {
                 issues.push(format!(
                     "{label}: unsupported legacy encryption salt settings"
-                ));
-            }
-            if !supports_extended_times && file.has_ext_time() {
-                issues.push(format!(
-                    "{label}: Pre-RAR2.9 extended timestamps are unsupported"
                 ));
             }
             if file.has_ext_time()
@@ -5461,11 +5457,6 @@ mod tests {
             ("encryption salt settings", |f| {
                 f.block.flags |= FHD_PASSWORD
             }),
-            ("Pre-RAR2.9 extended timestamps", |f| {
-                f.unp_ver = 20;
-                f.block.flags |= FHD_EXTTIME;
-                f.ext_time = vec![0, 0];
-            }),
             ("extended timestamps are incomplete", |f| {
                 f.block.flags |= FHD_EXTTIME;
                 f.ext_time = vec![0];
@@ -5524,6 +5515,31 @@ mod tests {
             .rewrite_preservation_issues()
             .iter()
             .any(|issue| issue.contains("malformed or unsupported legacy Unicode name")));
+    }
+
+    #[test]
+    fn extended_times_on_unpacker_20_members_are_preserved_as_rar29() {
+        for target in [ArchiveVersion::Rar15, ArchiveVersion::Rar20] {
+            let seed = preservation_seed(target);
+            assert_eq!(seed.preservation_version(), target, "{target:?}");
+            // RAR 3.x writes a stored file so: unpacker 20, with mtime, ctime and atime.
+            let mut archive = seed.clone();
+            let file = preservation_file(&mut archive);
+            file.unp_ver = 20;
+            file.block.flags |= FHD_EXTTIME;
+            file.ext_time = vec![0x80, 0xc8, 0, 0, 0x22, 0x50, 0, 0, 0x22, 0x50];
+            file.block.head_size += file.ext_time.len() as u16;
+            assert_eq!(
+                archive.preservation_version(),
+                ArchiveVersion::Rar29,
+                "{target:?}"
+            );
+            assert!(
+                archive.rewrite_preservation_issues().is_empty(),
+                "{target:?}: {:?}",
+                archive.rewrite_preservation_issues()
+            );
+        }
     }
 
     #[test]
