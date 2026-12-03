@@ -7,12 +7,14 @@
 mod data;
 #[path = "support/fixtures.rs"]
 mod fixtures;
+#[path = "support/sinks.rs"]
+mod sinks;
 use data::lcg;
 use fixtures::fixture;
+use sinks::SyncCapture;
 
 use rars::crc32::crc32;
 use rars::{Archive, ArchiveReader, ArchiveVersion, Builder, Error, TruncatedBlock};
-use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 fn members() -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -34,18 +36,6 @@ fn build(builder: Builder) -> Vec<u8> {
     builder.to_bytes().unwrap()
 }
 
-struct Shared(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Shared {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Tests every member, then extracts each one by name.
 fn verified(archive: &Archive) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     archive.test(None)?;
@@ -56,7 +46,7 @@ fn verified(archive: &Archive) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         sink.lock()
             .unwrap()
             .push((meta.name.clone(), Arc::clone(&data)));
-        Ok(Box::new(Shared(data)))
+        Ok(Box::new(SyncCapture(data)))
     })?;
     let entries = entries.lock().unwrap();
     Ok(entries

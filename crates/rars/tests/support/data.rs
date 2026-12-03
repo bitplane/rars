@@ -50,3 +50,10 @@ pub fn lcg(len: usize, mut state: u32) -> Vec<u8> {
         })
         .collect()
 }
+
+/// `seed` plus 31 times the offset, wrapping: repeats every 256 bytes.
+pub fn bytes(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}

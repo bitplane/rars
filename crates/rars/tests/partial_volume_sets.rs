@@ -5,7 +5,10 @@
 
 #[path = "support/data.rs"]
 mod data;
+#[path = "support/sinks.rs"]
+mod sinks;
 use data::half_noise;
+use sinks::CollectByName;
 
 use rars::rar15_40::{write_volumes_to, CollectedVolumes, EntrySource, StreamingEntry};
 use rars::{
@@ -127,24 +130,6 @@ fn placement(archives: &[Archive]) -> BTreeMap<Vec<u8>, Range<usize>> {
     placement
 }
 
-struct Collect(Arc<Mutex<Members>>, Vec<u8>);
-
-impl Write for Collect {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap()
-            .entry(self.1.clone())
-            .or_default()
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Extracts a run of volumes as the CLI does: a lone volume on its own.
 fn extract(archives: &[Archive]) -> rars::Result<Members> {
     let outputs = Arc::new(Mutex::new(Members::new()));
@@ -153,7 +138,7 @@ fn extract(archives: &[Archive]) -> rars::Result<Members> {
             .lock()
             .unwrap()
             .insert(meta.name.clone(), Vec::new());
-        Ok(Box::new(Collect(outputs.clone(), meta.name.clone())) as Box<dyn Write>)
+        Ok(Box::new(CollectByName(outputs.clone(), meta.name.clone())) as Box<dyn Write>)
     };
     match archives {
         [archive] => archive.extract_to(None, open)?,

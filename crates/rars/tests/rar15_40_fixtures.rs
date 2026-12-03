@@ -10,7 +10,7 @@ use fixtures::fixture;
 use sinks::Capture;
 
 use rars::crc32::crc32;
-use rars::rar15_40::{extract_volumes_to, Archive, Block, NewSubKind};
+use rars::rar15_40::{extract_volumes_to, Archive, Block, ExtractedEntryMeta, NewSubKind};
 #[cfg(feature = "recovery")]
 use rars::rar15_40::{repair_rev3_volumes_to, ProtectHeader};
 #[cfg(feature = "write")]
@@ -82,6 +82,19 @@ struct CollectedEntry {
     attr: u32,
     host_os: u8,
     is_directory: bool,
+}
+
+impl CollectedEntry {
+    fn new((meta, data): (ExtractedEntryMeta, Vec<u8>)) -> Self {
+        Self {
+            name: meta.name,
+            data,
+            file_time: meta.file_time,
+            attr: meta.attr,
+            host_os: meta.host_os,
+            is_directory: meta.is_directory,
+        }
+    }
 }
 
 /// A DOS timestamp steps in two seconds and holds nothing smaller, so the
@@ -184,24 +197,8 @@ fn collect_extract_with_password(
     archive: &Archive,
     password: Option<&[u8]>,
 ) -> Result<Vec<CollectedEntry>, Error> {
-    let entries = RefCell::new(Vec::new());
-    archive.extract_to(read_options(password), |meta| {
-        let data = Rc::new(RefCell::new(Vec::new()));
-        entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-        Ok(Box::new(Capture(data)))
-    })?;
-    Ok(entries
-        .into_inner()
-        .into_iter()
-        .map(|(meta, data)| CollectedEntry {
-            name: meta.name,
-            data: data.borrow().clone(),
-            file_time: meta.file_time,
-            attr: meta.attr,
-            host_os: meta.host_os,
-            is_directory: meta.is_directory,
-        })
-        .collect())
+    let entries = sinks::collect(|open| archive.extract_to(read_options(password), open))?;
+    Ok(entries.into_iter().map(CollectedEntry::new).collect())
 }
 
 fn collect_file(
@@ -216,18 +213,9 @@ fn collect_file_with_password(
     file: &rars::rar15_40::FileHeader,
     password: Option<&[u8]>,
 ) -> Result<CollectedEntry, Error> {
-    let meta = file.metadata();
     let data = Rc::new(RefCell::new(Vec::new()));
     file.write_to(archive, password, &mut Capture(Rc::clone(&data)))?;
-    let data = data.borrow().clone();
-    Ok(CollectedEntry {
-        name: meta.name,
-        data,
-        file_time: meta.file_time,
-        attr: meta.attr,
-        host_os: meta.host_os,
-        is_directory: meta.is_directory,
-    })
+    Ok(CollectedEntry::new((file.metadata(), data.take())))
 }
 
 fn collect_extract_volumes(archives: &[Archive]) -> Result<Vec<CollectedEntry>, Error> {
@@ -238,24 +226,9 @@ fn collect_extract_volumes_with_password(
     archives: &[Archive],
     password: Option<&[u8]>,
 ) -> Result<Vec<CollectedEntry>, Error> {
-    let entries = RefCell::new(Vec::new());
-    extract_volumes_to(archives, read_options(password), |meta| {
-        let data = Rc::new(RefCell::new(Vec::new()));
-        entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-        Ok(Box::new(Capture(data)))
-    })?;
-    Ok(entries
-        .into_inner()
-        .into_iter()
-        .map(|(meta, data)| CollectedEntry {
-            name: meta.name,
-            data: data.borrow().clone(),
-            file_time: meta.file_time,
-            attr: meta.attr,
-            host_os: meta.host_os,
-            is_directory: meta.is_directory,
-        })
-        .collect())
+    let entries =
+        sinks::collect(|open| extract_volumes_to(archives, read_options(password), open))?;
+    Ok(entries.into_iter().map(CollectedEntry::new).collect())
 }
 
 fn read_options(password: Option<&[u8]>) -> ArchiveReadOptions<'_> {
@@ -8542,15 +8515,12 @@ fn final_match_past_the_declared_size_truncates_and_feeds_the_solid_member() {
         let bytes =
             std::fs::read(fixture(format!("rar15_40/final_match_overrun/{name}.rar"))).unwrap();
         let archive = Archive::parse(&bytes).unwrap();
-        let entries = RefCell::new(Vec::new());
-        archive
-            .extract_to(ArchiveReadOptions::default(), |_| {
-                let data = Rc::new(RefCell::new(Vec::new()));
-                entries.borrow_mut().push(Rc::clone(&data));
-                Ok(Box::new(Capture(data)))
-            })
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        let entries: Vec<_> = entries.into_inner().into_iter().map(|d| d.take()).collect();
+        let entries: Vec<_> =
+            sinks::collect(|open| archive.extract_to(ArchiveReadOptions::default(), open))
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+                .into_iter()
+                .map(|(_, data)| data)
+                .collect();
         let [first, second] = &entries[..] else {
             panic!("{name}: expected two members");
         };

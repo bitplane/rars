@@ -4,6 +4,9 @@
 
 #[path = "support/scratch.rs"]
 mod scratch;
+#[path = "support/sinks.rs"]
+mod sinks;
+use sinks::SyncCapture;
 #[path = "support/vint.rs"]
 mod vint;
 use vint::read_vint;
@@ -13,7 +16,7 @@ use rars::{
     Archive, ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
     ExtractionErrorAction, FeatureSet, TruncatedBlock,
 };
-use std::io::{self, Write};
+use std::io::Write;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -94,18 +97,6 @@ impl Failures {
     }
 }
 
-struct Shared(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Shared {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Extracts every member as the CLI does, returning each output by name.
 fn extract(
     archive: &Archive,
@@ -120,7 +111,7 @@ fn extract(
                 .lock()
                 .unwrap()
                 .push((meta.name.clone(), Arc::clone(&buffer)));
-            Ok(Box::new(Shared(buffer)) as Box<dyn Write>)
+            Ok(Box::new(SyncCapture(buffer)) as Box<dyn Write>)
         },
         |_, _| Ok(()),
     )?;

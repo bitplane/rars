@@ -3,13 +3,10 @@ mod fixtures;
 #[path = "support/sinks.rs"]
 mod sinks;
 use fixtures::fixture;
-use sinks::Capture;
 
 use rars::crc32::crc32;
 use rars::rar15_40::Archive;
 use rars::{ArchiveReadOptions, Error, ErrorKind, Result};
-use std::cell::RefCell;
-use std::rc::Rc;
 
 struct CollectedEntry {
     name: Vec<u8>,
@@ -24,18 +21,12 @@ fn collect_extract_with(
     archive: &Archive,
     options: ArchiveReadOptions<'_>,
 ) -> Result<Vec<CollectedEntry>> {
-    let entries = RefCell::new(Vec::new());
-    archive.extract_to(options, |meta| {
-        let data = Rc::new(RefCell::new(Vec::new()));
-        entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-        Ok(Box::new(Capture(data)))
-    })?;
+    let entries = sinks::collect(|open| archive.extract_to(options, open))?;
     Ok(entries
-        .into_inner()
         .into_iter()
         .map(|(meta, data)| CollectedEntry {
             name: meta.name,
-            data: data.borrow().clone(),
+            data,
         })
         .collect())
 }

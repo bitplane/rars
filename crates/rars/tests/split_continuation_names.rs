@@ -2,16 +2,17 @@
 
 #[path = "support/data.rs"]
 mod data;
+#[path = "support/sinks.rs"]
+mod sinks;
 #[path = "support/vint.rs"]
 mod vint;
 use data::noise;
+use sinks::{CollectLast, Outputs};
 use vint::{read_vint, vint};
 
 use rars::{Archive, ArchiveReader, ArchiveVersion, Builder, ExtractedEntryMeta};
 use std::io::Write;
-use std::sync::{Arc, Mutex};
-
-type Outputs = Arc<Mutex<Vec<(Vec<u8>, Vec<u8>)>>>;
+use std::sync::Arc;
 
 const VERSIONS: [ArchiveVersion; 4] = [
     ArchiveVersion::Rar15,
@@ -120,24 +121,10 @@ fn extract(volumes: &[Vec<u8>]) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let sink = outputs.clone();
     rars::extract_volumes_to(&archives, None, move |meta: &ExtractedEntryMeta| {
         sink.lock().unwrap().push((meta.name.clone(), Vec::new()));
-        Ok(Box::new(Collect(sink.clone())) as Box<dyn Write>)
+        Ok(Box::new(CollectLast(sink.clone())) as Box<dyn Write>)
     })?;
     let outputs = outputs.lock().unwrap().clone();
     Ok(outputs)
-}
-
-struct Collect(Outputs);
-
-impl Write for Collect {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut outputs = self.0.lock().unwrap();
-        outputs.last_mut().unwrap().1.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 #[test]

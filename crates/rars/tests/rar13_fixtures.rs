@@ -2,7 +2,7 @@
 mod sinks;
 use sinks::Capture;
 
-use rars::rar13::{extract_volumes_to, file_checksum, Archive, Entry};
+use rars::rar13::{extract_volumes_to, file_checksum, Archive, Entry, ExtractedEntryMeta};
 use rars::{detect_archive_family, find_archive_start, ArchiveFamily, Error};
 use std::cell::RefCell;
 use std::io::{ErrorKind, Write};
@@ -55,6 +55,18 @@ struct CollectedEntry {
     is_directory: bool,
 }
 
+impl CollectedEntry {
+    fn new((meta, data): (ExtractedEntryMeta, Vec<u8>)) -> Self {
+        Self {
+            name: meta.name,
+            data,
+            file_time: meta.file_time,
+            file_attr: meta.file_attr,
+            is_directory: meta.is_directory,
+        }
+    }
+}
+
 /// RAR 1.4 stores `LHD_SOLID` at +17 bit 4 and never reads it back: solid
 /// continuation follows the archive-level `MHD_SOLID` flag and position.
 ///
@@ -103,46 +115,16 @@ fn collect_extract(
     archive: &Archive,
     password: Option<&[u8]>,
 ) -> Result<Vec<CollectedEntry>, Error> {
-    let entries = RefCell::new(Vec::new());
-    archive.extract_to(password, |meta| {
-        let data = Rc::new(RefCell::new(Vec::new()));
-        entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-        Ok(Box::new(Capture(data)))
-    })?;
-    Ok(entries
-        .into_inner()
-        .into_iter()
-        .map(|(meta, data)| CollectedEntry {
-            name: meta.name,
-            data: data.borrow().clone(),
-            file_time: meta.file_time,
-            file_attr: meta.file_attr,
-            is_directory: meta.is_directory,
-        })
-        .collect())
+    let entries = sinks::collect(|open| archive.extract_to(password, open))?;
+    Ok(entries.into_iter().map(CollectedEntry::new).collect())
 }
 
 fn collect_extract_volumes(
     archives: &[Archive],
     password: Option<&[u8]>,
 ) -> Result<Vec<CollectedEntry>, Error> {
-    let entries = RefCell::new(Vec::new());
-    extract_volumes_to(archives, password, |meta| {
-        let data = Rc::new(RefCell::new(Vec::new()));
-        entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-        Ok(Box::new(Capture(data)))
-    })?;
-    Ok(entries
-        .into_inner()
-        .into_iter()
-        .map(|(meta, data)| CollectedEntry {
-            name: meta.name,
-            data: data.borrow().clone(),
-            file_time: meta.file_time,
-            file_attr: meta.file_attr,
-            is_directory: meta.is_directory,
-        })
-        .collect())
+    let entries = sinks::collect(|open| extract_volumes_to(archives, password, open))?;
+    Ok(entries.into_iter().map(CollectedEntry::new).collect())
 }
 
 fn collect_entry(
@@ -457,27 +439,13 @@ fn decodes_real_rar1402_encrypted_compressed_file() {
 #[test]
 #[cfg(feature = "encryption")]
 fn extract_to_decodes_real_rar1402_encrypted_compressed_file() {
-    #[derive(Clone)]
-    struct SharedWriter(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
-
-    impl std::io::Write for SharedWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.borrow_mut().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     let archive =
         Archive::parse(README_PASSWORD).expect("parse encrypted compressed RAR 1.402 archive");
-    let extracted = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let extracted = Rc::new(RefCell::new(Vec::new()));
     archive
         .extract_to(Some(b"password"), |meta| {
             assert_eq!(meta.name, b"README");
-            Ok(Box::new(SharedWriter(extracted.clone())))
+            Ok(Box::new(Capture(extracted.clone())))
         })
         .expect("stream encrypted compressed archive");
 

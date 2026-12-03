@@ -1,9 +1,12 @@
 #![cfg(feature = "write")]
 
+#[path = "support/sinks.rs"]
+mod sinks;
 use rars::rar15_40::{
     write_stored_volumes_to, CollectedVolumes, EntrySource, StreamingEntry, WriterOptions,
 };
 use rars::{ArchiveVersion, FeatureSet, WriterResources};
+use sinks::SyncCapture;
 
 fn data() -> Vec<u8> {
     (0..10_003u32).map(|i| (i * 31 + i / 7) as u8).collect()
@@ -114,19 +117,7 @@ fn extract(volumes: &[Vec<u8>], password: &[u8]) -> Vec<u8> {
     rars::rar15_40::extract_volumes_to(
         &archives,
         rars::ArchiveReadOptions::with_optional_password(Some(password)),
-        |_| {
-            struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-            impl std::io::Write for Shared {
-                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                    self.0.lock().unwrap().extend_from_slice(buf);
-                    Ok(buf.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-            Ok(Box::new(Shared(out.clone())))
-        },
+        |_| Ok(Box::new(SyncCapture(out.clone()))),
     )
     .unwrap();
     std::sync::Arc::try_unwrap(out)

@@ -1,48 +1,15 @@
 #![cfg(feature = "write")]
 
-use rars::atomic64::AtomicU64;
+#[path = "support/data.rs"]
+mod data;
+#[path = "support/sources.rs"]
+mod sources;
+use data::bytes;
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, WriterOptions};
 use rars::{ArchiveVersion, EntrySource, ErrorKind, FeatureSet, WriterResources};
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use sources::counted;
+use std::io::Cursor;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-
-fn bytes(len: usize, seed: u8) -> Vec<u8> {
-    (0..len)
-        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed))
-        .collect()
-}
-
-struct Counting {
-    data: Cursor<Vec<u8>>,
-    served: Arc<AtomicU64>,
-}
-
-impl Read for Counting {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.data.read(buffer)?;
-        self.served.fetch_add(read as u64, Ordering::Relaxed);
-        Ok(read)
-    }
-}
-
-impl Seek for Counting {
-    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
-        self.data.seek(position)
-    }
-}
-
-fn counted(len: u64, data: Vec<u8>) -> (EntrySource, Arc<AtomicU64>) {
-    let served = Arc::new(AtomicU64::new(0));
-    let counter = Arc::clone(&served);
-    let source = EntrySource::from_opener(len, move || {
-        Ok(Box::new(Counting {
-            data: Cursor::new(data.clone()),
-            served: Arc::clone(&counter),
-        }))
-    });
-    (source, served)
-}
 
 fn stored(features: FeatureSet) -> WriterOptions {
     WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(0)
