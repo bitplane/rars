@@ -123,41 +123,88 @@ fn binding_error(code: &str, message: &str) -> JsValue {
 }
 
 // Keep the wire names and exact byte counts testable without a JavaScript host.
-fn total_output_error_details(limit: u64, required: u64, used: u64) -> [(&'static str, String); 3] {
-    [
-        ("limitBytes", limit.to_string()),
-        ("requiredBytes", required.to_string()),
-        ("usedBytes", used.to_string()),
-    ]
-}
-
-fn header_count_error_details(limit: u64, required: u64) -> [(&'static str, String); 2] {
-    [
-        ("limitHeaders", limit.to_string()),
-        ("requiredHeaders", required.to_string()),
-    ]
+fn limit_error_details(detail: &rars_rs::LimitDetail) -> Vec<(&'static str, String)> {
+    let (limit, required) = if detail.kind == rars_rs::LimitKind::HeaderCount {
+        ("limitHeaders", "requiredHeaders")
+    } else {
+        ("limitBytes", "requiredBytes")
+    };
+    let mut fields = vec![
+        ("limitKind", detail.kind.code().to_owned()),
+        (limit, detail.limit.to_string()),
+        (required, detail.required.to_string()),
+    ];
+    if let Some(used) = detail.used {
+        fields.push(("usedBytes", used.to_string()));
+    }
+    if let Some(dictionary) = detail.dictionary_size {
+        fields.push(("dictionaryBytes", dictionary.to_string()));
+    }
+    fields
 }
 
 #[cfg(test)]
 mod error_detail_tests {
+    fn details(error: rars_rs::Error) -> Vec<(&'static str, String)> {
+        super::limit_error_details(&error.limit_detail().unwrap())
+    }
+
     #[test]
     fn header_count_details_keep_header_units_and_exact_integer_counts() {
         assert_eq!(
-            super::header_count_error_details(9_007_199_254_740_993, u64::MAX),
+            details(rars_rs::Error::HeaderCountLimitExceeded {
+                limit: 9_007_199_254_740_993,
+                required: u64::MAX,
+            }),
             [
+                ("limitKind", "header_count".to_owned()),
                 ("limitHeaders", "9007199254740993".to_owned()),
                 ("requiredHeaders", "18446744073709551615".to_owned()),
             ]
         );
     }
+
     #[test]
     fn total_output_details_preserve_counts_above_javascript_integer_precision() {
         assert_eq!(
-            super::total_output_error_details(u64::MAX - 1, u64::MAX, 9_007_199_254_740_993),
+            details(rars_rs::Error::TotalOutputLimitExceeded {
+                limit: u64::MAX - 1,
+                required: u64::MAX,
+                used: 9_007_199_254_740_993,
+            }),
             [
+                ("limitKind", "total_output".to_owned()),
                 ("limitBytes", "18446744073709551614".to_owned()),
                 ("requiredBytes", "18446744073709551615".to_owned()),
                 ("usedBytes", "9007199254740993".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn limits_the_variant_list_missed_carry_their_numbers() {
+        assert_eq!(
+            details(rars_rs::Error::SolidSkipBudgetExceeded {
+                limit: 1,
+                required: 2,
+            }),
+            [
+                ("limitKind", "solid_skip_budget".to_owned()),
+                ("limitBytes", "1".to_owned()),
+                ("requiredBytes", "2".to_owned()),
+            ]
+        );
+        assert_eq!(
+            details(rars_rs::Error::MemoryLimitExceeded {
+                limit: 1,
+                required: 2,
+                dictionary_size: 3,
+            }),
+            [
+                ("limitKind", "memory".to_owned()),
+                ("limitBytes", "1".to_owned()),
+                ("requiredBytes", "2".to_owned()),
+                ("dictionaryBytes", "3".to_owned()),
             ]
         );
     }
@@ -207,72 +254,16 @@ fn js_error(error: rars_rs::Error) -> JsValue {
     if contexts.length() != 0 {
         set_error_field(&details, "contexts", &contexts);
     }
+    if let Some(limit) = error.limit_detail() {
+        for (name, value) in limit_error_details(&limit) {
+            set_error_field(&details, name, &value.into());
+        }
+    }
     match error.root_cause() {
         // Python's MissingVolume and VolumeOrderError carry it as `volume_index`.
         rars_rs::Error::MissingVolume | rars_rs::Error::VolumeOutOfOrder => {
             if let Some(index) = error.volume_index() {
                 set_error_field(&details, "volumeIndex", &(index as f64).into());
-            }
-        }
-        rars_rs::Error::Codec(rars_rs::codec::Error::WorkspaceLimitExceeded(detail)) => {
-            for (name, value) in
-                total_output_error_details(detail.limit, detail.required, detail.used)
-            {
-                set_error_field(&details, name, &value.into());
-            }
-        }
-        rars_rs::Error::MemoryLimitExceeded {
-            limit,
-            required,
-            dictionary_size,
-        } => {
-            set_error_field(&details, "limitBytes", &limit.to_string().into());
-            set_error_field(&details, "requiredBytes", &required.to_string().into());
-            set_error_field(
-                &details,
-                "dictionaryBytes",
-                &dictionary_size.to_string().into(),
-            );
-        }
-        rars_rs::Error::WriterPreparationLimitExceeded {
-            limit,
-            required,
-            used,
-        }
-        | rars_rs::Error::WriterPreparedHeaderLimitExceeded {
-            limit,
-            required,
-            used,
-        }
-        | rars_rs::Error::WriterSpoolMemoryLimitExceeded {
-            limit,
-            required,
-            used,
-        }
-        | rars_rs::Error::WriterSpoolLimitExceeded {
-            limit,
-            required,
-            used,
-        }
-        | rars_rs::Error::TotalOutputLimitExceeded {
-            limit,
-            required,
-            used,
-        } => {
-            for (name, value) in total_output_error_details(*limit, *required, *used) {
-                set_error_field(&details, name, &value.into());
-            }
-        }
-        rars_rs::Error::MemberOutputLimitExceeded { limit, required }
-        | rars_rs::Error::HeaderBytesLimitExceeded { limit, required }
-        | rars_rs::Error::Rar50DictionaryLimitExceeded { limit, required }
-        | rars_rs::Error::Rar50BufferedDecodeLimitExceeded { limit, required } => {
-            set_error_field(&details, "limitBytes", &limit.to_string().into());
-            set_error_field(&details, "requiredBytes", &required.to_string().into());
-        }
-        rars_rs::Error::HeaderCountLimitExceeded { limit, required } => {
-            for (name, value) in header_count_error_details(*limit, *required) {
-                set_error_field(&details, name, &value.into());
             }
         }
         rars_rs::Error::MemberCutShort { packed, present } => {
@@ -1318,7 +1309,11 @@ impl RarFile {
                     next_volume.take(),
                     |mut later| {
                         let mut volumes = vec![self.archives[0].clone()];
-                        while !ends_volume_set(volumes.last().expect("the first volume is present"))
+                        while volumes
+                            .last()
+                            .expect("the first volume is present")
+                            .has_next_volume()
+                            != Some(false)
                         {
                             let Some(volume) = later.next() else { break };
                             volumes.push(volume?);
@@ -1546,21 +1541,6 @@ impl Iterator for Arriving<'_> {
                 )))
             }
         }
-    }
-}
-
-fn ends_volume_set(archive: &rars_rs::Archive) -> bool {
-    if !archive.is_volume() {
-        return true;
-    }
-    match archive {
-        rars_rs::Archive::Rar15To40(archive) => archive.blocks.iter().any(
-            |block| matches!(block, rars_rs::rar15_40::Block::End(end) if !end.has_next_volume()),
-        ),
-        rars_rs::Archive::Rar50Plus(archive) => archive.blocks.iter().any(
-            |block| matches!(block, rars_rs::rar50::Block::End(end) if !end.has_next_volume()),
-        ),
-        _ => false,
     }
 }
 
@@ -2232,14 +2212,10 @@ fn repair_core(
     data: &[u8],
     password: Option<&[u8]>,
 ) -> rars_rs::Result<rars_rs::RecoveryRepairResult> {
-    let options = || match password {
-        Some(password) => rars_rs::ArchiveReadOptions::with_password(password),
-        None => rars_rs::ArchiveReadOptions::new(),
-    };
-    match rars_rs::ArchiveReader::read_with_options(data, options()) {
-        Ok(archive) => archive.repair_recovery_with_report(password),
-        Err(_) => rars_rs::rar50::repair_inline_recovery_bytes_with_options(data, options()),
-    }
+    rars_rs::ArchiveReader::repair_with_options(
+        data,
+        rars_rs::ArchiveReadOptions::with_optional_password(password),
+    )
 }
 
 #[wasm_bindgen]

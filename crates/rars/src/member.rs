@@ -42,12 +42,31 @@ impl<'a> ArchiveMemberRef<'a> {
         matches!(self, Self::Rar50Plus(file) if file.is_redirection())
     }
 
+    /// Whether reading the member gives bytes: a file, or a RAR 5 redirection that stores data.
+    pub(crate) fn has_payload(self) -> bool {
+        match self {
+            Self::Rar50Plus(file) => {
+                !file.is_directory() && (!file.is_redirection() || file.packed_size() > 0)
+            }
+            _ => !self.is_directory(),
+        }
+    }
+
     /// Whether this header continues a member from an earlier volume.
     pub fn is_split_before(self) -> bool {
         match self {
             Self::Rar13(entry) => entry.is_split_before(),
             Self::Rar15To40(file) => file.is_split_before(),
             Self::Rar50Plus(file) => file.is_split_before(),
+        }
+    }
+
+    /// Whether this member continues into the next volume.
+    pub fn is_split_after(self) -> bool {
+        match self {
+            Self::Rar13(entry) => entry.is_split_after(),
+            Self::Rar15To40(file) => file.is_split_after(),
+            Self::Rar50Plus(file) => file.is_split_after(),
         }
     }
 
@@ -87,6 +106,26 @@ impl<'a> ArchiveMemberRef<'a> {
             Self::Rar15To40(file) => Some(file.file_crc),
             Self::Rar50Plus(file) => file.data_crc32,
         }
+    }
+
+    /// Where this member's header starts in the archive file. RAR 1.3
+    /// headers aren't located, so None there.
+    pub fn header_offset(self) -> Option<u64> {
+        match self {
+            Self::Rar13(_) => None,
+            Self::Rar15To40(file) => Some(file.block.offset as u64),
+            Self::Rar50Plus(file) => Some(file.block.offset as u64),
+        }
+    }
+
+    /// Where this member's packed data lies in the archive file.
+    pub fn packed_range(self) -> std::ops::Range<u64> {
+        let range = match self {
+            Self::Rar13(entry) => &entry.packed_range,
+            Self::Rar15To40(file) => &file.packed_range,
+            Self::Rar50Plus(file) => &file.block.data_range,
+        };
+        range.start as u64..range.end as u64
     }
 
     /// Copies this member's common and format-specific metadata.

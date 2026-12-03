@@ -35,8 +35,8 @@ complete -c rars -n "__fish_rars_needs_command" -f -a "test" -d 'Verify archive 
 complete -c rars -n "__fish_rars_needs_command" -f -a "extract" -d 'Extract archive contents'
 complete -c rars -n "__fish_rars_needs_command" -f -a "x" -d 'Extract archive contents'
 complete -c rars -n "__fish_rars_needs_command" -f -a "repair" -d 'Repair a damaged archive using its recovery record'
-complete -c rars -n "__fish_rars_needs_command" -f -a "add" -d 'Create a new archive'
-complete -c rars -n "__fish_rars_needs_command" -f -a "a" -d 'Create a new archive'
+complete -c rars -n "__fish_rars_needs_command" -f -a "add" -d 'Create an archive, or add to one that exists'
+complete -c rars -n "__fish_rars_needs_command" -f -a "a" -d 'Create an archive, or add to one that exists'
 complete -c rars -n "__fish_rars_using_subcommand info" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-buffered-decode-limit -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-decode-workers -d 'Threads decoding RAR5/7 blocks ahead of the output; 0 decodes serially (default: up to 8)' -r
@@ -174,6 +174,8 @@ complete -c rars -n "__fish_rars_using_subcommand add" -l delta-filter -d 'Delta
 complete -c rars -n "__fish_rars_using_subcommand add" -l rgb-filter -d 'RGB image filter with the given pixel width (RAR 2.9/3.x/4.x only)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l audio-filter -d 'Audio filter with the given channel count (RAR 2.9/3.x/4.x only)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -s C -l base-dir -d 'Read inputs from this directory and store names relative to it' -r -F
+complete -c rars -n "__fish_rars_using_subcommand add" -s T -l files-from -d 'Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)' -r -F
+complete -c rars -n "__fish_rars_using_subcommand add" -l archive-prefix -d 'Store every input under this directory in the archive, like rar -ap' -r -F
 complete -c rars -n "__fish_rars_using_subcommand add" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
 always\t''
@@ -216,6 +218,8 @@ complete -c rars -n "__fish_rars_using_subcommand a" -l delta-filter -d 'Delta f
 complete -c rars -n "__fish_rars_using_subcommand a" -l rgb-filter -d 'RGB image filter with the given pixel width (RAR 2.9/3.x/4.x only)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l audio-filter -d 'Audio filter with the given channel count (RAR 2.9/3.x/4.x only)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -s C -l base-dir -d 'Read inputs from this directory and store names relative to it' -r -F
+complete -c rars -n "__fish_rars_using_subcommand a" -s T -l files-from -d 'Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)' -r -F
+complete -c rars -n "__fish_rars_using_subcommand a" -l archive-prefix -d 'Store every input under this directory in the archive, like rar -ap' -r -F
 complete -c rars -n "__fish_rars_using_subcommand a" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
 always\t''

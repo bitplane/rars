@@ -739,6 +739,39 @@ impl Archive {
         )
     }
 
+    pub(crate) fn parse_source(
+        signature: ArchiveSignature,
+        source: crate::parse_source::ParseSource<'_>,
+        options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
+    ) -> Result<Self> {
+        use crate::parse_source::ParseSource;
+        match source {
+            ParseSource::Borrowed(input) => {
+                options.check_cancelled()?;
+                Self::parse_shared(Arc::from(input.to_vec()), options, key_cache)
+            }
+            ParseSource::Owned(input) => Self::parse_owned_cached(input, options, key_cache),
+            // The legacy parsers bound headers by the source length; RAR 5
+            // bounds them by the archive's own length, past any SFX prefix.
+            ParseSource::Reader {
+                mut cursor,
+                len,
+                source,
+            } => Self::parse_file_backed_cached(
+                &mut cursor,
+                len.checked_sub(signature.offset).ok_or(Error::TooShort)?,
+                signature.offset,
+                source,
+                options,
+                key_cache,
+            ),
+            ParseSource::Path(path) => {
+                Self::parse_path_with_signature_cached(path, signature, options, key_cache)
+            }
+        }
+    }
+
     fn parse_shared(
         input: Arc<[u8]>,
         options: crate::ArchiveReadOptions<'_>,
@@ -915,6 +948,14 @@ impl Archive {
 
     pub fn truncation(&self) -> Option<&Truncation> {
         self.truncation.as_ref()
+    }
+
+    /// The end block's next-volume flag, if there is an end block.
+    pub(crate) fn end_has_next_volume(&self) -> Option<bool> {
+        self.blocks.iter().find_map(|block| match block {
+            Block::End(end) => Some(end.has_next_volume()),
+            _ => None,
+        })
     }
 
     pub fn files(&self) -> impl Iterator<Item = &FileHeader> {

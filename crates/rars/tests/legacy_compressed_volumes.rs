@@ -1,5 +1,8 @@
 #![cfg(feature = "write")]
 
+#[cfg(feature = "encryption")]
+#[path = "support/data.rs"]
+mod data;
 #[path = "support/sinks.rs"]
 mod sinks;
 #[cfg(feature = "encryption")]
@@ -27,15 +30,7 @@ fn data() -> Vec<u8> {
 
 #[cfg(feature = "encryption")]
 fn noise() -> Vec<u8> {
-    let mut state = 0x9e37_79b9u32;
-    (0..9_000)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect()
+    data::xorshift(9_000, 0x9e37_79b9)
 }
 
 fn entry<'a>(data: &'a [u8], password: Option<&'a [u8]>) -> FileEntry<'a> {

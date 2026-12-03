@@ -1302,10 +1302,15 @@ impl Spool {
         Ok(())
     }
 
-    pub(crate) fn copy_to(&mut self, output: &mut dyn Write) -> Result<u64> {
+    pub(crate) fn copy_to(
+        &mut self,
+        output: &mut dyn Write,
+        resources: &WriterResources,
+    ) -> Result<u64> {
         let result = (|| {
             self.rewind()?;
-            Ok(std::io::copy(self, output)?)
+            let len = self.len();
+            crate::write_stream::copy_in_blocks(self, len, output, resources)
         })();
         self.park();
         result
@@ -1318,10 +1323,11 @@ impl Spool {
         start: u64,
         len: u64,
         output: &mut dyn Write,
+        resources: &WriterResources,
     ) -> Result<u64> {
         let result = (|| {
             self.seek_to(start)?;
-            let copied = std::io::copy(&mut self.take(len), output)?;
+            let copied = crate::write_stream::copy_in_blocks(self, len, output, resources)?;
             if copied != len {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -1717,7 +1723,9 @@ mod tests {
         spool.park();
         assert_eq!(ledger.used(), capacity);
         let mut copied = Vec::new();
-        spool.copy_to(&mut copied).unwrap();
+        spool
+            .copy_to(&mut copied, &crate::WriterResources::default())
+            .unwrap();
         assert_eq!(copied, b"payload");
         assert_eq!(ledger.used(), capacity);
         drop(spool);
@@ -1776,7 +1784,9 @@ mod tests {
         first.write_all(b"Z").unwrap(); // charge the hole as well
         assert_eq!(spool_used(&resources), 10);
         let mut bytes = Vec::new();
-        first.copy_to(&mut bytes).unwrap();
+        first
+            .copy_to(&mut bytes, &crate::WriterResources::default())
+            .unwrap();
         assert_eq!(bytes, b"aXYdef\0\0\0Z");
         drop(first);
         assert_eq!(spool_used(&resources), 0);
@@ -2053,7 +2063,9 @@ mod tests {
         assert_eq!(spool.len(), 12);
 
         let mut copied = Vec::new();
-        spool.copy_to(&mut copied).unwrap();
+        spool
+            .copy_to(&mut copied, &crate::WriterResources::default())
+            .unwrap();
         assert_eq!(copied, b"0123ab678xyz");
     }
 
@@ -2084,7 +2096,9 @@ mod tests {
         spool.write_all(b"Z").unwrap();
         assert_eq!(spool.len(), 6);
         let mut bytes = Vec::new();
-        spool.copy_range_to(1, 4, &mut bytes).unwrap();
+        spool
+            .copy_range_to(1, 4, &mut bytes, &crate::WriterResources::default())
+            .unwrap();
         assert_eq!(bytes, b"bXYZ");
         struct FailingSink;
         impl Write for FailingSink {
@@ -2095,14 +2109,20 @@ mod tests {
                 Ok(())
             }
         }
-        assert!(spool.copy_to(&mut FailingSink).is_err());
+        assert!(spool
+            .copy_to(&mut FailingSink, &crate::WriterResources::default())
+            .is_err());
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         assert!(spool.file.is_parked());
-        assert!(spool.copy_range_to(0, 7, &mut Vec::new()).is_err());
+        assert!(spool
+            .copy_range_to(0, 7, &mut Vec::new(), &crate::WriterResources::default())
+            .is_err());
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         assert!(spool.file.is_parked());
         bytes.clear();
-        spool.copy_to(&mut bytes).unwrap();
+        spool
+            .copy_to(&mut bytes, &crate::WriterResources::default())
+            .unwrap();
         assert_eq!(bytes, b"abXYZf");
         drop(spool);
         assert_eq!(std::fs::read_dir(&*scratch).unwrap().count(), 0);
@@ -2133,7 +2153,9 @@ mod tests {
             assert!(spool.path().is_none());
             assert_eq!(resources.workspace_in_use(), 4096);
             let mut bytes = Vec::new();
-            spool.copy_range_to(1, 4, &mut bytes).unwrap();
+            spool
+                .copy_range_to(1, 4, &mut bytes, &crate::WriterResources::default())
+                .unwrap();
             assert_eq!(bytes, b"bXYe");
             let source = spool.into_source();
             let mut read = Vec::new();
@@ -2161,7 +2183,9 @@ mod tests {
             assert_eq!(resources.workspace_in_use(), 0);
             assert_eq!(spool_used(&resources), data.len() as u64);
             let mut copied = Vec::new();
-            spool.copy_to(&mut copied).unwrap();
+            spool
+                .copy_to(&mut copied, &crate::WriterResources::default())
+                .unwrap();
             assert!(copied == data);
             drop(spool);
             assert_eq!(files(&root), 0);
@@ -2182,7 +2206,9 @@ mod tests {
             assert_eq!(resources.workspace_in_use(), 0);
             assert!(resources.workspace_peak() <= limit);
             let mut copied = Vec::new();
-            spool.copy_to(&mut copied).unwrap();
+            spool
+                .copy_to(&mut copied, &crate::WriterResources::default())
+                .unwrap();
             assert_eq!(copied[..4096], [1; 4096]);
             assert_eq!(copied[4096..], [2; 4096]);
         }
@@ -2232,7 +2258,9 @@ mod tests {
             first.write_all(b"tail").unwrap();
             assert_eq!(first.len(), 300 * 1024 + 4);
             let mut copied = Vec::new();
-            first.copy_to(&mut copied).unwrap();
+            first
+                .copy_to(&mut copied, &crate::WriterResources::default())
+                .unwrap();
             assert!(copied[..300 * 1024].iter().all(|&byte| byte == 3));
             assert_eq!(&copied[300 * 1024..], b"tail");
             drop((first, reader, source));
@@ -2269,7 +2297,9 @@ mod tests {
 
             first.write_all(b"tail").unwrap();
             let mut copied = Vec::new();
-            first.copy_to(&mut copied).unwrap();
+            first
+                .copy_to(&mut copied, &crate::WriterResources::default())
+                .unwrap();
             assert!(copied[..200 * 1024].iter().all(|&byte| byte == 5));
             assert_eq!(&copied[200 * 1024..], b"tail");
             drop((first, second, wave));

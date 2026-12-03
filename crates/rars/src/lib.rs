@@ -70,6 +70,7 @@ mod key_cache;
 mod member;
 mod member_batches;
 pub use member::{ArchiveIndex, ArchiveMemberRef, ArchiveMemberRefs};
+pub use volume_members::{VolumeMemberPlace, VolumeMembers};
 mod member_read;
 mod member_reader;
 pub use member_read::{read_volume_members_at, read_volume_members_at_with_options};
@@ -87,6 +88,7 @@ pub mod output_times;
 pub mod output_tree;
 mod parallel;
 mod parse_budget;
+mod parse_source;
 mod partial_volumes;
 pub use partial_volumes::{drop_incomplete_members, IncompleteMember, MissingPart};
 #[doc(hidden)]
@@ -118,6 +120,7 @@ pub mod rar50;
 mod reader_scratch;
 #[doc(hidden)]
 pub mod recovery;
+mod repair_fallback;
 #[cfg(feature = "write")]
 mod rewrite;
 #[cfg(feature = "write")]
@@ -140,6 +143,7 @@ mod temp_file;
 pub mod timestamp;
 mod truncation;
 #[doc(hidden)]
+mod volume_members;
 pub mod volume_order;
 pub use file_times::{FileTimes, Timestamp};
 // Windows has no zone database, so there it is only built to be tested.
@@ -167,7 +171,7 @@ mod x86_filter_scan;
 #[cfg(feature = "write")]
 pub use builder::Builder;
 pub use detect::{detect_archive_family, find_archive_start, ArchiveSignature, SFX_SCAN_LIMIT};
-pub use error::{Error, ErrorKind, Result};
+pub use error::{Error, ErrorKind, LimitDetail, LimitKind, Result};
 pub use extraction_control::{ExtractionDecision, ExtractionErrorAction, ExtractionOutcome};
 pub use extraction_links::{extract_volumes_with_links, ExtractedLink};
 pub use features::{Feature, FeatureSet};
@@ -782,6 +786,11 @@ pub struct ArchiveMemberMeta {
 }
 
 impl ArchiveMemberMeta {
+    /// Whether reading the member gives bytes: a file, or a RAR 5 redirection that stores data.
+    pub(crate) fn has_payload(&self) -> bool {
+        !self.is_directory && (!self.is_redirection || self.packed_size > 0)
+    }
+
     /// Stored modification time with its encoding attached, before refinements.
     ///
     /// Legacy DOS values remain local wall-clock fields; RAR5 values are Unix
@@ -1038,6 +1047,21 @@ impl Archive {
         }
     }
 
+    /// Whether another volume follows this one: `Some(false)` for an archive
+    /// that isn't a volume, the end block's next-volume flag when it has one,
+    /// and None when the headers don't say, as with RAR 1.3 volumes and
+    /// volumes written without an end block.
+    pub fn has_next_volume(&self) -> Option<bool> {
+        if !self.is_volume() {
+            return Some(false);
+        }
+        match self {
+            Self::Rar13(_) => None,
+            Self::Rar15To40(archive) => archive.end_has_next_volume(),
+            Self::Rar50Plus(archive) => archive.end_has_next_volume(),
+        }
+    }
+
     /// Read from the headers, since an obfuscated file name no longer says.
     pub fn volume_naming(&self) -> volume_name::VolumeNaming {
         match self {
@@ -1078,6 +1102,74 @@ impl Archive {
             Self::Rar13(archive) => archive.sfx_offset,
             Self::Rar15To40(archive) => archive.sfx_offset,
             Self::Rar50Plus(archive) => archive.sfx_offset,
+        }
+    }
+
+    /// The signature the archive starts with, after any SFX stub.
+    pub fn signature(&self) -> ArchiveSignature {
+        let (family, length) = match self {
+            Self::Rar13(_) => (ArchiveFamily::Rar13, detect::RAR13_SIGNATURE.len()),
+            Self::Rar15To40(_) => (ArchiveFamily::Rar15To40, detect::RAR15_SIGNATURE.len()),
+            Self::Rar50Plus(_) => (ArchiveFamily::Rar50Plus, detect::RAR50_SIGNATURE.len()),
+        };
+        ArchiveSignature {
+            family,
+            offset: self.sfx_offset(),
+            length,
+        }
+    }
+
+    /// Whether the main header marks the archive solid. [`Self::is_solid`]
+    /// also counts the members' own solid flags.
+    pub fn has_solid_flag(&self) -> bool {
+        match self {
+            Self::Rar13(archive) => archive.main.is_solid(),
+            Self::Rar15To40(archive) => archive.main.is_solid(),
+            Self::Rar50Plus(archive) => archive.main.is_solid(),
+        }
+    }
+
+    /// Whether the main header marks the archive locked against changes.
+    pub fn is_locked(&self) -> bool {
+        match self {
+            Self::Rar13(archive) => archive.main.is_locked(),
+            Self::Rar15To40(archive) => archive.main.is_locked(),
+            Self::Rar50Plus(archive) => archive.main.is_locked(),
+        }
+    }
+
+    /// Whether the main header says the archive has a recovery record.
+    /// RAR 1.3 archives have none.
+    pub fn has_recovery_record(&self) -> bool {
+        match self {
+            Self::Rar13(_) => false,
+            Self::Rar15To40(archive) => archive.main.has_recovery_record(),
+            Self::Rar50Plus(archive) => archive.main.has_recovery_record(),
+        }
+    }
+
+    /// Whether the archive encrypts its headers, not just member data.
+    pub fn has_encrypted_headers(&self) -> bool {
+        match self {
+            Self::Rar13(_) => false,
+            Self::Rar15To40(archive) => archive.main.has_encrypted_headers(),
+            Self::Rar50Plus(archive) => archive.main.encrypted_headers,
+        }
+    }
+
+    /// Where the end-of-archive block starts in the file, if there is one.
+    /// RAR 1.3 archives have none.
+    pub fn end_block_offset(&self) -> Option<u64> {
+        match self {
+            Self::Rar13(_) => None,
+            Self::Rar15To40(archive) => archive.blocks.iter().find_map(|block| match block {
+                rar15_40::Block::End(end) => Some(end.block.offset as u64),
+                _ => None,
+            }),
+            Self::Rar50Plus(archive) => archive.blocks.iter().find_map(|block| match block {
+                rar50::Block::End(end) => Some(end.block.offset as u64),
+                _ => None,
+            }),
         }
     }
 
@@ -1271,20 +1363,6 @@ impl Archive {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
         let mut volumes = volumes.into_iter();
         options.check_cancelled()?;
-        if matches!(self, Self::Rar50Plus(_)) && input.is_arriving() {
-            let mut order = volume_order::VolumeOrder::after(self);
-            let mut checked = volumes.enumerate().map(|(index, volume)| {
-                let volume = volume?;
-                order.next(&volume).map_err(|error| Error::InVolume {
-                    index: index + 1,
-                    source: Box::new(error),
-                })?;
-                Ok(volume)
-            });
-            return self
-                .drivers()
-                .volumes(&mut checked, options, open, links, selector, input);
-        }
         self.drivers()
             .volumes(&mut volumes, options, open, links, selector, input)
     }
@@ -1446,9 +1524,7 @@ impl Archive {
         let index = self
             .member_refs()
             .enumerate()
-            .filter(|(_, member)| {
-                member.name_bytes() == name && !member.is_directory() && !member.is_redirection()
-            })
+            .filter(|(_, member)| member.name_bytes() == name && member.has_payload())
             .map(|(index, _)| index)
             .last();
         match index {
@@ -1461,8 +1537,9 @@ impl Archive {
     ///
     /// Unlike name lookup this remains unambiguous when an archive contains
     /// duplicate names or names that are not valid UTF-8.
-    /// Indices include directories and redirections, which return no file bytes.
-    /// Missing indices also return `None` without decoding. Only the selected
+    /// Directories and RAR 5 redirections without a data area return `None`; a
+    /// redirection that stores data returns that data, as controlled extraction
+    /// reads it. Missing indices also return `None` without decoding. Only the selected
     /// payload and solid predecessors are verified; later payloads are not read.
     pub fn read_member_at(&self, index: usize, password: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
         self.read_member_at_with_options(index, read_options(password))
@@ -1470,7 +1547,8 @@ impl Archive {
 
     /// Opens a payload by its archive-order index, as reported by [`Self::members`].
     ///
-    /// Missing indices, directories, redirections and split payloads are rejected.
+    /// Missing indices, directories, RAR 5 redirections without a data area and
+    /// split payloads are rejected.
     /// Stored, unencrypted payloads read directly from the source and can seek.
     /// They verify the checksum only when read sequentially to the end without
     /// any seek. Other payloads stream on native targets and can only seek to
@@ -1493,7 +1571,8 @@ impl Archive {
     /// Reads selected payloads of a single archive in order through one decoder session.
     ///
     /// Indices may be unsorted or repeated. Each selected payload is yielded once.
-    /// Missing indices, directories and redirections are ignored. Solid
+    /// Missing indices, directories and RAR 5 redirections without a data area
+    /// are ignored. Solid
     /// predecessors are decoded once and their discarded bytes count toward the
     /// ordinary output limits.
     ///
@@ -1515,7 +1594,7 @@ impl Archive {
     }
 
     /// Identity-based counterpart to [`read_member_with_options`](Self::read_member_with_options).
-    /// Indices include directories and redirections, which return `None`.
+    /// Directories and RAR 5 redirections without a data area return `None`.
     /// Cancellation is checked even for a missing or non-payload selection.
     /// A failed call returns no buffer; each call starts fresh output budgets.
     pub fn read_member_at_with_options(
@@ -1523,43 +1602,8 @@ impl Archive {
         index: usize,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Option<Vec<u8>>> {
-        let _cap = crate::parallel::ThreadCap::set(options.threads);
-        options.check_cancelled()?;
-        let Some(member) = self.member_refs().nth(index) else {
-            return Ok(None);
-        };
-        if member.is_directory() || member.is_redirection() {
-            return Ok(None);
-        }
-        // Match controlled extraction's conservative solid admission policy,
-        // including member flags in archives without a main solid flag.
-        let solid = self.is_solid();
-        let collected = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
-        let mut current = 0usize;
-        self.extract_with_control(options, |member| {
-            let this = current;
-            current += 1;
-            if this > index {
-                return Ok(ExtractionDecision::Stop);
-            }
-            if this != index {
-                return Ok(
-                    if solid && !member.meta.is_directory && !member.meta.is_redirection {
-                        ExtractionDecision::Extract(Box::new(std::io::sink()))
-                    } else {
-                        ExtractionDecision::Skip
-                    },
-                );
-            }
-            let sink = SharedBuffer(std::sync::Arc::clone(&collected));
-            *sink.lock() = Some(Vec::new());
-            Ok(ExtractionDecision::Extract(Box::new(sink)))
-        })?;
-        let taken = collected
-            .lock()
-            .expect("member buffer mutex is not poisoned")
-            .take();
-        Ok(taken)
+        let mut read = self.read_members_at_with_options(&[index], options)?;
+        Ok(read.pop().flatten())
     }
 
     /// Decodes every member and discards the bytes, so a bad checksum or a
@@ -1987,17 +2031,12 @@ impl ArchiveReader {
         options.check_cancelled()?;
         let signature =
             find_archive_start(input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(rar13::Archive::parse_with_options(
-                input, options,
-            )?)),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_with_options(input, options)?,
-            )),
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(rar50::Archive::parse_with_options(
-                input, options,
-            )?)),
-        }
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Borrowed(input),
+            options,
+            Arc::default(),
+        )
     }
 
     /// Parses an archive from an owned memory buffer using explicit read options.
@@ -2016,17 +2055,12 @@ impl ArchiveReader {
         options.check_cancelled()?;
         let signature =
             find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(rar13::Archive::parse_owned_with_options(
-                input, options,
-            )?)),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_owned_cached(input, options, key_cache)?,
-            )),
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(rar50::Archive::parse_owned_cached(
-                input, options, key_cache,
-            )?)),
-        }
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Owned(input),
+            options,
+            key_cache,
+        )
     }
 
     /// Parses an archive from a path with default read options.
@@ -2092,37 +2126,16 @@ impl ArchiveReader {
         )?;
         options.check_cancelled()?;
         let signature = signature.ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(rar13::Archive::parse_seekable(
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Reader {
                 cursor,
-                len as u64,
-                signature.offset,
+                len,
                 source,
-                options,
-            )?)),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_seekable_cached(
-                    cursor,
-                    len as u64,
-                    signature.offset,
-                    source,
-                    options,
-                    key_cache,
-                )?,
-            )),
-            // The legacy parsers bound headers by the source length; RAR 5
-            // bounds them by the archive's own length, past any SFX prefix.
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(
-                rar50::Archive::parse_file_backed_cached(
-                    &mut cursor,
-                    len.checked_sub(signature.offset).ok_or(Error::TooShort)?,
-                    signature.offset,
-                    source,
-                    options,
-                    key_cache,
-                )?,
-            )),
-        }
+            },
+            options,
+            key_cache,
+        )
     }
 
     /// Parses an archive from a path using explicit read options.
@@ -2145,21 +2158,12 @@ impl ArchiveReader {
         let signature = read_archive_signature(&mut file, len.min(SFX_SCAN_LIMIT as u64) as usize)?;
         options.check_cancelled()?;
         let signature = signature.ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(
-                rar13::Archive::parse_path_with_signature_and_options(path, signature, options)?,
-            )),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_path_with_signature_cached(
-                    path, signature, options, key_cache,
-                )?,
-            )),
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(
-                rar50::Archive::parse_path_with_signature_cached(
-                    path, signature, options, key_cache,
-                )?,
-            )),
-        }
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Path(path),
+            options,
+            key_cache,
+        )
     }
 }
 
@@ -2313,31 +2317,26 @@ where
 /// volume. Packed sizes are accumulated across all fragments. The unpacked
 /// size and checksums come from the fragment that ends the member, the only
 /// one that records them for the whole file.
+///
+/// [`VolumeMembers`] does the same one volume at a time.
 pub fn volume_members(archives: &[Archive]) -> Result<Vec<ArchiveMember>> {
     check_volume_members(archives)?;
-    let mut members: Vec<ArchiveMember> = Vec::new();
-    for (_, _, fragment) in volume_fragments(archives) {
-        let member = fragment.to_owned();
-        if member.meta.is_split_before {
-            let previous = members.last_mut().expect("validated first fragment");
-            previous.meta.packed_size = previous
-                .meta
-                .packed_size
-                .saturating_add(member.meta.packed_size);
-            previous.meta.is_split_after = member.meta.is_split_after;
-            if !member.meta.is_split_after {
-                take_whole_member_checks(previous, member);
-            }
-        } else {
-            members.push(member);
-        }
+    let mut members = VolumeMembers::new();
+    for (index, archive) in archives.iter().enumerate() {
+        members.push(archive).map_err(|error| match index {
+            0 => error,
+            index => Error::InVolume {
+                index,
+                source: Box::new(error),
+            },
+        })?;
     }
-    Ok(members)
+    Ok(members.into_members())
 }
 
 /// Earlier fragments of a split member checksum only their own packed data,
 /// and a RAR5 one may leave its size unknown.
-fn take_whole_member_checks(merged: &mut ArchiveMember, last: ArchiveMember) {
+pub(crate) fn take_whole_member_checks(merged: &mut ArchiveMember, last: ArchiveMember) {
     merged.meta.unpacked_size = last.meta.unpacked_size;
     match (&mut merged.detail, last.detail) {
         (
@@ -2417,14 +2416,13 @@ pub fn read_volume_member_at(
 /// only the selected member is decoded and only its fragment sources are read.
 /// Solid sets also decode the preceding members to keep their compression
 /// history. Their discarded output counts against quotas. Missing members,
-/// directories and RAR 5 redirections return `None`.
+/// directories and RAR 5 redirections without a data area return `None`.
 pub fn read_volume_member_at_with_options(
     archives: &[Archive],
     index: usize,
     options: ArchiveReadOptions<'_>,
 ) -> Result<Option<Vec<u8>>> {
     options.check_cancelled()?;
-    volume_order::check_set(archives)?;
     check_volume_members(archives)?;
     let Some((volume, file, member)) = volume_fragments(archives)
         .filter(|(_, _, member)| !member.is_split_before())
@@ -2432,7 +2430,7 @@ pub fn read_volume_member_at_with_options(
     else {
         return Ok(None);
     };
-    if member.is_directory() || member.is_redirection() {
+    if !member.has_payload() {
         return Ok(None);
     }
 
@@ -6830,6 +6828,58 @@ mod tests {
     }
 
     #[test]
+    fn archive_flags_and_offsets_read_alike_in_each_family() {
+        for version in [
+            ArchiveVersion::Rar13,
+            ArchiveVersion::Rar29,
+            ArchiveVersion::Rar50,
+        ] {
+            let mut builder = Builder::new(version).store(true);
+            builder
+                .add_bytes(b"file".to_vec(), vec![7; 4096], None, None)
+                .unwrap();
+            let bytes = builder.to_bytes().unwrap();
+            let archive = ArchiveReader::read(&bytes).unwrap();
+            assert!(!archive.has_solid_flag(), "{version:?}");
+            assert!(!archive.is_locked(), "{version:?}");
+            assert!(!archive.has_encrypted_headers(), "{version:?}");
+            assert!(!archive.has_recovery_record(), "{version:?}");
+            let signature = archive.signature();
+            assert_eq!(signature.family, archive.family());
+            assert_eq!(ArchiveReader::detect(&bytes).unwrap(), signature);
+            let member = archive.member_refs().next().unwrap();
+            assert_eq!(
+                member.packed_range().end - member.packed_range().start,
+                4096
+            );
+            match version {
+                ArchiveVersion::Rar13 => {
+                    assert_eq!(member.header_offset(), None);
+                    assert_eq!(archive.end_block_offset(), None);
+                }
+                _ => {
+                    let header = member.header_offset().unwrap();
+                    assert!(header > (signature.offset + signature.length) as u64);
+                    assert!(header < member.packed_range().start);
+                    assert!(archive.end_block_offset().unwrap() >= member.packed_range().end);
+                }
+            }
+        }
+        let fixture = |name| {
+            ArchiveReader::read_path(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures")
+                    .join(name),
+            )
+            .unwrap()
+        };
+        assert!(fixture("rar13/SOLID.RAR").has_solid_flag());
+        assert!(fixture("rar50/wild/rarfile_solid.rar").has_solid_flag());
+        assert!(fixture("rar50/with_recovery.rar").has_recovery_record());
+        assert!(fixture("rar15_40/rar250_protect_head_rr1.rar").has_recovery_record());
+    }
+
+    #[test]
     fn volume_index_reads_skip_directories_and_absent_indices_in_each_family() {
         for version in [
             ArchiveVersion::Rar13,
@@ -6848,6 +6898,41 @@ mod tests {
                 Some(b"payload".to_vec())
             );
             assert_eq!(read_volume_member_at(&archives, 2, None).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn has_next_volume_reads_each_family_end_block() {
+        for (version, last) in [
+            (ArchiveVersion::Rar13, None),
+            (ArchiveVersion::Rar29, Some(false)),
+            (ArchiveVersion::Rar50, Some(false)),
+        ] {
+            let mut builder = Builder::new(version).store(true);
+            builder
+                .add_bytes(b"big.bin".to_vec(), vec![7; 1000], None, None)
+                .unwrap();
+            let whole = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            assert_eq!(whole.has_next_volume(), Some(false), "{version:?}");
+
+            let mut builder = Builder::new(version)
+                .store(true)
+                .volume_size(Some(64 * 1024));
+            builder
+                .add_bytes(b"big.bin".to_vec(), vec![7; 200_000], None, None)
+                .unwrap();
+            let volumes: Vec<_> = builder
+                .build_volumes(None)
+                .unwrap()
+                .into_iter()
+                .map(|part| ArchiveReader::read_owned(part).unwrap())
+                .map(|volume| volume.has_next_volume())
+                .collect();
+            let (end, earlier) = volumes.split_last().unwrap();
+            assert!(!earlier.is_empty(), "{version:?}");
+            let more = last.map(|_| true);
+            assert!(earlier.iter().all(|next| *next == more), "{version:?}");
+            assert_eq!(*end, last, "{version:?}");
         }
     }
 

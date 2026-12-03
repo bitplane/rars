@@ -2,10 +2,13 @@
 use super::super::ppmd::{PpmdEncoder, PpmdModel};
 use super::super::{
     filters::{self, FilterOp},
-    huffman, match_finder,
+    huffman, lz_slots, match_finder,
 };
 use super::standard_filters::rgb_predict;
 use super::*;
+use crate::codec::bit_writer::BitWriter;
+use crate::codec::byte_stats::{byte_counts, counts_entropy};
+use crate::codec::huffman::{level_tokens_against, CodeTable, LevelToken, LevelTokens};
 use std::io::Read;
 use std::ops::ControlFlow;
 
@@ -2225,8 +2228,8 @@ fn code_block_with_table(
     };
 
     let level_lengths = level_code_lengths(&level_tokens);
-    let level_codes = canonical_codes(&level_lengths);
-    let main_codes = canonical_codes(&table_lengths[..MAIN_COUNT]);
+    let level_codes = canonical_codes(&level_lengths)?;
+    let main_codes = canonical_codes(&table_lengths[..MAIN_COUNT])?;
 
     let mut bits = BitWriter::default();
     bits.write_bit(false); // LZ block.
@@ -2237,20 +2240,22 @@ fn code_block_with_table(
     // Both passes replay the same tokens from the same initial match state.
     // Every emitted symbol was counted, and positive frequencies receive codes.
     for token in level_tokens {
-        let code = level_codes[token.symbol].expect("counted level Huffman code");
+        let code = level_codes
+            .get(token.symbol)
+            .expect("counted level Huffman code");
         bits.write_bits(code.code as u32, code.len);
         if token.extra_bits != 0 {
             bits.write_bits(token.extra_value as u32, token.extra_bits);
         }
     }
-    let offset_codes = canonical_codes(&table_lengths[MAIN_COUNT..MAIN_COUNT + OFFSET_COUNT]);
+    let offset_codes = canonical_codes(&table_lengths[MAIN_COUNT..MAIN_COUNT + OFFSET_COUNT])?;
     let low_offset_codes = canonical_codes(
         &table_lengths[MAIN_COUNT + OFFSET_COUNT..MAIN_COUNT + OFFSET_COUNT + LOW_OFFSET_COUNT],
-    );
+    )?;
     let length_codes =
-        canonical_codes(&table_lengths[MAIN_COUNT + OFFSET_COUNT + LOW_OFFSET_COUNT..]);
+        canonical_codes(&table_lengths[MAIN_COUNT + OFFSET_COUNT + LOW_OFFSET_COUNT..])?;
     for filter in initial_filters {
-        let code = main_codes[257].expect("counted VM filter Huffman code");
+        let code = main_codes.get(257).expect("counted VM filter Huffman code");
         bits.write_bits(code.code as u32, code.len);
         for &byte in filter {
             bits.write_bits(u32::from(byte), 8);
@@ -2260,15 +2265,18 @@ fn code_block_with_table(
     for &token in tokens {
         match token {
             EncodeToken::Literal(byte) => {
-                let code = main_codes[byte as usize].expect("counted literal Huffman code");
+                let code = main_codes
+                    .get(byte as usize)
+                    .expect("counted literal Huffman code");
                 bits.write_bits(code.code as u32, code.len);
             }
             EncodeToken::Match { length, offset } => {
                 let (length, offset) = (length as usize, offset as usize);
                 match match_state.encode_match(length, offset)? {
                     EncodedMatch::LastLengthRepeat => {
-                        let code =
-                            main_codes[258].expect("counted last-length repeat Huffman code");
+                        let code = main_codes
+                            .get(258)
+                            .expect("counted last-length repeat Huffman code");
                         bits.write_bits(code.code as u32, code.len);
                     }
                     EncodedMatch::RepeatOffset {
@@ -2276,19 +2284,22 @@ fn code_block_with_table(
                         length_slot,
                         length_extra,
                     } => {
-                        let code =
-                            main_codes[259 + index].expect("counted repeat-offset Huffman code");
+                        let code = main_codes
+                            .get(259 + index)
+                            .expect("counted repeat-offset Huffman code");
                         bits.write_bits(code.code as u32, code.len);
-                        let length_code =
-                            length_codes[length_slot].expect("counted repeat length Huffman code");
+                        let length_code = length_codes
+                            .get(length_slot)
+                            .expect("counted repeat length Huffman code");
                         bits.write_bits(length_code.code as u32, length_code.len);
                         if LENGTH_BITS[length_slot] != 0 {
                             bits.write_bits(length_extra as u32, LENGTH_BITS[length_slot]);
                         }
                     }
                     EncodedMatch::Short { slot, extra } => {
-                        let code =
-                            main_codes[263 + slot].expect("counted short match Huffman code");
+                        let code = main_codes
+                            .get(263 + slot)
+                            .expect("counted short match Huffman code");
                         bits.write_bits(code.code as u32, code.len);
                         bits.write_bits(extra as u32, SHORT_BITS[slot]);
                     }
@@ -2298,21 +2309,24 @@ fn code_block_with_table(
                         offset_slot,
                         offset_extra,
                     } => {
-                        let code =
-                            main_codes[271 + length_slot].expect("counted match Huffman code");
+                        let code = main_codes
+                            .get(271 + length_slot)
+                            .expect("counted match Huffman code");
                         bits.write_bits(code.code as u32, code.len);
                         if LENGTH_BITS[length_slot] != 0 {
                             bits.write_bits(length_extra as u32, LENGTH_BITS[length_slot]);
                         }
-                        let offset =
-                            offset_codes[offset_slot].expect("counted offset Huffman code");
+                        let offset = offset_codes
+                            .get(offset_slot)
+                            .expect("counted offset Huffman code");
                         bits.write_bits(offset.code as u32, offset.len);
                         if offset_slot > 9 {
                             let offset_bits = OFFSET_BITS[offset_slot];
                             if offset_bits > 4 {
                                 bits.write_bits((offset_extra >> 4) as u32, offset_bits - 4);
                             }
-                            let low_offset = low_offset_codes[offset_extra & 0x0f]
+                            let low_offset = low_offset_codes
+                                .get(offset_extra & 0x0f)
                                 .expect("counted low-offset Huffman code");
                             bits.write_bits(low_offset.code as u32, low_offset.len);
                         } else if OFFSET_BITS[offset_slot] != 0 {
@@ -2324,7 +2338,9 @@ fn code_block_with_table(
             }
         }
     }
-    let end = main_codes[256].expect("counted end-of-block Huffman code");
+    let end = main_codes
+        .get(256)
+        .expect("counted end-of-block Huffman code");
     bits.write_bits(end.code as u32, end.len);
     // The end-of-block symbol on its own does not end the member: the next bit
     // says whether another table follows. A block in the middle of a member
@@ -2491,12 +2507,14 @@ fn encode_vm_filter_record_inner(
     }
 
     let mut body = BitWriter::default();
-    body.write_encoded_u32(program_selector);
-    body.write_encoded_u32(
+    write_encoded_u32(&mut body, program_selector);
+    write_encoded_u32(
+        &mut body,
         u32::try_from(record.block_start)
             .map_err(|_| Error::InvalidData("RAR 2.9 VM block start overflows"))?,
     );
-    body.write_encoded_u32(
+    write_encoded_u32(
+        &mut body,
         u32::try_from(record.block_size)
             .map_err(|_| Error::InvalidData("RAR 2.9 VM block size overflows"))?,
     );
@@ -2513,12 +2531,13 @@ fn encode_vm_filter_record_inner(
         body.write_bits(mask, 7);
         for index in 0..7 {
             if let Some((_, value)) = record.init_regs.iter().find(|(reg, _)| *reg == index) {
-                body.write_encoded_u32(*value);
+                write_encoded_u32(&mut body, *value);
             }
         }
     }
     if include_code {
-        body.write_encoded_u32(
+        write_encoded_u32(
+            &mut body,
             u32::try_from(record.code.len())
                 .map_err(|_| Error::InvalidData("RAR 2.9 VM code size overflows"))?,
         );
@@ -2527,7 +2546,8 @@ fn encode_vm_filter_record_inner(
         }
     }
     if !record.global_data.is_empty() {
-        body.write_encoded_u32(
+        write_encoded_u32(
+            &mut body,
             u32::try_from(record.global_data.len())
                 .map_err(|_| Error::InvalidData("RAR 2.9 VM global data size overflows"))?,
         );
@@ -3255,15 +3275,6 @@ fn parse_block<C: Candidates>(
     })
 }
 
-/// How many times each byte value occurs in `bytes`.
-fn byte_counts(bytes: &[u8]) -> [usize; 256] {
-    let mut counts = [0usize; 256];
-    for &byte in bytes {
-        counts[usize::from(byte)] += 1;
-    }
-    counts
-}
-
 /// The symbols a block of tokens codes, the end of block and filter records
 /// aside, and the extra bits its matches carry beside them.
 struct SymbolCounts {
@@ -3311,9 +3322,11 @@ impl SymbolCounts {
     }
 
     /// A block of bytes as literals alone, from their [`byte_counts`].
-    fn of_literals(bytes: &[usize; 256]) -> Self {
+    fn of_literals(bytes: &[u32; 256]) -> Self {
         let mut frequencies = [0usize; TABLE_COUNT];
-        frequencies[..256].copy_from_slice(bytes);
+        for (frequency, &count) in frequencies.iter_mut().zip(bytes) {
+            *frequency = count as usize;
+        }
         Self {
             frequencies,
             extra_bits: 0,
@@ -4296,23 +4309,6 @@ pub(crate) fn order0_entropy(block: &[u8]) -> f64 {
     counts_entropy(&byte_counts(block))
 }
 
-/// [`order0_entropy`] of the bytes [`byte_counts`] counted.
-fn counts_entropy(bytes: &[usize; 256]) -> f64 {
-    let len: usize = bytes.iter().sum();
-    if len == 0 {
-        return 8.0;
-    }
-    let len = len as f64;
-    bytes
-        .iter()
-        .filter(|&&count| count != 0)
-        .map(|&count| {
-            let p = count as f64 / len;
-            -p * p.log2()
-        })
-        .sum()
-}
-
 /// The shortest match the four-byte chains offer.
 const MIN_CHAIN_MATCH: usize = 4;
 
@@ -4519,20 +4515,10 @@ fn length_slot_for_match(length: usize) -> Result<(usize, usize)> {
     if length < 3 {
         return Err(Error::InvalidData("RAR 2.9 match length is too short"));
     }
-    let adjusted = length - 3;
-    for (slot, &base) in LENGTH_BASES.iter().enumerate() {
-        let extra_bits = LENGTH_BITS[slot];
-        let max = base
-            + if extra_bits == 0 {
-                0
-            } else {
-                (1usize << extra_bits) - 1
-            };
-        if adjusted <= max {
-            return Ok((slot, adjusted - base));
-        }
+    if length - 3 > 255 {
+        return Err(Error::InvalidData("RAR 2.9 match length is too long"));
     }
-    Err(Error::InvalidData("RAR 2.9 match length is too long"))
+    Ok(lz_slots::length_slot(length - 3))
 }
 
 fn length_slot_for_repeat_match(length: usize) -> Result<(usize, usize)> {
@@ -4541,111 +4527,40 @@ fn length_slot_for_repeat_match(length: usize) -> Result<(usize, usize)> {
             "RAR 2.9 repeat match length is too short",
         ));
     }
-    let adjusted = length - 2;
-    for (slot, &base) in LENGTH_BASES.iter().enumerate() {
-        let extra_bits = LENGTH_BITS[slot];
-        let max = base
-            + if extra_bits == 0 {
-                0
-            } else {
-                (1usize << extra_bits) - 1
-            };
-        if adjusted <= max {
-            return Ok((slot, adjusted - base));
-        }
+    if length - 2 > 255 {
+        return Err(Error::InvalidData(
+            "RAR 2.9 repeat match length is too long",
+        ));
     }
-    Err(Error::InvalidData(
-        "RAR 2.9 repeat match length is too long",
-    ))
+    Ok(lz_slots::length_slot(length - 2))
 }
 
 fn short_slot_for_match(offset: usize) -> Result<(usize, usize)> {
     let adjusted = offset
         .checked_sub(1)
         .ok_or(Error::InvalidData("RAR 2.9 match offset is zero"))?;
-    for (slot, &base) in SHORT_BASES.iter().enumerate() {
-        if adjusted < base + (1usize << SHORT_BITS[slot]) {
-            return Ok((slot, adjusted - base));
-        }
+    if adjusted > 255 {
+        return Err(Error::InvalidData(
+            "RAR 2.9 two-byte match offset is too large",
+        ));
     }
-    Err(Error::InvalidData(
-        "RAR 2.9 two-byte match offset is too large",
-    ))
+    Ok(lz_slots::short_slot(adjusted))
 }
 
 fn offset_slot_for_match(offset: usize) -> Result<(usize, usize)> {
     if offset == 0 {
         return Err(Error::InvalidData("RAR 2.9 match offset is zero"));
     }
-    // Worked out rather than searched for, since the shortest-path parse asks
-    // for every match it prices. Below 256 KiB two slots share each power of
-    // two, split by the bit below the top one. Past that the slots are 64 KiB
-    // wide up to 1 MiB, then 256 KiB wide.
-    let adjusted = offset - 1;
-    let slot = match adjusted {
-        0..4 => adjusted,
-        4..0x40000 => {
-            let top = adjusted.ilog2() as usize;
-            2 * top + ((adjusted >> (top - 1)) & 1)
-        }
-        0x40000..0x100000 => 32 + (adjusted >> 16),
-        0x100000..0x400000 => 44 + (adjusted >> 18),
-        _ => return Err(Error::InvalidData("RAR 2.9 match offset is too large")),
-    };
-    Ok((slot, adjusted - OFFSET_BASES[slot]))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LevelToken {
-    symbol: usize,
-    extra_bits: u8,
-    extra_value: u8,
-}
-
-impl LevelToken {
-    const fn plain(symbol: usize) -> Self {
-        Self {
-            symbol,
-            extra_bits: 0,
-            extra_value: 0,
-        }
+    if offset > 0x400000 {
+        return Err(Error::InvalidData("RAR 2.9 match offset is too large"));
     }
-
-    const fn repeat_previous_short(count: usize) -> Self {
-        Self {
-            symbol: 16,
-            extra_bits: 3,
-            extra_value: (count - 3) as u8,
-        }
-    }
-
-    const fn repeat_previous_long(count: usize) -> Self {
-        Self {
-            symbol: 17,
-            extra_bits: 7,
-            extra_value: (count - 11) as u8,
-        }
-    }
-
-    const fn zero_run_short(count: usize) -> Self {
-        Self {
-            symbol: 18,
-            extra_bits: 3,
-            extra_value: (count - 3) as u8,
-        }
-    }
-
-    const fn zero_run_long(count: usize) -> Self {
-        Self {
-            symbol: 19,
-            extra_bits: 7,
-            extra_value: (count - 11) as u8,
-        }
-    }
+    Ok(lz_slots::offset_slot(offset - 1))
 }
 
 fn encode_table_level_tokens(lengths: &[u8; TABLE_COUNT]) -> Vec<LevelToken> {
-    encode_level_tokens_against(lengths, &[0; TABLE_COUNT])
+    let mut tokens = Vec::new();
+    level_tokens_against(lengths, None, &mut tokens);
+    tokens
 }
 
 /// Codes one code-length table as level tokens, against the table the reader
@@ -4662,7 +4577,7 @@ fn encode_table_level_tokens(lengths: &[u8; TABLE_COUNT]) -> Vec<LevelToken> {
 /// the lengths themselves either way.
 fn encode_level_tokens_against(lengths: &[u8], base: &[u8]) -> Vec<LevelToken> {
     let mut tokens = Vec::new();
-    level_tokens_against(lengths, base, &mut tokens);
+    level_tokens_against(lengths, Some(base), &mut tokens);
     tokens
 }
 
@@ -4683,7 +4598,7 @@ fn table_level_bit_cost(lengths: &[u8; TABLE_COUNT]) -> usize {
         frequencies: [0; LEVEL_COUNT],
         extra_bits: 0,
     };
-    level_tokens_against(lengths, &[0; TABLE_COUNT], &mut tally);
+    level_tokens_against(lengths, None, &mut tally);
     let lengths = level_code_lengths_for(tally.frequencies);
     tally
         .frequencies
@@ -4692,47 +4607,6 @@ fn table_level_bit_cost(lengths: &[u8; TABLE_COUNT]) -> usize {
         .map(|(&count, length)| count * usize::from(length))
         .sum::<usize>()
         + tally.extra_bits
-}
-
-/// Where level tokens go as they are found.
-trait LevelTokens {
-    fn push(&mut self, token: LevelToken);
-}
-
-impl LevelTokens for Vec<LevelToken> {
-    fn push(&mut self, token: LevelToken) {
-        Vec::push(self, token);
-    }
-}
-
-fn level_tokens_against(lengths: &[u8], base: &[u8], tokens: &mut impl LevelTokens) {
-    let delta = |pos: usize, value: u8| (value.wrapping_sub(base[pos]) & 0x0f) as usize;
-    let mut pos = 0usize;
-    let mut previous = None;
-    while pos < lengths.len() {
-        let value = lengths[pos];
-        let mut run = 1usize;
-        while pos + run < lengths.len() && lengths[pos + run] == value {
-            run += 1;
-        }
-
-        if value == 0 {
-            emit_zero_level_run(tokens, pos, run, &delta);
-            previous = Some(0);
-            pos += run;
-            continue;
-        }
-
-        if previous == Some(value) && run >= 3 {
-            emit_repeat_level_run(tokens, run);
-            pos += run;
-            continue;
-        }
-
-        tokens.push(LevelToken::plain(delta(pos, value)));
-        previous = Some(value);
-        pos += 1;
-    }
 }
 
 /// What the level tokens cost, so two codings of a table can be compared.
@@ -4745,52 +4619,6 @@ fn level_tokens_bit_cost(tokens: &[LevelToken]) -> usize {
         .iter()
         .map(|token| usize::from(lengths[token.symbol]) + usize::from(token.extra_bits))
         .sum()
-}
-
-fn emit_repeat_level_run(tokens: &mut impl LevelTokens, mut run: usize) {
-    while run >= 11 {
-        let mut chunk = run.min(138);
-        if matches!(run - chunk, 1 | 2) {
-            chunk -= 3;
-        }
-        tokens.push(LevelToken::repeat_previous_long(chunk));
-        run -= chunk;
-    }
-    if run >= 3 {
-        tokens.push(LevelToken::repeat_previous_short(run));
-    }
-}
-
-fn emit_zero_level_run(
-    tokens: &mut impl LevelTokens,
-    start: usize,
-    mut run: usize,
-    delta: &dyn Fn(usize, u8) -> usize,
-) {
-    let mut pos = start;
-    while run != 0 {
-        if run >= 11 {
-            let mut chunk = run.min(138);
-            if matches!(run - chunk, 1 | 2) {
-                chunk -= 3;
-            }
-            tokens.push(LevelToken::zero_run_long(chunk));
-            run -= chunk;
-            pos += chunk;
-        } else if run >= 3 {
-            let chunk = run.min(10);
-            tokens.push(LevelToken::zero_run_short(chunk));
-            run -= chunk;
-            pos += chunk;
-        } else {
-            // A run too short for its own symbol is written out position by
-            // position, and each of those is a delta like any other.
-            for pos in pos..pos + run {
-                tokens.push(LevelToken::plain(delta(pos, 0)));
-            }
-            break;
-        }
-    }
 }
 
 /// Codes the level alphabet by how often each symbol is used, not by how many
@@ -4825,108 +4653,26 @@ fn level_code_lengths_for(frequencies: [usize; LEVEL_COUNT]) -> [u8; LEVEL_COUNT
     huffman::lengths_for_frequency_array(&frequencies, 15)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct HuffmanCode {
-    code: u16,
-    len: u8,
-}
-
 // Only encoder-generated tables reach this helper; archive tables use Huffman.
-fn canonical_codes(lengths: &[u8]) -> Vec<Option<HuffmanCode>> {
-    debug_assert!(lengths.iter().all(|&len| len <= 15));
-    let mut count = [0u16; 16];
-    for &len in lengths {
-        if len != 0 {
-            count[len as usize] += 1;
-        }
-    }
-    debug_assert!(validate_huffman_counts(&count).is_ok());
-
-    let mut next_code = [0u16; 16];
-    let mut code = 0u16;
-    for len in 1..=15 {
-        code = (code + count[len - 1]) << 1;
-        next_code[len] = code;
-    }
-
-    let mut codes = vec![None; lengths.len()];
-    for (symbol, &len) in lengths.iter().enumerate() {
-        if len == 0 {
-            continue;
-        }
-        let code = next_code[len as usize];
-        next_code[len as usize] += 1;
-        codes[symbol] = Some(HuffmanCode { code, len });
-    }
-    codes
+fn canonical_codes(lengths: &[u8]) -> Result<CodeTable> {
+    CodeTable::from_lengths(lengths, &Allowance::default(), validate_huffman_counts)
 }
 
-/// Bits written most significant first, gathered in a word and moved to the
-/// bytes a word at a time.
-#[derive(Default)]
-struct BitWriter {
-    bytes: Vec<u8>,
-    /// The bits not yet in `bytes`, in the low `pending` bits.
-    word: u64,
-    pending: u32,
-}
-
-impl BitWriter {
-    fn write_bits(&mut self, value: u32, count: u8) {
-        let count = u32::from(count);
-        debug_assert!(count <= 32);
-        if count == 0 {
-            return;
-        }
-        let value = u64::from(value) & ((1u64 << count) - 1);
-        if self.pending + count > 64 {
-            self.flush_bytes();
-        }
-        self.word = (self.word << count) | value;
-        self.pending += count;
-    }
-
-    /// Moves the whole bytes the word holds into `bytes`.
-    fn flush_bytes(&mut self) {
-        let whole = self.pending / 8;
-        if whole == 0 {
-            return;
-        }
-        let rest = self.pending % 8;
-        let out = (self.word >> rest) << (64 - 8 * whole);
-        self.bytes
-            .extend_from_slice(&out.to_be_bytes()[..whole as usize]);
-        self.word &= (1u64 << rest) - 1;
-        self.pending = rest;
-    }
-
-    fn write_encoded_u32(&mut self, value: u32) {
-        if value < 16 {
-            self.write_bits(0, 2);
-            self.write_bits(value, 4);
-        } else if value < 256 {
-            self.write_bits(1, 2);
-            self.write_bits(value, 8);
-        } else if value <= 0xffff {
-            self.write_bits(2, 2);
-            self.write_bits(value, 16);
-        } else {
-            self.write_bits(3, 2);
-            self.write_bits(value >> 16, 16);
-            self.write_bits(value & 0xffff, 16);
-        }
-    }
-
-    fn write_bit(&mut self, bit: bool) {
-        self.write_bits(u32::from(bit), 1);
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        self.flush_bytes();
-        if self.pending != 0 {
-            self.bytes.push((self.word << (8 - self.pending)) as u8);
-        }
-        self.bytes
+/// RarVM's variable-width number: a two-bit size, then 4, 8, 16 or 32 bits.
+fn write_encoded_u32(bits: &mut BitWriter, value: u32) {
+    if value < 16 {
+        bits.write_bits(0, 2);
+        bits.write_bits(value, 4);
+    } else if value < 256 {
+        bits.write_bits(1, 2);
+        bits.write_bits(value, 8);
+    } else if value <= 0xffff {
+        bits.write_bits(2, 2);
+        bits.write_bits(value, 16);
+    } else {
+        bits.write_bits(3, 2);
+        bits.write_bits(value >> 16, 16);
+        bits.write_bits(value & 0xffff, 16);
     }
 }
 

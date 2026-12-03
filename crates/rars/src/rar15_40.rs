@@ -54,8 +54,7 @@ use extract::{DecoderSession, DecryptingReader, PackedReader};
 pub(crate) use write::write_retained_volumes_to;
 #[cfg(feature = "write")]
 pub(crate) use write::{
-    seekable_output, stream_output, write_archive_with_retained_metadata, RetainedFileEntry,
-    RetainedMemberMetadata,
+    write_archive_with_retained_metadata, RetainedFileEntry, RetainedMemberMetadata,
 };
 #[cfg(feature = "write")]
 pub use write::{
@@ -86,6 +85,7 @@ const UNIX_OWNER_SUBTYPE: [u8; 2] = [0x01, 0x01];
 const LONG_BLOCK: u16 = 0x8000;
 const MHD_VOLUME: u16 = 0x0001;
 const MHD_COMMENT: u16 = 0x0002;
+const MHD_LOCK: u16 = 0x0004;
 const MHD_SOLID: u16 = 0x0008;
 const MHD_NEWNUMBERING: u16 = 0x0010;
 const MHD_PROTECT: u16 = 0x0040;
@@ -170,6 +170,10 @@ impl MainHeader {
 
     pub fn is_solid(&self) -> bool {
         self.flags & MHD_SOLID != 0
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.flags & MHD_LOCK != 0
     }
 
     pub fn uses_new_numbering(&self) -> bool {
@@ -690,6 +694,7 @@ impl FileHeader {
             | Error::Cancelled
             | Error::InvalidArgument(_)
             | Error::WriterFailure(_)
+            | Error::RepairFallbackFailed { .. }
             | Error::EntryNotFound
             | Error::DuplicateEntry
             | Error::InputSymlink
@@ -967,6 +972,37 @@ impl Archive {
             options,
             key_cache,
         )
+    }
+
+    pub(crate) fn parse_source(
+        signature: ArchiveSignature,
+        source: crate::parse_source::ParseSource<'_>,
+        options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
+    ) -> Result<Self> {
+        use crate::parse_source::ParseSource;
+        match source {
+            ParseSource::Borrowed(input) => {
+                options.check_cancelled()?;
+                Self::parse_shared(Arc::from(input.to_vec()), options, key_cache)
+            }
+            ParseSource::Owned(input) => Self::parse_owned_cached(input, options, key_cache),
+            ParseSource::Reader {
+                cursor,
+                len,
+                source,
+            } => Self::parse_seekable_cached(
+                cursor,
+                len as u64,
+                signature.offset,
+                source,
+                options,
+                key_cache,
+            ),
+            ParseSource::Path(path) => {
+                Self::parse_path_with_signature_cached(path, signature, options, key_cache)
+            }
+        }
     }
 
     fn parse_shared(
@@ -1586,6 +1622,14 @@ impl Archive {
     pub fn end_volume_number(&self) -> Option<u16> {
         self.blocks.iter().find_map(|block| match block {
             Block::End(end) => end.volume_number,
+            _ => None,
+        })
+    }
+
+    /// The end block's next-volume flag, if there is an end block.
+    pub(crate) fn end_has_next_volume(&self) -> Option<bool> {
+        self.blocks.iter().find_map(|block| match block {
+            Block::End(end) => Some(end.has_next_volume()),
             _ => None,
         })
     }

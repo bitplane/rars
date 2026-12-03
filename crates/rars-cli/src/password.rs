@@ -50,17 +50,6 @@ fn trim_password_line(mut bytes: Password) -> Password {
     bytes
 }
 
-pub(crate) fn read_archive_path_prompting(
-    path: &Path,
-    password: &mut Option<Password>,
-) -> CliResult<DetectedArchive> {
-    read_archive_path_prompting_with_options(
-        path,
-        password,
-        &crate::cli::ReadOptionsArgs::default(),
-    )
-}
-
 pub(crate) fn read_archive_path_prompting_with_options(
     path: &Path,
     password: &mut Option<Password>,
@@ -85,6 +74,36 @@ pub(crate) fn read_archive_path_prompting_with_options(
         }
         Err(error) => Err(read_archive_cli_error(path, error)),
     }
+}
+
+/// Reads an archive to write it again. Unlike the readers above, this sets no
+/// member error handler, so an archive cut short inside a member is refused
+/// rather than read up to the damage and written again without the rest.
+pub(crate) fn read_archive_to_rewrite(
+    path: &Path,
+    password: &mut Option<Password>,
+) -> CliResult<DetectedArchive> {
+    let read = |password: &Option<Password>| {
+        ArchiveReader::read_path_with_options(
+            path,
+            rars::ArchiveReadOptions::with_optional_password(password_bytes(password)),
+        )
+    };
+    let archive = match read(password) {
+        Ok(archive) => archive,
+        Err(error) if password.is_none() && error_needs_password(&error) => {
+            match prompt_password_if_tty()? {
+                Some(prompted) => {
+                    *password = Some(prompted);
+                    read(password).map_err(|err| read_archive_cli_error(path, err))?
+                }
+                None => return Err(read_archive_cli_error(path, error)),
+            }
+        }
+        Err(error) => return Err(read_archive_cli_error(path, error)),
+    };
+    ensure_password_for_extract(&archive, password)?;
+    Ok(archive)
 }
 
 pub(crate) fn parse_archives_prompting(
@@ -160,7 +179,7 @@ pub(crate) fn ensure_password_for_extract(
     ensure_password_for_archives_extract(std::slice::from_ref(archive), password)
 }
 
-fn prompt_password_if_tty() -> CliResult<Option<Password>> {
+pub(crate) fn prompt_password_if_tty() -> CliResult<Option<Password>> {
     if !should_prompt_password(std::io::stdin().is_terminal()) {
         return Ok(None);
     }
@@ -290,7 +309,9 @@ mod tests {
             .unwrap();
         fs::write(&path, builder.to_bytes().unwrap()).unwrap();
         let mut password = None;
-        let archive = read_archive_path_prompting(&path, &mut password).unwrap();
+        let archive =
+            read_archive_path_prompting_with_options(&path, &mut password, &Default::default())
+                .unwrap();
         ensure_password_for_extract(&archive, &mut password).unwrap();
         assert!(password.is_none());
         let parsed = parse_archives_prompting(
@@ -309,9 +330,10 @@ mod tests {
         .unwrap();
         assert_eq!(error.exit_code(), 1);
         password = Some(Zeroizing::new(b"secret".to_vec()));
-        let error = read_archive_path_prompting(&missing, &mut password)
-            .err()
-            .unwrap();
+        let error =
+            read_archive_path_prompting_with_options(&missing, &mut password, &Default::default())
+                .err()
+                .unwrap();
         assert_eq!(error.exit_code(), 1);
         assert_eq!(password_bytes(&password), Some(b"secret".as_slice()));
         let error = classify_rars_error(Error::InvalidHeader("broken"), |error| {

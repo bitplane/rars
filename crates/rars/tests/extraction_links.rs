@@ -6,7 +6,7 @@ use sinks::Capture;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ExtractedLink};
 use std::{
     cell::RefCell,
-    io::{self, Write},
+    io::{self, Read, Write},
     rc::Rc,
 };
 
@@ -1007,4 +1007,92 @@ fn a_failing_link_callback_is_a_member_error_on_every_walk() {
             }
         }
     }
+}
+
+/// Gives every RAR 5 member named `name` the redirection record `link`, keeping its data area.
+fn redirect(archive: &mut Archive, name: &[u8], link: &rars::rar50::FileRedirection) {
+    let Archive::Rar50Plus(rar5) = archive else {
+        unreachable!("a RAR 5 archive")
+    };
+    for block in &mut rar5.blocks {
+        if let rars::rar50::Block::File(file) = block {
+            if file.name == name {
+                file.redirection = Some(link.clone());
+            }
+        }
+    }
+}
+
+#[test]
+fn every_reader_returns_the_data_a_rar5_redirection_stores() {
+    let text = b"hello ".repeat(50);
+    let mut archive = fixture(ArchiveVersion::Rar50, true, false);
+    let Archive::Rar50Plus(rar5) = &archive else {
+        unreachable!()
+    };
+    let link = rar5
+        .files()
+        .find_map(|file| file.redirection.clone())
+        .unwrap();
+    redirect(&mut archive, b"before", &link);
+    let stored = Some(text.clone());
+
+    assert_eq!(archive.read_member_at(0, None).unwrap(), stored);
+    assert_eq!(archive.read_member(b"before", None).unwrap(), stored);
+    // The fixture's own link has no data area, so it still reads as nothing.
+    assert_eq!(
+        archive.read_members_at(&[0, 1, 2], None).unwrap(),
+        [stored.clone(), None, stored.clone()]
+    );
+    let iterated: Vec<_> = archive
+        .read_members_iter(&[0, 1, 2], ArchiveReadOptions::new())
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(iterated, [(0, text.clone()), (2, text.clone())]);
+    let mut opened = Vec::new();
+    archive
+        .open_member(0, ArchiveReadOptions::new())
+        .unwrap()
+        .read_to_end(&mut opened)
+        .unwrap();
+    assert_eq!(opened, text);
+    assert!(archive.open_member(1, ArchiveReadOptions::new()).is_err());
+
+    let filler: Vec<u8> = (0..20_000u32).map(|n| (n * 7 % 251) as u8).collect();
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .volume_size(Some(4096));
+    for (name, data) in [
+        (&b"before"[..], text.clone()),
+        (b"split", filler.clone()),
+        (b"after", text.clone()),
+    ] {
+        builder.add_bytes(name.to_vec(), data, None, None).unwrap();
+    }
+    let mut volumes: Vec<Archive> = builder
+        .build_volumes(None)
+        .unwrap()
+        .into_iter()
+        .map(|volume| ArchiveReader::read_owned(volume).unwrap())
+        .collect();
+    assert!(volumes.len() > 2);
+    for volume in &mut volumes {
+        redirect(volume, b"before", &link);
+        redirect(volume, b"split", &link);
+    }
+
+    assert_eq!(
+        rars::read_volume_member_at(&volumes, 0, None).unwrap(),
+        stored
+    );
+    assert_eq!(
+        rars::read_volume_member_at(&volumes, 1, None).unwrap(),
+        Some(filler.clone())
+    );
+    assert_eq!(
+        rars::read_volume_members_at(&volumes, &[0, 1, 2], None).unwrap(),
+        [stored.clone(), Some(filler), stored.clone()]
+    );
+    assert_eq!(volumes[0].read_member_at(0, None).unwrap(), stored);
 }

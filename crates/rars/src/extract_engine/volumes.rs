@@ -14,6 +14,11 @@ pub type OpenMember<'a> = dyn FnMut(usize, &ExtractedEntryMeta) -> Result<Box<dy
 /// [`VolumeSet`] when which is only known at run time. A build links only the walks its callers
 /// name.
 pub trait Volumes {
+    /// The volumes, when every one is open already.
+    fn opened(&self) -> Option<&[Archive]> {
+        None
+    }
+
     fn walk(
         self,
         read: ArchiveReadOptions<'_>,
@@ -25,6 +30,10 @@ pub trait Volumes {
 /// Every volume, in order from the first. Nothing more is waited for, so a salvaged set may end
 /// early.
 impl Volumes for &[Archive] {
+    fn opened(&self) -> Option<&[Archive]> {
+        Some(self)
+    }
+
     fn walk(
         self,
         read: ArchiveReadOptions<'_>,
@@ -60,6 +69,13 @@ pub enum VolumeSet<'a> {
 }
 
 impl Volumes for VolumeSet<'_> {
+    fn opened(&self) -> Option<&[Archive]> {
+        match self {
+            Self::Opened(volumes) => Some(volumes),
+            Self::Arriving(_) => None,
+        }
+    }
+
     fn walk(
         self,
         read: ArchiveReadOptions<'_>,
@@ -165,4 +181,75 @@ fn walk_selected(
         Some(&mut selector),
         crate::volume_extract::VolumeInput::ArrivingUpTo(last + 1),
     )
+}
+
+/// A stretch of an opened volume set that is extracted in one call.
+pub(crate) enum Segment {
+    /// The members lying wholly inside one volume, as an archive of their own.
+    Whole(Box<Archive>),
+    /// The member starting at `file` in `volume` and continuing into later ones.
+    Split { volume: usize, file: usize },
+}
+
+/// A non-solid set cut where members cross volumes, so the members between can decode side by
+/// side as a single archive's do. None leaves the set to one walk: one solid, salvaged, or
+/// limited in total output, which per-call budgets would reset, one whose split members don't
+/// line up, which the walk reports, and one with no volume holding two whole members.
+pub(crate) fn segments(volumes: &[Archive], read: &ArchiveReadOptions<'_>) -> Option<Vec<Segment>> {
+    if read.salvage
+        || read.max_total_output_bytes.is_some()
+        || volumes.len() < 2
+        || volumes.iter().any(Archive::is_solid)
+        || crate::check_volume_set(volumes).is_err()
+    {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut continuing = false;
+    let mut worthwhile = false;
+    for (index, volume) in volumes.iter().enumerate() {
+        let files: Vec<_> = volume.member_refs().collect();
+        let last = files.len().checked_sub(1)?;
+        let mut whole = 0;
+        for (file, member) in files.iter().enumerate() {
+            if member.is_split_before() != (continuing && file == 0)
+                || (member.is_split_after() && file != last)
+            {
+                return None;
+            }
+            whole += usize::from(!member.is_split_before() && !member.is_split_after());
+        }
+        if whole > 0 {
+            segments.push(Segment::Whole(Box::new(without_split_members(volume))));
+        }
+        worthwhile |= whole > 1;
+        let ends_split = files[last].is_split_after();
+        if ends_split && !(continuing && last == 0) {
+            segments.push(Segment::Split {
+                volume: index,
+                file: last,
+            });
+        }
+        continuing = ends_split;
+    }
+    (!continuing && worthwhile).then_some(segments)
+}
+
+fn without_split_members(volume: &Archive) -> Archive {
+    let split = |before: bool, after: bool| before || after;
+    let mut volume = volume.clone();
+    match &mut volume {
+        Archive::Rar13(archive) => archive
+            .entries
+            .retain(|entry| !split(entry.is_split_before(), entry.is_split_after())),
+        Archive::Rar15To40(archive) => archive.blocks.retain(|block| {
+            !matches!(block, crate::rar15_40::Block::File(file)
+                if split(file.is_split_before(), file.is_split_after()))
+        }),
+        Archive::Rar50Plus(archive) => archive.blocks.retain(|block| {
+            !matches!(block, crate::rar50::Block::File(file)
+                if split(file.is_split_before(), file.is_split_after()))
+        }),
+    }
+    volume
 }

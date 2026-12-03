@@ -54,6 +54,19 @@ impl MemberCoding {
     }
 }
 
+/// How far back a writer's window has to reach to cover the members it holds
+/// when the caller names no dictionary. A solid run is one stream, so its
+/// window reaches back across every member; an independent member only looks
+/// inside itself. A member of unknown length counts as `u64::MAX`.
+pub(crate) fn dictionary_reach(sizes: impl IntoIterator<Item = u64>, solid: bool) -> u64 {
+    let sizes = sizes.into_iter();
+    if solid {
+        sizes.fold(0, u64::saturating_add)
+    } else {
+        sizes.max().unwrap_or(0)
+    }
+}
+
 /// What kind of archive is being built. Capability answers depend on this as
 /// well as on the format: RAR 5 will write a file comment into a stored archive
 /// but not a compressed one, for instance.

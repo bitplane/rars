@@ -213,6 +213,15 @@ impl<T> Buffer<T> {
         debug_assert!(self.values.len() < self.values.capacity());
         self.values.push(value);
     }
+    /// Like [`Self::push_admitted`], for a slice.
+    #[cfg(any(test, feature = "write"))]
+    pub(crate) fn extend_admitted(&mut self, values: &[T])
+    where
+        T: Copy,
+    {
+        debug_assert!(values.len() <= self.values.capacity() - self.values.len());
+        self.values.extend_from_slice(values);
+    }
     pub(crate) fn try_push(&mut self, value: T) -> Result<()> {
         self.push(value)
     }
@@ -423,33 +432,6 @@ impl Buffer<u8> {
             };
             self.extend_from_slice(&chunk[..len])?;
         }
-    }
-    #[cfg(feature = "write")]
-    pub(crate) fn write_msb_bits(
-        &mut self,
-        bit_pos: &mut usize,
-        value: u64,
-        count: usize,
-    ) -> std::result::Result<(), crate::codec::Error> {
-        let used = *bit_pos % 8;
-        let additional = (used + count).div_ceil(8) - usize::from(used != 0);
-        if additional > self.values.capacity() - self.values.len() {
-            Allowance::grow(&mut self.values, &mut self.charge, additional)?;
-        }
-        super::fast::write_msb_bits(&mut self.values, bit_pos, value, count);
-        Ok(())
-    }
-    #[cfg(feature = "write")]
-    pub(crate) fn write_msb_bits_admitted(
-        &mut self,
-        bit_pos: &mut usize,
-        value: u64,
-        count: usize,
-    ) {
-        let used = *bit_pos % 8;
-        let additional = (used + count).div_ceil(8) - usize::from(used != 0);
-        debug_assert!(additional <= self.values.capacity() - self.values.len());
-        super::fast::write_msb_bits(&mut self.values, bit_pos, value, count);
     }
 }
 fn allocation_size<T>(capacity: usize) -> Result<u64> {

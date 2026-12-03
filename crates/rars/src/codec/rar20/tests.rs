@@ -367,7 +367,7 @@ fn copy_match_zero_fills_an_offset_that_reaches_past_the_stream() {
 #[test]
 fn split_matches_preserve_zero_fill_and_copy_decisions_in_checkpoints() {
     for base in [0, super::MAX_HISTORY] {
-        for offset in [0, 1, 2, 3] {
+        for offset in [super::UNSET_OLD_OFFSET, 1, 2, 3] {
             // Once history has been trimmed, real encoded distances cannot
             // reach before the stream. Exercise normal copies at that base.
             if base != 0 && offset == 3 {
@@ -379,7 +379,7 @@ fn split_matches_preserve_zero_fill_and_copy_decisions_in_checkpoints() {
             let end = base + 12;
             let mut whole = initial.clone();
             whole.copy_match(10, offset, end).unwrap();
-            let expected = if offset == 3 {
+            let expected = if offset >= 3 {
                 b"AB\0\0\0\0\0\0\0\0\0\0".as_slice()
             } else if offset == 2 {
                 b"ABABABABABAB".as_slice()
@@ -427,12 +427,12 @@ fn encoded_zero_fill_match_survives_member_boundaries() {
         bits.write_bits(u32::from(len), 4);
     }
     for token in tokens {
-        let code = codes[token.symbol].unwrap();
+        let code = codes.get(token.symbol).unwrap();
         bits.write_bits(u32::from(code.code), code.len);
         bits.write_bits(u32::from(token.extra_value), token.extra_bits);
     }
     for symbol in [b'A' as usize, b'B' as usize, 277] {
-        let code = main[symbol].unwrap();
+        let code = main.get(symbol).unwrap();
         bits.write_bits(u32::from(code.code), code.len);
     }
     bits.write_bits(0, 1); // The only offset code.
@@ -545,13 +545,11 @@ fn unset_old_offset_match_uses_the_first_dictionary_byte() {
 
     decoder.decode_until(2, &mut std::io::empty()).unwrap();
     assert_eq!(&*decoder.output, b"\0\0");
-    assert_eq!(decoder.last_offset, 0);
+    assert_eq!(decoder.last_offset, super::UNSET_OLD_OFFSET);
 }
 
 #[test]
-fn unset_old_offset_match_after_output_repeats_the_last_byte() {
-    // WinRAR 2.90 and RAR 3.93 write zeroes here and RAR 7 five zeroes; this
-    // pins what rars does until #954 settles it.
+fn unset_old_offset_match_after_output_zero_fills_three_bytes_longer() {
     let mut main_lengths = [0u8; super::MAIN_COUNT];
     main_lengths[b'a' as usize] = 1;
     main_lengths[257] = 1;
@@ -563,9 +561,12 @@ fn unset_old_offset_match_after_output_repeats_the_last_byte() {
     decoder.in_block = true;
     decoder.bits.append(&[0b0100_0000]).unwrap(); // 'a', old offset 0, length slot 0.
 
-    decoder.decode_until(3, &mut std::io::empty()).unwrap();
-    assert_eq!(&*decoder.output, b"aaa");
-    assert_eq!((decoder.last_offset, decoder.last_length), (0, 2));
+    decoder.decode_until(6, &mut std::io::empty()).unwrap();
+    assert_eq!(&*decoder.output, b"a\0\0\0\0\0");
+    assert_eq!(
+        (decoder.last_offset, decoder.last_length),
+        (super::UNSET_OLD_OFFSET, 5)
+    );
 }
 
 #[test]
@@ -1112,7 +1113,7 @@ fn kept_audio_tables_survive_an_lz_block_between_them() {
         let main_codes = super::canonical_codes(&lz_lengths[..super::MAIN_COUNT]).unwrap();
         let symbols = text.iter().map(|&byte| usize::from(byte));
         for symbol in symbols.chain([269]) {
-            let code = main_codes[symbol].unwrap();
+            let code = main_codes.get(symbol).unwrap();
             bits.write_bits(u32::from(code.code), code.len);
         }
         let keep = keep_last_audio_tables;
@@ -1164,12 +1165,12 @@ fn write_audio_samples(bits: &mut BitWriter, lengths: &[u8], samples: usize, end
         .collect();
     for _ in 0..samples {
         for channel in &codes {
-            let code = channel[..256].iter().flatten().next().unwrap();
+            let code = channel.iter().take(256).flatten().next().unwrap();
             bits.write_bits(u32::from(code.code), code.len);
         }
     }
     if end {
-        let code = codes[0][256].unwrap();
+        let code = codes[0].get(256).unwrap();
         bits.write_bits(u32::from(code.code), code.len);
     }
 }
@@ -1211,16 +1212,16 @@ fn write_fresh_lz_zero_block(bits: &mut BitWriter, count: usize, end: bool) {
         bits.write_bits(len as u32, 4);
     }
     for token in level_tokens {
-        let code = level_codes[token.symbol].unwrap();
+        let code = level_codes.get(token.symbol).unwrap();
         bits.write_bits(code.code as u32, code.len);
         bits.write_bits(token.extra_value as u32, token.extra_bits);
     }
-    let zero = main_codes[0].unwrap();
+    let zero = main_codes.get(0).unwrap();
     for _ in 0..count {
         bits.write_bits(zero.code as u32, zero.len);
     }
     if end {
-        let end_code = main_codes[269].unwrap();
+        let end_code = main_codes.get(269).unwrap();
         bits.write_bits(end_code.code as u32, end_code.len);
     }
 }

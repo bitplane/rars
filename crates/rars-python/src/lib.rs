@@ -910,7 +910,7 @@ impl ReadProgress {
             state.see(&member.meta, chosen(index));
         }
         state.volume = first.is_volume().then_some(0);
-        state.total_known = state.listed || alone || volume_end(first) == VolumeEnd::Last;
+        state.total_known = state.listed || alone || first.has_next_volume() == Some(false);
         self.report(state, false);
     }
 
@@ -936,7 +936,7 @@ impl ReadProgress {
             state.see(&member.meta, chosen(index));
         }
         state.volume = state.volume.map(|volume| volume + 1);
-        state.total_known = state.listed || volume_end(volume) == VolumeEnd::Last;
+        state.total_known = state.listed || volume.has_next_volume() == Some(false);
         self.report(state, false);
     }
 
@@ -3589,28 +3589,6 @@ fn check_python_cancellation(cancellation: Option<&CancellationToken>) -> PyResu
     Ok(())
 }
 
-/// Reads a whole file, polling for cancellation between chunks.
-fn read_path_to_end(path: &Path, cancellation: Option<&CancellationToken>) -> PyResult<Vec<u8>> {
-    use std::io::Read;
-    check_python_cancellation(cancellation)?;
-    let mut file = fs::File::open(path).map_err(map_io_error)?;
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; READ_CHUNK];
-    loop {
-        check_python_cancellation(cancellation)?;
-        let count = match file.read(&mut buffer) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result.map_err(map_io_error)?,
-        };
-        if count == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&buffer[..count]);
-    }
-    check_python_cancellation(cancellation)?;
-    Ok(bytes)
-}
-
 #[pyclass(frozen, module = "rars")]
 struct PasswordCheck {
     #[pyo3(get)]
@@ -3799,7 +3777,7 @@ fn repair(
     check_python_cancellation(cancellation)?;
     py.detach(|| {
         let read_options = python_read_options(options, password.as_deref());
-        let (data, report) = repair_core(source, read_options, output.as_deref(), cancellation)?;
+        let (data, report) = repair_core(source, read_options, output.as_deref())?;
         Ok(RepairResult {
             data,
             report: report.into(),
@@ -3809,89 +3787,35 @@ fn repair(
 
 /// Opens the source as `RarFile` does, so a path or seekable file object is
 /// read on demand. With `output`, the repair goes straight to the file and
-/// `None` comes back, a source that will not parse included. Only that
-/// damaged-header fallback without `output` reads the source whole, as it
-/// returns the repaired archive whole. A parsing cancellation must not start
-/// the fallback.
+/// `None` comes back.
 fn repair_core(
     source: ArchiveInput,
     options: rars_rs::ArchiveReadOptions<'_>,
     output: Option<&Path>,
-    cancellation: Option<&CancellationToken>,
 ) -> PyResult<(Option<Vec<u8>>, rars_rs::RecoveryRepairReport)> {
-    let opened = match &source {
-        ArchiveInput::Bytes(bytes) => rars_rs::ArchiveReader::read_with_options(bytes, options),
-        ArchiveInput::Path(path) => rars_rs::ArchiveReader::read_path_with_options(path, options),
-        ArchiveInput::Reader(PyFileReader(file)) => {
-            let reader = PyFileReader(Python::attach(|py| file.clone_ref(py)));
-            rars_rs::ArchiveReader::read_reader_with_options(reader, options)
+    use rars_rs::ArchiveReader;
+    match (source, output) {
+        (ArchiveInput::Bytes(bytes), Some(output)) => {
+            ArchiveReader::repair_to_path_with_options(&bytes, output, options).map(|r| (None, r))
         }
-    };
-    let repaired = match opened {
-        Ok(archive) => {
-            return match output {
-                Some(path) => archive
-                    .repair_recovery_to_path_with_options(path, options)
-                    .map(|report| (None, report)),
-                None => archive
-                    .repair_recovery_with_options(options)
-                    .map(|repaired| (Some(repaired.data), repaired.report)),
-            }
-            .map_err(map_error);
+        (ArchiveInput::Path(path), Some(output)) => {
+            ArchiveReader::repair_path_to_path_with_options(path, output, options)
+                .map(|report| (None, report))
         }
-        Err(error) if error.kind() == rars_rs::ErrorKind::Cancelled => {
-            return Err(map_error(error))
+        (ArchiveInput::Reader(reader), Some(output)) => {
+            ArchiveReader::repair_reader_to_path_with_options(reader, output, options)
+                .map(|report| (None, report))
         }
-        Err(_) if output.is_some() => {
-            let output = output.expect("checked above");
-            let report = match source {
-                ArchiveInput::Bytes(bytes) => {
-                    rars_rs::rar50::repair_inline_recovery_to_path_with_options(
-                        io::Cursor::new(bytes),
-                        output,
-                        options,
-                    )
-                }
-                ArchiveInput::Path(path) => {
-                    rars_rs::rar50::repair_inline_recovery_to_path_with_options(
-                        fs::File::open(path).map_err(map_io_error)?,
-                        output,
-                        options,
-                    )
-                }
-                ArchiveInput::Reader(PyFileReader(file)) => {
-                    rars_rs::rar50::repair_inline_recovery_to_path_with_options(
-                        PyFileReader(file),
-                        output,
-                        options,
-                    )
-                }
-            };
-            return report.map(|report| (None, report)).map_err(map_error);
+        (ArchiveInput::Bytes(bytes), None) => ArchiveReader::repair_with_options(&bytes, options)
+            .map(|repaired| (Some(repaired.data), repaired.report)),
+        (ArchiveInput::Path(path), None) => ArchiveReader::repair_path_with_options(path, options)
+            .map(|repaired| (Some(repaired.data), repaired.report)),
+        (ArchiveInput::Reader(reader), None) => {
+            ArchiveReader::repair_reader_with_options(reader, options)
+                .map(|repaired| (Some(repaired.data), repaired.report))
         }
-        Err(_) => {
-            let bytes = match source {
-                ArchiveInput::Bytes(bytes) => bytes,
-                ArchiveInput::Path(path) => read_path_to_end(&path, cancellation)?,
-                ArchiveInput::Reader(PyFileReader(file)) => Python::attach(|py| {
-                    let file = file.bind(py);
-                    file.call_method1("seek", (0,))?;
-                    py_read_to_end(file, cancellation.map(|token| &token.inner))
-                })?,
-            };
-            rars_rs::rar50::repair_inline_recovery_bytes_with_options(&bytes, options)
-                .map_err(map_error)?
-        }
-    };
-    match output {
-        Some(path) => {
-            repaired
-                .write_to_path(path, cancellation.map(|token| &token.inner))
-                .map_err(map_error)?;
-            Ok((None, repaired.report))
-        }
-        None => Ok((Some(repaired.data), repaired.report)),
     }
+    .map_err(map_error)
 }
 
 #[pymodule]
@@ -4752,14 +4676,6 @@ fn starts_set(archive: &rars_rs::Archive) -> bool {
     archive.is_first_volume() != Some(false)
 }
 
-#[derive(PartialEq)]
-enum VolumeEnd {
-    Last,
-    More,
-    /// No end record says; the set ends where its volumes run out.
-    Unknown,
-}
-
 /// Volumes marked with no end run until the caller's run out, so only a marked set can report one missing.
 /// A `partial` set, salvaged, may end early.
 fn volumes_to_last<'a>(
@@ -4767,52 +4683,28 @@ fn volumes_to_last<'a>(
     volumes: &'a mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
     partial: bool,
 ) -> impl Iterator<Item = rars_rs::Result<rars_rs::Archive>> + 'a {
-    let mut end = volume_end(first);
+    let mut next = first.has_next_volume();
     let mut order = rars_rs::volume_order::VolumeOrder::after(first);
     let mut index = 0;
     std::iter::from_fn(move || {
-        if end == VolumeEnd::Last {
+        if next == Some(false) {
             return None;
         }
         index += 1;
         let volume = match volumes.next() {
             Some(volume) => volume,
-            None if end == VolumeEnd::More && !partial => Err(rars_rs::Error::MissingVolume),
+            None if next == Some(true) && !partial => Err(rars_rs::Error::MissingVolume),
             None => return None,
         };
         let volume = volume.and_then(|volume| order.next(&volume).map(|()| volume));
-        end = volume.as_ref().map_or(VolumeEnd::Last, volume_end);
+        next = volume
+            .as_ref()
+            .map_or(Some(false), rars_rs::Archive::has_next_volume);
         Some(volume.map_err(|error| rars_rs::Error::InVolume {
             index,
             source: Box::new(error),
         }))
     })
-}
-
-fn volume_end(archive: &rars_rs::Archive) -> VolumeEnd {
-    if !archive.is_volume() {
-        return VolumeEnd::Last;
-    }
-    let next = match archive {
-        rars_rs::Archive::Rar15To40(archive) => {
-            archive.blocks.iter().find_map(|block| match block {
-                rars_rs::rar15_40::Block::End(end) => Some(end.has_next_volume()),
-                _ => None,
-            })
-        }
-        rars_rs::Archive::Rar50Plus(archive) => {
-            archive.blocks.iter().find_map(|block| match block {
-                rars_rs::rar50::Block::End(end) => Some(end.has_next_volume()),
-                _ => None,
-            })
-        }
-        _ => None,
-    };
-    match next {
-        Some(true) => VolumeEnd::More,
-        Some(false) => VolumeEnd::Last,
-        None => VolumeEnd::Unknown,
-    }
 }
 
 /// Reads only headers, so a listing never waits on or decrypts member data.
@@ -4828,58 +4720,46 @@ fn list_later_volumes(
         index,
         source: Box::new(error),
     };
-    let broken = rars_rs::Error::InvalidHeader(
-        "volume does not continue the member split from the volume before it",
-    );
-    let mut infos = listing.infos.clone();
-    let mut places = listing.places.clone();
-    let mut pending = infos.last().is_some_and(|info| info.is_split_after);
-    let mut pulled = 0;
+    let mut fold = rars_rs::VolumeMembers::new();
+    fold.push(first)?;
     for volume in volumes_to_last(first, volumes, partial) {
-        pulled += 1;
-        let index = pulled;
-        let volume = volume?;
-        for (index_in_volume, member) in volume.members().enumerate() {
-            let split_after = member.meta.is_split_after;
-            if member.meta.is_split_before {
-                let (Some(info), Some(place)) = (infos.last_mut(), places.last_mut()) else {
-                    return Err(in_volume(index, broken));
-                };
-                if !pending
-                    || index_in_volume != 0
-                    || *info.orig_filename_bytes != *member.meta.name
-                {
-                    return Err(in_volume(index, broken));
-                }
-                info.compress_size += member.meta.packed_size;
-                if !split_after {
-                    // Only the last part records the whole member's size and CRC.
-                    let last = info_from_member_named(member, String::new());
-                    info.file_size = last.file_size;
-                    info.crc = last.crc;
-                    place.last_volume = Some(index);
-                }
-            } else {
-                if pending {
-                    return Err(in_volume(index, broken));
-                }
+        let index = fold.volumes();
+        fold.push(&volume?)
+            .map_err(|error| in_volume(index, error))?;
+    }
+    if fold.is_pending() {
+        return Err(in_volume(fold.volumes(), rars_rs::Error::MissingVolume));
+    }
+    let mut infos = Vec::with_capacity(fold.members().len());
+    let mut places = Vec::with_capacity(fold.members().len());
+    for (member_index, (member, place)) in fold.members().iter().zip(fold.places()).enumerate() {
+        let split = place.last_volume != Some(place.first_volume);
+        let info = match listing.infos.get(member_index) {
+            Some(listed) if split => RarInfo {
+                compress_size: member.meta.packed_size,
+                file_size: member.meta.unpacked_size,
+                crc: member.crc32(),
+                ..listed.clone()
+            },
+            Some(listed) => listed.clone(),
+            None => {
                 let filename =
                     String::from_utf8_lossy(&member.decoded_name(encoding)?).into_owned();
-                let mut info = info_from_member_named(member, filename);
-                info.member_index = infos.len();
-                info.archive_identity = Some(identity.clone());
-                info.volume = index;
-                infos.push(info);
-                places.push(Place {
-                    index_in_volume,
-                    last_volume: (!split_after).then_some(index),
-                });
+                RarInfo {
+                    member_index,
+                    archive_identity: Some(identity.clone()),
+                    volume: place.first_volume,
+                    // As its first part's header says.
+                    is_split_after: split,
+                    ..info_from_member_named(member.clone(), filename)
+                }
             }
-            pending = split_after;
-        }
-    }
-    if pending {
-        return Err(in_volume(pulled + 1, rars_rs::Error::MissingVolume));
+        };
+        infos.push(info);
+        places.push(Place {
+            index_in_volume: place.index_in_volume,
+            last_volume: place.last_volume,
+        });
     }
     Ok(SetListing {
         infos,
@@ -4968,10 +4848,6 @@ fn archive_base_name(path: &Path) -> PyResult<Vec<u8>> {
     rars_rs::filename::native_bytes(file_name)
         .map(<[u8]>::to_vec)
         .map_err(map_error)
-}
-
-fn map_io_error(error: io::Error) -> PyErr {
-    PyOSError::new_err(error.to_string())
 }
 
 /// Only the file being opened can be "not a RAR"; a non-RAR later volume is a broken set.
@@ -5096,7 +4972,29 @@ fn typed_error(error: rars_rs::Error, message: String) -> PyErr {
         },
         ErrorKind::InvalidArgument | ErrorKind::DuplicateEntry => PyValueError::new_err(message),
         ErrorKind::EntryNotFound => PyKeyError::new_err(message),
-        ErrorKind::ResourceLimit => LimitExceeded::new_err(message),
+        ErrorKind::ResourceLimit => {
+            let detail = error.limit_detail();
+            Python::attach(|py| {
+                let error = LimitExceeded::new_err(message);
+                let error = with_attribute(
+                    py,
+                    error,
+                    "limit_kind",
+                    detail.map(|detail| detail.kind.code()),
+                );
+                let error = with_attribute(py, error, "limit", detail.map(|detail| detail.limit));
+                let error =
+                    with_attribute(py, error, "required", detail.map(|detail| detail.required));
+                let error =
+                    with_attribute(py, error, "used", detail.and_then(|detail| detail.used));
+                with_attribute(
+                    py,
+                    error,
+                    "dictionary_size",
+                    detail.and_then(|detail| detail.dictionary_size),
+                )
+            })
+        }
         ErrorKind::Cancelled => Cancelled::new_err(message),
         ErrorKind::WriterFailure => pyo3::exceptions::PyRuntimeError::new_err(message),
         _ => BadRarFile::new_err(message),
@@ -5505,7 +5403,7 @@ mod tests {
         let options = rars_rs::ArchiveReadOptions::default().with_cancellation(&token.inner);
         Python::initialize();
         let source = ArchiveInput::Bytes(b"not an archive".to_vec());
-        let error = repair_core(source, options, None, Some(&token)).unwrap_err();
+        let error = repair_core(source, options, None).unwrap_err();
         Python::attach(|py| assert!(error.is_instance_of::<Cancelled>(py)));
     }
 

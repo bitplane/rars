@@ -438,25 +438,12 @@ pub(super) enum Opened {
 /// What a volume holds between its last member's data and its end block,
 /// such as a recovery record or quick open information.
 fn trailing(archive: &Archive) -> u64 {
-    let (data_end, end) = match archive {
-        Archive::Rar50Plus(archive) => (
-            archive.files().last().map(|file| file.block.data_range.end),
-            archive.blocks.iter().find_map(|block| match block {
-                rars::rar50::Block::End(end) => Some(end.block.offset),
-                _ => None,
-            }),
-        ),
-        Archive::Rar15To40(archive) => (
-            archive.files().last().map(|file| file.packed_range.end),
-            archive.blocks.iter().find_map(|block| match block {
-                rars::rar15_40::Block::End(end) => Some(end.block.offset),
-                _ => None,
-            }),
-        ),
-        _ => (None, None),
-    };
-    match (data_end, end) {
-        (Some(data_end), Some(end)) => end.saturating_sub(data_end) as u64,
+    let data_end = archive
+        .member_refs()
+        .last()
+        .map(|member| member.packed_range().end);
+    match (data_end, archive.end_block_offset()) {
+        (Some(data_end), Some(end)) => end.saturating_sub(data_end),
         _ => 0,
     }
 }

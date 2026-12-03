@@ -800,7 +800,7 @@ fn codec_helpers_reject_out_of_contract_reads_and_history() {
 
 #[test]
 fn canonical_assignment_matches_pinned_codes_and_generated_alphabets() {
-    let pinned = canonical_codes(&[1, 2, 3, 3, 0]);
+    let pinned = canonical_codes(&[1, 2, 3, 3, 0]).unwrap();
     assert_eq!(
         pinned
             .iter()
@@ -832,7 +832,7 @@ fn canonical_assignment_matches_pinned_codes_and_generated_alphabets() {
         ] {
             let lengths = crate::codec::huffman::lengths_for_frequencies(&frequencies, 15);
             assert!(lengths.iter().all(|&length| length <= 15));
-            let codes = canonical_codes(&lengths);
+            let codes = canonical_codes(&lengths).unwrap();
             let table = Huffman::from_lengths(&lengths).unwrap();
             for (symbol, code) in codes.iter().enumerate() {
                 assert_eq!(code.is_some(), frequencies[symbol] != 0);
@@ -855,7 +855,7 @@ fn canonical_assignment_matches_pinned_codes_and_generated_alphabets() {
 fn huffman_decoding_returns_the_index_from_its_constructor_alphabet() {
     for size in [20, MAIN_COUNT, OFFSET_COUNT, LOW_OFFSET_COUNT, LENGTH_COUNT] {
         let lengths = crate::codec::huffman::complete_lengths_for_frequencies(&vec![1; size], 15);
-        let codes = canonical_codes(&lengths);
+        let codes = canonical_codes(&lengths).unwrap();
         let table = Huffman::from_lengths(&lengths).unwrap();
 
         for (expected, code) in codes.iter().enumerate() {
@@ -877,14 +877,14 @@ fn table_description(level_lengths: &[u8; 20], tokens: &[LevelToken]) -> Vec<u8>
 }
 
 fn write_table_description(bits: &mut BitWriter, level_lengths: &[u8; 20], tokens: &[LevelToken]) {
-    let codes = canonical_codes(level_lengths);
+    let codes = canonical_codes(level_lengths).unwrap();
     bits.write_bit(false);
     bits.write_bit(false);
     for &length in level_lengths {
         bits.write_bits(u32::from(length), 4);
     }
     for token in tokens {
-        let code = codes[token.symbol].unwrap();
+        let code = codes.get(token.symbol).unwrap();
         bits.write_bits(u32::from(code.code), code.len);
         bits.write_bits(u32::from(token.extra_value), token.extra_bits);
     }
@@ -1196,9 +1196,9 @@ fn literal_levels() -> [u8; TABLE_COUNT] {
 }
 
 fn write_literals_without_end_marker(bits: &mut BitWriter, literals: &[u8]) {
-    let codes = canonical_codes(&literal_levels()[..MAIN_COUNT]);
+    let codes = canonical_codes(&literal_levels()[..MAIN_COUNT]).unwrap();
     for &literal in literals {
-        let code = codes[usize::from(literal)].unwrap();
+        let code = codes.get(usize::from(literal)).unwrap();
         bits.write_bits(u32::from(code.code), code.len);
     }
 }
@@ -1401,7 +1401,7 @@ fn an_unassigned_code_inside_a_literal_run_is_invalid() {
     // Literal 255 has no code, which leaves the all-ones nine-bit code free.
     let mut levels = every_literal_levels();
     levels[255] = 0;
-    let codes = canonical_codes(&levels[..MAIN_COUNT]);
+    let codes = canonical_codes(&levels[..MAIN_COUNT]).unwrap();
     let tokens = encode_table_level_tokens(&levels);
     let literals: Vec<u8> = spread_literals(4096)
         .into_iter()
@@ -1411,7 +1411,7 @@ fn an_unassigned_code_inside_a_literal_run_is_invalid() {
         let mut bits = BitWriter::default();
         write_table_description(&mut bits, &level_code_lengths(&tokens), &tokens);
         for &literal in &literals[..before] {
-            let code = codes[usize::from(literal)].unwrap();
+            let code = codes.get(usize::from(literal)).unwrap();
             bits.write_bits(u32::from(code.code), code.len);
         }
         bits.write_bits(0xffff, 16);
@@ -1466,9 +1466,9 @@ enum LzSymbol<'a> {
 }
 
 fn write_lz_symbols(bits: &mut BitWriter, symbols: &[LzSymbol<'_>]) {
-    let codes = canonical_codes(&every_literal_levels()[..MAIN_COUNT]);
+    let codes = canonical_codes(&every_literal_levels()[..MAIN_COUNT]).unwrap();
     let write = |bits: &mut BitWriter, symbol: usize| {
-        let code = codes[symbol].unwrap();
+        let code = codes.get(symbol).unwrap();
         bits.write_bits(u32::from(code.code), code.len);
     };
     for symbol in symbols {
@@ -1481,7 +1481,7 @@ fn write_lz_symbols(bits: &mut BitWriter, symbols: &[LzSymbol<'_>]) {
             LzSymbol::Filter(record) => {
                 write(bits, 257);
                 for &byte in *record {
-                    bits.write_bits(byte.into(), 8);
+                    bits.write_bits(byte, 8);
                 }
             }
             LzSymbol::EndOfFileKeepTables => {
@@ -2614,13 +2614,13 @@ fn an_undefined_repeat_distance_zero_fills_like_reference_readers() {
     repeat_lengths[2] = 1;
     decoder.lengths = Huffman::from_lengths(&repeat_lengths).unwrap();
 
-    let main_codes = canonical_codes(&main_lengths);
-    let repeat_codes = canonical_codes(&repeat_lengths);
+    let main_codes = canonical_codes(&main_lengths).unwrap();
+    let repeat_codes = canonical_codes(&repeat_lengths).unwrap();
     let mut bits = BitWriter::default();
     for code in [
-        main_codes[b'Z' as usize].unwrap(),
-        main_codes[259].unwrap(),
-        repeat_codes[2].unwrap(),
+        main_codes.get(b'Z' as usize).unwrap(),
+        main_codes.get(259).unwrap(),
+        repeat_codes.get(2).unwrap(),
     ] {
         bits.write_bits(u32::from(code.code), code.len);
     }
@@ -2640,10 +2640,10 @@ fn an_undefined_last_match_repeat_is_a_noop_like_reference_readers() {
     main_lengths[b'Y' as usize] = 2;
     decoder.main = Huffman::from_lengths(&main_lengths).unwrap();
 
-    let main_codes = canonical_codes(&main_lengths);
+    let main_codes = canonical_codes(&main_lengths).unwrap();
     let mut bits = BitWriter::default();
     for symbol in [b'X' as usize, 258, b'Y' as usize] {
-        let code = main_codes[symbol].unwrap();
+        let code = main_codes.get(symbol).unwrap();
         bits.write_bits(u32::from(code.code), code.len);
     }
     decoder.bits = BitReader::from_bytes(&bits.finish());
@@ -4008,8 +4008,8 @@ fn empty_solid_member_can_use_the_previous_members_huffman_tables() {
     assert_ne!(first_packed[keep_tables_bit / 8] & mask, 0);
     first_packed[keep_tables_bit / 8] &= !mask;
 
-    let codes = canonical_codes(&encoder.levels[..MAIN_COUNT]);
-    let end = codes[256].unwrap();
+    let codes = canonical_codes(&encoder.levels[..MAIN_COUNT]).unwrap();
+    let end = codes.get(256).unwrap();
     let mut bits = BitWriter::default();
     bits.write_bits(u32::from(end.code), end.len);
     bits.write_bit(false); // new file
@@ -4783,9 +4783,9 @@ fn vm_global_data_size_is_capped_before_reading_or_allocation() {
         .unwrap();
 
     let mut data = BitWriter::default();
-    data.write_encoded_u32(1);
-    data.write_encoded_u32(0);
-    data.write_encoded_u32(u32::MAX);
+    super::write_encoded_u32(&mut data, 1);
+    super::write_encoded_u32(&mut data, 0);
+    super::write_encoded_u32(&mut data, u32::MAX);
 
     assert_eq!(
         decoder.parse_vm_code(0x80 | 0x08, data.finish()),
@@ -4797,9 +4797,9 @@ fn vm_global_data_size_is_capped_before_reading_or_allocation() {
 fn vm_code_size_is_capped_before_allocation() {
     let mut decoder = Unpack29::new();
     let mut data = BitWriter::default();
-    data.write_encoded_u32(0);
-    data.write_encoded_u32(1);
-    data.write_encoded_u32(super::MAX_VM_CODE_SIZE as u32);
+    super::write_encoded_u32(&mut data, 0);
+    super::write_encoded_u32(&mut data, 1);
+    super::write_encoded_u32(&mut data, super::MAX_VM_CODE_SIZE as u32);
 
     assert_eq!(
         decoder.parse_vm_code(0x80, data.finish()),
@@ -4810,9 +4810,9 @@ fn vm_code_size_is_capped_before_allocation() {
 /// A record declaring E8 as program `index`, new when it is the next one.
 fn new_e8_program_record(index: usize) -> Vec<u8> {
     let mut record = BitWriter::default();
-    record.write_encoded_u32(index as u32 + 1);
-    record.write_encoded_u32(1);
-    record.write_encoded_u32(super::RAR3_E8_FILTER_BYTECODE.len() as u32);
+    super::write_encoded_u32(&mut record, index as u32 + 1);
+    super::write_encoded_u32(&mut record, 1);
+    super::write_encoded_u32(&mut record, super::RAR3_E8_FILTER_BYTECODE.len() as u32);
     for &byte in super::RAR3_E8_FILTER_BYTECODE {
         record.write_bits(u32::from(byte), 8);
     }
@@ -4861,7 +4861,7 @@ fn vm_program_and_filter_counts_are_capped() {
         .unwrap();
     let reused_program = || {
         let mut record = BitWriter::default();
-        record.write_encoded_u32(0);
+        super::write_encoded_u32(&mut record, 0);
         record.finish()
     };
     decoder.parse_vm_code(0, reused_program()).unwrap();

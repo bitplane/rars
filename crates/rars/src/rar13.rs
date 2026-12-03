@@ -9,8 +9,7 @@ pub(crate) mod write;
 pub use crate::volume_sink::{CollectedVolumes, ReadableVolumeOutput, VolumeOutput, VolumeSink};
 #[cfg(feature = "write")]
 pub(crate) use write::{
-    seekable_output, stream_output, write_archive_with_sources, write_volumes_with_source_to,
-    BorrowedFileEntry,
+    write_archive_with_sources, write_volumes_with_source_to, BorrowedFileEntry,
 };
 #[cfg(feature = "write")]
 pub use write::{
@@ -43,6 +42,7 @@ const MAIN_HEAD_SIZE: u16 = 7;
 const FILE_HEAD_BASE_SIZE: usize = 21;
 const MHD_VOLUME: u8 = 0x01;
 const MHD_COMMENT: u8 = 0x02;
+const MHD_LOCK: u8 = 0x04;
 const MHD_SOLID: u8 = 0x08;
 const MHD_PACK_COMMENT: u8 = 0x10;
 const MHD_AV: u8 = 0x20;
@@ -143,6 +143,10 @@ impl MainHeader {
 
     pub fn is_solid(&self) -> bool {
         self.flags & MHD_SOLID != 0
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.flags & MHD_LOCK != 0
     }
 
     pub fn has_authenticity_verification(&self) -> bool {
@@ -665,6 +669,26 @@ impl Archive {
             ArchiveSource::file(path),
             options,
         )
+    }
+
+    pub(crate) fn parse_source(
+        signature: ArchiveSignature,
+        source: crate::parse_source::ParseSource<'_>,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> Result<Self> {
+        use crate::parse_source::ParseSource;
+        match source {
+            ParseSource::Borrowed(input) => Self::parse_with_options(input, options),
+            ParseSource::Owned(input) => Self::parse_owned_with_options(input, options),
+            ParseSource::Reader {
+                cursor,
+                len,
+                source,
+            } => Self::parse_seekable(cursor, len as u64, signature.offset, source, options),
+            ParseSource::Path(path) => {
+                Self::parse_path_with_signature_and_options(path, signature, options)
+            }
+        }
     }
 
     fn parse_shared(input: Arc<[u8]>, options: crate::ArchiveReadOptions<'_>) -> Result<Self> {

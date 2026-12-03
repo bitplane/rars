@@ -1,5 +1,6 @@
 //! RAR13 member encoding and bit emission.
 use super::*;
+use crate::codec::bit_writer::BitWriter;
 use parse::Plan;
 use std::ops::ControlFlow;
 
@@ -288,7 +289,7 @@ impl Unpack15Encoder {
 
     pub fn with_options(options: EncodeOptions) -> Self {
         let mut encoder = Self {
-            bits: BitWriter::new(),
+            bits: BitWriter::default(),
             options,
             ch_set: [0; 256],
             ch_set_c: [0; 256],
@@ -326,12 +327,13 @@ impl Unpack15Encoder {
         if input.is_empty() {
             return Vec::new();
         }
-        self.bits = BitWriter::new();
+        self.bits = BitWriter::default();
         let mut pos = 0usize;
+        let mut payloads = Vec::with_capacity(8);
         while pos < input.len() {
             let mut flags = 0u8;
             let mut flag_bits = 0usize;
-            let mut payloads = Vec::new();
+            payloads.clear();
             let mut plan_nhfb = self.nhfb;
             let mut plan_nlzb = self.nlzb;
             let mut plan_num_huf = self.num_huf;
@@ -355,7 +357,7 @@ impl Unpack15Encoder {
             }
 
             self.emit_flags_byte(flags);
-            self.emit_payloads(payloads);
+            self.emit_payloads(&payloads);
             if group_enters_stmode {
                 if self.options.stmode_literal_runs {
                     self.emit_stmode_literal_run(input, None, &mut pos, input.len(), false);
@@ -462,7 +464,7 @@ impl Unpack15Encoder {
     }
 
     fn start_member(&mut self) -> MemberState {
-        self.bits = BitWriter::new();
+        self.bits = BitWriter::default();
         // Everything the decoder drops at a member boundary has to be dropped
         // here too. The adaptive tables carry across a solid run, but the
         // short-LZ literal run does not: `Unpack15::init_member` clears it for
@@ -530,6 +532,10 @@ impl Unpack15Encoder {
             member.stmode_open = false;
             self.emit_stmode_exit();
         }
+        // Each flags group is planned on a copy of the adaptive state, then
+        // coded for real once its flags byte is known.
+        let mut plan_encoder = Self::with_options(self.options);
+        let mut payloads = Vec::with_capacity(9);
         while if last {
             pos < input.len() || straddle.is_some()
         } else {
@@ -537,15 +543,15 @@ impl Unpack15Encoder {
         } {
             let mut flags = 0u8;
             let mut flag_bits = 0usize;
-            let mut payloads = Vec::new();
-            let mut plan_encoder = self.clone_for_planning();
+            payloads.clear();
+            plan_encoder.plan_from(self);
             let mut group_enters_stmode = false;
 
             if let Some(carried) = straddle.take() {
                 write_planned_flag_bits(&mut flags, 0, carried.rest);
                 flag_bits = carried.rest.len();
                 payloads.push(carried.token);
-                plan_encoder.emit_payloads(vec![carried.token]);
+                plan_encoder.emit_payloads(&[carried.token]);
             }
 
             while flag_bits < 8 && pos < input.len() {
@@ -579,7 +585,7 @@ impl Unpack15Encoder {
                         write_planned_flag_bits(&mut flags, flag_bits, flag);
                         flag_bits += flag.len();
                         pos = next_pos;
-                        plan_encoder.emit_payloads(vec![token.into()]);
+                        plan_encoder.emit_payloads(&[token.into()]);
                         payloads.push(token.into());
                         plan.consume();
                         continue;
@@ -622,7 +628,7 @@ impl Unpack15Encoder {
             }
 
             self.emit_flags_byte(flags);
-            self.emit_payloads(payloads);
+            self.emit_payloads(&payloads);
             if group_enters_stmode {
                 if self.options.stmode_literal_runs
                     && !self.emit_stmode_literal_run(
@@ -653,34 +659,44 @@ impl Unpack15Encoder {
         Ok(())
     }
 
+    #[cfg(test)]
     fn clone_for_planning(&self) -> Self {
-        Self {
-            bits: BitWriter::new(),
-            options: self.options,
-            ch_set: self.ch_set,
-            ch_set_c: self.ch_set_c,
-            ch_set_b: self.ch_set_b,
-            n_to_pl: self.n_to_pl,
-            n_to_pl_b: self.n_to_pl_b,
-            n_to_pl_c: self.n_to_pl_c,
-            ch_set_a: self.ch_set_a,
-            avr_plc: self.avr_plc,
-            avr_plc_b: self.avr_plc_b,
-            avr_ln1: self.avr_ln1,
-            avr_ln2: self.avr_ln2,
-            avr_ln3: self.avr_ln3,
-            max_dist3: self.max_dist3,
-            nhfb: self.nhfb,
-            nlzb: self.nlzb,
-            num_huf: self.num_huf,
-            old_dist: self.old_dist,
-            old_dist_ptr: self.old_dist_ptr,
-            last_dist: self.last_dist,
-            last_length: self.last_length,
-            l_count: self.l_count,
+        let mut planned = Self::with_options(self.options);
+        planned.plan_from(self);
+        planned
+    }
+
+    /// Takes `source`'s adaptive state, keeping the allocation of its own
+    /// bits, which planning writes and nobody reads.
+    fn plan_from(&mut self, source: &Self) {
+        self.bits.clear();
+        *self = Self {
+            bits: std::mem::take(&mut self.bits),
+            options: source.options,
+            ch_set: source.ch_set,
+            ch_set_c: source.ch_set_c,
+            ch_set_b: source.ch_set_b,
+            n_to_pl: source.n_to_pl,
+            n_to_pl_b: source.n_to_pl_b,
+            n_to_pl_c: source.n_to_pl_c,
+            ch_set_a: source.ch_set_a,
+            avr_plc: source.avr_plc,
+            avr_plc_b: source.avr_plc_b,
+            avr_ln1: source.avr_ln1,
+            avr_ln2: source.avr_ln2,
+            avr_ln3: source.avr_ln3,
+            max_dist3: source.max_dist3,
+            nhfb: source.nhfb,
+            nlzb: source.nlzb,
+            num_huf: source.num_huf,
+            old_dist: source.old_dist,
+            old_dist_ptr: source.old_dist_ptr,
+            last_dist: source.last_dist,
+            last_length: source.last_length,
+            l_count: source.l_count,
             #[cfg(test)]
-            stmode_literal_count: self.stmode_literal_count,
-        }
+            stmode_literal_count: source.stmode_literal_count,
+        };
     }
 
     fn lz_plan_state(&self) -> LzPlanState {
@@ -706,6 +722,7 @@ impl Unpack15Encoder {
         let candidates = find_lz_tokens(input, pos, buckets, state, self.options);
         candidates
             .into_iter()
+            .flatten()
             .filter_map(|token| self.token_bit_cost(token, state).map(|cost| (token, cost)))
             .min_by(|(left, left_cost), (right, right_cost)| {
                 let left_score = left_cost * 256 / left.length() as usize;
@@ -764,8 +781,8 @@ impl Unpack15Encoder {
         }
     }
 
-    fn emit_payloads(&mut self, payloads: Vec<EncodedToken>) {
-        for payload in payloads {
+    fn emit_payloads(&mut self, payloads: &[EncodedToken]) {
+        for &payload in payloads {
             match payload {
                 EncodedToken::Literal(byte) => self.emit_literal(byte),
                 EncodedToken::ShortLz(short_lz) => {
@@ -1393,6 +1410,7 @@ fn l_count_break_bit_cost(l_count: u32) -> usize {
     usize::from(l_count == 2)
 }
 
+/// The first of [`find_lz_tokens`], looking no further than it.
 fn find_lz_token(
     input: &[u8],
     pos: usize,
@@ -1400,37 +1418,57 @@ fn find_lz_token(
     state: LzPlanState,
     options: EncodeOptions,
 ) -> Option<MatchToken> {
-    find_lz_tokens(input, pos, buckets, state, options)
-        .into_iter()
-        .next()
+    find_repeat_last_lz(input, pos, state.last_dist, state.last_length)
+        .map(MatchToken::RepeatLast)
+        .or_else(|| find_old_lz_token(input, pos, state, options))
+        .or_else(|| find_short_lz(input, pos).map(MatchToken::ShortLz))
+        .or_else(|| find_long_lz_token(input, pos, buckets, state, options))
 }
 
+/// Each kind of token that codes the bytes at `pos`, cheapest kind first.
 fn find_lz_tokens(
     input: &[u8],
     pos: usize,
     buckets: &mut Rar13MatchFinder,
     state: LzPlanState,
     options: EncodeOptions,
-) -> Vec<MatchToken> {
-    let mut tokens = Vec::with_capacity(4);
-    if let Some(repeat) = find_repeat_last_lz(input, pos, state.last_dist, state.last_length) {
-        tokens.push(MatchToken::RepeatLast(repeat));
+) -> [Option<MatchToken>; 4] {
+    [
+        find_repeat_last_lz(input, pos, state.last_dist, state.last_length)
+            .map(MatchToken::RepeatLast),
+        find_old_lz_token(input, pos, state, options),
+        find_short_lz(input, pos).map(MatchToken::ShortLz),
+        find_long_lz_token(input, pos, buckets, state, options),
+    ]
+}
+
+fn find_old_lz_token(
+    input: &[u8],
+    pos: usize,
+    state: LzPlanState,
+    options: EncodeOptions,
+) -> Option<MatchToken> {
+    if !options.old_distance_tokens {
+        return None;
     }
-    if options.old_distance_tokens {
-        if let Some(old_lz) = find_old_dist_lz(
-            input,
-            pos,
-            state.old_dist,
-            state.old_dist_ptr,
-            state.max_dist3,
-        ) {
-            tokens.push(MatchToken::OldDist(old_lz));
-        }
-    }
-    if let Some(short_lz) = find_short_lz(input, pos) {
-        tokens.push(MatchToken::ShortLz(short_lz));
-    }
-    if let Some(long_lz) = find_long_lz_with_buckets(
+    find_old_dist_lz(
+        input,
+        pos,
+        state.old_dist,
+        state.old_dist_ptr,
+        state.max_dist3,
+    )
+    .map(MatchToken::OldDist)
+}
+
+fn find_long_lz_token(
+    input: &[u8],
+    pos: usize,
+    buckets: &mut Rar13MatchFinder,
+    state: LzPlanState,
+    options: EncodeOptions,
+) -> Option<MatchToken> {
+    find_long_lz_with_buckets(
         input,
         pos,
         options.max_long_match_distance,
@@ -1438,10 +1476,7 @@ fn find_lz_tokens(
         MAX_LONG_MATCH_CANDIDATES,
     )
     .filter(|long_lz| long_lz_length_code_for_distance(*long_lz, state.max_dist3).is_some())
-    {
-        tokens.push(MatchToken::LongLz(long_lz));
-    }
-    tokens
+    .map(MatchToken::LongLz)
 }
 
 fn should_lazy_emit_literal(
@@ -1780,42 +1815,6 @@ fn encode_decode_num_prefix(
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
-
-#[derive(Default)]
-struct BitWriter {
-    output: Vec<u8>,
-    bit_pos: usize,
-}
-
-impl BitWriter {
-    fn new() -> Self {
-        Self {
-            output: Vec::new(),
-            bit_pos: 0,
-        }
-    }
-
-    fn write_bits(&mut self, value: u32, count: usize) {
-        super::super::fast::write_msb_bits(
-            &mut self.output,
-            &mut self.bit_pos,
-            u64::from(value),
-            count,
-        );
-    }
-
-    /// Hands over the whole bytes written so far, keeping a part-filled one.
-    fn take_whole_bytes(&mut self) -> Vec<u8> {
-        let whole = self.bit_pos / 8;
-        let rest = self.output.split_off(whole);
-        self.bit_pos -= whole * 8;
-        std::mem::replace(&mut self.output, rest)
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.output
-    }
-}
 
 #[cfg(test)]
 #[path = "solid_regressions.rs"]

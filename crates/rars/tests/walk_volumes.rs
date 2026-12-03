@@ -4,7 +4,10 @@
 mod data;
 #[path = "support/scratch.rs"]
 mod scratch;
-use data::noise;
+#[path = "support/sinks.rs"]
+mod sinks;
+use data::{half_noise, noise};
+use sinks::SyncCapture;
 
 use rars::extract_engine::{
     extract_selected_volumes, extract_volumes, walk_selected_volumes, walk_volumes, Arriving,
@@ -60,20 +63,6 @@ fn parse(volumes: Vec<Vec<u8>>) -> Vec<Archive> {
         .collect()
 }
 
-struct Collect(Arc<Mutex<Members>>, usize);
-
-impl Write for Collect {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut members = self.0.lock().unwrap();
-        members.get_mut(&self.1).unwrap().1.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn walk(set: VolumeSet<'_>, select: Option<&VolumeSelection<'_>>) -> Members {
     try_walk(set, ArchiveReadOptions::new(), select).unwrap()
 }
@@ -83,19 +72,26 @@ fn try_walk(
     read: ArchiveReadOptions<'_>,
     select: Option<&VolumeSelection<'_>>,
 ) -> rars::Result<Members> {
-    let members = Arc::new(Mutex::new(Members::new()));
+    // Keyed by the index the walk numbers each member with.
+    let members = Mutex::new(BTreeMap::new());
     let mut open = |index, meta: &rars::ExtractedEntryMeta| {
+        let data = Arc::new(Mutex::new(Vec::new()));
         members
             .lock()
             .unwrap()
-            .insert(index, (meta.name.clone(), Vec::new()));
-        Ok(Box::new(Collect(Arc::clone(&members), index)) as Box<dyn Write>)
+            .insert(index, (meta.name.clone(), Arc::clone(&data)));
+        Ok(Box::new(SyncCapture(data)) as Box<dyn Write>)
     };
     match select {
         Some(select) => walk_selected_volumes(set, read, select, &mut open, &mut |_, _| Ok(())),
         None => walk_volumes(set, read, &mut open, &mut |_, _| Ok(())),
     }?;
-    Ok(Arc::try_unwrap(members).unwrap().into_inner().unwrap())
+    Ok(members
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|(index, (name, data))| (index, (name, std::mem::take(&mut *data.lock().unwrap()))))
+        .collect())
 }
 
 fn numbered(expected: &[Vec<u8>]) -> Members {
@@ -397,4 +393,165 @@ fn a_selection_leaves_unchosen_whole_members_of_a_non_solid_set_undecoded() {
             .kind(),
         ErrorKind::ChecksumMismatch
     );
+}
+
+/// Many small members around a few split over volumes, so most lie whole in a volume.
+fn mixed_set(version: ArchiveVersion, store: bool) -> Vec<Vec<u8>> {
+    let members: Vec<(Vec<u8>, Vec<u8>)> = (0..60u32)
+        .map(|index| {
+            let len = if index % 20 == 7 {
+                12_000
+            } else {
+                300 + 40 * index as usize
+            };
+            let data = half_noise(len, index + 1, b"members decode side by side ");
+            (format!("d{}/m{index:02}", index / 25).into_bytes(), data)
+        })
+        .collect();
+    if version.family() == rars::ArchiveFamily::Rar50Plus {
+        let mut builder = Builder::new(version).store(store).volume_size(Some(8192));
+        for (name, data) in members {
+            builder.add_bytes(name, data, None, None).unwrap();
+        }
+        return builder.build_volumes(None).unwrap();
+    }
+    use rars::rar15_40::{
+        write_volumes_to, CollectedVolumes, EntrySource, MemberCoding, StreamingEntry,
+        WriterOptions,
+    };
+    let entries: Vec<StreamingEntry> = members
+        .into_iter()
+        .map(|(name, data)| {
+            StreamingEntry::new(name, EntrySource::from_bytes(data))
+                .with_file_attr(0o100644)
+                .with_host_os(3)
+        })
+        .collect();
+    let mut sink = CollectedVolumes::new();
+    write_volumes_to(
+        &entries,
+        WriterOptions::new(version, rars::FeatureSet::default()),
+        if store {
+            MemberCoding::Stored
+        } else {
+            MemberCoding::Compressed
+        },
+        8192,
+        &mut sink,
+        &rars::WriterResources::default(),
+        None,
+    )
+    .unwrap();
+    sink.take()
+}
+
+type Written = Vec<(std::path::PathBuf, Vec<u8>)>;
+
+/// Extracts `set` into a fresh directory: what it published, in order, or the error and the
+/// files it left.
+fn extract_dir(
+    family: rars::ArchiveFamily,
+    set: VolumeSet<'_>,
+    read: ArchiveReadOptions<'_>,
+) -> Result<Written, (ErrorKind, Vec<String>)> {
+    let root = scratch::case("walk-volumes-segments");
+    let outputs = Mutex::new(DirExtraction::new(&root, family, None, dir_mode()));
+    let result = extract_volumes(set, read, &outputs);
+    let left = |root: &std::path::Path| {
+        let mut files = Vec::new();
+        for dir in std::fs::read_dir(root).unwrap() {
+            let dir = dir.unwrap().path();
+            for file in std::fs::read_dir(&dir).into_iter().flatten() {
+                let file = file.unwrap().path();
+                files.push(file.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+        files.sort();
+        files
+    };
+    let dir = outputs
+        .into_inner()
+        .unwrap()
+        .finish(result)
+        .map_err(|error| (error.kind(), left(&root)))?;
+    Ok(dir
+        .paths
+        .iter()
+        .map(|path| {
+            let name = path.strip_prefix(&*root).unwrap().to_path_buf();
+            let data = if path.is_dir() {
+                Vec::new()
+            } else {
+                std::fs::read(path).unwrap()
+            };
+            (name, data)
+        })
+        .collect())
+}
+
+fn walked(
+    volumes: &[Archive],
+    read: ArchiveReadOptions<'_>,
+) -> Result<Written, (ErrorKind, Vec<String>)> {
+    let mut later = volumes[1..].iter().cloned().map(Ok);
+    let arriving = VolumeSet::Arriving(Arriving {
+        first: &volumes[0],
+        later: &mut later,
+    });
+    extract_dir(volumes[0].family(), arriving, read)
+}
+
+#[test]
+fn an_opened_set_writes_what_one_walk_does_at_any_thread_count() {
+    for version in [
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let volumes = parse(mixed_set(version, false));
+        assert!(volumes.len() > 4, "{version:?}");
+        let split = volumes
+            .iter()
+            .filter(|volume| volume.members().any(|member| member.meta.is_split_after))
+            .count();
+        assert!(
+            split > 1,
+            "{version:?}: {split} volumes end in a split member"
+        );
+        let expected = walked(&volumes, ArchiveReadOptions::new().with_threads(1)).unwrap();
+        assert!(expected.len() >= 60, "{version:?}");
+        for threads in [1, 2, 8] {
+            let read = ArchiveReadOptions::new().with_threads(threads);
+            assert_eq!(
+                extract_dir(version.family(), VolumeSet::Opened(&volumes), read),
+                Ok(expected.clone()),
+                "{version:?} threads={threads}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_opened_set_fails_where_one_walk_does_at_any_thread_count() {
+    let mut bytes = mixed_set(ArchiveVersion::Rar50, true);
+    // A whole member in a later volume, with members after it in the set.
+    let damaged = half_noise(300 + 40 * 30, 31, b"members decode side by side ");
+    corrupt_in_a_later_volume(&mut bytes, &damaged);
+    let volumes = parse(bytes);
+    let expected = walked(&volumes, ArchiveReadOptions::new().with_threads(1));
+    let (kind, left) = expected.clone().unwrap_err();
+    assert_eq!(kind, ErrorKind::ChecksumMismatch);
+    assert!(left.len() > 20, "{left:?}");
+    for threads in [1, 2, 8] {
+        let read = ArchiveReadOptions::new().with_threads(threads);
+        assert_eq!(
+            extract_dir(
+                rars::ArchiveFamily::Rar50Plus,
+                VolumeSet::Opened(&volumes),
+                read
+            ),
+            expected,
+            "threads={threads}"
+        );
+    }
 }

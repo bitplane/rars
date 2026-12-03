@@ -1,7 +1,9 @@
 //! RAR20 member encoding and bit emission.
 use super::super::workspace::{Allowance, Buffer};
-use super::super::{huffman, match_finder};
+use super::super::{huffman, lz_slots, match_finder};
 use super::*;
+use crate::codec::bit_writer::BitWriter;
+use crate::codec::huffman::CodeTable;
 use std::io::Read;
 use std::ops::ControlFlow;
 
@@ -590,7 +592,7 @@ impl BlockCoder {
                     continue;
                 }
                 let (bits, coder) = code_audio_block(block, channels, self.audio, more)?;
-                if bits.bytes.len() < best.bytes.len() {
+                if bits.byte_len() < best.byte_len() {
                     best = bits;
                     audio = Some(coder);
                 }
@@ -686,11 +688,11 @@ fn code_lz_block(
                 &repeat_table,
                 more,
             )?;
-            if repeated.bytes.len() < next.bytes.len() {
+            if repeated.byte_len() < next.byte_len() {
                 next = repeated;
             }
         }
-        if next.bytes.len() >= best.bytes.len() {
+        if next.byte_len() >= best.byte_len() {
             break;
         }
         best_table = next_table;
@@ -813,7 +815,7 @@ fn write_lz_block(
             bits.write_bits(len as u32, 4);
         }
         for token in level_tokens {
-            let code = level_codes[token.symbol].ok_or(Error::InvalidData(
+            let code = level_codes.get(token.symbol).ok_or(Error::InvalidData(
                 "RAR 2.0 encoder missing level Huffman code",
             ))?;
             bits.write_bits(code.code as u32, code.len);
@@ -827,13 +829,13 @@ fn write_lz_block(
     for token in tokens {
         match *token {
             EncodeToken::Literal(byte) => {
-                let code = main_codes[byte as usize].ok_or(Error::InvalidData(
+                let code = main_codes.get(byte as usize).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing literal Huffman code",
                 ))?;
                 bits.write_bits(code.code as u32, code.len);
             }
             EncodeToken::RepeatLast => {
-                let code = main_codes[256].ok_or(Error::InvalidData(
+                let code = main_codes.get(256).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing repeat-last Huffman code",
                 ))?;
                 bits.write_bits(code.code as u32, code.len);
@@ -843,13 +845,15 @@ fn write_lz_block(
                 length,
                 offset,
             } => {
-                let code = main_codes[257 + usize::from(index)].ok_or(Error::InvalidData(
-                    "RAR 2.0 encoder missing old-offset Huffman code",
-                ))?;
+                let code = main_codes
+                    .get(257 + usize::from(index))
+                    .ok_or(Error::InvalidData(
+                        "RAR 2.0 encoder missing old-offset Huffman code",
+                    ))?;
                 bits.write_bits(code.code as u32, code.len);
                 let (slot, extra) =
                     old_length_slot_for_match(usize::from(length), offset as usize)?;
-                let length_code = length_codes[slot].ok_or(Error::InvalidData(
+                let length_code = length_codes.get(slot).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing old-offset length Huffman code",
                 ))?;
                 bits.write_bits(length_code.code as u32, length_code.len);
@@ -859,7 +863,7 @@ fn write_lz_block(
             }
             EncodeToken::ShortOffset { offset } => {
                 let (slot, extra) = short_slot_for_match(offset as usize)?;
-                let code = main_codes[261 + slot].ok_or(Error::InvalidData(
+                let code = main_codes.get(261 + slot).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing short-offset Huffman code",
                 ))?;
                 bits.write_bits(code.code as u32, code.len);
@@ -869,7 +873,7 @@ fn write_lz_block(
                 let (length, offset) = (usize::from(length), offset as usize);
                 let encoded_length = length - match_length_adjustment(offset);
                 let (slot, extra) = length_slot_for_match(encoded_length)?;
-                let code = main_codes[270 + slot].ok_or(Error::InvalidData(
+                let code = main_codes.get(270 + slot).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing match Huffman code",
                 ))?;
                 bits.write_bits(code.code as u32, code.len);
@@ -877,7 +881,7 @@ fn write_lz_block(
                     bits.write_bits(extra as u32, LENGTH_BITS[slot]);
                 }
                 let (offset_slot, offset_extra) = offset_slot_for_match(offset)?;
-                let offset = offset_codes[offset_slot].ok_or(Error::InvalidData(
+                let offset = offset_codes.get(offset_slot).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing offset Huffman code",
                 ))?;
                 bits.write_bits(offset.code as u32, offset.len);
@@ -888,7 +892,7 @@ fn write_lz_block(
         }
     }
     if more {
-        let code = main_codes[269].ok_or(Error::InvalidData(
+        let code = main_codes.get(269).ok_or(Error::InvalidData(
             "RAR 2.0 encoder missing new-tables Huffman code",
         ))?;
         bits.write_bits(code.code as u32, code.len);
@@ -1996,7 +2000,7 @@ fn priced_reach(
 fn offset_slot_index(offset: usize) -> usize {
     offset_slot_for_match(offset)
         .map(|(slot, _)| slot)
-        .unwrap_or(OFFSET_BITS.len() - 1)
+        .unwrap_or(OFFSET_COUNT - 1)
 }
 
 fn best_old_offset_match(
@@ -2144,9 +2148,7 @@ fn length_slot_for_match(length: usize) -> Result<(usize, usize)> {
     if length > MAX_ENCODER_MATCH_LENGTH {
         return Err(Error::InvalidData("RAR 2.0 match length is too long"));
     }
-    let adjusted = length - 3;
-    let slot = LENGTH_BASES.partition_point(|&base| base <= adjusted) - 1;
-    Ok((slot, adjusted - LENGTH_BASES[slot]))
+    Ok(lz_slots::length_slot(length - 3))
 }
 
 fn old_length_slot_for_match(length: usize, offset: usize) -> Result<(usize, usize)> {
@@ -2166,8 +2168,7 @@ fn old_length_slot_for_match(length: usize, offset: usize) -> Result<(usize, usi
             "RAR 2.0 old-offset match length is too long",
         ));
     }
-    let slot = LENGTH_BASES.partition_point(|&base| base <= adjusted) - 1;
-    Ok((slot, adjusted - LENGTH_BASES[slot]))
+    Ok(lz_slots::length_slot(adjusted))
 }
 
 fn offset_slot_for_match(offset: usize) -> Result<(usize, usize)> {
@@ -2177,9 +2178,7 @@ fn offset_slot_for_match(offset: usize) -> Result<(usize, usize)> {
     if offset > MAX_ENCODER_MATCH_OFFSET {
         return Err(Error::InvalidData("RAR 2.0 match offset is too large"));
     }
-    let adjusted = offset - 1;
-    let slot = OFFSET_BASES.partition_point(|&base| base <= adjusted) - 1;
-    Ok((slot, adjusted - OFFSET_BASES[slot]))
+    Ok(lz_slots::offset_slot(offset - 1))
 }
 
 fn short_slot_for_match(offset: usize) -> Result<(usize, usize)> {
@@ -2188,14 +2187,11 @@ fn short_slot_for_match(offset: usize) -> Result<(usize, usize)> {
             "RAR 2.0 short match offset is out of range",
         ));
     }
-    let adjusted = offset - 1;
-    let slot = short_slot_index(offset);
-    Ok((slot, adjusted - SHORT_BASES[slot]))
+    Ok(lz_slots::short_slot(offset - 1))
 }
 
 fn short_slot_index(offset: usize) -> usize {
-    let adjusted = offset - 1;
-    SHORT_BASES.partition_point(|&base| base <= adjusted) - 1
+    lz_slots::short_slot(offset - 1).0
 }
 
 fn fixed_code_len(symbol_count: usize) -> u8 {
@@ -2393,7 +2389,7 @@ fn code_audio_block(
         bits.write_bits(len as u32, 4);
     }
     for token in level_tokens {
-        let code = level_codes[token.symbol].ok_or(Error::InvalidData(
+        let code = level_codes.get(token.symbol).ok_or(Error::InvalidData(
             "RAR 2.0 encoder missing audio-level Huffman code",
         ))?;
         bits.write_bits(code.code as u32, code.len);
@@ -2406,15 +2402,19 @@ fn code_audio_block(
         .map(|channel| canonical_codes(&levels[channel * AUDIO_COUNT..(channel + 1) * AUDIO_COUNT]))
         .collect::<Result<Vec<_>>>()?;
     for (index, &delta) in deltas.iter().enumerate() {
-        let code = audio_codes[channel_of(index)][delta as usize].ok_or(Error::InvalidData(
-            "RAR 2.0 encoder missing audio Huffman code",
-        ))?;
+        let code = audio_codes[channel_of(index)]
+            .get(delta as usize)
+            .ok_or(Error::InvalidData(
+                "RAR 2.0 encoder missing audio Huffman code",
+            ))?;
         bits.write_bits(code.code as u32, code.len);
     }
     if more {
-        let code = audio_codes[coder.channel][256].ok_or(Error::InvalidData(
-            "RAR 2.0 encoder missing audio new-tables Huffman code",
-        ))?;
+        let code = audio_codes[coder.channel]
+            .get(256)
+            .ok_or(Error::InvalidData(
+                "RAR 2.0 encoder missing audio new-tables Huffman code",
+            ))?;
         bits.write_bits(code.code as u32, code.len);
     }
     Ok((bits, coder))
@@ -2505,100 +2505,11 @@ fn audio_encode(input: &[u8], channels: usize, coder: &mut AudioCoder) -> Vec<u8
     deltas
 }
 
-#[derive(Debug, Clone, Copy)]
-struct HuffmanCode {
-    code: u16,
-    len: u8,
-}
-
-fn canonical_codes(lengths: &[u8]) -> Result<Vec<Option<HuffmanCode>>> {
-    let mut count = [0u16; 16];
-    for &len in lengths {
-        if len > 15 {
-            return Err(Error::InvalidData("RAR 2.0 Huffman length is too large"));
-        }
-        if len != 0 {
-            count[len as usize] += 1;
-        }
+fn canonical_codes(lengths: &[u8]) -> Result<CodeTable> {
+    if lengths.iter().any(|&len| len > 15) {
+        return Err(Error::InvalidData("RAR 2.0 Huffman length is too large"));
     }
-    validate_huffman_counts(&count)?;
-
-    let mut next_code = [0u16; 16];
-    let mut code = 0u16;
-    for len in 1..=15 {
-        code = (code + count[len - 1]) << 1;
-        next_code[len] = code;
-    }
-
-    let mut codes = vec![None; lengths.len()];
-    for (symbol, &len) in lengths.iter().enumerate() {
-        if len == 0 {
-            continue;
-        }
-        let code = next_code[len as usize];
-        next_code[len as usize] += 1;
-        codes[symbol] = Some(HuffmanCode { code, len });
-    }
-    Ok(codes)
-}
-
-#[derive(Default)]
-struct BitWriter {
-    bytes: Vec<u8>,
-    bit_pos: usize,
-}
-
-impl BitWriter {
-    fn write_bits(&mut self, value: u32, count: u8) {
-        super::super::fast::write_msb_bits(
-            &mut self.bytes,
-            &mut self.bit_pos,
-            u64::from(value),
-            usize::from(count),
-        );
-    }
-
-    #[cfg(test)]
-    fn write_bit(&mut self, bit: bool) {
-        self.write_bits(u32::from(bit), 1);
-    }
-
-    /// Appends `other`'s bits, which need not start on a byte boundary here.
-    fn append(&mut self, other: &BitWriter) {
-        let whole = other.bit_pos / 8;
-        if self.bit_pos.is_multiple_of(8) {
-            self.bytes.extend_from_slice(&other.bytes[..whole]);
-            self.bit_pos += whole * 8;
-        } else {
-            for chunk in other.bytes[..whole].chunks(7) {
-                let value = chunk
-                    .iter()
-                    .fold(0u64, |value, &byte| (value << 8) | u64::from(byte));
-                super::super::fast::write_msb_bits(
-                    &mut self.bytes,
-                    &mut self.bit_pos,
-                    value,
-                    chunk.len() * 8,
-                );
-            }
-        }
-        let tail = other.bit_pos % 8;
-        if tail != 0 {
-            self.write_bits(u32::from(other.bytes[whole] >> (8 - tail)), tail as u8);
-        }
-    }
-
-    /// Takes the bytes no later bit can change, leaving a partial last byte.
-    fn take_whole_bytes(&mut self) -> Vec<u8> {
-        let whole = self.bit_pos / 8;
-        let rest = self.bytes.split_off(whole);
-        self.bit_pos -= whole * 8;
-        std::mem::replace(&mut self.bytes, rest)
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.bytes
-    }
+    CodeTable::from_lengths(lengths, &Allowance::default(), validate_huffman_counts)
 }
 
 #[cfg(test)]

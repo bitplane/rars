@@ -1,3 +1,5 @@
+#[path = "support/data.rs"]
+mod data;
 #[path = "support/fixtures.rs"]
 mod fixtures;
 #[path = "support/scratch.rs"]
@@ -3092,15 +3094,7 @@ fn writes_solid_rar20_archive_across_table_boundary_and_multiple_history_members
 #[test]
 #[cfg(feature = "write")]
 fn compressed_rar29_writer_stores_incompressible_member_when_smaller() {
-    let mut state = 0x1234_5678u32;
-    let data: Vec<_> = (0..8192)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let data = data::xorshift(8192, 0x1234_5678);
     let entries = [FileEntry {
         name: b"randomish.bin",
         data: &data,
@@ -3128,15 +3122,7 @@ fn compressed_rar29_writer_stores_incompressible_member_when_smaller() {
 #[cfg(feature = "write")]
 fn solid_rar29_writer_stores_incompressible_member_and_resets_solid_run() {
     let first_data = b"solid reset phrase alpha beta gamma ".repeat(96);
-    let mut state = 0x2468_ace0u32;
-    let randomish: Vec<_> = (0..8192)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let randomish = data::xorshift(8192, 0x2468_ace0);
     let second_data = b"solid reset phrase alpha beta gamma ".repeat(64);
     let entries = [
         FileEntry {
@@ -3196,15 +3182,7 @@ fn solid_rar29_writer_stores_incompressible_member_and_resets_solid_run() {
 #[cfg(feature = "write")]
 fn solid_rar29_explicit_filter_codes_members_into_one_chain() {
     let first_data = b"solid filtered phrase alpha beta gamma ".repeat(96);
-    let mut state = 0x1357_9bdfu32;
-    let randomish: Vec<_> = (0..8192)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let randomish = data::xorshift(8192, 0x1357_9bdf);
     let second_data = b"solid filtered phrase alpha beta gamma ".repeat(64);
     let entries = [
         FileEntry {
@@ -3637,15 +3615,7 @@ fn a_solid_rar29_search_never_loses_to_leaving_the_bytes_alone() {
 #[test]
 #[cfg(feature = "write")]
 fn auto_filtered_rar29_writer_stores_incompressible_member_when_smaller() {
-    let mut state = 0x8765_4321u32;
-    let data: Vec<_> = (0..8192)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let data = data::xorshift(8192, 0x8765_4321);
     let entries = [FileEntry {
         name: b"auto-randomish.bin",
         data: &data,

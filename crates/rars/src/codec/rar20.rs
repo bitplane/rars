@@ -19,6 +19,9 @@ mod match_copy_tests;
 
 use super::bit_reader::{self, fill_levels, BitFormat};
 use super::lz_copy::{self, LITERAL_BURST};
+use super::lz_slots::{
+    LENGTH_BASES, LENGTH_BITS, LENGTH_COUNT, OFFSET_BASES, OFFSET_BITS, SHORT_BASES, SHORT_BITS,
+};
 use super::packed_window::DRAINED;
 use super::workspace::{Allowance, Buffer};
 use super::{Error, Result, RAR20_ENDED_EARLY};
@@ -26,7 +29,6 @@ use std::io::{Read, Write};
 
 const MAIN_COUNT: usize = 298;
 const OFFSET_COUNT: usize = 48;
-const LENGTH_COUNT: usize = 28;
 const LEVEL_COUNT: usize = 19;
 const TABLE_COUNT: usize = MAIN_COUNT + OFFSET_COUNT + LENGTH_COUNT;
 const AUDIO_COUNT: usize = 257;
@@ -42,24 +44,10 @@ const STREAM_CHUNK: usize = 256 * 1024;
 // window not yet trimmed, and the chunk being decoded.
 const STREAM_HISTORY: usize = MAX_HISTORY + MAX_HISTORY / 4 + STREAM_CHUNK;
 
-const LENGTH_BASES: [usize; LENGTH_COUNT] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128,
-    160, 192, 224,
-];
-const LENGTH_BITS: [u8; LENGTH_COUNT] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5,
-];
-const OFFSET_BASES: [usize; OFFSET_COUNT] = [
-    0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536,
-    2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608,
-    262144, 327680, 393216, 458752, 524288, 589824, 655360, 720896, 786432, 851968, 917504, 983040,
-];
-const OFFSET_BITS: [u8; OFFSET_COUNT] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13, 14, 14, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
-];
-const SHORT_BASES: [usize; 8] = [0, 4, 8, 16, 32, 64, 128, 192];
-const SHORT_BITS: [u8; 8] = [2, 2, 3, 4, 5, 6, 6, 6];
+// RAR 7.12 and UnRAR 7.20 read an old offset never set as a distance past
+// every adjustment and before the stream: a repeat of it zero-fills a match
+// three bytes longer than its length slot says.
+const UNSET_OLD_OFFSET: usize = usize::MAX;
 
 pub fn unpack20_decode(input: &[u8], output_size: usize) -> Result<Vec<u8>> {
     let mut decoder = Unpack20::new();
@@ -157,7 +145,7 @@ impl Reader20State {
             cur_channel: 0,
             audio: [AudioState::default(); MAX_CHANNELS],
             channel_delta: 0,
-            old_offsets: [0; 4],
+            old_offsets: [UNSET_OLD_OFFSET; 4],
             last_offset: 0,
             last_length: 0,
             pending_match: None,
@@ -631,10 +619,6 @@ impl Reader20State {
     }
 
     fn copy_match(&mut self, length: usize, offset: usize, output_size: usize) -> Result<()> {
-        // Only an old offset never set is 0. Reference readers disagree on
-        // it: WinRAR 2.90 and RAR 3.93 copy the stale window bytes at the
-        // write position, RAR 7 zero-fills a match three bytes longer.
-        let offset = if offset == 0 { 1 } else { offset };
         // A match reaching past the start of the stream writes zeroes rather
         // than failing. WinRAR never clears its window and guards the copy
         // with a first-wrap flag instead, so those bytes read as zero there,
@@ -659,7 +643,7 @@ impl Reader20State {
                 self.output.resize(self.output.len() + now, 0)?;
             } else {
                 // Coded distances reach at most the window, which trimming
-                // keeps, and offset zero is already one.
+                // keeps.
                 lz_copy::append_match(&mut self.output, offset, now)?;
             }
         }

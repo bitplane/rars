@@ -300,4 +300,58 @@ mod writer {
             ErrorKind::ResourceLimit,
         );
     }
+
+    #[test]
+    fn members_fold_one_volume_at_a_time_as_they_do_from_a_slice() {
+        // The RAR 1.3 writer puts one member in a volume set.
+        for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+            let mut builder = Builder::new(version)
+                .store(true)
+                .volume_size(Some(VOLUME_SIZE));
+            add(&mut builder, 0, &payload(1, 1000));
+            add(&mut builder, 2, &payload(2, 3 * VOLUME_SIZE));
+            add(&mut builder, 3, &payload(3, 1000));
+            let (archives, _) = guarded_set(builder.build_volumes(None).unwrap());
+            assert!(archives.len() >= 3, "{version:?}");
+            let expected = rars::volume_members(&archives).unwrap();
+
+            let mut fold = rars::VolumeMembers::new();
+            for (index, archive) in archives.iter().enumerate() {
+                assert_eq!(fold.volumes(), index);
+                fold.push(archive).unwrap();
+            }
+            let places = fold.places().to_vec();
+            assert_eq!(places.len(), 3);
+            assert_eq!((places[1].first_volume, places[1].index_in_volume), (0, 1));
+            assert!(places[1].last_volume.unwrap() >= 2, "{version:?}");
+            assert_eq!(places[2].last_volume, Some(places[2].first_volume));
+            assert_eq!(fold.finish().unwrap(), expected, "{version:?}");
+
+            // A volume given twice breaks the split member; the order checks catch one left out.
+            let mut fold = rars::VolumeMembers::new();
+            fold.push(&archives[0]).unwrap();
+            let before = fold.members().to_vec();
+            assert_eq!(
+                fold.push(&archives[0]).unwrap_err(),
+                rars::Error::InvalidHeader(
+                    "volume does not continue the member split from the volume before it"
+                ),
+                "{version:?}"
+            );
+            assert_eq!(fold.members(), before.as_slice());
+            assert_eq!(fold.volumes(), 1);
+            assert!(fold.is_pending());
+            for archive in &archives[1..archives.len() - 1] {
+                fold.push(archive).unwrap();
+            }
+            assert!(fold.is_pending(), "{version:?}");
+            assert_eq!(fold.finish().unwrap_err(), rars::Error::MissingVolume);
+
+            let mut fold = rars::VolumeMembers::new();
+            assert_eq!(
+                fold.push(&archives[1]).unwrap_err(),
+                rars::Error::InvalidHeader("volume set starts with a continuation")
+            );
+        }
+    }
 }
