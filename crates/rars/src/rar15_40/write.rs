@@ -599,24 +599,19 @@ fn write_archive_to(
         None
     };
 
-    let mut total_bytes = 0u64;
-    let mut largest_member = 0u64;
-    for member in members {
-        let unpacked = member.unpacked_size().map_err(|error| {
-            crate::write_stream::member_error(error, member.name, "reading source")
-        })?;
-        total_bytes = total_bytes.saturating_add(unpacked);
-        largest_member = largest_member.max(unpacked);
-    }
+    let sizes = members
+        .iter()
+        .map(|member| {
+            member.unpacked_size().map_err(|error| {
+                crate::write_stream::member_error(error, member.name, "reading source")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let total_bytes = sizes
+        .iter()
+        .fold(0u64, |total, &size| total.saturating_add(size));
     if options.dictionary_size.is_none() {
-        // A solid run is one stream, so its window has to reach back across the
-        // members it already coded; independent members only ever look inside
-        // themselves. Validation has already rejected solid stored coding.
-        let reach = if options.features.solid {
-            total_bytes
-        } else {
-            largest_member
-        };
+        let reach = crate::write_plan::dictionary_reach(sizes, options.features.solid);
         options.dictionary_size = Some(fitted_dictionary_size(options.target, reach));
     }
     let work = WorkTracker::operation(
@@ -11205,5 +11200,48 @@ mod directory_rule_tests {
             .write_volumes_to(&mut sink, &WriterResources::default(), None)
             .unwrap();
         assert_eq!(directories(&sink.take()[0]), [true, false]);
+    }
+}
+
+#[cfg(test)]
+mod stored_dictionary_tests {
+    use super::*;
+
+    /// The dictionary bits of each file header.
+    fn dictionaries(archive: &[u8]) -> Vec<u16> {
+        super::super::Archive::parse(archive)
+            .unwrap()
+            .files()
+            .map(|file| file.block.flags & 0xe0)
+            .collect()
+    }
+
+    #[test]
+    fn a_stored_volume_set_declares_the_dictionary_a_stored_archive_does() {
+        let data = crate::write_stream::noise(300_000);
+        for target in [
+            ArchiveVersion::Rar20,
+            ArchiveVersion::Rar29,
+            ArchiveVersion::Rar40,
+        ] {
+            let entry = StoredEntry {
+                name: b"member.bin",
+                data: &data,
+                file_time: 0,
+                file_attr: 0x20,
+                host_os: 0,
+                password: None,
+                file_comment: None,
+            };
+            let options = WriterOptions::new(target, crate::FeatureSet::store_only());
+            let archive = write_stored_archive(&[entry], options).unwrap();
+            let volumes = write_stored_volumes(entry, options, 100_000).unwrap();
+            assert!(volumes.len() > 1, "{target:?}");
+            // 300,000 bytes fit a 512 KiB window.
+            assert_eq!(dictionaries(&archive), [0x60], "{target:?}");
+            for volume in &volumes {
+                assert_eq!(dictionaries(volume), [0x60], "{target:?}");
+            }
+        }
     }
 }
