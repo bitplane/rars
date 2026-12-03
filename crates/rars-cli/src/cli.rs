@@ -322,11 +322,20 @@ pub(crate) struct AddArgs {
     /// Read inputs from this directory and store names relative to it
     #[arg(short = 'C', long = "base-dir", value_name = "DIR")]
     pub base_dir: Option<std::path::PathBuf>,
+    /// Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)
+    ///
+    /// Blank lines are skipped and a trailing carriage return is dropped, so
+    /// lists written on Windows read the same.
+    #[arg(short = 'T', long = "files-from", value_name = "PATH")]
+    pub files_from: Option<std::path::PathBuf>,
+    /// Store every input under this directory in the archive, like rar -ap
+    #[arg(long = "archive-prefix", value_name = "DIR")]
+    pub archive_prefix: Option<std::path::PathBuf>,
     /// Output archive path
     #[arg(value_name = "ARCHIVE")]
     pub archive: std::path::PathBuf,
     /// Files (and directories) to add to the archive
-    #[arg(value_name = "FILE", required = true)]
+    #[arg(value_name = "FILE", required_unless_present = "files_from")]
     pub files: Vec<std::path::PathBuf>,
 }
 

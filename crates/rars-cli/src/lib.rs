@@ -1347,10 +1347,19 @@ struct AddCommand {
     ppmd: bool,
     archive_path: PathBuf,
     base_dir: Option<PathBuf>,
+    archive_prefix: Option<PathBuf>,
     input_paths: Vec<PathBuf>,
 }
 
 fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
+    let stdin = Path::new("-");
+    if args.files_from.as_deref() == Some(stdin)
+        && args.password.password_file.as_deref() == Some(stdin)
+    {
+        return Err(CliError::usage(
+            "--files-from and --password-file cannot both read stdin",
+        ));
+    }
     let password = resolve_password_args(&args.password)?;
     let target = args.format.archive_version();
     let mut store = args.store;
@@ -1372,6 +1381,10 @@ fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
     }
     if args.solid && store {
         return Err(CliError::usage("solid output requires compression"));
+    }
+    let mut input_paths = args.files;
+    if let Some(list) = &args.files_from {
+        input_paths.extend(input::read_files_from(list)?);
     }
     let e8_filter = if args.e8e9_filter {
         Some(true)
@@ -1409,7 +1422,8 @@ fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
         ppmd: args.ppmd,
         archive_path: args.archive,
         base_dir: args.base_dir,
-        input_paths: args.files,
+        archive_prefix: args.archive_prefix,
+        input_paths,
     })
 }
 
@@ -1445,6 +1459,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         ppmd,
         archive_path,
         base_dir,
+        archive_prefix,
         input_paths,
     } = build_add_command(args)?;
     let input_paths = input_paths.as_slice();
@@ -1575,7 +1590,12 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         // add_inputs refuses duplicate names in one pass at the end; the
         // builder's own check scans the queue for every member.
         .allow_duplicate_names(true);
-    add_inputs(&mut builder, input_paths, base_dir)?;
+    add_inputs(
+        &mut builder,
+        input_paths,
+        base_dir,
+        archive_prefix.as_deref(),
+    )?;
     progress.finish(match builder.len() {
         1 => "Found 1 entry".to_owned(),
         count => format!("Found {count} entries"),
