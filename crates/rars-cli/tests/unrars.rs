@@ -323,8 +323,8 @@ fn reports_damage_passwords_and_non_archives() {
 
     fs::write(dir.join("junk.rar"), b"not an archive").unwrap();
     let output = unrars(&dir, &["x", "-idp", "junk.rar", "out/"]);
-    assert_eq!(output.status.code(), Some(10));
-    assert!(stderr(&output).contains("junk.rar is not RAR archive"));
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "ERROR: Bad archive junk.rar\n");
     assert_eq!(unrars(&dir, &["q", "junk.rar"]).status.code(), Some(7));
 }
 
@@ -1952,6 +1952,192 @@ fn details_without_the_header_password_note_a_rar5_sfx() {
         stdout(&output),
         "\nArchive: henc.exe\nDetails: RAR 5, SFX, encrypted headers\n  0 files\n\n"
     );
+}
+
+/// `archive` after a stub of `len` zero bytes, with `RSFX` at offset 28 if
+/// `rsfx`.
+fn write_stubbed(dir: &Path, name: &str, len: usize, rsfx: bool, archive: &[u8]) {
+    let mut bytes = vec![0; len];
+    if rsfx {
+        bytes[28..32].copy_from_slice(b"RSFX");
+    }
+    bytes.extend_from_slice(archive);
+    fs::write(dir.join(name), bytes).unwrap();
+}
+
+/// Issue #1004: unrar 7.20 looks for an archive past a stub only from offset
+/// 7 to 4 MiB - 9, where its signature must end, and takes a RAR 1.3 one
+/// there only at offset 7 or behind `RSFX` at offset 28. It lists anything
+/// else as no archive, and so does unrars, though rars finds more.
+#[test]
+fn archives_past_a_stub_are_found_only_where_unrar_looks() {
+    let dir = scratch::case("unrars-signature-limits");
+    let archive = |version| {
+        let mut builder = Builder::new(version).store(true);
+        builder
+            .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap()
+    };
+    let rar14 = archive(ArchiveVersion::Rar14);
+    let rar29 = archive(ArchiveVersion::Rar29);
+    let rar50 = archive(ArchiveVersion::Rar50);
+    let last = 4 * 1024 * 1024 - 16;
+    let mut cases = Vec::new();
+    for archive in [&rar29, &rar50] {
+        for (len, found) in [(0, true), (1, false), (6, false), (7, true), (64, true)] {
+            cases.push((archive, len, false, found));
+        }
+        cases.push((archive, last, false, true));
+        cases.push((archive, last + 1, false, false));
+    }
+    for (len, rsfx, found) in [
+        (0, false, true),
+        (6, false, false),
+        (7, false, true),
+        (8, false, false),
+        (64, false, false),
+        (64, true, true),
+        (last + 3, true, true),
+        (last + 4, true, false),
+    ] {
+        cases.push((&rar14, len, rsfx, found));
+    }
+    for (index, (archive, len, rsfx, found)) in cases.into_iter().enumerate() {
+        let name = format!("{index}.exe");
+        write_stubbed(&dir, &name, len, rsfx, archive);
+        let output = unrars(&dir, &["l", "-idc", &name]);
+        let case = format!("{name}: stub of {len}, RSFX {rsfx}");
+        assert_eq!(output.status.code(), Some(0), "{case}: {}", stderr(&output));
+        assert_eq!(stderr(&output), "", "{case}");
+        let text = stdout(&output);
+        if found {
+            assert!(text.contains("a.txt"), "{case}: {text}");
+        } else {
+            assert_eq!(text, format!("\n{name} is not RAR archive\n"), "{case}");
+        }
+        fs::remove_file(dir.join(&name)).unwrap();
+    }
+
+    // RAR 1.3's signature in the stub stands in for neither a later archive
+    // nor one too far in.
+    let stub = [vec![0; 100], b"RE~^".to_vec()].concat();
+    let found = [stub.as_slice(), &vec![0; 900], &rar50].concat();
+    fs::write(dir.join("rar13.exe"), found).unwrap();
+    let output = unrars(&dir, &["l", "-idc", "rar13.exe"]);
+    assert!(
+        stdout(&output).contains("\nDetails: RAR 5, SFX\n"),
+        "{}",
+        stdout(&output)
+    );
+    let refused = [stub.as_slice(), &vec![0; last], &rar50].concat();
+    fs::write(dir.join("rar13.exe"), refused).unwrap();
+    let output = unrars(&dir, &["l", "-idc", "rar13.exe"]);
+    assert_eq!(stdout(&output), "\nrar13.exe is not RAR archive\n");
+}
+
+/// Issue #1004: what unrar 7.20 does with a file it finds no archive in.
+/// Listings say so on stdout and succeed, unless they list several archives;
+/// anything else names it a bad archive, which fails the run with 13.
+#[test]
+fn files_unrar_finds_no_archive_in_are_bad_archives() {
+    let dir = scratch::case("unrars-bad-archives");
+    write_stubbed(
+        &dir,
+        "bad.rar",
+        3,
+        false,
+        &builder(None).to_bytes().unwrap(),
+    );
+    let output = unrars(&dir, &["lt", "-idc", "bad.rar"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "\nbad.rar is not RAR archive\n");
+    let output = unrars(&dir, &["lb", "bad.rar"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "");
+    for command in ["x", "e", "t"] {
+        let output = unrars(&dir, &[command, "-idc", "bad.rar", "out/"]);
+        assert_eq!(output.status.code(), Some(13), "{command}");
+        assert_eq!(stderr(&output), "ERROR: Bad archive bad.rar\n", "{command}");
+        // unrar leaves a blank line before it.
+        assert_eq!(
+            stdout(&output).trim_start(),
+            "No files to extract\n",
+            "{command}"
+        );
+    }
+    let output = unrars(&dir, &["p", "bad.rar"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "ERROR: Bad archive bad.rar\n");
+    assert_eq!(stdout(&output), "");
+    assert!(!dir.join("out").exists());
+
+    write(&dir, "good.rar", None);
+    let output = unrars(&dir, &["l", "-idc", "*.rar"]);
+    assert_eq!(output.status.code(), Some(0));
+    let text = stdout(&output);
+    assert!(text.contains("Archive: good.rar"), "{text}");
+    assert!(!text.contains("bad.rar"), "{text}");
+    let output = unrars(&dir, &["t", "-idc", "*.rar"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "ERROR: Bad archive bad.rar\n");
+    let text = stdout(&output);
+    assert!(text.contains("Testing archive good.rar"), "{text}");
+    assert!(text.ends_with("Total errors: 1\n"), "{text}");
+}
+
+/// Issue #1004: a volume set's volumes are found where a single archive is,
+/// and a later volume unrar finds no archive in stops the run.
+#[test]
+fn stubbed_volumes_are_found_only_where_unrar_looks() {
+    let dir = scratch::case("unrars-stubbed-volumes");
+    let volumes = builder(None)
+        .volume_size(Some(8 * 1024))
+        .build_volumes(None)
+        .unwrap();
+    assert!(volumes.len() >= 3);
+    let set = |first: usize, second: usize| {
+        for (index, bytes) in volumes.iter().enumerate() {
+            let len = [first, second].get(index).copied().unwrap_or(0);
+            let name = format!("set.part{}.rar", index + 1);
+            write_stubbed(&dir, &name, len, false, bytes);
+        }
+    };
+
+    set(64, 64);
+    let output = unrars(&dir, &["t", "-idc", "set.part1.rar"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    set(3, 0);
+    let output = unrars(&dir, &["t", "-idc", "set.part1.rar"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "ERROR: Bad archive set.part1.rar\n");
+    // Named by a later volume, the set is read from its first.
+    let output = unrars(&dir, &["t", "-idc", "set.part2.rar"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "ERROR: Bad archive set.part1.rar\n");
+    assert_eq!(
+        stdout(&output),
+        "\nTesting archive set.part2.rar\n\nNo files to extract\n"
+    );
+
+    set(0, 3);
+    for args in [&["t", "-idc"][..], &["l", "-idc", "-v"]] {
+        let output = unrars(&dir, &[args, &["set.part1.rar"]].concat());
+        assert_eq!(output.status.code(), Some(13), "{args:?}");
+        assert_eq!(
+            stderr(&output),
+            "ERROR: Bad archive set.part2.rar\n",
+            "{args:?}"
+        );
+        let text = stdout(&output);
+        assert!(text.ends_with("\nProgram aborted\n"), "{args:?}: {text}");
+        assert!(!text.contains("Archive: set.part2.rar"), "{args:?}: {text}");
+    }
+    let output = unrars(&dir, &["p", "set.part1.rar", "sub/b.bin"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "ERROR: Bad archive set.part2.rar\n");
+    assert!(payload().starts_with(&output.stdout));
 }
 
 /// Issue #567: RAR 5 times are UTC and listed in local time.
