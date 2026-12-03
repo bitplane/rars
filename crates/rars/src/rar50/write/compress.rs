@@ -1230,7 +1230,7 @@ fn probe_members(
     let charge = super::streaming_lz_workspace(sample as u64, sample, false) + sample as u64;
     crate::parallel::map_slice_windowed(
         &candidates,
-        crate::parallel::default_window(),
+        crate::parallel::sliding_window(),
         |_, opens| {
             if opens {
                 resources
@@ -1494,7 +1494,7 @@ fn hash_stored_members(
     .collect::<Result<Vec<_>>>()?;
     crate::parallel::map_slice_windowed(
         &jobs,
-        crate::parallel::default_window().min(source_preparation_window(sources)),
+        crate::parallel::sliding_window().min(source_preparation_window(sources)),
         |&(index, size), opens| {
             let block = super::stored_block_len(size) as u64;
             let permit = if opens {
