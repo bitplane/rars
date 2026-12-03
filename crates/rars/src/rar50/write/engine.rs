@@ -782,7 +782,7 @@ pub(super) fn write_archive<'a>(
         let patched = if quick_open_patched {
             let payload_len = payload.len();
             let mut checksum = ChecksumSink::new(false);
-            payload.copy_to(&mut checksum)?;
+            payload.copy_to(&mut checksum, resources)?;
             let (specific, extra) =
                 stored_service_parts(b"QO", payload_len, checksum.crc.finish(), &[], resources)?;
             Some(repeated_header_image(
@@ -863,7 +863,7 @@ pub(super) fn write_archive<'a>(
             Some(prefix_len - RAR50_SIGNATURE.len() as u64 - head_crypt.len() as u64),
             "recovery record is not where the locator points"
         );
-        service.write_to(sink.writer())?;
+        service.write_to(sink.writer(), resources)?;
     }
     let output = sink.writer();
 
@@ -1912,7 +1912,7 @@ fn write_payload(
             Ok(checksums)
         }
         Payload::Packed(mut packed) => {
-            packed.copy_to(output)?;
+            packed.copy_to(output, resources)?;
             Ok(None)
         }
         Payload::Encrypted { plain, keys, iv } => {
@@ -1978,17 +1978,7 @@ fn copy_stored_inline(
     work: Option<&WorkTracker<'_>>,
 ) -> Result<Option<ChecksumSink>> {
     let mut reader = source.open(work)?;
-    let mut buffer = Bytes::zeroed(super::stored_block_len(source.len), resources)?;
-    let mut copied = 0u64;
-    while copied < source.len {
-        let want = (source.len - copied).min(buffer.len() as u64) as usize;
-        let read = reader.read(&mut buffer[..want])?;
-        if read == 0 {
-            break;
-        }
-        output.write_all(&buffer[..read])?;
-        copied += read as u64;
-    }
+    let copied = crate::write_stream::copy_in_blocks(&mut reader, source.len, output, resources)?;
     reader.finish(source, copied)
 }
 
@@ -2092,7 +2082,7 @@ fn write_recovery_service(
         resources,
         progress,
     )?
-    .write_to(output)
+    .write_to(output, resources)
 }
 
 /// Built before it is written, as its prefix may be read from the same output.
@@ -2102,10 +2092,10 @@ struct RecoveryService {
 }
 
 impl RecoveryService {
-    fn write_to(mut self, output: &mut dyn Write) -> Result<u64> {
+    fn write_to(mut self, output: &mut dyn Write, resources: &WriterResources) -> Result<u64> {
         output.write_all(&self.header)?;
         let payload_len = self.payload.len();
-        self.payload.copy_to(output)?;
+        self.payload.copy_to(output, resources)?;
         Ok(self.header.len() as u64 + payload_len)
     }
 }
@@ -2681,6 +2671,7 @@ impl FragmentSource {
                         output,
                         mirror: fragment.as_mut().map(|sink| sink as &mut dyn Write),
                     },
+                    resources,
                 )?;
             }
             Self::Held { bytes, base } => {

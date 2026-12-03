@@ -414,9 +414,9 @@ fn write_archive_to(
         )
         .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
         if let Some(encoded) = encoded {
-            write_member(&mut output, member, encoded, options, &work).map_err(|error| {
-                crate::write_stream::member_error(error, member.name, "writing")
-            })?;
+            write_member(&mut output, member, encoded, options, &work, resources).map_err(
+                |error| crate::write_stream::member_error(error, member.name, "writing"),
+            )?;
         }
         member.bytes.release();
         work.entry_finished(index, members.len(), member.name, unpacked_size as u64);
@@ -546,6 +546,7 @@ fn encode_member<'a>(
                 encode_options,
                 solid_encoder,
                 work,
+                resources,
             )?;
             return Ok(None);
         }
@@ -858,6 +859,7 @@ fn write_member(
     encoded: EncodedMember<'_>,
     options: WriterOptions,
     work: &WorkTracker<'_>,
+    resources: &WriterResources,
 ) -> Result<()> {
     // The member's charge goes once it is written.
     let _held = encoded.held;
@@ -937,6 +939,7 @@ fn write_member(
                     checksum: &mut checksum,
                 },
                 u64::from(packed_size),
+                resources,
             )?;
             let summed = checksum.finish();
             match encoded.file_crc {
@@ -961,9 +964,9 @@ fn write_member(
                 }
             }
         }
-        Payload::Shared(packed) => packed.write_to(writer, u64::from(packed_size)),
+        Payload::Shared(packed) => packed.write_to(writer, u64::from(packed_size), resources),
         Payload::Spooled(mut spool) => {
-            if spool.copy_to(writer)? != u64::from(packed_size) {
+            if spool.copy_to(writer, resources)? != u64::from(packed_size) {
                 return Err(Error::WriterFailure(
                     "spooled member is not the size its header gives",
                 ));
@@ -1022,6 +1025,7 @@ fn write_in_place(
     encode_options: Rar15EncodeOptions,
     solid_encoder: Option<&mut Unpack15Encoder>,
     work: &WorkTracker<'_>,
+    resources: &WriterResources,
 ) -> Result<()> {
     let len = unpacked_size as u64;
     let header_at = output.stream_position()?;
@@ -1073,6 +1077,7 @@ fn write_in_place(
                 checksum: &mut checksum,
             },
             len,
+            resources,
         )?;
         // Counted only as far as the attempt got.
         work.advance(len.saturating_sub(last as u64));
@@ -2024,6 +2029,7 @@ mod tests {
                     encoded,
                     options,
                     &work,
+                    &resources,
                 )
                 .unwrap();
                 assert_eq!(resources.workspace_in_use(), 0, "{case}");
