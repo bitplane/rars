@@ -6,6 +6,10 @@ use std::path::{Component, Path, PathBuf};
 /// Queues each input under the name it takes in the archive: its path as
 /// given, relative to `base_dir` when there is one, or its file name when
 /// absolute, under `prefix` when there is one.
+///
+/// Relative inputs that come to one name are one file, so an input inside a
+/// directory that is also an input is added once, as rar does: a file manager's
+/// list names a directory and everything in it.
 pub(crate) fn add_inputs(
     builder: &mut rars::Builder,
     paths: &[PathBuf],
@@ -20,6 +24,7 @@ pub(crate) fn add_inputs(
             return Err(format!("base path '{}' is not a directory", base.display()).into());
         }
     }
+    let mut from_relative = HashSet::new();
     for path in paths {
         if base_dir.is_some() && path.is_absolute() {
             return Err(format!(
@@ -33,8 +38,26 @@ pub(crate) fn add_inputs(
             name = prefix.join(name);
         }
         let archive_name = archive_path_bytes(&name)?;
+        let relative = !path.is_absolute();
+        if relative && from_relative.contains(&archive_name) {
+            continue;
+        }
         let source = base_dir.map(|base| base.join(path));
+        let queued = builder.len();
         builder.add_path(source.as_deref().unwrap_or(path), &archive_name)?;
+        if relative {
+            let added: Vec<(usize, Vec<u8>)> = builder
+                .member_ids()
+                .zip(builder.names())
+                .skip(queued)
+                .map(|(id, name)| (id, name.to_vec()))
+                .collect();
+            for (id, name) in added {
+                if !from_relative.insert(name) {
+                    builder.remove_by_id(id)?;
+                }
+            }
+        }
     }
     if builder.is_empty() {
         return Err("no input files or directories found".into());
@@ -224,6 +247,18 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("failed to read input list"));
+    }
+
+    #[test]
+    fn a_directory_and_what_is_in_it_are_added_once() {
+        let root = crate::scratch::case("input-overlapping");
+        fs::create_dir_all(root.join("dir/sub")).unwrap();
+        fs::write(root.join("dir/sub/file"), b"payload").unwrap();
+        fs::write(root.join("top"), b"payload").unwrap();
+        let inputs = ["dir/sub/file", "dir", "dir/sub", "top", "./top"].map(PathBuf::from);
+        let mut names = added(&inputs, Some(&root)).unwrap();
+        names.sort();
+        assert_eq!(names, [&b"dir"[..], b"dir/sub", b"dir/sub/file", b"top"]);
     }
 
     #[test]

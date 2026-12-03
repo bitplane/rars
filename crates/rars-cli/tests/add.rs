@@ -42,9 +42,13 @@ fn inputs(root: &Path) {
 fn files_from_adds_each_listed_path_beside_command_line_inputs() {
     let root = scratch::case("add-files-from");
     inputs(&root);
-    // CRLF, a blank line, and a directory: the list reads the way a file
-    // manager on either platform writes it.
-    fs::write(root.join("list"), b"one.txt\r\n\r\nsub\n").unwrap();
+    // CRLF, a blank line, and a directory followed by what is in it: the list
+    // reads the way a file manager on either platform writes it.
+    fs::write(
+        root.join("list"),
+        b"one.txt\r\n\r\nsub\r\nsub/three.txt\r\n",
+    )
+    .unwrap();
     succeeded(
         rars()
             .current_dir(root.join("src"))
