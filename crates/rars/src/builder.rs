@@ -1280,20 +1280,117 @@ impl Builder {
         Ok(())
     }
 
-    /// Each hard link or file copy's ID with the ID of the nearest member
-    /// before it that has its target's name, ordered by link ID.
-    fn redirection_targets(&self) -> Vec<(usize, Option<usize>)> {
-        let mut targets = Vec::new();
-        if !self.entries.iter().any(|entry| {
+    /// Put each replacement where the first, in queue order, of the members
+    /// it replaces is, and drop the members it replaces; the other members
+    /// keep their order. `replacements` pairs a replacement's ID with the IDs
+    /// of the members it replaces, and a replacement that replaces nothing
+    /// stays where it is. This is what
+    /// [`move_before_by_id`](Self::move_before_by_id) and
+    /// [`remove_by_id`](Self::remove_by_id) do one member at a time, in one
+    /// pass over the queue rather than one per member.
+    ///
+    /// Each ID may appear only once. Every hard link and file copy left must
+    /// resolve to the member it resolved to before, so dropping or moving
+    /// past the member one resolves to is rejected. Any error leaves the
+    /// builder as it was.
+    pub fn replace_by_ids(&mut self, replacements: &[(usize, Vec<usize>)]) -> Result<()> {
+        #[derive(Clone, Copy)]
+        enum Slot {
+            Keep,
+            Drop,
+            Place(usize),
+        }
+        let index: std::collections::HashMap<usize, usize> = self
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(index, &id)| (id, index))
+            .collect();
+        let find = |id: usize| index.get(&id).copied().ok_or(Error::EntryNotFound);
+        let mut named = std::collections::HashSet::new();
+        let mut slots = vec![Slot::Keep; self.entries.len()];
+        for (replacement, replaced) in replacements {
+            for &id in std::iter::once(replacement).chain(replaced) {
+                if !named.insert(id) {
+                    return Err(Error::InvalidArgument(
+                        "a member appears more than once among the replacements",
+                    ));
+                }
+            }
+            let from = find(*replacement)?;
+            let mut first = None;
+            for &id in replaced {
+                let at = find(id)?;
+                slots[at] = Slot::Drop;
+                first = Some(first.map_or(at, |first: usize| first.min(at)));
+            }
+            if let Some(first) = first {
+                slots[from] = Slot::Drop;
+                slots[first] = Slot::Place(from);
+            }
+        }
+        let order: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(at, slot)| match *slot {
+                Slot::Keep => Some(at),
+                Slot::Drop => None,
+                Slot::Place(from) => Some(from),
+            })
+            .collect();
+        if self.has_redirection_targets() {
+            let mut placed = vec![false; self.entries.len()];
+            for &at in &order {
+                placed[at] = true;
+            }
+            let before: Vec<_> = Self::redirection_targets_of(self.entries.iter().map(Box::as_ref))
+                .into_iter()
+                .filter(|(link, _)| placed[index[link]])
+                .collect();
+            let after =
+                Self::redirection_targets_of(order.iter().map(|&at| self.entries[at].as_ref()));
+            if before != after {
+                return Err(Error::InvalidArgument(
+                    "these replacements would retarget a hard link or file copy",
+                ));
+            }
+        }
+        let mut entries: Vec<_> = std::mem::take(&mut self.entries)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.entries = order
+            .iter()
+            .map(|&at| entries[at].take().expect("each member is placed once"))
+            .collect();
+        self.ids = self.entries.iter().map(|entry| entry.id).collect();
+        Ok(())
+    }
+
+    fn has_redirection_targets(&self) -> bool {
+        self.entries.iter().any(|entry| {
             entry
                 .redirection
                 .as_ref()
                 .is_some_and(|link| link.redirection_type >= 4)
-        }) {
-            return targets;
+        })
+    }
+
+    /// Each hard link or file copy's ID with the ID of the nearest member
+    /// before it that has its target's name, ordered by link ID.
+    fn redirection_targets(&self) -> Vec<(usize, Option<usize>)> {
+        if !self.has_redirection_targets() {
+            return Vec::new();
         }
+        Self::redirection_targets_of(self.entries.iter().map(Box::as_ref))
+    }
+
+    fn redirection_targets_of<'a>(
+        entries: impl Iterator<Item = &'a BuilderEntry>,
+    ) -> Vec<(usize, Option<usize>)> {
+        let mut targets = Vec::new();
         let mut preceding = std::collections::HashMap::new();
-        for entry in &self.entries {
+        for entry in entries {
             let link = entry
                 .redirection
                 .as_ref()
