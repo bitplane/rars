@@ -1,6 +1,6 @@
 use super::*;
 use crate::output_limit::OutputBudget;
-use crate::rar50::{Block, FHFL_UNP_SIZE_UNKNOWN};
+use crate::rar50::FHFL_UNP_SIZE_UNKNOWN;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::volume_extract::{
     flush_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
@@ -42,11 +42,7 @@ impl crate::volume_extract::VolumeFamily for Archive {
     }
 
     fn volume_end(&self) -> VolumeEnd {
-        let next = self.blocks.iter().find_map(|block| match block {
-            Block::End(end) => Some(end.has_next_volume()),
-            _ => None,
-        });
-        VolumeEnd::of(self.main.is_volume(), next)
+        VolumeEnd::of(self.main.is_volume(), self.end_has_next_volume())
     }
 
     fn end_volume(session: &mut DecoderSession<'_>) {

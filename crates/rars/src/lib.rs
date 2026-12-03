@@ -1044,6 +1044,21 @@ impl Archive {
         }
     }
 
+    /// Whether another volume follows this one: `Some(false)` for an archive
+    /// that isn't a volume, the end block's next-volume flag when it has one,
+    /// and None when the headers don't say, as with RAR 1.3 volumes and
+    /// volumes written without an end block.
+    pub fn has_next_volume(&self) -> Option<bool> {
+        if !self.is_volume() {
+            return Some(false);
+        }
+        match self {
+            Self::Rar13(_) => None,
+            Self::Rar15To40(archive) => archive.end_has_next_volume(),
+            Self::Rar50Plus(archive) => archive.end_has_next_volume(),
+        }
+    }
+
     /// Read from the headers, since an obfuscated file name no longer says.
     pub fn volume_naming(&self) -> volume_name::VolumeNaming {
         match self {
@@ -6765,6 +6780,41 @@ mod tests {
                 Some(b"payload".to_vec())
             );
             assert_eq!(read_volume_member_at(&archives, 2, None).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn has_next_volume_reads_each_family_end_block() {
+        for (version, last) in [
+            (ArchiveVersion::Rar13, None),
+            (ArchiveVersion::Rar29, Some(false)),
+            (ArchiveVersion::Rar50, Some(false)),
+        ] {
+            let mut builder = Builder::new(version).store(true);
+            builder
+                .add_bytes(b"big.bin".to_vec(), vec![7; 1000], None, None)
+                .unwrap();
+            let whole = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            assert_eq!(whole.has_next_volume(), Some(false), "{version:?}");
+
+            let mut builder = Builder::new(version)
+                .store(true)
+                .volume_size(Some(64 * 1024));
+            builder
+                .add_bytes(b"big.bin".to_vec(), vec![7; 200_000], None, None)
+                .unwrap();
+            let volumes: Vec<_> = builder
+                .build_volumes(None)
+                .unwrap()
+                .into_iter()
+                .map(|part| ArchiveReader::read_owned(part).unwrap())
+                .map(|volume| volume.has_next_volume())
+                .collect();
+            let (end, earlier) = volumes.split_last().unwrap();
+            assert!(!earlier.is_empty(), "{version:?}");
+            let more = last.map(|_| true);
+            assert!(earlier.iter().all(|next| *next == more), "{version:?}");
+            assert_eq!(*end, last, "{version:?}");
         }
     }
 
