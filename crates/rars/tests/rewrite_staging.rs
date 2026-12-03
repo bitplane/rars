@@ -1594,3 +1594,130 @@ fn stored_archives_without_extended_times_keep_their_format() {
         assert_eq!(builder.format(), version);
     }
 }
+
+/// Sets the host byte of the RAR 1.5-4.x file header named `name` and its CRC.
+fn set_legacy_host(archive: &mut [u8], name: &[u8], host: u8) {
+    let mut at = 7;
+    while at + 7 <= archive.len() {
+        let kind = archive[at + 2];
+        let flags = u16::from_le_bytes([archive[at + 3], archive[at + 4]]);
+        let size = usize::from(u16::from_le_bytes([archive[at + 5], archive[at + 6]]));
+        let data = if flags & 0x8000 != 0 {
+            u32::from_le_bytes(archive[at + 7..at + 11].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+        if kind == 0x74 {
+            let name_size = usize::from(u16::from_le_bytes([archive[at + 26], archive[at + 27]]));
+            if &archive[at + 32..at + 32 + name_size] == name {
+                archive[at + 15] = host;
+                let crc = (rars::crc32::crc32(&archive[at + 2..at + size]) & 0xffff) as u16;
+                archive[at..at + 2].copy_from_slice(&crc.to_le_bytes());
+                return;
+            }
+        }
+        at += size + data;
+    }
+    panic!("no file header named {}", String::from_utf8_lossy(name));
+}
+
+fn hosts_and_attributes(archive: &rars::Archive) -> Vec<(Vec<u8>, Option<u64>, u64)> {
+    archive
+        .members()
+        .map(|member| {
+            let meta = &member.meta;
+            (meta.name.clone(), meta.host_os, meta.file_attr)
+        })
+        .collect()
+}
+
+#[test]
+fn legacy_rewrites_keep_each_members_host() {
+    for version in [
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+    ] {
+        let mut builder = Builder::new(version).compression_level(Some(3));
+        for name in [&b"win"[..], b"os2", b"dos"] {
+            builder
+                .add_bytes(name.to_vec(), b"some text\n".repeat(200), None, None)
+                .unwrap();
+        }
+        builder.set_dos_attributes(b"win", 0x22).unwrap();
+        builder
+            .add_bytes(b"unix".to_vec(), xorshift(3000, 3), None, Some(0o100640))
+            .unwrap();
+        let mut bytes = builder.to_bytes().unwrap();
+        set_legacy_host(&mut bytes, b"win", 2);
+        set_legacy_host(&mut bytes, b"os2", 1);
+        let source = ArchiveReader::read_owned(bytes).unwrap();
+        assert!(
+            source.rewrite_preservation_issues().is_empty(),
+            "{version:?}: {:?}",
+            source.rewrite_preservation_issues()
+        );
+        // RAR 1.5 output keeps no Unix host, so its writer gave that member DOS.
+        let unix = if version == ArchiveVersion::Rar15 {
+            (0, 0x20)
+        } else {
+            (3, 0o100640)
+        };
+        let expected = |unix: (u64, u64)| {
+            vec![
+                (b"win".to_vec(), Some(2), 0x22),
+                (b"os2".to_vec(), Some(1), 0x20),
+                (b"dos".to_vec(), Some(0), 0x20),
+                (b"unix".to_vec(), Some(unix.0), unix.1),
+            ]
+        };
+        assert_eq!(hosts_and_attributes(&source), expected(unix), "{version:?}");
+
+        for copy in [true, false] {
+            let root = scratch::case(&format!("rewrite-keeps-host-{version:?}-{copy}"));
+            let options = ArchiveReadOptions::default();
+            let (mut builder, payloads) = if copy {
+                source.rewrite_builder_copying(options).unwrap()
+            } else {
+                source.rewrite_builder(&[], options, true).unwrap()
+            };
+            builder
+                .add_bytes(b"added".to_vec(), b"added text\n".repeat(100), None, None)
+                .unwrap();
+            // DOS attributes on a Unix member can't keep its Unix host.
+            let unix_id = builder.entry_id(b"unix").unwrap();
+            builder.set_dos_attributes_by_id(unix_id, 0x21).unwrap();
+            let staging = RewriteStaging {
+                directory: root.join("staging"),
+                max_staged_bytes: u64::MAX,
+            };
+            std::fs::create_dir_all(&staging.directory).unwrap();
+            let path = root.join("output.rar");
+            source
+                .with_rewrite_payloads(
+                    &[],
+                    &payloads,
+                    options,
+                    &staging,
+                    None,
+                    &mut builder,
+                    |builder| builder.write_to_path(&path, None),
+                )
+                .unwrap();
+            let output = ArchiveReader::read_path(&path).unwrap();
+            let mut written = hosts_and_attributes(&output);
+            assert_eq!(
+                written.pop().unwrap(),
+                (b"added".to_vec(), Some(0), 0x20),
+                "{version:?} copy {copy}: added members keep the builder's host"
+            );
+            assert_eq!(written, expected((0, 0x21)), "{version:?} copy {copy}");
+            for name in [&b"win"[..], b"os2", b"dos", b"unix", b"added"] {
+                assert!(
+                    output.read_member(name, None).unwrap().is_some(),
+                    "{version:?} copy {copy}"
+                );
+            }
+        }
+    }
+}

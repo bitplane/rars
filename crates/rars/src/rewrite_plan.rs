@@ -177,6 +177,11 @@ impl Archive {
             if attr_source == AttrSource::Dos {
                 builder.set_dos_attributes_by_id(id, info.file_attr)?;
             }
+            if legacy_preservation && info.family == ArchiveFamily::Rar15To40 {
+                if let Some(host) = info.host_os.and_then(|host| u8::try_from(host).ok()) {
+                    builder.set_legacy_host_os_by_id(id, host)?;
+                }
+            }
         }
         Ok((builder.allow_duplicate_names(false), payloads))
     }
