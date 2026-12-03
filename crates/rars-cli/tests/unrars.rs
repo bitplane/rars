@@ -2140,6 +2140,229 @@ fn stubbed_volumes_are_found_only_where_unrar_looks() {
     assert!(payload().starts_with(&output.stdout));
 }
 
+const UNEXPECTED_END: &str = "Unexpected end of archive";
+const CORRUPT_HEADER: &str = "Corrupt header is found";
+const MAIN_CORRUPT: &str = "Main archive header is corrupt";
+
+/// Bytes that stand in for random ones, the same on every run.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_u32;
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as u8
+        })
+        .collect()
+}
+
+/// Checks every command on `name` against what unrar 7.20 does with an
+/// archive whose main header it can't read: `lines` on stderr, exit `code`,
+/// and nothing listed or extracted.
+fn assert_unreadable_main(dir: &Path, name: &str, details: &str, lines: &[&str], code: i32) {
+    let errors: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let heading = format!("\nArchive: {name}\nDetails: {details}\n");
+    let cases: [(&[&str], String); 8] = [
+        (&["l", "-idc"], format!("{heading}  0 files\n\n")),
+        (&["v", "-idc"], format!("{heading}  0 files\n\n")),
+        (&["lt", "-idc"], format!("{heading}\n")),
+        (&["lb"], String::new()),
+        (
+            &["t", "-idc"],
+            format!("\nTesting archive {name}\n\nNo files to extract\n"),
+        ),
+        (
+            &["x", "-idc", "-o+"],
+            format!("\nExtracting from {name}\n\nNo files to extract\n"),
+        ),
+        (
+            &["e", "-idc", "-o+"],
+            format!("\nExtracting from {name}\n\nNo files to extract\n"),
+        ),
+        (&["p"], String::new()),
+    ];
+    for (args, listing) in cases {
+        let mut args = [args, &[name]].concat();
+        if matches!(args[0], "x" | "e") {
+            args.push("out/");
+        }
+        let output = unrars(dir, &args);
+        let case = format!("{name} {args:?}");
+        assert_eq!(stderr(&output), errors, "{case}");
+        assert_eq!(output.status.code(), Some(code), "{case}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), listing, "{case}");
+    }
+    assert!(!dir.join("out").exists(), "{name}");
+}
+
+/// Issue #1012: unrar 7.20 takes a RAR 1.5-4 signature that no readable
+/// main header follows as a damaged archive, not as a file with no archive
+/// in it, and says what it found where the header should be.
+#[test]
+fn a_rar4_signature_without_a_main_header_is_a_damaged_archive() {
+    let dir = scratch::case("unrars-rar4-unreadable-main");
+    let signature = b"Rar!\x1a\x07\x00";
+    let text = b"hello world, this is just some text that follows the signature\n".repeat(2);
+    // A whole main header whose checksum is wrong, and nothing after it.
+    let mut main = [0x00, 0x00, 0x73, 0x00, 0x00, 13, 0, 0, 0, 0, 0, 0, 0];
+    let crc = rars::crc32::crc32(&main[2..]) as u16;
+    main[..2].copy_from_slice(&(!crc).to_le_bytes());
+    let cases: [(&str, Vec<u8>, &[&str], i32); 7] = [
+        (
+            "bare.rar",
+            Vec::new(),
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            1,
+        ),
+        (
+            "cut.rar",
+            b"\xcf\x90\x73\x00".to_vec(),
+            &[CORRUPT_HEADER, MAIN_CORRUPT, UNEXPECTED_END],
+            3,
+        ),
+        (
+            "zeros.rar",
+            vec![0; 100],
+            &[CORRUPT_HEADER, MAIN_CORRUPT, CORRUPT_HEADER],
+            3,
+        ),
+        (
+            "text.rar",
+            text,
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            3,
+        ),
+        (
+            "ff.rar",
+            vec![0xff; 100],
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            3,
+        ),
+        (
+            "noise.rar",
+            noise(100),
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            3,
+        ),
+        ("checksum.rar", main.to_vec(), &[MAIN_CORRUPT], 3),
+    ];
+    for (name, tail, lines, code) in cases {
+        fs::write(dir.join(name), [&signature[..], &tail].concat()).unwrap();
+        assert_unreadable_main(&dir, name, "RAR 1.5", lines, code);
+    }
+
+    // A RAR 1.3 signature alone is still no archive.
+    fs::write(dir.join("rar13.rar"), b"RE~^").unwrap();
+    let output = unrars(&dir, &["l", "-idc", "rar13.rar"]);
+    assert_eq!(stdout(&output), "\nrar13.rar is not RAR archive\n");
+    let output = unrars(&dir, &["x", "-idc", "rar13.rar", "out/"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "ERROR: Bad archive rar13.rar\n");
+}
+
+/// Issue #1012: the same for RAR 5, where unrar reports, and passes over,
+/// each header that fails its checksum before the one it gives up on.
+#[test]
+fn a_rar5_signature_without_a_main_header_is_a_damaged_archive() {
+    let dir = scratch::case("unrars-rar5-unreadable-main");
+    let signature = b"Rar!\x1a\x07\x01\x00";
+    let text = b"hello world, this is just some text that follows the signature\n".repeat(2);
+    let cases: [(&str, Vec<u8>, &[&str], i32); 6] = [
+        (
+            "bare.rar",
+            Vec::new(),
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            1,
+        ),
+        (
+            "cut.rar",
+            b"\xcf\x90\x73\x00".to_vec(),
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            1,
+        ),
+        (
+            "zeros.rar",
+            vec![0; 100],
+            &[CORRUPT_HEADER, MAIN_CORRUPT, CORRUPT_HEADER],
+            3,
+        ),
+        (
+            "ff.rar",
+            vec![0xff; 100],
+            &[CORRUPT_HEADER, MAIN_CORRUPT, CORRUPT_HEADER],
+            3,
+        ),
+        (
+            "text.rar",
+            text,
+            &[CORRUPT_HEADER, UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            3,
+        ),
+        // A 3-byte header whose checksum is wrong, then the end of the file.
+        (
+            "checksum.rar",
+            b"\x11\x22\x33\x44\x03\x00\x00\x00".to_vec(),
+            &[CORRUPT_HEADER, MAIN_CORRUPT],
+            3,
+        ),
+    ];
+    for (name, tail, lines, code) in cases {
+        fs::write(dir.join(name), [&signature[..], &tail].concat()).unwrap();
+        assert_unreadable_main(&dir, name, "RAR 5", lines, code);
+    }
+}
+
+/// Issue #1012: unrar opens a false signature in an SFX stub as the
+/// archive, and doesn't look on for the real one after it.
+#[test]
+fn a_false_signature_in_a_stub_hides_the_archive_after_it() {
+    let dir = scratch::case("unrars-false-signature");
+    let archive = |version| {
+        let mut builder = Builder::new(version).store(true);
+        builder
+            .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap()
+    };
+    let cases: [(&str, &[u8], ArchiveVersion, &str); 2] = [
+        (
+            "rar4.exe",
+            b"Rar!\x1a\x07\x00",
+            ArchiveVersion::Rar29,
+            "RAR 1.5, SFX",
+        ),
+        (
+            "rar5.exe",
+            b"Rar!\x1a\x07\x01\x00",
+            ArchiveVersion::Rar50,
+            "RAR 5, SFX",
+        ),
+    ];
+    for (name, signature, version, details) in cases {
+        let bytes = [&[0; 100][..], signature, &[0; 200], &archive(version)].concat();
+        fs::write(dir.join(name), bytes).unwrap();
+        let lines = [CORRUPT_HEADER, MAIN_CORRUPT, CORRUPT_HEADER];
+        assert_unreadable_main(&dir, name, details, &lines, 3);
+    }
+}
+
+/// Issue #1012: a RAR 1.5-4 main header that fails its checksum, followed by
+/// headers that read, is only corrupt to unrar, which reads on past it.
+#[test]
+fn a_rar4_main_header_checksum_is_named_alone() {
+    let dir = scratch::case("unrars-rar4-main-checksum");
+    let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    let mut bytes = builder.to_bytes().unwrap();
+    bytes[7] ^= 1;
+    fs::write(dir.join("main.rar"), bytes).unwrap();
+    let output = unrars(&dir, &["t", "-idc", "main.rar"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stderr(&output), format!("{MAIN_CORRUPT}\n"));
+    assert!(stdout(&output).contains("a.txt"), "{}", stdout(&output));
+}
+
 /// Issue #567: RAR 5 times are UTC and listed in local time.
 #[cfg(unix)]
 #[test]

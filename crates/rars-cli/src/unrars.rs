@@ -580,6 +580,9 @@ struct Tally {
     aborted: bool,
     /// Files named as archives that unrar finds no archive in.
     refused: usize,
+    /// Archives whose main header unrar can't read, so it has nothing in
+    /// them to work on.
+    unreadable: usize,
     /// The run reads more than one archive, so a listing passes over files
     /// that aren't archives without a word.
     several: bool,
@@ -690,7 +693,7 @@ fn run(invocation: &Invocation) -> i32 {
         }
     };
     if tally.code != OK {
-        if tally.worked == 0 && tally.refused > 0 {
+        if tally.worked == 0 && (tally.refused > 0 || (tally.unreadable > 0 && !listing)) {
             no_files(out);
         }
         return tally.code;
@@ -716,7 +719,13 @@ fn run_archive(
 ) {
     let may_ask = invocation.password == PasswordSwitch::Unset;
     let mut path = path.to_path_buf();
-    let mut archive = match open_archive(out, &path, password, may_ask) {
+    let opened = open_archive(out, &path, password, may_ask);
+    if let Ok(result) = &opened {
+        if let Some((signature, main)) = unreadable_main(&path, result) {
+            return report_unreadable_main(invocation.command, out, &path, signature, &main, tally);
+        }
+    }
+    let mut archive = match opened {
         Err(StdinClosed) => return tally.abort(out, "\n\n"),
         Ok(Ok(archive)) => archive,
         Ok(Err(error)) if not_rar(&error) => return tally.refuse(invocation.command, out, &path),
@@ -2497,9 +2506,14 @@ fn report_header_damage(out: Out, archive: &Archive) -> usize {
     let mut errors = 0;
     for damage in archive.header_damage() {
         let Some(name) = header_member(archive, damage.offset) else {
-            out.error("Corrupt header is found");
-            if damage.offset == main_header_offset(archive) {
-                out.error("Main archive header is corrupt");
+            let main = damage.offset == main_header_offset(archive);
+            // unrar names a damaged RAR 1.5-4 main header without the line
+            // it gives every other damaged header.
+            if !main || archive.family() != rars::ArchiveFamily::Rar15To40 {
+                out.error(CORRUPT_HEADER);
+            }
+            if main {
+                out.error(MAIN_CORRUPT);
             }
             errors += 1;
             continue;
@@ -2515,6 +2529,288 @@ fn report_header_damage(out: Out, archive: &Archive) -> usize {
         errors += 2;
     }
     errors
+}
+
+const UNEXPECTED_END: &str = "Unexpected end of archive";
+const CORRUPT_HEADER: &str = "Corrupt header is found";
+const MAIN_CORRUPT: &str = "Main archive header is corrupt";
+
+/// What unrar reports of an archive whose main header it can't read, and
+/// the code it exits with. It lists no files from it, even where rars reads
+/// past the damage to find some.
+struct UnreadableMain {
+    lines: Vec<&'static str>,
+    code: i32,
+}
+
+/// The signature and verdict of an archive unrar finds but whose main header
+/// it can't read: either rars couldn't open it at all, or opened it past a
+/// damaged main header that no readable header follows.
+fn unreadable_main(
+    path: &Path,
+    opened: &rars::Result<Archive>,
+) -> Option<(rars::ArchiveSignature, UnreadableMain)> {
+    let signature = match opened {
+        Ok(archive) => {
+            let main = main_header_offset(archive);
+            if !archive
+                .header_damage()
+                .iter()
+                .any(|damage| damage.offset == main)
+            {
+                return None;
+            }
+            archive.signature()
+        }
+        Err(error) if not_rar(error) => {
+            archive_signature(path).filter(|&signature| unrar_finds(path, signature))?
+        }
+        Err(_) => return None,
+    };
+    // Every header unrar reads here ends within this much of the signature.
+    const RAR4_REACH: u64 = 2 * (u16::MAX as u64 + 7);
+    let start = (signature.offset + signature.length) as u64;
+    let window = match signature.family {
+        rars::ArchiveFamily::Rar15To40 => RAR4_REACH,
+        rars::ArchiveFamily::Rar50Plus => 1024 * 1024,
+        _ => return None,
+    };
+    let (bytes, rest) = read_window(path, start, window)?;
+    let main = match signature.family {
+        rars::ArchiveFamily::Rar15To40 => rar4_main(&bytes),
+        _ => rar5_main(&bytes, rest),
+    }?;
+    Some((signature, main))
+}
+
+/// Up to `window` bytes of the file from `start`, and how many bytes the
+/// file holds from there.
+fn read_window(path: &Path, start: u64, window: u64) -> Option<(Vec<u8>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let rest = file.metadata().ok()?.len().saturating_sub(start);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(window).read_to_end(&mut bytes).ok()?;
+    Some((bytes, rest))
+}
+
+/// unrar's verdict on a RAR 1.5-4 main header, given the bytes after the
+/// signature: `None` if it reads, or a readable header follows it.
+fn rar4_main(bytes: &[u8]) -> Option<UnreadableMain> {
+    let unreadable = |lines: Vec<&'static str>| {
+        Some(UnreadableMain {
+            code: if bytes.is_empty() { WARNING } else { CHECKSUM },
+            lines,
+        })
+    };
+    if bytes.is_empty() {
+        return unreadable(vec![UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END]);
+    }
+    if bytes.len() < 7 {
+        return unreadable(vec![CORRUPT_HEADER, MAIN_CORRUPT, UNEXPECTED_END]);
+    }
+    let size = usize::from(u16::from_le_bytes([bytes[5], bytes[6]]));
+    // A header too short to hold its own size is passed over as 7 bytes.
+    if size < 7 {
+        return unreadable(vec![CORRUPT_HEADER, MAIN_CORRUPT, rar4_header(bytes, 7)?]);
+    }
+    if bytes[2] == 0x73 {
+        rar4_header(bytes, 0)?;
+        return match rar4_header_after(bytes, size)? {
+            Some(next) => unreadable(vec![MAIN_CORRUPT, next, next]),
+            None => unreadable(vec![MAIN_CORRUPT]),
+        };
+    }
+    if size > bytes.len() {
+        return unreadable(vec![UNEXPECTED_END, MAIN_CORRUPT, rar4_header(bytes, 7)?]);
+    }
+    match rar4_header_after(bytes, size)? {
+        Some(next) => unreadable(vec![next, MAIN_CORRUPT, next]),
+        None => unreadable(vec![MAIN_CORRUPT]),
+    }
+}
+
+/// What unrar says reading a RAR 1.5-4 block header at `at`: `None` if the
+/// header reads.
+fn rar4_header(bytes: &[u8], at: usize) -> Option<&'static str> {
+    let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) else {
+        return Some(UNEXPECTED_END);
+    };
+    if rest.len() < 7 {
+        return Some(CORRUPT_HEADER);
+    }
+    let size = usize::from(u16::from_le_bytes([rest[5], rest[6]]));
+    if size < 7 {
+        return Some(CORRUPT_HEADER);
+    }
+    if size > rest.len() {
+        return Some(UNEXPECTED_END);
+    }
+    let crc = rars::crc32::crc32(&rest[2..size]) as u16;
+    (crc != u16::from_le_bytes([rest[0], rest[1]])).then_some(CORRUPT_HEADER)
+}
+
+/// [`rar4_header`] for the header after one that ends at `at`, `Some(None)`
+/// where the file ends there, and `None` where a readable header follows.
+fn rar4_header_after(bytes: &[u8], at: usize) -> Option<Option<&'static str>> {
+    if at == bytes.len() {
+        return Some(None);
+    }
+    rar4_header(bytes, at).map(Some)
+}
+
+/// What unrar finds reading a RAR 5 header.
+enum Rar5Header {
+    /// It reads, checksum and all.
+    Valid,
+    /// It fits in the file but fails its checksum; the next header is at
+    /// `next`, past any data the header claims.
+    Corrupt { next: u64 },
+    /// Its size can't be read, or is 0.
+    Unsized,
+    /// It runs past the end of the file.
+    Cut,
+}
+
+/// Reads a RAR 5 header at `at` in `bytes`, the first of `rest` bytes after
+/// the signature: `None` where it lies past what was read.
+fn rar5_header(bytes: &[u8], rest: u64, at: u64) -> Option<Rar5Header> {
+    if rest.saturating_sub(at) < 7 {
+        return Some(Rar5Header::Cut);
+    }
+    let start = usize::try_from(at).ok()?;
+    let head = bytes.get(start..)?.get(..7)?;
+    // unrar reads the size from at most 3 bytes.
+    let Some((size, length)) = vint(&head[4..]).filter(|&(size, _)| size > 0) else {
+        return Some(Rar5Header::Unsized);
+    };
+    let end = at + 4 + length as u64 + size;
+    if end > rest {
+        return Some(Rar5Header::Cut);
+    }
+    let block = bytes.get(start..usize::try_from(end).ok()?)?;
+    let stored = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+    if rars::crc32::crc32(&block[4..]) == stored {
+        return Some(Rar5Header::Valid);
+    }
+    Some(Rar5Header::Corrupt {
+        next: end.saturating_add(rar5_data_size(&block[4 + length..])),
+    })
+}
+
+/// The data size a RAR 5 header claims, read as unrar reads it whatever
+/// its checksum: type, flags, then the extra area's size and the data's.
+fn rar5_data_size(header: &[u8]) -> u64 {
+    let mut fields = header;
+    let mut next = || {
+        let (value, length) = vint(fields)?;
+        fields = &fields[length..];
+        Some(value)
+    };
+    let _kind = next();
+    let flags = next().unwrap_or(0);
+    if flags & 1 != 0 {
+        next();
+    }
+    if flags & 2 != 0 {
+        return next().unwrap_or(0);
+    }
+    0
+}
+
+/// A RAR 5 variable-length integer at the start of `bytes`, and its length.
+fn vint(bytes: &[u8]) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    for (index, &byte) in bytes.iter().take(10).enumerate() {
+        value |= u64::from(byte & 0x7f) << (7 * index);
+        if byte & 0x80 == 0 {
+            return Some((value, index + 1));
+        }
+    }
+    None
+}
+
+/// unrar's verdict on a RAR 5 main header, given the first bytes after the
+/// signature and how many there are: `None` if a header that reads comes
+/// before anything unrar gives up on. Headers that fail their checksum are
+/// each reported, and passed over.
+fn rar5_main(bytes: &[u8], rest: u64) -> Option<UnreadableMain> {
+    let mut lines = Vec::new();
+    let mut at = 0;
+    loop {
+        if at > 0 && at >= rest {
+            if at > rest {
+                lines.extend([UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END]);
+            } else {
+                lines.push(MAIN_CORRUPT);
+            }
+            break;
+        }
+        match rar5_header(bytes, rest, at)? {
+            Rar5Header::Valid => return None,
+            Rar5Header::Corrupt { next } => {
+                lines.push(CORRUPT_HEADER);
+                at = next;
+            }
+            Rar5Header::Cut => {
+                lines.extend([UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END]);
+                break;
+            }
+            Rar5Header::Unsized => {
+                // unrar then reads on 7 bytes further.
+                let next = match rar5_header(bytes, rest, at + 7)? {
+                    Rar5Header::Cut => UNEXPECTED_END,
+                    _ => CORRUPT_HEADER,
+                };
+                lines.extend([CORRUPT_HEADER, MAIN_CORRUPT, next]);
+                break;
+            }
+        }
+    }
+    let code = if lines.contains(&CORRUPT_HEADER) {
+        CHECKSUM
+    } else {
+        WARNING
+    };
+    Some(UnreadableMain { lines, code })
+}
+
+/// Reports an archive whose main header unrar can't read: what it found
+/// wrong, then a listing's header and nothing to list, or for `x`, `e` and
+/// `t` the archive's line and no files to extract.
+fn report_unreadable_main(
+    command: Command,
+    out: Out,
+    path: &Path,
+    signature: rars::ArchiveSignature,
+    main: &UnreadableMain,
+    tally: &mut Tally,
+) {
+    for line in &main.lines {
+        out.error(line);
+    }
+    let format = match signature.family {
+        rars::ArchiveFamily::Rar50Plus => "RAR 5",
+        _ => "RAR 1.5",
+    };
+    let notes = Notes {
+        sfx: signature.offset > 0,
+        ..Notes::default()
+    };
+    let heading = format!(
+        "\nArchive: {}\nDetails: {}\n",
+        path.display(),
+        notes.line(format)
+    );
+    match command {
+        Command::List(ListStyle::Bare) => {}
+        Command::List(ListStyle::Technical { .. }) => out.print(format_args!("{heading}\n")),
+        Command::List(_) => out.print(format_args!("{heading}  0 files\n\n")),
+        _ => announce(out, command, path),
+    }
+    tally.unreadable += 1;
+    tally.fail(main.code);
 }
 
 /// Where the main archive header starts: straight after the signature.
