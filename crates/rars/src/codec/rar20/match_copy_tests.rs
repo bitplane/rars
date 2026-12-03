@@ -17,7 +17,7 @@ fn scalar_copy(
         let byte = if zero {
             0
         } else {
-            state.raw_byte(state.current_pos() - offset)
+            state.output[state.current_pos() - offset - state.base_offset]
         };
         state.output.try_push(byte)?;
     }

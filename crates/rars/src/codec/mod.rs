@@ -7,6 +7,7 @@ pub(crate) mod fast;
 pub mod filters;
 #[cfg(any(test, feature = "write"))]
 mod huffman;
+mod lz_copy;
 #[cfg(any(test, feature = "write"))]
 mod match_finder;
 #[cfg(any(test, feature = "write"))]

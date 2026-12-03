@@ -549,6 +549,26 @@ fn unset_old_offset_match_uses_the_first_dictionary_byte() {
 }
 
 #[test]
+fn unset_old_offset_match_after_output_repeats_the_last_byte() {
+    // WinRAR 2.90 and RAR 3.93 write zeroes here and RAR 7 five zeroes; this
+    // pins what rars does until #954 settles it.
+    let mut main_lengths = [0u8; super::MAIN_COUNT];
+    main_lengths[b'a' as usize] = 1;
+    main_lengths[257] = 1;
+    let mut length_lengths = [0u8; super::LENGTH_COUNT];
+    length_lengths[0] = 1;
+    let mut decoder = Unpack20::new();
+    decoder.main = Huffman::from_lengths(&main_lengths).unwrap();
+    decoder.lengths = Huffman::from_lengths(&length_lengths).unwrap();
+    decoder.in_block = true;
+    decoder.bits.append(&[0b0100_0000]).unwrap(); // 'a', old offset 0, length slot 0.
+
+    decoder.decode_until(3, &mut std::io::empty()).unwrap();
+    assert_eq!(&*decoder.output, b"aaa");
+    assert_eq!((decoder.last_offset, decoder.last_length), (0, 2));
+}
+
+#[test]
 fn offset_slot_without_extra_bits_decodes_the_first_distance() {
     let mut decoder = Unpack20::new();
     decoder.offsets = Huffman::from_lengths(&[1, 1]).unwrap();
