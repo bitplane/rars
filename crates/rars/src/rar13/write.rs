@@ -461,7 +461,6 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
 
     // The coder is serial, so members behind a streaming one code beside it.
     const STREAMS_ALONE: bool = false;
-    const REPORTS_ENTRIES: bool = true;
 
     fn name(member: &'a Member<'a>) -> &'a [u8] {
         member.name
