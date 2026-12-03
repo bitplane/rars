@@ -1,5 +1,5 @@
 use crate::cli::RepairArgs;
-use crate::password::read_archive_path_prompting;
+use crate::password::{classify_rars_error, error_needs_password, prompt_password_if_tty};
 use crate::volumes::{infer_part_index, parse_rar3_rev_volume, path_has_extension};
 use crate::{resolve_password_args, CliError, CliResult};
 use rars::crc32::crc32;
@@ -7,8 +7,6 @@ use rars::volume_name::{self, VolumeNaming};
 use rars::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-const RAR50_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 
 pub(crate) fn cmd_repair(args: RepairArgs) -> CliResult<()> {
     let mut password = resolve_password_args(&args.password)?;
@@ -19,45 +17,37 @@ pub(crate) fn cmd_repair(args: RepairArgs) -> CliResult<()> {
         }
         return cmd_repair_volumes(&paths);
     }
-    let archive = read_archive_path_prompting(&paths[0], &mut password);
-    let options = match crate::password::password_bytes(&password) {
-        Some(password) => rars::ArchiveReadOptions::with_password(password),
-        None => rars::ArchiveReadOptions::new(),
-    };
-    match archive {
-        Ok(archive) => {
-            let report = archive
-                .repair_recovery_to_path_with_options(&paths[1], options)
-                .map_err(|err| {
-                    CliError::general(format!(
-                        "failed to repair archive '{}': {err}",
-                        paths[0].display()
-                    ))
-                })?;
-            print_repair_report(&paths[1], report);
-        }
-        Err(parse_error) => {
-            if !path_starts_with(&paths[0], RAR50_SIGNATURE)? {
-                return Err(parse_error);
+    let report = loop {
+        let options = match crate::password::password_bytes(&password) {
+            Some(password) => rars::ArchiveReadOptions::with_password(password),
+            None => rars::ArchiveReadOptions::new(),
+        };
+        match rars::ArchiveReader::repair_path_to_path_with_options(&paths[0], &paths[1], options) {
+            Ok(report) => break report,
+            Err(error) if password.is_none() && error_needs_password(&error) => {
+                match prompt_password_if_tty()? {
+                    Some(prompted) => password = Some(prompted),
+                    None => return Err(repair_error(&paths[0], error)),
+                }
             }
-            // Read as needed and published only once the repair parses.
-            let report = rars::rar50::repair_inline_recovery_to_path_with_options(
-                fs::File::open(&paths[0])?,
-                &paths[1],
-                options,
-            )
-            .map_err(|repair_error| {
-                format!(
-                    "failed to parse archive '{}': {}; raw inline recovery repair also failed: {}",
-                    paths[0].display(),
-                    parse_error,
-                    repair_error
-                )
-            })?;
-            print_repair_report(&paths[1], report);
+            Err(error) => return Err(repair_error(&paths[0], error)),
         }
-    }
+    };
+    print_repair_report(&paths[1], report);
     Ok(())
+}
+
+fn repair_error(path: &Path, error: Error) -> CliError {
+    let path = path.display();
+    classify_rars_error(error, |error| {
+        match error.root_cause() {
+        Error::UnsupportedSignature => format!("failed to identify archive '{path}': {error}"),
+        Error::RepairFallbackFailed { parse, repair } => format!(
+            "failed to parse archive '{path}': {parse}; raw inline recovery repair also failed: {repair}"
+        ),
+        _ => format!("failed to repair archive '{path}': {error}"),
+    }
+    })
 }
 
 fn print_repair_report(path: &Path, report: rars::RecoveryRepairReport) {
@@ -77,13 +67,6 @@ fn print_repair_report(path: &Path, report: rars::RecoveryRepairReport) {
     } else {
         println!("{}; wrote {path}", actions.join(", "));
     }
-}
-
-fn path_starts_with(path: &Path, prefix: &[u8]) -> CliResult<bool> {
-    let mut file = fs::File::open(path)?;
-    let mut buf = vec![0; prefix.len()];
-    let read = std::io::Read::read(&mut file, &mut buf)?;
-    Ok(read == prefix.len() && buf == prefix)
 }
 
 fn cmd_repair_volumes(paths: &[PathBuf]) -> CliResult<()> {
@@ -242,6 +225,8 @@ fn repaired_volume_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RAR50_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 
     fn fixture(family: &str, name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))

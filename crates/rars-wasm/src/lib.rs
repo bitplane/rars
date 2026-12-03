@@ -2232,14 +2232,10 @@ fn repair_core(
     data: &[u8],
     password: Option<&[u8]>,
 ) -> rars_rs::Result<rars_rs::RecoveryRepairResult> {
-    let options = || match password {
-        Some(password) => rars_rs::ArchiveReadOptions::with_password(password),
-        None => rars_rs::ArchiveReadOptions::new(),
-    };
-    match rars_rs::ArchiveReader::read_with_options(data, options()) {
-        Ok(archive) => archive.repair_recovery_with_report(password),
-        Err(_) => rars_rs::rar50::repair_inline_recovery_bytes_with_options(data, options()),
-    }
+    rars_rs::ArchiveReader::repair_with_options(
+        data,
+        rars_rs::ArchiveReadOptions::with_optional_password(password),
+    )
 }
 
 #[wasm_bindgen]

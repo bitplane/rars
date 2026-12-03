@@ -160,7 +160,7 @@ pub(crate) fn ensure_password_for_extract(
     ensure_password_for_archives_extract(std::slice::from_ref(archive), password)
 }
 
-fn prompt_password_if_tty() -> CliResult<Option<Password>> {
+pub(crate) fn prompt_password_if_tty() -> CliResult<Option<Password>> {
     if !should_prompt_password(std::io::stdin().is_terminal()) {
         return Ok(None);
     }

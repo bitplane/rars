@@ -3589,28 +3589,6 @@ fn check_python_cancellation(cancellation: Option<&CancellationToken>) -> PyResu
     Ok(())
 }
 
-/// Reads a whole file, polling for cancellation between chunks.
-fn read_path_to_end(path: &Path, cancellation: Option<&CancellationToken>) -> PyResult<Vec<u8>> {
-    use std::io::Read;
-    check_python_cancellation(cancellation)?;
-    let mut file = fs::File::open(path).map_err(map_io_error)?;
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; READ_CHUNK];
-    loop {
-        check_python_cancellation(cancellation)?;
-        let count = match file.read(&mut buffer) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result.map_err(map_io_error)?,
-        };
-        if count == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&buffer[..count]);
-    }
-    check_python_cancellation(cancellation)?;
-    Ok(bytes)
-}
-
 #[pyclass(frozen, module = "rars")]
 struct PasswordCheck {
     #[pyo3(get)]
@@ -3799,7 +3777,7 @@ fn repair(
     check_python_cancellation(cancellation)?;
     py.detach(|| {
         let read_options = python_read_options(options, password.as_deref());
-        let (data, report) = repair_core(source, read_options, output.as_deref(), cancellation)?;
+        let (data, report) = repair_core(source, read_options, output.as_deref())?;
         Ok(RepairResult {
             data,
             report: report.into(),
@@ -3809,89 +3787,35 @@ fn repair(
 
 /// Opens the source as `RarFile` does, so a path or seekable file object is
 /// read on demand. With `output`, the repair goes straight to the file and
-/// `None` comes back, a source that will not parse included. Only that
-/// damaged-header fallback without `output` reads the source whole, as it
-/// returns the repaired archive whole. A parsing cancellation must not start
-/// the fallback.
+/// `None` comes back.
 fn repair_core(
     source: ArchiveInput,
     options: rars_rs::ArchiveReadOptions<'_>,
     output: Option<&Path>,
-    cancellation: Option<&CancellationToken>,
 ) -> PyResult<(Option<Vec<u8>>, rars_rs::RecoveryRepairReport)> {
-    let opened = match &source {
-        ArchiveInput::Bytes(bytes) => rars_rs::ArchiveReader::read_with_options(bytes, options),
-        ArchiveInput::Path(path) => rars_rs::ArchiveReader::read_path_with_options(path, options),
-        ArchiveInput::Reader(PyFileReader(file)) => {
-            let reader = PyFileReader(Python::attach(|py| file.clone_ref(py)));
-            rars_rs::ArchiveReader::read_reader_with_options(reader, options)
+    use rars_rs::ArchiveReader;
+    match (source, output) {
+        (ArchiveInput::Bytes(bytes), Some(output)) => {
+            ArchiveReader::repair_to_path_with_options(&bytes, output, options).map(|r| (None, r))
         }
-    };
-    let repaired = match opened {
-        Ok(archive) => {
-            return match output {
-                Some(path) => archive
-                    .repair_recovery_to_path_with_options(path, options)
-                    .map(|report| (None, report)),
-                None => archive
-                    .repair_recovery_with_options(options)
-                    .map(|repaired| (Some(repaired.data), repaired.report)),
-            }
-            .map_err(map_error);
+        (ArchiveInput::Path(path), Some(output)) => {
+            ArchiveReader::repair_path_to_path_with_options(path, output, options)
+                .map(|report| (None, report))
         }
-        Err(error) if error.kind() == rars_rs::ErrorKind::Cancelled => {
-            return Err(map_error(error))
+        (ArchiveInput::Reader(reader), Some(output)) => {
+            ArchiveReader::repair_reader_to_path_with_options(reader, output, options)
+                .map(|report| (None, report))
         }
-        Err(_) if output.is_some() => {
-            let output = output.expect("checked above");
-            let report = match source {
-                ArchiveInput::Bytes(bytes) => {
-                    rars_rs::rar50::repair_inline_recovery_to_path_with_options(
-                        io::Cursor::new(bytes),
-                        output,
-                        options,
-                    )
-                }
-                ArchiveInput::Path(path) => {
-                    rars_rs::rar50::repair_inline_recovery_to_path_with_options(
-                        fs::File::open(path).map_err(map_io_error)?,
-                        output,
-                        options,
-                    )
-                }
-                ArchiveInput::Reader(PyFileReader(file)) => {
-                    rars_rs::rar50::repair_inline_recovery_to_path_with_options(
-                        PyFileReader(file),
-                        output,
-                        options,
-                    )
-                }
-            };
-            return report.map(|report| (None, report)).map_err(map_error);
+        (ArchiveInput::Bytes(bytes), None) => ArchiveReader::repair_with_options(&bytes, options)
+            .map(|repaired| (Some(repaired.data), repaired.report)),
+        (ArchiveInput::Path(path), None) => ArchiveReader::repair_path_with_options(path, options)
+            .map(|repaired| (Some(repaired.data), repaired.report)),
+        (ArchiveInput::Reader(reader), None) => {
+            ArchiveReader::repair_reader_with_options(reader, options)
+                .map(|repaired| (Some(repaired.data), repaired.report))
         }
-        Err(_) => {
-            let bytes = match source {
-                ArchiveInput::Bytes(bytes) => bytes,
-                ArchiveInput::Path(path) => read_path_to_end(&path, cancellation)?,
-                ArchiveInput::Reader(PyFileReader(file)) => Python::attach(|py| {
-                    let file = file.bind(py);
-                    file.call_method1("seek", (0,))?;
-                    py_read_to_end(file, cancellation.map(|token| &token.inner))
-                })?,
-            };
-            rars_rs::rar50::repair_inline_recovery_bytes_with_options(&bytes, options)
-                .map_err(map_error)?
-        }
-    };
-    match output {
-        Some(path) => {
-            repaired
-                .write_to_path(path, cancellation.map(|token| &token.inner))
-                .map_err(map_error)?;
-            Ok((None, repaired.report))
-        }
-        None => Ok((Some(repaired.data), repaired.report)),
     }
+    .map_err(map_error)
 }
 
 #[pymodule]
@@ -5505,7 +5429,7 @@ mod tests {
         let options = rars_rs::ArchiveReadOptions::default().with_cancellation(&token.inner);
         Python::initialize();
         let source = ArchiveInput::Bytes(b"not an archive".to_vec());
-        let error = repair_core(source, options, None, Some(&token)).unwrap_err();
+        let error = repair_core(source, options, None).unwrap_err();
         Python::attach(|py| assert!(error.is_instance_of::<Cancelled>(py)));
     }
 
