@@ -1,5 +1,6 @@
 //! RAR compression codecs, filters, PPMd, and RARVM components used by `rars`.
 
+mod bit_reader;
 mod cached_bits;
 mod canonical;
 pub(crate) mod fast;

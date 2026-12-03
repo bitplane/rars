@@ -2568,7 +2568,7 @@ fn lz_encoder_uses_weighted_rar29_huffman_tables() {
     }
     let packed = Unpack29Encoder::new().encode_member(&input).unwrap();
     let mut decoder = Unpack29::new();
-    decoder.bits.append(&packed);
+    decoder.bits.append(&packed).unwrap();
     decoder.read_tables().unwrap();
     let main_lengths = &decoder.levels[..MAIN_COUNT];
     let nonzero_lengths = main_lengths
