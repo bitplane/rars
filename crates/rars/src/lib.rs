@@ -787,7 +787,7 @@ pub struct ArchiveMemberMeta {
 
 impl ArchiveMemberMeta {
     /// Whether reading the member gives bytes: a file, or a RAR 5 redirection that stores data.
-    pub(crate) fn has_payload(&self) -> bool {
+    pub fn has_payload(&self) -> bool {
         !self.is_directory && (!self.is_redirection || self.packed_size > 0)
     }
 

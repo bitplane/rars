@@ -13,6 +13,7 @@ import { lstat, mkdtemp, readdir, readFile, readlink, rm, stat, writeFile } from
 import path from "node:path";
 import os from "node:os";
 import assert from "node:assert/strict";
+import { withSymlinkRecord } from "./npm-test-headers.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -469,6 +470,21 @@ await check("progress reports the engine's stages in bytes", async () => {
     // The engine's events count the member's decoded bytes.
     assert.ok(seen.some((event) => event.total === LARGE.length && event.completed === LARGE.length), phase);
   }
+});
+
+await check("a redirection that stores data reads the same with progress", async () => {
+  const writer = new RarWriter({ version: "rar50" }).add("large.txt", LARGE).add("hello.txt", HELLO);
+  const archive = await RarArchive.open(withSymlinkRecord(await writer.bytes(), "large.txt", "target"));
+  const entry = archive.get("large.txt");
+  assert.equal(entry.isLink, true);
+  assert.deepEqual(await entry.bytes(), LARGE);
+  assert.deepEqual(await entry.bytes({ onProgress: () => {} }), LARGE);
+  assert.deepEqual(await archive.readMany(["hello.txt", "large.txt"], { onProgress: () => {} }), [HELLO, LARGE]);
+  // The engine's own events; the last one counts what the call returned, nothing for a test.
+  const tested = [];
+  await archive.test({ onProgress: (event) => tested.push(event) });
+  const both = LARGE.length + HELLO.length;
+  assert.ok(tested.some((event) => event.total === both && event.completed === both));
 });
 
 await check("codec work leaves the Node event loop responsive", async () => {

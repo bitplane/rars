@@ -124,6 +124,22 @@ impl Archive {
         indices: &[usize],
         options: ArchiveReadOptions<'_>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
+        self.read_members_at_wrapped(indices, options, |_, writer| writer)
+    }
+
+    /// Reads as [`Self::read_members_at_with_options`] does, passing each selected
+    /// payload's destination through `wrap` before decoding into it, so a caller can
+    /// watch the bytes arrive.
+    ///
+    /// `wrap` is called once per distinct selected payload, in archive order, and the
+    /// writer it returns must pass every byte on to the one it was given. Solid
+    /// predecessors decoded only for their history are not shown to it.
+    pub fn read_members_at_wrapped(
+        &self,
+        indices: &[usize],
+        options: ArchiveReadOptions<'_>,
+        mut wrap: impl FnMut(&crate::ArchiveMember, Box<dyn Write>) -> Box<dyn Write>,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
         options.check_cancelled()?;
         let batch = ReadBatch::new(indices);
         if indices.is_empty() {
@@ -134,7 +150,10 @@ impl Archive {
         };
         self.extract_with_control(options, |member| {
             Ok(selector.decide(member, |index| {
-                batch.writer(index).expect("only chosen members open")
+                wrap(
+                    member,
+                    batch.writer(index).expect("only chosen members open"),
+                )
             }))
         })?;
         Ok(batch.finish())

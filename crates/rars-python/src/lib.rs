@@ -917,7 +917,7 @@ impl ReadProgress {
     fn list(&self, infos: &[RarInfo], chosen: &dyn Fn(usize) -> bool) {
         let mut state = self.lock();
         for info in infos {
-            if chosen(info.member_index) && !info.is_directory && !info.is_redirection {
+            if chosen(info.member_index) && info.has_payload {
                 state.seen_bytes += info.file_size;
                 state.seen_entries += 1;
             }
@@ -1051,12 +1051,7 @@ impl ReadProgress {
 impl ReadState {
     /// A split member counts at its last part, the only one sure to record its whole size.
     fn see(&mut self, meta: &rars_rs::ArchiveMemberMeta, chosen: bool) {
-        if !self.listed
-            && chosen
-            && !meta.is_split_after
-            && !meta.is_directory
-            && !meta.is_redirection
-        {
+        if !self.listed && chosen && !meta.is_split_after && meta.has_payload() {
             self.seen_bytes += meta.unpacked_size;
             self.seen_entries += 1;
         }
@@ -1170,6 +1165,7 @@ struct RarInfo {
     file_attr: u64,
     is_directory: bool,
     is_redirection: bool,
+    has_payload: bool,
     /// The volume the member starts in, counting the first as 0; Python counts from 1.
     volume: usize,
 }
@@ -2685,7 +2681,10 @@ impl RarFile {
             py.detach(|| match &progress {
                 None => self.archive.read_members_at_with_options(indices, options),
                 Some(progress) => {
-                    read_counted(&self.archive, &selected, indices, options, progress)
+                    self.archive
+                        .read_members_at_wrapped(indices, options, |member, writer| {
+                            Box::new(progress.counted(&member.meta.name, writer))
+                        })
                 }
             })
             .map_err(map_error)
@@ -4460,70 +4459,16 @@ fn finished<T>(progress: &Option<Arc<ReadProgress>>, result: PyResult<T>) -> PyR
     }
 }
 
-/// `read_members_at_with_options` keeps its buffers to itself, so a counted read chooses members the same way here.
-fn read_counted(
-    archive: &rars_rs::Archive,
-    selected: &HashSet<usize>,
-    indices: &[usize],
-    options: rars_rs::ArchiveReadOptions<'_>,
-    progress: &Arc<ReadProgress>,
-) -> rars_rs::Result<Vec<Option<Vec<u8>>>> {
-    let mut buffers = HashMap::new();
-    let last = archive
-        .member_refs()
-        .enumerate()
-        .filter(|(index, member)| {
-            selected.contains(index) && !member.is_directory() && !member.is_redirection()
-        })
-        .map(|(index, _)| index)
-        .last();
-    if let Some(last) = last {
-        let solid = archive.is_solid();
-        let mut current = 0;
-        archive.extract_with_control(options, |member| {
-            let index = current;
-            current += 1;
-            let meta = &member.meta;
-            if index > last {
-                return Ok(rars_rs::ExtractionDecision::Stop);
-            }
-            if meta.is_directory || meta.is_redirection {
-                return Ok(rars_rs::ExtractionDecision::Skip);
-            }
-            if selected.contains(&index) {
-                let buffer = Arc::new(Mutex::new(Vec::new()));
-                buffers.insert(index, Arc::clone(&buffer));
-                return Ok(rars_rs::ExtractionDecision::Extract(Box::new(
-                    progress.counted(&meta.name, SharedBuffer(buffer)),
-                )));
-            }
-            Ok(if solid {
-                rars_rs::ExtractionDecision::Extract(Box::new(io::sink()))
-            } else {
-                rars_rs::ExtractionDecision::Skip
-            })
-        })?;
-    }
-    Ok(indices
-        .iter()
-        .map(|index| {
-            buffers
-                .get(index)
-                .map(|buffer| buffer.lock().expect("read buffer lock poisoned").clone())
-        })
-        .collect())
-}
-
 /// Testing a lone archive hands over no decoded bytes, so its progress moves a member at a time.
 fn test_counted(
     archive: &rars_rs::Archive,
     options: rars_rs::ArchiveReadOptions<'_>,
     progress: &ReadProgress,
 ) -> rars_rs::Result<()> {
-    // The callback names regular entries and directories in archive order, skipping redirections.
+    // The callback names directories and every member with a payload in archive order.
     let mut sizes = archive
         .members()
-        .filter(|member| !member.meta.is_redirection)
+        .filter(|member| member.meta.is_directory || member.meta.has_payload())
         .map(|member| (!member.meta.is_directory).then_some(member.meta.unpacked_size));
     let mut previous = 0;
     archive.test_with_options_and_callback(options, |meta| {
@@ -4786,6 +4731,7 @@ fn info_from_member_named(member: rars_rs::ArchiveMember, filename: String) -> R
     let nanoseconds =
         |time: Option<rars_rs::Timestamp>| time.map(rars_rs::Timestamp::unix_nanoseconds);
     let attr_source = member.meta.attr_source();
+    let has_payload = member.meta.has_payload();
     RarInfo {
         member_index: 0,
         archive_identity: None,
@@ -4808,6 +4754,7 @@ fn info_from_member_named(member: rars_rs::ArchiveMember, filename: String) -> R
         file_attr: member.meta.file_attr,
         is_directory: member.meta.is_directory,
         is_redirection: member.meta.is_redirection,
+        has_payload,
         volume: 0,
     }
 }
