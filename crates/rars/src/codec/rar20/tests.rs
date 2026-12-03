@@ -551,7 +551,7 @@ fn unset_old_offset_match_uses_the_first_dictionary_byte() {
 #[test]
 fn unset_old_offset_match_after_output_repeats_the_last_byte() {
     // WinRAR 2.90 and RAR 3.93 write zeroes here and RAR 7 five zeroes; this
-    // pins what rars does until that is settled.
+    // pins what rars does until #954 settles it.
     let mut main_lengths = [0u8; super::MAIN_COUNT];
     main_lengths[b'a' as usize] = 1;
     main_lengths[257] = 1;
