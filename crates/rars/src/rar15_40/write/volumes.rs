@@ -381,13 +381,20 @@ pub(super) fn split_members(
         // Independent members are prepared side by side and packed in order.
         // Each is charged as it is let in, and keeps the charge until it is
         // packed; only a member let in with nothing held waits for room.
+        // A streamed member is coded as it is packed, and spreads its coding
+        // across the pool only when nothing else runs, so nothing is let in
+        // behind it until it is packed.
+        let streaming = std::cell::Cell::new(false);
         let indices: Vec<usize> = (0..members.len()).collect();
         crate::parallel::map_slice_windowed(
             &indices,
             crate::parallel::sliding_window(),
             |&index, opens| {
+                if streaming.get() && !opens {
+                    return Ok(None);
+                }
                 let member = &members[index];
-                admit_to_window(
+                let admitted = admit_to_window(
                     member,
                     options,
                     coding,
@@ -398,7 +405,14 @@ pub(super) fn split_members(
                 )
                 .map_err(|error| {
                     crate::write_stream::member_error(error, member.name, "preparing volume member")
-                })
+                })?;
+                if admitted
+                    .as_ref()
+                    .is_some_and(|admitted| admitted.unpacked_size.is_none())
+                {
+                    streaming.set(true);
+                }
+                Ok(admitted)
             },
             |&index, admitted| {
                 let member = &members[index];
@@ -412,7 +426,12 @@ pub(super) fn split_members(
                     },
                 )
             },
-            |&index, prepared| emit(&members[index], reserves[index], prepared, &mut None),
+            |&index, prepared| {
+                if matches!(prepared, VolumePrepared::Streams(_)) {
+                    streaming.set(false);
+                }
+                emit(&members[index], reserves[index], prepared, &mut None)
+            },
         )?;
     } else {
         for (member, &reserve) in members.iter().zip(&reserves) {
