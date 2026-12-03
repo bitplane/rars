@@ -497,9 +497,14 @@ impl Archive {
                     issues.push("volume layout".into());
                 }
 
+                use crate::rar50::HFL_SKIP_IF_UNKNOWN;
+                // Service headers are written again with the writer's host,
+                // so the source's Windows or Unix host is not metadata to keep.
+                let known_host = |host: u64| matches!(host, 0 | 1);
+
                 if !main.rewrite_metadata_complete
                     || main.archive_flags & !0x1f != 0
-                    || main.block.flags & !1 != 0
+                    || main.block.flags & !(1 | HFL_SKIP_IF_UNKNOWN) != 0
                     || main.block.data_size.unwrap_or(0) != 0
                 {
                     issues.push("main header metadata, extra records or unknown flags".into());
@@ -569,9 +574,9 @@ impl Archive {
                                     || service.modification_time().is_some()
                                     || service.file_times.is_some()
                                     || service.file_flags & !4 != 0
-                                    || service.block.flags & !3 != 0
+                                    || service.block.flags & !(3 | HFL_SKIP_IF_UNKNOWN) != 0
                                     || service.attributes != 0
-                                    || service.host_os != 0
+                                    || !known_host(service.host_os)
                                     || service.compression_info != 0
                                     || (service.name == b"RR"
                                         && !service.recovery_record().ok().flatten().is_some_and(
@@ -593,9 +598,9 @@ impl Archive {
                                 || service.modification_time().is_some()
                                 || service.file_times.is_some()
                                 || service.file_flags & !4 != 0
-                                || service.block.flags & !3 != 0
+                                || service.block.flags & !(3 | HFL_SKIP_IF_UNKNOWN) != 0
                                 || service.attributes != 0
-                                || service.host_os != 0
+                                || !known_host(service.host_os)
                                 || service.compression_info & !0x7fff != 0
                                 || service.compression_info & 0x7f != 0
                             {
@@ -610,7 +615,9 @@ impl Archive {
                             // Canonical end headers contain only type, block flags
                             // and end flags. Reject extra fields instead of silently
                             // certifying metadata this reader does not expose.
-                            if end.flags != 0 || end.block.flags != 0 || end.block.header_size != 3
+                            if end.flags != 0
+                                || end.block.flags & !HFL_SKIP_IF_UNKNOWN != 0
+                                || end.block.header_size != 3
                             {
                                 issues.push(
                                     "end header flags, volume continuation or extra metadata"
