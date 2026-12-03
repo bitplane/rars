@@ -5652,8 +5652,10 @@ mod tests {
             assert_eq!(methods, [0x30; 2], "RAR 2.9, solid: {solid}");
         }
 
-        let mut options = WriterOptions::default();
-        options.compression_level = Some(0);
+        let options = WriterOptions {
+            compression_level: Some(0),
+            ..Default::default()
+        };
         let volumes = write_compressed_volumes(rar13_entry(b"A.TXT"), options, 1024).unwrap();
         let volumes: Vec<_> = volumes
             .iter()
