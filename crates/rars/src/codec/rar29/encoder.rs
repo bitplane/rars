@@ -3187,11 +3187,11 @@ fn parse_block<C: Candidates>(
     let looks_random = NearMatches::looks_random(entropy);
     let mut tokens = parse_range(data, start, end, finder, options, looks_random, progress)?;
     let fresh = EncoderMatchState::default();
-    let refiner = match options.optimal_parse_passes {
+    let mut refiner = match options.optimal_parse_passes {
         0 => None,
         _ => optimal_parse::Refiner::new(data, start, end, &*finder, options),
     };
-    if let Some(refiner) = &refiner {
+    if let Some(refiner) = &mut refiner {
         tokens = refiner
             .refine(data, (start, end), options, tokens, (fresh, fresh))?
             .0;
@@ -3232,7 +3232,7 @@ fn parse_block<C: Candidates>(
         }]);
     }
     let pieces = block_split::split(start, end, tokens, counted)?;
-    let Some(refiner) = refiner.filter(|_| pieces.len() > 1) else {
+    let Some(mut refiner) = refiner.filter(|_| pieces.len() > 1) else {
         return Ok(pieces);
     };
     // Coming in with the offsets the pieces before it now leave, which the

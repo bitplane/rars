@@ -55,6 +55,9 @@ const ABSENT_BITS: u32 = 8;
 pub(super) struct Refiner {
     start: usize,
     found: Found,
+    /// The parse's node and pair tables, kept for each range it prices.
+    nodes: Vec<Node>,
+    pairs: Vec<u32>,
 }
 
 impl Refiner {
@@ -73,6 +76,8 @@ impl Refiner {
         Some(Self {
             start,
             found: Found::collect(data, start, end, finder, options),
+            nodes: Vec::new(),
+            pairs: Vec::new(),
         })
     }
 
@@ -84,7 +89,7 @@ impl Refiner {
     /// pass, and stay in the running only if they still code from `state`.
     /// Returns the tokens kept and the bits they code to.
     pub(super) fn refine(
-        &self,
+        &mut self,
         data: &[u8],
         (start, end): (usize, usize),
         options: EncodeOptions,
@@ -101,7 +106,8 @@ impl Refiner {
         let mut best = tokens;
         for _ in 0..options.optimal_parse_passes {
             let prices = Prices::new(&best_table);
-            let next = shortest_path(data, start, end, &found, &prices, options, state);
+            let scratch = (&mut self.nodes, &mut self.pairs);
+            let next = shortest_path(data, start, end, &found, &prices, options, state, scratch);
             let table = table_lengths_for_tokens(&next, state, 0)?;
             let bits = block_bits(&next, &table, state)?;
             if bits >= best_bits {
@@ -493,7 +499,9 @@ fn candidate_lengths(covered: usize, longest: usize, base: usize, mut offer: imp
     }
 }
 
-/// The cheapest route through `start..end` under `prices`.
+/// The cheapest route through `start..end` under `prices`, in `nodes` and
+/// `pairs`, which it fills afresh.
+#[allow(clippy::too_many_arguments)]
 fn shortest_path(
     data: &[u8],
     start: usize,
@@ -502,15 +510,18 @@ fn shortest_path(
     prices: &Prices,
     options: EncodeOptions,
     state: EncoderMatchState,
+    (nodes, pairs): (&mut Vec<Node>, &mut Vec<u32>),
 ) -> Vec<EncodeToken> {
     let span = end - start;
-    let mut nodes = vec![Node::UNREACHED; span + 1];
+    nodes.clear();
+    nodes.resize(span + 1, Node::UNREACHED);
     nodes[0].cost = 0;
     nodes[0].state = RouteState::of(&state);
     let mut next_run = 0usize;
     let mut committed_through = 0usize;
     // The newest position of each two-byte pair, for the short-offset tokens.
-    let mut pairs = vec![u32::MAX; 1 << 16];
+    pairs.clear();
+    pairs.resize(1 << 16, u32::MAX);
     let pair = |pos: usize| usize::from(u16::from_le_bytes([data[pos], data[pos + 1]]));
     for pos in start.saturating_sub(256)..start {
         pairs[pair(pos)] = pos as u32;
@@ -552,7 +563,7 @@ fn shortest_path(
             }
         };
 
-        relax(&mut nodes, 1, 0, prices.literal(data[pos]));
+        relax(nodes, 1, 0, prices.literal(data[pos]));
         let mut longest = 0usize;
 
         for (rep, &offset) in state.old_offsets.iter().enumerate() {
@@ -570,7 +581,7 @@ fn shortest_path(
             let at = OffsetPrices::new(prices, &state, offset);
             let mut offer = |length| {
                 if let Some(price) = at.of(length) {
-                    relax(&mut nodes, length, offset, price);
+                    relax(nodes, length, offset, price);
                     longest = longest.max(length);
                 }
             };
@@ -584,7 +595,7 @@ fn shortest_path(
             let offset = pos - nearest_pair as usize;
             if offset <= 256 && offset <= max_offset {
                 if let Some(price) = OffsetPrices::new(prices, &state, offset).of(2) {
-                    relax(&mut nodes, 2, offset, price);
+                    relax(nodes, 2, offset, price);
                 }
             }
         }
@@ -595,7 +606,7 @@ fn shortest_path(
             let at = OffsetPrices::new(prices, &state, offset);
             candidate_lengths(covered, reach, 3 + at.adjustment, |length| {
                 if let Some(price) = at.of(length) {
-                    relax(&mut nodes, length, offset, price);
+                    relax(nodes, length, offset, price);
                     longest = longest.max(length);
                 }
             });
