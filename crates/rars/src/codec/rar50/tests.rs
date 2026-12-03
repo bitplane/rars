@@ -50,6 +50,17 @@ fn rar70_repeated_byte_runs_ladder() {
     repeated_byte_runs_ladder(1);
 }
 
+/// A writer with room for any stream a test writes.
+fn test_writer() -> BitWriter {
+    resumed_writer(Vec::new(), 0)
+}
+
+fn resumed_writer(bytes: Vec<u8>, bit_len: usize) -> BitWriter {
+    let mut writer = BitWriter::resume(Buffer::from_vec(bytes), bit_len);
+    writer.reserve_total_bits(bit_len + (1 << 20)).unwrap();
+    writer
+}
+
 fn assert_each_allocation_refusal<T>(
     mut work: impl FnMut(&Allowance) -> crate::codec::Result<T>,
 ) -> usize {
@@ -622,12 +633,14 @@ fn member_refusal_cancellation_and_unwind_release_the_whole_pipeline() {
 fn bit_growth_and_frame_copy_reserve_before_mutation() {
     let allowance = Allowance::limited(8);
     let mut writer = BitWriter::with_allowance(&allowance);
-    writer.try_write_bits(0, 64).unwrap();
-    let filled = writer.bytes.to_vec();
-    let filled_bits = writer.bit_pos;
+    // The writer moves bits to its bytes eight at a time: this fills the
+    // eight it may have, and the next word has nowhere to go.
+    for _ in 0..4 {
+        writer.try_write_bits(0, 32).unwrap();
+    }
+    let filled_bits = writer.bit_len();
     assert!(writer.try_write_bits(1, 1).is_err());
-    assert_eq!(&*writer.bytes, filled);
-    assert_eq!(writer.bit_pos, filled_bits);
+    assert_eq!(writer.bit_len(), filled_bits);
     drop(writer);
     assert_eq!(allowance.used(), 0);
 
@@ -1115,7 +1128,7 @@ fn filter_writer_allocation_refusals_cover_filter_type_bits() {
             channels: 1,
         };
         for prefix_bits in [9, 12] {
-            let mut expected = BitWriter::new();
+            let mut expected = test_writer();
             expected.write_bits(0, prefix_bits);
             try_write_filter(&mut expected, filter).unwrap();
             let expected = expected.finish();
@@ -1124,15 +1137,14 @@ fn filter_writer_allocation_refusals_cover_filter_type_bits() {
             let mut writer = BitWriter::with_allowance(&baseline);
             writer.try_write_bits(0, prefix_bits).unwrap();
             try_write_filter(&mut writer, filter).unwrap();
-            assert_eq!(&*writer.bytes, expected);
-            drop(writer);
+            assert_eq!(&*writer.try_finish().unwrap(), &*expected);
             assert_eq!(baseline.used(), 0);
 
             assert_each_allocation_refusal(|budget| {
                 let mut writer = BitWriter::with_allowance(budget);
                 writer.try_write_bits(0, prefix_bits)?;
                 try_write_filter(&mut writer, filter)?;
-                Ok(writer.bytes)
+                writer.try_finish()
             });
         }
     }
@@ -1155,7 +1167,7 @@ fn table_level_writer_refusals_release_bit_storage() {
         [15u8; LEVEL_TABLE_SIZE],
     ] {
         for prefix_bits in 0..=16 {
-            let mut expected = BitWriter::new();
+            let mut expected = test_writer();
             expected.write_bits(0, prefix_bits);
             try_write_level_lengths(&mut expected, &lengths).unwrap();
             let expected = expected.finish();
@@ -1164,15 +1176,14 @@ fn table_level_writer_refusals_release_bit_storage() {
             let mut writer = BitWriter::with_allowance(&baseline);
             writer.try_write_bits(0, prefix_bits).unwrap();
             try_write_level_lengths(&mut writer, &lengths).unwrap();
-            assert_eq!(&*writer.bytes, expected);
-            drop(writer);
+            assert_eq!(&*writer.try_finish().unwrap(), &*expected);
             assert_eq!(baseline.used(), 0);
 
             assert_each_allocation_refusal(|budget| {
                 let mut writer = BitWriter::with_allowance(budget);
                 writer.try_write_bits(0, prefix_bits)?;
                 try_write_level_lengths(&mut writer, &lengths)?;
-                Ok(writer.bytes)
+                writer.try_finish()
             });
         }
     }
@@ -1678,13 +1689,14 @@ fn the_level_code_cost_matches_what_the_writer_emits() {
         },
     ];
     for lengths in cases {
-        let mut writer = BitWriter::new();
+        let mut writer = test_writer();
         write_level_lengths(&mut writer, &lengths);
         let header = level_code_cost(&lengths, &[0; LEVEL_TABLE_SIZE]);
         assert_eq!(
-            header, writer.bit_pos,
+            header,
+            writer.bit_len(),
             "header cost {header} against {} bits written for {lengths:?}",
-            writer.bit_pos
+            writer.bit_len()
         );
     }
 }
@@ -1888,7 +1900,7 @@ fn pack_nibbles(nibbles: &[u8]) -> Vec<u8> {
 
 #[test]
 fn reads_rar50_second_level_table_lengths() {
-    let mut writer = BitWriter::new();
+    let mut writer = test_writer();
     for _ in 0..LEVEL_TABLE_SIZE {
         writer.write_bits(5, 4);
     }
@@ -1916,7 +1928,7 @@ fn table_length_runs_stop_at_the_table_boundary() {
     // The reference decoder clips an otherwise valid run to the table
     // length. Both zero runs and previous-length runs can cross it.
     for (first_symbol, run_symbol, expected) in [(19, 19, 0), (5, 17, 5)] {
-        let mut writer = BitWriter::new();
+        let mut writer = test_writer();
         for _ in 0..LEVEL_TABLE_SIZE {
             writer.write_bits(5, 4);
         }
@@ -1947,7 +1959,7 @@ fn truncated_table_run_extras_need_more_input() {
         (&[1][..], 17),
         (&[1, 1][..], 16),
     ] {
-        let mut writer = BitWriter::new();
+        let mut writer = test_writer();
         for _ in 0..LEVEL_TABLE_SIZE {
             writer.write_bits(5, 4);
         }
@@ -1967,7 +1979,7 @@ fn truncated_table_run_extras_need_more_input() {
 fn malformed_table_prefixes_fail_before_table_symbols() {
     assert_eq!(read_table_lengths(&[], 0), Err(Error::NeedMoreInput));
 
-    let mut invalid = BitWriter::new();
+    let mut invalid = test_writer();
     for _ in 0..LEVEL_TABLE_SIZE {
         invalid.write_bits(1, 4);
     }
@@ -1976,7 +1988,7 @@ fn malformed_table_prefixes_fail_before_table_symbols() {
         Err(Error::InvalidData(_))
     ));
 
-    let mut no_symbols = BitWriter::new();
+    let mut no_symbols = test_writer();
     for _ in 0..LEVEL_TABLE_SIZE {
         no_symbols.write_bits(5, 4);
     }
@@ -2193,7 +2205,7 @@ fn encoded_compressed_block_round_trips_header_fields() {
 
 #[test]
 fn rejects_table_repeat_without_previous_length() {
-    let mut writer = BitWriter::new();
+    let mut writer = test_writer();
     for _ in 0..LEVEL_TABLE_SIZE {
         writer.write_bits(5, 4);
     }
@@ -2281,12 +2293,9 @@ fn decoders_reject_empty_and_invalid_main_huffman_codes() {
         };
         lengths.main[b'A' as usize] = main_length;
         let (bytes, bit_pos) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
-        let mut writer = BitWriter {
-            bytes: Buffer::from_vec(bytes),
-            bit_pos,
-        };
+        let mut writer = resumed_writer(bytes, bit_pos);
         writer.write_bits(code, code_bits);
-        let payload_bits = writer.bit_pos;
+        let payload_bits = writer.bit_len();
         let input = encode_compressed_block(&writer.finish(), payload_bits, true, true).unwrap();
 
         assert_eq!(decode_lz(&input, 0, 1), Err(Error::InvalidData(message)));
@@ -2756,7 +2765,7 @@ fn rejects_invalid_delta_filter_channel_count() {
 #[test]
 fn filter_record_integers_round_trip_at_every_encoded_width() {
     for value in [0, 0xff, 0x100, 0xffff, 0x1_0000, 0xff_ffff, 0x100_0000] {
-        let mut writer = BitWriter::new();
+        let mut writer = test_writer();
         try_write_filter_data(&mut writer, value).unwrap();
         let encoded = writer.finish();
         assert_eq!(
@@ -2785,7 +2794,7 @@ fn truncated_filter_fields_and_overflowing_start_fail() {
         Err(Error::NeedMoreInput)
     );
 
-    let mut type_missing = BitWriter::new();
+    let mut type_missing = test_writer();
     type_missing.write_bits(0, 4); // The preceding Huffman code's tail.
     try_write_filter_data(&mut type_missing, 0).unwrap();
     try_write_filter_data(&mut type_missing, 1).unwrap();
@@ -2793,7 +2802,7 @@ fn truncated_filter_fields_and_overflowing_start_fail() {
     let mut bits = BitReader::at(&data, 4);
     assert_eq!(read_filter(&mut bits, 0), Err(Error::NeedMoreInput));
 
-    let mut channels_missing = BitWriter::new();
+    let mut channels_missing = test_writer();
     try_write_filter_data(&mut channels_missing, 0).unwrap();
     try_write_filter_data(&mut channels_missing, 1).unwrap();
     channels_missing.write_bits(0, 3); // DELTA, without its channel field.
@@ -2802,7 +2811,7 @@ fn truncated_filter_fields_and_overflowing_start_fail() {
         Err(Error::NeedMoreInput)
     );
 
-    let mut start_overflow = BitWriter::new();
+    let mut start_overflow = test_writer();
     try_write_filter(
         &mut start_overflow,
         EncodeFilter {
@@ -2822,7 +2831,7 @@ fn truncated_filter_fields_and_overflowing_start_fail() {
 #[test]
 fn filter_record_writer_rejects_invalid_delta_channels() {
     for channels in [0, MAX_DELTA_CHANNELS + 1] {
-        let mut writer = BitWriter::new();
+        let mut writer = test_writer();
         assert_eq!(
             try_write_filter(
                 &mut writer,
@@ -2847,7 +2856,7 @@ fn filter_record_writer_rejects_fields_beyond_u32() {
         (u32::MAX as usize + 1, 1, "RAR 5 filter offset is too large"),
         (0, u32::MAX as usize + 1, "RAR 5 filter length is too large"),
     ] {
-        let mut writer = BitWriter::new();
+        let mut writer = test_writer();
         assert_eq!(
             try_write_filter(
                 &mut writer,
@@ -4295,11 +4304,11 @@ fn rejects_literal_only_block_without_tables() {
 
 #[test]
 fn decoders_propagate_malformed_table_errors() {
-    let mut incomplete = BitWriter::new();
+    let mut incomplete = test_writer();
     for _ in 0..LEVEL_TABLE_SIZE {
         incomplete.write_bits(5, 4);
     }
-    let incomplete = incomplete.finish();
+    let incomplete = incomplete.finish().into_vec();
 
     let mut invalid = TableLengths {
         main: vec![0; MAIN_TABLE_SIZE],
@@ -4356,12 +4365,9 @@ fn decoders_reject_invalid_packed_huffman_symbol() {
     };
     lengths.main[b'A' as usize] = 1; // Only the zero bit names a symbol.
     let (bytes, bit_pos) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
-    let mut writer = BitWriter {
-        bytes: Buffer::from_vec(bytes),
-        bit_pos,
-    };
+    let mut writer = resumed_writer(bytes, bit_pos);
     writer.write_bits(0x7fff, 15); // No prefix can name 'A'.
-    let payload_bits = writer.bit_pos;
+    let payload_bits = writer.bit_len();
     let input = encode_compressed_block(&writer.finish(), payload_bits, true, true).unwrap();
     let expected = Error::InvalidData("RAR 5 invalid Huffman code");
 
@@ -4460,19 +4466,19 @@ fn decoders_read_rar7_distance_slots_past_31_bits_as_zeros() {
             lengths.align[15] = 1;
         }
         let (tables, table_bits) = encode_table_lengths_with_bit_count(&lengths, 1).unwrap();
-        let mut writer = BitWriter::new();
+        let mut writer = test_writer();
         writer.write_bits(0, 1); // 'A'
         for (slot_code, extra_bits) in [(0, 32), (1, 38)] {
             writer.write_bits(1, 1); // Match, length 2 plus a bonus of 3.
             writer.write_bits(slot_code, 1);
             if align_mode {
-                writer.write_bits((1 << (extra_bits - 4)) - 1, extra_bits - 4);
+                writer.write_bits((1usize << (extra_bits - 4)) - 1, extra_bits - 4);
                 writer.write_bits(1, 1); // Align symbol 15.
             } else {
-                writer.write_bits((1 << extra_bits) - 1, extra_bits);
+                writer.write_bits((1usize << extra_bits) - 1, extra_bits);
             }
         }
-        let payload_bits = writer.bit_pos;
+        let payload_bits = writer.bit_len();
         let payload = writer.finish();
         let mut input = encode_compressed_block(&tables, table_bits, true, false).unwrap();
         input.extend(encode_compressed_block(&payload, payload_bits, false, true).unwrap());
@@ -4589,7 +4595,7 @@ fn solid_decoders_report_truncated_repeat_length() {
 
 #[test]
 fn decoders_report_malformed_new_match_distance_fields() {
-    let mut invalid_align = BitWriter::new();
+    let mut invalid_align = test_writer();
     invalid_align.write_bits(0, 1); // New match, length slot 0.
     invalid_align.write_bits(0, 1); // Distance slot 10.
     invalid_align.write_bits(0x7fff, 15); // No alignment prefix names a symbol.
@@ -4614,7 +4620,7 @@ fn decoders_report_malformed_new_match_distance_fields() {
             Some(10),
             true,
             0,
-            invalid_align.finish(),
+            invalid_align.finish().into_vec(),
             17,
             Error::InvalidData("RAR 5 invalid Huffman code"),
         ),
@@ -5571,17 +5577,14 @@ fn decoders_reject_unsupported_filter_type() {
     lengths.main[b'A' as usize] = 1;
     lengths.main[256] = 1;
     let (bytes, bit_pos) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
-    let mut writer = BitWriter {
-        bytes: Buffer::from_vec(bytes),
-        bit_pos,
-    };
+    let mut writer = resumed_writer(bytes, bit_pos);
     writer.write_bits(1, 1); // filter control symbol
     writer.write_bits(0, 2); // one-byte offset
     writer.write_bits(0, 8);
     writer.write_bits(0, 2); // one-byte length
     writer.write_bits(1, 8);
     writer.write_bits(7, 3); // unsupported filter type
-    let payload_bits = writer.bit_pos;
+    let payload_bits = writer.bit_len();
     let input = encode_compressed_block(&writer.finish(), payload_bits, true, true).unwrap();
 
     assert_eq!(
@@ -6066,13 +6069,10 @@ fn initial_repeat_distance_zero_is_rejected_before_streaming_output() {
     lengths.length[0] = 1;
     lengths.length[1] = 1;
     let (bytes, bit_pos) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
-    let mut writer = BitWriter {
-        bytes: Buffer::from_vec(bytes),
-        bit_pos,
-    };
+    let mut writer = resumed_writer(bytes, bit_pos);
     writer.write_bits(1, 1); // Repeat the still-zero first distance.
     writer.write_bits(0, 1); // Length two.
-    let payload_bits = writer.bit_pos;
+    let payload_bits = writer.bit_len();
     let packed = encode_compressed_block(&writer.finish(), payload_bits, true, true).unwrap();
     assert_eq!(
         decode_lz(&packed, 0, 2),
@@ -6125,16 +6125,13 @@ fn zero_literal_and_initialized_matches_stream_virtual_zero_history() {
     lengths.length[0] = 1;
     lengths.length[1] = 1;
     let (bytes, bit_pos) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
-    let mut writer = BitWriter {
-        bytes: Buffer::from_vec(bytes),
-        bit_pos,
-    };
+    let mut writer = resumed_writer(bytes, bit_pos);
     writer.write_bits(0, 1); // Zero literal.
     writer.write_bits(3, 2); // New match: length two.
     writer.write_bits(0, 1); // Distance one.
     writer.write_bits(2, 2); // Repeat distance one.
     writer.write_bits(0, 1); // Length two.
-    let payload_bits = writer.bit_pos;
+    let payload_bits = writer.bit_len();
     let packed = encode_compressed_block(&writer.finish(), payload_bits, true, true).unwrap();
     assert_eq!(decode_lz(&packed, 0, 5).unwrap(), [0; 5]);
     let mut decoder = Unpack50Decoder::new();
@@ -6326,10 +6323,7 @@ fn literal_only_payload(data: &[u8]) -> (Vec<u8>, usize) {
     lengths.main[b'A' as usize] = 1;
     lengths.main[b'B' as usize] = 1;
     let (bytes, bit_pos) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
-    let mut writer = BitWriter {
-        bytes: Buffer::from_vec(bytes),
-        bit_pos,
-    };
+    let mut writer = resumed_writer(bytes, bit_pos);
     for &byte in data {
         match byte {
             b'A' => writer.write_bits(0, 1),
@@ -6337,8 +6331,8 @@ fn literal_only_payload(data: &[u8]) -> (Vec<u8>, usize) {
             _ => panic!("test helper only encodes A/B"),
         }
     }
-    let bits = writer.bit_pos;
-    (writer.finish(), bits)
+    let bits = writer.bit_len();
+    (writer.finish().into_vec(), bits)
 }
 
 fn new_match_payload() -> (Vec<u8>, usize) {
@@ -6353,17 +6347,14 @@ fn new_match_payload() -> (Vec<u8>, usize) {
     lengths.main[262] = 2;
     lengths.distance[1] = 1;
     let (bytes, bit_pos) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
-    let mut writer = BitWriter {
-        bytes: Buffer::from_vec(bytes),
-        bit_pos,
-    };
+    let mut writer = resumed_writer(bytes, bit_pos);
 
     writer.write_bits(0b00, 2); // 'A'
     writer.write_bits(0b01, 2); // 'B'
     writer.write_bits(0b10, 2); // match length 2
     writer.write_bits(0, 1); // distance slot 1
-    let bits = writer.bit_pos;
-    (writer.finish(), bits)
+    let bits = writer.bit_len();
+    (writer.finish().into_vec(), bits)
 }
 
 fn match_only_payload() -> (Vec<u8>, usize) {
@@ -6377,14 +6368,11 @@ fn match_only_payload() -> (Vec<u8>, usize) {
     lengths.main[262] = 1;
     lengths.distance[1] = 1;
     let (bytes, bit_pos) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
-    let mut writer = BitWriter {
-        bytes: Buffer::from_vec(bytes),
-        bit_pos,
-    };
+    let mut writer = resumed_writer(bytes, bit_pos);
     writer.write_bits(1, 1); // match length 2
     writer.write_bits(0, 1); // distance slot 1
-    let bits = writer.bit_pos;
-    (writer.finish(), bits)
+    let bits = writer.bit_len();
+    (writer.finish().into_vec(), bits)
 }
 
 fn repeat_payload(repeat_symbol: usize) -> (Vec<u8>, usize) {
@@ -6401,10 +6389,7 @@ fn repeat_payload(repeat_symbol: usize) -> (Vec<u8>, usize) {
     lengths.distance[1] = 1;
     lengths.length[0] = 1;
     let (bytes, bit_pos) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
-    let mut writer = BitWriter {
-        bytes: Buffer::from_vec(bytes),
-        bit_pos,
-    };
+    let mut writer = resumed_writer(bytes, bit_pos);
 
     writer.write_bits(0b00, 2); // 'A'
     writer.write_bits(0b01, 2); // 'B'
@@ -6414,8 +6399,8 @@ fn repeat_payload(repeat_symbol: usize) -> (Vec<u8>, usize) {
     if repeat_symbol == 258 {
         writer.write_bits(0, 1); // length slot 0
     }
-    let bits = writer.bit_pos;
-    (writer.finish(), bits)
+    let bits = writer.bit_len();
+    (writer.finish().into_vec(), bits)
 }
 
 fn control_only_block(symbol: usize) -> Vec<u8> {
@@ -6428,12 +6413,9 @@ fn control_only_block(symbol: usize) -> Vec<u8> {
     lengths.main[b'A' as usize] = 1;
     lengths.main[symbol] = 1;
     let (bytes, bit_pos) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
-    let mut writer = BitWriter {
-        bytes: Buffer::from_vec(bytes),
-        bit_pos,
-    };
+    let mut writer = resumed_writer(bytes, bit_pos);
     writer.write_bits(1, 1);
-    let payload_bits = writer.bit_pos;
+    let payload_bits = writer.bit_len();
     encode_compressed_block(&writer.finish(), payload_bits, true, true).unwrap()
 }
 

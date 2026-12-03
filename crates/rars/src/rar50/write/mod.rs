@@ -229,90 +229,59 @@ pub fn write_streaming_volumes_with_progress(
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<()> {
-    let control =
-        crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
-    let progress: Option<&dyn WriteProgress> =
-        (progress.is_some() || resources.has_cancellation()).then_some(&control);
-    crate::write_progress::check_cancelled(progress.map(ProgressReporter))?;
-    let encrypted = entries.iter().any(|entry| entry.password.is_some());
-    if encrypted && !entries.iter().all(|entry| entry.password.is_some()) {
-        return Err(Error::UnsupportedFeature {
-            version: options.target,
-            feature: "RAR 5 writer mixing encrypted and plain members",
-        });
-    }
     let shape = PlanShape::new()
         .compressed(true)
         .volumes(true)
         .filtered(extras.filter_policy != FilterPolicy::None);
-    // One option at a time, so a refusal names the one that was asked for.
-    // Quick open rides on the feature set, so `validate_plan` catches that one.
-    validate_plan(
-        options,
-        shape,
-        matches!(extras.filter_policy, FilterPolicy::Explicit(_)),
-    )?;
-    if extras.locked {
-        return Err(Error::InvalidArgument(
-            "archive lock flag is not supported in volume output",
-        ));
-    }
-    if extras.comment.is_some() {
-        crate::write_plan::validate_option(options.target, WriterOption::ArchiveComment, shape)?;
-    }
-    if extras.metadata.is_some() || extras.metadata_record.is_some() {
-        crate::write_plan::validate_option(options.target, WriterOption::ArchiveMetadata, shape)?;
-    }
-    // The volume preparation path does not carry redirection metadata.
-    if entries.iter().any(|entry| entry.redirection.is_some()) {
-        return Err(Error::InvalidArgument(
-            "symbolic links are not supported in volume output",
-        ));
-    }
-    // `prepare_volume_member` never reads a member's services, so a file
-    // comment asked for on a split set is refused here rather than dropped.
-    if entries.iter().any(|entry| !entry.services.is_empty()) {
-        crate::write_plan::validate_option(options.target, WriterOption::FileComment, shape)?;
-    }
-    // A set with no members produces no volumes at all: the writer would
-    // return success having never asked the sink for a single one.
-    if entries.is_empty() {
-        return Err(Error::InvalidArgument(
-            "RAR 5 volume writer needs at least one member",
-        ));
-    }
-    if let Some(percent) = extras.recovery_percent {
-        validate_recovery_percent(percent)?;
-    }
-    if options.features.header_encryption && !encrypted && extras.header_password.is_none() {
-        return Err(Error::NeedPassword);
-    }
-
-    engine::write_volumes(
+    let checks = || {
+        if extras.locked {
+            return Err(Error::InvalidArgument(
+                "archive lock flag is not supported in volume output",
+            ));
+        }
+        if extras.comment.is_some() {
+            crate::write_plan::validate_option(
+                options.target,
+                WriterOption::ArchiveComment,
+                shape,
+            )?;
+        }
+        if extras.metadata.is_some() || extras.metadata_record.is_some() {
+            crate::write_plan::validate_option(
+                options.target,
+                WriterOption::ArchiveMetadata,
+                shape,
+            )?;
+        }
+        // The volume preparation path does not carry redirection metadata.
+        if entries.iter().any(|entry| entry.redirection.is_some()) {
+            return Err(Error::InvalidArgument(
+                "symbolic links are not supported in volume output",
+            ));
+        }
+        // `prepare_volume_member` never reads a member's services, so a file
+        // comment asked for on a split set is refused here rather than dropped.
+        if entries.iter().any(|entry| !entry.services.is_empty()) {
+            crate::write_plan::validate_option(options.target, WriterOption::FileComment, shape)?;
+        }
+        // A set with no members produces no volumes at all: the writer would
+        // return success having never asked the sink for a single one.
+        if entries.is_empty() {
+            return Err(Error::InvalidArgument(
+                "RAR 5 volume writer needs at least one member",
+            ));
+        }
+        Ok(())
+    };
+    write_planned(
         entries,
-        engine::EnginePlan {
-            compress: compression_plan(
-                options,
-                extras.filter_policy,
-                dictionary_reach(entries, options.features.solid),
-                resources.planning_memory_limit(),
-            )?,
-            recovery_percent: extras.recovery_percent,
-            header_encrypted: options.features.header_encryption,
-            header_password: extras.header_password,
-            archive_comment: None,
-            archive_metadata: None,
-            metadata_record: None,
-            locked: extras.locked,
-            // No volume writer emits the index, and `validate_plan` refuses a
-            // set that asks for one, so this is the only value that can get
-            // here rather than a decision taken quietly on the caller's behalf.
-            quick_open: false,
-            progress: progress.map(ProgressReporter),
-        },
-        volume_size,
-        sink,
+        options,
+        extras.clone(),
         resources,
+        progress.map(ProgressReporter),
+        shape,
+        checks,
+        |plan| engine::write_volumes(entries, plan, volume_size, sink, resources),
     )
 }
 
@@ -494,58 +463,82 @@ fn write_archive_reporting(
     progress: Option<ProgressReporter<'_>>,
     output: crate::write_stream::CallerOutput<'_>,
 ) -> Result<()> {
+    let shape = PlanShape::new()
+        .compressed(true)
+        .filtered(extras.filter_policy != FilterPolicy::None);
+    write_planned(
+        entries,
+        options,
+        extras,
+        resources,
+        progress,
+        shape,
+        || Ok(()),
+        |plan| engine::write_archive(entries, plan, resources, output),
+    )
+}
+
+/// Checks a write and plans it, then hands the plan to `write`. A single
+/// archive and a volume set differ only in `shape`, the `checks` a set adds
+/// and what `write` sends the members to.
+#[allow(clippy::too_many_arguments)]
+fn write_planned(
+    entries: &[ArchiveEntry],
+    options: WriterOptions,
+    extras: ArchiveExtras<'_>,
+    resources: &WriterResources,
+    progress: Option<ProgressReporter<'_>>,
+    shape: PlanShape,
+    checks: impl FnOnce() -> Result<()>,
+    write: impl FnOnce(engine::EnginePlan<'_>) -> Result<()>,
+) -> Result<()> {
     let control = crate::write_progress::ResourceProgress::new(resources, progress);
     let progress =
         (progress.is_some() || resources.has_cancellation()).then_some(ProgressReporter(&control));
     crate::write_progress::check_cancelled(progress)?;
-    let encrypted = entries.iter().any(|entry| entry.password.is_some());
     if extras.metadata.is_some() && extras.metadata_record.is_some() {
         return Err(Error::InvalidArgument(
             "duplicate archive metadata settings",
         ));
     }
-    let recovery_percent = extras.recovery_percent;
+    // One option at a time, so a refusal names the one that was asked for.
+    // Quick open rides on the feature set, so `validate_plan` catches that one.
     validate_plan(
         options,
-        PlanShape::new()
-            .compressed(true)
-            .filtered(extras.filter_policy != FilterPolicy::None),
+        shape,
         matches!(extras.filter_policy, FilterPolicy::Explicit(_)),
     )?;
-    if let Some(percent) = recovery_percent {
+    checks()?;
+    if let Some(percent) = extras.recovery_percent {
         validate_recovery_percent(percent)?;
     }
+    let encrypted = entries.iter().any(|entry| entry.password.is_some());
     if options.features.header_encryption && !encrypted && extras.header_password.is_none() {
         return Err(Error::NeedPassword);
     }
-    engine::write_archive(
-        entries,
-        engine::EnginePlan {
-            compress: compression_plan(
-                options,
-                extras.filter_policy,
-                dictionary_reach(entries, options.features.solid),
-                resources.planning_memory_limit(),
-            )?,
-            recovery_percent,
-            header_encrypted: options.features.header_encryption,
-            header_password: extras.header_password,
-            archive_comment: match (extras.comment, extras.comment_password) {
-                (Some(data), Some(password)) => {
-                    Some(engine::ArchiveCommentPlan::Encrypted { data, password })
-                }
-                (Some(data), None) => Some(engine::ArchiveCommentPlan::Plain(data)),
-                (None, _) => None,
-            },
-            archive_metadata: extras.metadata,
-            metadata_record: extras.metadata_record,
-            locked: extras.locked,
-            quick_open: options.features.quick_open,
-            progress,
+    write(engine::EnginePlan {
+        compress: compression_plan(
+            options,
+            extras.filter_policy,
+            dictionary_reach(entries, options.features.solid),
+            resources.planning_memory_limit(),
+        )?,
+        recovery_percent: extras.recovery_percent,
+        header_encrypted: options.features.header_encryption,
+        header_password: extras.header_password,
+        archive_comment: match (extras.comment, extras.comment_password) {
+            (Some(data), Some(password)) => {
+                Some(engine::ArchiveCommentPlan::Encrypted { data, password })
+            }
+            (Some(data), None) => Some(engine::ArchiveCommentPlan::Plain(data)),
+            (None, _) => None,
         },
-        resources,
-        output,
-    )
+        archive_metadata: extras.metadata,
+        metadata_record: extras.metadata_record,
+        locked: extras.locked,
+        quick_open: options.features.quick_open,
+        progress,
+    })
 }
 
 /// How far one dictionary has to reach for these members.
@@ -1348,17 +1341,6 @@ mod tests {
         }
 
         let plain = simple_entry(b"payload");
-        let encrypted = simple_entry(b"payload").with_password(b"secret");
-        assert_eq!(
-            reject(
-                &[encrypted, plain.clone()],
-                super::WriterOptions::default(),
-                super::ArchiveExtras::default(),
-            )
-            .kind(),
-            crate::ErrorKind::UnsupportedFeature
-        );
-
         let locked = super::ArchiveExtras {
             locked: true,
             ..Default::default()
@@ -2919,21 +2901,6 @@ mod tests {
                     .unwrap();
             assert_eq!(candidates.len(), 1, "level {level} encodes more than once");
         }
-    }
-
-    #[test]
-    fn a_filter_screen_does_not_pay_for_the_optimal_parse() {
-        use crate::filter_search::FilterSearch;
-
-        let search = crate::rar50::write::filter_policy::Rar50Search {
-            algorithm_version: 0,
-        };
-        let five = encode_options_for_level(Some(5), DEFAULT_RAR50_DICTIONARY_SIZE).unwrap();
-        let screen = search.screen_options(five);
-
-        assert!(!screen.optimal_parse);
-        assert_eq!(screen.max_match_candidates, five.max_match_candidates);
-        assert_eq!(screen.max_match_distance, five.max_match_distance);
     }
 
     #[test]

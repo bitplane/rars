@@ -54,8 +54,7 @@ use extract::{DecoderSession, DecryptingReader, PackedReader};
 pub(crate) use write::write_retained_volumes_to;
 #[cfg(feature = "write")]
 pub(crate) use write::{
-    seekable_output, stream_output, write_archive_with_retained_metadata, RetainedFileEntry,
-    RetainedMemberMetadata,
+    write_archive_with_retained_metadata, RetainedFileEntry, RetainedMemberMetadata,
 };
 #[cfg(feature = "write")]
 pub use write::{
@@ -967,6 +966,37 @@ impl Archive {
             options,
             key_cache,
         )
+    }
+
+    pub(crate) fn parse_source(
+        signature: ArchiveSignature,
+        source: crate::parse_source::ParseSource<'_>,
+        options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
+    ) -> Result<Self> {
+        use crate::parse_source::ParseSource;
+        match source {
+            ParseSource::Borrowed(input) => {
+                options.check_cancelled()?;
+                Self::parse_shared(Arc::from(input.to_vec()), options, key_cache)
+            }
+            ParseSource::Owned(input) => Self::parse_owned_cached(input, options, key_cache),
+            ParseSource::Reader {
+                cursor,
+                len,
+                source,
+            } => Self::parse_seekable_cached(
+                cursor,
+                len as u64,
+                signature.offset,
+                source,
+                options,
+                key_cache,
+            ),
+            ParseSource::Path(path) => {
+                Self::parse_path_with_signature_cached(path, signature, options, key_cache)
+            }
+        }
     }
 
     fn parse_shared(

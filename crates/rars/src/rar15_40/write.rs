@@ -18,7 +18,8 @@ use crate::streaming::{MemoryPermit, WriterResources};
 use crate::write_plan::{MemberCoding, PlanShape, WriterOption};
 use crate::write_progress::{ProgressReporter, WorkTracker};
 use crate::write_stream::{
-    CallerOutput, CancellableOutput, MemberBytes, MemberPayload, Output, SeekWrite,
+    seekable_output, stream_output, CallerOutput, CancellableOutput, MemberBytes, MemberPayload,
+    Output, SeekWrite,
 };
 use crate::FeatureSet;
 use crate::{WriteOperation, WriteProgress, WriteProgressEvent};
@@ -431,15 +432,6 @@ pub fn write_seekable_archive_to<W: Write + Seek>(
         None,
         None,
     )
-}
-
-/// An output that cannot seek, large members spooled.
-pub(crate) fn stream_output(output: &mut dyn Write) -> CallerOutput<'_> {
-    CallerOutput::stream(output).streaming_above(stream_members_above())
-}
-
-pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
-    CallerOutput::seekable(output).streaming_above(stream_members_above())
 }
 
 /// Streams one member: patched in place, or spooled first.
@@ -1327,10 +1319,14 @@ fn counts_entropy(counts: &[u32; 256]) -> f64 {
         .sum()
 }
 
-impl crate::filter_search::FilterSearch for Rar29Search {
+impl crate::filter_search::OwnedSearch for Rar29Search {
     type Options = Rar29EncodeOptions;
 
-    fn screened_kinds(&self, data: &[u8]) -> Vec<FilterKind> {
+    fn allowance(&self) -> &Allowance {
+        crate::filter_search::unlimited()
+    }
+
+    fn screened_kinds(&self, data: &[u8]) -> Result<Buffer<FilterKind>> {
         let reduced = self.effort != SearchEffort::Full;
         let mut kinds = Vec::new();
         if !reduced {
@@ -1343,16 +1339,25 @@ impl crate::filter_search::FilterSearch for Rar29Search {
                 kinds.push(FilterKind::Audio { channels });
             }
         }
-        if reduced {
-            return kinds;
+        if !reduced {
+            kinds.extend(
+                AUTO_RGB_WIDTHS
+                    .into_iter()
+                    .filter(|&width| data.len() >= width)
+                    .map(|width| FilterKind::Rgb { width, pos_r: 0 }),
+            );
         }
-        kinds.extend(
-            AUTO_RGB_WIDTHS
-                .into_iter()
-                .filter(|&width| data.len() >= width)
-                .map(|width| FilterKind::Rgb { width, pos_r: 0 }),
-        );
-        kinds
+        Ok(Buffer::from_vec(kinds))
+    }
+
+    fn detects_x86(&self) -> bool {
+        true
+    }
+
+    /// RAR 2.9 measures the E8-only filter only where a sample says the
+    /// jumps cost more.
+    fn prices_calls_alone(&self) -> bool {
+        false
     }
 
     fn exhaustive(&self) -> bool {
@@ -1391,9 +1396,9 @@ impl crate::filter_search::FilterSearch for Rar29Search {
         self.effort == SearchEffort::Least
     }
 
-    fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Vec<u8>> {
+    fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8>> {
         crate::codec::rar29::filtered_members(data, self.file_offset, filters)
-            .map(|filtered| filtered.data)
+            .map(|filtered| Buffer::from_vec(filtered.data))
             .map_err(Error::from)
     }
 
@@ -1402,9 +1407,9 @@ impl crate::filter_search::FilterSearch for Rar29Search {
         data: &[u8],
         offset: usize,
         filters: &[FilterSpec],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Buffer<u8>> {
         crate::codec::rar29::filtered_members(data, self.file_offset + offset, filters)
-            .map(|filtered| filtered.data)
+            .map(|filtered| Buffer::from_vec(filtered.data))
             .map_err(Error::from)
     }
 
@@ -1413,7 +1418,7 @@ impl crate::filter_search::FilterSearch for Rar29Search {
         data: &[u8],
         options: Rar29EncodeOptions,
         progress: Option<&mut dyn FnMut(usize) -> bool>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Buffer<u8>> {
         let options = self.sample_options(data, options);
         match progress {
             Some(progress) => {
@@ -1422,6 +1427,7 @@ impl crate::filter_search::FilterSearch for Rar29Search {
             }
             None => unpack29_encode_literals_with_options(data, options).map_err(Error::from),
         }
+        .map(Buffer::from_vec)
     }
 
     fn encode_filtered(
@@ -1430,10 +1436,11 @@ impl crate::filter_search::FilterSearch for Rar29Search {
         filters: &[FilterSpec],
         options: Rar29EncodeOptions,
         progress: Option<&mut dyn FnMut(usize) -> bool>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Buffer<u8>> {
         let options = self.sample_options(data, options);
         Unpack29Encoder::with_options(options)
             .encode_member_with_filters_and_progress(data, self.file_offset, filters, progress)
+            .map(Buffer::from_vec)
             .map_err(map_codec_cancel)
     }
 }
@@ -1540,7 +1547,7 @@ impl Drop for EncodeSlot<'_> {
 /// `options`, whether at those settings or the reduced ones its screens use,
 /// beside the best encode so far.
 fn rar29_search_encode_workspace(len: usize, options: Rar29EncodeOptions) -> u64 {
-    use crate::filter_search::FilterSearch;
+    use crate::filter_search::OwnedSearch;
     let screen = Rar29Search::MEMBER.screen_options(options);
     crate::codec::rar29::member_encode_workspace(len, options)
         .max(crate::codec::rar29::member_encode_workspace(len, screen))
@@ -1554,7 +1561,7 @@ fn rar29_side_encode_workspace(
     options: Rar29EncodeOptions,
     effort: SearchEffort,
 ) -> u64 {
-    use crate::filter_search::FilterSearch;
+    use crate::filter_search::OwnedSearch;
     let options = effort.sample_options(len, options);
     let screen = Rar29Search::MEMBER.screen_options(options);
     crate::codec::rar29::side_encode_workspace(len, options)
@@ -1659,13 +1666,14 @@ fn encode_rar29_auto_filtered_member_with_progress(
             if options.optimal_parse_passes == 0 {
                 measured
             } else {
-                use crate::filter_search::FilterSearch;
+                use crate::filter_search::OwnedSearch;
                 let mut poll = |_| !progress.is_some_and(WorkTracker::is_cancelled);
                 let parsed = if filters.is_empty() {
                     Rar29Search::MEMBER.encode_plain(data, options, Some(&mut poll))?
                 } else {
                     Rar29Search::MEMBER.encode_filtered(data, &filters, options, Some(&mut poll))?
-                };
+                }
+                .into_vec();
                 if parsed.len() < measured.len() {
                     parsed
                 } else {
@@ -1790,7 +1798,7 @@ fn text_trial(
     let screen = if exhaustive {
         options
     } else {
-        use crate::filter_search::FilterSearch;
+        use crate::filter_search::OwnedSearch;
         Rar29Search::MEMBER.screen_options(options)
     };
     let (&first, larger) = models
@@ -4039,26 +4047,16 @@ pub fn write_stored_volumes(
     options: WriterOptions,
     volume_size: usize,
 ) -> Result<Vec<Vec<u8>>> {
-    write_stored_volumes_with_progress(entry, options, None, volume_size, None)
-}
-
-pub(crate) fn write_stored_volumes_with_progress(
-    entry: StoredEntry<'_>,
-    options: WriterOptions,
-    archive_comment: Option<&[u8]>,
-    volume_size: usize,
-    progress: Option<&dyn WriteProgress>,
-) -> Result<Vec<Vec<u8>>> {
     let mut sink = crate::volume_sink::CollectedVolumes::new();
     volumes::split_members(
         &[Member::from_stored(&entry)],
         options,
         &MemberCoding::Stored,
-        archive_comment,
+        None,
         volume_size,
         &mut sink,
         &WriterResources::default(),
-        progress,
+        None,
     )?;
     Ok(sink.take())
 }
@@ -4080,22 +4078,12 @@ pub fn write_compressed_volumes_with_progress(
     volume_size: usize,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<Vec<Vec<u8>>> {
-    write_compressed_volumes_with_comment_and_progress(entry, options, None, volume_size, progress)
-}
-
-pub(crate) fn write_compressed_volumes_with_comment_and_progress(
-    entry: FileEntry<'_>,
-    options: WriterOptions,
-    archive_comment: Option<&[u8]>,
-    volume_size: usize,
-    progress: Option<&dyn WriteProgress>,
-) -> Result<Vec<Vec<u8>>> {
     let mut sink = crate::volume_sink::CollectedVolumes::new();
     volumes::split_members(
         &[Member::from_file(&entry)],
         options,
         &MemberCoding::Compressed,
-        archive_comment,
+        None,
         volume_size,
         &mut sink,
         &WriterResources::default(),
@@ -6369,7 +6357,7 @@ mod tests {
 
     #[test]
     fn a_segment_is_searched_where_it_lies_in_the_member() {
-        use crate::filter_search::FilterSearch;
+        use crate::filter_search::OwnedSearch;
 
         let code = x86_calls(2 * 1024 * 1024);
         let start = 1024 * 1024;
@@ -6385,7 +6373,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            at.filtered_bytes(&code[start..], &whole).unwrap(),
+            at.filtered_bytes(&code[start..], &whole).unwrap()[..],
             in_member[start..]
         );
 
@@ -6543,13 +6531,23 @@ mod tests {
     /// the piece.
     #[test]
     fn a_piece_search_encodes_nothing_longer_than_its_bound() {
-        use crate::filter_search::FilterSearch;
+        use crate::codec::workspace::{Allowance, Buffer};
+        use crate::filter_search::OwnedSearch;
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         struct Longest(super::Rar29Search, AtomicUsize);
-        impl FilterSearch for Longest {
+        impl OwnedSearch for Longest {
             type Options = super::Rar29EncodeOptions;
-            fn screened_kinds(&self, data: &[u8]) -> Vec<FilterKind> {
+            fn allowance(&self) -> &Allowance {
+                self.0.allowance()
+            }
+            fn screened_kinds(&self, data: &[u8]) -> crate::Result<Buffer<FilterKind>> {
                 self.0.screened_kinds(data)
+            }
+            fn detects_x86(&self) -> bool {
+                self.0.detects_x86()
+            }
+            fn prices_calls_alone(&self) -> bool {
+                self.0.prices_calls_alone()
             }
             fn max_delta_channels(&self) -> usize {
                 self.0.max_delta_channels()
@@ -6573,7 +6571,7 @@ mod tests {
                 &self,
                 data: &[u8],
                 filters: &[FilterSpec],
-            ) -> crate::Result<Vec<u8>> {
+            ) -> crate::Result<Buffer<u8>> {
                 self.0.filtered_bytes(data, filters)
             }
             fn filtered_window(
@@ -6581,7 +6579,7 @@ mod tests {
                 data: &[u8],
                 offset: usize,
                 filters: &[FilterSpec],
-            ) -> crate::Result<Vec<u8>> {
+            ) -> crate::Result<Buffer<u8>> {
                 self.0.filtered_window(data, offset, filters)
             }
             fn encode_plain(
@@ -6589,7 +6587,7 @@ mod tests {
                 data: &[u8],
                 options: Self::Options,
                 progress: Option<&mut dyn FnMut(usize) -> bool>,
-            ) -> crate::Result<Vec<u8>> {
+            ) -> crate::Result<Buffer<u8>> {
                 self.1.fetch_max(data.len(), Relaxed);
                 self.0.encode_plain(data, options, progress)
             }
@@ -6599,7 +6597,7 @@ mod tests {
                 filters: &[FilterSpec],
                 options: Self::Options,
                 progress: Option<&mut dyn FnMut(usize) -> bool>,
-            ) -> crate::Result<Vec<u8>> {
+            ) -> crate::Result<Buffer<u8>> {
                 self.1.fetch_max(data.len(), Relaxed);
                 self.0.encode_filtered(data, filters, options, progress)
             }

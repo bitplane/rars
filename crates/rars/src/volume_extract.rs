@@ -94,23 +94,43 @@ pub(crate) fn flush_split<A>(
     Ok(last)
 }
 
+/// Where a volume's headers place it in its set.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum VolumeNumber {
+    /// RAR 1.5-4's end block: one more than the volume before's, wrapping at 16 bits.
+    Relative(u16),
+    /// RAR 5's main header: the volume's place counting the set's first as 0, which records none.
+    Absolute(u64),
+}
+
 /// A volume that may record its place in its set.
 pub(crate) trait PlacedVolume {
-    /// The number the volume records, if any. Each is one more than the one
-    /// before, wrapping at 65,536 as the 16-bit RAR 3.x field does.
-    fn volume_number(&self) -> Option<u16> {
+    fn volume_number(&self) -> Option<VolumeNumber> {
         None
     }
 }
 
 impl PlacedVolume for crate::rar13::Archive {}
 
-// RAR 5 checks its main header's number with `volume_order` instead.
-impl PlacedVolume for crate::rar50::Archive {}
+impl PlacedVolume for crate::rar50::Archive {
+    fn volume_number(&self) -> Option<VolumeNumber> {
+        self.main.volume_number.map(VolumeNumber::Absolute)
+    }
+}
 
 impl PlacedVolume for crate::rar15_40::Archive {
-    fn volume_number(&self) -> Option<u16> {
-        self.end_volume_number()
+    fn volume_number(&self) -> Option<VolumeNumber> {
+        self.end_volume_number().map(VolumeNumber::Relative)
+    }
+}
+
+impl PlacedVolume for crate::Archive {
+    fn volume_number(&self) -> Option<VolumeNumber> {
+        match self {
+            Self::Rar13(archive) => archive.volume_number(),
+            Self::Rar15To40(archive) => archive.volume_number(),
+            Self::Rar50Plus(archive) => archive.volume_number(),
+        }
     }
 }
 
@@ -118,8 +138,8 @@ impl PlacedVolume for crate::rar15_40::Archive {
 pub(crate) struct VolumeFeed<'p, 'o, A> {
     volumes: &'p mut Volumes<'p, A>,
     index: usize,
-    /// The number the last volume handed out recorded.
-    previous_number: Option<u16>,
+    /// Checks each volume handed out after the first.
+    order: Option<crate::volume_order::VolumeOrder>,
     stop_at_last: bool,
     ended: bool,
     options: crate::ArchiveReadOptions<'o>,
@@ -146,7 +166,7 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
         Self {
             volumes,
             index: 0,
-            previous_number: None,
+            order: None,
             stop_at_last: false,
             ended: false,
             options,
@@ -220,18 +240,20 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
         self.ended = !matches!(volume, Ok(Some(_)));
         let volume = volume?;
         self.index += 1;
-        // Relative to the volume before, so a run that starts later in a set,
-        // or follows other archives, still reads; a swap or a gap breaks it.
-        let number = volume.as_ref().and_then(PlacedVolume::volume_number);
-        let previous = std::mem::replace(&mut self.previous_number, number);
-        if matches!((previous, number), (Some(previous), Some(number))
-            if number != previous.wrapping_add(1))
-        {
-            self.ended = true;
-            return Err(crate::Error::InVolume {
-                index: self.index - 1,
-                source: Box::new(crate::Error::VolumeOutOfOrder),
-            });
+        if let Some(volume) = &volume {
+            let number = volume.volume_number();
+            match &mut self.order {
+                None => self.order = Some(crate::volume_order::VolumeOrder::starting(number)),
+                Some(order) => {
+                    if let Err(error) = order.follows(number) {
+                        self.ended = true;
+                        return Err(crate::Error::InVolume {
+                            index: self.index - 1,
+                            source: Box::new(error),
+                        });
+                    }
+                }
+            }
         }
         self.options.check_cancelled()?;
         Ok(volume)

@@ -248,6 +248,50 @@ fn total_input_size(entries: &[ArchiveEntry]) -> Result<u64> {
     })
 }
 
+/// What a single archive and a volume set settle alike before their first
+/// member: the header key, each member's source and the operation's progress.
+struct Setup<'a> {
+    write_keys: WriteKeys<'a>,
+    header_keys: Option<HeaderEncryptionKeys>,
+    sources: Vec<crate::EntrySource>,
+    total_input: u64,
+    work: WorkTracker<'a>,
+}
+
+impl<'a> Setup<'a> {
+    fn new(entries: &'a [ArchiveEntry], plan: &EnginePlan<'a>) -> Result<Self> {
+        for entry in entries {
+            super::validate_entry(entry)?;
+        }
+        let mut write_keys = WriteKeys::default();
+        let header_keys = if plan.header_encrypted {
+            let password = header_encryption_password(
+                plan.header_password
+                    .into_iter()
+                    .chain(entries.iter().filter_map(|entry| entry.password.as_deref())),
+            )?;
+            Some(header_encryption_keys(&mut write_keys, password)?)
+        } else {
+            None
+        };
+        let sources = entries.iter().map(|entry| entry.source.clone()).collect();
+        let total_input = total_input_size(entries)?;
+        let work = WorkTracker::operation(
+            plan.progress,
+            crate::WriteOperation::Compression,
+            total_input,
+            entries.len(),
+        );
+        Ok(Self {
+            write_keys,
+            header_keys,
+            sources,
+            total_input,
+            work,
+        })
+    }
+}
+
 pub(super) fn write_archive<'a>(
     entries: &'a [ArchiveEntry],
     plan: EnginePlan<'a>,
@@ -276,34 +320,13 @@ pub(super) fn write_archive<'a>(
     // The main header goes out first and its locator offsets are patched.
     let main_patched_in = in_order && (plan.quick_open || plan.recovery_percent.is_some());
     let quick_open_patched_in = plan.quick_open && in_order;
-    for entry in entries {
-        super::validate_entry(entry)?;
-    }
-
-    let mut write_keys = WriteKeys::default();
-    let header_keys = if plan.header_encrypted {
-        let password = header_encryption_password(
-            plan.header_password
-                .into_iter()
-                .chain(entries.iter().filter_map(|entry| entry.password.as_deref())),
-        )?;
-        Some(header_encryption_keys(&mut write_keys, password)?)
-    } else {
-        None
-    };
-
-    let mut sources = Vec::with_capacity(entries.len());
-    for entry in entries {
-        sources.push(entry.source.clone());
-    }
-    let total_input = total_input_size(entries)?;
-    let total_entries = entries.len();
-    let work = crate::write_progress::WorkTracker::operation(
-        plan.progress,
-        crate::WriteOperation::Compression,
+    let Setup {
+        mut write_keys,
+        header_keys,
+        sources,
         total_input,
-        total_entries,
-    );
+        work,
+    } = Setup::new(entries, &plan)?;
 
     let head_crypt = match &header_keys {
         Some(keys) => {
@@ -2834,21 +2857,13 @@ pub(super) fn write_volumes<'a>(
     if volume_size == 0 {
         return Err(Error::InvalidArgument("RAR 5 volume size is zero"));
     }
-    for entry in entries {
-        super::validate_entry(entry)?;
-    }
-
-    let mut write_keys = WriteKeys::default();
-    let header_keys = if plan.header_encrypted {
-        let password = header_encryption_password(
-            plan.header_password
-                .into_iter()
-                .chain(entries.iter().filter_map(|entry| entry.password.as_deref())),
-        )?;
-        Some(header_encryption_keys(&mut write_keys, password)?)
-    } else {
-        None
-    };
+    let Setup {
+        mut write_keys,
+        header_keys,
+        sources,
+        total_input,
+        work,
+    } = Setup::new(entries, &plan)?;
 
     // Every member's salt and IV are drawn before any volume header's, so a
     // set draws its entropy in one order however its members and volumes
@@ -2863,19 +2878,6 @@ pub(super) fn write_volumes<'a>(
             None => None,
         });
     }
-
-    let mut sources = Vec::with_capacity(entries.len());
-    for entry in entries {
-        sources.push(entry.source.clone());
-    }
-    let total_input = total_input_size(entries)?;
-    let total_entries = entries.len();
-    let work = crate::write_progress::WorkTracker::operation(
-        plan.progress,
-        crate::WriteOperation::Compression,
-        total_input,
-        total_entries,
-    );
     // A set of stored members is read as it is cut into volumes, which
     // compression skipped, so that is the progress it reports, with an entry
     // for each member hashed on its copy.

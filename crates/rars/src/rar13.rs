@@ -9,8 +9,7 @@ pub(crate) mod write;
 pub use crate::volume_sink::{CollectedVolumes, ReadableVolumeOutput, VolumeOutput, VolumeSink};
 #[cfg(feature = "write")]
 pub(crate) use write::{
-    seekable_output, stream_output, write_archive_with_sources, write_volumes_with_source_to,
-    BorrowedFileEntry,
+    write_archive_with_sources, write_volumes_with_source_to, BorrowedFileEntry,
 };
 #[cfg(feature = "write")]
 pub use write::{
@@ -665,6 +664,26 @@ impl Archive {
             ArchiveSource::file(path),
             options,
         )
+    }
+
+    pub(crate) fn parse_source(
+        signature: ArchiveSignature,
+        source: crate::parse_source::ParseSource<'_>,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> Result<Self> {
+        use crate::parse_source::ParseSource;
+        match source {
+            ParseSource::Borrowed(input) => Self::parse_with_options(input, options),
+            ParseSource::Owned(input) => Self::parse_owned_with_options(input, options),
+            ParseSource::Reader {
+                cursor,
+                len,
+                source,
+            } => Self::parse_seekable(cursor, len as u64, signature.offset, source, options),
+            ParseSource::Path(path) => {
+                Self::parse_path_with_signature_and_options(path, signature, options)
+            }
+        }
     }
 
     fn parse_shared(input: Arc<[u8]>, options: crate::ArchiveReadOptions<'_>) -> Result<Self> {

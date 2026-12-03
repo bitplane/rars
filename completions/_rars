@@ -195,6 +195,9 @@ _arguments "${_arguments_options[@]}" : \
 '--audio-filter=[Audio filter with the given channel count (RAR 2.9/3.x/4.x only)]:CHANNELS:_default' \
 '-C+[Read inputs from this directory and store names relative to it]:DIR:_files' \
 '--base-dir=[Read inputs from this directory and store names relative to it]:DIR:_files' \
+'-T+[Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)]:PATH:_files' \
+'--files-from=[Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)]:PATH:_files' \
+'--archive-prefix=[Store every input under this directory in the archive, like rar -ap]:DIR:_files' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
 '--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
 '--store[Store files without compression (equivalent to --level 0)]' \
@@ -213,7 +216,7 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
 '--version[Print version]' \
-':archive -- Output archive path:_files' \
+':archive -- Archive to create, or to add to if it exists:_files' \
 '*::files -- Files (and directories) to add to the archive:_files' \
 && ret=0
 ;;
@@ -238,6 +241,9 @@ _arguments "${_arguments_options[@]}" : \
 '--audio-filter=[Audio filter with the given channel count (RAR 2.9/3.x/4.x only)]:CHANNELS:_default' \
 '-C+[Read inputs from this directory and store names relative to it]:DIR:_files' \
 '--base-dir=[Read inputs from this directory and store names relative to it]:DIR:_files' \
+'-T+[Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)]:PATH:_files' \
+'--files-from=[Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)]:PATH:_files' \
+'--archive-prefix=[Store every input under this directory in the archive, like rar -ap]:DIR:_files' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
 '--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
 '--store[Store files without compression (equivalent to --level 0)]' \
@@ -256,7 +262,7 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
 '--version[Print version]' \
-':archive -- Output archive path:_files' \
+':archive -- Archive to create, or to add to if it exists:_files' \
 '*::files -- Files (and directories) to add to the archive:_files' \
 && ret=0
 ;;
@@ -273,8 +279,8 @@ _rars_commands() {
 'extract:Extract archive contents' \
 'x:Extract archive contents' \
 'repair:Repair a damaged archive using its recovery record' \
-'add:Create a new archive' \
-'a:Create a new archive' \
+'add:Create an archive, or add to one that exists' \
+'a:Create an archive, or add to one that exists' \
     )
     _describe -t commands 'rars commands' commands "$@"
 }

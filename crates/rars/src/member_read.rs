@@ -108,7 +108,8 @@ impl Archive {
     /// Reads selected payloads in one pass, avoiding repeated solid-prefix decoding.
     ///
     /// Results follow the requested order, including duplicate indices. Missing
-    /// members, directories and redirections return `None`. Each selected payload
+    /// members, directories and RAR 5 redirections without a data area return
+    /// `None`. Each selected payload
     /// is decoded once; repeated results copy its verified bytes. Independent
     /// unselected payloads are skipped. Solid predecessors are decoded and
     /// verified once, even when their output is discarded.
@@ -128,43 +129,66 @@ impl Archive {
         if indices.is_empty() {
             return Ok(batch.finish());
         }
-        let last = self
-            .member_refs()
-            .enumerate()
-            .filter(|(index, member)| {
-                batch.contains(*index) && !member.is_directory() && !member.is_redirection()
-            })
-            .map(|(index, _)| index)
-            .last();
-        let Some(last) = last else {
+        let Some(mut selector) = IndexSelector::new(self, |index| batch.contains(index)) else {
             return Ok(batch.finish());
         };
-        let solid = self.is_solid();
-        let mut current = 0;
         self.extract_with_control(options, |member| {
-            let index = current;
-            current += 1;
-            if index > last {
-                return Ok(ExtractionDecision::Stop);
-            }
-            if member.meta.is_directory || member.meta.is_redirection {
-                return Ok(ExtractionDecision::Skip);
-            }
-            if let Some(writer) = batch.writer(index) {
-                return Ok(ExtractionDecision::Extract(writer));
-            }
-            Ok(predecessor_decision(solid))
+            Ok(selector.decide(member, |index| {
+                batch.writer(index).expect("only chosen members open")
+            }))
         })?;
         Ok(batch.finish())
     }
 }
 
-/// Keeps solid history and charges discarded bytes to the ordinary output limits.
-pub(crate) fn predecessor_decision(solid: bool) -> ExtractionDecision {
-    if solid {
-        ExtractionDecision::Extract(Box::new(std::io::sink()))
-    } else {
-        ExtractionDecision::Skip
+/// What a read of the members at chosen archive-order indices decodes, member by member: each
+/// chosen file into its own writer and, in a solid archive, every file before the last chosen one
+/// into a sink, which keeps solid history and charges the discarded bytes to the output limits.
+/// Directories and RAR 5 redirections without a data area open nothing.
+pub(crate) struct IndexSelector<C> {
+    chosen: C,
+    last: usize,
+    solid: bool,
+    next: usize,
+}
+
+impl<C: Fn(usize) -> bool> IndexSelector<C> {
+    /// `None` when no chosen member has a payload to read.
+    pub(crate) fn new(archive: &Archive, chosen: C) -> Option<Self> {
+        let last = archive
+            .member_refs()
+            .enumerate()
+            .filter(|(index, member)| chosen(*index) && member.has_payload())
+            .map(|(index, _)| index)
+            .last()?;
+        Some(Self {
+            chosen,
+            last,
+            solid: archive.is_solid(),
+            next: 0,
+        })
+    }
+
+    /// The decision for the next member; `open` supplies a chosen member's writer.
+    pub(crate) fn decide(
+        &mut self,
+        member: &crate::ArchiveMember,
+        open: impl FnOnce(usize) -> Box<dyn Write>,
+    ) -> ExtractionDecision {
+        let index = self.next;
+        self.next += 1;
+        let meta = &member.meta;
+        if index > self.last {
+            ExtractionDecision::Stop
+        } else if !meta.has_payload() {
+            ExtractionDecision::Skip
+        } else if (self.chosen)(index) {
+            ExtractionDecision::Extract(open(index))
+        } else if self.solid {
+            ExtractionDecision::Extract(Box::new(std::io::sink()))
+        } else {
+            ExtractionDecision::Skip
+        }
     }
 }
 
@@ -204,7 +228,8 @@ pub fn read_volume_members_at(
 
 /// Reads selected logical volume members, preserving order and duplicate indices.
 ///
-/// Missing members, directories and redirections return `None`. Members up to
+/// Missing members, directories and RAR 5 redirections without a data area
+/// return `None`. Members up to
 /// the last selected one are visited. Unselected ones are skipped, except in a
 /// solid set or when split across volumes, where they are decoded and
 /// verified, and discarded output counts against shared quotas. Each payload is
@@ -227,14 +252,12 @@ pub fn read_volume_members_at_with_options(
         let index = next;
         next += 1;
         let meta = &member.meta;
-        // A redirection without a data area opens nothing.
-        let opens = !meta.is_redirection || meta.packed_size > 0;
-        if opens && !meta.is_directory {
+        if meta.has_payload() {
             if let Some(writer) = batch.writer(index) {
                 return Ok(crate::ExtractionDecision::Extract(writer));
             }
         }
-        let carried = (solid || meta.is_split_after) && opens && !meta.is_directory;
+        let carried = (solid || meta.is_split_after) && meta.has_payload();
         Ok(if carried {
             crate::ExtractionDecision::Extract(Box::new(std::io::sink()))
         } else {

@@ -1840,7 +1840,8 @@ fn streaming_input_permission_failures_preserve_existing_archives() {
         return; // privileged runners bypass Unix file permissions
     }
     for (format, volume) in [("rar14", false), ("rar50", false), ("rar14", true)] {
-        fs::write(&archive, b"existing archive").unwrap();
+        // Empty, so `rars a` creates an archive over it rather than adding to it.
+        fs::write(&archive, b"").unwrap();
         let mut command = rars();
         command.args(["add", "--format", format, "--store"]);
         if volume {
@@ -1853,7 +1854,7 @@ fn streaming_input_permission_failures_preserve_existing_archives() {
             "{}",
             stderr(&output)
         );
-        assert_eq!(fs::read(&archive).unwrap(), b"existing archive");
+        assert_eq!(fs::read(&archive).unwrap(), b"");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
     }
     fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1949,7 +1950,8 @@ fn coding_conflict_diagnostics_refuse_before_replacing_an_archive() {
     let source = root.join("payload.txt");
     let archive = root.join("existing.rar");
     fs::write(&source, b"payload").unwrap();
-    fs::write(&archive, b"existing archive").unwrap();
+    // Empty, so `rars a` creates an archive over it rather than adding to it.
+    fs::write(&archive, b"").unwrap();
     for (arguments, message) in [
         (
             vec!["--format", "rar50", "--solid", "--delta-filter", "1"],
@@ -1977,7 +1979,7 @@ fn coding_conflict_diagnostics_refuse_before_replacing_an_archive() {
             .unwrap();
         assert_eq!(output.status.code(), Some(2));
         assert!(stderr(&output).contains(message), "{}", stderr(&output));
-        assert_eq!(fs::read(&archive).unwrap(), b"existing archive");
+        assert_eq!(fs::read(&archive).unwrap(), b"");
     }
 }
 
@@ -2114,7 +2116,8 @@ fn legacy_volume_name_exhaustion_preserves_existing_archives() {
     let archive = root.join("archive.rar");
     let second = root.join("archive.r00");
     fs::write(&source, deterministic_noise(200_000)).unwrap();
-    fs::write(&archive, b"existing archive").unwrap();
+    // Empty, so `rars a` creates an archive over it rather than adding to it.
+    fs::write(&archive, b"").unwrap();
     fs::write(&second, b"existing second volume").unwrap();
     let output = rars()
         .args([
@@ -2135,7 +2138,7 @@ fn legacy_volume_name_exhaustion_preserves_existing_archives() {
         "{}",
         stderr(&output)
     );
-    assert_eq!(fs::read(&archive).unwrap(), b"existing archive");
+    assert_eq!(fs::read(&archive).unwrap(), b"");
     assert_eq!(fs::read(&second).unwrap(), b"existing second volume");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
 }
@@ -7802,7 +7805,8 @@ fn legacy_name_encoding_rejects_undefined_bytes_and_preserves_unicode() {
 fn aggregate_memory_policy_refuses_without_replacing_output() {
     let root = scratch("aggregate-memory");
     fs::write(root.join("input"), vec![42; 8192]).unwrap();
-    fs::write(root.join("archive.rar"), b"original").unwrap();
+    // Empty, so `rars a` creates an archive over it rather than adding to it.
+    fs::write(root.join("archive.rar"), b"").unwrap();
     for (format, limit, success) in [
         ("rar50", "0", false),
         ("rar29", "16m", false),
@@ -7829,7 +7833,7 @@ fn aggregate_memory_policy_refuses_without_replacing_output() {
             String::from_utf8_lossy(&output.stderr)
         );
         if !success {
-            assert_eq!(fs::read(root.join("archive.rar")).unwrap(), b"original");
+            assert_eq!(fs::read(root.join("archive.rar")).unwrap(), b"");
             assert_eq!(fs::read_dir(&*root).unwrap().count(), 2);
         } else {
             rars::ArchiveReader::read(&fs::read(root.join("archive.rar")).unwrap())

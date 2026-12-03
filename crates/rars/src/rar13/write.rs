@@ -11,7 +11,8 @@ pub use crate::write_plan::MemberCoding;
 use crate::write_plan::{PlanShape, WriterOption};
 use crate::write_progress::{ProgressReporter, WorkTracker};
 use crate::write_stream::{
-    stream_members_above, CallerOutput, CancellableOutput, MemberBytes, MemberPayload, SeekWrite,
+    seekable_output, stream_members_above, stream_output, CallerOutput, CancellableOutput,
+    MemberBytes, MemberPayload, SeekWrite,
 };
 use crate::ArchiveVersion;
 use crate::{WriteOperation, WriteProgress, WriteProgressEvent};
@@ -132,22 +133,13 @@ pub fn write_stored_archive_with_comment(
     options: WriterOptions,
     archive_comment: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    write_stored_archive_with_comment_and_progress(entries, options, archive_comment, None)
-}
-
-pub(crate) fn write_stored_archive_with_comment_and_progress(
-    entries: &[StoredEntry<'_>],
-    options: WriterOptions,
-    archive_comment: Option<&[u8]>,
-    progress: Option<&dyn WriteProgress>,
-) -> Result<Vec<u8>> {
     let members: Vec<_> = entries.iter().map(Member::from_stored).collect();
     collect_archive(
         &members,
         options,
         MemberCoding::Stored,
         archive_comment,
-        progress,
+        None,
     )
 }
 
@@ -625,15 +617,6 @@ enum Payload<'a> {
     /// Packed into a spool in the temp directory, so neither the member nor
     /// its packed form is held.
     Spooled(crate::streaming::Spool),
-}
-
-/// An output that cannot seek, large members spooled.
-pub(crate) fn stream_output(output: &mut dyn Write) -> CallerOutput<'_> {
-    CallerOutput::stream(output).streaming_above(stream_members_above())
-}
-
-pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
-    CallerOutput::seekable(output).streaming_above(stream_members_above())
 }
 
 /// What a member packed into a spool holds besides the spool: the encoder's

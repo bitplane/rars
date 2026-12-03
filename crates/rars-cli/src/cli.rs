@@ -45,7 +45,13 @@ pub(crate) enum Command {
     Extract(ExtractArgs),
     /// Repair a damaged archive using its recovery record
     Repair(RepairArgs),
-    /// Create a new archive
+    /// Create an archive, or add to one that exists
+    ///
+    /// An existing archive keeps its members and its settings; an added member
+    /// replaces one of the same name. The updated archive is written beside it
+    /// and moved into place, so a failure leaves the original as it was.
+    /// Volume sets, and archives whose contents rars cannot carry over
+    /// unchanged, are refused.
     #[command(visible_alias = "a")]
     Add(AddArgs),
 }
@@ -226,8 +232,10 @@ pub(crate) struct AddArgs {
     #[command(flatten)]
     pub password: PasswordArgs,
     /// Target archive format (default: rar50, the modern widely-compatible format)
-    #[arg(long, value_enum, default_value_t = TargetFormat::Rar50)]
-    pub format: TargetFormat,
+    ///
+    /// An existing archive keeps its own format.
+    #[arg(long, value_enum)]
+    pub format: Option<TargetFormat>,
     /// Store files without compression (equivalent to --level 0)
     #[arg(long)]
     pub store: bool,
@@ -322,11 +330,20 @@ pub(crate) struct AddArgs {
     /// Read inputs from this directory and store names relative to it
     #[arg(short = 'C', long = "base-dir", value_name = "DIR")]
     pub base_dir: Option<std::path::PathBuf>,
-    /// Output archive path
+    /// Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)
+    ///
+    /// Blank lines are skipped and a trailing carriage return is dropped, so
+    /// lists written on Windows read the same.
+    #[arg(short = 'T', long = "files-from", value_name = "PATH")]
+    pub files_from: Option<std::path::PathBuf>,
+    /// Store every input under this directory in the archive, like rar -ap
+    #[arg(long = "archive-prefix", value_name = "DIR")]
+    pub archive_prefix: Option<std::path::PathBuf>,
+    /// Archive to create, or to add to if it exists
     #[arg(value_name = "ARCHIVE")]
     pub archive: std::path::PathBuf,
     /// Files (and directories) to add to the archive
-    #[arg(value_name = "FILE", required = true)]
+    #[arg(value_name = "FILE", required_unless_present = "files_from")]
     pub files: Vec<std::path::PathBuf>,
 }
 
@@ -452,7 +469,7 @@ mod tests {
             let Command::Add(args) = cli.command else {
                 panic!("expected add command")
             };
-            assert_eq!(args.format.archive_version(), version);
+            assert_eq!(args.format.unwrap().archive_version(), version);
             assert_eq!(
                 TargetFormat::from_archive_version(version)
                     .unwrap()

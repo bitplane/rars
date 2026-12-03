@@ -310,6 +310,15 @@ impl Drop for StreamAbove {
 
 pub(crate) type CallerOutput<'a> = ArchiveOutput<&'a mut dyn Write, SeekableOutput<'a>>;
 
+/// A legacy writer's output that cannot seek, large members spooled.
+pub(crate) fn stream_output(output: &mut dyn Write) -> CallerOutput<'_> {
+    CallerOutput::stream(output).streaming_above(stream_members_above())
+}
+
+pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
+    CallerOutput::seekable(output).streaming_above(stream_members_above())
+}
+
 /// Every write checks cancellation, so a large copy stops promptly.
 pub(crate) type CancellableOutput<'o, 'p> = ArchiveOutput<
     crate::write_progress::CancellableIo<'p, &'o mut dyn Write>,

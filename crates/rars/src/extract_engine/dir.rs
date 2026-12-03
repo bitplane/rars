@@ -2,7 +2,7 @@ use super::volumes::{walk_selected_volumes, walk_volumes, VolumeSelection, Volum
 use super::{restore_output_metadata, ExtractEngine, Warning};
 use crate::extract_dir::{ExtractedDir, SkippedLink};
 use crate::member_batches::Settles;
-use crate::output_links::{MakeLink, OpenOutput, Select, Settled, SettledSource};
+use crate::output_links::{MakeLink, OpenOutput, Select, Settled};
 use crate::output_staging::OverwritePolicy;
 use crate::ExtractedLink;
 use std::collections::HashSet;
@@ -191,14 +191,7 @@ pub fn extract_archive(
             |read, open, link| archive.extract_with_links(read, open, link),
         );
     }
-    crate::output_links::extract_settled(
-        SettledSource::Archive(archive),
-        read,
-        select,
-        open,
-        link,
-        settled,
-    )
+    crate::output_links::extract_settled(archive, read, select, open, link, settled)
 }
 
 /// [`extract_archive`] for a volume set, read in one pass.

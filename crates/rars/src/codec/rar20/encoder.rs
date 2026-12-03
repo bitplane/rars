@@ -2,6 +2,7 @@
 use super::super::workspace::{Allowance, Buffer};
 use super::super::{huffman, match_finder};
 use super::*;
+use crate::codec::bit_writer::BitWriter;
 use std::io::Read;
 use std::ops::ControlFlow;
 
@@ -590,7 +591,7 @@ impl BlockCoder {
                     continue;
                 }
                 let (bits, coder) = code_audio_block(block, channels, self.audio, more)?;
-                if bits.bytes.len() < best.bytes.len() {
+                if bits.byte_len() < best.byte_len() {
                     best = bits;
                     audio = Some(coder);
                 }
@@ -686,11 +687,11 @@ fn code_lz_block(
                 &repeat_table,
                 more,
             )?;
-            if repeated.bytes.len() < next.bytes.len() {
+            if repeated.byte_len() < next.byte_len() {
                 next = repeated;
             }
         }
-        if next.bytes.len() >= best.bytes.len() {
+        if next.byte_len() >= best.byte_len() {
             break;
         }
         best_table = next_table;
@@ -2540,65 +2541,6 @@ fn canonical_codes(lengths: &[u8]) -> Result<Vec<Option<HuffmanCode>>> {
         codes[symbol] = Some(HuffmanCode { code, len });
     }
     Ok(codes)
-}
-
-#[derive(Default)]
-struct BitWriter {
-    bytes: Vec<u8>,
-    bit_pos: usize,
-}
-
-impl BitWriter {
-    fn write_bits(&mut self, value: u32, count: u8) {
-        super::super::fast::write_msb_bits(
-            &mut self.bytes,
-            &mut self.bit_pos,
-            u64::from(value),
-            usize::from(count),
-        );
-    }
-
-    #[cfg(test)]
-    fn write_bit(&mut self, bit: bool) {
-        self.write_bits(u32::from(bit), 1);
-    }
-
-    /// Appends `other`'s bits, which need not start on a byte boundary here.
-    fn append(&mut self, other: &BitWriter) {
-        let whole = other.bit_pos / 8;
-        if self.bit_pos.is_multiple_of(8) {
-            self.bytes.extend_from_slice(&other.bytes[..whole]);
-            self.bit_pos += whole * 8;
-        } else {
-            for chunk in other.bytes[..whole].chunks(7) {
-                let value = chunk
-                    .iter()
-                    .fold(0u64, |value, &byte| (value << 8) | u64::from(byte));
-                super::super::fast::write_msb_bits(
-                    &mut self.bytes,
-                    &mut self.bit_pos,
-                    value,
-                    chunk.len() * 8,
-                );
-            }
-        }
-        let tail = other.bit_pos % 8;
-        if tail != 0 {
-            self.write_bits(u32::from(other.bytes[whole] >> (8 - tail)), tail as u8);
-        }
-    }
-
-    /// Takes the bytes no later bit can change, leaving a partial last byte.
-    fn take_whole_bytes(&mut self) -> Vec<u8> {
-        let whole = self.bit_pos / 8;
-        let rest = self.bytes.split_off(whole);
-        self.bit_pos -= whole * 8;
-        std::mem::replace(&mut self.bytes, rest)
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.bytes
-    }
 }
 
 #[cfg(test)]

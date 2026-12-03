@@ -1481,7 +1481,7 @@ fn write_lz_symbols(bits: &mut BitWriter, symbols: &[LzSymbol<'_>]) {
             LzSymbol::Filter(record) => {
                 write(bits, 257);
                 for &byte in *record {
-                    bits.write_bits(byte.into(), 8);
+                    bits.write_bits(byte, 8);
                 }
             }
             LzSymbol::EndOfFileKeepTables => {
@@ -4783,9 +4783,9 @@ fn vm_global_data_size_is_capped_before_reading_or_allocation() {
         .unwrap();
 
     let mut data = BitWriter::default();
-    data.write_encoded_u32(1);
-    data.write_encoded_u32(0);
-    data.write_encoded_u32(u32::MAX);
+    super::write_encoded_u32(&mut data, 1);
+    super::write_encoded_u32(&mut data, 0);
+    super::write_encoded_u32(&mut data, u32::MAX);
 
     assert_eq!(
         decoder.parse_vm_code(0x80 | 0x08, data.finish()),
@@ -4797,9 +4797,9 @@ fn vm_global_data_size_is_capped_before_reading_or_allocation() {
 fn vm_code_size_is_capped_before_allocation() {
     let mut decoder = Unpack29::new();
     let mut data = BitWriter::default();
-    data.write_encoded_u32(0);
-    data.write_encoded_u32(1);
-    data.write_encoded_u32(super::MAX_VM_CODE_SIZE as u32);
+    super::write_encoded_u32(&mut data, 0);
+    super::write_encoded_u32(&mut data, 1);
+    super::write_encoded_u32(&mut data, super::MAX_VM_CODE_SIZE as u32);
 
     assert_eq!(
         decoder.parse_vm_code(0x80, data.finish()),
@@ -4810,9 +4810,9 @@ fn vm_code_size_is_capped_before_allocation() {
 /// A record declaring E8 as program `index`, new when it is the next one.
 fn new_e8_program_record(index: usize) -> Vec<u8> {
     let mut record = BitWriter::default();
-    record.write_encoded_u32(index as u32 + 1);
-    record.write_encoded_u32(1);
-    record.write_encoded_u32(super::RAR3_E8_FILTER_BYTECODE.len() as u32);
+    super::write_encoded_u32(&mut record, index as u32 + 1);
+    super::write_encoded_u32(&mut record, 1);
+    super::write_encoded_u32(&mut record, super::RAR3_E8_FILTER_BYTECODE.len() as u32);
     for &byte in super::RAR3_E8_FILTER_BYTECODE {
         record.write_bits(u32::from(byte), 8);
     }
@@ -4861,7 +4861,7 @@ fn vm_program_and_filter_counts_are_capped() {
         .unwrap();
     let reused_program = || {
         let mut record = BitWriter::default();
-        record.write_encoded_u32(0);
+        super::write_encoded_u32(&mut record, 0);
         record.finish()
     };
     decoder.parse_vm_code(0, reused_program()).unwrap();
