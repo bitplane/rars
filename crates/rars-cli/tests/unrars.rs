@@ -2323,3 +2323,39 @@ fn unsafe_names_are_rewritten_passed_over_or_refused_as_unrar_does() {
         );
     }
 }
+
+#[test]
+fn lists_attributes_by_the_host_that_wrote_them() {
+    use rars::rar15_40::{write_stored_archive, StoredEntry, WriterOptions};
+    let dir = scratch::case("unrars-attribute-hosts");
+    // unrar reads BeOS (5) attributes as a Unix mode, OS/2 (2) ones as DOS
+    // letters, and prints `?` for a host it doesn't know.
+    for (host, file_attr, shown) in [
+        (5, 0o100640, "-rw-r-----"),
+        (2, 0x21, ".R..A"),
+        (9, 0x21, "?"),
+    ] {
+        let entry = StoredEntry {
+            name: b"a.txt",
+            data: b"data",
+            file_time: 0,
+            file_attr,
+            host_os: host,
+            password: None,
+            file_comment: None,
+        };
+        let name = format!("host{host}.rar");
+        fs::write(
+            dir.join(&name),
+            write_stored_archive(&[entry], WriterOptions::default()).unwrap(),
+        )
+        .unwrap();
+        let output = unrars(&dir, &["l", "-idc", &name]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(
+            text.contains(&format!("\n {shown:<10} {:>10}  ", 4)),
+            "host {host}: {text}"
+        );
+    }
+}

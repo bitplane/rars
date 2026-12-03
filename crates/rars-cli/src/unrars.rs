@@ -1535,30 +1535,32 @@ fn display_name(name: &[u8]) -> String {
     display_bytes_lossy(name).replace('\\', "/")
 }
 
-/// `drwxr-xr-x` for archives made on Unix, DOS attribute letters otherwise.
+/// `drwxr-xr-x` for attributes from a Unix host, DOS letters for a DOS or
+/// Windows one, and `?` for a host whose attributes mean nothing, as unrar
+/// prints them.
 fn attributes(meta: &rars::ArchiveMemberMeta) -> String {
-    let unix = match meta.family {
-        rars::ArchiveFamily::Rar50Plus => meta.host_os == Some(1),
-        rars::ArchiveFamily::Rar15To40 => meta.host_os == Some(3),
-        rars::ArchiveFamily::Rar13 => false,
-        _ => false,
-    };
-    if unix {
-        let mode = meta.file_attr as u32;
-        let kind = match mode & 0o170000 {
-            0o040000 => 'd',
-            0o120000 => 'l',
-            _ => '-',
-        };
-        let mut text = String::from(kind);
-        for shift in [6, 3, 0] {
-            let bits = (mode >> shift) & 7;
-            text.push(if bits & 4 != 0 { 'r' } else { '-' });
-            text.push(if bits & 2 != 0 { 'w' } else { '-' });
-            text.push(if bits & 1 != 0 { 'x' } else { '-' });
-        }
-        return text;
+    match meta.attr_source() {
+        rars::AttrSource::Unix => {}
+        rars::AttrSource::Dos => return dos_attributes(meta.file_attr),
+        _ => return "?".to_string(),
     }
+    let mode = meta.file_attr as u32;
+    let kind = match mode & 0o170000 {
+        0o040000 => 'd',
+        0o120000 => 'l',
+        _ => '-',
+    };
+    let mut text = String::from(kind);
+    for shift in [6, 3, 0] {
+        let bits = (mode >> shift) & 7;
+        text.push(if bits & 4 != 0 { 'r' } else { '-' });
+        text.push(if bits & 2 != 0 { 'w' } else { '-' });
+        text.push(if bits & 1 != 0 { 'x' } else { '-' });
+    }
+    text
+}
+
+fn dos_attributes(file_attr: u64) -> String {
     [
         (0x10, 'D'),
         (0x01, 'R'),
@@ -1567,13 +1569,15 @@ fn attributes(meta: &rars::ArchiveMemberMeta) -> String {
         (0x20, 'A'),
     ]
     .iter()
-    .map(|&(bit, letter)| {
-        if meta.file_attr & bit != 0 {
-            letter
-        } else {
-            '.'
-        }
-    })
+    .map(
+        |&(bit, letter)| {
+            if file_attr & bit != 0 {
+                letter
+            } else {
+                '.'
+            }
+        },
+    )
     .collect()
 }
 
