@@ -61,8 +61,8 @@ impl<'a> ArchiveMemberRef<'a> {
         }
     }
 
-    /// Whether this header's member continues into a later volume.
-    pub(crate) fn is_split_after(self) -> bool {
+    /// Whether this member continues into the next volume.
+    pub fn is_split_after(self) -> bool {
         match self {
             Self::Rar13(entry) => entry.is_split_after(),
             Self::Rar15To40(file) => file.is_split_after(),

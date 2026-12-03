@@ -4828,58 +4828,46 @@ fn list_later_volumes(
         index,
         source: Box::new(error),
     };
-    let broken = rars_rs::Error::InvalidHeader(
-        "volume does not continue the member split from the volume before it",
-    );
-    let mut infos = listing.infos.clone();
-    let mut places = listing.places.clone();
-    let mut pending = infos.last().is_some_and(|info| info.is_split_after);
-    let mut pulled = 0;
+    let mut fold = rars_rs::VolumeMembers::new();
+    fold.push(first)?;
     for volume in volumes_to_last(first, volumes, partial) {
-        pulled += 1;
-        let index = pulled;
-        let volume = volume?;
-        for (index_in_volume, member) in volume.members().enumerate() {
-            let split_after = member.meta.is_split_after;
-            if member.meta.is_split_before {
-                let (Some(info), Some(place)) = (infos.last_mut(), places.last_mut()) else {
-                    return Err(in_volume(index, broken));
-                };
-                if !pending
-                    || index_in_volume != 0
-                    || *info.orig_filename_bytes != *member.meta.name
-                {
-                    return Err(in_volume(index, broken));
-                }
-                info.compress_size += member.meta.packed_size;
-                if !split_after {
-                    // Only the last part records the whole member's size and CRC.
-                    let last = info_from_member_named(member, String::new());
-                    info.file_size = last.file_size;
-                    info.crc = last.crc;
-                    place.last_volume = Some(index);
-                }
-            } else {
-                if pending {
-                    return Err(in_volume(index, broken));
-                }
+        let index = fold.volumes();
+        fold.push(&volume?)
+            .map_err(|error| in_volume(index, error))?;
+    }
+    if fold.is_pending() {
+        return Err(in_volume(fold.volumes(), rars_rs::Error::MissingVolume));
+    }
+    let mut infos = Vec::with_capacity(fold.members().len());
+    let mut places = Vec::with_capacity(fold.members().len());
+    for (member_index, (member, place)) in fold.members().iter().zip(fold.places()).enumerate() {
+        let split = place.last_volume != Some(place.first_volume);
+        let info = match listing.infos.get(member_index) {
+            Some(listed) if split => RarInfo {
+                compress_size: member.meta.packed_size,
+                file_size: member.meta.unpacked_size,
+                crc: member.crc32(),
+                ..listed.clone()
+            },
+            Some(listed) => listed.clone(),
+            None => {
                 let filename =
                     String::from_utf8_lossy(&member.decoded_name(encoding)?).into_owned();
-                let mut info = info_from_member_named(member, filename);
-                info.member_index = infos.len();
-                info.archive_identity = Some(identity.clone());
-                info.volume = index;
-                infos.push(info);
-                places.push(Place {
-                    index_in_volume,
-                    last_volume: (!split_after).then_some(index),
-                });
+                RarInfo {
+                    member_index,
+                    archive_identity: Some(identity.clone()),
+                    volume: place.first_volume,
+                    // As its first part's header says.
+                    is_split_after: split,
+                    ..info_from_member_named(member.clone(), filename)
+                }
             }
-            pending = split_after;
-        }
-    }
-    if pending {
-        return Err(in_volume(pulled + 1, rars_rs::Error::MissingVolume));
+        };
+        infos.push(info);
+        places.push(Place {
+            index_in_volume: place.index_in_volume,
+            last_volume: place.last_volume,
+        });
     }
     Ok(SetListing {
         infos,
