@@ -1297,6 +1297,7 @@ struct AddCommand {
     archive_path: PathBuf,
     base_dir: Option<PathBuf>,
     archive_prefix: Option<PathBuf>,
+    legacy_name_encoding: Option<LegacyNameEncoding>,
     input_paths: Vec<PathBuf>,
 }
 
@@ -1375,6 +1376,7 @@ fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
         archive_path: args.archive,
         base_dir: args.base_dir,
         archive_prefix: args.archive_prefix,
+        legacy_name_encoding: args.legacy_name_encoding,
         input_paths,
     })
 }
@@ -1413,6 +1415,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         archive_path,
         base_dir,
         archive_prefix,
+        legacy_name_encoding,
         input_paths,
     } = build_add_command(args)?;
     let input_paths = input_paths.as_slice();
@@ -1658,7 +1661,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
     });
 
     if let Some(mut existing) = existing {
-        existing.replace_same_named(&mut builder)?;
+        existing.replace_same_named(&mut builder, legacy_name_encoding)?;
         existing.write_over(
             builder,
             &archive_path,

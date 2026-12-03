@@ -198,6 +198,7 @@ _arguments "${_arguments_options[@]}" : \
 '-T+[Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)]:PATH:_files' \
 '--files-from=[Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)]:PATH:_files' \
 '--archive-prefix=[Store every input under this directory in the archive, like rar -ap]:DIR:_files' \
+'--legacy-name-encoding=[Code page of the existing archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
 '--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
 '--store[Store files without compression (equivalent to --level 0)]' \
@@ -244,6 +245,7 @@ _arguments "${_arguments_options[@]}" : \
 '-T+[Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)]:PATH:_files' \
 '--files-from=[Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)]:PATH:_files' \
 '--archive-prefix=[Store every input under this directory in the archive, like rar -ap]:DIR:_files' \
+'--legacy-name-encoding=[Code page of the existing archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
 '--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
 '--store[Store files without compression (equivalent to --level 0)]' \

@@ -500,3 +500,126 @@ fn a_failed_add_leaves_the_archive_as_it_was() {
     left.sort();
     assert_eq!(left, ["out.rar", "src"]);
 }
+
+/// A RAR 2.9 archive whose members have these stored names and no Unicode
+/// field, as DOS and older Windows rar wrote names in the OEM code page.
+fn oem_named_archive(path: &Path, names: &[&[u8]]) {
+    let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar29).store(true);
+    for name in names {
+        builder
+            .add_bytes(name.to_vec(), b"old".to_vec(), None, None)
+            .unwrap();
+    }
+    builder.write_to_path(path, None).unwrap();
+}
+
+/// Each member's stored name and data, sorted by name.
+fn stored_members(archive: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let read = rars::ArchiveReader::read_path(archive).unwrap();
+    let mut members: Vec<_> = read
+        .members()
+        .map(|member| {
+            let data = read.read_member(&member.meta.name, None).unwrap().unwrap();
+            (member.meta.name, data)
+        })
+        .collect();
+    members.sort();
+    members
+}
+
+#[test]
+fn adding_keeps_a_member_whose_legacy_name_is_in_a_code_page() {
+    // rar 7.12 for Linux keeps both too: it compares a name without a Unicode
+    // field as stored, whatever the locale.
+    let root = scratch::case("add-oem-name-kept");
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("café.txt"), b"new").unwrap();
+    let archive = root.join("old.rar");
+    oem_named_archive(&archive, &[b"caf\x82.txt"]);
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .arg("a")
+            .arg(&archive)
+            .arg("café.txt")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        stored_members(&archive),
+        [
+            (b"caf\x82.txt".to_vec(), b"old".to_vec()),
+            ("café.txt".as_bytes().to_vec(), b"new".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn legacy_name_encoding_replaces_a_member_whose_name_reads_the_same() {
+    // rar for Windows replaces these, reading the names in the system's OEM
+    // code page; the option names the code page instead. A member the code
+    // page reads differently stays.
+    let cases: [(&str, &[u8], &str, usize); 4] = [
+        ("cp437", b"caf\x82.txt", "café.txt", 1),
+        ("cp850", b"caf\x82.txt", "café.txt", 1),
+        ("cp866", b"\xaf\xe0\xa8\xa2\xa5\xe2.txt", "привет.txt", 1),
+        ("cp437", b"\xaf\xe0\xa8\xa2\xa5\xe2.txt", "привет.txt", 2),
+    ];
+    for (index, (encoding, stored, added, members)) in cases.into_iter().enumerate() {
+        let root = scratch::case(&format!("add-oem-name-replaced-{index}"));
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join(added), b"new").unwrap();
+        let archive = root.join("old.rar");
+        oem_named_archive(&archive, &[stored, b"plain.txt"]);
+        succeeded(
+            rars()
+                .current_dir(&src)
+                .args(["a", "--legacy-name-encoding", encoding])
+                .arg(&archive)
+                .arg(added)
+                .output()
+                .unwrap(),
+        );
+        let held = stored_members(&archive);
+        assert_eq!(held.len(), members + 1, "{encoding} {added}: {held:?}");
+        assert!(held.contains(&(added.as_bytes().to_vec(), b"new".to_vec())));
+        assert!(held.contains(&(b"plain.txt".to_vec(), b"old".to_vec())));
+    }
+}
+
+#[test]
+fn adding_replaces_a_legacy_member_by_its_unicode_name() {
+    // The name field WinRAR 2.90 writes for café.txt: the cp437 name, a NUL,
+    // then the Unicode name. rar 7.12 for Linux replaces this member too.
+    let root = scratch::case("add-oem-name-unicode");
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("café.txt"), b"new").unwrap();
+    let archive = root.join("old.rar");
+    let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar29).store(true);
+    builder
+        .add_bytes("café.txt".as_bytes().to_vec(), b"old".to_vec(), None, None)
+        .unwrap();
+    builder
+        .set_legacy_unicode_name(
+            "café.txt".as_bytes(),
+            b"caf\x82.txt\0\x01\xcc\x01\xe9\x02".to_vec(),
+        )
+        .unwrap();
+    builder.write_to_path(&archive, None).unwrap();
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .arg("a")
+            .arg(&archive)
+            .arg("café.txt")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        stored_members(&archive),
+        [("café.txt".as_bytes().to_vec(), b"new".to_vec())]
+    );
+}
