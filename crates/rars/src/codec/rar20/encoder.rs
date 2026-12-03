@@ -1,6 +1,6 @@
 //! RAR20 member encoding and bit emission.
 use super::super::workspace::{Allowance, Buffer};
-use super::super::{huffman, match_finder};
+use super::super::{huffman, lz_slots, match_finder};
 use super::*;
 use crate::codec::bit_writer::BitWriter;
 use crate::codec::huffman::CodeTable;
@@ -2000,7 +2000,7 @@ fn priced_reach(
 fn offset_slot_index(offset: usize) -> usize {
     offset_slot_for_match(offset)
         .map(|(slot, _)| slot)
-        .unwrap_or(OFFSET_BITS.len() - 1)
+        .unwrap_or(OFFSET_COUNT - 1)
 }
 
 fn best_old_offset_match(
@@ -2148,9 +2148,7 @@ fn length_slot_for_match(length: usize) -> Result<(usize, usize)> {
     if length > MAX_ENCODER_MATCH_LENGTH {
         return Err(Error::InvalidData("RAR 2.0 match length is too long"));
     }
-    let adjusted = length - 3;
-    let slot = LENGTH_BASES.partition_point(|&base| base <= adjusted) - 1;
-    Ok((slot, adjusted - LENGTH_BASES[slot]))
+    Ok(lz_slots::length_slot(length - 3))
 }
 
 fn old_length_slot_for_match(length: usize, offset: usize) -> Result<(usize, usize)> {
@@ -2170,8 +2168,7 @@ fn old_length_slot_for_match(length: usize, offset: usize) -> Result<(usize, usi
             "RAR 2.0 old-offset match length is too long",
         ));
     }
-    let slot = LENGTH_BASES.partition_point(|&base| base <= adjusted) - 1;
-    Ok((slot, adjusted - LENGTH_BASES[slot]))
+    Ok(lz_slots::length_slot(adjusted))
 }
 
 fn offset_slot_for_match(offset: usize) -> Result<(usize, usize)> {
@@ -2181,9 +2178,7 @@ fn offset_slot_for_match(offset: usize) -> Result<(usize, usize)> {
     if offset > MAX_ENCODER_MATCH_OFFSET {
         return Err(Error::InvalidData("RAR 2.0 match offset is too large"));
     }
-    let adjusted = offset - 1;
-    let slot = OFFSET_BASES.partition_point(|&base| base <= adjusted) - 1;
-    Ok((slot, adjusted - OFFSET_BASES[slot]))
+    Ok(lz_slots::offset_slot(offset - 1))
 }
 
 fn short_slot_for_match(offset: usize) -> Result<(usize, usize)> {
@@ -2192,14 +2187,11 @@ fn short_slot_for_match(offset: usize) -> Result<(usize, usize)> {
             "RAR 2.0 short match offset is out of range",
         ));
     }
-    let adjusted = offset - 1;
-    let slot = short_slot_index(offset);
-    Ok((slot, adjusted - SHORT_BASES[slot]))
+    Ok(lz_slots::short_slot(offset - 1))
 }
 
 fn short_slot_index(offset: usize) -> usize {
-    let adjusted = offset - 1;
-    SHORT_BASES.partition_point(|&base| base <= adjusted) - 1
+    lz_slots::short_slot(offset - 1).0
 }
 
 fn fixed_code_len(symbol_count: usize) -> u8 {
