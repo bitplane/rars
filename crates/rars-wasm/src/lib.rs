@@ -1453,8 +1453,8 @@ fn test_counted(
     archives: &[rars_rs::Archive],
     options: rars_rs::ArchiveReadOptions<'_>,
 ) -> rars_rs::Result<()> {
-    // The callback names regular entries and directories in archive order, skipping
-    // redirections, a member at a time; each counts as it is verified.
+    // The callback names directories and every member with a payload in archive
+    // order, a member at a time; each counts as it is verified.
     let members: Vec<rars_rs::ArchiveMember> = if archives.len() == 1 {
         archives[0].members().collect()
     } else {
@@ -1462,13 +1462,13 @@ fn test_counted(
     };
     let mut sizes = members
         .iter()
-        .filter(|member| !member.meta.is_redirection)
+        .filter(|member| member.meta.is_directory || member.meta.has_payload())
         .map(|member| (!member.meta.is_directory).then_some(member.meta.unpacked_size))
         .collect::<Vec<_>>()
         .into_iter();
     let total = members
         .iter()
-        .filter(|member| !member.meta.is_redirection && !member.meta.is_directory)
+        .filter(|member| member.meta.has_payload())
         .map(|member| member.meta.unpacked_size)
         .sum();
     let count = progress::ReadCount::new("testing", total);
@@ -1636,68 +1636,18 @@ fn read_counted(
     indices: &[usize],
     options: rars_rs::ArchiveReadOptions<'_>,
 ) -> rars_rs::Result<Vec<Option<Vec<u8>>>> {
-    use std::cell::RefCell;
-    use std::collections::{HashMap, HashSet};
-    use std::rc::Rc;
-    struct Shared(Rc<RefCell<Vec<u8>>>);
-    impl std::io::Write for Shared {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.borrow_mut().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let selected: HashSet<usize> = indices.iter().copied().collect();
-    let readable =
-        |member: &rars_rs::ArchiveMember| !member.meta.is_directory && !member.meta.is_redirection;
-    let members: Vec<_> = archive.members().collect();
-    let total = members
-        .iter()
+    let selected: std::collections::HashSet<usize> = indices.iter().copied().collect();
+    let total = archive
+        .members()
         .enumerate()
-        .filter(|(index, member)| selected.contains(index) && readable(member))
+        .filter(|(index, member)| selected.contains(index) && member.meta.has_payload())
         .map(|(_, member)| member.meta.unpacked_size)
         .sum();
-    let last = members
-        .iter()
-        .enumerate()
-        .filter(|(index, member)| selected.contains(index) && readable(member))
-        .map(|(index, _)| index)
-        .next_back();
     let count = progress::ReadCount::new("reading", total);
-    let mut buffers: HashMap<usize, Rc<RefCell<Vec<u8>>>> = HashMap::new();
-    if let Some(last) = last {
-        let solid = archive.is_solid();
-        let mut current = 0;
-        archive.extract_with_control(options, |member| {
-            let index = current;
-            current += 1;
-            if index > last {
-                return Ok(rars_rs::ExtractionDecision::Stop);
-            }
-            if !readable(member) {
-                return Ok(rars_rs::ExtractionDecision::Skip);
-            }
-            if selected.contains(&index) {
-                let buffer = Rc::new(RefCell::new(Vec::new()));
-                buffers.insert(index, Rc::clone(&buffer));
-                return Ok(rars_rs::ExtractionDecision::Extract(
-                    count.counted(Box::new(Shared(buffer))),
-                ));
-            }
-            Ok(if solid {
-                rars_rs::ExtractionDecision::Extract(Box::new(std::io::sink()))
-            } else {
-                rars_rs::ExtractionDecision::Skip
-            })
-        })?;
-    }
+    let data =
+        archive.read_members_at_wrapped(indices, options, |_, writer| count.counted(writer))?;
     count.finish();
-    Ok(indices
-        .iter()
-        .map(|index| buffers.get(index).map(|buffer| buffer.borrow().clone()))
-        .collect())
+    Ok(data)
 }
 
 fn info_with_encoding(

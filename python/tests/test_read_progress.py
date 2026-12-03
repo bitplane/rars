@@ -1,7 +1,9 @@
 import random
+import zlib
 
 import pytest
 import rars
+from test_extract_guards import _headers, _read_vint
 
 
 PAYLOAD = random.Random(5).randbytes(300_000)
@@ -107,6 +109,61 @@ def test_read_many_with_progress_returns_the_same_bytes_in_request_order():
     data = archive.read_many(["small.txt", "large.bin", "small.txt"], progress=lambda event: None)
 
     assert data == [b"small", PAYLOAD, b"small"]
+
+
+def _vint(value):
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        out.append(byte | (0x80 if value else 0))
+        if not value:
+            return bytes(out)
+
+
+def with_symlink_record(data, name, target=b"target"):
+    """Gives the file header of `name` a Unix symlink record, keeping its data area."""
+    payload = _vint(1) + _vint(0) + _vint(len(target)) + target
+    record = _vint(len(_vint(5) + payload)) + _vint(5) + payload
+    for crc_at, body_at, body_end in _headers(data):
+        if name not in data[body_at:body_end]:
+            continue
+        _, cursor = _read_vint(data, body_at)
+        kind, cursor = _read_vint(data, cursor)
+        flags, cursor = _read_vint(data, cursor)
+        if kind != 2:
+            continue
+        extra = 0
+        if flags & 1:
+            extra, cursor = _read_vint(data, cursor)
+        fields = data[cursor:body_end]
+        body = _vint(kind) + _vint(flags | 1) + _vint(extra + len(record)) + fields + record
+        header = _vint(len(body)) + body
+        return data[:crc_at] + zlib.crc32(header).to_bytes(4, "little") + header + data[body_end:]
+    raise AssertionError("no file header names the member")
+
+
+def test_a_redirection_that_stores_data_reads_the_same_with_progress():
+    builder = rars.RarBuilder(version="rar50", level=3)
+    builder.add_bytes(PAYLOAD, "large.bin")
+    builder.add_bytes(b"small", "small.txt")
+    archive = rars.RarFile(with_symlink_record(builder.to_bytes(), b"large.bin"))
+    # A link that stores data is no link rars can follow, but a link all the same.
+    with pytest.raises(rars.UnsupportedRarFeature):
+        archive.readlink("large.bin")
+    events = []
+
+    assert archive.read("large.bin") == PAYLOAD
+    assert archive.read("large.bin", progress=events.append) == PAYLOAD
+    assert events[-1].completed == events[-1].total == len(PAYLOAD)
+    assert archive.read_many(["small.txt", "large.bin"], progress=lambda event: None) == [
+        b"small",
+        PAYLOAD,
+    ]
+    tested = []
+    archive.testrar(progress=tested.append)
+    assert tested[-1].completed == tested[-1].total == len(PAYLOAD) + 5
+    assert all(a.completed <= b.completed for a, b in zip(tested, tested[1:]))
 
 
 def test_a_selection_on_a_set_counts_only_the_selected_member(tmp_path):

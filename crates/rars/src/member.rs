@@ -43,7 +43,7 @@ impl<'a> ArchiveMemberRef<'a> {
     }
 
     /// Whether reading the member gives bytes: a file, or a RAR 5 redirection that stores data.
-    pub(crate) fn has_payload(self) -> bool {
+    pub fn has_payload(self) -> bool {
         match self {
             Self::Rar50Plus(file) => {
                 !file.is_directory() && (!file.is_redirection() || file.packed_size() > 0)
