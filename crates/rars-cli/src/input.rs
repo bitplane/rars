@@ -1,16 +1,22 @@
-use crate::CliResult;
+use crate::{CliError, CliResult};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 /// Queues each input under the name it takes in the archive: its path as
 /// given, relative to `base_dir` when there is one, or its file name when
-/// absolute.
+/// absolute, under `prefix` when there is one.
+///
+/// Relative inputs that come to one name are one file, so an input inside a
+/// directory that is also an input is added once, as rar does: a file manager's
+/// list names a directory and everything in it.
 pub(crate) fn add_inputs(
     builder: &mut rars::Builder,
     paths: &[PathBuf],
     base_dir: Option<&Path>,
+    prefix: Option<&Path>,
 ) -> CliResult<()> {
+    let prefix = prefix.map(archive_prefix).transpose()?.flatten();
     if let Some(base) = base_dir {
         let meta = fs::metadata(base)
             .map_err(|err| format!("failed to stat base directory '{}': {err}", base.display()))?;
@@ -18,6 +24,7 @@ pub(crate) fn add_inputs(
             return Err(format!("base path '{}' is not a directory", base.display()).into());
         }
     }
+    let mut from_relative = HashSet::new();
     for path in paths {
         if base_dir.is_some() && path.is_absolute() {
             return Err(format!(
@@ -26,14 +33,91 @@ pub(crate) fn add_inputs(
             )
             .into());
         }
-        let archive_name = archive_path_bytes(&input_archive_base(path)?)?;
+        let mut name = input_archive_base(path)?;
+        if let Some(prefix) = &prefix {
+            name = prefix.join(name);
+        }
+        let archive_name = archive_path_bytes(&name)?;
+        let relative = !path.is_absolute();
+        if relative && from_relative.contains(&archive_name) {
+            continue;
+        }
         let source = base_dir.map(|base| base.join(path));
+        let queued = builder.len();
         builder.add_path(source.as_deref().unwrap_or(path), &archive_name)?;
+        if relative {
+            let added: Vec<(usize, Vec<u8>)> = builder
+                .member_ids()
+                .zip(builder.names())
+                .skip(queued)
+                .map(|(id, name)| (id, name.to_vec()))
+                .collect();
+            for (id, name) in added {
+                if !from_relative.insert(name) {
+                    builder.remove_by_id(id)?;
+                }
+            }
+        }
     }
     if builder.is_empty() {
         return Err("no input files or directories found".into());
     }
     reject_duplicate_input_names(builder.names())
+}
+
+/// The prefix as normal components, or `None` when it names no directory at all.
+fn archive_prefix(prefix: &Path) -> CliResult<Option<PathBuf>> {
+    let mut out = PathBuf::new();
+    for component in prefix.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            _ => {
+                return Err(CliError::usage(format!(
+                    "--archive-prefix must be a relative path inside the archive: '{}'",
+                    prefix.display()
+                )))
+            }
+        }
+    }
+    Ok((!out.as_os_str().is_empty()).then_some(out))
+}
+
+/// Reads a `--files-from` list: one input per line, from stdin for `-`.
+pub(crate) fn read_files_from(path: &Path) -> CliResult<Vec<PathBuf>> {
+    let bytes = if path == Path::new("-") {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
+            .map_err(|err| format!("failed to read the input list from stdin: {err}"))?;
+        bytes
+    } else {
+        fs::read(path)
+            .map_err(|err| format!("failed to read input list '{}': {err}", path.display()))?
+    };
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    bytes
+        .split(|&byte| byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(list_path)
+        .collect()
+}
+
+#[cfg(unix)]
+fn list_path(line: &[u8]) -> CliResult<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(line)))
+}
+
+#[cfg(not(unix))]
+fn list_path(line: &[u8]) -> CliResult<PathBuf> {
+    std::str::from_utf8(line).map(PathBuf::from).map_err(|_| {
+        format!(
+            "input list line is not UTF-8: '{}'",
+            String::from_utf8_lossy(line)
+        )
+        .into()
+    })
 }
 
 fn input_archive_base(path: &Path) -> CliResult<PathBuf> {
@@ -88,7 +172,7 @@ mod tests {
     fn added(paths: &[PathBuf], base_dir: Option<&Path>) -> CliResult<Vec<Vec<u8>>> {
         let mut builder =
             rars::Builder::new(rars::ArchiveVersion::Rar29).allow_duplicate_names(true);
-        add_inputs(&mut builder, paths, base_dir)?;
+        add_inputs(&mut builder, paths, base_dir, None)?;
         Ok(builder.names().map(<[u8]>::to_vec).collect())
     }
 
@@ -143,6 +227,52 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "multiple input entries map to archive name 'same'"
+        );
+    }
+
+    #[test]
+    fn a_list_skips_blank_lines_and_line_ending_and_bom_bytes() {
+        let root = crate::scratch::case("input-files-from");
+        let list = root.join("list");
+        fs::write(&list, b"\xef\xbb\xbfone\r\n\n two \r\ndir/three").unwrap();
+        assert_eq!(
+            read_files_from(&list).unwrap(),
+            [
+                PathBuf::from("one"),
+                PathBuf::from(" two "),
+                PathBuf::from("dir/three")
+            ]
+        );
+        assert!(read_files_from(&root.join("missing"))
+            .unwrap_err()
+            .to_string()
+            .contains("failed to read input list"));
+    }
+
+    #[test]
+    fn a_directory_and_what_is_in_it_are_added_once() {
+        let root = crate::scratch::case("input-overlapping");
+        fs::create_dir_all(root.join("dir/sub")).unwrap();
+        fs::write(root.join("dir/sub/file"), b"payload").unwrap();
+        fs::write(root.join("top"), b"payload").unwrap();
+        let inputs = ["dir/sub/file", "dir", "dir/sub", "top", "./top"].map(PathBuf::from);
+        let mut names = added(&inputs, Some(&root)).unwrap();
+        names.sort();
+        assert_eq!(names, [&b"dir"[..], b"dir/sub", b"dir/sub/file", b"top"]);
+    }
+
+    #[test]
+    fn a_prefix_that_names_no_directory_adds_nothing() {
+        for prefix in ["", ".", "./"] {
+            assert_eq!(archive_prefix(Path::new(prefix)).unwrap(), None);
+        }
+        assert_eq!(
+            archive_prefix(Path::new("./a/./b/")).unwrap(),
+            Some(PathBuf::from("a/b"))
+        );
+        assert_eq!(
+            archive_prefix(Path::new("a/../b")).unwrap_err().exit_code(),
+            2
         );
     }
 
