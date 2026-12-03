@@ -26,6 +26,7 @@ use standard_filters::{
 use standard_filters::{apply_standard_filter_with_allowance, identify_standard_filter};
 
 use super::bit_reader::{self, fill_levels, BitFormat};
+use super::cached_bits::CachedBits;
 use super::filters::DeltaErrorMessages;
 #[cfg(all(test, feature = "write"))]
 use super::filters::MAX_DELTA_CHANNELS;
@@ -35,7 +36,7 @@ use super::ppmd::{Ppmd7, PpmdByteReader};
 use super::rarvm;
 use super::workspace::{Allowance, Buffer};
 use super::{Error, Result, RAR29_ENDED_EARLY};
-use crate::read_control::Rar3VmPrograms;
+use crate::read_control::{Poller, Rar3VmPrograms};
 use std::io::{Read, Write};
 
 const MAIN_COUNT: usize = 299;
@@ -818,83 +819,144 @@ impl Reader29State {
 
     fn decode_lz(&mut self, output_size: usize, src: &mut dyn Read) -> Result<()> {
         let mut poller = self.read_control.poller();
-        let mut literals = [0u8; LITERAL_BURST];
         while self.current_pos() < output_size {
-            poller.check_codec(self.current_pos())?;
             self.bits.top_up(src)?;
-            let symbol = self.main.decode(&mut self.bits)?;
-            match symbol {
-                0..=255 => {
-                    self.output.try_push(symbol as u8)?;
-                    // Setting up the burst costs more than a match-heavy
-                    // stream gains from it when no literal follows.
-                    if !lz_copy::literal_follows(&self.main.state, &self.bits) {
-                        continue;
-                    }
-                    let room = output_size - self.current_pos();
-                    lz_copy::literal_burst(
-                        &self.main.state,
-                        &mut self.bits,
-                        &mut literals,
-                        room,
-                        &mut self.output,
-                    )?;
-                }
-                256 => {
+            match self.decode_lz_run(output_size, &mut poller)? {
+                LzStop::Refill => {}
+                LzStop::EndOfBlock => {
                     self.read_end_of_block()?;
                     return Ok(());
                 }
-                257 => {
-                    self.read_vm_code()?;
-                }
-                258 => {
-                    if self.last_length != 0 {
-                        self.copy_match(self.last_length, self.last_offset, output_size)?;
-                    }
-                }
-                259..=262 => {
-                    let index = symbol - 259;
-                    let offset = self.old_offsets[index];
-                    let length_slot = self.lengths.decode(&mut self.bits)?;
-                    let mut length = LENGTH_BASES[length_slot] + 2;
-                    if LENGTH_BITS[length_slot] != 0 {
-                        length += self.bits.read_bits(LENGTH_BITS[length_slot])? as usize;
-                    }
-                    self.rotate_old_offset(index);
-                    self.last_offset = offset;
-                    self.last_length = length;
-                    self.copy_match(length, offset, output_size)?;
-                }
-                263..=270 => {
-                    let index = symbol - 263;
-                    let mut offset = SHORT_BASES[index] + 1;
-                    offset += self.bits.read_bits(SHORT_BITS[index])? as usize;
-                    self.push_old_offset(offset);
-                    self.last_offset = offset;
-                    self.last_length = 2;
-                    self.copy_match(2, offset, output_size)?;
-                }
-                _ => {
-                    let length_slot = symbol - 271;
-                    let mut length = LENGTH_BASES[length_slot] + 3;
-                    if LENGTH_BITS[length_slot] != 0 {
-                        length += self.bits.read_bits(LENGTH_BITS[length_slot])? as usize;
-                    }
-                    let offset = self.read_offset()?;
-                    if offset >= 0x2000 {
-                        length += 1;
-                    }
-                    if offset >= 0x40000 {
-                        length += 1;
-                    }
-                    self.push_old_offset(offset);
-                    self.last_offset = offset;
-                    self.last_length = length;
-                    self.copy_match(length, offset, output_size)?;
-                }
+                LzStop::FilterCode => self.read_vm_code()?,
             }
         }
         Ok(())
+    }
+
+    /// Decodes LZ symbols through a cached reader over the packed window,
+    /// until the output reaches `output_size`, the window is due a refill, or
+    /// a symbol needs the reader itself. The position goes back to the reader
+    /// on every return, errors included.
+    #[inline]
+    fn decode_lz_run(&mut self, output_size: usize, poller: &mut Poller) -> Result<LzStop> {
+        let Self {
+            bits: reader,
+            main,
+            offsets,
+            low_offsets,
+            lengths,
+            old_offsets,
+            last_offset,
+            last_length,
+            last_low_offset,
+            low_offset_repeats,
+            pending_match,
+            base_offset,
+            output,
+            ..
+        } = self;
+        let base_offset = *base_offset;
+        let refill_at = reader.refill_at;
+        let mut bits = CachedBits::at(&reader.input, reader.bit_pos);
+        let mut literals = [0u8; LITERAL_BURST];
+        let mut run = || -> Result<LzStop> {
+            loop {
+                let pos = base_offset + output.len();
+                if pos >= output_size || bits.position() >= refill_at {
+                    return Ok(LzStop::Refill);
+                }
+                poller.check_codec(pos)?;
+                let symbol = main.decode_cached(&mut bits)?;
+                match symbol {
+                    0..=255 => {
+                        output.try_push(symbol as u8)?;
+                        // Past `top_up` at least the packed window's
+                        // low-water mark lies ahead, far more than a burst
+                        // reads.
+                        let room = (output_size - pos - 1).min(LITERAL_BURST);
+                        let count = bits.quick_literals(&main.state, &mut literals[..room]);
+                        output.extend_from_slice(&literals[..count])?;
+                    }
+                    256 => return Ok(LzStop::EndOfBlock),
+                    257 => return Ok(LzStop::FilterCode),
+                    258 => {
+                        if *last_length != 0 {
+                            copy_match(
+                                output,
+                                base_offset,
+                                pending_match,
+                                *last_length,
+                                *last_offset,
+                                output_size,
+                            )?;
+                        }
+                    }
+                    259..=262 => {
+                        let index = symbol - 259;
+                        let offset = old_offsets[index];
+                        let length_slot = lengths.decode_cached(&mut bits)?;
+                        let mut length = LENGTH_BASES[length_slot] + 2;
+                        if LENGTH_BITS[length_slot] != 0 {
+                            length += bits.read_bits(LENGTH_BITS[length_slot])? as usize;
+                        }
+                        old_offsets[..=index].rotate_right(1);
+                        *last_offset = offset;
+                        *last_length = length;
+                        copy_match(
+                            output,
+                            base_offset,
+                            pending_match,
+                            length,
+                            offset,
+                            output_size,
+                        )?;
+                    }
+                    263..=270 => {
+                        let index = symbol - 263;
+                        let mut offset = SHORT_BASES[index] + 1;
+                        offset += bits.read_bits(SHORT_BITS[index])? as usize;
+                        push_old_offset(old_offsets, offset);
+                        *last_offset = offset;
+                        *last_length = 2;
+                        copy_match(output, base_offset, pending_match, 2, offset, output_size)?;
+                    }
+                    _ => {
+                        let length_slot = symbol - 271;
+                        let mut length = LENGTH_BASES[length_slot] + 3;
+                        if LENGTH_BITS[length_slot] != 0 {
+                            length += bits.read_bits(LENGTH_BITS[length_slot])? as usize;
+                        }
+                        let offset = read_offset(
+                            &mut bits,
+                            offsets,
+                            low_offsets,
+                            last_low_offset,
+                            low_offset_repeats,
+                        )?;
+                        if offset >= 0x2000 {
+                            length += 1;
+                        }
+                        if offset >= 0x40000 {
+                            length += 1;
+                        }
+                        push_old_offset(old_offsets, offset);
+                        *last_offset = offset;
+                        *last_length = length;
+                        copy_match(
+                            output,
+                            base_offset,
+                            pending_match,
+                            length,
+                            offset,
+                            output_size,
+                        )?;
+                    }
+                }
+            }
+        };
+        let stop = run();
+        reader.bit_pos = bits.position();
+        stop
     }
 
     fn decode_ppmd(&mut self, output_size: usize, src: &mut dyn Read) -> Result<()> {
@@ -1062,35 +1124,6 @@ impl Reader29State {
             self.in_lz_block = true;
             Ok(LzBlockEnd::NewFileKeepTables)
         }
-    }
-
-    fn read_offset(&mut self) -> Result<usize> {
-        let slot = self.offsets.decode(&mut self.bits)?;
-        let mut offset = OFFSET_BASES[slot] + 1;
-        let extra_bits = OFFSET_BITS[slot];
-        if extra_bits != 0 {
-            if slot > 9 {
-                if extra_bits > 4 {
-                    offset += (self.bits.read_bits(extra_bits - 4)? as usize) << 4;
-                }
-                if self.low_offset_repeats > 0 {
-                    self.low_offset_repeats -= 1;
-                    offset += self.last_low_offset;
-                } else {
-                    let low = self.low_offsets.decode(&mut self.bits)?;
-                    if low == 16 {
-                        self.low_offset_repeats = 15;
-                        offset += self.last_low_offset;
-                    } else {
-                        self.last_low_offset = low;
-                        offset += low;
-                    }
-                }
-            } else {
-                offset += self.bits.read_bits(extra_bits)? as usize;
-            }
-        }
-        Ok(offset)
     }
 
     fn read_vm_code(&mut self) -> Result<()> {
@@ -1421,68 +1454,29 @@ impl Reader29State {
     }
 
     fn copy_match(&mut self, length: usize, offset: usize, output_size: usize) -> Result<()> {
-        // A match reaching past the start of the stream writes zeroes rather
-        // than failing. Current UnRAR makes the same decision with its
-        // first-window flag, and libarchive reads from a zero-initialized
-        // circular dictionary. The decision is taken once for the whole
-        // match: a copy does not start on zeroes and cross into real bytes
-        // partway, including when a pending match resumes after a flush.
-        let before_window = offset > self.current_pos();
-        self.copy_match_with_window(length, offset, output_size, before_window)
-    }
-
-    fn copy_match_with_window(
-        &mut self,
-        length: usize,
-        offset: usize,
-        output_size: usize,
-        before_window: bool,
-    ) -> Result<()> {
-        // The part of the match that fits before `output_size` is copied at
-        // once, with room made for it once; the rest waits in
-        // `pending_match`.
-        let now = length.min(output_size.saturating_sub(self.current_pos()));
-        if now > 0 {
-            if before_window {
-                self.output.resize(self.output.len() + now, 0)?;
-            } else {
-                // RAR 2.9's window is 4 MiB. A longer distance is refused
-                // here, not by whether its bytes have been trimmed yet:
-                // `trim_history` keeps some slack, so they may still be held.
-                // No stream reaches offset 0: old offsets start out of range
-                // and every coded distance is at least 1.
-                if offset == 0 || offset > MAX_HISTORY || offset > self.output.len() {
-                    return Err(Error::InvalidData("RAR 2.9 match distance is out of range"));
-                }
-                lz_copy::append_match(&mut self.output, offset, now)?;
-            }
-        }
-        if now < length {
-            self.pending_match = Some((length - now, offset, before_window));
-        }
-        Ok(())
+        copy_match(
+            &mut self.output,
+            self.base_offset,
+            &mut self.pending_match,
+            length,
+            offset,
+            output_size,
+        )
     }
 
     fn drain_pending_match(&mut self, output_size: usize) -> Result<()> {
         let Some((length, offset, before_window)) = self.pending_match.take() else {
             return Ok(());
         };
-        self.copy_match_with_window(length, offset, output_size, before_window)
-    }
-
-    fn push_old_offset(&mut self, offset: usize) {
-        self.old_offsets[3] = self.old_offsets[2];
-        self.old_offsets[2] = self.old_offsets[1];
-        self.old_offsets[1] = self.old_offsets[0];
-        self.old_offsets[0] = offset;
-    }
-
-    fn rotate_old_offset(&mut self, index: usize) {
-        let value = self.old_offsets[index];
-        for i in (1..=index).rev() {
-            self.old_offsets[i] = self.old_offsets[i - 1];
-        }
-        self.old_offsets[0] = value;
+        copy_match_with_window(
+            &mut self.output,
+            self.base_offset,
+            &mut self.pending_match,
+            length,
+            offset,
+            output_size,
+            before_window,
+        )
     }
 
     fn current_pos(&self) -> usize {
@@ -1553,6 +1547,115 @@ impl Reader29State {
             .map(Buffer::into_vec)
     }
 }
+/// Why [`Reader29State::decode_lz_run`] handed back to its caller.
+enum LzStop {
+    /// The output is full or the packed window is due a refill.
+    Refill,
+    EndOfBlock,
+    FilterCode,
+}
+
+fn copy_match(
+    output: &mut Buffer<u8>,
+    base_offset: usize,
+    pending_match: &mut Option<(usize, usize, bool)>,
+    length: usize,
+    offset: usize,
+    output_size: usize,
+) -> Result<()> {
+    // A match reaching past the start of the stream writes zeroes rather
+    // than failing. Current UnRAR makes the same decision with its
+    // first-window flag, and libarchive reads from a zero-initialized
+    // circular dictionary. The decision is taken once for the whole
+    // match: a copy does not start on zeroes and cross into real bytes
+    // partway, including when a pending match resumes after a flush.
+    let before_window = offset > base_offset + output.len();
+    copy_match_with_window(
+        output,
+        base_offset,
+        pending_match,
+        length,
+        offset,
+        output_size,
+        before_window,
+    )
+}
+
+#[inline]
+fn copy_match_with_window(
+    output: &mut Buffer<u8>,
+    base_offset: usize,
+    pending_match: &mut Option<(usize, usize, bool)>,
+    length: usize,
+    offset: usize,
+    output_size: usize,
+    before_window: bool,
+) -> Result<()> {
+    // The part of the match that fits before `output_size` is copied at
+    // once, with room made for it once; the rest waits in `pending_match`.
+    let now = length.min(output_size.saturating_sub(base_offset + output.len()));
+    if now > 0 {
+        if before_window {
+            output.resize(output.len() + now, 0)?;
+        } else {
+            // RAR 2.9's window is 4 MiB. A longer distance is refused here,
+            // not by whether its bytes have been trimmed yet: `trim_history`
+            // keeps some slack, so they may still be held. No stream reaches
+            // offset 0: old offsets start out of range and every coded
+            // distance is at least 1.
+            if offset == 0 || offset > MAX_HISTORY || offset > output.len() {
+                return Err(Error::InvalidData("RAR 2.9 match distance is out of range"));
+            }
+            lz_copy::append_match(output, offset, now)?;
+        }
+    }
+    if now < length {
+        *pending_match = Some((length - now, offset, before_window));
+    }
+    Ok(())
+}
+
+fn push_old_offset(old_offsets: &mut [usize; 4], offset: usize) {
+    old_offsets.rotate_right(1);
+    old_offsets[0] = offset;
+}
+
+#[inline]
+fn read_offset(
+    bits: &mut CachedBits,
+    offsets: &Huffman,
+    low_offsets: &Huffman,
+    last_low_offset: &mut usize,
+    low_offset_repeats: &mut usize,
+) -> Result<usize> {
+    let slot = offsets.decode_cached(bits)?;
+    let mut offset = OFFSET_BASES[slot] + 1;
+    let extra_bits = OFFSET_BITS[slot];
+    if extra_bits != 0 {
+        if slot > 9 {
+            if extra_bits > 4 {
+                offset += (bits.read_bits(extra_bits - 4)? as usize) << 4;
+            }
+            if *low_offset_repeats > 0 {
+                *low_offset_repeats -= 1;
+                offset += *last_low_offset;
+            } else {
+                let low = low_offsets.decode_cached(bits)?;
+                if low == 16 {
+                    *low_offset_repeats = 15;
+                    offset += *last_low_offset;
+                } else {
+                    *last_low_offset = low;
+                    offset += low;
+                }
+            }
+        } else {
+            offset += bits.read_bits(extra_bits)? as usize;
+        }
+    }
+    Ok(offset)
+}
+
 #[derive(Debug)]
 struct Huffman {
     state: super::canonical::Huffman,
@@ -1598,6 +1701,19 @@ impl Huffman {
             "RAR 2.9 invalid Huffman code",
         )?;
         bits.bit_pos += len;
+        Ok(symbol)
+    }
+
+    #[inline(always)]
+    fn decode_cached(&self, bits: &mut CachedBits) -> Result<usize> {
+        let (peek, available) = bits.peek15();
+        let (symbol, len) = self.state.decode_peeked_checked(
+            peek,
+            available,
+            "RAR 2.9 empty Huffman table",
+            "RAR 2.9 invalid Huffman code",
+        )?;
+        bits.skip(len);
         Ok(symbol)
     }
 }
