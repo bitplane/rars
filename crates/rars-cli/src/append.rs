@@ -108,8 +108,8 @@ impl Existing {
         write: impl FnOnce(&Builder, &Path) -> rars::Result<()>,
         map_error: impl FnOnce(rars::Error) -> CliError,
     ) -> CliResult<()> {
-        let mut pending = Pending(Some(pending_path(path)?));
-        let pending_path = pending.0.clone().unwrap_or_default();
+        let pending_path = pending_path(path)?;
+        let mut pending = Pending(Some(pending_path.clone()));
         let staging = rars::RewriteStaging {
             directory: staging_directory.to_path_buf(),
             max_staged_bytes: rars::rewrite_payload_bytes(&self.payloads)?,
