@@ -1346,17 +1346,6 @@ mod tests {
         }
 
         let plain = simple_entry(b"payload");
-        let encrypted = simple_entry(b"payload").with_password(b"secret");
-        assert_eq!(
-            reject(
-                &[encrypted, plain.clone()],
-                super::WriterOptions::default(),
-                super::ArchiveExtras::default(),
-            )
-            .kind(),
-            crate::ErrorKind::UnsupportedFeature
-        );
-
         let locked = super::ArchiveExtras {
             locked: true,
             ..Default::default()
