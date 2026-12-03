@@ -282,6 +282,7 @@ pub fn write_streaming_archive_to(
 
 /// Like [`write_streaming_archive_to`], but seeking lets a stored member be
 /// read once and a compressed one over 64 MiB be coded straight into `output`.
+/// One that would wait behind it is packed into a spool beside it instead.
 #[doc(hidden)]
 pub fn write_seekable_archive_to<W: Write + Seek>(
     entries: &[StreamingEntry],
@@ -567,20 +568,26 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
     fn admission(
         &self,
         member: &'a Member<'a>,
+        behind_stream: bool,
         work: &WorkTracker<'_>,
     ) -> Result<crate::legacy_write::Admission> {
         work.check()?;
         let unpacked_size = measure(member)? as u64;
         let compresses = self.coding.compresses();
-        let streams = compresses
+        let large = compresses
             && unpacked_size > self.stream_above
             && member.bytes.source().is_some()
             && member.copied.is_none();
+        // The coder is serial, so a large member behind one that streams is
+        // packed into a spool on the pool, beside it, rather than wait to
+        // stream in turn. A spool quota fails rather than waits, so under
+        // one each large member streams.
+        let streams = large && (!behind_stream || self.resources.max_spool_bytes().is_some());
         let charge = if member.file_attr & 0x10 != 0 {
             None
         } else if member.copied.is_some() {
             Some(WRITE_WORKSPACE)
-        } else if streams {
+        } else if large {
             Some(streamed_workspace())
         } else {
             Some(member_workspace(unpacked_size, compresses))
@@ -2704,6 +2711,95 @@ mod tests {
                         ),
                     }
                 }
+            }
+        }
+    }
+
+    /// Large members behind one that streams are packed into spools on the
+    /// pool, to the archive one thread writes, whether the output can seek
+    /// or not. Under a spool quota each streams in turn instead, so a quota
+    /// that holds one spool is enough.
+    #[test]
+    fn large_members_code_alike_on_any_thread_count() {
+        let contents = [
+            ("small.txt", b"small and below the threshold\n".to_vec()),
+            ("one.log", synthetic_log_payload(3000)),
+            ("two.log", synthetic_log_payload(3001)),
+            ("between.txt", synthetic_log_payload(40)),
+            ("three.log", synthetic_log_payload(3002)),
+        ];
+        let entries: Vec<_> = contents
+            .iter()
+            .map(|(name, data)| {
+                super::StreamingEntry::new(*name, super::EntrySource::from_bytes(data.clone()))
+            })
+            .collect();
+        let members: Vec<_> = entries.iter().map(super::Member::from_streaming).collect();
+        let options = WriterOptions {
+            target: ArchiveVersion::Rar14,
+            features: FeatureSet::store_only(),
+            compression_level: Some(3),
+        };
+        let write = |seekable: bool, resources: &WriterResources| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let output = if seekable {
+                super::CallerOutput::seekable(&mut out)
+            } else {
+                super::CallerOutput::stream(&mut out)
+            };
+            super::write_archive_to(
+                &members,
+                options,
+                super::MemberCoding::Compressed,
+                None,
+                resources,
+                None,
+                output.streaming_above(64 * 1024),
+            )
+            .unwrap();
+            out.into_inner()
+        };
+        let on_threads = |threads: usize, run: &(dyn Fn() -> Vec<u8> + Sync)| {
+            #[cfg(feature = "parallel")]
+            return rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(run);
+            #[cfg(not(feature = "parallel"))]
+            {
+                let _ = threads;
+                run()
+            }
+        };
+        let expected = write(true, &WriterResources::default());
+        let archive = Archive::parse(&expected).unwrap();
+        let extracted: Vec<_> = collect_extract(&archive, None)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.data)
+            .collect();
+        let contents: Vec<_> = contents.iter().map(|(_, data)| data.clone()).collect();
+        assert!(extracted == contents);
+        let largest = archive
+            .entries
+            .iter()
+            .map(|entry| u64::from(entry.header.pack_size))
+            .max()
+            .unwrap();
+        for seekable in [false, true] {
+            for threads in [1, 2, 8] {
+                let archive = on_threads(threads, &|| write(seekable, &WriterResources::default()));
+                assert!(
+                    archive == expected,
+                    "seekable {seekable}: {threads} threads wrote another archive"
+                );
+                let quota = WriterResources::default().with_max_spool_bytes(largest + 4096);
+                let archive = on_threads(threads, &|| write(seekable, &quota));
+                assert!(
+                    archive == expected,
+                    "seekable {seekable}, under a quota: {threads} threads wrote another archive"
+                );
             }
         }
     }

@@ -72,8 +72,14 @@ pub(crate) trait LegacyWriter<'a>: Sync {
     fn is_copied(member: &'a Self::Member) -> bool;
 
     /// Measures a member, says whether it streams, and what letting it in
-    /// costs.
-    fn admission(&self, member: &'a Self::Member, work: &WorkTracker<'_>) -> Result<Admission>;
+    /// costs. `behind_stream` says a member that streams is waiting ahead of
+    /// it to be written.
+    fn admission(
+        &self,
+        member: &'a Self::Member,
+        behind_stream: bool,
+        work: &WorkTracker<'_>,
+    ) -> Result<Admission>;
     /// Codes a member that neither streams nor is copied, on the pool.
     fn code(
         &self,
@@ -211,20 +217,21 @@ fn write_windowed<'a, W: LegacyWriter<'a>>(
         .filter_map(|member| W::bytes(member).source())
         .map(EntrySource::max_preparation_window)
         .fold(crate::parallel::sliding_window(), usize::min);
-    let streaming = std::cell::Cell::new(false);
+    // Members let in to stream and not yet written.
+    let streaming = std::cell::Cell::new(0usize);
     let (mut admitted, mut written) = (0, 0);
     crate::parallel::map_slice_windowed(
         members,
         window,
         |member, opens| {
-            if W::STREAMS_ALONE && streaming.get() && !opens {
+            if W::STREAMS_ALONE && streaming.get() > 0 && !opens {
                 return Ok(None);
             }
-            let admission = family.admission(member, work)?;
+            let admission = family.admission(member, streaming.get() > 0, work)?;
             let Some(permit) = charge(resources, work, admission.charge, opens)? else {
                 return Ok(None);
             };
-            streaming.set(streaming.get() || admission.streams);
+            streaming.set(streaming.get() + usize::from(admission.streams));
             work.entry_started(
                 admitted,
                 members.len(),
@@ -252,7 +259,7 @@ fn write_windowed<'a, W: LegacyWriter<'a>>(
                     family.write_copied(writing, output, member, work)?;
                 }
                 Prepared::Streams(permit) => {
-                    streaming.set(false);
+                    streaming.set(streaming.get() - 1);
                     family.stream(writing, output, member, permit, work)?;
                 }
             }
