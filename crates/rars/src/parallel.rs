@@ -448,9 +448,9 @@ mod threaded {
     pub(crate) fn map_slice_windowed<'a, T, A, O, E, D, F, C>(
         items: &'a [T],
         window: usize,
-        mut admit: D,
+        admit: D,
         map: F,
-        mut consume: C,
+        consume: C,
     ) -> Result<(), E>
     where
         T: Sync + 'a,
@@ -468,11 +468,11 @@ mod threaded {
             window.min(threads()),
             window,
             true,
-            |item, idle| admit(item, idle),
+            admit,
             |_| {},
             |_| {},
-            |item, ticket| map(item, ticket),
-            |item, output| consume(item, output),
+            map,
+            consume,
         )
     }
 
