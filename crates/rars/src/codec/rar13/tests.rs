@@ -51,7 +51,8 @@ fn final_literal_flag_crosses_into_a_terminal_flags_group() {
     );
     partial.state.target = input.len();
     let mut tail = Vec::new();
-    partial.state.decode_step(&mut tail).unwrap();
+    partial.state.decode_step().unwrap();
+    partial.state.flush_output(&mut tail).unwrap();
     assert_eq!(tail, b"Z");
     assert_eq!(
         partial.state.flags_cnt, 7,
@@ -209,7 +210,8 @@ fn consecutive_minimum_long_matches_cross_the_distance_threshold() {
         super::ReaderBits::with_allowance(&payload, &decoder.state.window.allowance()).unwrap();
     let mut output = Vec::new();
     for index in 0..178 {
-        decoder.state.long_lz(&mut output).unwrap();
+        decoder.state.long_lz().unwrap();
+        decoder.state.flush_output(&mut output).unwrap();
         if index < 177 {
             assert_eq!(decoder.state.max_dist3, 0x2001);
         }
