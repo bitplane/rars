@@ -367,7 +367,7 @@ fn copy_match_zero_fills_an_offset_that_reaches_past_the_stream() {
 #[test]
 fn split_matches_preserve_zero_fill_and_copy_decisions_in_checkpoints() {
     for base in [0, super::MAX_HISTORY] {
-        for offset in [0, 1, 2, 3] {
+        for offset in [super::UNSET_OLD_OFFSET, 1, 2, 3] {
             // Once history has been trimmed, real encoded distances cannot
             // reach before the stream. Exercise normal copies at that base.
             if base != 0 && offset == 3 {
@@ -379,7 +379,7 @@ fn split_matches_preserve_zero_fill_and_copy_decisions_in_checkpoints() {
             let end = base + 12;
             let mut whole = initial.clone();
             whole.copy_match(10, offset, end).unwrap();
-            let expected = if offset == 3 {
+            let expected = if offset >= 3 {
                 b"AB\0\0\0\0\0\0\0\0\0\0".as_slice()
             } else if offset == 2 {
                 b"ABABABABABAB".as_slice()
@@ -545,13 +545,11 @@ fn unset_old_offset_match_uses_the_first_dictionary_byte() {
 
     decoder.decode_until(2, &mut std::io::empty()).unwrap();
     assert_eq!(&*decoder.output, b"\0\0");
-    assert_eq!(decoder.last_offset, 0);
+    assert_eq!(decoder.last_offset, super::UNSET_OLD_OFFSET);
 }
 
 #[test]
-fn unset_old_offset_match_after_output_repeats_the_last_byte() {
-    // WinRAR 2.90 and RAR 3.93 write zeroes here and RAR 7 five zeroes; this
-    // pins what rars does until #954 settles it.
+fn unset_old_offset_match_after_output_zero_fills_three_bytes_longer() {
     let mut main_lengths = [0u8; super::MAIN_COUNT];
     main_lengths[b'a' as usize] = 1;
     main_lengths[257] = 1;
@@ -563,9 +561,12 @@ fn unset_old_offset_match_after_output_repeats_the_last_byte() {
     decoder.in_block = true;
     decoder.bits.append(&[0b0100_0000]).unwrap(); // 'a', old offset 0, length slot 0.
 
-    decoder.decode_until(3, &mut std::io::empty()).unwrap();
-    assert_eq!(&*decoder.output, b"aaa");
-    assert_eq!((decoder.last_offset, decoder.last_length), (0, 2));
+    decoder.decode_until(6, &mut std::io::empty()).unwrap();
+    assert_eq!(&*decoder.output, b"a\0\0\0\0\0");
+    assert_eq!(
+        (decoder.last_offset, decoder.last_length),
+        (super::UNSET_OLD_OFFSET, 5)
+    );
 }
 
 #[test]

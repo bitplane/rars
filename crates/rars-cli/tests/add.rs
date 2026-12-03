@@ -1,0 +1,424 @@
+#[path = "support/scratch.rs"]
+mod scratch;
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn rars() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_rars"))
+}
+
+fn succeeded(output: Output) -> Output {
+    assert!(
+        output.status.success(),
+        "rars failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn names(archive: &Path) -> Vec<String> {
+    let mut names: Vec<_> = rars::ArchiveReader::read_path(archive)
+        .unwrap()
+        .members()
+        .map(|member| String::from_utf8(member.meta.name.clone()).unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Three files, one of them in a subdirectory, under `root/src`.
+fn inputs(root: &Path) {
+    let src = root.join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("one.txt"), b"one").unwrap();
+    fs::write(src.join("two.txt"), b"two").unwrap();
+    fs::write(src.join("sub/three.txt"), b"three").unwrap();
+}
+
+#[test]
+fn files_from_adds_each_listed_path_beside_command_line_inputs() {
+    let root = scratch::case("add-files-from");
+    inputs(&root);
+    // CRLF, a blank line, and a directory followed by what is in it: the list
+    // reads the way a file manager on either platform writes it.
+    fs::write(
+        root.join("list"),
+        b"one.txt\r\n\r\nsub\r\nsub/three.txt\r\n",
+    )
+    .unwrap();
+    succeeded(
+        rars()
+            .current_dir(root.join("src"))
+            .args(["a", "--files-from", "../list", "../out.rar", "two.txt"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        names(&root.join("out.rar")),
+        ["one.txt", "sub", "sub/three.txt", "two.txt"]
+    );
+}
+
+#[test]
+fn files_from_reads_the_list_from_stdin() {
+    let root = scratch::case("add-files-from-stdin");
+    inputs(&root);
+    let mut child = rars()
+        .current_dir(root.join("src"))
+        .args(["a", "-T", "-", "../out.rar"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"one.txt\nsub/three.txt\n")
+        .unwrap();
+    succeeded(child.wait_with_output().unwrap());
+    assert_eq!(names(&root.join("out.rar")), ["one.txt", "sub/three.txt"]);
+}
+
+#[test]
+fn files_from_and_password_file_cannot_both_read_stdin() {
+    let root = scratch::case("add-files-from-stdin-twice");
+    let output = rars()
+        .args(["a", "-T", "-", "--password-file", "-"])
+        .arg(root.join("out.rar"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!root.join("out.rar").exists());
+}
+
+#[test]
+fn archive_prefix_puts_every_input_under_the_directory() {
+    let root = scratch::case("add-archive-prefix");
+    inputs(&root);
+    succeeded(
+        rars()
+            .current_dir(root.join("src"))
+            .args([
+                "a",
+                "--archive-prefix",
+                "Some/Dir/",
+                "../out.rar",
+                "one.txt",
+                "sub",
+            ])
+            .arg(root.join("src/two.txt"))
+            .output()
+            .unwrap(),
+    );
+    // Like rar -ap, the prefix directories themselves get no entries.
+    assert_eq!(
+        names(&root.join("out.rar")),
+        [
+            "Some/Dir/one.txt",
+            "Some/Dir/sub",
+            "Some/Dir/sub/three.txt",
+            "Some/Dir/two.txt"
+        ]
+    );
+    for prefix in ["../escape", "/abs"] {
+        let output = rars()
+            .current_dir(root.join("src"))
+            .args(["a", "--archive-prefix", prefix, "../bad.rar", "one.txt"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{prefix}");
+        assert!(!root.join("bad.rar").exists());
+    }
+}
+
+fn extracted(archive: &Path, password: Option<&str>) -> Vec<(String, Vec<u8>)> {
+    let out = archive.with_extension("out");
+    let _ = fs::remove_dir_all(&out);
+    let mut command = rars();
+    command.arg("x");
+    if let Some(password) = password {
+        command.args(["--password", password]);
+    }
+    succeeded(command.arg(archive).arg(&out).output().unwrap());
+    let mut files = Vec::new();
+    for name in names(archive) {
+        let path = out.join(&name);
+        if path.is_file() {
+            files.push((name, fs::read(path).unwrap()));
+        }
+    }
+    fs::remove_dir_all(&out).unwrap();
+    files
+}
+
+fn file(name: &str, data: &[u8]) -> (String, Vec<u8>) {
+    (name.to_owned(), data.to_vec())
+}
+
+#[test]
+fn adding_to_an_archive_keeps_its_members_and_replaces_same_named_ones() {
+    for format in ["rar50", "rar29", "rar20", "rar15"] {
+        let root = scratch::case(&format!("add-twice-{format}"));
+        inputs(&root);
+        let src = root.join("src");
+        let archive = root.join("out.rar");
+        succeeded(
+            rars()
+                .current_dir(&src)
+                .args(["a", "--format", format])
+                .arg(&archive)
+                .args(["one.txt", "two.txt"])
+                .output()
+                .unwrap(),
+        );
+        fs::write(src.join("two.txt"), b"two, again").unwrap();
+        let output = succeeded(
+            rars()
+                .current_dir(&src)
+                .arg("a")
+                .arg(&archive)
+                .args(["two.txt", "sub"])
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("updated"),
+            "{format}"
+        );
+        assert_eq!(
+            rars::ArchiveReader::read_path(&archive)
+                .unwrap()
+                .members()
+                .count(),
+            4,
+            "{format}: a replaced member is not kept beside its replacement"
+        );
+        assert_eq!(
+            extracted(&archive, None),
+            [
+                file("one.txt", b"one"),
+                file("sub/three.txt", b"three"),
+                file("two.txt", b"two, again"),
+            ],
+            "{format}"
+        );
+        // No copy is left beside the archive.
+        let mut left: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["out.rar", "src"], "{format}");
+    }
+}
+
+#[test]
+fn adding_to_an_encrypted_archive_needs_its_password() {
+    let root = scratch::case("add-encrypted");
+    inputs(&root);
+    let src = root.join("src");
+    let archive = root.join("out.rar");
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .args(["a", "--password", "secret"])
+            .arg(&archive)
+            .arg("one.txt")
+            .output()
+            .unwrap(),
+    );
+    let before = fs::read(&archive).unwrap();
+    let output = rars()
+        .current_dir(&src)
+        .arg("a")
+        .arg(&archive)
+        .arg("two.txt")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(fs::read(&archive).unwrap(), before);
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .args(["a", "--password", "secret"])
+            .arg(&archive)
+            .arg("two.txt")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        extracted(&archive, Some("secret")),
+        [file("one.txt", b"one"), file("two.txt", b"two")]
+    );
+}
+
+#[test]
+fn adding_gives_the_same_bytes_at_any_thread_count() {
+    let root = scratch::case("add-threads");
+    inputs(&root);
+    let src = root.join("src");
+    let base = root.join("base.rar");
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .args(["a", "--solid"])
+            .arg(&base)
+            .args(["one.txt", "sub"])
+            .output()
+            .unwrap(),
+    );
+    let mut archives = Vec::new();
+    for threads in ["1", "2", "8"] {
+        let archive = root.join(format!("threads-{threads}.rar"));
+        fs::copy(&base, &archive).unwrap();
+        succeeded(
+            rars()
+                .current_dir(&src)
+                .args(["--threads", threads, "a"])
+                .arg(&archive)
+                .arg("two.txt")
+                .output()
+                .unwrap(),
+        );
+        archives.push(fs::read(&archive).unwrap());
+    }
+    assert!(archives.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+#[test]
+fn archives_that_cannot_be_carried_over_are_refused_and_left_alone() {
+    let root = scratch::case("add-refused");
+    inputs(&root);
+    let src = root.join("src");
+    let plain = root.join("plain.rar");
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .arg("a")
+            .arg(&plain)
+            .arg("one.txt")
+            .output()
+            .unwrap(),
+    );
+    // An executable stub in front makes it self-extracting, which a rewrite
+    // would drop.
+    let sfx = root.join("sfx.rar");
+    let mut bytes = vec![0u8; 4096];
+    bytes[..2].copy_from_slice(b"MZ");
+    bytes.extend(fs::read(&plain).unwrap());
+    fs::write(&sfx, &bytes).unwrap();
+    let not_rar = root.join("notes.rar");
+    fs::write(&not_rar, b"not an archive").unwrap();
+    for (archive, code, message) in [(&sfx, 1, "SFX"), (&not_rar, 1, "notes.rar")] {
+        let before = fs::read(archive).unwrap();
+        let output = rars()
+            .current_dir(&src)
+            .arg("a")
+            .arg(archive)
+            .arg("two.txt")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+        assert_eq!(&fs::read(archive).unwrap(), &before);
+    }
+    // Two volumes, from data that does not compress.
+    let mut state = 1u32;
+    let noise: Vec<u8> = (0..100_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    fs::write(src.join("noise"), noise).unwrap();
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .args(["a", "--volume-size", "64k"])
+            .arg(root.join("set.part1.rar"))
+            .arg("noise")
+            .output()
+            .unwrap(),
+    );
+    let first = root.join("set.part01.rar");
+    assert!(root.join("set.part02.rar").exists());
+    let before = fs::read(&first).unwrap();
+    let output = rars()
+        .current_dir(&src)
+        .arg("a")
+        .arg(&first)
+        .arg("two.txt")
+        .output()
+        .unwrap();
+    assert_eq!(fs::read(&first).unwrap(), before);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("volume set"));
+    // Flags that would change the archive's own settings, and a format of
+    // another family.
+    for flags in [
+        &["--solid"][..],
+        &["--volume-size", "1m"],
+        &["--format", "rar29"],
+    ] {
+        let output = rars()
+            .current_dir(&src)
+            .arg("a")
+            .args(flags)
+            .arg(&plain)
+            .arg("two.txt")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{flags:?}");
+    }
+    assert_eq!(names(&plain), ["one.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_add_leaves_the_archive_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = scratch::case("add-fails-midway");
+    inputs(&root);
+    let src = root.join("src");
+    let archive = root.join("out.rar");
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .arg("a")
+            .arg(&archive)
+            .arg("one.txt")
+            .output()
+            .unwrap(),
+    );
+    let private = src.join("private.txt");
+    fs::write(&private, b"private").unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o0)).unwrap();
+    if fs::File::open(&private).is_ok() {
+        return; // privileged runners bypass Unix file permissions
+    }
+    let before = fs::read(&archive).unwrap();
+    let output = rars()
+        .current_dir(&src)
+        .arg("a")
+        .arg(&archive)
+        .args(["two.txt", "private.txt"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(fs::read(&archive).unwrap(), before);
+    let mut left: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["out.rar", "src"]);
+}

@@ -2,10 +2,6 @@ use super::plan::filter_search_bytes;
 use super::*;
 use crate::codec::rar50::EncodeOptions;
 #[cfg(test)]
-use crate::codec::rar50::{
-    encode_lz_member_with_options, encode_lz_member_with_options_and_progress, Unpack50Encoder,
-};
-#[cfg(test)]
 use crate::codec::workspace::Allowance;
 use crate::codec::workspace::Buffer;
 use crate::filter_search::{encode_pass, EncodeProgress, OwnedSearch};
@@ -585,6 +581,26 @@ mod dictionary_encoding_tests {
             crate::ErrorKind::ResourceLimit
         );
     }
+
+    #[test]
+    fn a_filter_screen_does_not_pay_for_the_optimal_parse() {
+        use crate::filter_search::OwnedSearch;
+
+        let search = Rar50OwnedSearch {
+            algorithm_version: 0,
+            file_offset: 0,
+            piece: false,
+            exhaustive: false,
+            estimates: false,
+            allowance: Allowance::default(),
+        };
+        let five = encode_options_for_level(Some(5), DEFAULT_RAR50_DICTIONARY_SIZE).unwrap();
+        let screen = search.screen_options(five);
+
+        assert!(!screen.optimal_parse);
+        assert_eq!(screen.max_match_candidates, five.max_match_candidates);
+        assert_eq!(screen.max_match_distance, five.max_match_distance);
+    }
 }
 
 pub(super) fn compression_info(
@@ -970,81 +986,6 @@ fn policy_with_allowance(
             allowance,
         ),
         _ => specs_with_allowance(data, algorithm_version, &[], options, progress, allowance),
-    }
-}
-
-/// How RAR 5 measures a filter candidate, for the shared search.
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) struct Rar50Search {
-    pub(crate) algorithm_version: u8,
-}
-
-#[cfg(test)]
-impl crate::filter_search::FilterSearch for Rar50Search {
-    type Options = EncodeOptions;
-
-    fn screened_kinds(&self, _data: &[u8]) -> Vec<FilterKind> {
-        SCREENED_KINDS.to_vec()
-    }
-
-    fn max_delta_channels(&self) -> usize {
-        crate::codec::rar50::MAX_DELTA_CHANNELS
-    }
-    fn table_scan_window(&self) -> usize {
-        RAR50_TABLE_SCAN_WINDOW
-    }
-
-    fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Vec<u8>> {
-        crate::codec::rar50::filtered_lz_member(data, filters)
-            .map(|(filtered, _)| filtered)
-            .map_err(Error::from)
-    }
-
-    /// Screens rank filters against each other, and the optimal parse costs six
-    /// encodes' worth of time to sharpen a ranking that the same parse on both
-    /// sides already gets right. Everything else about the settings stays, so a
-    /// screen still measures what the writer will do.
-    fn screen_options(&self, options: EncodeOptions) -> EncodeOptions {
-        options.with_optimal_parse(false)
-    }
-
-    fn encode_plain(
-        &self,
-        data: &[u8],
-        options: EncodeOptions,
-        progress: Option<&mut dyn FnMut(usize) -> bool>,
-    ) -> Result<Vec<u8>> {
-        match progress {
-            Some(progress) => encode_lz_member_with_options_and_progress(
-                data,
-                self.algorithm_version,
-                options,
-                progress,
-            ),
-            None => encode_lz_member_with_options(data, self.algorithm_version, options),
-        }
-        .map_err(Error::from)
-    }
-
-    fn encode_filtered(
-        &self,
-        data: &[u8],
-        filters: &[FilterSpec],
-        options: EncodeOptions,
-        progress: Option<&mut dyn FnMut(usize) -> bool>,
-    ) -> Result<Vec<u8>> {
-        let mut encoder = Unpack50Encoder::with_options(options);
-        match progress {
-            Some(progress) => encoder.encode_member_with_filters_and_progress(
-                data,
-                self.algorithm_version,
-                filters,
-                progress,
-            ),
-            None => encoder.encode_member_with_filters(data, self.algorithm_version, filters),
-        }
-        .map_err(Error::from)
     }
 }
 

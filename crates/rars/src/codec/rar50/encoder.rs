@@ -3759,18 +3759,6 @@ impl Unpack50Encoder {
             .encode(input, algorithm_version, Some(filters), None)
             .map(Buffer::into_vec)
     }
-    #[cfg(test)]
-    pub(crate) fn encode_member_with_filters_and_progress(
-        &mut self,
-        input: &[u8],
-        algorithm_version: u8,
-        filters: &[crate::FilterSpec],
-        progress: &mut dyn FnMut(usize) -> bool,
-    ) -> Result<Vec<u8>> {
-        self.state
-            .encode(input, algorithm_version, Some(filters), Some(progress))
-            .map(Buffer::into_vec)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

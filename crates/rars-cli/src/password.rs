@@ -87,6 +87,36 @@ pub(crate) fn read_archive_path_prompting_with_options(
     }
 }
 
+/// Reads an archive to write it again. Unlike the readers above, this sets no
+/// member error handler, so an archive cut short inside a member is refused
+/// rather than read up to the damage and written again without the rest.
+pub(crate) fn read_archive_to_rewrite(
+    path: &Path,
+    password: &mut Option<Password>,
+) -> CliResult<DetectedArchive> {
+    let read = |password: &Option<Password>| {
+        ArchiveReader::read_path_with_options(
+            path,
+            rars::ArchiveReadOptions::with_optional_password(password_bytes(password)),
+        )
+    };
+    let archive = match read(password) {
+        Ok(archive) => archive,
+        Err(error) if password.is_none() && error_needs_password(&error) => {
+            match prompt_password_if_tty()? {
+                Some(prompted) => {
+                    *password = Some(prompted);
+                    read(password).map_err(|err| read_archive_cli_error(path, err))?
+                }
+                None => return Err(read_archive_cli_error(path, error)),
+            }
+        }
+        Err(error) => return Err(read_archive_cli_error(path, error)),
+    };
+    ensure_password_for_extract(&archive, password)?;
+    Ok(archive)
+}
+
 pub(crate) fn parse_archives_prompting(
     paths: &[PathBuf],
     password: &mut Option<Password>,

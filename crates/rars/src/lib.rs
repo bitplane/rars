@@ -87,6 +87,7 @@ pub mod output_times;
 pub mod output_tree;
 mod parallel;
 mod parse_budget;
+mod parse_source;
 mod partial_volumes;
 pub use partial_volumes::{drop_incomplete_members, IncompleteMember, MissingPart};
 #[doc(hidden)]
@@ -782,6 +783,11 @@ pub struct ArchiveMemberMeta {
 }
 
 impl ArchiveMemberMeta {
+    /// Whether reading the member gives bytes: a file, or a RAR 5 redirection that stores data.
+    pub(crate) fn has_payload(&self) -> bool {
+        !self.is_directory && (!self.is_redirection || self.packed_size > 0)
+    }
+
     /// Stored modification time with its encoding attached, before refinements.
     ///
     /// Legacy DOS values remain local wall-clock fields; RAR5 values are Unix
@@ -1271,20 +1277,6 @@ impl Archive {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
         let mut volumes = volumes.into_iter();
         options.check_cancelled()?;
-        if matches!(self, Self::Rar50Plus(_)) && input.is_arriving() {
-            let mut order = volume_order::VolumeOrder::after(self);
-            let mut checked = volumes.enumerate().map(|(index, volume)| {
-                let volume = volume?;
-                order.next(&volume).map_err(|error| Error::InVolume {
-                    index: index + 1,
-                    source: Box::new(error),
-                })?;
-                Ok(volume)
-            });
-            return self
-                .drivers()
-                .volumes(&mut checked, options, open, links, selector, input);
-        }
         self.drivers()
             .volumes(&mut volumes, options, open, links, selector, input)
     }
@@ -1446,9 +1438,7 @@ impl Archive {
         let index = self
             .member_refs()
             .enumerate()
-            .filter(|(_, member)| {
-                member.name_bytes() == name && !member.is_directory() && !member.is_redirection()
-            })
+            .filter(|(_, member)| member.name_bytes() == name && member.has_payload())
             .map(|(index, _)| index)
             .last();
         match index {
@@ -1461,8 +1451,9 @@ impl Archive {
     ///
     /// Unlike name lookup this remains unambiguous when an archive contains
     /// duplicate names or names that are not valid UTF-8.
-    /// Indices include directories and redirections, which return no file bytes.
-    /// Missing indices also return `None` without decoding. Only the selected
+    /// Directories and RAR 5 redirections without a data area return `None`; a
+    /// redirection that stores data returns that data, as controlled extraction
+    /// reads it. Missing indices also return `None` without decoding. Only the selected
     /// payload and solid predecessors are verified; later payloads are not read.
     pub fn read_member_at(&self, index: usize, password: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
         self.read_member_at_with_options(index, read_options(password))
@@ -1470,7 +1461,8 @@ impl Archive {
 
     /// Opens a payload by its archive-order index, as reported by [`Self::members`].
     ///
-    /// Missing indices, directories, redirections and split payloads are rejected.
+    /// Missing indices, directories, RAR 5 redirections without a data area and
+    /// split payloads are rejected.
     /// Stored, unencrypted payloads read directly from the source and can seek.
     /// They verify the checksum only when read sequentially to the end without
     /// any seek. Other payloads stream on native targets and can only seek to
@@ -1493,7 +1485,8 @@ impl Archive {
     /// Reads selected payloads of a single archive in order through one decoder session.
     ///
     /// Indices may be unsorted or repeated. Each selected payload is yielded once.
-    /// Missing indices, directories and redirections are ignored. Solid
+    /// Missing indices, directories and RAR 5 redirections without a data area
+    /// are ignored. Solid
     /// predecessors are decoded once and their discarded bytes count toward the
     /// ordinary output limits.
     ///
@@ -1515,7 +1508,7 @@ impl Archive {
     }
 
     /// Identity-based counterpart to [`read_member_with_options`](Self::read_member_with_options).
-    /// Indices include directories and redirections, which return `None`.
+    /// Directories and RAR 5 redirections without a data area return `None`.
     /// Cancellation is checked even for a missing or non-payload selection.
     /// A failed call returns no buffer; each call starts fresh output budgets.
     pub fn read_member_at_with_options(
@@ -1523,43 +1516,8 @@ impl Archive {
         index: usize,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Option<Vec<u8>>> {
-        let _cap = crate::parallel::ThreadCap::set(options.threads);
-        options.check_cancelled()?;
-        let Some(member) = self.member_refs().nth(index) else {
-            return Ok(None);
-        };
-        if member.is_directory() || member.is_redirection() {
-            return Ok(None);
-        }
-        // Match controlled extraction's conservative solid admission policy,
-        // including member flags in archives without a main solid flag.
-        let solid = self.is_solid();
-        let collected = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
-        let mut current = 0usize;
-        self.extract_with_control(options, |member| {
-            let this = current;
-            current += 1;
-            if this > index {
-                return Ok(ExtractionDecision::Stop);
-            }
-            if this != index {
-                return Ok(
-                    if solid && !member.meta.is_directory && !member.meta.is_redirection {
-                        ExtractionDecision::Extract(Box::new(std::io::sink()))
-                    } else {
-                        ExtractionDecision::Skip
-                    },
-                );
-            }
-            let sink = SharedBuffer(std::sync::Arc::clone(&collected));
-            *sink.lock() = Some(Vec::new());
-            Ok(ExtractionDecision::Extract(Box::new(sink)))
-        })?;
-        let taken = collected
-            .lock()
-            .expect("member buffer mutex is not poisoned")
-            .take();
-        Ok(taken)
+        let mut read = self.read_members_at_with_options(&[index], options)?;
+        Ok(read.pop().flatten())
     }
 
     /// Decodes every member and discards the bytes, so a bad checksum or a
@@ -1987,17 +1945,12 @@ impl ArchiveReader {
         options.check_cancelled()?;
         let signature =
             find_archive_start(input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(rar13::Archive::parse_with_options(
-                input, options,
-            )?)),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_with_options(input, options)?,
-            )),
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(rar50::Archive::parse_with_options(
-                input, options,
-            )?)),
-        }
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Borrowed(input),
+            options,
+            Arc::default(),
+        )
     }
 
     /// Parses an archive from an owned memory buffer using explicit read options.
@@ -2016,17 +1969,12 @@ impl ArchiveReader {
         options.check_cancelled()?;
         let signature =
             find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(rar13::Archive::parse_owned_with_options(
-                input, options,
-            )?)),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_owned_cached(input, options, key_cache)?,
-            )),
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(rar50::Archive::parse_owned_cached(
-                input, options, key_cache,
-            )?)),
-        }
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Owned(input),
+            options,
+            key_cache,
+        )
     }
 
     /// Parses an archive from a path with default read options.
@@ -2092,37 +2040,16 @@ impl ArchiveReader {
         )?;
         options.check_cancelled()?;
         let signature = signature.ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(rar13::Archive::parse_seekable(
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Reader {
                 cursor,
-                len as u64,
-                signature.offset,
+                len,
                 source,
-                options,
-            )?)),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_seekable_cached(
-                    cursor,
-                    len as u64,
-                    signature.offset,
-                    source,
-                    options,
-                    key_cache,
-                )?,
-            )),
-            // The legacy parsers bound headers by the source length; RAR 5
-            // bounds them by the archive's own length, past any SFX prefix.
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(
-                rar50::Archive::parse_file_backed_cached(
-                    &mut cursor,
-                    len.checked_sub(signature.offset).ok_or(Error::TooShort)?,
-                    signature.offset,
-                    source,
-                    options,
-                    key_cache,
-                )?,
-            )),
-        }
+            },
+            options,
+            key_cache,
+        )
     }
 
     /// Parses an archive from a path using explicit read options.
@@ -2145,21 +2072,12 @@ impl ArchiveReader {
         let signature = read_archive_signature(&mut file, len.min(SFX_SCAN_LIMIT as u64) as usize)?;
         options.check_cancelled()?;
         let signature = signature.ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(
-                rar13::Archive::parse_path_with_signature_and_options(path, signature, options)?,
-            )),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_path_with_signature_cached(
-                    path, signature, options, key_cache,
-                )?,
-            )),
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(
-                rar50::Archive::parse_path_with_signature_cached(
-                    path, signature, options, key_cache,
-                )?,
-            )),
-        }
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Path(path),
+            options,
+            key_cache,
+        )
     }
 }
 
@@ -2417,14 +2335,13 @@ pub fn read_volume_member_at(
 /// only the selected member is decoded and only its fragment sources are read.
 /// Solid sets also decode the preceding members to keep their compression
 /// history. Their discarded output counts against quotas. Missing members,
-/// directories and RAR 5 redirections return `None`.
+/// directories and RAR 5 redirections without a data area return `None`.
 pub fn read_volume_member_at_with_options(
     archives: &[Archive],
     index: usize,
     options: ArchiveReadOptions<'_>,
 ) -> Result<Option<Vec<u8>>> {
     options.check_cancelled()?;
-    volume_order::check_set(archives)?;
     check_volume_members(archives)?;
     let Some((volume, file, member)) = volume_fragments(archives)
         .filter(|(_, _, member)| !member.is_split_before())
@@ -2432,7 +2349,7 @@ pub fn read_volume_member_at_with_options(
     else {
         return Ok(None);
     };
-    if member.is_directory() || member.is_redirection() {
+    if !member.has_payload() {
         return Ok(None);
     }
 
