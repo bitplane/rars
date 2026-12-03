@@ -47,9 +47,11 @@ pub(crate) enum Command {
     Repair(RepairArgs),
     /// Create an archive, or add to one that exists
     ///
-    /// An existing archive keeps its members and its settings; an added member
-    /// replaces one of the same name. The updated archive is written beside it
-    /// and moved into place, so a failure leaves the original as it was.
+    /// An existing archive keeps its members and its settings, apart from
+    /// any --solid, --comment, --quick-open or --recovery-percent asked for;
+    /// an added member replaces one of the same name. The updated archive is
+    /// written beside it and moved into place, so a failure leaves the
+    /// original as it was.
     /// Volume sets, and archives whose contents rars cannot carry over
     /// unchanged, are refused.
     #[command(visible_alias = "a")]
