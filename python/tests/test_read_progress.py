@@ -148,9 +148,7 @@ def test_a_redirection_that_stores_data_reads_the_same_with_progress():
     builder.add_bytes(PAYLOAD, "large.bin")
     builder.add_bytes(b"small", "small.txt")
     archive = rars.RarFile(with_symlink_record(builder.to_bytes(), b"large.bin"))
-    # A link that stores data is no link rars can follow, but a link all the same.
-    with pytest.raises(rars.UnsupportedRarFeature):
-        archive.readlink("large.bin")
+    assert archive.readlink("large.bin") == b"target"
     events = []
 
     assert archive.read("large.bin") == PAYLOAD
@@ -164,6 +162,19 @@ def test_a_redirection_that_stores_data_reads_the_same_with_progress():
     archive.testrar(progress=tested.append)
     assert tested[-1].completed == tested[-1].total == len(PAYLOAD) + 5
     assert all(a.completed <= b.completed for a, b in zip(tested, tested[1:]))
+
+
+def test_extracting_a_redirection_that_stores_data_makes_no_link(tmp_path):
+    builder = rars.RarBuilder(version="rar50", level=3)
+    builder.add_bytes(PAYLOAD, "large.bin")
+    builder.add_bytes(b"small", "small.txt")
+    archive = rars.RarFile(with_symlink_record(builder.to_bytes(), b"large.bin"))
+
+    # Its checksum is the data's, not that of the nothing a link has.
+    with pytest.raises(rars.ChecksumError):
+        archive.extractall(tmp_path)
+    assert not (tmp_path / "large.bin").is_symlink()
+    assert not (tmp_path / "large.bin").exists()
 
 
 def test_a_selection_on_a_set_counts_only_the_selected_member(tmp_path):

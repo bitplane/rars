@@ -1979,7 +1979,7 @@ impl RarFile {
             )));
         }
         member
-            .supported_redirection()
+            .readable_redirection()
             .map(|link| link.target_name.clone())
             .ok_or_else(|| {
                 UnsupportedRarFeature::new_err("member is a kind of link rars cannot read")

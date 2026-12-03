@@ -477,6 +477,7 @@ await check("a redirection that stores data reads the same with progress", async
   const archive = await RarArchive.open(withSymlinkRecord(await writer.bytes(), "large.txt", "target"));
   const entry = archive.get("large.txt");
   assert.equal(entry.isLink, true);
+  assert.equal(decode(await entry.readLink()), "target");
   assert.deepEqual(await entry.bytes(), LARGE);
   assert.deepEqual(await entry.bytes({ onProgress: () => {} }), LARGE);
   assert.deepEqual(await archive.readMany(["hello.txt", "large.txt"], { onProgress: () => {} }), [HELLO, LARGE]);
@@ -485,6 +486,14 @@ await check("a redirection that stores data reads the same with progress", async
   await archive.test({ onProgress: (event) => tested.push(event) });
   const both = LARGE.length + HELLO.length;
   assert.ok(tested.some((event) => event.total === both && event.completed === both));
+  // Extraction makes a link and never reads the data, which its checksum covers.
+  const directory = await mkdtemp(path.join(os.tmpdir(), "rars-data-link-"));
+  try {
+    await assert.rejects(archive.extractAll(directory), (error) => error.code === "CHECKSUM_MISMATCH");
+    await assert.rejects(lstat(path.join(directory, "large.txt")));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 await check("codec work leaves the Node event loop responsive", async () => {

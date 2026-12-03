@@ -715,6 +715,21 @@ impl ArchiveMember {
         }
     }
 
+    /// A RAR 5 redirection of a known kind, with the target its header names.
+    ///
+    /// Unlike `supported_redirection`, which asks whether a rewrite can keep
+    /// the link, this holds when the member's attributes disagree with its
+    /// kind or when it also stores data: extraction makes the link either way.
+    pub fn readable_redirection(&self) -> Option<&rar50::FileRedirection> {
+        match &self.detail {
+            ArchiveMemberDetail::Rar50Plus {
+                redirection: Some(link),
+                ..
+            } => link.is_supported().then_some(link),
+            _ => None,
+        }
+    }
+
     /// Whether this member declares a dependency on preceding decoded history.
     /// RAR 1.3 has no member-level solid flag; consult its archive main header.
     pub fn is_solid(&self) -> bool {

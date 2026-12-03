@@ -184,7 +184,16 @@ impl<'a> Links<'a> {
             return Ok(());
         };
         options.check_cancelled()?;
-        ExtractedLink::rar50(redirection)
+        // A link is made from its header and its data area is never read. When
+        // it stores data, its checksum must still be that of nothing, as unrar
+        // checks it; otherwise the member is damaged and no link is made.
+        let checked = if file.packed_size() > 0 {
+            file.verify_integrity(&[])
+        } else {
+            Ok(())
+        };
+        checked
+            .and_then(|()| ExtractedLink::rar50(redirection))
             .and_then(|made| link(&crate::rar50_meta(&file.metadata()), made))
             .map_err(|error| link_error(error, &file.name))?;
         options.check_cancelled()
