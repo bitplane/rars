@@ -1454,3 +1454,143 @@ fn copying_legacy_rewrites_code_what_cannot_be_copied() {
         "volume output with copied members: {error:?}"
     );
 }
+
+fn push_legacy_block(out: &mut Vec<u8>, kind: u8, flags: u16, fields: &[u8]) {
+    let mut header = vec![kind];
+    header.extend_from_slice(&flags.to_le_bytes());
+    header.extend_from_slice(&(7 + fields.len() as u16).to_le_bytes());
+    header.extend_from_slice(fields);
+    let crc = (rars::crc32::crc32(&header) & 0xffff) as u16;
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&header);
+}
+
+/// An archive laid out as RAR 3.x writes one with `-m0`: stored files with
+/// unpacker 20, yet with extended times.
+fn rar3_stored_archive(files: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut out = b"Rar!\x1a\x07\x00".to_vec();
+    push_legacy_block(&mut out, 0x73, 0, &[0; 6]);
+    for &(name, data) in files {
+        let mut fields = Vec::new();
+        fields.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        fields.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        fields.push(3);
+        fields.extend_from_slice(&rars::crc32::crc32(data).to_le_bytes());
+        fields.extend_from_slice(&0x5022_1882u32.to_le_bytes());
+        fields.extend_from_slice(&[20, 0x30]);
+        fields.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        fields.extend_from_slice(&0o100644u32.to_le_bytes());
+        fields.extend_from_slice(name);
+        // An odd-second mtime with a fraction, then ctime and atime.
+        fields.extend_from_slice(&0xf880u16.to_le_bytes());
+        fields.extend_from_slice(&[0x40, 0x42, 0x0f]);
+        fields.extend_from_slice(&0x5022_1882u32.to_le_bytes());
+        fields.extend_from_slice(&0x5d83_a870u32.to_le_bytes());
+        push_legacy_block(&mut out, 0x74, 0x8000 | 0x1000 | 0x0020, &fields);
+        out.extend_from_slice(data);
+    }
+    push_legacy_block(&mut out, 0x7b, 0x4000, &[]);
+    out
+}
+
+fn member_times(archive: &rars::Archive) -> Vec<(Vec<u8>, rars::FileTimes)> {
+    archive
+        .members()
+        .map(|member| (member.meta.name.clone(), member.times().unwrap()))
+        .collect()
+}
+
+#[test]
+fn rar3_stored_archives_are_added_to_without_losing_extended_times() {
+    let text = b"some text\n".repeat(2000);
+    let noise = xorshift(5000, 7);
+    let bytes = rar3_stored_archive(&[(b"text", &text), (b"noise", &noise)]);
+    let source = ArchiveReader::read_owned(bytes).unwrap();
+    assert!(
+        source.rewrite_preservation_issues().is_empty(),
+        "{:?}",
+        source.rewrite_preservation_issues()
+    );
+    let times = member_times(&source);
+    assert!(times
+        .iter()
+        .all(|(_, times)| times.created.is_some() && times.accessed.is_some()));
+    for copy in [true, false] {
+        let root = scratch::case(&format!("rewrite-rar3-stored-copy-{copy}"));
+        let options = ArchiveReadOptions::default();
+        let (mut builder, payloads) = if copy {
+            source.rewrite_builder_copying(options).unwrap()
+        } else {
+            source.rewrite_builder(&[], options, true).unwrap()
+        };
+        assert_eq!(builder.format(), ArchiveVersion::Rar29, "copy {copy}");
+        assert_eq!(payloads.len(), if copy { 0 } else { 2 }, "copy {copy}");
+        builder
+            .add_bytes(b"added".to_vec(), b"added text\n".repeat(100), None, None)
+            .unwrap();
+        let staging = RewriteStaging {
+            directory: root.join("staging"),
+            max_staged_bytes: u64::MAX,
+        };
+        std::fs::create_dir_all(&staging.directory).unwrap();
+        let path = root.join("output.rar");
+        source
+            .with_rewrite_payloads(
+                &[],
+                &payloads,
+                options,
+                &staging,
+                None,
+                &mut builder,
+                |builder| builder.write_to_path(&path, None),
+            )
+            .unwrap();
+        let output = ArchiveReader::read_path(&path).unwrap();
+        assert!(
+            output.rewrite_preservation_issues().is_empty(),
+            "copy {copy}"
+        );
+        let mut written = member_times(&output);
+        assert_eq!(written.pop().unwrap().0, b"added", "copy {copy}");
+        assert_eq!(written, times, "copy {copy}: times are kept");
+        if copy {
+            let mut packed = legacy_packed_files(&output);
+            packed.pop();
+            assert_eq!(
+                packed,
+                legacy_packed_files(&source),
+                "packed data is copied"
+            );
+            let legacy = output.as_rar15_40().unwrap();
+            let versions: Vec<_> = legacy.files().map(|file| file.unp_ver).collect();
+            assert_eq!(versions, [20, 20, 29], "copied files keep unpacker 20");
+        }
+        for (name, data) in [
+            (&b"text"[..], &text[..]),
+            (b"noise", &noise[..]),
+            (b"added", &b"added text\n".repeat(100)[..]),
+        ] {
+            let read = output.read_member(name, None).unwrap().unwrap();
+            assert_eq!(read, data, "copy {copy}: {}", String::from_utf8_lossy(name));
+        }
+    }
+}
+
+#[test]
+fn stored_archives_without_extended_times_keep_their_format() {
+    for version in [ArchiveVersion::Rar15, ArchiveVersion::Rar20] {
+        let mut builder = Builder::new(version).store(true);
+        builder
+            .add_bytes(b"text".to_vec(), b"some text\n".repeat(200), None, None)
+            .unwrap();
+        let source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        assert!(
+            source.rewrite_preservation_issues().is_empty(),
+            "{version:?}"
+        );
+        let (builder, _) = source
+            .rewrite_builder_copying(ArchiveReadOptions::default())
+            .unwrap();
+        assert_eq!(builder.format(), version);
+    }
+}
