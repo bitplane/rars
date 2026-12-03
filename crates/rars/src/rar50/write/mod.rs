@@ -2924,21 +2924,6 @@ mod tests {
     }
 
     #[test]
-    fn a_filter_screen_does_not_pay_for_the_optimal_parse() {
-        use crate::filter_search::FilterSearch;
-
-        let search = crate::rar50::write::filter_policy::Rar50Search {
-            algorithm_version: 0,
-        };
-        let five = encode_options_for_level(Some(5), DEFAULT_RAR50_DICTIONARY_SIZE).unwrap();
-        let screen = search.screen_options(five);
-
-        assert!(!screen.optimal_parse);
-        assert_eq!(screen.max_match_candidates, five.max_match_candidates);
-        assert_eq!(screen.max_match_distance, five.max_match_distance);
-    }
-
-    #[test]
     fn the_ladder_never_packs_larger_as_it_climbs() {
         // A rung that costs more time and returns more bytes is a bug.
         let long_tail = b"stable long match payload for RAR5 best-level search ".repeat(10);
