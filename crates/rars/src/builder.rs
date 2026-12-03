@@ -97,6 +97,9 @@ struct BuilderEntry {
     redirection: Option<rar50::FileRedirection>,
     redirection_size: Option<u64>,
     attributes: EntryAttributes,
+    /// The host a RAR 1.5-4.x member had in the archive being rewritten,
+    /// written again while `attributes` are still of that host's kind.
+    legacy_host_os: Option<u8>,
     /// Packed data carried over from the archive being rewritten, which the
     /// writer copies instead of reading `source`.
     copied: Option<CopiedData>,
@@ -224,9 +227,20 @@ impl BuilderEntry {
     }
 
     fn rar15_host_os(&self) -> u8 {
+        let unix = matches!(self.attributes, EntryAttributes::Unix(_));
+        if let Some(host) = self.legacy_host_os {
+            let kept = match crate::AttrSource::rar15_40(host) {
+                crate::AttrSource::Dos => !unix,
+                crate::AttrSource::Unix => unix,
+                _ => false,
+            };
+            if kept {
+                return host;
+            }
+        }
         // The RAR 1.5 writer still downgrades Unix metadata to DOS for old
         // extractor compatibility; RAR 2.x-4.x retain the Unix host and mode.
-        if matches!(self.attributes, EntryAttributes::Unix(_)) {
+        if unix {
             RAR15_HOST_UNIX
         } else {
             0 // MS-DOS host, DOS attributes.
@@ -520,6 +534,7 @@ impl Builder {
                 EntryAttributes::Dos(u64::from(DOS_ARCHIVE_ATTR)),
                 EntryAttributes::Unix,
             ),
+            legacy_host_os: None,
             copied: None,
         })
     }
@@ -551,6 +566,7 @@ impl Builder {
                 EntryAttributes::Dos(u64::from(DOS_ARCHIVE_ATTR)),
                 EntryAttributes::Unix,
             ),
+            legacy_host_os: None,
             copied: None,
         })
     }
@@ -621,6 +637,7 @@ impl Builder {
             attributes: mode.map_or(EntryAttributes::Dos(0x10), |mode| {
                 EntryAttributes::Unix((mode & 0o7777) | 0o040000)
             }),
+            legacy_host_os: None,
             copied: None,
         })
     }
@@ -683,6 +700,7 @@ impl Builder {
             redirection: Some(link),
             redirection_size: None,
             attributes: EntryAttributes::Unix(0o120000 | (mode.unwrap_or(0o777) & 0o7777)),
+            legacy_host_os: None,
             copied: None,
         })
     }
@@ -720,6 +738,7 @@ impl Builder {
             } else {
                 EntryAttributes::Dos(meta.file_attr)
             },
+            legacy_host_os: None,
             copied: None,
         })
     }
@@ -890,6 +909,14 @@ impl Builder {
     ) -> Result<()> {
         let id = self.entry_id(name)?;
         self.set_legacy_extended_times_by_id(id, raw)
+    }
+
+    /// Keep a RAR 1.5-4.x member's host for RAR 1.5-4.x output, for as long
+    /// as its attributes are of that host's kind. Other output ignores it.
+    pub(crate) fn set_legacy_host_os_by_id(&mut self, id: usize, host: u8) -> Result<()> {
+        let index = self.index_by_id(id)?;
+        self.entries[index].legacy_host_os = Some(host);
+        Ok(())
     }
 
     /// Retain a native RAR2.9–4.x extended-time record, including archival time.
