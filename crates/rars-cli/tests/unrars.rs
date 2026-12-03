@@ -3,11 +3,17 @@
 #[path = "support/scratch.rs"]
 mod scratch;
 use rars::{ArchiveVersion, Builder};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn unrars(dir: &Path, args: &[&str]) -> Output {
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    unrars_os(dir, &args)
+}
+
+fn unrars_os(dir: &Path, args: &[&OsStr]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_unrars"))
         .current_dir(dir)
         .args(args)
@@ -3219,4 +3225,100 @@ fn a_non_archive_is_a_bad_archive_only_when_named_rar() {
         assert_eq!(errors.lines().count(), 3, "{command}: {errors}");
         assert_eq!(errors.ends_with('\n'), ended, "{command}: {errors}");
     }
+}
+
+/// Issue #1031: unrar 7.20 shows each byte of a name, path or comment that
+/// isn't part of valid UTF-8 as U+E000 plus the byte, with U+FFFE before the
+/// first of them. It shows a RAR 5 comment up to the first such byte.
+// macOS refuses file names that aren't UTF-8.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn bytes_that_are_not_utf8_show_as_unrar_shows_them() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = scratch::case("unrars-not-utf8");
+    let time = Some(rars::Timestamp::from_unix_seconds(1_600_000_000));
+    for version in [ArchiveVersion::Rar14, ArchiveVersion::Rar29] {
+        let mut builder = Builder::new(version)
+            .store(true)
+            .comment(Some(b"ok \x81\x82 x\nline2 \xe9".to_vec()));
+        for member in [&b"caf\xe9-\xc3\xa9.txt"[..], b"d\x90/f\x91.txt"] {
+            builder
+                .add_bytes(member.to_vec(), b"hello\n".to_vec(), time, None)
+                .unwrap();
+        }
+        let file = [&b"arc\xe9"[..], format!("{version:?}.rar").as_bytes()].concat();
+        let file = OsStr::from_bytes(&file);
+        builder.write_to_path(&dir.join(file), None).unwrap();
+        let shown = format!("arc\u{fffe}\u{e0e9}{version:?}.rar");
+        let run = |args: &[&str]| {
+            let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+            unrars_os(&dir, &[&args[..1], &[file], &args[1..]].concat())
+        };
+
+        let output = run(&["lb"]);
+        assert_eq!(
+            stdout(&output),
+            "caf\u{fffe}\u{e0e9}-\u{e9}.txt\nd\u{fffe}\u{e090}/f\u{e091}.txt\n"
+        );
+        let output = run(&["l", "-idc"]);
+        let text = stdout(&output);
+        let comment = "\nArchive comment:\nok \u{fffe}\u{e081}\u{e082} x\nline2 \u{e0e9}\n";
+        assert!(text.starts_with(comment), "{text}");
+        assert!(text.contains(&format!("\nArchive: {shown}\n")), "{text}");
+
+        let output = run(&["x", "-idc", "-o+", "out/"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(
+            text.contains(&format!("\nExtracting from {shown}\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nExtracting  out/d\u{fffe}\u{e090}/f\u{e091}.txt "),
+            "{text}"
+        );
+        // On disk, the name keeps its bytes.
+        let written = dir.join(OsStr::from_bytes(b"out/d\x90/f\x91.txt"));
+        assert_eq!(fs::read(written).unwrap(), b"hello\n");
+        // `e` leaves out the directory that has the mark.
+        let output = run(&["e", "-idc", "-o+", "flat/"]);
+        let text = stdout(&output);
+        assert!(text.contains("\nExtracting  flat/f\u{e091}.txt "), "{text}");
+
+        let output = run(&["t", "-idc"]);
+        let text = stdout(&output);
+        assert!(text.starts_with(comment), "{text}");
+        assert!(
+            text.contains("\nTesting     caf\u{fffe}\u{e0e9}-\u{e9}.txt "),
+            "{text}"
+        );
+    }
+
+    // RAR 1.3 garbage that unrar lists as an empty archive shows its
+    // comment the same way.
+    fs::write(
+        dir.join("rar13.rar"),
+        rar13_main(100, 0x02, b"\x02\x00M\xbd"),
+    )
+    .unwrap();
+    let output = unrars(&dir, &["l", "-idc", "rar13.rar"]);
+    assert!(
+        stdout(&output).starts_with("\nArchive comment:\nM\u{fffe}\u{e0bd}\n"),
+        "{}",
+        stdout(&output)
+    );
+
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .comment(Some(b"ok \x81 x".to_vec()));
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), time, None)
+        .unwrap();
+    builder.write_to_path(&dir.join("rar5.rar"), None).unwrap();
+    let output = unrars(&dir, &["l", "-idc", "rar5.rar"]);
+    assert!(
+        stdout(&output).starts_with("\nArchive comment:\nok\n\nArchive: rar5.rar\n"),
+        "{}",
+        stdout(&output)
+    );
 }
