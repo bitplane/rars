@@ -101,7 +101,7 @@ fn pending_matches_and_irregular_members_agree_with_eager_history() {
             eager(&mut expected);
             assert_window(&actual, &expected);
             assert_eq!(actual.output.capacity(), expected.output.capacity());
-            for distance in [0, 1, 3, MAX_HISTORY] {
+            for distance in [UNSET_OLD_OFFSET, 1, 3, MAX_HISTORY] {
                 let mut actual = actual.try_clone().unwrap();
                 let mut expected = expected.try_clone().unwrap();
                 let begin = actual.current_pos();
