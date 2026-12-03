@@ -70,7 +70,7 @@ pub(super) fn extract(
                         error,
                         last: Some(last),
                     }) => {
-                        let solid = volume.main.is_solid() || file.compression_info & 0x40 != 0;
+                        let solid = volume.main.is_solid() || file.is_solid();
                         match finish_split_member(
                             options,
                             || crate::rar50_member(file),
@@ -126,7 +126,7 @@ pub(super) fn extract(
                     session.write_file_to(&volume, file, writer)
                 })
             })();
-            let solid = volume.main.is_solid() || file.compression_info & 0x40 != 0;
+            let solid = volume.main.is_solid() || file.is_solid();
             match finish_member(
                 &mut None,
                 options,
@@ -487,9 +487,7 @@ impl DecoderSession<'_> {
         writer: &mut dyn Write,
     ) -> Result<()> {
         self.decoder.read_control.check()?;
-        let mut decoder = self
-            .decoder
-            .take_for_stream(first.compression_info & 0x40 != 0);
+        let mut decoder = self.decoder.take_for_stream(first.is_solid());
         let control = decoder.read_control.clone();
         // The last fragment's header holds the checksums; check them once it is read.
         let mut unchecked = first.clone();

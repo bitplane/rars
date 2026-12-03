@@ -544,7 +544,7 @@ impl Archive {
                                     "member {index}: source format requires an unsupported compression algorithm"
                                 ));
                             }
-                            if file.compression_info & 0x40 != 0 && !main.is_solid() {
+                            if file.is_solid() && !main.is_solid() {
                                 issues.push(format!(
                                     "member {index}: solid dependency without a solid archive"
                                 ));
