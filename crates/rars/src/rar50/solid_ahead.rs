@@ -81,8 +81,7 @@ impl DecoderSession<'_> {
 
     fn start_ahead(&self, archive: &Archive, files: &[&FileHeader]) -> SolidAhead {
         let control = &self.decoder.read_control;
-        let solid =
-            archive.main.is_solid() || files.iter().any(|file| file.compression_info & 0x40 != 0);
+        let solid = archive.main.is_solid() || files.iter().any(|file| file.is_solid());
         if self.decoder.is_limited()
             || !solid
             || self.scratch.is_some()

@@ -1128,9 +1128,7 @@ impl member_batches::Family for Archive {
     fn needs_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool {
         options.rar50_scratch.is_some()
             || self.main.is_solid()
-            || self
-                .files()
-                .any(|file| file.decoded_compression_info().is_ok_and(|info| info.solid))
+            || self.files().any(FileHeader::is_solid)
     }
 
     // The write lane hands outputs to other threads even where members open one at a time.
@@ -1306,7 +1304,7 @@ impl member_batches::Sequential for Archive {
     type Session<'o> = DecoderSession<'o>;
 
     fn solid(&self) -> bool {
-        self.main.is_solid() || self.files().any(|file| file.compression_info & 0x40 != 0)
+        self.main.is_solid() || self.files().any(FileHeader::is_solid)
     }
 
     fn files(&self) -> Vec<&FileHeader> {
@@ -1542,7 +1540,7 @@ impl<'a> DecoderSession<'a> {
         file: &FileHeader,
         decode: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        if file.compression_info & 0x40 != 0 && self.solid_chain_broken {
+        if file.is_solid() && self.solid_chain_broken {
             return Err(file.entry_error("decoding", Error::BrokenSolidChain));
         }
         let result = decode(self);
@@ -1665,9 +1663,7 @@ impl<'a> DecoderSession<'a> {
         writer: &mut dyn Write,
     ) -> Result<()> {
         // Read just the solid flag here; full header validation stays in decode.
-        let mut streaming_decoder = self
-            .decoder
-            .take_for_stream(file.compression_info & 0x40 != 0);
+        let mut streaming_decoder = self.decoder.take_for_stream(file.is_solid());
         let (mut packed, keys) = file
             .packed_reader_with_allowance(
                 archive,
@@ -4184,6 +4180,26 @@ mod tests {
             file.decoded_data_unverified(&archive, None),
             Err(Error::Codec(_))
         ));
+    }
+
+    #[test]
+    fn a_solid_bit_makes_a_member_solid_even_when_its_compression_info_is_invalid() {
+        use crate::member_batches::{Family, Sequential};
+        let first = plain_file(b"first", b"", None);
+        let mut second = plain_file(b"second", b"", None);
+        // Algorithm version 2 does not exist, so the info does not decode.
+        second.compression_info = 0x40 | 2;
+        assert!(second.decoded_compression_info().is_err());
+        assert!(second.is_solid());
+        let archive =
+            archive_with_blocks(vec![Block::File(first), Block::File(second)], Vec::new());
+        let options = crate::ArchiveReadOptions::default();
+        assert!(Family::needs_one_session(&archive, &options));
+        assert!(Sequential::solid(&archive));
+        assert!(crate::Archive::Rar50Plus(archive)
+            .members()
+            .nth(1)
+            .is_some_and(|member| member.is_solid()));
     }
 
     #[test]

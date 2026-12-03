@@ -57,7 +57,7 @@ impl<'a> ArchiveMemberRef<'a> {
         match self {
             Self::Rar13(_) => false,
             Self::Rar15To40(file) => file.is_solid(),
-            Self::Rar50Plus(file) => file.compression_info & 0x40 != 0,
+            Self::Rar50Plus(file) => file.is_solid(),
         }
     }
 
