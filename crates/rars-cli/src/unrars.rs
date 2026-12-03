@@ -935,7 +935,8 @@ fn report_open_failure(out: Out, path: &Path, error: &rars::Error) -> Option<i32
         // RAR 1.5-4 headers carry no password check, so unrar can't tell a
         // wrong password from damage.
         ErrorKind::PasswordRequired | ErrorKind::BadPassword
-            if detected_family(path) == Some(rars::ArchiveFamily::Rar15To40) =>
+            if archive_signature(path).map(|signature| signature.family)
+                == Some(rars::ArchiveFamily::Rar15To40) =>
         {
             out.error(&format!(
                 "Checksum error in the encrypted file {}. Corrupt file or wrong password.",
@@ -1101,30 +1102,47 @@ fn utf16_comment(family: rars::ArchiveFamily, bytes: &[u8]) -> Option<String> {
     )
 }
 
-/// What `l` shows of an archive whose headers need a password it hasn't got.
+/// What `l` shows of an archive whose headers need a password it hasn't got:
+/// what the main header says, which RAR 1.5-4 keeps in the clear.
 fn list_locked_headers(out: Out, path: &Path) {
-    let format = match detected_family(path) {
+    let signature = archive_signature(path);
+    let mut notes = Notes {
+        sfx: signature.is_some_and(|signature| signature.offset > 0),
+        encrypted_headers: true,
+        ..Notes::default()
+    };
+    let main = signature
+        .filter(|signature| signature.family == rars::ArchiveFamily::Rar15To40)
+        .and_then(|signature| rars::rar15_40::Archive::read_main_header_path(path, signature).ok());
+    if let Some(main) = main {
+        notes.solid = main.is_solid();
+        notes.volume = main.is_volume().then(|| "volume".to_string());
+        notes.recovery_record = main.has_recovery_record();
+        notes.lock = main.is_locked();
+    }
+    let format = match signature.map(|signature| signature.family) {
         Some(rars::ArchiveFamily::Rar50Plus) => "RAR 5",
         _ => "RAR 1.5",
     };
     out.print(format_args!(
-        "\nArchive: {}\nDetails: {format}, encrypted headers\n  0 files\n\n",
-        path.display()
+        "\nArchive: {}\nDetails: {}\n  0 files\n\n",
+        path.display(),
+        notes.line(format)
     ));
 }
 
-/// The format family an archive's signature names, read from its start.
-fn detected_family(path: &Path) -> Option<rars::ArchiveFamily> {
+/// The signature an archive starts with, past any SFX stub.
+fn archive_signature(path: &Path) -> Option<rars::ArchiveSignature> {
     std::fs::File::open(path)
         .and_then(|file| {
             use std::io::Read;
             let mut prefix = Vec::new();
-            file.take(1 << 20).read_to_end(&mut prefix)?;
+            file.take((rars::SFX_SCAN_LIMIT + 8) as u64)
+                .read_to_end(&mut prefix)?;
             Ok(prefix)
         })
         .ok()
-        .and_then(|prefix| ArchiveReader::detect(&prefix).ok())
-        .map(|signature| signature.family)
+        .and_then(|prefix| rars::find_archive_start(&prefix, rars::SFX_SCAN_LIMIT))
 }
 
 /// Lists one archive or volume, returning what the files that start in it
@@ -1478,36 +1496,59 @@ fn dictionary_size(bytes: u64) -> String {
 }
 
 /// The listing's `Details:` line: the format, then what unrar notes about
-/// the archive, in unrar's order.
+/// the archive.
 fn details(archive: &Archive) -> String {
-    let mut details = vec![match archive.family() {
-        rars::ArchiveFamily::Rar13 => "RAR 1.4".to_string(),
-        rars::ArchiveFamily::Rar15To40 => "RAR 1.5".to_string(),
-        rars::ArchiveFamily::Rar50Plus => "RAR 5".to_string(),
-        _ => "RAR".to_string(),
-    }];
-    if archive.has_solid_flag() {
-        details.push("solid".to_string());
-    }
-    if archive.is_volume() {
+    let format = match archive.family() {
+        rars::ArchiveFamily::Rar13 => "RAR 1.4",
+        rars::ArchiveFamily::Rar15To40 => "RAR 1.5",
+        rars::ArchiveFamily::Rar50Plus => "RAR 5",
+        _ => "RAR",
+    };
+    let volume = archive.is_volume().then(|| {
         // unrar numbers RAR 5 volumes only.
         match archive.volume_index() {
             Some(index) if archive.family() == rars::ArchiveFamily::Rar50Plus => {
-                details.push(format!("volume {}", index + 1));
+                format!("volume {}", index + 1)
             }
-            _ => details.push("volume".to_string()),
+            _ => "volume".to_string(),
         }
+    });
+    Notes {
+        solid: archive.has_solid_flag(),
+        sfx: archive.sfx_offset() > 0,
+        volume,
+        recovery_record: archive.has_recovery_record(),
+        lock: archive.is_locked(),
+        encrypted_headers: archive.has_encrypted_headers(),
     }
-    if archive.has_recovery_record() {
-        details.push("recovery record".to_string());
+    .line(format)
+}
+
+/// What the `Details:` line notes after the format.
+#[derive(Default)]
+struct Notes {
+    solid: bool,
+    /// unrar calls any archive that starts past offset 0 SFX, stub or not.
+    sfx: bool,
+    volume: Option<String>,
+    recovery_record: bool,
+    lock: bool,
+    encrypted_headers: bool,
+}
+
+impl Notes {
+    /// The line in unrar's order.
+    fn line(self, format: &str) -> String {
+        let mut line = vec![format.to_string()];
+        let flag = |on: bool, word: &str| on.then(|| word.to_string());
+        line.extend(flag(self.solid, "solid"));
+        line.extend(flag(self.sfx, "SFX"));
+        line.extend(self.volume);
+        line.extend(flag(self.recovery_record, "recovery record"));
+        line.extend(flag(self.lock, "lock"));
+        line.extend(flag(self.encrypted_headers, "encrypted headers"));
+        line.join(", ")
     }
-    if archive.is_locked() {
-        details.push("lock".to_string());
-    }
-    if archive.has_encrypted_headers() {
-        details.push("encrypted headers".to_string());
-    }
-    details.join(", ")
 }
 
 fn display_name(name: &[u8]) -> String {

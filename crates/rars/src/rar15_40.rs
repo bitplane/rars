@@ -951,6 +951,25 @@ impl Archive {
         Self::parse_path_with_signature_cached(path, signature, options, Arc::default())
     }
 
+    /// Reads only the main header of the archive at `signature` in `path`.
+    /// An archive with encrypted headers keeps this one header in the clear,
+    /// so its flags can be read without the password.
+    pub fn read_main_header_path(
+        path: impl AsRef<Path>,
+        signature: ArchiveSignature,
+    ) -> Result<MainHeader> {
+        if signature.family != ArchiveFamily::Rar15To40 {
+            return Err(Error::UnsupportedSignature);
+        }
+        let file = File::open(path.as_ref())?;
+        let len = file.metadata()?.len();
+        let mut file = std::io::BufReader::new(file);
+        let mut budget =
+            crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::default());
+        let (block, bytes) = read_main_block(&mut file, len, signature.offset, &mut budget)?;
+        parse_main_header(&bytes, &relative_block(&block))
+    }
+
     pub(crate) fn parse_path_with_signature_cached(
         path: impl AsRef<Path>,
         signature: ArchiveSignature,
@@ -1047,32 +1066,14 @@ impl Archive {
         let password = options.password;
         let mut budget = crate::parse_budget::ParseBudget::new(options);
         let mut file = crate::io_util::ReadAhead::new(budget.control.reader(file));
-        let marker = read_block_header_at(&mut file, file_len, sfx_offset, 0, &mut budget)?;
-        if marker.head_type != MARK_HEAD || marker.head_size != RAR15_SIGNATURE.len() as u16 {
-            return Err(Error::InvalidHeader("RAR 1.5 marker block is invalid"));
-        }
-
-        let main_block = read_block_header_at(
-            &mut file,
-            file_len,
-            sfx_offset,
-            marker.head_size as usize,
-            &mut budget,
-        )?;
-        if main_block.head_type != MAIN_HEAD {
-            return Err(Error::InvalidHeader("RAR 1.5 main header is missing"));
-        }
+        let (main_block, main_header) =
+            read_main_block(&mut file, file_len, sfx_offset, &mut budget)?;
         // File lengths are u64, so even a complete header can cross usize on 32-bit hosts.
         let mut pos = checked_file_block_next(
             sfx_offset,
             &main_block,
             usize::from(main_block.head_size),
             file_len,
-        )?;
-        let main_header = read_exact_at(
-            &mut file,
-            sfx_offset + main_block.offset,
-            main_block.head_size as usize,
         )?;
         let main = parse_main_header(&main_header, &relative_block(&main_block))?;
         let mut blocks = Vec::new();
@@ -3030,6 +3031,35 @@ fn decode_unicode_field(raw: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     String::from_utf16(&units).ok().map(String::into_bytes)
+}
+
+/// The main block after the marker block, and its bytes.
+fn read_main_block(
+    file: &mut (impl Read + std::io::Seek),
+    file_len: u64,
+    sfx_offset: usize,
+    budget: &mut crate::parse_budget::ParseBudget,
+) -> Result<(BlockHeader, Vec<u8>)> {
+    let marker = read_block_header_at(file, file_len, sfx_offset, 0, budget)?;
+    if marker.head_type != MARK_HEAD || marker.head_size != RAR15_SIGNATURE.len() as u16 {
+        return Err(Error::InvalidHeader("RAR 1.5 marker block is invalid"));
+    }
+    let main_block = read_block_header_at(
+        file,
+        file_len,
+        sfx_offset,
+        marker.head_size as usize,
+        budget,
+    )?;
+    if main_block.head_type != MAIN_HEAD {
+        return Err(Error::InvalidHeader("RAR 1.5 main header is missing"));
+    }
+    let bytes = read_exact_at(
+        file,
+        sfx_offset + main_block.offset,
+        main_block.head_size as usize,
+    )?;
+    Ok((main_block, bytes))
 }
 
 fn read_block_header_at(
@@ -6032,5 +6062,28 @@ mod tests {
         ] {
             assert_eq!(decode_file_name(raw, FHD_UNICODE), b"x", "{raw:?}");
         }
+    }
+
+    #[test]
+    fn main_header_reads_without_the_header_password() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/rar15_40/rar300/header_encrypted_multivol_rar300.rar");
+        let signature = ArchiveSignature {
+            family: ArchiveFamily::Rar15To40,
+            offset: 0,
+            length: RAR15_SIGNATURE.len(),
+        };
+        let main = Archive::read_main_header_path(&path, signature).unwrap();
+        assert!(main.is_volume() && main.has_encrypted_headers());
+        assert!(!main.is_solid() && !main.is_locked());
+
+        let rar5 = ArchiveSignature {
+            family: ArchiveFamily::Rar50Plus,
+            ..signature
+        };
+        assert!(matches!(
+            Archive::read_main_header_path(&path, rar5),
+            Err(Error::UnsupportedSignature)
+        ));
     }
 }
