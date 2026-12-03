@@ -1301,6 +1301,7 @@ fn probe_members(
     crate::parallel::map_slice_windowed(
         &candidates,
         crate::parallel::sliding_window(),
+        false,
         |_, opens| {
             if opens {
                 resources
@@ -1575,6 +1576,7 @@ fn hash_stored_members(
     crate::parallel::map_slice_windowed(
         &jobs,
         crate::parallel::sliding_window().min(source_preparation_window(sources)),
+        false,
         |&(index, size), opens| {
             let block = super::stored_block_len(size) as u64;
             let permit = if opens {

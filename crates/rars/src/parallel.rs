@@ -167,7 +167,8 @@ mod threaded {
     /// it must say yes. `finished(item)` follows the end of its mapping, and
     /// `consumed(item)` its consumption, so `admit` can count what a running
     /// item holds apart from what its result holds. The last item is mapped on
-    /// the calling thread, which would otherwise wait. A failure, from `map`
+    /// the calling thread, which would otherwise wait, and which may spawn
+    /// work of its own where an item in the pool may not. A failure, from `map`
     /// or `consume`, is returned once the items before it are consumed; items
     /// not yet started are skipped and those running are waited for.
     ///
@@ -232,6 +233,7 @@ mod threaded {
             window,
             window.saturating_mul(LOOKAHEAD),
             false,
+            false,
             |item, idle| Ok(admit(item, idle)),
             finished,
             consumed,
@@ -250,12 +252,18 @@ mod threaded {
     ///
     /// A failed admission is a failure at that item: nothing after it is
     /// admitted, and it is returned once the items before it are consumed.
+    ///
+    /// The last item maps on the calling thread when nothing is left ahead of
+    /// it to consume. Otherwise, with `heavy_consume`, it goes to the pool
+    /// like the others, so consuming what is ahead of it can overlap with it;
+    /// without, the calling thread maps it at once.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn slide<T, K, O, E, F, A, D, R, C>(
         items: &[T],
         window: usize,
         ahead: usize,
         fans_out: bool,
+        heavy_consume: bool,
         mut admit: A,
         mut finished: D,
         mut consumed: R,
@@ -382,7 +390,7 @@ mod threaded {
                 }
                 for (index, ticket) in round.drain(..) {
                     let item = items[index];
-                    if index + 1 == items.len() {
+                    if index + 1 == items.len() && (index == head || !heavy_consume) {
                         slots.push_back(Slot::Done(Some(map(item, ticket))));
                         finished(item);
                     } else {
@@ -449,10 +457,16 @@ mod threaded {
     /// comes with nothing of this call's held, and may wait; `admit(item,
     /// false)` returns `None` rather than wait, and is asked again once
     /// something more has finished or been consumed.
+    ///
+    /// `heavy_consume` says consuming an item can take as long as mapping
+    /// one, so the last item maps on the pool while there is something ahead
+    /// of it to consume. Otherwise the calling thread maps it, where it may
+    /// spawn work of its own.
     #[cfg(any(test, feature = "write"))]
     pub(crate) fn map_slice_windowed<'a, T, A, O, E, D, F, C>(
         items: &'a [T],
         window: usize,
+        heavy_consume: bool,
         admit: D,
         map: F,
         consume: C,
@@ -473,6 +487,7 @@ mod threaded {
             window.min(threads()),
             window,
             true,
+            heavy_consume,
             admit,
             |_| {},
             |_| {},
@@ -686,6 +701,7 @@ mod sequential {
     pub(crate) fn map_slice_windowed<'a, T, A, O, E, D, F, C>(
         items: &'a [T],
         _window: usize,
+        _heavy_consume: bool,
         mut admit: D,
         map: F,
         mut consume: C,
@@ -851,6 +867,7 @@ mod tests {
             let result: Result<(), ()> = sequential::map_slice_windowed(
                 &input,
                 window,
+                true,
                 |_, _| Ok(Some(())),
                 |x, ()| Ok(x * 2),
                 |x, y| {
@@ -865,6 +882,7 @@ mod tests {
         let result = sequential::map_slice_windowed(
             &input,
             2,
+            true,
             |_, _| Ok(Some(())),
             |x, ()| if *x == 1 { Err(11) } else { Ok(x * 2) },
             |x, y| {
@@ -879,6 +897,7 @@ mod tests {
         let result = sequential::map_slice_windowed(
             &input,
             2,
+            true,
             |_, _| Ok(Some(())),
             |x, ()| {
                 visited.lock().unwrap().push(*x);
@@ -899,6 +918,7 @@ mod tests {
         let empty: Result<(), ()> = sequential::map_slice_windowed::<usize, (), usize, _, _, _, _>(
             &[],
             0,
+            true,
             |_, _| Ok(Some(())),
             |_, ()| panic!("empty map"),
             |_, _| panic!("empty consume"),
@@ -937,7 +957,14 @@ mod tests {
         let input = [1, 2, 3, 4, 5, 6];
         // One at a time, every item is admitted with nothing held and may wait.
         let sequential = admission_log(|admit, consume| {
-            sequential::map_slice_windowed(&input, 4, admit, |_, ticket| Ok(ticket + 1), consume)
+            sequential::map_slice_windowed(
+                &input,
+                4,
+                true,
+                admit,
+                |_, ticket| Ok(ticket + 1),
+                consume,
+            )
         });
         assert_eq!(
             sequential,
@@ -955,6 +982,7 @@ mod tests {
                 super::threaded::map_slice_windowed(
                     &input,
                     4,
+                    true,
                     admit,
                     |_, ticket| Ok(ticket + 1),
                     consume,
@@ -991,6 +1019,7 @@ mod tests {
             super::threaded::map_slice_windowed(
                 &items,
                 8,
+                true,
                 |_, _| Ok::<_, ()>(Some(())),
                 |&item, ()| {
                     if item == 0 {
@@ -1032,6 +1061,7 @@ mod tests {
         let result = super::threaded::map_slice_windowed(
             &items,
             3,
+            true,
             |&item, _| {
                 asked.push(item);
                 if item == 4 {
@@ -1063,24 +1093,118 @@ mod tests {
     fn a_windowed_map_inside_a_pool_of_one_runs_what_it_spawned() {
         let pool = super::private_pool(1);
         let items: Vec<usize> = (0..6).collect();
-        let mut consumed = Vec::new();
-        pool.install(|| {
-            super::threaded::slide(
-                &items,
-                3,
-                3,
-                false,
+        for heavy_consume in [false, true] {
+            let mut consumed = Vec::new();
+            pool.install(|| {
+                super::threaded::slide(
+                    &items,
+                    3,
+                    3,
+                    false,
+                    heavy_consume,
+                    |_, _| Ok::<_, ()>(Some(())),
+                    |_| {},
+                    |_| {},
+                    |item, ()| Ok(item),
+                    |item, output| {
+                        assert_eq!(item, output);
+                        consumed.push(item);
+                        Ok(())
+                    },
+                )
+            })
+            .unwrap();
+            assert_eq!(consumed, items);
+        }
+    }
+
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_heavy_consume_runs_beside_the_last_item_mapping() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        // Mapping the last item on the calling thread before consuming the
+        // first would leave each of these waiting out the timeout. The pool
+        // is shared with every other test, so it may be slow to pick up the
+        // last item; the timeout is long, and passing never waits it out.
+        fn waits_for(flag: &AtomicBool) -> bool {
+            let start = Instant::now();
+            while !flag.load(Ordering::Acquire) {
+                if start.elapsed() > Duration::from_secs(60) {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+            true
+        }
+        let caller = std::thread::current().id();
+        let (consuming, mapping_last) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut overlapped = Vec::new();
+        super::threaded::map_slice_windowed(
+            &[0, 1],
+            2,
+            true,
+            |_, _| Ok::<_, ()>(Some(())),
+            |&item, ()| {
+                if item == 0 {
+                    return Ok(true);
+                }
+                mapping_last.store(true, Ordering::Release);
+                Ok(waits_for(&consuming) && std::thread::current().id() != caller)
+            },
+            |&item, overlapped_here| {
+                if item == 0 {
+                    consuming.store(true, Ordering::Release);
+                    overlapped.push(waits_for(&mapping_last));
+                } else {
+                    overlapped.push(overlapped_here);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(overlapped, [true, true]);
+
+        // With nothing ahead of it, or a light consume, the calling thread
+        // maps the last item, and may spawn work of its own there.
+        let on_caller = |items: &[usize], heavy_consume| {
+            let mut last = None;
+            super::threaded::map_slice_windowed(
+                items,
+                2,
+                heavy_consume,
                 |_, _| Ok::<_, ()>(Some(())),
-                |_| {},
-                |_| {},
-                |item, ()| Ok(item),
-                |item, output| {
-                    assert_eq!(item, output);
-                    consumed.push(item);
+                |_, ()| Ok(std::thread::current().id() == caller),
+                |_, on_caller| {
+                    last = Some(on_caller);
                     Ok(())
                 },
             )
-        })
+            .unwrap();
+            last
+        };
+        assert_eq!(on_caller(&[0], true), Some(true));
+        assert_eq!(on_caller(&[0, 1], false), Some(true));
+
+        // One thread at a time still maps every item and consumes in order.
+        let _one = super::ThreadCap::set(Some(1));
+        let items: Vec<usize> = (0..6).collect();
+        let mut consumed = Vec::new();
+        super::threaded::map_slice_windowed(
+            &items,
+            4,
+            true,
+            |_, _| Ok::<_, ()>(Some(())),
+            |&item, ()| Ok(item),
+            |&item, output| {
+                assert_eq!(item, output);
+                consumed.push(item);
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(consumed, items);
     }
@@ -1238,6 +1362,7 @@ mod tests {
             let result: Result<(), ()> = super::threaded::map_slice_windowed(
                 &input,
                 window,
+                true,
                 |_, _| Ok(Some(())),
                 |x, ()| {
                     active.fetch_add(1, Ordering::Relaxed);
@@ -1257,6 +1382,7 @@ mod tests {
         let result = super::threaded::map_slice_windowed(
             &input,
             2,
+            true,
             |_, _| Ok(Some(())),
             |x, ()| {
                 active.fetch_add(1, Ordering::Relaxed);
@@ -1283,6 +1409,7 @@ mod tests {
         let result = super::threaded::map_slice_windowed(
             &input,
             2,
+            true,
             |_, _| Ok(Some(())),
             |x, ()| {
                 visited.lock().unwrap().push(*x);
@@ -1313,6 +1440,7 @@ mod tests {
             let _: Result<(), ()> = super::threaded::map_slice_windowed(
                 &input,
                 2,
+                true,
                 |_, _| Ok(Some(())),
                 |x, ()| {
                     active.fetch_add(1, Ordering::Relaxed);
@@ -1333,6 +1461,7 @@ mod tests {
             super::threaded::map_slice_windowed::<usize, (), usize, _, _, _, _>(
                 &[],
                 0,
+                true,
                 |_, _| Ok(Some(())),
                 |_, ()| panic!("empty map"),
                 |_, _| panic!("empty consume"),
