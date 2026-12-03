@@ -324,7 +324,7 @@ fn reports_damage_passwords_and_non_archives() {
     fs::write(dir.join("junk.rar"), b"not an archive").unwrap();
     let output = unrars(&dir, &["x", "-idp", "junk.rar", "out/"]);
     assert_eq!(output.status.code(), Some(13));
-    assert_eq!(stderr(&output), "ERROR: Bad archive junk.rar\n");
+    assert_eq!(stderr(&output), "\nERROR: Bad archive junk.rar\n");
     assert_eq!(unrars(&dir, &["q", "junk.rar"]).status.code(), Some(7));
 }
 
@@ -2058,17 +2058,16 @@ fn files_unrar_finds_no_archive_in_are_bad_archives() {
     for command in ["x", "e", "t"] {
         let output = unrars(&dir, &[command, "-idc", "bad.rar", "out/"]);
         assert_eq!(output.status.code(), Some(13), "{command}");
-        assert_eq!(stderr(&output), "ERROR: Bad archive bad.rar\n", "{command}");
-        // unrar leaves a blank line before it.
         assert_eq!(
-            stdout(&output).trim_start(),
-            "No files to extract\n",
+            stderr(&output),
+            "\nERROR: Bad archive bad.rar\n",
             "{command}"
         );
+        assert_eq!(stdout(&output), "\nNo files to extract\n", "{command}");
     }
     let output = unrars(&dir, &["p", "bad.rar"]);
     assert_eq!(output.status.code(), Some(13));
-    assert_eq!(stderr(&output), "ERROR: Bad archive bad.rar\n");
+    assert_eq!(stderr(&output), "\nERROR: Bad archive bad.rar\n\n");
     assert_eq!(stdout(&output), "");
     assert!(!dir.join("out").exists());
 
@@ -2080,7 +2079,7 @@ fn files_unrar_finds_no_archive_in_are_bad_archives() {
     assert!(!text.contains("bad.rar"), "{text}");
     let output = unrars(&dir, &["t", "-idc", "*.rar"]);
     assert_eq!(output.status.code(), Some(13));
-    assert_eq!(stderr(&output), "ERROR: Bad archive bad.rar\n");
+    assert_eq!(stderr(&output), "\nERROR: Bad archive bad.rar\n");
     let text = stdout(&output);
     assert!(text.contains("Testing archive good.rar"), "{text}");
     assert!(text.ends_with("Total errors: 1\n"), "{text}");
@@ -2111,11 +2110,11 @@ fn stubbed_volumes_are_found_only_where_unrar_looks() {
     set(3, 0);
     let output = unrars(&dir, &["t", "-idc", "set.part1.rar"]);
     assert_eq!(output.status.code(), Some(13));
-    assert_eq!(stderr(&output), "ERROR: Bad archive set.part1.rar\n");
+    assert_eq!(stderr(&output), "\nERROR: Bad archive set.part1.rar\n");
     // Named by a later volume, the set is read from its first.
     let output = unrars(&dir, &["t", "-idc", "set.part2.rar"]);
     assert_eq!(output.status.code(), Some(13));
-    assert_eq!(stderr(&output), "ERROR: Bad archive set.part1.rar\n");
+    assert_eq!(stderr(&output), "\nERROR: Bad archive set.part1.rar\n");
     assert_eq!(
         stdout(&output),
         "\nTesting archive set.part2.rar\n\nNo files to extract\n"
@@ -2127,7 +2126,7 @@ fn stubbed_volumes_are_found_only_where_unrar_looks() {
         assert_eq!(output.status.code(), Some(13), "{args:?}");
         assert_eq!(
             stderr(&output),
-            "ERROR: Bad archive set.part2.rar\n",
+            "\nERROR: Bad archive set.part2.rar\n",
             "{args:?}"
         );
         let text = stdout(&output);
@@ -2136,7 +2135,7 @@ fn stubbed_volumes_are_found_only_where_unrar_looks() {
     }
     let output = unrars(&dir, &["p", "set.part1.rar", "sub/b.bin"]);
     assert_eq!(output.status.code(), Some(13));
-    assert_eq!(stderr(&output), "ERROR: Bad archive set.part2.rar\n");
+    assert_eq!(stderr(&output), "\nERROR: Bad archive set.part2.rar\n");
     assert!(payload().starts_with(&output.stdout));
 }
 
@@ -2256,7 +2255,7 @@ fn a_rar4_signature_without_a_main_header_is_a_damaged_archive() {
     assert_eq!(stdout(&output), "\nrar13.rar is not RAR archive\n");
     let output = unrars(&dir, &["x", "-idc", "rar13.rar", "out/"]);
     assert_eq!(output.status.code(), Some(13));
-    assert_eq!(stderr(&output), "ERROR: Bad archive rar13.rar\n");
+    assert_eq!(stderr(&output), "\nERROR: Bad archive rar13.rar\n");
 }
 
 /// Issue #1012: the same for RAR 5, where unrar reports, and passes over,
@@ -3074,7 +3073,7 @@ fn rar13_garbage_after_the_signature_is_an_empty_archive() {
         assert_eq!(stdout(&output), format!("\n{name} is not RAR archive\n"));
         let output = unrars(&dir, &["t", "-idc", name]);
         assert_eq!(output.status.code(), Some(13), "{name}");
-        assert_eq!(stderr(&output), format!("ERROR: Bad archive {name}\n"));
+        assert_eq!(stderr(&output), format!("\nERROR: Bad archive {name}\n"));
     }
 }
 
@@ -3099,5 +3098,125 @@ fn a_listing_with_no_files_says_so() {
             "\nArchive: a.rar\nDetails: RAR 5\n  0 files\n\n",
             "{command}"
         );
+    }
+}
+
+/// Issue #1032: unrar 7.20 counts a file it finds no archive in as a bad
+/// archive only when its extension is `.rar`, in any case. Any other name
+/// it passes over as a listing does, so the run has no files to extract.
+#[test]
+fn a_non_archive_is_a_bad_archive_only_when_named_rar() {
+    let dir = scratch::case("unrars-non-archive-names");
+    for name in ["a.bin", "a.exe", "noext", "a.rar.bin", "a.r00"] {
+        fs::write(dir.join(name), b"hello\n").unwrap();
+        for command in ["t", "x", "e"] {
+            let output = unrars(&dir, &[command, "-idc", name, "out/"]);
+            assert_eq!(output.status.code(), Some(10), "{command} {name}");
+            assert_eq!(
+                stdout(&output),
+                format!("\n{name} is not RAR archive\nNo files to extract\n"),
+                "{command} {name}"
+            );
+            assert_eq!(stderr(&output), "", "{command} {name}");
+        }
+        let output = unrars(&dir, &["p", "-idc", name]);
+        assert_eq!(output.status.code(), Some(10), "{name}");
+        assert_eq!(stdout(&output), "", "{name}");
+        assert_eq!(stderr(&output), "", "{name}");
+        let output = unrars(&dir, &["t", "-idq", name]);
+        assert_eq!(output.status.code(), Some(10), "{name}");
+        assert_eq!(stdout(&output), "", "{name}");
+        assert_eq!(stderr(&output), "", "{name}");
+        let output = unrars(&dir, &["l", "-idc", name]);
+        assert_eq!(output.status.code(), Some(0), "{name}");
+        assert_eq!(stdout(&output), format!("\n{name} is not RAR archive\n"));
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+    for name in ["a.RAR", "b.Rar", "c.part1.rar"] {
+        fs::write(dir.join(name), b"hello\n").unwrap();
+        let output = unrars(&dir, &["t", "-idc", name]);
+        assert_eq!(output.status.code(), Some(13), "{name}");
+        assert_eq!(stdout(&output), "\nNo files to extract\n", "{name}");
+        assert_eq!(stderr(&output), format!("\nERROR: Bad archive {name}\n"));
+        // Where stdout is kept free of messages, the blank line after the
+        // error goes to stderr.
+        for switch in ["-idq", "-ierr"] {
+            let output = unrars(&dir, &["t", "-idc", switch, name]);
+            assert_eq!(output.status.code(), Some(13), "{name} {switch}");
+            assert_eq!(stdout(&output), "", "{name} {switch}");
+            let tail = if switch == "-ierr" {
+                "No files to extract\n"
+            } else {
+                ""
+            };
+            assert_eq!(
+                stderr(&output),
+                format!("\nERROR: Bad archive {name}\n\n{tail}"),
+                "{name} {switch}"
+            );
+        }
+        let output = unrars(&dir, &["p", "-idc", name]);
+        assert_eq!(output.status.code(), Some(13), "{name}");
+        assert_eq!(stdout(&output), "", "{name}");
+        assert_eq!(stderr(&output), format!("\nERROR: Bad archive {name}\n\n"));
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+
+    // `*` stands for `*.rar`; only the bad archive named `.rar` counts as an
+    // error, the others are passed over.
+    write(&dir, "good.rar", None);
+    for name in ["a.bin", "b.rar", "c.exe"] {
+        fs::write(dir.join(name), b"hello\n").unwrap();
+    }
+    let output = unrars(&dir, &["t", "-idc", "*"]);
+    assert_eq!(output.status.code(), Some(13));
+    let text = stdout(&output);
+    assert!(text.contains("Testing archive good.rar"), "{text}");
+    assert!(!text.contains("a.bin") && !text.contains("c.exe"), "{text}");
+    assert!(text.ends_with("Total errors: 1\n"), "{text}");
+    assert_eq!(stderr(&output), "\nERROR: Bad archive b.rar\n");
+    let output = unrars(&dir, &["t", "-idc", "*.*"]);
+    assert_eq!(output.status.code(), Some(13));
+    let text = stdout(&output);
+    assert!(text.contains("\na.bin is not RAR archive\n"), "{text}");
+    assert!(text.contains("\nc.exe is not RAR archive\n"), "{text}");
+    assert!(text.ends_with("Total errors: 1\n"), "{text}");
+    assert_eq!(stderr(&output), "\nERROR: Bad archive b.rar\n");
+    let output = unrars(&dir, &["t", "-idc", "*.bin"]);
+    assert_eq!(output.status.code(), Some(10));
+    assert_eq!(
+        stdout(&output),
+        "\na.bin is not RAR archive\nNo files to extract\n"
+    );
+
+    // A wildcard that matches nothing, and a file that isn't there: a
+    // listing never says it has no files to extract.
+    for (command, code, text) in [
+        ("t", 10, "\nNo files to extract\n"),
+        ("l", 0, "\n"),
+        ("lb", 0, ""),
+    ] {
+        let output = unrars(&dir, &[command, "-idc", "*.zip"]);
+        assert_eq!(output.status.code(), Some(code), "{command}");
+        assert_eq!(stdout(&output), text, "{command}");
+        assert_eq!(stderr(&output), "", "{command}");
+    }
+    // The reason's line ends with the line after it: on stderr only for `p`.
+    for (command, text, ended) in [
+        ("t", "\nNo files to extract\n", false),
+        ("l", "\n", false),
+        ("lb", "", false),
+        ("p", "", true),
+    ] {
+        let output = unrars(&dir, &[command, "-idc", "missing.bin"]);
+        assert_eq!(output.status.code(), Some(10), "{command}");
+        assert_eq!(stdout(&output), text, "{command}");
+        let errors = stderr(&output);
+        assert!(
+            errors.starts_with("\nCannot open missing.bin\n"),
+            "{command}: {errors}"
+        );
+        assert_eq!(errors.lines().count(), 3, "{command}: {errors}");
+        assert_eq!(errors.ends_with('\n'), ended, "{command}: {errors}");
     }
 }

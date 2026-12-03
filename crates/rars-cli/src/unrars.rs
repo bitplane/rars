@@ -553,6 +553,19 @@ impl Out {
         }
     }
 
+    /// The blank line unrar leaves after some errors: on stdout, unless
+    /// `-idq`, `-ierr` or `p` keeps stdout free of messages.
+    fn end_error(self, command: Command) {
+        if self.silent {
+            return;
+        }
+        if self.quiet || self.stderr_only || command == Command::Print {
+            write_stderr(format_args!("\n"));
+        } else {
+            write_stdout(format_args!("\n"));
+        }
+    }
+
     /// Part of a member's line, shown at once rather than when the line ends.
     fn progress(self, text: std::fmt::Arguments<'_>) {
         if self.silent || self.quiet {
@@ -605,16 +618,30 @@ impl Tally {
     }
 
     /// A file named as an archive that unrar finds no archive in, named
-    /// `path`: a listing says so, unless it lists several archives, and
-    /// anything else counts it a bad archive.
-    fn refuse(&mut self, command: Command, out: Out, path: &Path) {
-        self.refused += 1;
+    /// `path`: a listing says so, unless it lists several archives. Anything
+    /// else counts it a bad archive if its extension is `.rar`, and
+    /// otherwise says so as a listing does and passes over it, so that with
+    /// nothing else to work on the run has no files to extract.
+    /// `announced` is whether the volume named before it already has its
+    /// line out, which ends with the blank line unrar would leave here.
+    fn refuse(&mut self, command: Command, out: Out, path: &Path, announced: bool) {
+        let not_archive = || format!("\n{} is not RAR archive", path.display());
         match command {
-            Command::List(ListStyle::Bare) => {}
-            Command::List(_) if self.several => {}
-            Command::List(_) => out.info(&format!("\n{} is not RAR archive", path.display())),
+            Command::List(style) if style == ListStyle::Bare || self.several => {
+                self.refused += 1;
+            }
+            Command::List(_) => {
+                self.refused += 1;
+                out.info(&not_archive());
+            }
+            Command::Print if !named_rar(path) => {}
+            _ if !named_rar(path) => out.info(&not_archive()),
             _ => {
-                out.error(&format!("ERROR: Bad archive {}", path.display()));
+                self.refused += 1;
+                out.error(&format!("\nERROR: Bad archive {}", path.display()));
+                if !(announced && matches!(command, Command::Extract { .. } | Command::Test)) {
+                    out.end_error(command);
+                }
                 self.fail(BAD_ARCHIVE);
             }
         }
@@ -652,6 +679,19 @@ fn run(invocation: &Invocation) -> i32 {
         PasswordSwitch::Unset | PasswordSwitch::Never => None,
     };
     let paths = archive_paths(&invocation.archive);
+    let listing = matches!(invocation.command, Command::List(_));
+    if paths.is_empty() {
+        // A wildcard that matches nothing: a listing has nothing to say.
+        if listing {
+            if invocation.command != Command::List(ListStyle::Bare) {
+                out.info("");
+            }
+            return OK;
+        }
+        if invocation.command != Command::Print {
+            out.end_error(invocation.command);
+        }
+    }
     let mut tally = Tally {
         several: paths.len() > 1,
         ..Tally::default()
@@ -675,7 +715,6 @@ fn run(invocation: &Invocation) -> i32 {
     if tally.aborted {
         return tally.code;
     }
-    let listing = matches!(invocation.command, Command::List(_));
     // unrar counts a bad archive as an error only once another archive
     // had something to work on.
     let errors = tally.errors
@@ -688,7 +727,7 @@ fn run(invocation: &Invocation) -> i32 {
         out.info(&format!("Total errors: {errors}"));
     }
     let no_files = |out: Out| {
-        if invocation.command != Command::Print {
+        if !listing && invocation.command != Command::Print {
             out.info("No files to extract");
         }
     };
@@ -731,7 +770,21 @@ fn run_archive(
     let mut archive = match opened {
         Err(StdinClosed) => return tally.abort(out, "\n\n"),
         Ok(Ok(archive)) => archive,
-        Ok(Err(error)) if not_rar(&error) => return tally.refuse(invocation.command, out, &path),
+        Ok(Err(error)) if not_rar(&error) => {
+            return tally.refuse(invocation.command, out, &path, false)
+        }
+        Ok(Err(error)) if error.kind() == ErrorKind::Io => {
+            out.error(&format!("\nCannot open {}", path.display()));
+            // unrar ends the reason's line with the blank line it leaves
+            // after an error, which a bare listing leaves out.
+            if !out.silent {
+                write_stderr(format_args!("{}", io_reason(&error)));
+            }
+            if invocation.command != Command::List(ListStyle::Bare) {
+                out.end_error(invocation.command);
+            }
+            return;
+        }
         Ok(Err(error)) => {
             if let Some(code) = report_open_failure(out, &path, &error) {
                 tally.fail(code);
@@ -766,7 +819,7 @@ fn run_archive(
                 }
                 Ok(Err(error)) if not_rar(&error) => {
                     announce(out, invocation.command, &path);
-                    return tally.refuse(invocation.command, out, &first);
+                    return tally.refuse(invocation.command, out, &first, true);
                 }
                 _ => {}
             }
@@ -845,10 +898,11 @@ fn first_volume(path: &Path, archive: &Archive) -> Option<PathBuf> {
 
 /// The archives a name stands for. Like unrar, `*` and `?` in its file name
 /// are matched against the files in its directory, so a quoted `*.rar`
-/// reads every archive there.
+/// reads every archive there. A pattern without an extension gets `.rar`,
+/// so `*` alone is `*.rar`.
 fn archive_paths(archive: &Path) -> Vec<PathBuf> {
     let path = archive_path(archive);
-    let pattern = match archive.file_name() {
+    let pattern = match path.file_name() {
         Some(name) if !path.exists() && has_wildcard(name.as_encoded_bytes()) => {
             name.as_encoded_bytes()
         }
@@ -873,6 +927,12 @@ fn archive_paths(archive: &Path) -> Vec<PathBuf> {
 
 fn has_wildcard(text: &[u8]) -> bool {
     text.iter().any(|&byte| byte == b'*' || byte == b'?')
+}
+
+/// Whether `path`'s extension is `.rar`, in any case.
+fn named_rar(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rar"))
 }
 
 /// unrar adds `.rar` to an archive named without an extension.
@@ -1147,7 +1207,7 @@ fn list_volumes(
         match read_archive(&later, password) {
             Ok(volume) => next = Some((later, volume)),
             Err(error) if not_rar(&error) => {
-                let error = format!("ERROR: Bad archive {}", later.display());
+                let error = format!("\nERROR: Bad archive {}", later.display());
                 return tally.stop(out, &error, BAD_ARCHIVE, "\n");
             }
             Err(error) => {
@@ -2022,7 +2082,7 @@ fn run_members(
                 quiet: out.quiet || command == Command::Print,
                 ..out
             };
-            let error = format!("ERROR: Bad archive {}", volume.display());
+            let error = format!("\nERROR: Bad archive {}", volume.display());
             tally.stop(out, &error, BAD_ARCHIVE, "");
         }
         Err(error) => {
