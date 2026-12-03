@@ -375,9 +375,9 @@ impl Seek for StoredReader {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod native {
-    use super::{seek_position, Archive, ArchiveReadOptions, MemberItem, Result};
-    use crate::member_read::predecessor_decision;
-    use crate::{ExtractionDecision, ExtractionErrorAction, Rar50Scratch, ReadCancellation};
+    use super::{seek_position, Archive, ArchiveReadOptions, Error, MemberItem, Result};
+    use crate::member_read::IndexSelector;
+    use crate::{ExtractionErrorAction, Rar50Scratch, ReadCancellation};
     use std::cell::RefCell;
     use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
     use std::rc::Rc;
@@ -545,29 +545,19 @@ mod native {
         } else {
             (archive.only_member(target), 0)
         };
+        let mut selector = IndexSelector::new(&archive, move |index| index == target)
+            .ok_or(Error::InvalidArgument("member has no file payload"))?;
         let producer = Producer::spawn(
             "rars-member-reader",
             CHUNK_CAPACITY,
             options,
             move |sender, options| {
-                let solid = archive.is_solid();
                 let mut writer = SharedChunkWriter(Rc::new(RefCell::new(ChunkWriter {
                     sender: sender.clone(),
                     pending: Vec::new(),
                 })));
-                let mut current = 0;
                 let result = archive.extract_with_control(options, |member| {
-                    let index = current;
-                    current += 1;
-                    Ok(if index > target {
-                        ExtractionDecision::Stop
-                    } else if index == target {
-                        ExtractionDecision::Extract(Box::new(writer.clone()))
-                    } else {
-                        predecessor_decision(
-                            solid && !member.meta.is_directory && !member.meta.is_redirection,
-                        )
-                    })
+                    Ok(selector.decide(member, |_| Box::new(writer.clone())))
                 });
                 // Extractors flush a verified member. A failed member can
                 // still have an unwritten final chunk of output.
@@ -639,55 +629,31 @@ mod native {
 
     pub(super) fn members(
         archive: &Archive,
-        mut indices: Vec<usize>,
+        indices: Vec<usize>,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Option<Producer<MemberItem>>> {
-        let mut requested = indices.iter().copied().peekable();
-        let payloads = archive
-            .member_refs()
-            .enumerate()
-            .filter_map(|(index, member)| {
-                if requested.next_if_eq(&index).is_some()
-                    && !member.is_directory()
-                    && !member.is_redirection()
-                {
-                    Some(index)
-                } else {
-                    None
-                }
-            });
-        let Some(last) = payloads.last() else {
+        // Sorted and deduplicated by the caller.
+        let Some(mut selector) =
+            IndexSelector::new(archive, move |index| indices.binary_search(&index).is_ok())
+        else {
             return Ok(None);
         };
-        indices.truncate(indices.partition_point(|index| *index <= last));
         let archive = archive.clone();
         Producer::spawn(
             "rars-members-iterator",
             1,
             options,
             move |sender, options| {
-                let solid = archive.is_solid();
-                let mut requested = indices.into_iter().peekable();
-                let mut current = 0;
                 archive.extract_with_control_and_errors(
                     options,
                     |member| {
-                        let index = current;
-                        current += 1;
-                        let selected = requested.next_if_eq(&index).is_some();
-                        Ok(if index > last {
-                            ExtractionDecision::Stop
-                        } else if member.meta.is_directory || member.meta.is_redirection {
-                            ExtractionDecision::Skip
-                        } else if selected {
-                            ExtractionDecision::Extract(Box::new(MemberWriter {
+                        Ok(selector.decide(member, |index| {
+                            Box::new(MemberWriter {
                                 sender: sender.clone(),
                                 index,
                                 bytes: Vec::new(),
-                            }))
-                        } else {
-                            predecessor_decision(solid)
-                        })
+                            })
+                        }))
                     },
                     |_, error| {
                         send(sender, Err(error.clone()))?;
