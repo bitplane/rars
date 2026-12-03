@@ -1486,23 +1486,7 @@ fn details(archive: &Archive) -> String {
         rars::ArchiveFamily::Rar50Plus => "RAR 5".to_string(),
         _ => "RAR".to_string(),
     }];
-    let (solid, recovery, locked, encrypted) = match archive {
-        Archive::Rar50Plus(archive) => (
-            archive.main.is_solid(),
-            archive.main.has_recovery_record(),
-            archive.main.is_locked(),
-            archive.main.encrypted_headers,
-        ),
-        Archive::Rar15To40(archive) => (
-            archive.main.is_solid(),
-            archive.main.has_recovery_record(),
-            // MHD_LOCK.
-            archive.main.flags & 0x0004 != 0,
-            archive.main.has_encrypted_headers(),
-        ),
-        _ => (false, false, false, false),
-    };
-    if solid {
+    if archive.has_solid_flag() {
         details.push("solid".to_string());
     }
     if archive.is_volume() {
@@ -1514,13 +1498,13 @@ fn details(archive: &Archive) -> String {
             _ => details.push("volume".to_string()),
         }
     }
-    if recovery {
+    if archive.has_recovery_record() {
         details.push("recovery record".to_string());
     }
-    if locked {
+    if archive.is_locked() {
         details.push("lock".to_string());
     }
-    if encrypted {
+    if archive.has_encrypted_headers() {
         details.push("encrypted headers".to_string());
     }
     details.join(", ")
@@ -2363,26 +2347,16 @@ fn report_header_damage(out: Out, archive: &Archive) -> usize {
 
 /// Where the main archive header starts: straight after the signature.
 fn main_header_offset(archive: &Archive) -> u64 {
-    let signature = match archive.family() {
-        rars::ArchiveFamily::Rar50Plus => 8,
-        _ => 7,
-    };
-    (archive.sfx_offset() + signature) as u64
+    let signature = archive.signature();
+    (signature.offset + signature.length) as u64
 }
 
 /// The name of the file whose header is at `offset`.
 fn header_member(archive: &Archive, offset: u64) -> Option<&[u8]> {
-    match archive {
-        Archive::Rar15To40(archive) => archive
-            .files()
-            .find(|file| file.block.offset as u64 == offset)
-            .map(|file| file.name.as_slice()),
-        Archive::Rar50Plus(archive) => archive
-            .files()
-            .find(|file| file.block.offset as u64 == offset)
-            .map(|file| file.name.as_slice()),
-        _ => None,
-    }
+    archive
+        .member_refs()
+        .find(|member| member.header_offset() == Some(offset))
+        .map(|member| member.name_bytes())
 }
 
 /// The volume whose packed data failed the checksum its header gives for it,

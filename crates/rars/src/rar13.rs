@@ -42,6 +42,7 @@ const MAIN_HEAD_SIZE: u16 = 7;
 const FILE_HEAD_BASE_SIZE: usize = 21;
 const MHD_VOLUME: u8 = 0x01;
 const MHD_COMMENT: u8 = 0x02;
+const MHD_LOCK: u8 = 0x04;
 const MHD_SOLID: u8 = 0x08;
 const MHD_PACK_COMMENT: u8 = 0x10;
 const MHD_AV: u8 = 0x20;
@@ -142,6 +143,10 @@ impl MainHeader {
 
     pub fn is_solid(&self) -> bool {
         self.flags & MHD_SOLID != 0
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.flags & MHD_LOCK != 0
     }
 
     pub fn has_authenticity_verification(&self) -> bool {
