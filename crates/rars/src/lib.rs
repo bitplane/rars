@@ -168,7 +168,7 @@ mod x86_filter_scan;
 #[cfg(feature = "write")]
 pub use builder::Builder;
 pub use detect::{detect_archive_family, find_archive_start, ArchiveSignature, SFX_SCAN_LIMIT};
-pub use error::{Error, ErrorKind, Result};
+pub use error::{Error, ErrorKind, LimitDetail, LimitKind, Result};
 pub use extraction_control::{ExtractionDecision, ExtractionErrorAction, ExtractionOutcome};
 pub use extraction_links::{extract_volumes_with_links, ExtractedLink};
 pub use features::{Feature, FeatureSet};

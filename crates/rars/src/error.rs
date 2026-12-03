@@ -49,6 +49,69 @@ impl ErrorKind {
     }
 }
 
+/// Which configured limit refused an operation; see [`Error::limit_detail`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LimitKind {
+    MemberOutput,
+    SolidSkipBudget,
+    /// Counted in headers, not bytes.
+    HeaderCount,
+    HeaderBytes,
+    TotalOutput,
+    Rar50Dictionary,
+    Rar50BufferedDecode,
+    Rar50Scratch,
+    RewriteStaging,
+    Rar50FilterMemory,
+    WriterSpool,
+    WriterSpoolMemory,
+    WriterPreparedHeader,
+    WriterPreparation,
+    Memory,
+    CodecWorkspace,
+    RecoveryWorkspace,
+}
+
+impl LimitKind {
+    /// Stable snake_case name for bindings, independent of diagnostic wording.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::MemberOutput => "member_output",
+            Self::SolidSkipBudget => "solid_skip_budget",
+            Self::HeaderCount => "header_count",
+            Self::HeaderBytes => "header_bytes",
+            Self::TotalOutput => "total_output",
+            Self::Rar50Dictionary => "rar50_dictionary",
+            Self::Rar50BufferedDecode => "rar50_buffered_decode",
+            Self::Rar50Scratch => "rar50_scratch",
+            Self::RewriteStaging => "rewrite_staging",
+            Self::Rar50FilterMemory => "rar50_filter_memory",
+            Self::WriterSpool => "writer_spool",
+            Self::WriterSpoolMemory => "writer_spool_memory",
+            Self::WriterPreparedHeader => "writer_prepared_header",
+            Self::WriterPreparation => "writer_preparation",
+            Self::Memory => "memory",
+            Self::CodecWorkspace => "codec_workspace",
+            Self::RecoveryWorkspace => "recovery_workspace",
+        }
+    }
+}
+
+/// The numbers a limit error carries, from [`Error::limit_detail`]. Bytes,
+/// except for [`LimitKind::HeaderCount`], which counts headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LimitDetail {
+    pub kind: LimitKind,
+    pub limit: u64,
+    pub required: u64,
+    /// What was already in use when the limit refused more, where the limit tracks it.
+    pub used: Option<u64>,
+    /// The dictionary a [`LimitKind::Memory`] refusal was sized for.
+    pub dictionary_size: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct IoError {
     pub kind: std::io::ErrorKind,
@@ -532,6 +595,101 @@ impl Error {
             .last()
     }
 
+    /// Which limit refused the operation and its numbers, looking through
+    /// context wrappers; None when the error isn't a limit's, or the limit
+    /// carries no numbers.
+    pub fn limit_detail(&self) -> Option<LimitDetail> {
+        let detail = |kind, limit, required, used| {
+            Some(LimitDetail {
+                kind,
+                limit,
+                required,
+                used,
+                dictionary_size: None,
+            })
+        };
+        match *self.root_cause() {
+            Self::MemberOutputLimitExceeded { limit, required } => {
+                detail(LimitKind::MemberOutput, limit, required, None)
+            }
+            Self::SolidSkipBudgetExceeded { limit, required } => {
+                detail(LimitKind::SolidSkipBudget, limit, required, None)
+            }
+            Self::HeaderCountLimitExceeded { limit, required } => {
+                detail(LimitKind::HeaderCount, limit, required, None)
+            }
+            Self::HeaderBytesLimitExceeded { limit, required } => {
+                detail(LimitKind::HeaderBytes, limit, required, None)
+            }
+            Self::TotalOutputLimitExceeded {
+                limit,
+                required,
+                used,
+            } => detail(LimitKind::TotalOutput, limit, required, Some(used)),
+            Self::Rar50DictionaryLimitExceeded { limit, required } => {
+                detail(LimitKind::Rar50Dictionary, limit, required, None)
+            }
+            Self::Rar50BufferedDecodeLimitExceeded { limit, required } => {
+                detail(LimitKind::Rar50BufferedDecode, limit, required, None)
+            }
+            Self::Rar50ScratchLimitExceeded { limit, required } => {
+                detail(LimitKind::Rar50Scratch, limit, required, None)
+            }
+            Self::RewriteStagingLimitExceeded { limit, required } => {
+                detail(LimitKind::RewriteStaging, limit, required, None)
+            }
+            Self::Rar50FilterMemoryLimitExceeded { limit, required } => {
+                detail(LimitKind::Rar50FilterMemory, limit, required, None)
+            }
+            Self::WriterSpoolLimitExceeded {
+                limit,
+                required,
+                used,
+            } => detail(LimitKind::WriterSpool, limit, required, Some(used)),
+            Self::WriterSpoolMemoryLimitExceeded {
+                limit,
+                required,
+                used,
+            } => detail(LimitKind::WriterSpoolMemory, limit, required, Some(used)),
+            Self::WriterPreparedHeaderLimitExceeded {
+                limit,
+                required,
+                used,
+            } => detail(LimitKind::WriterPreparedHeader, limit, required, Some(used)),
+            Self::WriterPreparationLimitExceeded {
+                limit,
+                required,
+                used,
+            } => detail(LimitKind::WriterPreparation, limit, required, Some(used)),
+            Self::MemoryLimitExceeded {
+                limit,
+                required,
+                dictionary_size,
+            } => Some(LimitDetail {
+                kind: LimitKind::Memory,
+                limit,
+                required,
+                used: None,
+                dictionary_size: Some(dictionary_size),
+            }),
+            Self::Codec(crate::codec::Error::WorkspaceLimitExceeded(ref error)) => detail(
+                LimitKind::CodecWorkspace,
+                error.limit,
+                error.required,
+                Some(error.used),
+            ),
+            Self::Codec(crate::codec::Error::Io(ref error))
+            | Self::Rar5Recovery(crate::recovery::rar5::Error::TypedIo(ref error)) => {
+                error.limit_detail()
+            }
+            Self::Rar5Recovery(crate::recovery::rar5::Error::RepairWorkspaceLimitExceeded {
+                limit,
+                required,
+            }) => detail(LimitKind::RecoveryWorkspace, limit, required, None),
+            _ => None,
+        }
+    }
+
     /// Classify the cause without discarding its diagnostic context.
     pub fn kind(&self) -> ErrorKind {
         match self.root_cause() {
@@ -821,6 +979,182 @@ mod tests {
             Error::BrokenSolidChain.kind(),
             ErrorKind::UnsupportedFeature
         );
+    }
+
+    #[test]
+    fn every_limit_error_gives_its_numbers() {
+        use super::{Error, LimitDetail, LimitKind};
+        let two = |limit, required| (limit, required, None);
+        let three = |limit, required, used| (limit, required, Some(used));
+        let codec = |limit, required, used| {
+            Error::Codec(crate::codec::Error::WorkspaceLimitExceeded(Box::new(
+                crate::codec::WorkspaceLimitError {
+                    limit,
+                    required,
+                    used,
+                },
+            )))
+        };
+        let recovery = |limit, required| {
+            Error::Rar5Recovery(crate::recovery::rar5::Error::RepairWorkspaceLimitExceeded {
+                limit,
+                required,
+            })
+        };
+        let cases = [
+            (
+                Error::MemberOutputLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::MemberOutput,
+                two(1, 2),
+            ),
+            (
+                Error::SolidSkipBudgetExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::SolidSkipBudget,
+                two(1, 2),
+            ),
+            (
+                Error::HeaderCountLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::HeaderCount,
+                two(1, 2),
+            ),
+            (
+                Error::HeaderBytesLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::HeaderBytes,
+                two(1, 2),
+            ),
+            (
+                Error::TotalOutputLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                    used: 3,
+                },
+                LimitKind::TotalOutput,
+                three(1, 2, 3),
+            ),
+            (
+                Error::Rar50DictionaryLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::Rar50Dictionary,
+                two(1, 2),
+            ),
+            (
+                Error::Rar50BufferedDecodeLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::Rar50BufferedDecode,
+                two(1, 2),
+            ),
+            (
+                Error::Rar50ScratchLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::Rar50Scratch,
+                two(1, 2),
+            ),
+            (
+                Error::RewriteStagingLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::RewriteStaging,
+                two(1, 2),
+            ),
+            (
+                Error::Rar50FilterMemoryLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::Rar50FilterMemory,
+                two(1, 2),
+            ),
+            (
+                Error::WriterSpoolLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                    used: 3,
+                },
+                LimitKind::WriterSpool,
+                three(1, 2, 3),
+            ),
+            (
+                Error::WriterSpoolMemoryLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                    used: 3,
+                },
+                LimitKind::WriterSpoolMemory,
+                three(1, 2, 3),
+            ),
+            (
+                Error::WriterPreparedHeaderLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                    used: 3,
+                },
+                LimitKind::WriterPreparedHeader,
+                three(1, 2, 3),
+            ),
+            (
+                Error::WriterPreparationLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                    used: 3,
+                },
+                LimitKind::WriterPreparation,
+                three(1, 2, 3),
+            ),
+            (codec(1, 2, 3), LimitKind::CodecWorkspace, three(1, 2, 3)),
+            (recovery(1, 2), LimitKind::RecoveryWorkspace, two(1, 2)),
+        ];
+        for (error, kind, (limit, required, used)) in cases {
+            let expected = LimitDetail {
+                kind,
+                limit,
+                required,
+                used,
+                dictionary_size: None,
+            };
+            assert_eq!(error.limit_detail(), Some(expected), "{error}");
+            let wrapped = error.at_entry(b"a".to_vec(), "extracting");
+            assert_eq!(wrapped.limit_detail(), Some(expected), "{wrapped}");
+        }
+        let memory = Error::MemoryLimitExceeded {
+            limit: 1,
+            required: 2,
+            dictionary_size: 4,
+        };
+        let detail = memory.limit_detail().unwrap();
+        assert_eq!(
+            (detail.kind, detail.dictionary_size),
+            (LimitKind::Memory, Some(4))
+        );
+        let typed = Error::Rar5Recovery(crate::recovery::rar5::Error::TypedIo(Box::new(
+            Error::RewriteStagingLimitExceeded {
+                limit: 1,
+                required: 2,
+            },
+        )));
+        assert_eq!(
+            typed.limit_detail().unwrap().kind,
+            LimitKind::RewriteStaging
+        );
+        assert_eq!(Error::NeedPassword.limit_detail(), None);
     }
 
     #[test]

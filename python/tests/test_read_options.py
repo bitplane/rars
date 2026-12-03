@@ -47,8 +47,13 @@ def test_total_budget_counts_solid_dependencies_and_resets_per_call(tmp_path, fo
         assert archive.read("last", options=options) == b"end"
         assert archive.open("last", options=options).read() == b"end"
     too_small = rars.ReadOptions(max_total_output_bytes=required - 1)
-    with pytest.raises(rars.LimitExceeded):
+    with pytest.raises(rars.LimitExceeded) as refused:
         archive.read("last", options=too_small)
+    assert refused.value.limit_kind == "total_output"
+    assert refused.value.limit == required - 1
+    assert refused.value.required > refused.value.limit
+    assert refused.value.used is not None
+    assert refused.value.dictionary_size is None
     with pytest.raises(rars.LimitExceeded):
         archive.extractall(tmp_path, members=["last"], options=too_small)
     assert list(tmp_path.iterdir()) == []

@@ -180,7 +180,15 @@ class NotRarFile(Error): ...
 class UnsafeArchivePath(Error): ...
 
 class LimitExceeded(Error):
-    """A configured limit refused the archive or the write."""
+    """A configured limit refused the archive or the write. `limit_kind` names
+    the limit, such as "total_output", and the numbers are bytes, apart from
+    "header_count", which counts headers. All are None when the limit gives
+    no numbers; `used` and `dictionary_size` are None where it doesn't track them."""
+    limit_kind: str | None
+    limit: int | None
+    required: int | None
+    used: int | None
+    dictionary_size: int | None
 class UnsafeLinkWarning(UserWarning): ...
 
 class Cancelled(Exception):
