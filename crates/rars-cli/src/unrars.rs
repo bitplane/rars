@@ -6,7 +6,7 @@
 
 use crate::output::{restore_output_metadata, ExtractedOutput, OverwritePolicy};
 use crate::password::{error_is_password_class, Password};
-use crate::{display_bytes_lossy, lock};
+use crate::{display_text, lock};
 use rars::extract_engine::{Arriving, ExtractEngine};
 use rars::output_links::Settled;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ErrorKind};
@@ -625,7 +625,7 @@ impl Tally {
     /// `announced` is whether the volume named before it already has its
     /// line out, which ends with the blank line unrar would leave here.
     fn refuse(&mut self, command: Command, out: Out, path: &Path, announced: bool) {
-        let not_archive = || format!("\n{} is not RAR archive", path.display());
+        let not_archive = || format!("\n{} is not RAR archive", shown(path));
         match command {
             Command::List(style) if style == ListStyle::Bare || self.several => {
                 self.refused += 1;
@@ -638,7 +638,7 @@ impl Tally {
             _ if !named_rar(path) => out.info(&not_archive()),
             _ => {
                 self.refused += 1;
-                out.error(&format!("\nERROR: Bad archive {}", path.display()));
+                out.error(&format!("\nERROR: Bad archive {}", shown(path)));
                 if !(announced && matches!(command, Command::Extract { .. } | Command::Test)) {
                     out.end_error(command);
                 }
@@ -774,7 +774,7 @@ fn run_archive(
             return tally.refuse(invocation.command, out, &path, false)
         }
         Ok(Err(error)) if error.kind() == ErrorKind::Io => {
-            out.error(&format!("\nCannot open {}", path.display()));
+            out.error(&format!("\nCannot open {}", shown(&path)));
             // unrar ends the reason's line with the blank line it leaves
             // after an error, which a bare listing leaves out.
             if !out.silent {
@@ -808,9 +808,9 @@ fn run_archive(
                     // unrar names the volume it was given before going back.
                     match invocation.command {
                         Command::Extract { .. } => {
-                            out.info(&format!("\nExtracting from {}", path.display()));
+                            out.info(&format!("\nExtracting from {}", shown(&path)));
                         }
-                        Command::Test => out.info(&format!("\nTesting archive {}", path.display())),
+                        Command::Test => out.info(&format!("\nTesting archive {}", shown(&path))),
                         _ => {}
                     }
                     read.insert(path);
@@ -1109,7 +1109,7 @@ fn not_rar(error: &rars::Error) -> bool {
 fn report_open_failure(out: Out, path: &Path, error: &rars::Error) -> Option<i32> {
     match error.kind() {
         ErrorKind::Io => {
-            out.error(&format!("Cannot open {}", path.display()));
+            out.error(&format!("Cannot open {}", shown(path)));
             out.error(&io_reason(error));
             None
         }
@@ -1121,12 +1121,12 @@ fn report_open_failure(out: Out, path: &Path, error: &rars::Error) -> Option<i32
         {
             out.error(&format!(
                 "Checksum error in the encrypted file {}. Corrupt file or wrong password.",
-                path.display()
+                shown(path)
             ));
             Some(CHECKSUM)
         }
         ErrorKind::PasswordRequired | ErrorKind::BadPassword => {
-            out.error(&format!("Incorrect password for {}", path.display()));
+            out.error(&format!("Incorrect password for {}", shown(path)));
             Some(BAD_PASSWORD)
         }
         _ => {
@@ -1207,7 +1207,7 @@ fn list_volumes(
         match read_archive(&later, password) {
             Ok(volume) => next = Some((later, volume)),
             Err(error) if not_rar(&error) => {
-                let error = format!("\nERROR: Bad archive {}", later.display());
+                let error = format!("\nERROR: Bad archive {}", shown(&later));
                 return tally.stop(out, &error, BAD_ARCHIVE, "\n");
             }
             Err(error) => {
@@ -1252,8 +1252,14 @@ fn comment_text(path: &Path, archive: &Archive, password: Option<&[u8]>) -> Opti
             archive.comment_with_options(options).ok()??
         }
     };
-    let text = utf16_comment(archive.family(), &comment)
-        .unwrap_or_else(|| String::from_utf8_lossy(&comment).into_owned());
+    let text = match archive.family() {
+        // unrar shows a RAR 5 comment up to its first byte that isn't UTF-8.
+        rars::ArchiveFamily::Rar50Plus => comment
+            .utf8_chunks()
+            .next()
+            .map_or_else(String::new, |chunk| chunk.valid().to_string()),
+        family => utf16_comment(family, &comment).unwrap_or_else(|| unrar_text(&comment, true)),
+    };
     Some(shown_comment(&text))
 }
 
@@ -1322,7 +1328,7 @@ fn list_locked_headers(out: Out, path: &Path) {
     };
     out.print(format_args!(
         "\nArchive: {}\nDetails: {}\n  0 files\n\n",
-        path.display(),
+        shown(path),
         notes.line(format)
     ));
 }
@@ -1374,7 +1380,7 @@ fn list(
     }
     let heading = format!(
         "\nArchive: {}\nDetails: {}\n",
-        path.display(),
+        shown(path),
         details(archive)
     );
     if members.is_empty() && matches!(style, ListStyle::Plain | ListStyle::Verbose) {
@@ -1754,7 +1760,55 @@ impl Notes {
 }
 
 fn display_name(name: &[u8]) -> String {
-    display_bytes_lossy(name).replace('\\', "/")
+    display_text(unrar_text(name, true)).replace('\\', "/")
+}
+
+/// Bytes as unrar shows text that may not be UTF-8: each byte that isn't
+/// part of a valid sequence as U+E000 plus the byte, with U+FFFE before the
+/// first of them when `marked`.
+fn unrar_text(bytes: &[u8], marked: bool) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    let mut mark = marked;
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        for &byte in chunk.invalid() {
+            if std::mem::take(&mut mark) {
+                text.push('\u{fffe}');
+            }
+            text.extend(char::from_u32(0xe000 + u32::from(byte)));
+        }
+    }
+    text
+}
+
+/// A path as unrar shows it: see [`unrar_text`].
+fn shown(path: &Path) -> String {
+    unrar_text(path.as_os_str().as_encoded_bytes(), true)
+}
+
+/// Where a member's output went, as unrar shows it. unrar marks the bytes
+/// that aren't UTF-8 in the member's whole name, so a mark in the part of
+/// the name the output leaves out, as `e` leaves out its directories, isn't
+/// shown.
+fn shown_output(member: &[u8], output: &Path) -> String {
+    // Bytes against bytes: a RAR 5 name holds those that aren't UTF-8 as
+    // U+E000 plus the byte.
+    let member = rars::filename::decode_rar50(member);
+    let path = output.as_os_str().as_encoded_bytes();
+    let separator = |byte: &u8| *byte == b'/' || *byte == b'\\';
+    let kept = member
+        .iter()
+        .rev()
+        .zip(path.iter().rev())
+        .take_while(|(left, right)| left == right || (separator(left) && separator(right)))
+        .count();
+    let left_out = &member[..member.len() - kept];
+    unrar_text(
+        path,
+        left_out
+            .utf8_chunks()
+            .all(|chunk| chunk.invalid().is_empty()),
+    )
 }
 
 /// `drwxr-xr-x` for attributes from a Unix host, DOS letters for a DOS or
@@ -2082,7 +2136,7 @@ fn run_members(
                 quiet: out.quiet || command == Command::Print,
                 ..out
             };
-            let error = format!("\nERROR: Bad archive {}", volume.display());
+            let error = format!("\nERROR: Bad archive {}", shown(volume));
             tally.stop(out, &error, BAD_ARCHIVE, "");
         }
         Err(error) => {
@@ -2111,8 +2165,8 @@ fn run_members(
 /// `Testing archive`.
 fn announce(out: Out, command: Command, volume: &Path) {
     match command {
-        Command::Extract { .. } => out.info(&format!("\nExtracting from {}\n", volume.display())),
-        Command::Test => out.info(&format!("\nTesting archive {}\n", volume.display())),
+        Command::Extract { .. } => out.info(&format!("\nExtracting from {}\n", shown(volume))),
+        Command::Test => out.info(&format!("\nTesting archive {}\n", shown(volume))),
         _ => {}
     }
 }
@@ -2132,7 +2186,7 @@ fn ask_for_volume(out: Out, next: &Path) -> Answer {
     if !out.silent {
         write_stderr(format_args!(
             "\nInsert disk with {} [C]ontinue, [Q]uit ",
-            next.display()
+            shown(next)
         ));
         let _ = std::io::stderr().flush();
     }
@@ -2293,7 +2347,7 @@ where
             return;
         }
         let output = state.last_opened().expect("an output opened");
-        let shown = output.path.display().to_string();
+        let shown = shown_output(member, &output.path);
         if output.meta.is_directory {
             progress.whole("Creating", member, &shown);
             return;
@@ -2521,10 +2575,10 @@ fn report_failure(out: Out, archive: &Archive, path: &Path, error: &rars::Error)
         let name = archive
             .volume_path(path, index)
             .unwrap_or_else(|| path.to_path_buf());
-        out.error(&format!("Cannot find volume {}", name.display()));
+        out.error(&format!("Cannot find volume {}", shown(&name)));
         return MISSING_VOLUME;
     }
-    let member = member.unwrap_or_else(|| path.display().to_string());
+    let member = member.unwrap_or_else(|| shown(path));
     let (line, code) = member_error_line(archive, path, &member, false, error);
     out.error(&line);
     code
@@ -2553,7 +2607,7 @@ fn member_error_line(
                 Some(volume) => (
                     format!(
                         "{member:<20} : packed data checksum error in volume {}\n{line}",
-                        volume.display()
+                        shown(&volume)
                     ),
                     CHECKSUM,
                 ),
@@ -2884,7 +2938,7 @@ fn report_unreadable_main(
     };
     let heading = format!(
         "\nArchive: {}\nDetails: {}\n",
-        path.display(),
+        shown(path),
         notes.line(format)
     );
     match command {
@@ -3021,7 +3075,7 @@ fn report_rar13_main(
     let comment = main
         .comment
         .as_deref()
-        .map(|comment| shown_comment(&String::from_utf8_lossy(comment)));
+        .map(|comment| shown_comment(&unrar_text(comment, true)));
     let flag = |mask: u8| main.flags & mask != 0;
     let notes = Notes {
         solid: flag(RAR13_SOLID),
@@ -3032,7 +3086,7 @@ fn report_rar13_main(
     };
     let heading = format!(
         "\nArchive: {}\nDetails: {}\n",
-        path.display(),
+        shown(path),
         notes.line("RAR 1.4")
     );
     match (command, comment) {
