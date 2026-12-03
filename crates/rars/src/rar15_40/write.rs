@@ -777,11 +777,19 @@ fn write_members_to(
         // packed form until then, and a streamed one holds its coder while it
         // is written. Only a member let in with nothing held waits for room,
         // so none waits on what another member holds.
+        //
+        // A streamed member is coded as it is written, here, and spreads its
+        // coding across the pool only when nothing else runs. So nothing is
+        // let in behind it until it is written.
+        let streaming = std::cell::Cell::new(false);
         crate::parallel::map_slice_windowed(
             members,
             window,
             |member, opens| {
-                admit_to_window(
+                if streaming.get() && !opens {
+                    return Ok(None);
+                }
+                let admitted = admit_to_window(
                     member,
                     options,
                     coding,
@@ -790,7 +798,16 @@ fn write_members_to(
                     progress,
                     opens,
                 )
-                .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
+                .map_err(|error| {
+                    crate::write_stream::member_error(error, member.name, "preparing")
+                })?;
+                if admitted
+                    .as_ref()
+                    .is_some_and(|admitted| admitted.unpacked_size.is_none())
+                {
+                    streaming.set(true);
+                }
+                Ok(admitted)
             },
             |member, admitted| {
                 let prepare = || -> Result<Prepared<'_>> {
@@ -837,19 +854,22 @@ fn write_members_to(
                         &mut data_keys,
                         progress,
                     ),
-                    Prepared::Streams(permit) => stream_to_sink(
-                        sink,
-                        member,
-                        options,
-                        coding,
-                        header_key,
-                        &mut data_keys,
-                        None,
-                        resources,
-                        permit,
-                        progress,
-                    )
-                    .map(|_| ()),
+                    Prepared::Streams(permit) => {
+                        streaming.set(false);
+                        stream_to_sink(
+                            sink,
+                            member,
+                            options,
+                            coding,
+                            header_key,
+                            &mut data_keys,
+                            None,
+                            resources,
+                            permit,
+                            progress,
+                        )
+                        .map(|_| ())
+                    }
                 }
                 .map_err(|error| {
                     crate::write_stream::member_error(error, member.name, "writing")
