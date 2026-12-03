@@ -6,6 +6,9 @@
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[path = "support/scratch.rs"]
 mod scratch;
+#[path = "support/sinks.rs"]
+mod sinks;
+use sinks::SyncCapture;
 #[path = "support/vint.rs"]
 mod vint;
 use vint::{read_vint, vint};
@@ -196,18 +199,6 @@ impl Failures {
     }
 }
 
-struct Shared(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Shared {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Extracts every member, returning each output opened, by name.
 fn extract(
     archive: &Archive,
@@ -222,7 +213,7 @@ fn extract(
                 .lock()
                 .unwrap()
                 .push((meta.name.clone(), Arc::clone(&buffer)));
-            Ok(Box::new(Shared(buffer)) as Box<dyn Write>)
+            Ok(Box::new(SyncCapture(buffer)) as Box<dyn Write>)
         },
         |_, _| Ok(()),
     )?;

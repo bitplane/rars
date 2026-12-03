@@ -1,50 +1,16 @@
 #![cfg(feature = "write")]
 
-use rars::atomic64::AtomicU64;
+#[path = "support/data.rs"]
+mod data;
+#[path = "support/sources.rs"]
+mod sources;
+use data::bytes;
 use rars::{ArchiveVersion, Builder, EntrySource, WriterResources};
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use sources::counted;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 #[path = "support/scratch.rs"]
 mod scratch;
-
-fn bytes(len: usize, seed: u8) -> Vec<u8> {
-    (0..len)
-        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed))
-        .collect()
-}
-
-struct Counting {
-    data: Cursor<Vec<u8>>,
-    served: Arc<AtomicU64>,
-}
-
-impl Read for Counting {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.data.read(buffer)?;
-        self.served.fetch_add(read as u64, Ordering::Relaxed);
-        Ok(read)
-    }
-}
-
-impl Seek for Counting {
-    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
-        self.data.seek(position)
-    }
-}
-
-fn counted(data: Vec<u8>) -> (EntrySource, Arc<AtomicU64>) {
-    let served = Arc::new(AtomicU64::new(0));
-    let counter = Arc::clone(&served);
-    let source = EntrySource::from_opener(data.len() as u64, move || {
-        Ok(Box::new(Counting {
-            data: Cursor::new(data.clone()),
-            served: Arc::clone(&counter),
-        }))
-    });
-    (source, served)
-}
 
 #[test]
 fn write_to_path_reads_a_stored_rar14_member_once() {
@@ -53,7 +19,7 @@ fn write_to_path_reads_a_stored_rar14_member_once() {
     let mut builder = Builder::new(ArchiveVersion::Rar14).store(true);
     let mut counters = Vec::new();
     for (index, size) in sizes.into_iter().enumerate() {
-        let (source, served) = counted(bytes(size, index as u8));
+        let (source, served) = counted(size as u64, bytes(size, index as u8));
         builder
             .add_source(
                 format!("member{index}.bin").into_bytes(),

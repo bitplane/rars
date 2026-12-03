@@ -13,7 +13,10 @@ use std::sync::{atomic::Ordering, Arc};
 mod data;
 #[path = "support/scratch.rs"]
 mod scratch;
+#[path = "support/sinks.rs"]
+mod sinks;
 use data::xorshift;
+use sinks::SyncCapture;
 
 #[test]
 fn staging_finished_events_require_verified_payloads() {
@@ -975,7 +978,7 @@ fn volume_set_staging_matches_extraction_of_winrar_legacy_sets() {
                 |_| {
                     let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
                     expected.borrow_mut().push(buffer.clone());
-                    Ok(Box::new(Shared(buffer)))
+                    Ok(Box::new(SyncCapture(buffer)))
                 },
             )
             .unwrap();
@@ -990,18 +993,5 @@ fn volume_set_staging_matches_extraction_of_winrar_legacy_sets() {
             expected,
             "{names:?}"
         );
-    }
-}
-
-struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Shared {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }

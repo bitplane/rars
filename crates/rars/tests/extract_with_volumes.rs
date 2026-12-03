@@ -2,7 +2,10 @@
 
 #[path = "support/data.rs"]
 mod data;
+#[path = "support/sinks.rs"]
+mod sinks;
 use data::noise;
+use sinks::CollectByName;
 
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
 use std::collections::BTreeMap;
@@ -53,24 +56,6 @@ fn build_set(version: ArchiveVersion, stored: bool) -> (Members, Vec<Vec<u8>>) {
     (expected, volumes)
 }
 
-struct Collect(Outputs, Vec<u8>);
-
-impl Write for Collect {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap()
-            .entry(self.1.clone())
-            .or_default()
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn recording<'a>(
     pulled: &'a mut Vec<usize>,
     mut next: impl FnMut(usize) -> Option<rars::Result<Archive>> + Send + 'a,
@@ -91,7 +76,7 @@ fn collector() -> (
     let sink = outputs.clone();
     (outputs, move |meta| {
         sink.lock().unwrap().insert(meta.name.clone(), Vec::new());
-        Ok(Box::new(Collect(sink.clone(), meta.name.clone())) as Box<dyn Write>)
+        Ok(Box::new(CollectByName(sink.clone(), meta.name.clone())) as Box<dyn Write>)
     })
 }
 

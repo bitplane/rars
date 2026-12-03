@@ -6,9 +6,12 @@
 
 #[path = "support/data.rs"]
 mod data;
+#[path = "support/sinks.rs"]
+mod sinks;
 #[path = "support/vint.rs"]
 mod vint;
 use data::xorshift;
+use sinks::{CollectLast, Outputs};
 use vint::{read_vint, vint};
 
 use rars::{
@@ -145,22 +148,6 @@ fn parse(volumes: &[Vec<u8>]) -> Vec<Archive> {
         .collect()
 }
 
-type Outputs = Arc<Mutex<Vec<(Vec<u8>, Vec<u8>)>>>;
-
-struct Collect(Outputs);
-
-impl Write for Collect {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut outputs = self.0.lock().unwrap();
-        outputs.last_mut().unwrap().1.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn extract(archives: &[Archive]) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let outputs: Outputs = Arc::default();
     let sink = outputs.clone();
@@ -169,7 +156,7 @@ fn extract(archives: &[Archive]) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         ArchiveReadOptions::new(),
         move |meta: &ExtractedEntryMeta| {
             sink.lock().unwrap().push((meta.name.clone(), Vec::new()));
-            Ok(Box::new(Collect(sink.clone())) as Box<dyn Write>)
+            Ok(Box::new(CollectLast(sink.clone())) as Box<dyn Write>)
         },
     )?;
     let outputs = outputs.lock().unwrap().clone();
@@ -445,7 +432,7 @@ fn salvage_keeps_an_encrypted_split_member_up_to_a_missing_volume() {
                             .with_salvage(salvage),
                         move |meta: &ExtractedEntryMeta| {
                             sink.lock().unwrap().push((meta.name.clone(), Vec::new()));
-                            Ok(Box::new(Collect(sink.clone())) as Box<dyn Write>)
+                            Ok(Box::new(CollectLast(sink.clone())) as Box<dyn Write>)
                         },
                     )
                     .expect_err(&case);
