@@ -1007,7 +1007,7 @@ impl Archive {
         self.extract_to_impl(
             options,
             &mut |_| unreachable!("controlled selection supplies writer"),
-            Links::Skip,
+            Links::AsPayload,
             Some(selector),
             on_error,
             None,
