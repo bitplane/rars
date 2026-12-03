@@ -148,20 +148,12 @@ pub enum Settled {
     KeptBroken,
 }
 
-/// What [`extract_settled`] extracts.
-#[derive(Debug, Clone, Copy)]
-pub enum SettledSource<'a> {
-    Archive(&'a crate::Archive),
-    /// In order, starting with the first.
-    Volumes(&'a [crate::Archive]),
-}
-
-/// Chooses members by index in archive order; a member split across volumes counts once.
+/// Chooses members by index in archive order.
 pub type Select<'a> = dyn Fn(usize, &crate::ArchiveMember) -> bool + 'a;
 
-/// [`extract_rar50_settled_with_links`] for every family and volume sets, so outputs need only the settle protocol; under salvage a member settles once the handler has answered.
+/// [`extract_rar50_settled_with_links`] for every family, so outputs need only the settle protocol; under salvage a member settles once the handler has answered.
 pub fn extract_settled<F, L, S>(
-    source: SettledSource<'_>,
+    archive: &crate::Archive,
     options: crate::ArchiveReadOptions<'_>,
     select: Option<&Select<'_>>,
     open: F,
@@ -173,51 +165,22 @@ where
     L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
     S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()> + Send,
 {
-    if let (SettledSource::Archive(archive), None, false) = (source, select, options.salvage) {
-        if archive.settles(&options) != crate::member_batches::Settles::InOrder {
-            return settling_all(open, settled, |open, settled| {
-                archive.extract_settled(options, open, &mut link, settled)
-            });
-        }
+    if select.is_none()
+        && !options.salvage
+        && archive.settles(&options) != crate::member_batches::Settles::InOrder
+    {
+        return settling_all(open, settled, |open, settled| {
+            archive.extract_settled(options, open, &mut link, settled)
+        });
     }
     settle_walk(
         options,
         open,
         link,
         settled,
-        |read, state, open, link| match (source, select) {
-            (SettledSource::Archive(archive), Some(select)) => {
-                extract_selected(archive, read, select, state, open, link)
-            }
-            (SettledSource::Archive(archive), None) => archive.extract_with_links(read, open, link),
-            (SettledSource::Volumes(volumes), select) => {
-                let chosen =
-                    std::cell::RefCell::new(select.map(|select| Chosen::new(volumes, select)));
-                let chosen = |name: &[u8]| {
-                    chosen
-                        .borrow_mut()
-                        .as_mut()
-                        .is_none_or(|chosen| chosen.advance_to(name))
-                };
-                crate::extract_engine::walk_volumes(
-                    volumes,
-                    read,
-                    &mut |_, meta| {
-                        if chosen(&meta.name) {
-                            open(meta)
-                        } else {
-                            Ok(Box::new(std::io::sink()))
-                        }
-                    },
-                    &mut |meta, made| {
-                        if chosen(&meta.name) {
-                            link(meta, made)
-                        } else {
-                            Ok(())
-                        }
-                    },
-                )
-            }
+        |read, state, open, link| match select {
+            Some(select) => extract_selected(archive, read, select, state, open, link),
+            None => archive.extract_with_links(read, open, link),
         },
     )
 }
@@ -226,7 +189,7 @@ pub type OpenOutput<'a> =
     dyn FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write>> + 'a;
 pub type MakeLink<'a> = dyn FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()> + 'a;
 
-/// [`extract_settled`]'s settling for a walk it doesn't drive, such as arriving volumes; members open one at a time, as writing in place needs.
+/// [`extract_settled`]'s settling for a walk it doesn't drive, such as a volume set; members open one at a time, as writing in place needs.
 pub fn settle_in_order<F, L, S, R>(
     options: crate::ArchiveReadOptions<'_>,
     open: F,
@@ -391,36 +354,6 @@ impl<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>> Settling<S> {
             Some(_) => self.settle(Settled::Verified).map(|()| false),
             None => Ok(false),
         }
-    }
-}
-
-/// Matched by name: a member that fails before it opens reports nothing to count by.
-struct Chosen {
-    members: Vec<(Vec<u8>, bool)>,
-    next: usize,
-}
-
-impl Chosen {
-    fn new(volumes: &[crate::Archive], select: &Select<'_>) -> Self {
-        let members = volumes
-            .iter()
-            .flat_map(crate::Archive::members)
-            .filter(|member| !member.meta.is_split_before)
-            .enumerate()
-            .map(|(index, member)| (member.meta.name.clone(), select(index, &member)))
-            .collect();
-        Self { members, next: 0 }
-    }
-
-    fn advance_to(&mut self, name: &[u8]) -> bool {
-        let Some(found) = self.members[self.next..]
-            .iter()
-            .position(|(member, _)| member == name)
-        else {
-            return false;
-        };
-        self.next += found + 1;
-        self.members[self.next - 1].1
     }
 }
 
