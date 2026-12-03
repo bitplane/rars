@@ -1424,3 +1424,29 @@ fn quick_open_copies_are_unused_without_salvage() {
     let options = ArchiveReadOptions::new().with_member_error_handler(&handler);
     assert!(ArchiveReader::read_with_options(&bytes, options).is_err());
 }
+
+/// A RAR 5 main header that fails its checksum and then doesn't parse, here
+/// because a flipped flag claims an extra area it hasn't got, is lost too:
+/// salvage reads on to the members after it.
+#[test]
+fn a_rar50_main_header_whose_flags_claim_a_missing_area_is_read_past() {
+    let members = members(6000);
+    let mut bytes = build(ArchiveVersion::Rar50, false, &members);
+    // The main header's flags: after its CRC, size and type.
+    assert_eq!(bytes[13], 1, "main header type");
+    bytes[14] ^= 1;
+    assert!(ArchiveReader::read(&bytes).is_err());
+
+    let (archive, outputs, failed) = salvage(&bytes, None);
+    assert!(
+        archive
+            .header_damage()
+            .iter()
+            .any(|damage| damage.offset == 8
+                && matches!(damage.kind, HeaderDamageKind::Checksum { .. })),
+        "{:?}",
+        archive.header_damage()
+    );
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(outputs, members);
+}

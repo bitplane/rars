@@ -3322,3 +3322,56 @@ fn bytes_that_are_not_utf8_show_as_unrar_shows_them() {
         stdout(&output)
     );
 }
+
+/// Issue #1019: a main header that fails its checksum, with readable headers
+/// after it. unrar 7.20 names it and reads on, counting an error for each
+/// line it names it with, and `p` never prints the count.
+#[test]
+fn a_damaged_main_header_that_readable_headers_follow() {
+    let dir = scratch::case("unrars-damaged-main-read-on");
+    let one = |version| {
+        let mut builder = Builder::new(version).store(true);
+        builder
+            .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap()
+    };
+    let rar5 = one(ArchiveVersion::Rar50);
+    // The CRC, and the flags byte claiming an extra area it hasn't got.
+    for (name, at, bit) in [("crc5.rar", 8, 1), ("flags5.rar", 14, 1)] {
+        let mut bytes = rar5.clone();
+        bytes[at] ^= bit;
+        fs::write(dir.join(name), bytes).unwrap();
+        let named = format!("{CORRUPT_HEADER}\n{MAIN_CORRUPT}\n");
+        let output = unrars(&dir, &["l", "-idc", name]);
+        assert_eq!(output.status.code(), Some(3), "{name}");
+        assert_eq!(stderr(&output), named, "{name}");
+        assert!(stdout(&output).contains(" a.txt\n"), "{name}");
+        for command in ["t", "x"] {
+            let output = unrars(&dir, &[command, "-idc", "-o+", name, "out/"]);
+            assert_eq!(output.status.code(), Some(3), "{command} {name}");
+            assert_eq!(stderr(&output), named, "{command} {name}");
+            let text = stdout(&output);
+            assert!(text.contains("a.txt "), "{command} {name}: {text}");
+            assert!(
+                text.ends_with("\nTotal errors: 2\n"),
+                "{command} {name}: {text}"
+            );
+        }
+        assert_eq!(fs::read(dir.join("out/a.txt")).unwrap(), b"hello\n");
+        fs::remove_dir_all(dir.join("out")).unwrap();
+        let output = unrars(&dir, &["p", name]);
+        assert_eq!(output.status.code(), Some(3), "{name}");
+        assert_eq!(output.stdout, b"hello\n", "{name}");
+    }
+
+    let mut rar4 = one(ArchiveVersion::Rar29);
+    rar4[7] ^= 1;
+    fs::write(dir.join("crc4.rar"), rar4).unwrap();
+    let output = unrars(&dir, &["p", "crc4.rar"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stdout, b"hello\n");
+    assert_eq!(stderr(&output), format!("{MAIN_CORRUPT}\n"));
+    let output = unrars(&dir, &["t", "-idc", "crc4.rar"]);
+    assert!(stdout(&output).ends_with("\nTotal errors: 1\n"));
+}
