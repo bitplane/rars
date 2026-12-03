@@ -34,6 +34,17 @@ impl MemberCoding {
         matches!(self, Self::Filtered(_))
     }
 
+    /// The coding a member gets at `level`. Level 0 stores every member, as
+    /// `--store` does, whether or not the archive is solid, so it is written
+    /// as a stored member is: from the caller's bytes or its source, never
+    /// from a copy of them.
+    pub(crate) fn at_level(&self, level: Option<u8>) -> &Self {
+        match self {
+            Self::Compressed if level == Some(0) => &Self::Stored,
+            coding => coding,
+        }
+    }
+
     /// The shape of archive this coding produces, so validation and the
     /// capability table are asked the same question the writer will answer.
     pub fn shape(&self) -> PlanShape {

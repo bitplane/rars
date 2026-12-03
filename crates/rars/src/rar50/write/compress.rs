@@ -37,6 +37,7 @@ use crate::codec::workspace::{Allowance, Buffer};
 use crate::crc32::Crc32;
 use crate::rar50::blake2sp;
 use crate::streaming::Spool;
+use crate::MemberCoding;
 use crate::{EntrySource, Error, Result, WriterResources};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1194,11 +1195,9 @@ impl CompressionProgress for Remapped<'_> {
 /// Which members to store without coding them, judged from samples of each
 /// (#481), or `None` when there are none.
 ///
-/// Only independent members are sampled. A member in a solid chain is coded
-/// against the ones before it, so a sample coded alone says nothing about what
-/// it packs to there, and a stored member would leave a gap in the dictionary
-/// the next one is decoded against. A filter the caller named is applied
-/// whatever it does to the size, as it is when the comparison comes after.
+/// [`crate::incompressible::screens`] says which members are sampled. A stored
+/// member in a solid chain would also leave a gap in the dictionary the next
+/// one is decoded against.
 fn probe_members(
     sources: &[EntrySource],
     plan: &CompressPlan,
@@ -1206,19 +1205,16 @@ fn probe_members(
     advance: &dyn CompressionProgress,
     error_context: &(dyn Fn(usize, Error) -> Error + Sync),
 ) -> Result<Option<Vec<bool>>> {
-    if plan.method == 0 || plan.solid || matches!(plan.filter_policy, FilterPolicy::Explicit(_)) {
-        return Ok(None);
-    }
+    let coding = MemberCoding::Filtered(plan.filter_policy.clone());
     let mut candidates = Vec::with_capacity(sources.len());
     for (index, source) in sources.iter().enumerate() {
-        // A rewrite's sources are staged one window at a time, in order, and
-        // held until written, so opening one ahead to sample it can need
-        // staging that the members before it still hold.
-        if source.max_preparation_window() != usize::MAX {
-            continue;
-        }
-        let size = source.len().map_err(|error| error_context(index, error))?;
-        if crate::incompressible::sample_ranges(size).is_some() {
+        if let Some(size) = crate::incompressible::screens(
+            &coding,
+            Some(plan.method),
+            plan.solid,
+            Some(source),
+            || source.len().map_err(|error| error_context(index, error)),
+        )? {
             candidates.push((index, size));
         }
     }
