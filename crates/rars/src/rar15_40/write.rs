@@ -3316,24 +3316,8 @@ impl StreamedOut for Spooled<'_, '_> {
     }
 }
 
-/// Codes a member into `out` as it reads, storing it instead if the attempt doesn't pay.
-#[allow(clippy::too_many_arguments)]
-fn stream_member(
-    out: &mut dyn StreamedOut,
-    member: &Member<'_>,
-    options: WriterOptions,
-    coding: &MemberCoding,
-    data_keys: &mut DataKeys,
-    solid: Option<SolidLink<'_>>,
-    resources: &WriterResources,
-    progress: &WorkTracker<'_>,
-) -> Result<u8> {
-    stream_member_admitted(
-        out, member, options, coding, data_keys, solid, resources, None, progress,
-    )
-}
-
-/// [`stream_member`], charged with `admitted` when the member was let into the
+/// Codes a member into `out` as it reads, storing it instead if the attempt
+/// doesn't pay. Charged with `admitted` when the member was let into the
 /// budget earlier and for [`streamed_workspace`] here otherwise.
 #[allow(clippy::too_many_arguments)]
 fn stream_member_admitted(
