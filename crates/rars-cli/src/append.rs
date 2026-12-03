@@ -4,7 +4,7 @@
 use crate::error::{CliError, CliResult};
 use crate::password::{classify_rars_error, password_bytes, read_archive_to_rewrite, Password};
 use rars::{Archive, ArchiveReadOptions, Builder, RewritePayload};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -89,18 +89,31 @@ pub(crate) fn reject_settings(asked: &[(&str, bool)]) -> CliResult<()> {
 }
 
 impl Existing {
-    /// Drops each kept member that an added one replaces: same archive name.
-    /// Call once the new inputs are queued after the kept members.
+    /// Drops each kept member that an added one replaces, same archive name,
+    /// and puts the added one where it was, as rar does. Call once the new
+    /// inputs are queued after the kept members.
     pub(crate) fn replace_same_named(&mut self, builder: &mut Builder) -> CliResult<()> {
         let ids: Vec<usize> = builder.member_ids().collect();
         let names: Vec<Vec<u8>> = builder.names().map(<[u8]>::to_vec).collect();
-        let added: HashSet<&[u8]> = names[self.kept..].iter().map(Vec::as_slice).collect();
+        let added: HashMap<&[u8], usize> = names[self.kept..]
+            .iter()
+            .map(Vec::as_slice)
+            .zip(ids[self.kept..].iter().copied())
+            .collect();
+        let mut placed = HashSet::new();
+        let mut dropped = HashSet::new();
         for (id, name) in ids.iter().zip(&names).take(self.kept) {
-            if added.contains(name.as_slice()) {
+            if let Some(&replacement) = added.get(name.as_slice()) {
+                // Of kept members sharing a name, the first takes the place.
+                if placed.insert(replacement) {
+                    builder.move_before_by_id(replacement, *id)?;
+                }
                 builder.remove_by_id(*id)?;
-                self.payloads.retain(|payload| payload.id != *id);
+                dropped.insert(*id);
             }
         }
+        self.payloads
+            .retain(|payload| !dropped.contains(&payload.id));
         Ok(())
     }
 

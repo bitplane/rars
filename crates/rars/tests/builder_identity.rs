@@ -244,3 +244,89 @@ fn removing_duplicate_does_not_treat_unix_symlink_as_file_copy() {
         b"second"
     );
 }
+
+#[test]
+fn moving_a_member_changes_only_its_place_in_every_family() {
+    for format in ArchiveVersion::ALL {
+        let mut builder = Builder::new(format).store(true);
+        for name in ["a", "b", "c", "d"] {
+            builder
+                .add_bytes(name.into(), name.repeat(3).into(), None, None)
+                .unwrap();
+        }
+        builder.move_before_by_id(3, 1).unwrap();
+        builder.move_before_by_id(0, 2).unwrap();
+        // A member moved before itself, or before the one after it, stays put.
+        builder.move_before_by_id(2, 2).unwrap();
+        builder.move_before_by_id(3, 1).unwrap();
+        assert_eq!(builder.member_ids().collect::<Vec<_>>(), [3, 1, 0, 2]);
+        assert!(matches!(
+            builder.move_before_by_id(4, 0),
+            Err(rars::Error::EntryNotFound)
+        ));
+        assert!(matches!(
+            builder.move_before_by_id(0, 4),
+            Err(rars::Error::EntryNotFound)
+        ));
+        // Each member is still found by its ID once the queue is out of order.
+        for id in [3, 1, 0, 2] {
+            builder
+                .set_source_by_id(id, EntrySource::from_bytes(vec![b'0' + id as u8]))
+                .unwrap();
+        }
+        builder.rename_by_id(0, b"first".to_vec()).unwrap();
+        builder.remove_by_id(2).unwrap();
+        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let members: Vec<_> = archive.members().map(|member| member.meta.name).collect();
+        assert_eq!(members, [&b"d"[..], b"b", b"first"], "{format:?}");
+        for (index, data) in [b"3", b"1", b"0"].iter().enumerate() {
+            assert_eq!(
+                archive.read_member_at(index, None).unwrap().unwrap(),
+                *data,
+                "{format:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn moving_a_member_cannot_retarget_a_file_copy() {
+    let copy = file_copy_member(b"copy", b"same");
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .allow_duplicate_names(true);
+    builder
+        .add_bytes(b"same".to_vec(), b"payload".to_vec(), None, None)
+        .unwrap();
+    builder.add_archive_redirection(&copy).unwrap();
+    builder
+        .add_bytes(b"same".to_vec(), b"another".to_vec(), None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"other".to_vec(), b"payload".to_vec(), None, None)
+        .unwrap();
+    for (id, before) in [(2, 1), (1, 0), (0, 3)] {
+        assert!(matches!(
+            builder.move_before_by_id(id, before),
+            Err(rars::Error::InvalidArgument(
+                "moving this member would retarget a hard link or file copy"
+            ))
+        ));
+        assert_eq!(builder.member_ids().collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+    // Neither the target nor the copy changes by moving another member.
+    builder.move_before_by_id(3, 0).unwrap();
+    builder.move_before_by_id(2, 3).unwrap();
+    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    assert!(archive.rewrite_preservation_issues().is_empty());
+    let members: Vec<_> = archive.members().map(|member| member.meta.name).collect();
+    assert_eq!(members, [&b"same"[..], b"other", b"same", b"copy"]);
+    assert_eq!(
+        archive.read_member_at(0, None).unwrap().unwrap(),
+        b"another"
+    );
+    assert_eq!(
+        archive.read_member_at(2, None).unwrap().unwrap(),
+        b"payload"
+    );
+}

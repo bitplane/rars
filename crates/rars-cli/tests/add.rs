@@ -500,3 +500,90 @@ fn a_failed_add_leaves_the_archive_as_it_was() {
     left.sort();
     assert_eq!(left, ["out.rar", "src"]);
 }
+
+fn archive_order(archive: &Path) -> Vec<String> {
+    rars::ArchiveReader::read_path(archive)
+        .unwrap()
+        .members()
+        .map(|member| String::from_utf8(member.meta.name.clone()).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_replacement_takes_the_place_of_the_member_it_replaces() {
+    // As rar does: replacements stay where the members they replace were, and
+    // only new names go at the end. A solid archive codes its members in that
+    // order, so the bytes must not depend on the thread count either.
+    for (case, settings) in [
+        ("rar50", &[][..]),
+        ("rar50-solid", &["--solid"][..]),
+        ("rar29", &["--format", "rar29"][..]),
+        ("rar29-solid", &["--format", "rar29", "--solid"][..]),
+        ("rar20", &["--format", "rar20"][..]),
+        ("rar14", &["--format", "rar14"][..]),
+    ] {
+        let root = scratch::case(&format!("add-in-place-{case}"));
+        inputs(&root);
+        let src = root.join("src");
+        let base = root.join("base.rar");
+        succeeded(
+            rars()
+                .current_dir(&src)
+                .arg("a")
+                .args(settings)
+                .arg(&base)
+                .args(["one.txt", "sub", "two.txt"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(
+            archive_order(&base),
+            ["one.txt", "sub", "sub/three.txt", "two.txt"],
+            "{case}"
+        );
+        fs::write(src.join("two.txt"), b"two, again").unwrap();
+        fs::write(src.join("sub/three.txt"), b"three, again").unwrap();
+        fs::write(src.join("sub/four.txt"), b"four").unwrap();
+        fs::write(src.join("new.txt"), b"new").unwrap();
+        let mut archives = Vec::new();
+        for threads in ["1", "2", "8"] {
+            let archive = root.join(format!("threads-{threads}.rar"));
+            fs::copy(&base, &archive).unwrap();
+            succeeded(
+                rars()
+                    .current_dir(&src)
+                    .args(["--threads", threads, "a"])
+                    .arg(&archive)
+                    .args(["two.txt", "new.txt", "sub"])
+                    .output()
+                    .unwrap(),
+            );
+            archives.push(fs::read(&archive).unwrap());
+        }
+        assert!(archives.windows(2).all(|pair| pair[0] == pair[1]), "{case}");
+        let archive = root.join("threads-1.rar");
+        assert_eq!(
+            archive_order(&archive),
+            [
+                "one.txt",
+                "sub",
+                "sub/three.txt",
+                "two.txt",
+                "new.txt",
+                "sub/four.txt",
+            ],
+            "{case}"
+        );
+        assert_eq!(
+            extracted(&archive, None),
+            [
+                file("new.txt", b"new"),
+                file("one.txt", b"one"),
+                file("sub/four.txt", b"four"),
+                file("sub/three.txt", b"three, again"),
+                file("two.txt", b"two, again"),
+            ],
+            "{case}"
+        );
+    }
+}
