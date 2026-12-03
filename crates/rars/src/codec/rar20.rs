@@ -18,6 +18,7 @@ mod history_tests;
 mod match_copy_tests;
 
 use super::bit_reader::{self, fill_levels, BitFormat};
+use super::lz_copy::{self, LITERAL_BURST};
 use super::packed_window::DRAINED;
 use super::workspace::{Allowance, Buffer};
 use super::{Error, Result, RAR20_ENDED_EARLY};
@@ -34,8 +35,6 @@ const OLD_LEVEL_COUNT: usize = AUDIO_COUNT * MAX_CHANNELS;
 const MAX_HISTORY: usize = 1024 * 1024;
 // Maximum obsolete history retained between successful unlimited member reads.
 const HISTORY_TRIM_BATCH: usize = 64 * 1024;
-// Longest match that stays on the scalar copy path.
-const SHORT_MATCH: usize = 64;
 // Reader-based decoding writes and trims its history this often, so its
 // memory does not grow with the member.
 const STREAM_CHUNK: usize = 256 * 1024;
@@ -450,6 +449,7 @@ impl Reader20State {
 
     fn decode_lz(&mut self, output_size: usize, src: &mut dyn Read) -> Result<()> {
         let mut poller = self.read_control.poller();
+        let mut literals = [0u8; LITERAL_BURST];
         while self.current_pos() < output_size {
             poller.check_codec(self.current_pos())?;
             self.bits.top_up(src)?;
@@ -462,7 +462,19 @@ impl Reader20State {
             }
             let symbol = self.main.decode(&mut self.bits)?;
             match symbol {
-                0..=255 => self.output.try_push(symbol as u8)?,
+                0..=255 => {
+                    self.output.try_push(symbol as u8)?;
+                    if !lz_copy::literal_follows(&self.main.state, &self.bits) {
+                        continue;
+                    }
+                    lz_copy::literal_burst(
+                        &self.main.state,
+                        &mut self.bits,
+                        &mut literals,
+                        output_size - self.current_pos(),
+                        &mut self.output,
+                    )?;
+                }
                 256 => {
                     if self.last_length != 0 {
                         let length = self.last_length;
@@ -618,6 +630,9 @@ impl Reader20State {
     }
 
     fn copy_match(&mut self, length: usize, offset: usize, output_size: usize) -> Result<()> {
+        // Only an old offset never set is 0. Reference readers disagree on
+        // it: WinRAR 2.90 and RAR 3.93 copy the stale window bytes at the
+        // write position, RAR 7 zero-fills a match three bytes longer.
         let offset = if offset == 0 { 1 } else { offset };
         // A match reaching past the start of the stream writes zeroes rather
         // than failing. WinRAR never clears its window and guards the copy
@@ -630,7 +645,6 @@ impl Reader20State {
         self.copy_match_with_window(length, offset, output_size, before_window)
     }
 
-    #[inline]
     fn copy_match_with_window(
         &mut self,
         length: usize,
@@ -638,40 +652,14 @@ impl Reader20State {
         output_size: usize,
         before_window: bool,
     ) -> Result<()> {
-        if length <= SHORT_MATCH {
-            for index in 0..length {
-                if self.current_pos() >= output_size {
-                    self.pending_match = Some((length - index, offset, before_window));
-                    break;
-                }
-                let byte = if before_window {
-                    0
-                } else {
-                    let src = self.current_pos() - offset;
-                    self.raw_byte(src)
-                };
-                self.output.try_push(byte)?;
-            }
-            return Ok(());
-        }
-
         let now = length.min(output_size.saturating_sub(self.current_pos()));
         if now > 0 {
             if before_window {
                 self.output.resize(self.output.len() + now, 0)?;
             } else {
-                // Encoded offsets fit the retained window. Offset zero has
-                // already been normalized to one by copy_match.
-                debug_assert!(offset <= self.output.len());
-                let start = self.output.len() - offset;
-                // Newly appended bytes extend the repeating pattern, so
-                // overlapping matches can copy successively larger runs.
-                let mut remaining = now;
-                while remaining > 0 {
-                    let take = remaining.min(self.output.len() - start);
-                    self.output.extend_from_within(start..start + take)?;
-                    remaining -= take;
-                }
+                // Coded distances reach at most the window, which trimming
+                // keeps, and offset zero is already one.
+                lz_copy::append_match(&mut self.output, offset, now)?;
             }
         }
         if now < length {
@@ -734,11 +722,6 @@ impl Reader20State {
 
     fn current_pos(&self) -> usize {
         self.base_offset + self.output.len()
-    }
-
-    fn raw_byte(&self, position: usize) -> u8 {
-        // Decoder offsets are at most MAX_HISTORY; trimming retains that window.
-        self.output[position - self.base_offset]
     }
 
     fn raw_range(&self, start: usize, end: usize) -> &[u8] {

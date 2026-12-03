@@ -2592,6 +2592,18 @@ fn copy_match_zero_fills_an_offset_that_reaches_past_the_stream() {
 }
 
 #[test]
+fn copy_match_refuses_offset_zero() {
+    let mut decoder = Unpack29::new();
+    decoder.output.extend_from_slice(b"AB").unwrap();
+
+    assert_eq!(
+        decoder.copy_match(2, 0, 4),
+        Err(Error::InvalidData("RAR 2.9 match distance is out of range"))
+    );
+    assert_eq!(&decoder.output[..], b"AB");
+}
+
+#[test]
 fn an_undefined_repeat_distance_zero_fills_like_reference_readers() {
     let mut decoder = Unpack29::new();
     let mut main_lengths = vec![0; MAIN_COUNT];

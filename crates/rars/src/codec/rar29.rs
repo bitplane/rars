@@ -26,10 +26,10 @@ use standard_filters::{
 use standard_filters::{apply_standard_filter_with_allowance, identify_standard_filter};
 
 use super::bit_reader::{self, fill_levels, BitFormat};
-use super::cached_bits::CachedBits;
 use super::filters::DeltaErrorMessages;
 #[cfg(all(test, feature = "write"))]
 use super::filters::MAX_DELTA_CHANNELS;
+use super::lz_copy::{self, LITERAL_BURST};
 use super::packed_window::DRAINED;
 use super::ppmd::{Ppmd7, PpmdByteReader};
 use super::rarvm;
@@ -45,14 +45,7 @@ const LENGTH_COUNT: usize = 28;
 const LEVEL_COUNT: usize = 20;
 const TABLE_COUNT: usize = MAIN_COUNT + OFFSET_COUNT + LOW_OFFSET_COUNT + LENGTH_COUNT;
 const MAX_HISTORY: usize = 4 * 1024 * 1024;
-// Matches up to this long are copied without a call to `memcpy` (see
-// `copy_match`).
-const SHORT_MATCH: usize = 64;
-// Matches at least this far back are copied in blocks of this width.
-const COPY_WIDTH: usize = 16;
 const STREAM_CHUNK: usize = 1024 * 1024;
-// Literals decoded per burst before the loop polls again.
-const LITERAL_BURST: usize = 256;
 // The most history a streamed member holds: the window, up to a quarter
 // window not yet trimmed, and the chunk being decoded.
 const STREAM_HISTORY: usize = MAX_HISTORY + MAX_HISTORY / 4 + STREAM_CHUNK;
@@ -835,16 +828,16 @@ impl Reader29State {
                     self.output.try_push(symbol as u8)?;
                     // Setting up the burst costs more than a match-heavy
                     // stream gains from it when no literal follows.
-                    if !self.main.literal_follows(&self.bits) {
+                    if !lz_copy::literal_follows(&self.main.state, &self.bits) {
                         continue;
                     }
-                    // Past `top_up` at least the packed window's low-water
-                    // mark lies ahead, far more than a burst reads.
-                    let room = (output_size - self.current_pos()).min(LITERAL_BURST);
-                    let mut bits = CachedBits::at(&self.bits.input, self.bits.bit_pos);
-                    let count = bits.quick_literals(&self.main.state, &mut literals[..room]);
-                    self.bits.bit_pos = bits.position();
-                    self.output.extend_from_slice(&literals[..count])?;
+                    lz_copy::literal_burst(
+                        &self.main.state,
+                        &mut self.bits,
+                        &mut literals,
+                        output_size - self.current_pos(),
+                        &mut self.output,
+                    )?;
                 }
                 256 => {
                     self.read_end_of_block()?;
@@ -1455,53 +1448,12 @@ impl Reader29State {
                 // RAR 2.9's window is 4 MiB. A longer distance is refused
                 // here, not by whether its bytes have been trimmed yet:
                 // `trim_history` keeps some slack, so they may still be held.
-                let out_of_range = Error::InvalidData("RAR 2.9 match distance is out of range");
-                if offset == 0 || offset > MAX_HISTORY {
-                    return Err(out_of_range);
+                // No stream reaches offset 0: old offsets start out of range
+                // and every coded distance is at least 1.
+                if offset == 0 || offset > MAX_HISTORY || offset > self.output.len() {
+                    return Err(Error::InvalidData("RAR 2.9 match distance is out of range"));
                 }
-                let start = (self.current_pos() - offset)
-                    .checked_sub(self.base_offset)
-                    .ok_or(out_of_range)?;
-                let at = self.output.len();
-                if offset >= COPY_WIDTH
-                    && now <= SHORT_MATCH
-                    && self.output.capacity() - at >= now.next_multiple_of(COPY_WIDTH)
-                {
-                    // Fixed-width copies into spare capacity, cut back to the
-                    // match: cheaper than a loop or a variable-length memcpy.
-                    // Each reads bytes at least `COPY_WIDTH` back, already
-                    // in place.
-                    let mut from = start;
-                    while self.output.len() < at + now {
-                        let bytes: [u8; COPY_WIDTH] = self.output[from..from + COPY_WIDTH]
-                            .try_into()
-                            .expect("fixed-width slice");
-                        self.output.extend_from_slice(&bytes)?;
-                        from += COPY_WIDTH;
-                    }
-                    self.output.truncate(at + now);
-                } else if offset == 1 {
-                    let byte = self.output[start];
-                    self.output.resize(at + now, byte)?;
-                } else if now <= SHORT_MATCH {
-                    // Most matches are a few bytes: room once, then a plain
-                    // loop, which also repeats an overlapping run correctly.
-                    // A call to `memmove` per match cost more than the copy.
-                    self.output.resize(at + now, 0)?;
-                    for i in 0..now {
-                        self.output[at + i] = self.output[start + i];
-                    }
-                } else {
-                    // Each run repeats the bytes `offset` back, which are
-                    // already in place, so a short distance doubles what one
-                    // copy moves.
-                    let mut remaining = now;
-                    while remaining > 0 {
-                        let take = remaining.min(self.output.len() - start);
-                        self.output.extend_from_within(start..start + take)?;
-                        remaining -= take;
-                    }
-                }
+                lz_copy::append_match(&mut self.output, offset, now)?;
             }
         }
         if now < length {
@@ -1646,11 +1598,6 @@ impl Huffman {
         )?;
         bits.bit_pos += len;
         Ok(symbol)
-    }
-    #[inline(always)]
-    fn literal_follows(&self, bits: &BitReader) -> bool {
-        let entry = self.state.quick_entry(bits.peek15().0);
-        entry != 0 && entry < 256 << 4
     }
 }
 
