@@ -161,28 +161,15 @@ fn cmd_info(args: InfoArgs) -> CliResult<()> {
             if options.legacy_name_encoding == Some(LegacyNameEncoding::Detect) {
                 options.legacy_name_encoding = archive.detect_legacy_name_encoding();
             }
+            if !args.verbose {
+                return info_terse(path, &archive, options);
+            }
             match archive {
-                DetectedArchive::Rar13(archive) => {
-                    if args.verbose {
-                        info_rar13_verbose(path, &archive, options)?;
-                    } else {
-                        info_rar13_terse(path, &archive, options)?;
-                    }
-                }
+                DetectedArchive::Rar13(archive) => info_rar13_verbose(path, &archive, options)?,
                 DetectedArchive::Rar15To40(archive) => {
-                    if args.verbose {
-                        info_rar15_40_verbose(path, &archive, options)?;
-                    } else {
-                        info_rar15_40_terse(path, &archive, options)?;
-                    }
+                    info_rar15_40_verbose(path, &archive, options)?
                 }
-                DetectedArchive::Rar50Plus(archive) => {
-                    if args.verbose {
-                        info_rar50_verbose(path, &archive, options)?;
-                    } else {
-                        info_rar50_terse(path, &archive, options)?;
-                    }
-                }
+                DetectedArchive::Rar50Plus(archive) => info_rar50_verbose(path, &archive, options)?,
                 _ => {
                     return Err(CliError::general(format!(
                         "archive family {family:?} is not handled by info output"
@@ -290,30 +277,74 @@ fn warn_damaged_rar50_comment(
     }
 }
 
-fn info_rar13_terse(
+/// The archive comment and one line per member, then what only one family has:
+/// RAR 5 archive metadata ahead, and RAR 1.5-4 subblocks or RAR 5 services after.
+fn info_terse(
     path: &str,
-    archive: &rars::rar13::Archive,
+    archive: &DetectedArchive,
     options: ArchiveReadOptions<'_>,
 ) -> CliResult<()> {
-    if let Some(comment) = archive
-        .archive_comment_with_options(options)
-        .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?
-    {
-        print_comment("  ", &comment);
+    if let Some(metadata) = match archive {
+        DetectedArchive::Rar50Plus(archive) => archive.main.archive_metadata(),
+        _ => None,
+    } {
+        if let Some(name) = &metadata.name {
+            println!("  Archive name: {}", display_bytes_lossy(name));
+        }
+        if let Some(creation_time) = metadata.creation_time {
+            println!("  Created: {}", format_filetime_utc(creation_time));
+        }
+    }
+    let archive_comment = archive
+        .comment_with_options(options)
+        .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?;
+    if let Some(comment) = &archive_comment {
+        print_comment("  ", comment);
+        if let DetectedArchive::Rar50Plus(archive) = archive {
+            warn_damaged_rar50_comment(path, archive, options);
+        }
     }
     print_entry_table(
         archive
-            .entries
-            .iter()
-            .map(|entry| {
-                Ok((
-                    u64::from(entry.header.unp_size),
-                    u64::from(entry.header.pack_size),
-                    display_legacy_name(&entry.name, false, options.legacy_name_encoding)?,
-                ))
+            .members()
+            .map(|member| {
+                let mut name =
+                    display_bytes_lossy(&member.decoded_name(options.legacy_name_encoding)?);
+                if let rars::ArchiveMemberDetail::Rar50Plus {
+                    redirection: Some(redirection),
+                    ..
+                } = &member.detail
+                {
+                    name.push_str(" → ");
+                    name.push_str(&display_bytes_lossy(&redirection.target_name));
+                }
+                Ok((member.meta.unpacked_size, member.meta.packed_size, name))
             })
             .collect::<rars::Result<Vec<_>>>()?,
     );
+    match archive {
+        DetectedArchive::Rar15To40(archive) => {
+            let kinds: Vec<String> = archive
+                .new_subs()
+                .map(|sub| format!("{:?}", sub.kind))
+                .collect();
+            if !kinds.is_empty() {
+                println!("  Subblocks: {}", kinds.join(", "));
+            }
+        }
+        DetectedArchive::Rar50Plus(archive) => {
+            // The archive comment is shown above, so its service isn't listed again.
+            let names: Vec<String> = archive
+                .services()
+                .filter(|service| archive_comment.is_none() || service.name != b"CMT")
+                .map(|service| service_label(&service.name))
+                .collect();
+            if !names.is_empty() {
+                println!("  Services: {}", names.join(", "));
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -375,44 +406,6 @@ fn info_rar13_verbose(
     Ok(())
 }
 
-fn info_rar15_40_terse(
-    path: &str,
-    archive: &rars::rar15_40::Archive,
-    options: ArchiveReadOptions<'_>,
-) -> CliResult<()> {
-    if let Some(comment) = archive
-        .archive_comment_with_options(options)
-        .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?
-    {
-        print_comment("  ", &comment);
-    }
-    print_entry_table(
-        archive
-            .files()
-            .map(|file| {
-                Ok((
-                    file.unp_size,
-                    file.pack_size,
-                    display_legacy_name(
-                        &file.name,
-                        file.name_is_unicode(),
-                        options.legacy_name_encoding,
-                    )?,
-                ))
-            })
-            .collect::<rars::Result<Vec<_>>>()?,
-    );
-    let sub_count = archive.new_subs().count();
-    if sub_count > 0 {
-        let kinds: Vec<String> = archive
-            .new_subs()
-            .map(|sub| format!("{:?}", sub.kind))
-            .collect();
-        println!("  Subblocks: {}", kinds.join(", "));
-    }
-    Ok(())
-}
-
 fn info_rar15_40_verbose(
     path: &str,
     archive: &rars::rar15_40::Archive,
@@ -459,52 +452,6 @@ fn info_rar15_40_verbose(
             sub.file.method,
             sub.file.block.flags
         );
-    }
-    Ok(())
-}
-
-fn info_rar50_terse(
-    path: &str,
-    archive: &rars::rar50::Archive,
-    options: ArchiveReadOptions<'_>,
-) -> CliResult<()> {
-    if let Some(metadata) = archive.main.archive_metadata() {
-        if let Some(name) = &metadata.name {
-            println!("  Archive name: {}", display_bytes_lossy(name));
-        }
-        if let Some(creation_time) = metadata.creation_time {
-            println!("  Created: {}", format_filetime_utc(creation_time));
-        }
-    }
-    let archive_comment = archive
-        .archive_comment_with_options(options)
-        .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?;
-    if let Some(comment) = &archive_comment {
-        print_comment("  ", comment);
-        warn_damaged_rar50_comment(path, archive, options);
-    }
-    print_entry_table(archive.files().map(|file| {
-        let mut name = display_text(file.name_lossy());
-        if let Some(redirection) = &file.redirection {
-            name.push_str(" → ");
-            name.push_str(&display_bytes_lossy(&redirection.target_name));
-        }
-        (file.unpacked_size, file.packed_size(), name)
-    }));
-    let suppressed_cmt = archive_comment.is_some();
-    let services: Vec<&[u8]> = archive
-        .services()
-        .filter_map(|service| {
-            if suppressed_cmt && service.name == b"CMT" {
-                None
-            } else {
-                Some(service.name.as_slice())
-            }
-        })
-        .collect();
-    if !services.is_empty() {
-        let names: Vec<String> = services.iter().map(|s| service_label(s)).collect();
-        println!("  Services: {}", names.join(", "));
     }
     Ok(())
 }
@@ -1842,8 +1789,12 @@ mod tests {
         assert_eq!(archive.archive_comment().unwrap(), Some(Vec::new()));
         super::info_rar50_verbose("services.rar", &archive, super::ArchiveReadOptions::new())
             .unwrap();
-        super::info_rar50_terse("services.rar", &archive, super::ArchiveReadOptions::new())
-            .unwrap();
+        super::info_terse(
+            "services.rar",
+            &rars::Archive::Rar50Plus(archive),
+            super::ArchiveReadOptions::new(),
+        )
+        .unwrap();
     }
 
     #[cfg(unix)]
@@ -1991,10 +1942,14 @@ mod tests {
                 (flags & 1 != 0).then_some(b"name.rar".as_slice())
             );
             assert_eq!(metadata.creation_time.is_some(), flags & 2 != 0);
-            super::info_rar50_terse("metadata.rar", &archive, super::ArchiveReadOptions::new())
-                .unwrap();
             super::info_rar50_verbose("metadata.rar", &archive, super::ArchiveReadOptions::new())
                 .unwrap();
+            super::info_terse(
+                "metadata.rar",
+                &rars::Archive::Rar50Plus(archive),
+                super::ArchiveReadOptions::new(),
+            )
+            .unwrap();
         }
     }
 
