@@ -389,10 +389,10 @@ jobs:
             features: write,recovery
           - group: write+recovery+parallel
             features: write,recovery,parallel
+          # write,recovery,encryption,parallel is the default set minus
+          # cjk-names, whose unit tests Rust checks already runs.
           - group: write+recovery+encryption
             features: write,recovery,encryption
-          - group: write+recovery+encryption+parallel
-            features: write,recovery,encryption,parallel
     env:
       CARGO_BUILD_JOBS: 4
       CARGO_INCREMENTAL: 0
