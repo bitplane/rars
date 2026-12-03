@@ -2332,7 +2332,9 @@ fn lists_attributes_by_the_host_that_wrote_them() {
     // letters, and prints `?` for a host it doesn't know.
     for (host, file_attr, shown) in [
         (5, 0o100640, "-rw-r-----"),
-        (2, 0x21, ".R..A"),
+        (2, 0x21, "..A...R"),
+        (2, 0x2837, "ICADSHR"),
+        (2, 0x08, "......."),
         (9, 0x21, "?"),
     ] {
         let entry = StoredEntry {
@@ -2354,7 +2356,7 @@ fn lists_attributes_by_the_host_that_wrote_them() {
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         let text = stdout(&output);
         assert!(
-            text.contains(&format!("\n {shown:<10} {:>10}  ", 4)),
+            text.contains(&format!("\n {shown:>10} {:>10}  ", 4)),
             "host {host}: {text}"
         );
     }

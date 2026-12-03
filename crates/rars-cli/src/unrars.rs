@@ -1203,14 +1203,14 @@ fn list(
                 _ => String::new(),
             };
             out.print(format_args!(
-                "{marker}{attributes:<10} {:>10} {:>10} {:>4}  {date} {time}  {checksum:<8}  {name}\n",
+                "{marker}{attributes:>10} {:>10} {:>10} {:>4}  {date} {time}  {checksum:<8}  {name}\n",
                 meta.unpacked_size,
                 meta.packed_size,
                 split_ratio(&meta),
             ));
         } else {
             out.print(format_args!(
-                "{marker}{attributes:<10} {:>10}  {date} {time}  {name}\n",
+                "{marker}{attributes:>10} {:>10}  {date} {time}  {name}\n",
                 meta.unpacked_size
             ));
         }
@@ -1562,11 +1562,13 @@ fn attributes(meta: &rars::ArchiveMemberMeta) -> String {
 
 fn dos_attributes(file_attr: u64) -> String {
     [
-        (0x10, 'D'),
-        (0x01, 'R'),
-        (0x02, 'H'),
-        (0x04, 'S'),
+        (0x2000, 'I'),
+        (0x800, 'C'),
         (0x20, 'A'),
+        (0x10, 'D'),
+        (0x04, 'S'),
+        (0x02, 'H'),
+        (0x01, 'R'),
     ]
     .iter()
     .map(
