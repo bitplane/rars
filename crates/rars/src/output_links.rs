@@ -9,12 +9,27 @@ use std::path::{Component, Path, PathBuf};
 
 /// A RAR5 name as native bytes: `/` is its only separator, so other hosts' backslashes become `_`.
 pub fn rar50_native_name(name: &[u8], unix_host: bool) -> Vec<u8> {
-    if cfg!(unix) && unix_host {
-        return crate::filename::decode_rar50(name).into_owned();
+    rar50_name_bytes(name, unix_host, cfg!(unix)).into_owned()
+}
+
+/// A RAR5 name for a filesystem whose names are bytes when `byte_names`, or
+/// Unicode otherwise. On the first, a name marked with U+FFFE goes back to its
+/// bytes whatever its host, as RAR 7.12 and unrar 7.20 do, though only a Unix
+/// host writes the mark.
+pub(crate) fn rar50_name_bytes(name: &[u8], unix_host: bool, byte_names: bool) -> Cow<'_, [u8]> {
+    let name = if byte_names {
+        crate::filename::decode_rar50(name)
+    } else {
+        Cow::Borrowed(name)
+    };
+    if (unix_host && byte_names) || !name.contains(&b'\\') {
+        return name;
     }
-    name.iter()
-        .map(|&byte| if byte == b'\\' { b'_' } else { byte })
-        .collect()
+    Cow::Owned(
+        name.iter()
+            .map(|&byte| if byte == b'\\' { b'_' } else { byte })
+            .collect(),
+    )
 }
 
 /// A symlink or junction's target as stored, for a link made wherever it
