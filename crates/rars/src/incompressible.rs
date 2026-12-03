@@ -15,7 +15,8 @@
 //! such as the same incompressible file twice in one tar. Those are stored, as
 //! they would be by a writer whose dictionary did not reach back far enough.
 
-use crate::{Error, Result};
+use crate::streaming::EntrySource;
+use crate::{Error, FilterPolicy, MemberCoding, Result};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 
@@ -40,6 +41,38 @@ pub(crate) const MIN_MEMBER: u64 = 1024 * 1024;
 /// A sample that grows counts as saving nothing, so the overhead of coding
 /// noise cannot hide what another sample saves.
 const SAVING_PER_MILLE: u64 = 5;
+
+/// The length of a member to sample before it is coded, or `None` when it is
+/// not sampled. Only a member packed on its own,
+/// at a level above 0, with no filter the caller forced on it, long enough to
+/// sample, and from a source that can be opened ahead of its turn.
+///
+/// A solid member is packed against the ones before it, so a sample packed
+/// alone says nothing about it. A forced filter is applied whatever it does to
+/// the size. A rewrite's sources are staged a window at a time, in order, and
+/// opening one ahead to sample it can need staging the members before it
+/// still hold. `len` is asked only when the rest allow sampling.
+pub(crate) fn screens(
+    coding: &MemberCoding,
+    level: Option<u8>,
+    solid: bool,
+    source: Option<&EntrySource>,
+    len: impl FnOnce() -> Result<u64>,
+) -> Result<Option<u64>> {
+    if solid
+        || level == Some(0)
+        || !matches!(
+            coding,
+            MemberCoding::Compressed
+                | MemberCoding::Filtered(FilterPolicy::None | FilterPolicy::Auto)
+        )
+        || source.is_some_and(|source| source.max_preparation_window() != usize::MAX)
+    {
+        return Ok(None);
+    }
+    let len = len()?;
+    Ok(sample_ranges(len).map(|_| len))
+}
 
 /// Where a member of `len` bytes is sampled, or `None` when it is too small to
 /// be worth sampling.

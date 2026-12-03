@@ -377,7 +377,7 @@ fn write_archive_to(
         });
     }
 
-    let coding = level_coding(options, &coding).clone();
+    let coding = coding.at_level(options.compression_level).clone();
 
     let mut head = Vec::new();
     write_main_header(&mut head, options.features, archive_comment)?;
@@ -548,9 +548,7 @@ fn encode_member<'a>(
     // the archive behind its header where that can be patched, and into a
     // spool otherwise. A stored fallback is copied from the source.
     if let (true, Some(source)) = (
-        coding.compresses()
-            && options.compression_level != Some(0)
-            && unpacked_size as u64 > stream_above,
+        coding.compresses() && unpacked_size as u64 > stream_above,
         member.bytes.source(),
     ) {
         let permit = resources
@@ -649,8 +647,6 @@ fn encode_member<'a>(
     // where the encoder gave nothing back, that copy was the whole member.
     let packed = if let Some(encoder) = solid_encoder {
         Some(encoder.encode_member_with_progress(&data, &mut advance)?)
-    } else if options.compression_level == Some(0) {
-        None
     } else {
         Some(encode_rar15_payload_with_progress(
             &data,
@@ -673,11 +669,6 @@ fn encode_member<'a>(
 
 /// Whether to store an independent member without packing it, judged from
 /// samples of it as the later formats judge theirs (#509).
-///
-/// A solid member is packed against the ones before it, so a sample packed
-/// alone says nothing about it. A rewrite's sources are staged a window at a
-/// time, in order, and opening one ahead to sample it can need staging the
-/// members before it still hold.
 fn samples_say_store(
     member: &Member<'_>,
     options: WriterOptions,
@@ -687,14 +678,14 @@ fn samples_say_store(
     work: &WorkTracker<'_>,
 ) -> Result<bool> {
     let len = unpacked_size as u64;
-    if !coding.compresses()
-        || options.features.solid
-        || options.compression_level == Some(0)
-        || crate::incompressible::sample_ranges(len).is_none()
-        || member
-            .bytes
-            .source()
-            .is_some_and(|source| source.max_preparation_window() != usize::MAX)
+    if crate::incompressible::screens(
+        coding,
+        options.compression_level,
+        options.features.solid,
+        member.bytes.source(),
+        || Ok(len),
+    )?
+    .is_none()
     {
         return Ok(false);
     }
@@ -1344,7 +1335,7 @@ fn split_member(
             because: None,
         });
     }
-    let coding = level_coding(options, coding);
+    let coding = coding.at_level(options.compression_level);
     let unpacked_size = member
         .unpacked_size()
         .and_then(|size| validate_member(member.name, size).map(|()| size))
@@ -1682,14 +1673,6 @@ fn write_volume_set(
         start += len;
     }
     Ok(())
-}
-
-/// Level 0 stores, as `--store` does, whether or not the archive is solid.
-fn level_coding(options: WriterOptions, coding: &MemberCoding) -> &MemberCoding {
-    match coding {
-        MemberCoding::Compressed if options.compression_level == Some(0) => &MemberCoding::Stored,
-        coding => coding,
-    }
 }
 
 /// Everything this writer refuses, in one place, before anything is written.

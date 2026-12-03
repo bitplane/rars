@@ -655,7 +655,7 @@ fn write_members_to(
     progress: &WorkTracker<'_>,
     sink: &mut CancellableOutput<'_, '_>,
 ) -> Result<()> {
-    let coding = level_coding(options, coding);
+    let coding = coding.at_level(options.compression_level);
     let stream_above = sink.stream_above;
     // Stored members copied from a source have their CRC patched in.
     let patches = sink.can_seek();
@@ -871,15 +871,6 @@ fn write_members_to(
         output.write_all(&end_block(ENDARC_FLAGS))?;
     }
     Ok(())
-}
-
-/// Level 0 stores every member, so it is written as a stored member is: from
-/// the caller's bytes or its source, never from a copy of them.
-fn level_coding(options: WriterOptions, coding: &MemberCoding) -> &MemberCoding {
-    match coding {
-        MemberCoding::Compressed if options.compression_level == Some(0) => &MemberCoding::Stored,
-        coding => coding,
-    }
 }
 
 /// A member let into a window: its size if it is coded whole, `None` if it
@@ -3623,24 +3614,17 @@ fn samples_judge(
     options: WriterOptions,
     coding: &MemberCoding,
 ) -> Result<bool> {
-    let independent = !options.features.solid
-        && compression_method_for_level(options) != 0x30
-        && matches!(
-            coding,
-            MemberCoding::Compressed
-                | MemberCoding::Filtered(FilterPolicy::None | FilterPolicy::Auto)
-        );
-    if !independent
-        || member.is_directory
-        || member.is_symlink
-        || member
-            .bytes
-            .source()
-            .is_some_and(|source| source.max_preparation_window() != usize::MAX)
-    {
+    if member.is_directory || member.is_symlink {
         return Ok(false);
     }
-    Ok(crate::incompressible::sample_ranges(member.unpacked_size()?).is_some())
+    crate::incompressible::screens(
+        coding,
+        options.compression_level,
+        options.features.solid,
+        member.bytes.source(),
+        || member.unpacked_size(),
+    )
+    .map(|len| len.is_some())
 }
 
 /// Whether to store a member without coding it, judged from samples of it.
@@ -9084,7 +9068,7 @@ mod tests {
             options.compression_level = Some(0);
             let entry = handed_over(&data, None);
             let member = super::Member::from_file(&entry);
-            let coding = super::level_coding(options, &crate::MemberCoding::Compressed);
+            let coding = crate::MemberCoding::Compressed.at_level(options.compression_level);
             assert!(matches!(coding, crate::MemberCoding::Stored), "{target:?}");
             let resources = crate::WriterResources::default();
             let work = super::WorkTracker::new(None, crate::WriteOperation::Compression, u64::MAX);

@@ -135,7 +135,7 @@ pub(super) fn split_members(
     // Level 0 stores every member, so each is written from its own bytes as a
     // stored one is, rather than loaded and handed back as a copy of itself.
     // The set is still a compressed one: its headers are unchanged.
-    let codes = level_coding(options, coding).compresses();
+    let codes = coding.at_level(options.compression_level).compresses();
     let mut total_bytes = 0u64;
     let mut largest_member = 0u64;
     for member in members {
