@@ -83,6 +83,9 @@ impl Archive {
     /// called, with the operation's output and workspace limits. Targets larger
     /// than 64 KiB are refused before decoding. Only Unix-host legacy records
     /// become links; BeOS mode bits retain their ordinary-data interpretation.
+    /// A RAR 5 redirection that also stores data becomes a link without its
+    /// data being read, and fails as damaged unless its checksum is that of
+    /// no data.
     /// Link targets are not path-checked:
     /// the caller chooses its filesystem confinement and overwrite policies.
     ///

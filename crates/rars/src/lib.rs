@@ -719,7 +719,8 @@ impl ArchiveMember {
     ///
     /// Unlike `supported_redirection`, which asks whether a rewrite can keep
     /// the link, this holds when the member's attributes disagree with its
-    /// kind or when it also stores data: extraction makes the link either way.
+    /// kind or when it also stores data, as the record names the target either
+    /// way.
     pub fn readable_redirection(&self) -> Option<&rar50::FileRedirection> {
         match &self.detail {
             ArchiveMemberDetail::Rar50Plus {
