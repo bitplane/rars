@@ -831,11 +831,12 @@ impl Reader29State {
                     if !lz_copy::literal_follows(&self.main.state, &self.bits) {
                         continue;
                     }
+                    let room = output_size - self.current_pos();
                     lz_copy::literal_burst(
                         &self.main.state,
                         &mut self.bits,
                         &mut literals,
-                        output_size - self.current_pos(),
+                        room,
                         &mut self.output,
                     )?;
                 }
