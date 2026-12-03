@@ -4,7 +4,7 @@
 .SH NAME
 rars\-add \- Create an archive, or add to one that exists
 .SH SYNOPSIS
-\fBrars add\fR [\fB\-p\fR|\fB\-\-password\fR] [\fB\-\-threads\fR] [\fB\-\-password\-file\fR] [\fB\-\-progress\fR] [\fB\-\-format\fR] [\fB\-\-store\fR] [\fB\-\-level\fR] [\fB\-\-dict\-size\fR] [\fB\-\-memory\-limit\fR] [\fB\-\-max\-memory\fR] [\fB\-\-temp\-dir\fR] [\fB\-\-solid\fR] [\fB\-\-encrypt\-headers\fR] [\fB\-\-quick\-open\fR] [\fB\-\-blake2sp\fR] [\fB\-\-comment\fR] [\fB\-\-archive\-name\fR] [\fB\-\-file\-comment\fR] [\fB\-\-recovery\-percent\fR] [\fB\-\-volume\-size\fR] [\fB\-\-delta\-filter\fR] [\fB\-\-e8\-filter\fR] [\fB\-\-e8e9\-filter\fR] [\fB\-\-itanium\-filter\fR] [\fB\-\-rgb\-filter\fR] [\fB\-\-audio\-filter\fR] [\fB\-\-arm\-filter\fR] [\fB\-\-auto\-filter\fR] [\fB\-\-no\-filter\fR] [\fB\-\-ppmd\fR] [\fB\-C\fR|\fB\-\-base\-dir\fR] [\fB\-T\fR|\fB\-\-files\-from\fR] [\fB\-\-archive\-prefix\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIARCHIVE\fR> [\fIFILE\fR] 
+\fBrars add\fR [\fB\-p\fR|\fB\-\-password\fR] [\fB\-\-threads\fR] [\fB\-\-password\-file\fR] [\fB\-\-progress\fR] [\fB\-\-format\fR] [\fB\-\-store\fR] [\fB\-\-level\fR] [\fB\-\-dict\-size\fR] [\fB\-\-memory\-limit\fR] [\fB\-\-max\-memory\fR] [\fB\-\-temp\-dir\fR] [\fB\-\-solid\fR] [\fB\-\-encrypt\-headers\fR] [\fB\-\-quick\-open\fR] [\fB\-\-blake2sp\fR] [\fB\-\-comment\fR] [\fB\-\-archive\-name\fR] [\fB\-\-file\-comment\fR] [\fB\-\-recovery\-percent\fR] [\fB\-\-volume\-size\fR] [\fB\-\-delta\-filter\fR] [\fB\-\-e8\-filter\fR] [\fB\-\-e8e9\-filter\fR] [\fB\-\-itanium\-filter\fR] [\fB\-\-rgb\-filter\fR] [\fB\-\-audio\-filter\fR] [\fB\-\-arm\-filter\fR] [\fB\-\-auto\-filter\fR] [\fB\-\-no\-filter\fR] [\fB\-\-ppmd\fR] [\fB\-C\fR|\fB\-\-base\-dir\fR] [\fB\-T\fR|\fB\-\-files\-from\fR] [\fB\-\-archive\-prefix\fR] [\fB\-\-legacy\-name\-encoding\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIARCHIVE\fR> [\fIFILE\fR] 
 .SH DESCRIPTION
 Create an archive, or add to one that exists
 .PP
@@ -155,6 +155,11 @@ Blank lines are skipped and a trailing carriage return is dropped, so lists writ
 .TP
 \fB\-\-archive\-prefix\fR \fI<DIR>\fR
 Store every input under this directory in the archive, like rar \-ap
+.TP
+\fB\-\-legacy\-name\-encoding\fR \fI<ENCODING>\fR
+Code page of the existing archive\*(Aqs legacy names without Unicode (e.g. cp437 or detect)
+
+An added file replaces a member whose name reads the same in it, as rar for Windows does with the system\*(Aqs OEM code page. Left unset, such names are compared as stored bytes, as rar for Linux does.
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)

@@ -341,6 +341,13 @@ pub(crate) struct AddArgs {
     /// Store every input under this directory in the archive, like rar -ap
     #[arg(long = "archive-prefix", value_name = "DIR")]
     pub archive_prefix: Option<std::path::PathBuf>,
+    /// Code page of the existing archive's legacy names without Unicode (e.g. cp437 or detect)
+    ///
+    /// An added file replaces a member whose name reads the same in it, as
+    /// rar for Windows does with the system's OEM code page. Left unset, such
+    /// names are compared as stored bytes, as rar for Linux does.
+    #[arg(long, value_name = "ENCODING")]
+    pub legacy_name_encoding: Option<rars::filename::LegacyNameEncoding>,
     /// Archive to create, or to add to if it exists
     #[arg(value_name = "ARCHIVE")]
     pub archive: std::path::PathBuf,

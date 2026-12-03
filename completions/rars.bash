@@ -66,7 +66,7 @@ _rars() {
             return 0
             ;;
         rars__subcmd__add)
-            opts="-p -C -T -h -V --password --password-file --format --store --level --dict-size --memory-limit --max-memory --temp-dir --solid --encrypt-headers --quick-open --blake2sp --comment --archive-name --file-comment --recovery-percent --volume-size --delta-filter --e8-filter --e8e9-filter --itanium-filter --rgb-filter --audio-filter --arm-filter --auto-filter --no-filter --ppmd --base-dir --files-from --archive-prefix --threads --progress --help --version"
+            opts="-p -C -T -h -V --password --password-file --format --store --level --dict-size --memory-limit --max-memory --temp-dir --solid --encrypt-headers --quick-open --blake2sp --comment --archive-name --file-comment --recovery-percent --volume-size --delta-filter --e8-filter --e8e9-filter --itanium-filter --rgb-filter --audio-filter --arm-filter --auto-filter --no-filter --ppmd --base-dir --files-from --archive-prefix --legacy-name-encoding --threads --progress --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -157,6 +157,10 @@ _rars() {
                     return 0
                     ;;
                 --archive-prefix)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --legacy-name-encoding)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
