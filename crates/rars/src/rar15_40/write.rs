@@ -11120,7 +11120,7 @@ mod directory_rule_tests {
     /// A member with the directory bit set, and a plain file after it.
     fn streaming() -> [StreamingEntry; 2] {
         [
-            StreamingEntry::new(b"d".to_vec(), EntrySource::from_bytes(b"x".to_vec()))
+            StreamingEntry::new(b"d".to_vec(), EntrySource::from_bytes(Vec::new()))
                 .with_host_os(0)
                 .with_file_attr(DIR),
             StreamingEntry::new(b"f".to_vec(), EntrySource::from_bytes(b"x".to_vec())),
@@ -11192,8 +11192,11 @@ mod directory_rule_tests {
     #[test]
     fn a_stored_volume_set_holds_a_file_whatever_its_attributes() {
         let mut sink = CollectedVolumes::new();
+        let entry = StreamingEntry::new(b"d".to_vec(), EntrySource::from_bytes(b"x".to_vec()))
+            .with_host_os(0)
+            .with_file_attr(DIR);
         volumes::write_stored_volumes_to(
-            &streaming()[0],
+            &entry,
             options(),
             4096,
             &mut sink,
