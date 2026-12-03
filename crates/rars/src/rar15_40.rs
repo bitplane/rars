@@ -1590,6 +1590,14 @@ impl Archive {
         })
     }
 
+    /// The end block's next-volume flag, if there is an end block.
+    pub(crate) fn end_has_next_volume(&self) -> Option<bool> {
+        self.blocks.iter().find_map(|block| match block {
+            Block::End(end) => Some(end.has_next_volume()),
+            _ => None,
+        })
+    }
+
     /// Where the file ends early, when it is cut short after its last whole
     /// member, such as inside the recovery record or the end block. A file
     /// that stops at a block boundary isn't counted: RAR 1.5 to 2.x wrote no

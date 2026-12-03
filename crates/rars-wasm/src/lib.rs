@@ -1318,7 +1318,11 @@ impl RarFile {
                     next_volume.take(),
                     |mut later| {
                         let mut volumes = vec![self.archives[0].clone()];
-                        while !ends_volume_set(volumes.last().expect("the first volume is present"))
+                        while volumes
+                            .last()
+                            .expect("the first volume is present")
+                            .has_next_volume()
+                            != Some(false)
                         {
                             let Some(volume) = later.next() else { break };
                             volumes.push(volume?);
@@ -1546,21 +1550,6 @@ impl Iterator for Arriving<'_> {
                 )))
             }
         }
-    }
-}
-
-fn ends_volume_set(archive: &rars_rs::Archive) -> bool {
-    if !archive.is_volume() {
-        return true;
-    }
-    match archive {
-        rars_rs::Archive::Rar15To40(archive) => archive.blocks.iter().any(
-            |block| matches!(block, rars_rs::rar15_40::Block::End(end) if !end.has_next_volume()),
-        ),
-        rars_rs::Archive::Rar50Plus(archive) => archive.blocks.iter().any(
-            |block| matches!(block, rars_rs::rar50::Block::End(end) if !end.has_next_volume()),
-        ),
-        _ => false,
     }
 }
 

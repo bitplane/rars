@@ -42,11 +42,7 @@ impl crate::volume_extract::VolumeFamily for Archive {
     }
 
     fn volume_end(&self) -> VolumeEnd {
-        let next = self.blocks.iter().find_map(|block| match block {
-            Block::End(end) => Some(end.has_next_volume()),
-            _ => None,
-        });
-        VolumeEnd::of(self.main.is_volume(), next)
+        VolumeEnd::of(self.main.is_volume(), self.end_has_next_volume())
     }
 
     fn end_volume(session: &mut DecoderSession<'_>) {

@@ -910,7 +910,7 @@ impl ReadProgress {
             state.see(&member.meta, chosen(index));
         }
         state.volume = first.is_volume().then_some(0);
-        state.total_known = state.listed || alone || volume_end(first) == VolumeEnd::Last;
+        state.total_known = state.listed || alone || first.has_next_volume() == Some(false);
         self.report(state, false);
     }
 
@@ -936,7 +936,7 @@ impl ReadProgress {
             state.see(&member.meta, chosen(index));
         }
         state.volume = state.volume.map(|volume| volume + 1);
-        state.total_known = state.listed || volume_end(volume) == VolumeEnd::Last;
+        state.total_known = state.listed || volume.has_next_volume() == Some(false);
         self.report(state, false);
     }
 
@@ -4752,14 +4752,6 @@ fn starts_set(archive: &rars_rs::Archive) -> bool {
     archive.is_first_volume() != Some(false)
 }
 
-#[derive(PartialEq)]
-enum VolumeEnd {
-    Last,
-    More,
-    /// No end record says; the set ends where its volumes run out.
-    Unknown,
-}
-
 /// Volumes marked with no end run until the caller's run out, so only a marked set can report one missing.
 /// A `partial` set, salvaged, may end early.
 fn volumes_to_last<'a>(
@@ -4767,52 +4759,28 @@ fn volumes_to_last<'a>(
     volumes: &'a mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
     partial: bool,
 ) -> impl Iterator<Item = rars_rs::Result<rars_rs::Archive>> + 'a {
-    let mut end = volume_end(first);
+    let mut next = first.has_next_volume();
     let mut order = rars_rs::volume_order::VolumeOrder::after(first);
     let mut index = 0;
     std::iter::from_fn(move || {
-        if end == VolumeEnd::Last {
+        if next == Some(false) {
             return None;
         }
         index += 1;
         let volume = match volumes.next() {
             Some(volume) => volume,
-            None if end == VolumeEnd::More && !partial => Err(rars_rs::Error::MissingVolume),
+            None if next == Some(true) && !partial => Err(rars_rs::Error::MissingVolume),
             None => return None,
         };
         let volume = volume.and_then(|volume| order.next(&volume).map(|()| volume));
-        end = volume.as_ref().map_or(VolumeEnd::Last, volume_end);
+        next = volume
+            .as_ref()
+            .map_or(Some(false), rars_rs::Archive::has_next_volume);
         Some(volume.map_err(|error| rars_rs::Error::InVolume {
             index,
             source: Box::new(error),
         }))
     })
-}
-
-fn volume_end(archive: &rars_rs::Archive) -> VolumeEnd {
-    if !archive.is_volume() {
-        return VolumeEnd::Last;
-    }
-    let next = match archive {
-        rars_rs::Archive::Rar15To40(archive) => {
-            archive.blocks.iter().find_map(|block| match block {
-                rars_rs::rar15_40::Block::End(end) => Some(end.has_next_volume()),
-                _ => None,
-            })
-        }
-        rars_rs::Archive::Rar50Plus(archive) => {
-            archive.blocks.iter().find_map(|block| match block {
-                rars_rs::rar50::Block::End(end) => Some(end.has_next_volume()),
-                _ => None,
-            })
-        }
-        _ => None,
-    };
-    match next {
-        Some(true) => VolumeEnd::More,
-        Some(false) => VolumeEnd::Last,
-        None => VolumeEnd::Unknown,
-    }
 }
 
 /// Reads only headers, so a listing never waits on or decrypts member data.
