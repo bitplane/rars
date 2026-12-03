@@ -291,9 +291,9 @@ pub struct Builder {
     // entries are large.
     #[allow(clippy::vec_box)]
     entries: Vec<Box<BuilderEntry>>,
-    /// Each entry's ID, in queue order, so finding one reads this rather
-    /// than every entry.
-    ids: Vec<usize>,
+    /// Each entry's ID and its place in the queue, sorted by ID, so finding
+    /// one reads this rather than every entry.
+    positions: Vec<(usize, usize)>,
     next_entry_id: usize,
     allow_duplicate_names: bool,
 }
@@ -323,7 +323,7 @@ impl Builder {
             archive_name: None,
             volume_size: None,
             entries: Vec::new(),
-            ids: Vec::new(),
+            positions: Vec::new(),
             next_entry_id: 0,
             allow_duplicate_names: false,
         }
@@ -1200,13 +1200,20 @@ impl Builder {
     }
 
     fn index_by_id(&self, id: usize) -> Result<usize> {
-        // IDs are handed out in queue order, so they stay sorted until a
-        // member is moved. A hit is right even when it isn't sorted;
-        // only a miss needs the scan.
-        self.ids
-            .binary_search(&id)
-            .or_else(|_| self.ids.iter().position(|&each| each == id).ok_or(()))
+        self.positions
+            .binary_search_by_key(&id, |&(id, _)| id)
+            .map(|at| self.positions[at].1)
             .map_err(|_| Error::EntryNotFound)
+    }
+
+    /// Records where the entries in `span` now are.
+    fn reposition(&mut self, span: std::ops::Range<usize>) {
+        for index in span {
+            let id = self.entries[index].id;
+            if let Ok(at) = self.positions.binary_search_by_key(&id, |&(id, _)| id) {
+                self.positions[at].1 = index;
+            }
+        }
     }
 
     /// Drop the uniquely named member. Ambiguous names are rejected.
@@ -1239,7 +1246,12 @@ impl Builder {
             }
         }
         self.entries.remove(index);
-        self.ids.remove(index);
+        self.positions.retain_mut(|(each, at)| {
+            if *at > index {
+                *at -= 1;
+            }
+            *each != id
+        });
         Ok(())
     }
 
@@ -1269,14 +1281,13 @@ impl Builder {
             }
         }
         rotate(&mut self.entries[span.clone()], forward);
-        rotate(&mut self.ids[span.clone()], forward);
         if !targets.is_empty() && self.redirection_targets() != targets {
-            rotate(&mut self.entries[span.clone()], !forward);
-            rotate(&mut self.ids[span], !forward);
+            rotate(&mut self.entries[span], !forward);
             return Err(Error::InvalidArgument(
                 "moving this member would retarget a hard link or file copy",
             ));
         }
+        self.reposition(span);
         Ok(())
     }
 
@@ -1300,13 +1311,7 @@ impl Builder {
             Drop,
             Place(usize),
         }
-        let index: std::collections::HashMap<usize, usize> = self
-            .ids
-            .iter()
-            .enumerate()
-            .map(|(index, &id)| (id, index))
-            .collect();
-        let find = |id: usize| index.get(&id).copied().ok_or(Error::EntryNotFound);
+        let find = |id: usize| self.index_by_id(id);
         let mut named = std::collections::HashSet::new();
         let mut slots = vec![Slot::Keep; self.entries.len()];
         for (replacement, replaced) in replacements {
@@ -1345,7 +1350,7 @@ impl Builder {
             }
             let before: Vec<_> = Self::redirection_targets_of(self.entries.iter().map(Box::as_ref))
                 .into_iter()
-                .filter(|(link, _)| placed[index[link]])
+                .filter(|&(link, _)| self.index_by_id(link).is_ok_and(|at| placed[at]))
                 .collect();
             let after =
                 Self::redirection_targets_of(order.iter().map(|&at| self.entries[at].as_ref()));
@@ -1363,7 +1368,13 @@ impl Builder {
             .iter()
             .map(|&at| entries[at].take().expect("each member is placed once"))
             .collect();
-        self.ids = self.entries.iter().map(|entry| entry.id).collect();
+        self.positions = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(at, entry)| (entry.id, at))
+            .collect();
+        self.positions.sort_unstable();
         Ok(())
     }
 
@@ -1468,7 +1479,7 @@ impl Builder {
             .ok_or(Error::InvalidArgument("member ID overflow"))?;
         entry.id = self.next_entry_id;
         self.next_entry_id = next;
-        self.ids.push(entry.id);
+        self.positions.push((entry.id, self.entries.len()));
         self.entries.push(Box::new(entry));
         Ok(())
     }
