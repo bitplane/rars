@@ -1282,7 +1282,7 @@ impl member_batches::Sequential for Archive {
             .redirection
             .as_ref()
             .filter(|_| redirects(links.mode(), file))?;
-        Some(if selected {
+        Some(if selected && links.mode() != LinkMode::Emit {
             Err(file.entry_error(
                 "selecting",
                 Error::UnsupportedFeature {

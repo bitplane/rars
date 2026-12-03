@@ -989,7 +989,6 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
 ) -> Result<crate::ExtractionOutcome> {
     use crate::extraction_control::select;
     use crate::ExtractionDecision;
-    debug_assert!(links.mode() != LinkMode::Emit || selector.is_none());
     options.check_cancelled()?;
     let mut budget = crate::output_limit::OutputBudget::new(options);
     let fresh =

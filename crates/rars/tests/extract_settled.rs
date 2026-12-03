@@ -925,3 +925,47 @@ fn a_selected_legacy_link_is_made_when_the_next_member_fails_before_it_opens() {
         );
     }
 }
+
+#[test]
+fn a_link_left_out_of_a_solid_selection_is_not_made() {
+    let text = b"solid history carries over ".repeat(40);
+    for version in [
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let mut builder = Builder::new(version).solid(true);
+        builder
+            .add_bytes(b"a".to_vec(), text.clone(), None, None)
+            .unwrap();
+        builder
+            .add_unix_symlink(b"link".to_vec(), b"a".to_vec(), false, None, None)
+            .unwrap();
+        builder
+            .add_bytes(b"c".to_vec(), text.clone(), None, None)
+            .unwrap();
+        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        assert!(archive.is_solid(), "{version:?}");
+
+        for (chosen, events) in [
+            (&[2][..], &["open c", "settle c Verified"][..]),
+            (&[1, 2], &["link link a", "open c", "settle c Verified"]),
+        ] {
+            let select = only(chosen);
+            for threads in threads() {
+                let run = run_with(
+                    SettledSource::Archive(&archive),
+                    ArchiveReadOptions::new().with_threads(threads),
+                    Case {
+                        select: Some(&select),
+                        ..Case::default()
+                    },
+                );
+                let case = format!("{version:?} {chosen:?} threads={threads}");
+                assert_eq!(run.result, Ok(()), "{case}");
+                assert_eq!(run.events, events, "{case}");
+                assert_eq!(run.kept, [("c".to_string(), text.clone())], "{case}");
+            }
+        }
+    }
+}

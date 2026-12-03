@@ -270,7 +270,6 @@ where
     let state = std::sync::Mutex::new(Settling {
         settled,
         opened: None,
-        legacy_link: None,
     });
     let caller = options.member_errors;
     let salvage = options.salvage;
@@ -375,11 +374,6 @@ struct Settling<S> {
     settled: S,
     /// The member opened last, until it settles.
     opened: Option<crate::ExtractedEntryMeta>,
-    /// A selected legacy symbolic link's target, made into a link once it verifies.
-    legacy_link: Option<(
-        crate::ExtractedEntryMeta,
-        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    )>,
 }
 
 impl<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>> Settling<S> {
@@ -392,13 +386,6 @@ impl<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>> Settling<S> {
 
     /// Whether the member named failed after opening; a different one still open has verified.
     fn opened_failed(&mut self, name: &[u8]) -> Result<bool> {
-        if self
-            .legacy_link
-            .as_ref()
-            .is_some_and(|(meta, _)| meta.name == name)
-        {
-            self.legacy_link = None;
-        }
         match &self.opened {
             Some(opened) if opened.name == name => Ok(true),
             Some(_) => self.settle(Settled::Verified).map(|()| false),
@@ -437,7 +424,7 @@ impl Chosen {
     }
 }
 
-/// [`crate::Archive::extract_with_control`] skips what's left out and asks once the previous member verified.
+/// Extracts what `select` chooses, skipping the rest; a member settles once the next is asked about.
 fn extract_selected<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>>(
     archive: &crate::Archive,
     read: crate::ArchiveReadOptions<'_>,
@@ -454,25 +441,11 @@ fn extract_selected<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>>
     let Some(last) = chosen.iter().rposition(|&chosen| chosen) else {
         return Ok(());
     };
+    let _cap = crate::parallel::ThreadCap::set(read.threads);
     let solid = archive.is_solid();
-    let link_verified =
-        |link: &mut dyn FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>| {
-            let Some((meta, target)) = lock(state).legacy_link.take() else {
-                return Ok(());
-            };
-            let target = std::mem::take(&mut *lock(&target));
-            check_legacy_symlink_target(&meta.name, target.len() as u64, Some(&target))?;
-            link(
-                &meta,
-                ExtractedLink::Symlink {
-                    target: &target,
-                    directory: false,
-                },
-            )
-        };
+    let emitting = std::cell::Cell::new(false);
     let mut index = 0;
-    let result = archive.extract_with_control(read, |member| {
-        link_verified(&mut *link)?;
+    let mut selector = |member: &crate::ArchiveMember| {
         lock(state).settle(Settled::Verified)?;
         let current = index;
         index += 1;
@@ -480,55 +453,32 @@ fn extract_selected<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>>
             return Ok(crate::ExtractionDecision::Stop);
         }
         let meta = &member.meta;
-        if meta.is_redirection {
-            if let (
-                true,
-                crate::ArchiveMemberDetail::Rar50Plus {
-                    redirection: Some(redirection),
-                    ..
-                },
-            ) = (chosen[current], &member.detail)
-            {
-                link(&member_meta(member), ExtractedLink::rar50(redirection)?)?;
-            }
-            return Ok(crate::ExtractionDecision::Skip);
-        }
+        emitting.set(chosen[current]);
         if !chosen[current] {
-            return Ok(if solid && !meta.is_directory {
+            return Ok(if solid && !meta.is_directory && !meta.is_redirection {
                 crate::ExtractionDecision::Extract(Box::new(std::io::sink()))
             } else {
                 crate::ExtractionDecision::Skip
             });
         }
-        if is_legacy_symlink_member(meta) {
-            check_legacy_symlink_target(&meta.name, meta.unpacked_size, None)?;
-            let target = std::sync::Arc::default();
-            lock(state).legacy_link = Some((member_meta(member), std::sync::Arc::clone(&target)));
-            return Ok(crate::ExtractionDecision::Extract(Box::new(LinkTarget(
-                target,
-            ))));
+        if meta.is_redirection || is_legacy_symlink_member(meta) {
+            // The family makes it through `link` and never writes here.
+            return Ok(crate::ExtractionDecision::Extract(
+                Box::new(std::io::sink()),
+            ));
         }
         open(&member_meta(member)).map(crate::ExtractionDecision::Extract)
-    });
-    result?;
-    link_verified(link)
-}
-
-/// Collects a legacy symlink member's data, which is its target.
-struct LinkTarget(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for LinkTarget {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .expect("link target lock poisoned")
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    };
+    archive
+        .drivers()
+        .sequential(
+            read,
+            &mut |_| unreachable!("the selector supplies every writer"),
+            crate::extraction_links::Links::EmitChosen(link, &emitting),
+            Some(&mut selector),
+            None,
+        )
+        .map(|_| ())
 }
 
 fn member_meta(member: &crate::ArchiveMember) -> crate::ExtractedEntryMeta {
@@ -546,19 +496,6 @@ fn member_meta(member: &crate::ArchiveMember) -> crate::ExtractedEntryMeta {
 
 fn lock<T>(state: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     state.lock().expect("settling lock poisoned")
-}
-
-pub fn check_legacy_symlink_target(name: &[u8], size: u64, target: Option<&[u8]>) -> Result<()> {
-    if size > crate::extraction_links::LEGACY_TARGET_LIMIT {
-        return Err(
-            Error::InvalidHeader("legacy symbolic link target exceeds 64 KiB")
-                .at_entry(name.to_vec(), "reading link target"),
-        );
-    }
-    match target {
-        Some(target) => crate::extraction_links::validate_legacy_target(target, name),
-        None => Ok(()),
-    }
 }
 
 /// What the containment check needs to know about the output directory: which
@@ -1038,19 +975,6 @@ mod tests {
         assert_eq!(check(&root, "../sym", b"x"), None);
         assert_eq!(check(&root, "a/../sym", b"x"), None);
         assert_eq!(check(&root, "/abs/sym", b"x"), None);
-    }
-
-    #[test]
-    fn legacy_symlink_targets_are_capped_at_64_kib() {
-        let limit = crate::extraction_links::LEGACY_TARGET_LIMIT;
-        assert!(check_legacy_symlink_target(b"link", limit, None).is_ok());
-        let error = check_legacy_symlink_target(b"link", limit + 1, None).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("legacy symbolic link target exceeds 64 KiB"),
-            "{error}"
-        );
     }
 
     #[test]
