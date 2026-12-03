@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { toCommonJs } from "./npm-cjs.mjs";
 
 const sources = new URL("../npm-src/", import.meta.url);
 // The built engine, whose volume naming the stub below forwards to.
@@ -16,15 +17,12 @@ async function stageNodeAdapter(directory, worker) {
   const node = path.join(directory, "node");
   await mkdir(path.join(node, "wasm"), { recursive: true });
   await writeFile(path.join(directory, "package.json"), '{ "type": "module" }\n');
-  for (const [file, name] of [["api", "createApi"], ["client", "createClient"], ["worker-engine", "startWorker"]]) {
-    const source = await readFile(new URL(`${file}.js`, sources), "utf8");
-    await writeFile(path.join(node, `${file}.js`), source);
-    // Match scripts/build-npm.sh's conversion of the handwritten ESM exports.
-    await writeFile(path.join(node, `${file}.cjs`),
-      `${source.replace(`export function ${name}`, `function ${name}`)}\nmodule.exports = { ${name} };\n`);
-  }
-  for (const [source, target] of [["node-index.js", "index.js"], ["node-index.cjs", "index.cjs"]]) {
-    await writeFile(path.join(node, target), await readFile(new URL(source, sources)));
+  // The CommonJS twins come from scripts/build-npm.sh's converter.
+  for (const [source, target] of [["api", "api"], ["client", "client"], ["worker-engine", "worker-engine"],
+    ["node-index", "index"]]) {
+    const module = await readFile(new URL(`${source}.js`, sources), "utf8");
+    await writeFile(path.join(node, `${target}.js`), module);
+    await writeFile(path.join(node, `${target}.cjs`), toCommonJs(module));
   }
   await writeFile(path.join(node, "worker.cjs"), worker ?? await readFile(new URL("node-worker.cjs", sources)));
   await writeFile(path.join(node, "wasm", "package.json"), '{ "type": "commonjs" }\n');
@@ -56,6 +54,47 @@ try {
     assert.equal(child.stdout.trim(), "both queued operations completed", commonjs ? "CommonJS lifetime" : "ESM lifetime");
   }
   console.log("npm real Node queued-worker lifetime checks passed (ESM and CommonJS)");
+
+  // A member report comes while the operation still runs, so it must not let the
+  // process exit; and later volumes reach the engine through the feed.
+  const reports = path.join(temporary, "reports");
+  await stageNodeAdapter(reports, `
+    const { parentPort, receiveMessageOnPort } = require("node:worker_threads");
+    parentPort.on("message", ({ id, operation, payload }) => {
+      if (operation === "open") {
+        parentPort.postMessage({ id, result: { entries: [], family: "rar50" } });
+      } else if (payload.volumeFeed === undefined) {
+        parentPort.postMessage({ id, memberError: { code: "CRC_MISMATCH", message: "member failed" } });
+        setTimeout(() => parentPort.postMessage({ id, result: null }), 100);
+      } else {
+        const { port, flag } = payload.volumeFeed;
+        port.postMessage({});
+        Atomics.wait(flag, 0, 0);
+        const volume = receiveMessageOnPort(port).message.bytes;
+        parentPort.postMessage(volume?.[0] === 7
+          ? { id, result: null }
+          : { id, error: { code: "CORRUPT_DATA", message: "the feed did not bring the volume" } });
+      }
+    });
+  `);
+  for (const commonjs of [false, true]) {
+    const runner = path.join(reports, commonjs ? "run.cjs" : "run.mjs");
+    await writeFile(runner, `
+      ${commonjs ? 'const { RarArchive } = require("./node/index.cjs");' : 'import { RarArchive } from "./node/index.js";'}
+      (async () => {
+        const archive = await RarArchive.open(Uint8Array.of(0));
+        const seen = [];
+        await archive.test({ onMemberError: (error) => seen.push(error.message) });
+        await archive.test({ volumes: [Uint8Array.of(7)] });
+        console.log(seen.join(","));
+      })().catch((error) => { console.error(error); process.exitCode = 1; });
+    `);
+    const child = spawnSync(process.execPath, [runner], { encoding: "utf8", timeout: 10_000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stdout.trim(), "member failed", commonjs ? "CommonJS reports" : "ESM reports");
+  }
+  console.log("npm real Node member reports and volume feeds checked (ESM and CommonJS)");
 
   const node = await stageNodeAdapter(path.join(temporary, "volumes"));
   // The stub supplies one distinct byte per volume. Only the codec is replaced:
