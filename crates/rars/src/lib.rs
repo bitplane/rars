@@ -2227,6 +2227,21 @@ pub(crate) fn extract_volumes_impl(
     )
 }
 
+/// The set's first volume, once the set is known not to be empty, mixed or out of order.
+pub(crate) fn check_volume_set(archives: &[Archive]) -> Result<&Archive> {
+    let Some(first) = archives.first() else {
+        return Err(Error::InvalidHeader("volume set is empty"));
+    };
+    volume_order::check_set(archives)?;
+    if archives
+        .iter()
+        .any(|archive| archive.family() != first.family())
+    {
+        return Err(Error::InvalidHeader("mixed archive families in volume set"));
+    }
+    Ok(first)
+}
+
 /// [`extract_volumes_impl`] with a selector, and `input` saying how the volumes are fed.
 pub(crate) fn extract_volume_set(
     archives: &[Archive],
@@ -2238,16 +2253,7 @@ pub(crate) fn extract_volume_set(
 ) -> Result<()> {
     let _cap = crate::parallel::ThreadCap::set(options.threads);
     options.check_cancelled()?;
-    let Some(first) = archives.first() else {
-        return Err(Error::InvalidHeader("volume set is empty"));
-    };
-    volume_order::check_set(archives)?;
-    if archives
-        .iter()
-        .any(|archive| archive.family() != first.family())
-    {
-        return Err(Error::InvalidHeader("mixed archive families in volume set"));
-    }
+    let first = check_volume_set(archives)?;
     first.drivers().volumes(
         &mut archives[1..].iter().cloned().map(Ok),
         options,
