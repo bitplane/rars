@@ -233,14 +233,7 @@ pub(super) fn split_members_above(
     } else {
         WriteOperation::Emission
     };
-    let total_work = total_bytes;
-    progress.report(WriteProgressEvent::OperationStarted {
-        operation,
-        total_bytes: Some(total_work),
-        total_entries: Some(members.len()),
-        pass: 1,
-    });
-    let work = WorkTracker::new(Some(progress), operation, total_work);
+    let work = WorkTracker::operation(Some(progress), operation, total_bytes, members.len());
     let mut solid_encoder = if solid && codes {
         Some(SolidEncoder::for_chain(
             members,
@@ -439,15 +432,7 @@ pub(super) fn split_members_above(
             .write_member(volume_member, reserve)?;
     }
     packer.expect("a set with data has a member").finish()?;
-    if !work.finish() {
-        return Err(Error::Cancelled);
-    }
-    progress.report(WriteProgressEvent::OperationFinished {
-        operation,
-        total_bytes: Some(total_work),
-        total_entries: Some(members.len()),
-        pass: 1,
-    });
+    work.finish_operation()?;
     crate::write_progress::check_cancelled(Some(progress))
 }
 

@@ -662,11 +662,11 @@ fn write_archive_to(
         };
         options.dictionary_size = Some(fitted_dictionary_size(options.target, reach));
     }
-    report_compression_operation(reporting, true, total_bytes, members.len());
-    let work = WorkTracker::new(
+    let work = WorkTracker::operation(
         Some(ProgressReporter(reporting)),
         WriteOperation::Compression,
         total_bytes,
+        members.len(),
     );
 
     let header_key = header_password.map(HeaderKey::derive).transpose()?;
@@ -682,10 +682,7 @@ fn write_archive_to(
         output,
     );
     result?;
-    if !work.finish() {
-        return Err(Error::Cancelled);
-    }
-    report_compression_operation(reporting, false, total_bytes, members.len());
+    work.finish_operation()?;
     work.check()
 }
 
@@ -4148,29 +4145,6 @@ pub fn write_compressed_volumes_to(
         &WriterResources::default(),
         progress,
     )
-}
-
-fn report_compression_operation(
-    progress: &dyn WriteProgress,
-    started: bool,
-    total_bytes: u64,
-    total_entries: usize,
-) {
-    if started {
-        progress.report(WriteProgressEvent::OperationStarted {
-            operation: WriteOperation::Compression,
-            total_bytes: Some(total_bytes),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    } else {
-        progress.report(WriteProgressEvent::OperationFinished {
-            operation: WriteOperation::Compression,
-            total_bytes: Some(total_bytes),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    }
 }
 
 /// Everything this writer refuses, in one place, before anything is written.
