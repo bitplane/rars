@@ -33,9 +33,10 @@ use super::headers::{
 };
 use super::headers::{prepared_header_image_at_least, reserved_header_image};
 use super::layout::{recovery_covers, resolve_layout, settle_layout, LayoutInputs};
-use super::{encrypt_reader_to, ArchiveEntry};
+use super::{encrypt_reader_to, ArchiveEntry, CopiedPayload};
 use crate::crypto::rar50::Rar50Keys;
 use crate::detect::RAR50_SIGNATURE;
+use crate::rar50::framing::HeaderScratch;
 use crate::rar50::{
     FHEXTRA_SUBDATA, HEAD_END, HEAD_FILE, HEAD_SERVICE, HFL_DATA, HFL_EXTRA, MHFL_RECOVERY,
     MHFL_SOLID,
@@ -101,6 +102,8 @@ enum Payload<'a> {
     /// Copied straight from the source, which is re-read at write time.
     Stored(PreparedSource),
     Packed(Spool),
+    /// Packed data copied from another archive as it is, encrypted or not.
+    Copied(CopiedPayload),
     /// Encrypted on the way out, so the ciphertext is never stored anywhere.
     Encrypted {
         plain: Box<PlainPayload<'a>>,
@@ -519,8 +522,10 @@ pub(super) fn write_archive<'a>(
     let straight_above = sink.stream_above.filter(|_| in_order && sink.can_seek());
     let straight = |_: usize, size: u64| straight_above.is_some_and(|above| size > above);
     let mut in_place: Option<InPlace> = None;
-    compress::compress_members_in_order(
+    let copied: Vec<bool> = entries.iter().map(|entry| entry.copied.is_some()).collect();
+    compress::compress_members_around_copies(
         &sources,
+        &copied,
         &plan.compress,
         resources,
         &MemberProgress {
@@ -547,6 +552,11 @@ pub(super) fn write_archive<'a>(
                     input_size,
                     solid_continuation,
                 } => opening = Some((input_size, solid_continuation)),
+                Handed::Copied => {
+                    let block = prepare_copied_member(entry, header_keys.as_ref(), resources)
+                        .map_err(|error| member_error(error, &entry.name, "preparing"))?;
+                    blocks.push(block);
+                }
                 Handed::Member(member) => {
                     let block = prepare_member(
                         entry,
@@ -1486,6 +1496,69 @@ fn prepare_member<'a>(
     })
 }
 
+/// A member whose packed data is copied from another archive, behind a header
+/// written again from the entry's metadata and the source header's coding,
+/// checksums and encryption record.
+fn prepare_copied_member(
+    entry: &ArchiveEntry,
+    header_keys: Option<&HeaderEncryptionKeys>,
+    resources: &WriterResources,
+) -> Result<PreparedBlock<'static>> {
+    let copied = entry
+        .copied
+        .as_ref()
+        .expect("only copied members are handed on as copied");
+    let mut extra = Bytes::new(resources);
+    if let Some(encryption) = &copied.encryption {
+        let mut record = HeaderScratch::<65>::new();
+        record.vint(encryption.version);
+        record.vint(encryption.flags);
+        record.extend_from_slice(&[encryption.kdf_count]);
+        record.extend_from_slice(&encryption.salt);
+        record.extend_from_slice(&encryption.iv);
+        if let Some(check_value) = &encryption.check_value {
+            record.extend_from_slice(check_value);
+        }
+        write_extra_record(&mut extra, super::super::FHEXTRA_CRYPT, record.as_slice())?;
+    }
+    if let Some(hash) = copied.hash {
+        write_hash_record_with_value(&mut extra, hash)?;
+    }
+    super::headers::write_mtime_record(&mut extra, entry.mtime, entry.mtime_nanoseconds)?;
+    if let Some(times) = entry.file_times {
+        write_extra_record(&mut extra, super::super::FHEXTRA_HTIME, &times.encode()?)?;
+    }
+    let specific = super::headers::file_specific_with_crc(
+        &entry.name,
+        copied.unpacked_size,
+        copied.data_crc32,
+        entry.attributes,
+        entry.mtime.filter(|_| entry.mtime_nanoseconds.is_none()),
+        copied.compression_info,
+        entry.host_os,
+        false,
+        resources,
+    )?;
+    let header = prepared_header_image(
+        HEAD_FILE,
+        member_header_flags(&extra),
+        Some(copied.len()),
+        &specific,
+        &extra,
+        header_keys,
+        resources,
+    )?;
+    Ok(PreparedBlock {
+        header,
+        payload: Payload::Copied(copied.clone()),
+        payload_len: copied.len(),
+        quick_open_cached: true,
+        entry_index: None,
+        patch: None,
+        quick_open_record: None,
+    })
+}
+
 /// A plain member with a CRC32 and its time in the base header has no extra
 /// records, and then no extra area either.
 fn member_header_flags(extra: &[u8]) -> u64 {
@@ -1916,6 +1989,16 @@ fn write_payload(
         }
         Payload::Packed(mut packed) => {
             packed.copy_to(output, resources)?;
+            Ok(None)
+        }
+        Payload::Copied(copied) => {
+            let mut reader = copied.source.owned_range_reader(copied.range.clone())?;
+            let len = copied.len();
+            if crate::write_stream::copy_in_blocks(&mut reader, len, output, resources)? != len {
+                return Err(Error::SourceChanged(
+                    "copied member's source archive ended early",
+                ));
+            }
             Ok(None)
         }
         Payload::Encrypted { plain, keys, iv } => {
@@ -2966,6 +3049,7 @@ pub(super) fn write_volumes<'a>(
             let writing = |error| member_error(error, &entry.name, "writing volume member");
             let member = match handed {
                 Handed::Member(member) => member,
+                Handed::Copied => unreachable!("volume output refuses copied members"),
                 Handed::Opening {
                     input_size,
                     solid_continuation,

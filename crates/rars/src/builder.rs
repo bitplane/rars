@@ -97,6 +97,9 @@ struct BuilderEntry {
     redirection: Option<rar50::FileRedirection>,
     redirection_size: Option<u64>,
     attributes: EntryAttributes,
+    /// Packed data carried over from the archive being rewritten, which the
+    /// writer copies instead of reading `source`.
+    copied: Option<crate::rar50::write::CopiedPayload>,
 }
 
 /// A member's times in the forms the writers take, encoded once when they're
@@ -491,6 +494,7 @@ impl Builder {
                 EntryAttributes::Dos(u64::from(DOS_ARCHIVE_ATTR)),
                 EntryAttributes::Unix,
             ),
+            copied: None,
         })
     }
 
@@ -521,6 +525,7 @@ impl Builder {
                 EntryAttributes::Dos(u64::from(DOS_ARCHIVE_ATTR)),
                 EntryAttributes::Unix,
             ),
+            copied: None,
         })
     }
 
@@ -546,6 +551,7 @@ impl Builder {
         }
         entry.data = Arc::default();
         entry.source = Some(source);
+        entry.copied = None;
         Ok(())
     }
 
@@ -589,6 +595,7 @@ impl Builder {
             attributes: mode.map_or(EntryAttributes::Dos(0x10), |mode| {
                 EntryAttributes::Unix((mode & 0o7777) | 0o040000)
             }),
+            copied: None,
         })
     }
 
@@ -650,6 +657,7 @@ impl Builder {
             redirection: Some(link),
             redirection_size: None,
             attributes: EntryAttributes::Unix(0o120000 | (mode.unwrap_or(0o777) & 0o7777)),
+            copied: None,
         })
     }
 
@@ -686,6 +694,7 @@ impl Builder {
             } else {
                 EntryAttributes::Dos(meta.file_attr)
             },
+            copied: None,
         })
     }
 
@@ -754,10 +763,40 @@ impl Builder {
             ));
         }
         let entry = &mut self.entries[index];
+        // Copied packed data stays encrypted as it was, so a member that is
+        // to be encrypted otherwise needs a source to code again.
+        if entry
+            .encryption
+            .as_ref()
+            .is_none_or(|encryption| encryption.data_password != data_password)
+        {
+            entry.copied = None;
+        }
         entry.encryption = Some(EntryEncryption {
             data_password,
             comment_password,
         });
+        Ok(())
+    }
+
+    /// Marks a queued file to carry its packed data over from the archive
+    /// being rewritten instead of reading its source.
+    pub(crate) fn set_copied_by_id(
+        &mut self,
+        id: usize,
+        copied: crate::rar50::write::CopiedPayload,
+    ) -> Result<()> {
+        let index = self.index_by_id(id)?;
+        let entry = &mut self.entries[index];
+        if self.format.family() != ArchiveFamily::Rar50Plus
+            || entry.is_directory
+            || entry.redirection.is_some()
+        {
+            return Err(Error::InvalidArgument(
+                "only RAR 5 and RAR 7 files can carry copied packed data",
+            ));
+        }
+        entry.copied = Some(copied);
         Ok(())
     }
 
@@ -1864,9 +1903,14 @@ impl Builder {
         }
         let mut entries = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
-            let source = match &entry.source {
-                Some(source) => source.clone(),
-                None => EntrySource::share_with_writer(&entry.data, resources)?,
+            let source = match (&entry.copied, &entry.source) {
+                (Some(copied), _) => EntrySource::from_opener(copied.len(), || {
+                    Err(Error::InvalidArgument(
+                        "a copied member's packed data is not read as a source",
+                    ))
+                }),
+                (None, Some(source)) => source.clone(),
+                (None, None) => EntrySource::share_with_writer(&entry.data, resources)?,
             };
             let built = rar50::ArchiveEntry::new(entry.name.clone(), source)
                 .with_directory(entry.is_directory)
@@ -1902,10 +1946,12 @@ impl Builder {
                 }
                 None => built,
             };
-            entries.push(match data_password {
+            let mut built = match data_password {
                 Some(password) => built.with_password(password.to_vec()),
                 None => built,
-            });
+            };
+            built.copied = entry.copied.clone();
+            entries.push(built);
         }
         Ok(ConvertedEntries {
             entries,
