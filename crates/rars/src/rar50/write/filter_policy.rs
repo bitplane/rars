@@ -9,6 +9,7 @@ use crate::codec::rar50::{
 use crate::codec::workspace::Allowance;
 use crate::codec::workspace::Buffer;
 use crate::filter_search::{encode_pass, EncodeProgress, OwnedSearch};
+use crate::CompressionTuning;
 
 fn borrow_progress<'a>(
     progress: &'a mut Option<&mut dyn FnMut(EncodeProgress) -> bool>,
@@ -272,9 +273,43 @@ fn parse_effort_for_level(level: u8) -> (usize, usize) {
 /// search depth.
 pub(super) fn encode_option_candidates_for_level(
     level: Option<u8>,
+    tuning: CompressionTuning,
     dictionary_size: u64,
 ) -> Result<[EncodeOptions; 1]> {
-    Ok([encode_options_for_level(level, dictionary_size)?])
+    Ok([tuned_encode_options(level, tuning, dictionary_size)?])
+}
+
+/// The encoder settings for a level in either tuning.
+pub(super) fn tuned_encode_options(
+    level: Option<u8>,
+    tuning: CompressionTuning,
+    dictionary_size: u64,
+) -> Result<EncodeOptions> {
+    let rars = encode_options_for_level(level, dictionary_size)?;
+    let Some((candidates, nice, passes)) = rar_like_effort(resolved_level(level), tuning) else {
+        return Ok(rars);
+    };
+    let mut options = rars.with_nice_match_length(nice).with_parse_passes(passes);
+    options.max_match_candidates = candidates;
+    Ok(options)
+}
+
+/// The search depth, nice length and passes of the optimal parse at levels 3
+/// to 5 when tuned like rar, or `None` where the level is rars's own.
+///
+/// Measured on 68 MiB of text, random bytes, x86 code and small files against
+/// RAR 7.23, where each lands within 0.9% of rar's size at that level: 4
+/// candidates and two passes for `-m3`, 8 and two for `-m4`, 8 and three with
+/// a nice length of 128 for `-m5`. With at most 8 candidates these levels also
+/// judge filters by byte statistics, as levels 1 and 2 do (see
+/// [`estimated_search`]); the measurement includes that.
+fn rar_like_effort(level: u8, tuning: CompressionTuning) -> Option<(usize, usize, usize)> {
+    match (tuning, level) {
+        (CompressionTuning::Rars, _) | (_, 0..=2) => None,
+        (_, 3) => Some((4, 32, 2)),
+        (_, 4) => Some((8, 64, 2)),
+        (_, _) => Some((8, 128, 3)),
+    }
 }
 
 pub(super) fn rar50_algorithm_version(options: WriterOptions, dictionary_size: u64) -> Result<u8> {
@@ -313,11 +348,13 @@ pub(super) fn compression_method_for_level(level: Option<u8>) -> Result<u8> {
 /// 16.
 ///
 /// The two chain-walking levels below the default keep to 1 MiB.
-fn fitted_dictionary_cap(level: u8) -> u64 {
-    let megabytes = match level {
-        0..=2 => 1,
-        3 => 4,
-        4 => 8,
+fn fitted_dictionary_cap(level: u8, tuning: CompressionTuning) -> u64 {
+    let megabytes = match (tuning, level) {
+        (_, 0..=2) => 1,
+        (_, 3) => 4,
+        (CompressionTuning::RarLike, 4) => 4,
+        (CompressionTuning::RarLike, _) => 8,
+        (_, 4) => 8,
         _ => 16,
     };
     megabytes * 1024 * 1024
@@ -328,8 +365,8 @@ fn fitted_dictionary_cap(level: u8) -> u64 {
 /// A window larger than the data cannot match anything extra, so a small member
 /// keeps a small window and stays as quick as it was. Sizes are the format's
 /// own: 128 KiB doubled.
-pub(super) fn fitted_dictionary_size(content: u64, level: u8) -> u64 {
-    let cap = fitted_dictionary_cap(level);
+pub(super) fn fitted_dictionary_size(content: u64, level: u8, tuning: CompressionTuning) -> u64 {
+    let cap = fitted_dictionary_cap(level, tuning);
     let mut size = DEFAULT_RAR50_DICTIONARY_SIZE;
     while size < cap && size <= content {
         size *= 2;
@@ -356,9 +393,9 @@ pub(super) fn dictionary_size_for_options(
         Some(size) => size,
         None => {
             let level = resolved_level(options.compression_level);
-            let mut fitted = fitted_dictionary_size(content, level);
+            let mut fitted = fitted_dictionary_size(content, level, options.tuning);
             while fitted > DEFAULT_RAR50_DICTIONARY_SIZE
-                && fitted_dictionary_workspace(level, fitted)? > memory_limit
+                && tuned_dictionary_workspace(level, options.tuning, fitted)? > memory_limit
             {
                 fitted /= 2;
             }
@@ -369,9 +406,18 @@ pub(super) fn dictionary_size_for_options(
     Ok(size)
 }
 
-/// Reserve for a full block job, including room for per-run filters.
+#[cfg(test)]
 pub(super) fn fitted_dictionary_workspace(level: u8, dictionary: u64) -> Result<u64> {
-    let options = encode_options_for_level(Some(level), dictionary)?;
+    tuned_dictionary_workspace(level, CompressionTuning::Rars, dictionary)
+}
+
+/// Reserve for a full block job, including room for per-run filters.
+fn tuned_dictionary_workspace(
+    level: u8,
+    tuning: CompressionTuning,
+    dictionary: u64,
+) -> Result<u64> {
+    let options = tuned_encode_options(Some(level), tuning, dictionary)?;
     let code = if options.optimal_parse {
         super::streaming_lz_workspace(dictionary, crate::codec::rar50::MAX_LZ_BLOCK_SIZE, true)
     } else {
@@ -818,8 +864,9 @@ fn choose_owned_filter(
 
 /// Whether the search at these settings judges filters by byte statistics
 /// rather than sample encodes (see [`OwnedSearch::estimates`]): levels 1 and
-/// 2's. There the sample encodes cost about as much as packing the member, and
-/// on the bench classes the statistics pick filters that pack as small.
+/// 2, and the rar-like levels 3 to 5. There the sample encodes cost about as
+/// much as packing the member, and on the bench classes the statistics pick
+/// filters that pack as small.
 fn estimated_search(options: EncodeOptions) -> bool {
     options.max_match_candidates <= match_candidates_for_level(2).expect("level 2 is a level")
 }
@@ -1759,5 +1806,73 @@ mod store_decision_tests {
             false,
             &auto
         ));
+    }
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+
+    const DICTIONARY: u64 = 4 << 20;
+
+    fn options(level: u8, tuning: CompressionTuning) -> EncodeOptions {
+        tuned_encode_options(Some(level), tuning, DICTIONARY).unwrap()
+    }
+
+    #[test]
+    fn the_rars_tuning_is_the_level_ladder_itself() {
+        for level in 0..=5 {
+            assert_eq!(
+                options(level, CompressionTuning::Rars),
+                encode_options_for_level(Some(level), DICTIONARY).unwrap()
+            );
+            assert_eq!(
+                options(level, CompressionTuning::default()),
+                options(level, CompressionTuning::Rars)
+            );
+        }
+    }
+
+    #[test]
+    fn rar_like_levels_judge_filters_by_statistics() {
+        for level in 1..=5 {
+            assert!(estimated_search(options(level, CompressionTuning::RarLike)));
+        }
+        for level in 3..=5 {
+            assert!(!estimated_search(options(level, CompressionTuning::Rars)));
+        }
+    }
+
+    #[test]
+    fn rar_like_levels_share_the_quick_rungs_and_search_less_above_them() {
+        for level in 0..=2 {
+            assert_eq!(
+                options(level, CompressionTuning::RarLike),
+                options(level, CompressionTuning::Rars)
+            );
+        }
+        let mut previous = None;
+        for level in 3..=5 {
+            let rar_like = options(level, CompressionTuning::RarLike);
+            let rars = options(level, CompressionTuning::Rars);
+            assert!(rar_like.optimal_parse);
+            assert!(rar_like.max_match_candidates < rars.max_match_candidates);
+            assert!(rar_like.parse_passes <= rars.parse_passes);
+            assert!(rar_like.nice_match_length <= rars.nice_match_length);
+            assert!(
+                fitted_dictionary_cap(level, CompressionTuning::RarLike)
+                    <= fitted_dictionary_cap(level, CompressionTuning::Rars)
+            );
+            // Each rung searches at least as hard as the one below.
+            let effort = (
+                rar_like.max_match_candidates,
+                rar_like.parse_passes,
+                rar_like.nice_match_length,
+            );
+            if let Some(previous) = previous {
+                assert!(effort > previous, "level {level}");
+            }
+            previous = Some(effort);
+        }
     }
 }
