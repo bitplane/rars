@@ -116,7 +116,7 @@ pub(crate) fn open_member(
         .member_refs()
         .nth(index)
         .ok_or(Error::InvalidArgument("member index is out of range"))?;
-    if member.is_directory() || member.is_redirection() {
+    if !member.has_payload() {
         return Err(Error::InvalidArgument("member has no file payload"));
     }
     let metadata = member.to_owned().meta;

@@ -42,6 +42,16 @@ impl<'a> ArchiveMemberRef<'a> {
         matches!(self, Self::Rar50Plus(file) if file.is_redirection())
     }
 
+    /// Whether reading the member gives bytes: a file, or a RAR 5 redirection that stores data.
+    pub(crate) fn has_payload(self) -> bool {
+        match self {
+            Self::Rar50Plus(file) => {
+                !file.is_directory() && (!file.is_redirection() || file.packed_size() > 0)
+            }
+            _ => !self.is_directory(),
+        }
+    }
+
     /// Whether this header continues a member from an earlier volume.
     pub fn is_split_before(self) -> bool {
         match self {
