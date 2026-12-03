@@ -844,7 +844,7 @@ fn large_members_ending_at_a_volume_edge_match_spooled_ones() {
     }
 }
 
-#[cfg(feature = "recovery")]
+#[cfg(any(feature = "recovery", feature = "encryption"))]
 fn extracted(volumes: &[Vec<u8>], password: Option<&[u8]>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let archives: Vec<_> = volumes
         .iter()
@@ -1043,4 +1043,85 @@ fn small_recovery_volumes_stay_within_the_volume_size() {
         }
     }
     assert!(written > 0);
+}
+
+/// Encrypted and plain members by turns, the noise long enough to span
+/// several volumes, so a split member sits on each side of every boundary
+/// between the two.
+#[cfg(feature = "encryption")]
+fn mixed_members() -> Vec<(Vec<u8>, Vec<u8>, bool)> {
+    vec![
+        (b"locked1.bin".to_vec(), noise(24 * 1024, 3), true),
+        (b"open1.bin".to_vec(), noise(24 * 1024, 5), false),
+        (b"locked2.bin".to_vec(), noise(24 * 1024, 9), true),
+        (b"open2.txt".to_vec(), text(30 * 1024, 2), false),
+        (b"locked3.txt".to_vec(), text(30 * 1024, 4), true),
+        (b"empty".to_vec(), Vec::new(), false),
+        (b"open3.bin".to_vec(), noise(24 * 1024, 13), false),
+    ]
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_set_of_encrypted_and_plain_members_reads_back_at_any_thread_count() {
+    let scratch = crate::scratch::case("volume-mixed-encryption");
+    let resources = WriterResources::default().with_temp_dir(&*scratch);
+    let entries: Vec<_> = mixed_members()
+        .into_iter()
+        .map(|(name, data, locked)| {
+            let entry = ArchiveEntry::new(name, EntrySource::from_bytes(data));
+            if locked {
+                entry.with_password(b"secret".to_vec())
+            } else {
+                entry
+            }
+        })
+        .collect();
+    let expected: Vec<_> = mixed_members()
+        .into_iter()
+        .map(|(name, data, _)| (name, data))
+        .collect();
+    // (level, solid, header encryption)
+    for (level, solid, header_encryption) in [
+        (0, false, false),
+        (3, false, false),
+        (3, true, false),
+        (3, false, true),
+    ] {
+        let mut options = many_member_options(level, solid, header_encryption);
+        options.features.blake2sp = level == 3;
+        let mut first: Option<Vec<Vec<u8>>> = None;
+        for threads in [1, 2, 8] {
+            let write = || {
+                seeded(|| {
+                    let mut sink = CollectedVolumes::new();
+                    write_streaming_volumes_to(
+                        &entries,
+                        options,
+                        ArchiveExtras::default(),
+                        8 * 1024,
+                        &mut sink,
+                        &resources,
+                    )
+                    .map(|()| sink.take())
+                })
+            };
+            #[cfg(feature = "parallel")]
+            let volumes = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(write)
+                .unwrap();
+            #[cfg(not(feature = "parallel"))]
+            let volumes = write().unwrap();
+            let case = format!("level {level}, solid {solid}, header encryption {header_encryption}, {threads} threads");
+            assert!(volumes.len() > 10, "{case}: {} volumes", volumes.len());
+            assert_eq!(extracted(&volumes, Some(b"secret")), expected, "{case}");
+            match &first {
+                None => first = Some(volumes),
+                Some(first) => assert!(*first == volumes, "{case}: another set"),
+            }
+        }
+    }
 }
