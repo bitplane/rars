@@ -319,6 +319,11 @@ pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
     CallerOutput::seekable(output).streaming_above(stream_members_above())
 }
 
+/// As [`seekable_output`], for an output a legacy recovery record can read back.
+pub(crate) fn readable_output(output: &mut dyn ReadSeekWrite) -> CallerOutput<'_> {
+    CallerOutput::readable(output).streaming_above(stream_members_above())
+}
+
 /// Every write checks cancellation, so a large copy stops promptly.
 pub(crate) type CancellableOutput<'o, 'p> = ArchiveOutput<
     crate::write_progress::CancellableIo<'p, &'o mut dyn Write>,

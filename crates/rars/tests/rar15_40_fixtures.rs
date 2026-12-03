@@ -6475,7 +6475,7 @@ fn rar250_recovery_rejects_incorrect_parity() {
 
 #[test]
 #[cfg(feature = "recovery")]
-fn protect_head_does_not_repair_trailing_partial_sector_before_record() {
+fn protect_head_repairs_the_short_sector_before_the_record() {
     let bytes = std::fs::read(fixture("rar15_40/rar250_protect_head_rr5.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
     let protect: &ProtectHeader = clean.protect_records().next().unwrap();
@@ -6488,11 +6488,12 @@ fn protect_head_does_not_repair_trailing_partial_sector_before_record() {
     let damaged_archive = Archive::parse(&damaged).unwrap();
     assert!(collect_extract(&damaged_archive).is_err());
 
+    // RAR 2.50 counts the sector zero-padded at the record, in its tag and
+    // its parity group both.
     let repaired = damaged_archive.repair_protect_head().unwrap();
 
-    assert_eq!(repaired, damaged);
-    assert_ne!(repaired, bytes);
-    assert!(collect_extract(&Archive::parse(&repaired).unwrap()).is_err());
+    assert_eq!(repaired, bytes);
+    assert!(collect_extract(&Archive::parse(&repaired).unwrap()).is_ok());
 }
 
 #[test]

@@ -29,7 +29,9 @@ use std::ops::ControlFlow;
 
 #[cfg(test)]
 mod builder_path_tests;
+mod recovery;
 mod volumes;
+pub(crate) use recovery::percent_for as recovery_percent_for;
 pub(crate) use volumes::write_retained_volumes_to;
 pub use volumes::{write_stored_volumes_to, write_volumes_to, write_volumes_with_comment_to};
 
@@ -45,6 +47,8 @@ pub struct WriterOptions {
     pub method: Rar29Method,
     /// Retained NewSub comment DOS timestamp and host ID.
     pub(crate) archive_comment_metadata: Option<(u32, u8)>,
+    /// The percentage of the archive a recovery record spends.
+    pub(crate) recovery_percent: Option<u64>,
 }
 
 /// Which compression engine the RAR 2.9 family writer uses for a member.
@@ -73,6 +77,7 @@ impl WriterOptions {
             dictionary_size: None,
             method: Rar29Method::Auto,
             archive_comment_metadata: None,
+            recovery_percent: None,
         }
     }
 
@@ -101,6 +106,7 @@ impl Default for WriterOptions {
             dictionary_size: None,
             method: Rar29Method::Auto,
             archive_comment_metadata: None,
+            recovery_percent: None,
         }
     }
 }
@@ -647,23 +653,35 @@ fn write_archive_to(
     explicit_header_password: Option<&[u8]>,
     archive_comment_password: Option<&[u8]>,
 ) -> Result<()> {
-    crate::legacy_write::write_archive(
-        ArchiveWriter {
-            options,
-            coding,
-            archive_comment,
-            explicit_header_password,
-            archive_comment_password,
-            header_key: None,
-            resources,
-            stream_above: None,
-            patches: false,
-        },
-        members,
+    let writer = ArchiveWriter {
+        options,
+        coding,
+        archive_comment,
+        explicit_header_password,
+        archive_comment_password,
+        header_key: None,
         resources,
-        progress,
-        output,
-    )
+        stream_above: None,
+        patches: false,
+        archive_start: std::sync::OnceLock::new(),
+    };
+    let readable = matches!(
+        output.to,
+        Output::Seekable(crate::write_stream::SeekableOutput::Readable(_))
+    );
+    if options.recovery_percent.is_none() || readable {
+        return crate::legacy_write::write_archive(writer, members, resources, progress, output);
+    }
+    // The recovery record reads back what it protects, so an output that
+    // cannot be read gets the archive from a spool that can.
+    let mut spool = crate::streaming::Spool::create(resources)?;
+    let mut spooled = CallerOutput::readable(&mut spool);
+    spooled.stream_above = output.stream_above;
+    crate::legacy_write::write_archive(writer, members, resources, progress, spooled)?;
+    spool.seek(SeekFrom::Start(0))?;
+    let mut output = output.cancellable(progress.map(ProgressReporter));
+    std::io::copy(&mut spool, output.writer())?;
+    Ok(())
 }
 
 /// One RAR 1.5-4 archive's settings, for the legacy writers' shared driver.
@@ -680,6 +698,43 @@ struct ArchiveWriter<'a> {
     stream_above: Option<u64>,
     /// Stored members copied from a source have their CRC patched in.
     patches: bool,
+    /// Where the signature went, which a recovery record protects from.
+    archive_start: std::sync::OnceLock<u64>,
+}
+
+impl ArchiveWriter<'_> {
+    /// Reads the archive so far back from the output and writes its recovery
+    /// record after it.
+    #[cfg(feature = "recovery")]
+    fn write_recovery(&self, sink: &mut CancellableOutput<'_, '_>, percent: u64) -> Result<()> {
+        let start = *self
+            .archive_start
+            .get()
+            .expect("the head records where a protected archive starts");
+        let output = sink
+            .as_seekable()
+            .expect("a protected archive is written to a readable output");
+        let end = output.stream_position()?;
+        let progress = output.progress;
+        let readable = output
+            .inner
+            .readable()
+            .expect("a protected archive is written to a readable output");
+        readable.seek(SeekFrom::Start(start))?;
+        let record = recovery::record(
+            &mut Read::take(&mut *readable, end - start),
+            end - start,
+            percent,
+            self.options.target,
+            self.header_key.as_ref(),
+            progress,
+        )?;
+        readable.seek(SeekFrom::Start(end))?;
+        let output = sink.writer();
+        output.write_all(&record.header)?;
+        output.write_all(&record.data)?;
+        Ok(())
+    }
 }
 
 /// What a solid run carries from one member to the next.
@@ -805,6 +860,11 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
     ) -> Result<()> {
         let options = self.options;
         let header_key = self.header_key.as_ref();
+        if options.recovery_percent.is_some() {
+            if let Some(output) = sink.as_seekable() {
+                let _ = self.archive_start.set(output.stream_position()?);
+            }
+        }
         let output = sink.writer();
         output.write_all(RAR15_SIGNATURE)?;
         let mut main_flags = 0;
@@ -816,6 +876,9 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
         }
         if self.archive_comment.is_some() && uses_old_style_archive_comment(options.target) {
             main_flags |= MHD_COMMENT;
+        }
+        if options.recovery_percent.is_some() {
+            main_flags |= MHD_PROTECT;
         }
         let mut head = Vec::new();
         write_main_header(&mut head, main_flags);
@@ -930,6 +993,10 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
     }
 
     fn write_end(&self, _: &mut DataKeys, sink: &mut CancellableOutput<'_, '_>) -> Result<()> {
+        #[cfg(feature = "recovery")]
+        if let Some(percent) = self.options.recovery_percent {
+            self.write_recovery(sink, percent)?;
+        }
         let output = sink.writer();
         if let Some(key) = &self.header_key {
             write_encrypted_end_block(output, &end_block(ENDARC_FLAGS), key)?;
@@ -4398,6 +4465,14 @@ fn validate_plan(
         crate::write_plan::validate_option(options.target, WriterOption::Filter, shape)?;
     }
     let _ = dictionary_flags_for_options(options)?;
+    if let Some(percent) = options.recovery_percent {
+        crate::write_plan::validate_option(options.target, WriterOption::RecoveryRecord, shape)?;
+        if !(1..=100).contains(&percent) {
+            return Err(Error::InvalidArgument(
+                "recovery percent must be in 1..=100",
+            ));
+        }
+    }
     if has_archive_comment {
         crate::write_plan::validate_option(options.target, WriterOption::ArchiveComment, shape)?;
     }

@@ -193,8 +193,19 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
                     | ArchiveVersion::Rar20
             ) && (family == ArchiveFamily::Rar50Plus || !shape.volumes)
         }
+        // RAR 2.0 takes a PROTECT_HEAD block and the 2.9 format an `RR`
+        // record. Each volume of a set would need its own, sized into the
+        // volume, which the legacy volume writer does not do.
         WriterOption::RecoveryRecord => {
-            cfg!(feature = "recovery") && family == ArchiveFamily::Rar50Plus
+            cfg!(feature = "recovery")
+                && (family == ArchiveFamily::Rar50Plus
+                    || (matches!(
+                        target,
+                        ArchiveVersion::Rar20
+                            | ArchiveVersion::Rar29
+                            | ArchiveVersion::Rar30
+                            | ArchiveVersion::Rar40
+                    ) && !shape.volumes))
         }
         WriterOption::VolumeSize => true,
         // A CMT block goes in the first volume. An old-style comment has no
@@ -418,13 +429,13 @@ mod tests {
             rar14 volumes solid -------- --- -------- ------ temp\n\
             rar15 single  solid password --- -------- memory temp\n\
             rar15 volumes solid password --- -------- ------ ----\n\
-            rar20 single  solid password --- -------- memory temp\n\
+            rar20 single  solid password --- recovery memory temp\n\
             rar20 volumes solid password --- -------- ------ ----\n\
-            rar29 single  solid password -hp -------- memory temp\n\
+            rar29 single  solid password -hp recovery memory temp\n\
             rar29 volumes solid password -hp -------- ------ ----\n\
-            rar30 single  solid password -hp -------- memory temp\n\
+            rar30 single  solid password -hp recovery memory temp\n\
             rar30 volumes solid password -hp -------- ------ ----\n\
-            rar40 single  solid password -hp -------- memory temp\n\
+            rar40 single  solid password -hp recovery memory temp\n\
             rar40 volumes solid password -hp -------- ------ ----\n\
             rar50 single  solid password -hp recovery memory temp\n\
             rar50 volumes solid password -hp recovery memory temp\n\

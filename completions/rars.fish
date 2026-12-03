@@ -168,7 +168,7 @@ complete -c rars -n "__fish_rars_using_subcommand add" -l temp-dir -d 'Directory
 complete -c rars -n "__fish_rars_using_subcommand add" -l comment -d 'Archive-level comment' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l archive-name -d 'Archive name to embed in archive metadata service (RAR 5+)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l file-comment -d 'Per-file comment (not RAR 3.x/4.x)' -r
-complete -c rars -n "__fish_rars_using_subcommand add" -l recovery-percent -d 'Add a recovery record at the given percentage (1..100; RAR 5+)' -r
+complete -c rars -n "__fish_rars_using_subcommand add" -l recovery-percent -d 'Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0-4.x volumes)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l volume-size -d 'Split archive into volumes of this size' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l delta-filter -d 'Delta filter with the given channel count (RAR 2.9+)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l rgb-filter -d 'RGB image filter with the given pixel width (RAR 2.9/3.x/4.x only)' -r
@@ -213,7 +213,7 @@ complete -c rars -n "__fish_rars_using_subcommand a" -l temp-dir -d 'Directory f
 complete -c rars -n "__fish_rars_using_subcommand a" -l comment -d 'Archive-level comment' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l archive-name -d 'Archive name to embed in archive metadata service (RAR 5+)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l file-comment -d 'Per-file comment (not RAR 3.x/4.x)' -r
-complete -c rars -n "__fish_rars_using_subcommand a" -l recovery-percent -d 'Add a recovery record at the given percentage (1..100; RAR 5+)' -r
+complete -c rars -n "__fish_rars_using_subcommand a" -l recovery-percent -d 'Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0-4.x volumes)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l volume-size -d 'Split archive into volumes of this size' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l delta-filter -d 'Delta filter with the given channel count (RAR 2.9+)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l rgb-filter -d 'RGB image filter with the given pixel width (RAR 2.9/3.x/4.x only)' -r

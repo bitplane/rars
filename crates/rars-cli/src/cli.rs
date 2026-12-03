@@ -289,7 +289,7 @@ pub(crate) struct AddArgs {
     /// Per-file comment (not RAR 3.x/4.x)
     #[arg(long = "file-comment", value_name = "TEXT")]
     pub file_comment: Option<String>,
-    /// Add a recovery record at the given percentage (1..100; RAR 5+)
+    /// Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0-4.x volumes)
     #[arg(long = "recovery-percent", value_name = "PERCENT")]
     pub recovery_percent: Option<u64>,
     /// Split archive into volumes of this size
