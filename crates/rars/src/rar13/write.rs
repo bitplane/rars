@@ -272,6 +272,8 @@ struct Member<'a> {
     file_attr: u8,
     password: Option<&'a [u8]>,
     file_comment: Option<&'a [u8]>,
+    /// [`Self::unpacked_size`], once asked.
+    size: std::sync::OnceLock<u64>,
 }
 
 impl<'a> Member<'a> {
@@ -294,6 +296,7 @@ impl<'a> Member<'a> {
             file_attr: entry.file_attr,
             password: entry.password,
             file_comment: entry.file_comment,
+            size: std::sync::OnceLock::new(),
         }
     }
 
@@ -313,11 +316,22 @@ impl<'a> Member<'a> {
             file_attr: entry.file_attr,
             password: entry.password.as_deref(),
             file_comment: entry.file_comment.as_deref(),
+            size: std::sync::OnceLock::new(),
         }
     }
 
+    /// Measured once and kept: a file source answers with a `stat`, and
+    /// every stage has to see the size the header was written with. A
+    /// source that changes size is still caught where it is read.
     fn unpacked_size(&self) -> Result<usize> {
-        usize::try_from(self.bytes.len()?)
+        let size = match self.size.get() {
+            Some(&size) => size,
+            None => {
+                let size = self.bytes.len()?;
+                *self.size.get_or_init(|| size)
+            }
+        };
+        usize::try_from(size)
             .map_err(|_| Error::InvalidArgument("RAR 1.3 file is larger than 32-bit size fields"))
     }
 }
