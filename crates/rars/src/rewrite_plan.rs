@@ -182,15 +182,14 @@ impl Archive {
     }
 
     /// As [`Archive::rewrite_builder`] with `preserve`, for this archive alone,
-    /// but the files of a non-solid RAR 1.5 to 4.x, RAR 5 or RAR 7 archive
-    /// carry their packed data over as it is, behind headers written again,
-    /// and are left out of the payloads. Adding to an archive then costs the
-    /// new members, not the archive.
+    /// but the files of a non-solid archive carry their packed data over as
+    /// it is, behind headers written again, and are left out of the payloads.
+    /// Adding to an archive then costs the new members, not the archive.
     ///
     /// A copied file stays encrypted as it was, so `options.password` must
     /// open it: a RAR 5 or RAR 7 file must pass its password check, and a
     /// RAR 2.9 to 4.x one is copied when the smallest file under its salt
-    /// decodes with the password. Encrypted RAR 1.5 and 2.0 files, which have
+    /// decodes with the password. Encrypted RAR 1.3 to 2.0 files, which have
     /// neither check nor salt, are coded again. Its packed data is read from
     /// this archive when the builder writes, so the archive must not change
     /// until then. Setting its source, or changing its encryption, has it
@@ -232,7 +231,19 @@ impl Archive {
                     .map(|copied| copied.map(CopiedData::Rar15To40))
                     .collect()
             }
-            Archive::Rar13(_) => return Ok((builder, payloads)),
+            Archive::Rar13(archive) => {
+                let payload_entries: Vec<_> = payloads
+                    .iter()
+                    .filter_map(|payload| archive.entries.get(payload.index))
+                    .collect();
+                if payload_entries.len() != payloads.len() {
+                    return Ok((builder, payloads));
+                }
+                crate::rar13::CopiedMember::of_entries(archive, &payload_entries)
+                    .into_iter()
+                    .map(|copied| copied.map(CopiedData::Rar13))
+                    .collect()
+            }
         };
         let mut kept = Vec::with_capacity(payloads.len());
         for (payload, copied) in payloads.into_iter().zip(copies) {

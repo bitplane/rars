@@ -108,6 +108,7 @@ struct BuilderEntry {
 pub(crate) enum CopiedData {
     Rar50(crate::rar50::write::CopiedPayload),
     Rar15To40(rar15_40::CopiedMember),
+    Rar13(rar13::CopiedMember),
 }
 
 impl CopiedData {
@@ -115,6 +116,7 @@ impl CopiedData {
         match self {
             Self::Rar50(_) => ArchiveFamily::Rar50Plus,
             Self::Rar15To40(_) => ArchiveFamily::Rar15To40,
+            Self::Rar13(_) => ArchiveFamily::Rar13,
         }
     }
 }
@@ -2151,6 +2153,10 @@ impl Builder {
                 file_comment: entry.file_comment.as_deref(),
             },
             source: entry.source.as_ref(),
+            copied: match &entry.copied {
+                Some(CopiedData::Rar13(copied)) => Some(copied),
+                _ => None,
+            },
         }
     }
 
