@@ -146,6 +146,13 @@ pub enum Error {
     UnsafePath(&'static str),
     SourceChanged(&'static str),
     WriterFailure(&'static str),
+    /// A recovery repair whose archive didn't parse, and whose fallback, a
+    /// repair from the RAR 5 inline recovery record in its raw bytes, failed
+    /// too. Classified as the repair error is.
+    RepairFallbackFailed {
+        parse: Box<Error>,
+        repair: Box<Error>,
+    },
     AtArchiveOffset {
         offset: usize,
         source: Box<Error>,
@@ -351,6 +358,7 @@ impl std::fmt::Display for Error {
             Self::DuplicateEntry => f.write_str("duplicate archive entry name"),
             Self::InputSymlink => f.write_str("input is a symlink; refusing to follow it"),
             Self::UnsafePath(msg) | Self::SourceChanged(msg) | Self::WriterFailure(msg) => f.write_str(msg),
+            Self::RepairFallbackFailed { parse, repair } => write!(f, "failed to parse archive: {parse}; raw inline recovery repair also failed: {repair}"),
             Self::AtArchiveOffset { offset, source } => {
                 write!(f, "at archive offset {offset:#x}: {source}")
             }
@@ -746,6 +754,7 @@ impl Error {
             Self::UnsafePath(_) => ErrorKind::UnsafePath,
             Self::SourceChanged(_) => ErrorKind::SourceChanged,
             Self::WriterFailure(_) => ErrorKind::WriterFailure,
+            Self::RepairFallbackFailed { repair, .. } => repair.kind(),
             Self::TooShort
             | Self::InvalidHeader(_)
             | Self::MissingVolume

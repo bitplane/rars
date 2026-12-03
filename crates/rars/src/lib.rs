@@ -119,6 +119,7 @@ pub mod rar50;
 mod reader_scratch;
 #[doc(hidden)]
 pub mod recovery;
+mod repair_fallback;
 #[cfg(feature = "write")]
 mod rewrite;
 #[cfg(feature = "write")]

@@ -689,6 +689,7 @@ impl FileHeader {
             | Error::Cancelled
             | Error::InvalidArgument(_)
             | Error::WriterFailure(_)
+            | Error::RepairFallbackFailed { .. }
             | Error::EntryNotFound
             | Error::DuplicateEntry
             | Error::InputSymlink
