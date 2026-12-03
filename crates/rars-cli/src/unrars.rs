@@ -32,6 +32,7 @@ const CREATE: i32 = 9;
 const NO_FILES: i32 = 10;
 const BAD_PASSWORD: i32 = 11;
 const READ_ERROR: i32 = 12;
+const BAD_ARCHIVE: i32 = 13;
 
 #[doc(hidden)]
 pub fn unrars_main() {
@@ -577,16 +578,43 @@ struct Tally {
     worked: usize,
     /// Stdin closed while unrar would still be asking on it: the run stops.
     aborted: bool,
+    /// Files named as archives that unrar finds no archive in.
+    refused: usize,
+    /// The run reads more than one archive, so a listing passes over files
+    /// that aren't archives without a word.
+    several: bool,
 }
 
 impl Tally {
     /// Stops the run because stdin closed while asking on it, as unrar does.
     /// `gap` is the blank lines unrar leaves before saying so.
     fn abort(&mut self, out: Out, gap: &str) {
-        out.error("Read error in the file stdin");
+        self.stop(out, "Read error in the file stdin", READ_ERROR, gap);
+    }
+
+    /// Stops the run on `error`, as unrar does on a later volume it finds
+    /// no archive in.
+    fn stop(&mut self, out: Out, error: &str, code: i32, gap: &str) {
+        out.error(error);
         out.info(&format!("{gap}Program aborted"));
-        self.fail(READ_ERROR);
+        self.fail(code);
         self.aborted = true;
+    }
+
+    /// A file named as an archive that unrar finds no archive in, named
+    /// `path`: a listing says so, unless it lists several archives, and
+    /// anything else counts it a bad archive.
+    fn refuse(&mut self, command: Command, out: Out, path: &Path) {
+        self.refused += 1;
+        match command {
+            Command::List(ListStyle::Bare) => {}
+            Command::List(_) if self.several => {}
+            Command::List(_) => out.info(&format!("\n{} is not RAR archive", path.display())),
+            _ => {
+                out.error(&format!("ERROR: Bad archive {}", path.display()));
+                self.fail(BAD_ARCHIVE);
+            }
+        }
     }
 
     fn fail(&mut self, code: i32) {
@@ -620,10 +648,14 @@ fn run(invocation: &Invocation) -> i32 {
         },
         PasswordSwitch::Unset | PasswordSwitch::Never => None,
     };
-    let mut tally = Tally::default();
+    let paths = archive_paths(&invocation.archive);
+    let mut tally = Tally {
+        several: paths.len() > 1,
+        ..Tally::default()
+    };
     // Volumes already read as part of a set an earlier archive started.
     let mut read = HashSet::new();
-    for path in archive_paths(&invocation.archive) {
+    for path in paths {
         if stdout_closed() {
             return BROKEN_PIPE;
         }
@@ -640,14 +672,31 @@ fn run(invocation: &Invocation) -> i32 {
     if tally.aborted {
         return tally.code;
     }
-    if tally.errors > 0 {
-        out.info(&format!("Total errors: {}", tally.errors));
+    let listing = matches!(invocation.command, Command::List(_));
+    // unrar counts a bad archive as an error only once another archive
+    // had something to work on.
+    let errors = tally.errors
+        + if listing || tally.worked == 0 {
+            0
+        } else {
+            tally.refused
+        };
+    if errors > 0 {
+        out.info(&format!("Total errors: {errors}"));
     }
+    let no_files = |out: Out| {
+        if invocation.command != Command::Print {
+            out.info("No files to extract");
+        }
+    };
     if tally.code != OK {
+        if tally.worked == 0 && tally.refused > 0 {
+            no_files(out);
+        }
         return tally.code;
     }
-    if tally.worked == 0 {
-        out.info("No files to extract");
+    if tally.worked == 0 && !(listing && tally.refused > 0) {
+        no_files(out);
         return NO_FILES;
     }
     if invocation.done && matches!(invocation.command, Command::Extract { .. } | Command::Test) {
@@ -670,6 +719,7 @@ fn run_archive(
     let mut archive = match open_archive(out, &path, password, may_ask) {
         Err(StdinClosed) => return tally.abort(out, "\n\n"),
         Ok(Ok(archive)) => archive,
+        Ok(Err(error)) if not_rar(&error) => return tally.refuse(invocation.command, out, &path),
         Ok(Err(error)) => {
             if let Some(code) = report_open_failure(out, &path, &error) {
                 tally.fail(code);
@@ -701,6 +751,10 @@ fn run_archive(
                     read.insert(path);
                     path = first;
                     archive = first_archive;
+                }
+                Ok(Err(error)) if not_rar(&error) => {
+                    announce(out, invocation.command, &path);
+                    return tally.refuse(invocation.command, out, &first);
                 }
                 _ => {}
             }
@@ -904,6 +958,9 @@ fn incorrect_password(out: Out) {
 /// those files as it is reached, as with unrar, rather than the whole
 /// archive: only encrypted headers need it to be right before anything can
 /// be read.
+///
+/// An archive past an SFX stub where unrar doesn't look for one is refused
+/// as not an archive, as unrar refuses it.
 fn read_archive(path: &Path, password: Option<&[u8]>) -> rars::Result<Archive> {
     let read = |password: Option<&[u8]>| {
         ArchiveReader::read_path_with_options(
@@ -911,25 +968,73 @@ fn read_archive(path: &Path, password: Option<&[u8]>) -> rars::Result<Archive> {
             ArchiveReadOptions::with_optional_password(password).with_salvage(true),
         )
     };
-    match read(password) {
+    let result = match read(password) {
         Err(error) if password.is_some() && error.kind() == ErrorKind::BadPassword => {
             read(None).map_err(|_| error)
         }
         result => result,
+    };
+    let signature = match &result {
+        Ok(archive) => Some(archive.signature()),
+        Err(error) if error.kind() == ErrorKind::Io || not_rar(error) => None,
+        Err(_) => archive_signature(path),
+    };
+    match signature {
+        Some(signature) if !unrar_finds(path, signature) => Err(rars::Error::UnsupportedSignature),
+        _ => result,
     }
 }
 
-/// Reports an archive that could not be opened, returning the exit code it
-/// fails the run with: `None` when it only has no files to give.
+/// Whether unrar finds the archive where rars found its signature. Past a
+/// stub, unrar looks only from offset 7 to 4 MiB - 9, where the signature
+/// must end; there it takes a RAR 1.3 signature only at the start, or where
+/// the stub has `RSFX` at offset 28.
+fn unrar_finds(path: &Path, signature: rars::ArchiveSignature) -> bool {
+    const FIRST: usize = 7;
+    const END: usize = 4 * 1024 * 1024 - 9;
+    let offset = signature.offset;
+    if offset == 0 {
+        return true;
+    }
+    // unrar matches the 7 bytes RAR 1.5-4 and RAR 5 signatures share.
+    let length = match signature.family {
+        rars::ArchiveFamily::Rar13 => 4,
+        _ => 7,
+    };
+    if offset < FIRST || offset + length > END {
+        return false;
+    }
+    signature.family != rars::ArchiveFamily::Rar13 || offset == FIRST || rsfx_marked(path)
+}
+
+/// Whether a RAR 1.3 SFX stub carries `RSFX` at offset 28.
+fn rsfx_marked(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut mark = [0; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| {
+            file.seek(SeekFrom::Start(28))?;
+            file.read_exact(&mut mark)
+        })
+        .is_ok_and(|()| &mark == b"RSFX")
+}
+
+/// An error that means unrar would find no archive in the file.
+fn not_rar(error: &rars::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::UnsupportedFormat | ErrorKind::InvalidArchive
+    )
+}
+
+/// Reports an archive that could not be opened, for a reason other than
+/// [`not_rar`], returning the exit code it fails the run with: `None` when
+/// it only has no files to give.
 fn report_open_failure(out: Out, path: &Path, error: &rars::Error) -> Option<i32> {
     match error.kind() {
         ErrorKind::Io => {
             out.error(&format!("Cannot open {}", path.display()));
             out.error(&io_reason(error));
-            None
-        }
-        ErrorKind::UnsupportedFormat | ErrorKind::InvalidArchive => {
-            out.error(&format!("{} is not RAR archive", path.display()));
             None
         }
         // RAR 1.5-4 headers carry no password check, so unrar can't tell a
@@ -1022,6 +1127,10 @@ fn list_volumes(
         };
         match read_archive(&later, password) {
             Ok(volume) => next = Some((later, volume)),
+            Err(error) if not_rar(&error) => {
+                let error = format!("ERROR: Bad archive {}", later.display());
+                return tally.stop(out, &error, BAD_ARCHIVE, "\n");
+            }
             Err(error) => {
                 if let Some(code) = report_open_failure(out, &later, &error) {
                     tally.fail(code);
@@ -1770,6 +1879,9 @@ fn run_members(
     let pause = invocation.pause_volumes;
     let stdin_closed = AtomicBool::new(false);
     let closed = &stdin_closed;
+    // A later volume unrar finds no archive in, which stops the run.
+    let refused = Mutex::new(None);
+    let refused_volume = &refused;
     let progress = Arc::new(Progress::new(out, invocation.percentages, path, archive));
     let volume_progress = Arc::clone(&progress);
     let volumes = std::iter::from_fn(move || {
@@ -1797,6 +1909,10 @@ fn run_members(
         index += 1;
         announce(&next);
         let volume = read_archive(&next, password);
+        if volume.as_ref().is_err_and(not_rar) {
+            *lock(refused_volume) = Some(next);
+            return None;
+        }
         lock(read_later).push(next.clone());
         if let Ok(volume) = &volume {
             later_header_errors.fetch_add(report_header_damage(out, volume), Ordering::Relaxed);
@@ -1821,8 +1937,13 @@ fn run_members(
         }),
     };
     // A split member a missing volume cut short, which unrar reports too.
+    let refused = refused.into_inner().unwrap_or_else(PoisonError::into_inner);
     let cut = match &result {
-        Err(error) if missing_volume(error).is_some() && !stdin_closed.load(Ordering::Relaxed) => {
+        Err(error)
+            if missing_volume(error).is_some()
+                && !stdin_closed.load(Ordering::Relaxed)
+                && refused.is_none() =>
+        {
             progress.cut_short()
         }
         _ => None,
@@ -1861,6 +1982,16 @@ fn run_members(
             }
         }
         Err(_) if stdin_closed.into_inner() => tally.abort(out, ""),
+        Err(_) if refused.is_some() => {
+            let volume = refused.as_deref().unwrap_or(path);
+            // unrar keeps `p`'s output to the members' data.
+            let out = Out {
+                quiet: out.quiet || command == Command::Print,
+                ..out
+            };
+            let error = format!("ERROR: Bad archive {}", volume.display());
+            tally.stop(out, &error, BAD_ARCHIVE, "");
+        }
         Err(error) => {
             tally.errors += 1;
             tally.fail(report_failure(out, archive, path, &error));
