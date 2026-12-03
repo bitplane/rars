@@ -724,6 +724,9 @@ fn run_archive(
         if let Some((signature, main)) = unreadable_main(&path, result) {
             return report_unreadable_main(invocation.command, out, &path, signature, &main, tally);
         }
+        if let Some((signature, main)) = rar13_main(&path, result) {
+            return report_rar13_main(invocation.command, out, &path, signature, &main, tally);
+        }
     }
     let mut archive = match opened {
         Err(StdinClosed) => return tally.abort(out, "\n\n"),
@@ -775,7 +778,7 @@ fn run_archive(
         // any password prompt for a member, as unrar prints them.
         if matches!(invocation.command, Command::Extract { .. } | Command::Test) {
             let given = password.as_deref().map(Vec::as_slice);
-            if let Some(comment) = comment_text(&archive, given) {
+            if let Some(comment) = comment_text(path, &archive, given) {
                 out.info(&format!("\nArchive comment:\n{comment}"));
             }
         }
@@ -996,8 +999,9 @@ fn read_archive(path: &Path, password: Option<&[u8]>) -> rars::Result<Archive> {
 
 /// Whether unrar finds the archive where rars found its signature. Past a
 /// stub, unrar looks only from offset 7 to 4 MiB - 9, where the signature
-/// must end; there it takes a RAR 1.3 signature only at the start, or where
-/// the stub has `RSFX` at offset 28.
+/// must end; there it takes a RAR 1.3 signature only at the start, where
+/// the stub has `RSFX` at offset 28, or anywhere in a file of at most 38
+/// bytes.
 fn unrar_finds(path: &Path, signature: rars::ArchiveSignature) -> bool {
     const FIRST: usize = 7;
     const END: usize = 4 * 1024 * 1024 - 9;
@@ -1013,7 +1017,10 @@ fn unrar_finds(path: &Path, signature: rars::ArchiveSignature) -> bool {
     if offset < FIRST || offset + length > END {
         return false;
     }
-    signature.family != rars::ArchiveFamily::Rar13 || offset == FIRST || rsfx_marked(path)
+    signature.family != rars::ArchiveFamily::Rar13
+        || offset == FIRST
+        || rsfx_marked(path)
+        || std::fs::metadata(path).is_ok_and(|metadata| metadata.len() <= 38)
 }
 
 /// Whether a RAR 1.3 SFX stub carries `RSFX` at offset 28.
@@ -1087,6 +1094,8 @@ struct Totals {
     size: u64,
     packed: u64,
     count: usize,
+    /// Every member listed, continued from an earlier volume or not.
+    rows: usize,
 }
 
 impl Totals {
@@ -1094,6 +1103,7 @@ impl Totals {
         self.size += other.size;
         self.packed += other.packed;
         self.count += other.count;
+        self.rows += other.rows;
     }
 }
 
@@ -1109,7 +1119,7 @@ fn list_volumes(
     tally: &mut Tally,
 ) {
     if style != ListStyle::Bare {
-        if let Some(comment) = comment_text(&archive, password) {
+        if let Some(comment) = comment_text(path, &archive, password) {
             out.print(format_args!("\nArchive comment:\n{comment}\n"));
         }
     }
@@ -1148,7 +1158,7 @@ fn list_volumes(
         }
     }
     // unrar sets the grand total one column left of each volume's.
-    if invocation.all_volumes {
+    if invocation.all_volumes && totals.rows > 0 {
         match style {
             ListStyle::Plain => {
                 out.print(format_args!("{:>21}{:>21}\n", totals.size, totals.count));
@@ -1171,9 +1181,17 @@ fn list_volumes(
 /// The archive comment as unrar shows it: control codes as they are, except
 /// escape, which shows as `'\033'`, and the C1 controls, which show as `?`,
 /// so the comment can't drive a terminal.
-fn comment_text(archive: &Archive, password: Option<&[u8]>) -> Option<String> {
-    let options = ArchiveReadOptions::with_optional_password(password);
-    let comment = archive.comment_with_options(options).ok()??;
+fn comment_text(path: &Path, archive: &Archive, password: Option<&[u8]>) -> Option<String> {
+    let comment = match archive.family() {
+        rars::ArchiveFamily::Rar13 => {
+            let (bytes, _) = read_window(path, archive.sfx_offset() as u64, RAR13_REACH)?;
+            rar13_comment(&bytes)?
+        }
+        _ => {
+            let options = ArchiveReadOptions::with_optional_password(password);
+            archive.comment_with_options(options).ok()??
+        }
+    };
     let text = utf16_comment(archive.family(), &comment)
         .unwrap_or_else(|| String::from_utf8_lossy(&comment).into_owned());
     Some(shown_comment(&text))
@@ -1287,17 +1305,23 @@ fn list(
         }
         totals.packed += meta.packed_size;
     }
+    totals.rows = members.len();
     if style == ListStyle::Bare {
         for member in &members {
             out.print(format_args!("{}\n", display_name(member.name_bytes())));
         }
         return totals;
     }
-    out.print(format_args!(
-        "\nArchive: {}\nDetails: {}\n\n",
+    let heading = format!(
+        "\nArchive: {}\nDetails: {}\n",
         path.display(),
         details(archive)
-    ));
+    );
+    if members.is_empty() && matches!(style, ListStyle::Plain | ListStyle::Verbose) {
+        out.print(format_args!("{heading}  0 files\n"));
+        return totals;
+    }
+    out.print(format_args!("{heading}\n"));
     match style {
         ListStyle::Technical { all } => {
             list_technical(out, archive, &members, all, &|name| {
@@ -2811,6 +2835,162 @@ fn report_unreadable_main(
     }
     tally.unreadable += 1;
     tally.fail(main.code);
+}
+
+/// What unrar takes from a RAR 1.3 main header that rars can't read. RAR 1.3
+/// headers carry no checksum, so unrar reads whatever follows the signature
+/// as one, and finds an empty archive where no file header follows it.
+struct Rar13Main {
+    flags: u8,
+    /// Its size is under 7: unrar says so, and reads on from 7 bytes in.
+    corrupt: bool,
+    comment: Option<Vec<u8>>,
+}
+
+const RAR13_VOLUME: u8 = 0x01;
+const RAR13_COMMENT: u8 = 0x02;
+const RAR13_LOCK: u8 = 0x04;
+const RAR13_SOLID: u8 = 0x08;
+const RAR13_PACKED_COMMENT: u8 = 0x10;
+/// How much of a RAR 1.3 archive unrar reads its main header from: room for
+/// the largest, and the size of a file header after it.
+const RAR13_REACH: u64 = u16::MAX as u64 + 21;
+
+/// The signature and main header of a RAR 1.3 archive that rars refuses but
+/// unrar lists as empty: `None` for any other, or where unrar would find a
+/// file header after the main header.
+fn rar13_main(
+    path: &Path,
+    opened: &rars::Result<Archive>,
+) -> Option<(rars::ArchiveSignature, Rar13Main)> {
+    if !opened.as_ref().is_err_and(not_rar) {
+        return None;
+    }
+    let signature = archive_signature(path).filter(|&signature| {
+        signature.family == rars::ArchiveFamily::Rar13 && unrar_finds(path, signature)
+    })?;
+    let (bytes, _) = read_window(path, signature.offset as u64, RAR13_REACH)?;
+    let field = |at: usize| {
+        let pair = bytes.get(at..at + 2)?;
+        Some(usize::from(u16::from_le_bytes([pair[0], pair[1]])))
+    };
+    let flags = *bytes.get(6)?;
+    let size = field(4)?;
+    let corrupt = size < 7;
+    // unrar reads a file header whose size field is there and at least 21,
+    // however little of the rest of it is.
+    let files = if corrupt { 7 } else { size };
+    if field(files + 10).is_some_and(|size| size >= 21) {
+        return None;
+    }
+    // unrar takes nothing from a main header it calls corrupt.
+    let main = if corrupt {
+        Rar13Main {
+            flags: 0,
+            corrupt,
+            comment: None,
+        }
+    } else {
+        Rar13Main {
+            flags,
+            corrupt,
+            comment: rar13_comment(&bytes),
+        }
+    };
+    Some((signature, main))
+}
+
+/// A RAR 1.3 archive comment as unrar reads it from `bytes`, the archive
+/// from its signature on: to its length or the end of the file, whatever the
+/// main header's size says, and shown up to its first NUL.
+fn rar13_comment(bytes: &[u8]) -> Option<Vec<u8>> {
+    let flags = *bytes.get(6)?;
+    if flags & RAR13_COMMENT == 0 {
+        return None;
+    }
+    let length = bytes.get(7..9)?;
+    let length = usize::from(u16::from_le_bytes([length[0], length[1]]));
+    let stored = &bytes[9..bytes.len().min(9 + length)];
+    let mut comment = if flags & RAR13_PACKED_COMMENT != 0 {
+        // unrar shows nothing of a packed comment cut within 4 bytes.
+        if stored.len() < 4 {
+            return None;
+        }
+        rar13_unpacked_comment(stored)?
+    } else {
+        stored.to_vec()
+    };
+    if let Some(end) = comment.iter().position(|&byte| byte == 0) {
+        comment.truncate(end);
+    }
+    (!comment.is_empty()).then_some(comment)
+}
+
+/// A packed RAR 1.3 comment, its unpacked size first, unpacked by reading it
+/// from an archive that holds nothing else.
+fn rar13_unpacked_comment(stored: &[u8]) -> Option<Vec<u8>> {
+    let mut stored = stored.to_vec();
+    // unrar unpacks a comment the file cuts short as if zero bytes followed.
+    stored.resize(usize::from(u16::MAX) - 9, 0);
+    let length = u16::try_from(stored.len()).ok()?;
+    let mut bytes = b"RE~^".to_vec();
+    bytes.extend_from_slice(&(length + 9).to_le_bytes());
+    bytes.push(RAR13_COMMENT | RAR13_PACKED_COMMENT);
+    bytes.extend_from_slice(&length.to_le_bytes());
+    bytes.extend_from_slice(&stored);
+    rars::rar13::Archive::parse(&bytes)
+        .ok()?
+        .archive_comment()
+        .ok()?
+}
+
+/// Reports a RAR 1.3 archive as unrar lists it from a main header rars can't
+/// read: its comment, then the listing's header and nothing to list, or the
+/// archive's line for `x`, `e` and `t`, which then have no files to extract.
+fn report_rar13_main(
+    command: Command,
+    out: Out,
+    path: &Path,
+    signature: rars::ArchiveSignature,
+    main: &Rar13Main,
+    tally: &mut Tally,
+) {
+    if main.corrupt {
+        out.error(MAIN_CORRUPT);
+    }
+    let comment = main
+        .comment
+        .as_deref()
+        .map(|comment| shown_comment(&String::from_utf8_lossy(comment)));
+    let flag = |mask: u8| main.flags & mask != 0;
+    let notes = Notes {
+        solid: flag(RAR13_SOLID),
+        sfx: signature.offset > 0,
+        volume: flag(RAR13_VOLUME).then(|| "volume".to_string()),
+        lock: flag(RAR13_LOCK),
+        ..Notes::default()
+    };
+    let heading = format!(
+        "\nArchive: {}\nDetails: {}\n",
+        path.display(),
+        notes.line("RAR 1.4")
+    );
+    match (command, comment) {
+        (Command::List(ListStyle::Bare) | Command::Print, _) | (_, None) => {}
+        (Command::List(_), Some(comment)) => {
+            out.print(format_args!("\nArchive comment:\n{comment}\n"));
+        }
+        (_, Some(comment)) => out.info(&format!("\nArchive comment:\n{comment}")),
+    }
+    match command {
+        Command::List(ListStyle::Bare) => {}
+        Command::List(ListStyle::Technical { .. }) => out.print(format_args!("{heading}\n")),
+        Command::List(_) => out.print(format_args!("{heading}  0 files\n\n")),
+        _ => announce(out, command, path),
+    }
+    if matches!(command, Command::List(_)) {
+        tally.worked += 1;
+    }
 }
 
 /// Where the main archive header starts: straight after the signature.
