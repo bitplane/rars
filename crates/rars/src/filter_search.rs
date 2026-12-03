@@ -2626,7 +2626,7 @@ mod tests {
         assert!(screen.plain.is_some(), "the unfiltered encode is reusable");
         assert_eq!(
             screen.kinds.len(),
-            FULL.screened_kinds(&data).len(),
+            FULL.screened_kinds(&data).unwrap().len(),
             "a kind the screen has already encoded is worth keeping whether or \
              not it won by the margin"
         );
@@ -3759,7 +3759,11 @@ mod tests {
         );
         let whole = [FilterSpec::whole(FilterKind::E8E9)];
         let alone = FULL.filtered_bytes(&data[within.clone()], &whole).unwrap();
-        assert_eq!(alone, &data[within.clone()], "nothing converts on its own");
+        assert_eq!(
+            &alone[..],
+            &data[within.clone()],
+            "nothing converts on its own"
+        );
 
         let search = FULL;
         let placed = filtered_sample(&search, &data, within.clone(), FilterKind::E8E9).unwrap();

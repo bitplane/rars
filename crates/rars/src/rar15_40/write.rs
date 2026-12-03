@@ -6386,7 +6386,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            at.filtered_bytes(&code[start..], &whole).unwrap(),
+            at.filtered_bytes(&code[start..], &whole).unwrap()[..],
             in_member[start..]
         );
 
@@ -6544,6 +6544,7 @@ mod tests {
     /// the piece.
     #[test]
     fn a_piece_search_encodes_nothing_longer_than_its_bound() {
+        use crate::codec::workspace::{Allowance, Buffer};
         use crate::filter_search::OwnedSearch;
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         struct Longest(super::Rar29Search, AtomicUsize);
