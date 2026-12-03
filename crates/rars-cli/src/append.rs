@@ -102,15 +102,20 @@ impl Existing {
             Some(LegacyNameEncoding::Detect) => self.archive.detect_legacy_name_encoding(),
             encoding => encoding,
         };
-        // The builder queues the kept members in archive order. A name the
+        // The builder queues the kept members in archive order, under their
+        // stored names. A decoded name counts only where the stored names
+        // agree, so a member is never dropped for another's name. A name the
         // encoding cannot read is only ever matched as stored.
-        let decoded: Vec<Option<Vec<u8>>> = match encoding {
+        let decoded: Vec<(&[u8], Option<Vec<u8>>)> = match encoding {
             Some(encoding) => self
                 .archive
                 .member_refs()
                 .map(|member| {
                     let name = member.decoded_name(Some(encoding));
-                    name.ok().map(std::borrow::Cow::into_owned)
+                    (
+                        member.name_bytes(),
+                        name.ok().map(std::borrow::Cow::into_owned),
+                    )
                 })
                 .collect(),
             None => Vec::new(),
@@ -119,7 +124,10 @@ impl Existing {
         let names: Vec<Vec<u8>> = builder.names().map(<[u8]>::to_vec).collect();
         let added: HashSet<&[u8]> = names[self.kept..].iter().map(Vec::as_slice).collect();
         for (index, (id, name)) in ids.iter().zip(&names).take(self.kept).enumerate() {
-            let decoded = decoded.get(index).and_then(Option::as_deref);
+            let decoded = decoded
+                .get(index)
+                .filter(|(stored, _)| *stored == name.as_slice())
+                .and_then(|(_, decoded)| decoded.as_deref());
             if added.contains(name.as_slice()) || decoded.is_some_and(|name| added.contains(name)) {
                 builder.remove_by_id(*id)?;
                 self.payloads.retain(|payload| payload.id != *id);
