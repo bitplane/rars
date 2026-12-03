@@ -247,8 +247,9 @@ await check("RarWriter.fromArchive carries members over, and edits before writin
   const whole = await RarArchive.open(joined);
   assert.deepEqual(whole.entries.map((entry) => entry.name), ["big.bin", "small.txt"]);
   assert.deepEqual(await whole.get("big.bin").bytes(), big);
-  // Too small a staging limit refuses the write.
-  const capped = await RarWriter.fromArchive(archive, { maxStagedBytes: 1 });
+  // Too small a staging limit refuses the write. Preserved, these members would keep
+  // their packed data and stage nothing.
+  const capped = await RarWriter.fromArchive(archive, { maxStagedBytes: 1, preserve: false });
   await assert.rejects(capped.bytes(), (error) => error.code === "RESOURCE_LIMIT");
 });
 

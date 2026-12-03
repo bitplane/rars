@@ -358,7 +358,8 @@ def test_corrupt_lazy_payload_preserves_existing_destination(tmp_path):
     else:
         pytest.fail("missing stored payload")
     source = rars.RarFile(bytes(data))
-    builder = rars.RarBuilder.from_archive(source)
+    # Preserved, the member would keep its packed data, corruption and all.
+    builder = rars.RarBuilder.from_archive(source, preserve=False)
     destination = tmp_path / "existing.rar"
     destination.write_bytes(b"keep")
     with pytest.raises(rars.BadRarFile):

@@ -37,11 +37,16 @@ def test_mixed_unpackers_keep_archive_requirement_even_after_removing_newer_memb
     assert output.read("second") == b"second" * 100
     assert output.getinfo("first").is_encrypted == (password is not None)
     assert not output.getinfo("second").is_encrypted
-    assert all(meta[3] == max(versions) for meta in file_metadata(data))
+    # A plain member keeps its packed data and the unpacker version that
+    # decodes it; an encrypted RAR 1.5 or 2.0 one is coded to the archive's.
+    expected = [versions[0] if password is None else max(versions), versions[1]]
+    assert [meta[3] for meta in file_metadata(data)] == expected
     check_unrar(tmp_path, data)
     editor.remove("first" if versions[0] > versions[1] else "second")
+    editor.add_bytes(b"added" * 100, "added", mtime=DOS_TIME)
     data = editor.to_bytes()
-    assert file_metadata(data)[0][3] == max(versions)
+    assert file_metadata(data)[-1][3] == max(versions)
+    assert rars.RarFile(data, password=password).read("added") == b"added" * 100
     check_unrar(tmp_path, data)
 
 

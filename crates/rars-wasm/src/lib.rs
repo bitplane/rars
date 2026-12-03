@@ -1921,7 +1921,9 @@ impl RarBuilder {
     /// settings and encryption, and refuses an archive whose settings can't be
     /// kept; otherwise it writes RAR 5 at level 3. Payloads are decoded and
     /// verified when the archive is written, held in memory, up to
-    /// `maxStagedBytes` when given.
+    /// `maxStagedBytes` when given. With `preserve`, the files of a single
+    /// non-solid archive keep their packed data instead, copied as it is
+    /// written; an encrypted one only once the password is shown to open it.
     #[wasm_bindgen(js_name = fromArchive)]
     pub fn from_archive(
         archive: &RarFile,
@@ -1954,9 +1956,12 @@ impl RarBuilder {
                 ));
             }
         }
-        let (inner, payloads) = first
-            .rewrite_builder(later, options, preserve)
-            .map_err(js_error)?;
+        let (inner, payloads) = if preserve && later.is_empty() {
+            first.rewrite_builder_copying(options)
+        } else {
+            first.rewrite_builder(later, options, preserve)
+        }
+        .map_err(js_error)?;
         Ok(Self {
             inner,
             resources: rars_rs::WriterResources::default(),

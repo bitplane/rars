@@ -519,7 +519,8 @@ export function createApi(runtime) {
      * source's format, settings and encryption, and refuses one whose settings can't be
      * kept; `preserve: false` writes RAR 5 at level 3. Members' data is decoded and
      * verified when the archive is written, so the source must still be readable then;
-     * `maxStagedBytes` caps the decoded data held at once.
+     * `maxStagedBytes` caps the decoded data held at once. With `preserve`, the files of a
+     * single non-solid archive keep their packed data instead, copied as it is written.
      */
     static async fromArchive(archive, options) {
       if (!(archive instanceof RarArchive)) throw new TypeError("archive must be a RarArchive");

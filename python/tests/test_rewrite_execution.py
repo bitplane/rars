@@ -47,7 +47,7 @@ def test_limit_is_lazy_per_write_and_counts_only_retained_payloads(tmp_path):
     destination = tmp_path / "existing.rar"
     destination.write_bytes(b"keep")
     builder = rars.RarBuilder.from_archive(
-        rars.RarFile(source_archive()), max_staged_bytes=13,
+        rars.RarFile(source_archive()), max_staged_bytes=13, preserve=False,
     )
     with pytest.raises(rars.LimitExceeded, match="rewrite staging limit"):
         builder.write(destination, overwrite=True)
@@ -66,7 +66,7 @@ def test_default_directory_and_cleanup_after_writer_callback_failure(tmp_path, m
     output_dir = tmp_path / "output"
     output_dir.mkdir()
     monkeypatch.chdir(cwd)
-    builder = rars.RarBuilder.from_archive(rars.RarFile(source_archive()))
+    builder = rars.RarBuilder.from_archive(rars.RarFile(source_archive()), preserve=False)
     destination = output_dir / "archive.rar"
     destination.write_bytes(b"keep")
     expected = cwd if method == "to_bytes" else output_dir
@@ -109,13 +109,27 @@ def test_removed_corrupt_member_only_decoded_when_required_by_solid_history(tmp_
 def test_no_retained_payloads_need_no_staging_directory(tmp_path):
     builder = rars.RarBuilder.from_archive(
         rars.RarFile(source_archive()),
-        staging_dir=tmp_path / "missing", max_staged_bytes=0,
+        staging_dir=tmp_path / "missing", max_staged_bytes=0, preserve=False,
     )
     with pytest.raises(rars.LimitExceeded):
         builder.to_bytes()
     builder.remove("first")
     builder.remove("second")
     assert rars.RarFile(builder.to_bytes()).namelist() == ["empty"]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("format", ["rar13", "rar14", "rar15", "rar20", "rar29", "rar30", "rar40", "rar50", "rar70"])
+def test_preserved_non_solid_members_keep_their_packed_data_unstaged(tmp_path, format):
+    builder = rars.RarBuilder.from_archive(
+        rars.RarFile(source_archive(format)),
+        staging_dir=tmp_path / "missing", max_staged_bytes=0,
+    )
+    builder.add_bytes(b"added payload", "added")
+    output = rars.RarFile(builder.to_bytes())
+    assert output.namelist() == ["empty", "first", "second", "added"]
+    assert output.read("first") == b"first payload"
+    assert output.read("added") == b"added payload"
     assert list(tmp_path.iterdir()) == []
 
 
@@ -134,7 +148,7 @@ def test_staging_directory_error_does_not_publish(tmp_path):
 @pytest.mark.parametrize("solid", [False, True])
 def test_staging_progress_counts_decoded_dependencies_during_compression(tmp_path, solid):
     builder = rars.RarBuilder.from_archive(
-        rars.RarFile(source_archive(solid=solid)), staging_dir=tmp_path,
+        rars.RarFile(source_archive(solid=solid)), staging_dir=tmp_path, preserve=False,
     )
     builder.remove("first")
     events = []
@@ -158,7 +172,7 @@ def test_staging_progress_counts_decoded_dependencies_during_compression(tmp_pat
 def test_staging_callback_cancels_and_preserves_destination(tmp_path, format, when):
     original = rars.RarBuilder(version=format, level=0)
     original.add_bytes(b"payload" * 20000, "file")
-    builder = rars.RarBuilder.from_archive(rars.RarFile(original.to_bytes()))
+    builder = rars.RarBuilder.from_archive(rars.RarFile(original.to_bytes()), preserve=False)
     destination = tmp_path / "archive.rar"
     destination.write_bytes(b"keep")
     failure = RuntimeError("cancel staging")
