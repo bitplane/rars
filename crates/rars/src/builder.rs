@@ -287,7 +287,13 @@ pub struct Builder {
     compression_method: Option<rar15_40::Rar29Method>,
     archive_name: Option<Vec<u8>>,
     volume_size: Option<usize>,
-    entries: Vec<BuilderEntry>,
+    // Boxed: moving or removing a member shifts the ones after it, and the
+    // entries are large.
+    #[allow(clippy::vec_box)]
+    entries: Vec<Box<BuilderEntry>>,
+    /// Each entry's ID, in queue order, so finding one reads this rather
+    /// than every entry.
+    ids: Vec<usize>,
     next_entry_id: usize,
     allow_duplicate_names: bool,
 }
@@ -317,6 +323,7 @@ impl Builder {
             archive_name: None,
             volume_size: None,
             entries: Vec::new(),
+            ids: Vec::new(),
             next_entry_id: 0,
             allow_duplicate_names: false,
         }
@@ -1193,17 +1200,12 @@ impl Builder {
     }
 
     fn index_by_id(&self, id: usize) -> Result<usize> {
-        // IDs are handed out in queue order, so the queue is sorted by ID
-        // until a member is moved. A hit is right even when it isn't sorted;
+        // IDs are handed out in queue order, so they stay sorted until a
+        // member is moved. A hit is right even when it isn't sorted;
         // only a miss needs the scan.
-        self.entries
-            .binary_search_by_key(&id, |entry| entry.id)
-            .or_else(|_| {
-                self.entries
-                    .iter()
-                    .position(|entry| entry.id == id)
-                    .ok_or(())
-            })
+        self.ids
+            .binary_search(&id)
+            .or_else(|_| self.ids.iter().position(|&each| each == id).ok_or(()))
             .map_err(|_| Error::EntryNotFound)
     }
 
@@ -1237,6 +1239,7 @@ impl Builder {
             }
         }
         self.entries.remove(index);
+        self.ids.remove(index);
         Ok(())
     }
 
@@ -1252,12 +1255,24 @@ impl Builder {
             return Ok(());
         }
         let targets = self.redirection_targets();
-        let to = if from < to { to - 1 } else { to };
-        let entry = self.entries.remove(from);
-        self.entries.insert(to, entry);
-        if self.redirection_targets() != targets {
-            let entry = self.entries.remove(to);
-            self.entries.insert(from, entry);
+        // The member is at one end of the span and goes to the other end.
+        let (span, forward) = if from < to {
+            (from..to, true)
+        } else {
+            (to..from + 1, false)
+        };
+        fn rotate<T>(items: &mut [T], forward: bool) {
+            if forward {
+                items.rotate_left(1);
+            } else {
+                items.rotate_right(1);
+            }
+        }
+        rotate(&mut self.entries[span.clone()], forward);
+        rotate(&mut self.ids[span.clone()], forward);
+        if !targets.is_empty() && self.redirection_targets() != targets {
+            rotate(&mut self.entries[span.clone()], !forward);
+            rotate(&mut self.ids[span], !forward);
             return Err(Error::InvalidArgument(
                 "moving this member would retarget a hard link or file copy",
             ));
@@ -1356,7 +1371,8 @@ impl Builder {
             .ok_or(Error::InvalidArgument("member ID overflow"))?;
         entry.id = self.next_entry_id;
         self.next_entry_id = next;
-        self.entries.push(entry);
+        self.ids.push(entry.id);
+        self.entries.push(Box::new(entry));
         Ok(())
     }
 
