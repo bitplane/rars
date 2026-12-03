@@ -224,7 +224,7 @@ fn decoder_refuses_literal_past_declared_output_size() {
     let mut decoder = Unpack15::new();
     decoder.target = 0;
     assert_eq!(
-        decoder.put_byte(b'x', &mut Vec::new()),
+        decoder.put_byte(b'x'),
         Err(Error::InvalidData("RAR 1.3 literal exceeds output size"))
     );
 }
@@ -261,10 +261,12 @@ fn decoder_reads_far_short_match_token() {
     decoder.unp_ptr = 0x8000;
     decoder.window[..5].copy_from_slice(b"abcde");
     let mut output = Vec::new();
-    decoder.short_lz(&mut output).unwrap();
+    decoder.short_lz().unwrap();
+    decoder.flush_output(&mut output).unwrap();
     assert_eq!(decoder.buf60, 1);
     assert!(output.is_empty(), "Buf60 toggle emits no match");
-    decoder.short_lz(&mut output).unwrap();
+    decoder.short_lz().unwrap();
+    decoder.flush_output(&mut output).unwrap();
     assert_eq!(output, b"abcde");
     assert_eq!(decoder.token_stats.short_matches, 1);
 }
@@ -311,7 +313,8 @@ fn old_distance_all_ones_length_does_not_toggle_buf60_for_other_codes() {
         decoder.window[0] = b'a';
         decoder.old_dist[(0usize.wrapping_sub(code - 9)) & 3] = 1;
         let mut output = Vec::new();
-        decoder.short_lz(&mut output).unwrap();
+        decoder.short_lz().unwrap();
+        decoder.flush_output(&mut output).unwrap();
         assert_eq!(output, vec![b'a'; 257]);
         assert_eq!(decoder.buf60, 0);
     }
@@ -323,7 +326,8 @@ fn zero_distance_after_window_wrap_retains_historical_zero_fill() {
     decoder.first_win_done = true;
     decoder.target = 3;
     let mut output = Vec::new();
-    decoder.copy_string(0, 3, &mut output).unwrap();
+    decoder.copy_string(0, 3).unwrap();
+    decoder.flush_output(&mut output).unwrap();
     assert_eq!(output, [0; 3]);
 }
 
@@ -345,7 +349,8 @@ fn decoder_reads_stmode_short_match_token() {
         decoder.unp_ptr = 1;
         decoder.window[0] = b'A';
         let mut output = Vec::new();
-        decoder.huff_decode(&mut output).unwrap();
+        decoder.huff_decode().unwrap();
+        decoder.flush_output(&mut output).unwrap();
         assert_eq!(output, vec![b'A'; length]);
         assert_eq!(decoder.token_stats.st_matches, 1);
     }

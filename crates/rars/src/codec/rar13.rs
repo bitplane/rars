@@ -41,6 +41,13 @@ const POS_HF3: &[u16] = &[0, 0, 0, 0, 0, 0, 0, 2, 16, 218, 251, 0, 0];
 const DEC_HF4: &[u16] = &[0xff00, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff];
 const POS_HF4: &[u16] = &[0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0];
 
+const WINDOW_SIZE: usize = 0x10000;
+const WINDOW_MASK: usize = WINDOW_SIZE - 1;
+/// Decoded output is handed on once this much is pending. One step writes
+/// at most a few hundred bytes, so the pending bytes never wrap onto
+/// themselves in the 64 KiB window.
+const FLUSH_PENDING_AT: usize = 0x8000;
+
 const SHORT_LEN1: [u8; 16] = [1, 3, 4, 4, 5, 6, 7, 8, 8, 4, 4, 5, 6, 6, 4, 0];
 const SHORT_XOR1: [u8; 15] = [
     0x00, 0xa0, 0xd0, 0xe0, 0xf0, 0xf8, 0xfc, 0xfe, 0xff, 0xc0, 0x80, 0x90, 0x98, 0x9c, 0xb0,
@@ -119,6 +126,10 @@ pub(crate) struct Reader15State {
     pub(crate) input_cut: bool,
     window: Buffer<u8>,
     unp_ptr: usize,
+    // Decoded bytes still to be handed to the caller's writer: the last
+    // `pending` bytes written to the window from `pending_start`.
+    pending_start: usize,
+    pending: usize,
     prev_ptr: usize,
     first_win_done: bool,
     // State names follow RAR13_FORMAT_SPECIFICATION.md §6 so the codec state
@@ -206,8 +217,10 @@ impl Reader15State {
             output_written: 0,
             step_start: 0,
             input_cut: false,
-            window: Buffer::filled(0x10000, 0, allowance)?,
+            window: Buffer::filled(WINDOW_SIZE, 0, allowance)?,
             unp_ptr: 0,
+            pending_start: 0,
+            pending: 0,
             prev_ptr: 0,
             first_win_done: false,
             ch_set: [0; 256],
@@ -255,6 +268,10 @@ impl Reader15State {
             input_cut: self.input_cut,
             window: Buffer::copied(&self.window, &self.window.allowance())?,
             unp_ptr: self.unp_ptr,
+            // A copy is only ever resumed after the original's output was
+            // flushed, so it starts with nothing pending.
+            pending_start: self.unp_ptr,
+            pending: 0,
             prev_ptr: self.prev_ptr,
             first_win_done: self.first_win_done,
             ch_set: self.ch_set,
@@ -420,11 +437,12 @@ impl Reader15State {
             if self.bits.only_zero_padding_left() {
                 break true;
             }
-            if self.decode_step(&mut sink).is_err() {
+            if self.decode_step().is_err() || self.flush_output(&mut sink).is_err() {
                 break false;
             }
             decoded = true;
         };
+        self.pending = 0;
         if let Some(mut saved) = saved.filter(|_| !clean) {
             std::mem::swap(&mut *saved, self);
         }
@@ -459,6 +477,19 @@ impl Reader15State {
         out: &mut impl Write,
         src: &mut dyn Read,
     ) -> Result<()> {
+        let result = self.decode_steps_until(target, out, src);
+        // The caller truncates `out` by `output_written` after a failure, so
+        // everything decoded must have reached it by then.
+        let flushed = self.flush_output(out);
+        result.and(flushed)
+    }
+
+    fn decode_steps_until(
+        &mut self,
+        target: usize,
+        out: &mut impl Write,
+        src: &mut dyn Read,
+    ) -> Result<()> {
         let mut poller = self.read_control.poller();
         while self.output_written < target {
             poller.check_codec(self.output_written)?;
@@ -478,7 +509,10 @@ impl Reader15State {
                 self.tail = self.checkpoint();
             }
             self.step_start = self.output_written;
-            self.decode_step(out)?;
+            self.decode_step()?;
+            if self.pending >= FLUSH_PENDING_AT {
+                self.flush_output(out)?;
+            }
         }
         if self.output_written == self.target && self.bits.read_past_end() {
             // The declared size was reached only by decoding zeros past the
@@ -488,7 +522,7 @@ impl Reader15State {
         Ok(())
     }
 
-    fn decode_step(&mut self, out: &mut impl Write) -> Result<()> {
+    fn decode_step(&mut self) -> Result<()> {
         if self.flags_cnt == -2 {
             self.get_flags_buf()?;
             self.flags_cnt = 8;
@@ -499,7 +533,7 @@ impl Reader15State {
         self.prev_ptr = self.unp_ptr;
 
         if self.st_mode {
-            return self.huff_decode(out);
+            return self.huff_decode();
         }
 
         self.flags_cnt -= 1;
@@ -511,9 +545,9 @@ impl Reader15State {
         if self.flag_buf & 0x80 != 0 {
             self.flag_buf = (self.flag_buf << 1) & 0xff;
             if self.nlzb > self.nhfb {
-                self.long_lz(out)
+                self.long_lz()
             } else {
-                self.huff_decode(out)
+                self.huff_decode()
             }
         } else {
             self.flag_buf = (self.flag_buf << 1) & 0xff;
@@ -525,13 +559,13 @@ impl Reader15State {
             if self.flag_buf & 0x80 != 0 {
                 self.flag_buf = (self.flag_buf << 1) & 0xff;
                 if self.nlzb > self.nhfb {
-                    self.huff_decode(out)
+                    self.huff_decode()
                 } else {
-                    self.long_lz(out)
+                    self.long_lz()
                 }
             } else {
                 self.flag_buf = (self.flag_buf << 1) & 0xff;
-                self.short_lz(out)
+                self.short_lz()
             }
         }
     }
@@ -558,7 +592,7 @@ impl Reader15State {
         self.init_huff();
     }
 
-    fn short_lz(&mut self, out: &mut impl Write) -> Result<()> {
+    fn short_lz(&mut self) -> Result<()> {
         self.num_huf = 0;
         let mut bit_field = self.bits.get_bits();
         if self.l_count == 2 {
@@ -569,7 +603,7 @@ impl Reader15State {
                     self.token_stats.repeat_matches += 1;
                     self.token_stats.repeat_match_bytes += u64::from(self.last_length);
                 }
-                self.copy_string(self.last_dist, self.last_length, out)?;
+                self.copy_string(self.last_dist, self.last_length)?;
                 return Ok(());
             }
             bit_field = (bit_field << 1) & 0xffff;
@@ -611,7 +645,7 @@ impl Reader15State {
                     self.token_stats.repeat_matches += 1;
                     self.token_stats.repeat_match_bytes += u64::from(self.last_length);
                 }
-                self.copy_string(self.last_dist, self.last_length, out)?;
+                self.copy_string(self.last_dist, self.last_length)?;
                 return Ok(());
             }
             if length == 14 {
@@ -626,7 +660,7 @@ impl Reader15State {
                     self.token_stats.short_matches += 1;
                     self.token_stats.short_match_bytes += u64::from(length);
                 }
-                self.copy_string(distance, length, out)?;
+                self.copy_string(distance, length)?;
                 return Ok(());
             }
 
@@ -665,7 +699,7 @@ impl Reader15State {
                     self.token_stats.old_distance_far += 1;
                 }
             }
-            self.copy_string(distance, length, out)?;
+            self.copy_string(distance, length)?;
             return Ok(());
         }
 
@@ -689,10 +723,10 @@ impl Reader15State {
             self.token_stats.short_matches += 1;
             self.token_stats.short_match_bytes += u64::from(length);
         }
-        self.copy_string(distance, length, out)
+        self.copy_string(distance, length)
     }
 
-    fn long_lz(&mut self, out: &mut impl Write) -> Result<()> {
+    fn long_lz(&mut self) -> Result<()> {
         self.num_huf = 0;
         self.nlzb += 16;
         if self.nlzb > 0xff {
@@ -786,10 +820,10 @@ impl Reader15State {
             self.token_stats.long_far_matches += 1;
             self.token_stats.long_far_match_bytes += u64::from(length);
         }
-        self.copy_string(distance, length, out)
+        self.copy_string(distance, length)
     }
 
-    fn huff_decode(&mut self, out: &mut impl Write) -> Result<()> {
+    fn huff_decode(&mut self) -> Result<()> {
         let bit_field = self.bits.get_bits();
 
         let mut byte_place = if self.avr_plc > 0x75ff {
@@ -827,7 +861,7 @@ impl Reader15State {
                     self.token_stats.st_matches += 1;
                     self.token_stats.st_match_bytes += u64::from(length);
                 }
-                self.copy_string(distance, length, out)?;
+                self.copy_string(distance, length)?;
                 return Ok(());
             }
             byte_place -= 1;
@@ -854,7 +888,7 @@ impl Reader15State {
             self.token_stats.literals += 1;
         }
         if self.output_written < self.target {
-            self.put_byte(byte, out)?;
+            self.put_byte(byte)?;
         } else {
             // Past the declared size, kept only for the next solid member.
             self.push_window(byte);
@@ -926,39 +960,78 @@ impl Reader15State {
             + pos_tab[start_pos as usize] as u32
     }
 
-    fn copy_string(&mut self, distance: u32, length: u32, out: &mut impl Write) -> Result<()> {
-        let zero_fill = (!self.first_win_done && distance as usize > self.unp_ptr)
-            || distance as usize > 0x10000
+    fn copy_string(&mut self, distance: u32, length: u32) -> Result<()> {
+        let length = length as usize;
+        let distance = distance as usize;
+        let zero_fill = (!self.first_win_done && distance > self.unp_ptr)
+            || distance > 0x10000
             || distance == 0;
-        for _ in 0..length {
-            let byte = if zero_fill {
-                0
+        // Bytes past the declared size go to the window only, for the next
+        // solid member.
+        let output = length.min(self.target.saturating_sub(self.output_written));
+        if output > 0 && self.pending == 0 {
+            self.pending_start = self.unp_ptr;
+        }
+        let dst = self.unp_ptr;
+        if zero_fill {
+            if dst + length <= WINDOW_SIZE {
+                self.window[dst..dst + length].fill(0);
             } else {
-                self.window[(self.unp_ptr.wrapping_sub(distance as usize)) & 0xffff]
-            };
-            if self.output_written < self.target {
-                self.put_byte(byte, out)?;
+                for index in 0..length {
+                    self.window[(dst + index) & WINDOW_MASK] = 0;
+                }
+            }
+        } else {
+            let src = dst.wrapping_sub(distance) & WINDOW_MASK;
+            if distance >= length && src + length <= WINDOW_SIZE && dst + length <= WINDOW_SIZE {
+                self.window.copy_within(src..src + length, dst);
             } else {
-                // Past the declared size, kept only for the next solid member.
-                self.push_window(byte);
+                for index in 0..length {
+                    self.window[(dst + index) & WINDOW_MASK] =
+                        self.window[(src + index) & WINDOW_MASK];
+                }
             }
         }
+        self.unp_ptr = (dst + length) & WINDOW_MASK;
+        self.pending += output;
+        self.output_written += output;
         Ok(())
     }
 
-    fn put_byte(&mut self, byte: u8, out: &mut impl Write) -> Result<()> {
+    fn put_byte(&mut self, byte: u8) -> Result<()> {
         if self.output_written >= self.target {
             return Err(Error::InvalidData("RAR 1.3 literal exceeds output size"));
         }
+        if self.pending == 0 {
+            self.pending_start = self.unp_ptr;
+        }
         self.push_window(byte);
-        out.write_all(&[byte]).map_err(Error::from)?;
+        self.pending += 1;
         self.output_written += 1;
         Ok(())
     }
 
     fn push_window(&mut self, byte: u8) {
         self.window[self.unp_ptr] = byte;
-        self.unp_ptr = (self.unp_ptr + 1) & 0xffff;
+        self.unp_ptr = (self.unp_ptr + 1) & WINDOW_MASK;
+    }
+
+    /// Hands the decoded bytes not yet written to `out`, in at most two runs
+    /// where they wrap around the window.
+    fn flush_output(&mut self, out: &mut impl Write) -> Result<()> {
+        if self.pending == 0 {
+            return Ok(());
+        }
+        let start = self.pending_start;
+        let end = start + self.pending;
+        self.pending = 0;
+        if end <= WINDOW_SIZE {
+            out.write_all(&self.window[start..end])
+        } else {
+            out.write_all(&self.window[start..])
+                .and_then(|()| out.write_all(&self.window[..end - WINDOW_SIZE]))
+        }
+        .map_err(Error::from)
     }
 
     fn remember_match(&mut self, distance: u32, length: u32) {
@@ -1057,15 +1130,19 @@ impl ReaderBits {
         })
     }
 
+    /// The next 16 bits, most significant first. Bits past the end of the
+    /// input read as zeros.
+    #[inline]
     fn get_bits(&self) -> u32 {
-        let mut value = 0u32;
-        for i in 0..16 {
-            value <<= 1;
-            let bit_index = self.bit_pos + i;
-            let byte = self.input.get(bit_index / 8).copied().unwrap_or(0);
-            value |= ((byte >> (7 - (bit_index % 8))) & 1) as u32;
-        }
-        value
+        let byte = self.bit_pos / 8;
+        let word = match self.input.get(byte..byte + 3) {
+            Some(bytes) => u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]),
+            None => {
+                let at = |index| u32::from(self.input.get(byte + index).copied().unwrap_or(0));
+                (at(0) << 16) | (at(1) << 8) | at(2)
+            }
+        };
+        (word >> (8 - self.bit_pos % 8)) & 0xffff
     }
 
     fn add_bits(&mut self, count: usize) {
