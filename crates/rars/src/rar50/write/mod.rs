@@ -556,14 +556,12 @@ fn write_archive_reporting(
 /// source that cannot say how long it is takes the largest window the writer
 /// fits on its own, rather than the smallest.
 fn dictionary_reach(entries: &[ArchiveEntry], solid: bool) -> u64 {
-    let sizes = entries
-        .iter()
-        .map(|entry| entry.source.len().unwrap_or(u64::MAX));
-    if solid {
-        sizes.fold(0u64, u64::saturating_add)
-    } else {
-        sizes.max().unwrap_or(0)
-    }
+    crate::write_plan::dictionary_reach(
+        entries
+            .iter()
+            .map(|entry| entry.source.len().unwrap_or(u64::MAX)),
+        solid,
+    )
 }
 
 fn compression_plan(

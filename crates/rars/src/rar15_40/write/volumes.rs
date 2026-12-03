@@ -136,8 +136,7 @@ pub(super) fn split_members(
     // stored one is, rather than loaded and handed back as a copy of itself.
     // The set is still a compressed one: its headers are unchanged.
     let codes = coding.at_level(options.compression_level).compresses();
-    let mut total_bytes = 0u64;
-    let mut largest_member = 0u64;
+    let mut sizes = Vec::with_capacity(members.len());
     for member in members {
         let len = member.unpacked_size().map_err(|error| {
             crate::write_stream::member_error(error, member.name, "reading source")
@@ -161,9 +160,11 @@ pub(super) fn split_members(
                 feature: "volume_file_comment",
             });
         }
-        total_bytes = total_bytes.saturating_add(len);
-        largest_member = largest_member.max(len);
+        sizes.push(len);
     }
+    let total_bytes = sizes
+        .iter()
+        .fold(0u64, |total, &size| total.saturating_add(size));
     let header_password = if options.features.header_encryption {
         validate_header_encrypted_archive_options(
             options.target,
@@ -189,9 +190,8 @@ pub(super) fn split_members(
         return Err(Error::InvalidArgument("volume size must be non-zero"));
     }
     let solid = options.features.solid && compresses;
-    if compresses && options.dictionary_size.is_none() {
-        // A solid run is one stream, so its window reaches back across members.
-        let reach = if solid { total_bytes } else { largest_member };
+    if options.dictionary_size.is_none() {
+        let reach = crate::write_plan::dictionary_reach(sizes, solid);
         options.dictionary_size = Some(fitted_dictionary_size(options.target, reach));
     }
 
