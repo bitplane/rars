@@ -1336,19 +1336,10 @@ impl Builder {
         let reporting = Some(ProgressReporter(&progress));
         check_cancelled(reporting)?;
         match output {
-            SingleOutput::File(output) if self.format.family() == ArchiveFamily::Rar15To40 => {
+            SingleOutput::File(output) => {
                 let mut output = EmissionWriter::new(output, reporting);
-                self.write_rar15_single(
-                    rar15_40::seekable_output(&mut output),
-                    resources,
-                    Some(&progress),
-                )?;
-                output.finish()
-            }
-            SingleOutput::File(output) if self.format.family() == ArchiveFamily::Rar13 => {
-                let mut output = EmissionWriter::new(output, reporting);
-                self.write_rar13_single(
-                    rar13::seekable_output(&mut output),
+                self.write_legacy_single(
+                    crate::write_stream::seekable_output(&mut output),
                     resources,
                     Some(&progress),
                 )?;
@@ -1765,14 +1756,23 @@ impl Builder {
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
+        self.write_legacy_single(
+            crate::write_stream::stream_output(output),
+            resources,
+            progress,
+        )
+    }
+
+    fn write_legacy_single(
+        &self,
+        output: CallerOutput<'_>,
+        resources: &WriterResources,
+        progress: Option<&dyn WriteProgress>,
+    ) -> Result<()> {
         match self.format.family() {
             ArchiveFamily::Rar50Plus => unreachable!("RAR 5/7 use the streaming writer"),
-            ArchiveFamily::Rar15To40 => {
-                self.write_rar15_single(rar15_40::stream_output(output), resources, progress)
-            }
-            ArchiveFamily::Rar13 => {
-                self.write_rar13_single(rar13::stream_output(output), resources, progress)
-            }
+            ArchiveFamily::Rar15To40 => self.write_rar15_single(output, resources, progress),
+            ArchiveFamily::Rar13 => self.write_rar13_single(output, resources, progress),
         }
     }
 

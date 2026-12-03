@@ -18,7 +18,8 @@ use crate::streaming::{MemoryPermit, WriterResources};
 use crate::write_plan::{MemberCoding, PlanShape, WriterOption};
 use crate::write_progress::{ProgressReporter, WorkTracker};
 use crate::write_stream::{
-    CallerOutput, CancellableOutput, MemberBytes, MemberPayload, Output, SeekWrite,
+    seekable_output, stream_output, CallerOutput, CancellableOutput, MemberBytes, MemberPayload,
+    Output, SeekWrite,
 };
 use crate::FeatureSet;
 use crate::{WriteOperation, WriteProgress, WriteProgressEvent};
@@ -431,15 +432,6 @@ pub fn write_seekable_archive_to<W: Write + Seek>(
         None,
         None,
     )
-}
-
-/// An output that cannot seek, large members spooled.
-pub(crate) fn stream_output(output: &mut dyn Write) -> CallerOutput<'_> {
-    CallerOutput::stream(output).streaming_above(stream_members_above())
-}
-
-pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
-    CallerOutput::seekable(output).streaming_above(stream_members_above())
 }
 
 /// Streams one member: patched in place, or spooled first.
@@ -4024,26 +4016,16 @@ pub fn write_stored_volumes(
     options: WriterOptions,
     volume_size: usize,
 ) -> Result<Vec<Vec<u8>>> {
-    write_stored_volumes_with_progress(entry, options, None, volume_size, None)
-}
-
-pub(crate) fn write_stored_volumes_with_progress(
-    entry: StoredEntry<'_>,
-    options: WriterOptions,
-    archive_comment: Option<&[u8]>,
-    volume_size: usize,
-    progress: Option<&dyn WriteProgress>,
-) -> Result<Vec<Vec<u8>>> {
     let mut sink = crate::volume_sink::CollectedVolumes::new();
     volumes::split_members(
         &[Member::from_stored(&entry)],
         options,
         &MemberCoding::Stored,
-        archive_comment,
+        None,
         volume_size,
         &mut sink,
         &WriterResources::default(),
-        progress,
+        None,
     )?;
     Ok(sink.take())
 }
@@ -4065,22 +4047,12 @@ pub fn write_compressed_volumes_with_progress(
     volume_size: usize,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<Vec<Vec<u8>>> {
-    write_compressed_volumes_with_comment_and_progress(entry, options, None, volume_size, progress)
-}
-
-pub(crate) fn write_compressed_volumes_with_comment_and_progress(
-    entry: FileEntry<'_>,
-    options: WriterOptions,
-    archive_comment: Option<&[u8]>,
-    volume_size: usize,
-    progress: Option<&dyn WriteProgress>,
-) -> Result<Vec<Vec<u8>>> {
     let mut sink = crate::volume_sink::CollectedVolumes::new();
     volumes::split_members(
         &[Member::from_file(&entry)],
         options,
         &MemberCoding::Compressed,
-        archive_comment,
+        None,
         volume_size,
         &mut sink,
         &WriterResources::default(),
