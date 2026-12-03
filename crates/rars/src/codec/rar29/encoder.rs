@@ -6,6 +6,7 @@ use super::super::{
 };
 use super::standard_filters::rgb_predict;
 use super::*;
+use crate::codec::bit_writer::BitWriter;
 use std::io::Read;
 use std::ops::ControlFlow;
 
@@ -2491,12 +2492,14 @@ fn encode_vm_filter_record_inner(
     }
 
     let mut body = BitWriter::default();
-    body.write_encoded_u32(program_selector);
-    body.write_encoded_u32(
+    write_encoded_u32(&mut body, program_selector);
+    write_encoded_u32(
+        &mut body,
         u32::try_from(record.block_start)
             .map_err(|_| Error::InvalidData("RAR 2.9 VM block start overflows"))?,
     );
-    body.write_encoded_u32(
+    write_encoded_u32(
+        &mut body,
         u32::try_from(record.block_size)
             .map_err(|_| Error::InvalidData("RAR 2.9 VM block size overflows"))?,
     );
@@ -2513,12 +2516,13 @@ fn encode_vm_filter_record_inner(
         body.write_bits(mask, 7);
         for index in 0..7 {
             if let Some((_, value)) = record.init_regs.iter().find(|(reg, _)| *reg == index) {
-                body.write_encoded_u32(*value);
+                write_encoded_u32(&mut body, *value);
             }
         }
     }
     if include_code {
-        body.write_encoded_u32(
+        write_encoded_u32(
+            &mut body,
             u32::try_from(record.code.len())
                 .map_err(|_| Error::InvalidData("RAR 2.9 VM code size overflows"))?,
         );
@@ -2527,7 +2531,8 @@ fn encode_vm_filter_record_inner(
         }
     }
     if !record.global_data.is_empty() {
-        body.write_encoded_u32(
+        write_encoded_u32(
+            &mut body,
             u32::try_from(record.global_data.len())
                 .map_err(|_| Error::InvalidData("RAR 2.9 VM global data size overflows"))?,
         );
@@ -4861,72 +4866,21 @@ fn canonical_codes(lengths: &[u8]) -> Vec<Option<HuffmanCode>> {
     codes
 }
 
-/// Bits written most significant first, gathered in a word and moved to the
-/// bytes a word at a time.
-#[derive(Default)]
-struct BitWriter {
-    bytes: Vec<u8>,
-    /// The bits not yet in `bytes`, in the low `pending` bits.
-    word: u64,
-    pending: u32,
-}
-
-impl BitWriter {
-    fn write_bits(&mut self, value: u32, count: u8) {
-        let count = u32::from(count);
-        debug_assert!(count <= 32);
-        if count == 0 {
-            return;
-        }
-        let value = u64::from(value) & ((1u64 << count) - 1);
-        if self.pending + count > 64 {
-            self.flush_bytes();
-        }
-        self.word = (self.word << count) | value;
-        self.pending += count;
-    }
-
-    /// Moves the whole bytes the word holds into `bytes`.
-    fn flush_bytes(&mut self) {
-        let whole = self.pending / 8;
-        if whole == 0 {
-            return;
-        }
-        let rest = self.pending % 8;
-        let out = (self.word >> rest) << (64 - 8 * whole);
-        self.bytes
-            .extend_from_slice(&out.to_be_bytes()[..whole as usize]);
-        self.word &= (1u64 << rest) - 1;
-        self.pending = rest;
-    }
-
-    fn write_encoded_u32(&mut self, value: u32) {
-        if value < 16 {
-            self.write_bits(0, 2);
-            self.write_bits(value, 4);
-        } else if value < 256 {
-            self.write_bits(1, 2);
-            self.write_bits(value, 8);
-        } else if value <= 0xffff {
-            self.write_bits(2, 2);
-            self.write_bits(value, 16);
-        } else {
-            self.write_bits(3, 2);
-            self.write_bits(value >> 16, 16);
-            self.write_bits(value & 0xffff, 16);
-        }
-    }
-
-    fn write_bit(&mut self, bit: bool) {
-        self.write_bits(u32::from(bit), 1);
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        self.flush_bytes();
-        if self.pending != 0 {
-            self.bytes.push((self.word << (8 - self.pending)) as u8);
-        }
-        self.bytes
+/// RarVM's variable-width number: a two-bit size, then 4, 8, 16 or 32 bits.
+fn write_encoded_u32(bits: &mut BitWriter, value: u32) {
+    if value < 16 {
+        bits.write_bits(0, 2);
+        bits.write_bits(value, 4);
+    } else if value < 256 {
+        bits.write_bits(1, 2);
+        bits.write_bits(value, 8);
+    } else if value <= 0xffff {
+        bits.write_bits(2, 2);
+        bits.write_bits(value, 16);
+    } else {
+        bits.write_bits(3, 2);
+        bits.write_bits(value >> 16, 16);
+        bits.write_bits(value & 0xffff, 16);
     }
 }
 

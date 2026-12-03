@@ -4,6 +4,7 @@ use super::super::huffman;
 use super::super::match_finder;
 use super::super::noise::{self, NoiseScan};
 use super::*;
+use crate::codec::bit_writer;
 #[cfg(test)]
 use std::io::Write;
 
@@ -390,8 +391,8 @@ fn encode_table_slices(
             )?;
         }
     }
-    let bit_count = writer.bit_pos;
-    Ok((writer.bytes, bit_count))
+    let bit_count = writer.bit_len();
+    Ok((writer.try_finish()?, bit_count))
 }
 
 pub fn encode_compressed_block(
@@ -508,17 +509,15 @@ fn encode_literal_only_with_allowance(
     // malformed-table errors remain available on the public table encoder.
     let (table_data, table_bits) = encode_table_lengths_with_bit_count(&lengths, algorithm_version)
         .expect("generated literal table is valid");
-    let mut writer = BitWriter {
-        bytes: Buffer::copied(&table_data, allowance)?,
-        bit_pos: table_bits,
-    };
+    let mut writer = BitWriter::resume(Buffer::copied(&table_data, allowance)?, table_bits);
     for &byte in data {
         writer.try_write_bits(
             usize::from(literal_codes[byte as usize]),
             usize::from(literal_length),
         )?;
     }
-    encode_compressed_block_with_allowance(&writer.bytes, writer.bit_pos, true, true, allowance)
+    let bits = writer.bit_len();
+    encode_compressed_block_with_allowance(&writer.try_finish()?, bits, true, true, allowance)
 }
 
 pub fn encode_lz_member(data: &[u8], algorithm_version: u8) -> Result<Vec<u8>> {
@@ -3478,7 +3477,7 @@ fn encode_lz_block_with_allowance(
             progress,
             allowance,
         )?;
-        let payload = encode_token_payload(
+        let (payload, payload_bits) = encode_token_payload(
             tokens.iter().copied().map(PackedToken::decode),
             initial_filters,
             algorithm_version,
@@ -3487,8 +3486,8 @@ fn encode_lz_block_with_allowance(
         )?;
         drop(tokens);
         return encode_compressed_block_with_allowance(
-            &payload.bytes,
-            payload.bit_pos,
+            &payload,
+            payload_bits,
             true,
             is_last,
             allowance,
@@ -3552,20 +3551,14 @@ fn encode_token_block_with_allowance(
     is_last: bool,
     allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
-    let payload = encode_token_payload(
+    let (payload, payload_bits) = encode_token_payload(
         tokens.iter().copied(),
         &[],
         algorithm_version,
         distance_size,
         allowance,
     )?;
-    encode_compressed_block_with_allowance(
-        &payload.bytes,
-        payload.bit_pos,
-        true,
-        is_last,
-        allowance,
-    )
+    encode_compressed_block_with_allowance(&payload, payload_bits, true, is_last, allowance)
 }
 
 fn encode_token_payload(
@@ -3574,7 +3567,7 @@ fn encode_token_payload(
     algorithm_version: u8,
     distance_size: usize,
     allowance: &Allowance,
-) -> Result<BitWriter> {
+) -> Result<(Buffer<u8>, usize)> {
     let (lengths, stream_bits) =
         stream_lengths_and_bits(tokens.clone(), filters, distance_size, allowance)?;
 
@@ -3585,15 +3578,9 @@ fn encode_token_payload(
     let (table_data, table_bits) =
         encode_table_slices(lengths.slices(), algorithm_version, allowance)?;
     let payload_bits = table_bits + stream_bits;
-    let mut writer = BitWriter {
-        bytes: table_data,
-        bit_pos: table_bits,
-    };
-    writer
-        .bytes
-        .reserve_total_capacity(payload_bits.div_ceil(8))?;
+    let mut writer = BitWriter::resume(table_data, table_bits);
+    writer.reserve_total_bits(payload_bits)?;
     let mut state = EncoderMatchState::default();
-    let mut bits = PendingBits::default();
     for token in filters
         .iter()
         .copied()
@@ -3603,21 +3590,20 @@ fn encode_token_payload(
         match token {
             EncodeToken::Filter(filter) => {
                 let (code, len) = main_table.code_for_present_symbol(256);
-                bits.put(&mut writer, usize::from(code), usize::from(len));
-                bits.flush(&mut writer);
+                writer.write_bits(code, len);
                 // stream_lengths_and_bits validated this same record before
                 // its exact payload allocation was admitted.
                 write_valid_filter(&mut writer, filter);
             }
             EncodeToken::Literal(byte) => {
                 let (code, len) = main_table.code_for_present_symbol(byte as usize);
-                bits.put(&mut writer, usize::from(code), usize::from(len));
+                writer.write_bits(code, len);
             }
             EncodeToken::Match { length, distance } => {
                 match state.encode_valid_match(length, distance, distance_size) {
                     EncodedMatch::LastLengthRepeat => {
                         let (code, len) = main_table.code_for_present_symbol(257);
-                        bits.put(&mut writer, usize::from(code), usize::from(len));
+                        writer.write_bits(code, len);
                     }
                     EncodedMatch::RepeatDistance {
                         index,
@@ -3625,12 +3611,12 @@ fn encode_token_payload(
                         length_extra,
                     } => {
                         let (code, len) = main_table.code_for_present_symbol(258 + index);
-                        bits.put(&mut writer, usize::from(code), usize::from(len));
+                        writer.write_bits(code, len);
                         let (code, len) = length_table.code_for_present_symbol(length_slot);
-                        bits.put(&mut writer, usize::from(code), usize::from(len));
+                        writer.write_bits(code, len);
                         let length_extra_bits = length_slot_extra_bits(length_slot);
                         if length_extra_bits != 0 {
-                            bits.put(&mut writer, length_extra, usize::from(length_extra_bits));
+                            writer.write_bits(length_extra, usize::from(length_extra_bits));
                         }
                     }
                     EncodedMatch::New {
@@ -3641,22 +3627,22 @@ fn encode_token_payload(
                         distance_bit_count,
                     } => {
                         let (code, len) = main_table.code_for_present_symbol(262 + length_slot);
-                        bits.put(&mut writer, usize::from(code), usize::from(len));
+                        writer.write_bits(code, len);
                         let length_extra_bits = length_slot_extra_bits(length_slot);
                         if length_extra_bits != 0 {
-                            bits.put(&mut writer, length_extra, usize::from(length_extra_bits));
+                            writer.write_bits(length_extra, usize::from(length_extra_bits));
                         }
                         let (code, len) = distance_table.code_for_present_symbol(distance_slot);
-                        bits.put(&mut writer, usize::from(code), usize::from(len));
+                        writer.write_bits(code, len);
                         if distance_bit_count >= 4 {
                             if distance_bit_count > 4 {
-                                bits.put(&mut writer, distance_extra >> 4, distance_bit_count - 4);
+                                writer.write_bits(distance_extra >> 4, distance_bit_count - 4);
                             }
                             let (code, len) =
                                 align_table.code_for_present_symbol(distance_extra & 0x0f);
-                            bits.put(&mut writer, usize::from(code), usize::from(len));
+                            writer.write_bits(code, len);
                         } else if distance_bit_count != 0 {
-                            bits.put(&mut writer, distance_extra, distance_bit_count);
+                            writer.write_bits(distance_extra, distance_bit_count);
                         }
                     }
                 }
@@ -3664,42 +3650,8 @@ fn encode_token_payload(
             }
         }
     }
-    bits.flush(&mut writer);
-
-    debug_assert_eq!(writer.bit_pos, payload_bits);
-    Ok(writer)
-}
-
-/// Codes waiting to be written, most significant first, so that a token's
-/// several codes and the short tokens after it reach the writer in one call.
-#[derive(Default)]
-struct PendingBits {
-    value: u64,
-    count: usize,
-}
-
-impl PendingBits {
-    #[inline]
-    fn put(&mut self, writer: &mut BitWriter, value: usize, count: usize) {
-        debug_assert!(count < 64);
-        if self.count + count > 64 {
-            self.flush(writer);
-        }
-        let value = value as u64 & ((1u64 << count) - 1);
-        self.value = (self.value << count) | value;
-        self.count += count;
-    }
-
-    #[inline]
-    fn flush(&mut self, writer: &mut BitWriter) {
-        if self.count != 0 {
-            writer
-                .bytes
-                .write_msb_bits_admitted(&mut writer.bit_pos, self.value, self.count);
-            self.value = 0;
-            self.count = 0;
-        }
-    }
+    debug_assert_eq!(writer.bit_len(), payload_bits);
+    Ok((writer.finish(), payload_bits))
 }
 
 #[derive(Debug)]
@@ -4057,7 +4009,7 @@ fn stream_lengths_and_bits(
     let filter_record_bits = |filter: EncodeFilter| -> Result<usize> {
         let mut writer = BitWriter::with_allowance(allowance);
         try_write_filter(&mut writer, filter)?;
-        Ok(writer.bit_pos)
+        Ok(writer.bit_len())
     };
     for &filter in filters {
         extra_bits += filter_record_bits(filter)?;
@@ -4175,7 +4127,7 @@ fn token_stream_bits_after_tables(
             EncodeToken::Filter(filter) => {
                 let mut writer = BitWriter::with_allowance(&allowance);
                 try_write_filter(&mut writer, filter)?;
-                bits += usize::from(lengths.main[256]) + writer.bit_pos;
+                bits += usize::from(lengths.main[256]) + writer.bit_len();
             }
         }
     }
@@ -5239,7 +5191,7 @@ fn encode_single_pass_block(
     if progress.is_some_and(|report| !report(span)) {
         return Err(Error::Cancelled);
     }
-    let payload = encode_token_payload(
+    let (payload, payload_bits) = encode_token_payload(
         tokens.iter().copied().map(PackedToken::decode),
         NO_RECORDS,
         algorithm_version,
@@ -5247,13 +5199,7 @@ fn encode_single_pass_block(
         allowance,
     )?;
     drop(tokens);
-    encode_compressed_block_with_allowance(
-        &payload.bytes,
-        payload.bit_pos,
-        true,
-        is_last,
-        allowance,
-    )
+    encode_compressed_block_with_allowance(&payload, payload_bits, true, is_last, allowance)
 }
 
 fn lazy_tokens<T: From<EncodeToken>>(
@@ -5850,12 +5796,12 @@ fn write_valid_filter(writer: &mut BitWriter, filter: EncodeFilter) {
     match filter.filter_type {
         FilterType::Delta => {
             debug_assert!((1..=MAX_DELTA_CHANNELS).contains(&filter.channels));
-            writer.write_admitted_bits(0, 3);
-            writer.write_admitted_bits(filter.channels - 1, 5);
+            writer.write_bits(0, 3);
+            writer.write_bits(filter.channels - 1, 5);
         }
-        FilterType::E8 => writer.write_admitted_bits(1, 3),
-        FilterType::E8E9 => writer.write_admitted_bits(2, 3),
-        FilterType::Arm => writer.write_admitted_bits(3, 3),
+        FilterType::E8 => writer.write_bits(1, 3),
+        FilterType::E8E9 => writer.write_bits(2, 3),
+        FilterType::Arm => writer.write_bits(3, 3),
     }
 }
 
@@ -5870,9 +5816,9 @@ fn try_write_filter_data(writer: &mut BitWriter, value: u32) -> Result<()> {
 
 fn write_filter_data_admitted(writer: &mut BitWriter, value: u32) {
     let byte_count = filter_data_byte_count(value);
-    writer.write_admitted_bits(byte_count - 1, 2);
+    writer.write_bits(byte_count - 1, 2);
     for index in 0..byte_count {
-        writer.write_admitted_bits(((value >> (index * 8)) & 0xff) as usize, 8);
+        writer.write_bits(((value >> (index * 8)) & 0xff) as usize, 8);
     }
 }
 
@@ -5968,47 +5914,7 @@ impl EncoderCodeTable {
     }
 }
 
-struct BitWriter {
-    bytes: Buffer<u8>,
-    bit_pos: usize,
-}
-
-impl BitWriter {
-    #[cfg(test)]
-    fn new() -> Self {
-        Self::with_allowance(&Allowance::default())
-    }
-    #[cfg(test)]
-    fn write_bits(&mut self, value: usize, count: usize) {
-        self.try_write_bits(value, count).unwrap();
-    }
-    #[cfg(test)]
-    fn finish(self) -> Vec<u8> {
-        self.bytes.into_vec()
-    }
-}
-
-impl BitWriter {
-    fn with_allowance(allowance: &Allowance) -> Self {
-        Self {
-            bytes: Buffer::new(allowance),
-            bit_pos: 0,
-        }
-    }
-    #[inline]
-    fn try_write_bits(
-        &mut self,
-        value: usize,
-        count: usize,
-    ) -> std::result::Result<(), crate::codec::Error> {
-        self.bytes
-            .write_msb_bits(&mut self.bit_pos, value as u64, count)
-    }
-    fn write_admitted_bits(&mut self, value: usize, count: usize) {
-        self.bytes
-            .write_msb_bits_admitted(&mut self.bit_pos, value as u64, count);
-    }
-}
+type BitWriter = bit_writer::BitWriter<Buffer<u8>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LevelToken {

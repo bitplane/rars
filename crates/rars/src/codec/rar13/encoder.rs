@@ -1,5 +1,6 @@
 //! RAR13 member encoding and bit emission.
 use super::*;
+use crate::codec::bit_writer::BitWriter;
 use parse::Plan;
 use std::ops::ControlFlow;
 
@@ -288,7 +289,7 @@ impl Unpack15Encoder {
 
     pub fn with_options(options: EncodeOptions) -> Self {
         let mut encoder = Self {
-            bits: BitWriter::new(),
+            bits: BitWriter::default(),
             options,
             ch_set: [0; 256],
             ch_set_c: [0; 256],
@@ -326,7 +327,7 @@ impl Unpack15Encoder {
         if input.is_empty() {
             return Vec::new();
         }
-        self.bits = BitWriter::new();
+        self.bits = BitWriter::default();
         let mut pos = 0usize;
         while pos < input.len() {
             let mut flags = 0u8;
@@ -462,7 +463,7 @@ impl Unpack15Encoder {
     }
 
     fn start_member(&mut self) -> MemberState {
-        self.bits = BitWriter::new();
+        self.bits = BitWriter::default();
         // Everything the decoder drops at a member boundary has to be dropped
         // here too. The adaptive tables carry across a solid run, but the
         // short-LZ literal run does not: `Unpack15::init_member` clears it for
@@ -655,7 +656,7 @@ impl Unpack15Encoder {
 
     fn clone_for_planning(&self) -> Self {
         Self {
-            bits: BitWriter::new(),
+            bits: BitWriter::default(),
             options: self.options,
             ch_set: self.ch_set,
             ch_set_c: self.ch_set_c,
@@ -1780,42 +1781,6 @@ fn encode_decode_num_prefix(
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
-
-#[derive(Default)]
-struct BitWriter {
-    output: Vec<u8>,
-    bit_pos: usize,
-}
-
-impl BitWriter {
-    fn new() -> Self {
-        Self {
-            output: Vec::new(),
-            bit_pos: 0,
-        }
-    }
-
-    fn write_bits(&mut self, value: u32, count: usize) {
-        super::super::fast::write_msb_bits(
-            &mut self.output,
-            &mut self.bit_pos,
-            u64::from(value),
-            count,
-        );
-    }
-
-    /// Hands over the whole bytes written so far, keeping a part-filled one.
-    fn take_whole_bytes(&mut self) -> Vec<u8> {
-        let whole = self.bit_pos / 8;
-        let rest = self.output.split_off(whole);
-        self.bit_pos -= whole * 8;
-        std::mem::replace(&mut self.output, rest)
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.output
-    }
-}
 
 #[cfg(test)]
 #[path = "solid_regressions.rs"]

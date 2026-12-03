@@ -125,7 +125,7 @@ fn public_decoder_renormalizes_repeated_flags_without_losing_the_alphabet() {
 
 #[test]
 fn invalid_flag_rank_preserves_the_table_and_match_overrun_writes_nothing() {
-    let mut bits = super::BitWriter::new();
+    let mut bits = super::BitWriter::default();
     super::emit_decode_num(&mut bits, 256, 5, super::DEC_HF2, super::POS_HF2);
     let packed = bits.finish();
     let mut decoder = super::Unpack15::new();
@@ -373,11 +373,11 @@ fn long_length_cost_matches_emitted_bits_and_decoder_at_every_mode_boundary() {
         encoder.avr_ln2 = average;
         for code in 0..=255 {
             let length = encoder.long_lz_length_bit_cost(code);
-            let mut bits = super::BitWriter::new();
+            let mut bits = super::BitWriter::default();
             super::emit_long_lz_length(&mut bits, average, code);
-            assert_eq!(bits.bit_pos, length);
-            let field = (u32::from(bits.output[0]) << 8)
-                | u32::from(bits.output.get(1).copied().unwrap_or(0));
+            assert_eq!(bits.bit_len(), length);
+            let bytes = bits.finish();
+            let field = (u32::from(bytes[0]) << 8) | u32::from(bytes.get(1).copied().unwrap_or(0));
             if average >= 64 {
                 let (start, thresholds, ranks) = if average >= 122 {
                     (3, DEC_L2, POS_L2)
