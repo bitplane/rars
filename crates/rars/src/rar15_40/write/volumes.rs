@@ -295,11 +295,14 @@ pub(super) fn split_members(
                 file_crc,
                 held,
             }) => (Some(packed), unpacked_size, method, file_crc, held),
-            Some(_) => {
-                return Err(Error::WriterFailure(
-                    "compressed volume member came back uncoded",
-                ))
-            }
+            // Stored as it stands: its own bytes go into the volumes.
+            Some(EncodedMember {
+                payload: MemberPayload::Borrowed(_) | MemberPayload::Copied(_),
+                method,
+                unpacked_size,
+                file_crc,
+                held,
+            }) => (None, unpacked_size, method, file_crc, held),
             None => {
                 let len = member.unpacked_size()?;
                 if member.is_directory && len != 0 {

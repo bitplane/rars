@@ -942,10 +942,7 @@ fn encode_rar29_policy_filtered_payload(
     // An empty member is stored whatever was asked for. A filter over it is a
     // 0..0 range, which the codec refuses.
     if lz_method == 0x30 || data.is_empty() {
-        return Ok(EncodedPayload {
-            data: data.to_vec(),
-            method: 0x30,
-        });
+        return Ok(EncodedPayload::stored());
     }
     // The method byte carries the level that was asked for, not which engine
     // answered. RAR 2.9 signals PPMd inside the stream (our own decoder takes
@@ -1009,7 +1006,7 @@ fn encode_rar29_policy_filtered_payload(
             // encode it was always going to lose.
             if ppmd_trial && is_text_ppmd_candidate(data) {
                 let candidate = ppmd(None)?;
-                if candidate.data.len() < best.data.len() {
+                if candidate.packed_len(data.len()) < best.packed_len(data.len()) {
                     best = candidate;
                 }
             }
@@ -1123,10 +1120,7 @@ fn encode_rar29_lz_member(
         unpack29_encode_literals_with_options_and_progress(data, options, report)
     })?;
     if compressed.len() >= data.len() {
-        return Ok(EncodedPayload {
-            data: data.to_vec(),
-            method: 0x30,
-        });
+        return Ok(EncodedPayload::stored());
     }
     Ok(EncodedPayload {
         data: compressed,
@@ -1664,10 +1658,7 @@ fn encode_rar29_auto_filtered_member_with_progress(
         method: lz_method,
     };
     if best.data.len() >= data.len() {
-        return Ok(EncodedPayload {
-            data: data.to_vec(),
-            method: 0x30,
-        });
+        return Ok(EncodedPayload::stored());
     }
     Ok(best)
 }
@@ -1695,10 +1686,7 @@ fn encode_rar29_text_member(
         with_codec_progress(progress, |report| encode(report))
     })?;
     if best.len() >= data.len() {
-        return Ok(EncodedPayload {
-            data: data.to_vec(),
-            method: 0x30,
-        });
+        return Ok(EncodedPayload::stored());
     }
     Ok(EncodedPayload {
         data: best,
@@ -2734,8 +2722,27 @@ fn encode_measured<'a>(
             Some(resources),
         )?,
     };
-    drop(data);
-    let mut packed = payload.data;
+    // A store verdict writes the member's own bytes: moved when this write
+    // loaded them, and from the caller's or the source's otherwise.
+    let mut packed = match (payload.method, data) {
+        (0x30, std::borrow::Cow::Owned(data)) => data,
+        (0x30, std::borrow::Cow::Borrowed(_)) => {
+            if let Some(permit) = &mut held {
+                permit.shrink_to(WRITE_WORKSPACE);
+            }
+            return Ok(EncodedMember {
+                payload: member.bytes.stored(),
+                method: 0x30,
+                unpacked_size,
+                file_crc: Some(file_crc),
+                held,
+            });
+        }
+        (_, data) => {
+            drop(data);
+            payload.data
+        }
+    };
     if let Some(permit) = &mut held {
         // Encryption pads the packed form in place, so make room for that now,
         // while the coder's charge still covers moving it.
@@ -4535,6 +4542,25 @@ struct EncodedPayload {
     method: u8,
 }
 
+impl EncodedPayload {
+    /// Store the member: it is written from its own bytes, so this holds none.
+    fn stored() -> Self {
+        Self {
+            data: Vec::new(),
+            method: 0x30,
+        }
+    }
+
+    /// What the payload puts in the archive for a member of `plain` bytes.
+    fn packed_len(&self, plain: usize) -> usize {
+        if self.method == 0x30 {
+            plain
+        } else {
+            self.data.len()
+        }
+    }
+}
+
 /// Codes a filtered member, continuing the solid chain when there is one.
 fn encode_filtered_payload(
     data: &[u8],
@@ -4631,10 +4657,7 @@ fn stored_unless_smaller(
     if solid {
         *solid_encoder = Some(SolidEncoder::for_target(options)?);
     }
-    Ok(EncodedPayload {
-        data: data.to_vec(),
-        method: 0x30,
-    })
+    Ok(EncodedPayload::stored())
 }
 
 fn encode_or_store_payload(
@@ -4646,10 +4669,7 @@ fn encode_or_store_payload(
 ) -> Result<EncodedPayload> {
     let target = options.target;
     if options.compression_level == Some(0) {
-        return Ok(EncodedPayload {
-            data: data.to_vec(),
-            method: 0x30,
-        });
+        return Ok(EncodedPayload::stored());
     }
     let solid = solid_encoder.is_some();
     if !solid
