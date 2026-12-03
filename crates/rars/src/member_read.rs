@@ -128,43 +128,68 @@ impl Archive {
         if indices.is_empty() {
             return Ok(batch.finish());
         }
-        let last = self
-            .member_refs()
-            .enumerate()
-            .filter(|(index, member)| {
-                batch.contains(*index) && !member.is_directory() && !member.is_redirection()
-            })
-            .map(|(index, _)| index)
-            .last();
-        let Some(last) = last else {
+        let Some(mut selector) = IndexSelector::new(self, |index| batch.contains(index)) else {
             return Ok(batch.finish());
         };
-        let solid = self.is_solid();
-        let mut current = 0;
         self.extract_with_control(options, |member| {
-            let index = current;
-            current += 1;
-            if index > last {
-                return Ok(ExtractionDecision::Stop);
-            }
-            if member.meta.is_directory || member.meta.is_redirection {
-                return Ok(ExtractionDecision::Skip);
-            }
-            if let Some(writer) = batch.writer(index) {
-                return Ok(ExtractionDecision::Extract(writer));
-            }
-            Ok(predecessor_decision(solid))
+            Ok(selector.decide(member, |index| {
+                batch.writer(index).expect("only chosen members open")
+            }))
         })?;
         Ok(batch.finish())
     }
 }
 
-/// Keeps solid history and charges discarded bytes to the ordinary output limits.
-pub(crate) fn predecessor_decision(solid: bool) -> ExtractionDecision {
-    if solid {
-        ExtractionDecision::Extract(Box::new(std::io::sink()))
-    } else {
-        ExtractionDecision::Skip
+/// What a read of the members at chosen archive-order indices decodes, member by member: each
+/// chosen file into its own writer and, in a solid archive, every file before the last chosen one
+/// into a sink, which keeps solid history and charges the discarded bytes to the output limits.
+/// Directories and redirections open nothing.
+pub(crate) struct IndexSelector<C> {
+    chosen: C,
+    last: usize,
+    solid: bool,
+    next: usize,
+}
+
+impl<C: Fn(usize) -> bool> IndexSelector<C> {
+    /// `None` when no chosen member has a payload to read.
+    pub(crate) fn new(archive: &Archive, chosen: C) -> Option<Self> {
+        let last = archive
+            .member_refs()
+            .enumerate()
+            .filter(|(index, member)| {
+                chosen(*index) && !member.is_directory() && !member.is_redirection()
+            })
+            .map(|(index, _)| index)
+            .last()?;
+        Some(Self {
+            chosen,
+            last,
+            solid: archive.is_solid(),
+            next: 0,
+        })
+    }
+
+    /// The decision for the next member; `open` supplies a chosen member's writer.
+    pub(crate) fn decide(
+        &mut self,
+        member: &crate::ArchiveMember,
+        open: impl FnOnce(usize) -> Box<dyn Write>,
+    ) -> ExtractionDecision {
+        let index = self.next;
+        self.next += 1;
+        let meta = &member.meta;
+        if index > self.last {
+            ExtractionDecision::Stop
+        } else if meta.is_directory || meta.is_redirection {
+            ExtractionDecision::Skip
+        } else if (self.chosen)(index) {
+            ExtractionDecision::Extract(open(index))
+        } else if self.solid {
+            ExtractionDecision::Extract(Box::new(std::io::sink()))
+        } else {
+            ExtractionDecision::Skip
+        }
     }
 }
 

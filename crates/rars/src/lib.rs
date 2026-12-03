@@ -1523,43 +1523,8 @@ impl Archive {
         index: usize,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Option<Vec<u8>>> {
-        let _cap = crate::parallel::ThreadCap::set(options.threads);
-        options.check_cancelled()?;
-        let Some(member) = self.member_refs().nth(index) else {
-            return Ok(None);
-        };
-        if member.is_directory() || member.is_redirection() {
-            return Ok(None);
-        }
-        // Match controlled extraction's conservative solid admission policy,
-        // including member flags in archives without a main solid flag.
-        let solid = self.is_solid();
-        let collected = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
-        let mut current = 0usize;
-        self.extract_with_control(options, |member| {
-            let this = current;
-            current += 1;
-            if this > index {
-                return Ok(ExtractionDecision::Stop);
-            }
-            if this != index {
-                return Ok(
-                    if solid && !member.meta.is_directory && !member.meta.is_redirection {
-                        ExtractionDecision::Extract(Box::new(std::io::sink()))
-                    } else {
-                        ExtractionDecision::Skip
-                    },
-                );
-            }
-            let sink = SharedBuffer(std::sync::Arc::clone(&collected));
-            *sink.lock() = Some(Vec::new());
-            Ok(ExtractionDecision::Extract(Box::new(sink)))
-        })?;
-        let taken = collected
-            .lock()
-            .expect("member buffer mutex is not poisoned")
-            .take();
-        Ok(taken)
+        let mut read = self.read_members_at_with_options(&[index], options)?;
+        Ok(read.pop().flatten())
     }
 
     /// Decodes every member and discards the bytes, so a bad checksum or a
