@@ -6736,42 +6736,16 @@ fn extracts_rar50_match_that_reaches_past_the_start_of_the_window() {
 fn streams_rar50_match_that_reaches_past_the_start_of_the_window() {
     let bytes = std::fs::read(fixture("rar50/zero_fill_out_of_window.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
-    let entries = RefCell::new(Vec::new());
-
-    archive
-        .extract_to(
-            ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0),
-            |meta| {
-                let data = Rc::new(RefCell::new(Vec::new()));
-                entries
-                    .borrow_mut()
-                    .push((meta.name.clone(), Rc::clone(&data)));
-                Ok(Box::new(Capture(data)))
-            },
-        )
-        .unwrap();
-    assert_eq!(entries.borrow().len(), 1);
-    assert_eq!(entries.borrow()[0].0, b"zerofill.bin");
-    assert_eq!(*entries.borrow()[0].1.borrow(), zero_fill_payload());
-    entries.borrow_mut().clear();
-
-    extract_volumes_to(
-        std::slice::from_ref(&archive),
-        ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0),
-        |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries
-                .borrow_mut()
-                .push((meta.name.clone(), Rc::clone(&data)));
-            Ok(Box::new(Capture(data)))
-        },
-    )
-    .unwrap();
-
-    let entries = entries.into_inner();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].0, b"zerofill.bin");
-    assert_eq!(*entries[0].1.borrow(), zero_fill_payload());
+    let options = || ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0);
+    for entries in [
+        sinks::collect(|open| archive.extract_to(options(), open)).unwrap(),
+        sinks::collect(|open| extract_volumes_to(std::slice::from_ref(&archive), options(), open))
+            .unwrap(),
+    ] {
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.name, b"zerofill.bin");
+        assert_eq!(entries[0].1, zero_fill_payload());
+    }
 }
 
 /// The KDF count byte from the archive encryption header, which sits in the
