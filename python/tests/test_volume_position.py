@@ -139,3 +139,30 @@ def test_a_middle_volume_lists_the_member_it_continues(tmp_path, format, first):
         assert member.is_split_before and member.is_split_after
         assert archive.volume_index == 2
         assert archive.is_first_volume is False
+
+
+def boundary_set(tmp_path):
+    """An old-named RAR 2.9 set whose second volume starts with a whole member."""
+    for size in range(4096, 3500, -1):
+        directory = tmp_path / str(size)
+        directory.mkdir()
+        builder = rars.RarBuilder(version="rar29", level=0, volume_size=4096)
+        builder.add_bytes(random.Random(size).randbytes(size), "first.bin")
+        builder.add_bytes(b"second member", "second.bin")
+        paths = builder.write(directory / "set.rar")
+        if len(paths) == 2:
+            with rars.RarFile(paths[1], first_volume_only=True) as later:
+                if not later.infolist()[0].is_split_before:
+                    return paths
+    raise AssertionError("no member size puts the second member at the start of a volume")
+
+
+def test_a_later_volume_starting_on_a_member_is_not_taken_for_the_first(tmp_path):
+    paths = boundary_set(tmp_path)
+    with rars.RarFile(paths[1]) as later:
+        assert later.volume_index == 1
+        assert later.is_first_volume is False
+        assert later.namelist() == ["second.bin"]
+        assert later.read("second.bin") == b"second member"
+        with pytest.raises(ValueError, match="later one"):
+            later.volume_paths()

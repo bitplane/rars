@@ -4749,21 +4749,9 @@ fn stored_volumes(
 }
 
 /// A later volume names the set's earlier ones as if it were the first, so listing from it would go astray.
+/// A volume whose headers can't tell is taken to start its set.
 fn starts_set(archive: &rars_rs::Archive) -> bool {
-    let first_member_continues = archive
-        .member_refs()
-        .next()
-        .is_some_and(|member| member.is_split_before());
-    !first_member_continues
-        && match archive {
-            rars_rs::Archive::Rar15To40(archive) => {
-                !archive.main.uses_new_numbering() || archive.main.is_first_volume()
-            }
-            rars_rs::Archive::Rar50Plus(archive) => {
-                archive.main.volume_number.is_none_or(|number| number == 0)
-            }
-            _ => true,
-        }
+    archive.is_first_volume() != Some(false)
 }
 
 #[derive(PartialEq)]
