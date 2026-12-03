@@ -860,6 +860,7 @@ mod tests {
     fn classification_survives_every_context_order_without_losing_details() {
         let cases = [
             (Error::NeedPassword, ErrorKind::PasswordRequired),
+            (Error::WrongPasswordOrCorruptData, ErrorKind::BadPassword),
             (
                 Error::Rar50Crypto(crate::crypto::rar50::Error::BadPassword),
                 ErrorKind::BadPassword,

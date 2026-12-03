@@ -5038,10 +5038,10 @@ fn typed_error(error: rars_rs::Error, message: String) -> PyErr {
     if let Some(raised) = raised_by_file(&error) {
         return raised;
     }
-    if error_is_need_password(&error) {
+    if error.kind() == rars_rs::ErrorKind::PasswordRequired {
         return PasswordRequired::new_err(message);
     }
-    if error_is_bad_password(&error) {
+    if error.kind() == rars_rs::ErrorKind::BadPassword {
         return BadPassword::new_err(message);
     }
     if let Some(fault) = set_fault(&error, is_missing_volume) {
@@ -5111,14 +5111,6 @@ fn typed_error(error: rars_rs::Error, message: String) -> PyErr {
         ErrorKind::WriterFailure => pyo3::exceptions::PyRuntimeError::new_err(message),
         _ => BadRarFile::new_err(message),
     }
-}
-
-fn error_is_need_password(error: &rars_rs::Error) -> bool {
-    error.kind() == rars_rs::ErrorKind::PasswordRequired
-}
-
-fn error_is_bad_password(error: &rars_rs::Error) -> bool {
-    error.kind() == rars_rs::ErrorKind::BadPassword
 }
 
 #[cfg(test)]
@@ -5981,33 +5973,6 @@ mod tests {
             };
             assert!(map_builder_error(missing).is_instance_of::<PyKeyError>(py));
         });
-    }
-
-    #[test]
-    fn password_classification_survives_volume_context() {
-        use rars_rs::Error;
-        for (cause, needs_password, bad_password) in [
-            (Error::NeedPassword, true, false),
-            (Error::WrongPasswordOrCorruptData, false, true),
-            (Error::InvalidHeader("broken header"), false, false),
-        ] {
-            let volume = Error::InVolume {
-                index: 1,
-                source: Box::new(cause.clone()),
-            };
-            let nested = Error::AtEntry {
-                name: b"file".to_vec(),
-                operation: "extracting",
-                source: Box::new(Error::AtArchiveOffset {
-                    offset: 123,
-                    source: Box::new(volume.clone()),
-                }),
-            };
-            for error in [cause, volume, nested] {
-                assert_eq!(error_is_need_password(&error), needs_password, "{error}");
-                assert_eq!(error_is_bad_password(&error), bad_password, "{error}");
-            }
-        }
     }
 
     #[test]

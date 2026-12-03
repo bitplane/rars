@@ -320,30 +320,4 @@ mod tests {
         assert_eq!(error.exit_code(), 1);
         assert!(error.to_string().starts_with("operation:"));
     }
-
-    #[test]
-    fn password_classification_survives_volume_context() {
-        for (cause, needs_password, password_class) in [
-            (Error::NeedPassword, true, true),
-            (Error::WrongPasswordOrCorruptData, false, true),
-            (Error::InvalidHeader("broken header"), false, false),
-        ] {
-            let volume = Error::InVolume {
-                index: 1,
-                source: Box::new(cause.clone()),
-            };
-            let nested = Error::AtEntry {
-                name: b"file".to_vec(),
-                operation: "extracting",
-                source: Box::new(Error::AtArchiveOffset {
-                    offset: 123,
-                    source: Box::new(volume.clone()),
-                }),
-            };
-            for error in [cause, volume, nested] {
-                assert_eq!(error_needs_password(&error), needs_password, "{error}");
-                assert_eq!(error_is_password_class(&error), password_class, "{error}");
-            }
-        }
-    }
 }
