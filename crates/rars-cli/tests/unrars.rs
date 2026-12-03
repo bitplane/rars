@@ -3427,3 +3427,45 @@ fn rar13_members_after_a_short_main_header_and_dos_time_zero() {
         "{text}"
     );
 }
+
+/// Issue #1039: unrar 7.20 writes a RAR 5 name marked with U+FFFE as its
+/// bytes whatever the host, and shows the part of the name it keeps as
+/// stored, mark and all. A Windows host's backslash becomes `_`.
+// macOS refuses file names that aren't UTF-8.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn marked_rar5_names_are_written_as_bytes_for_any_host() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = scratch::case("unrars-marked-rar5");
+    let name = rars::filename::encode_rar50(b"d\x90/x\\y\x92.txt").into_owned();
+    for (mode, written, backslash) in [
+        (None, &b"x_y\x92.txt"[..], "_"),
+        (Some(0o644), b"x\\y\x92.txt", "\\"),
+    ] {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        builder
+            .add_bytes(name.clone(), b"hello\n".to_vec(), None, mode)
+            .unwrap();
+        let archive = format!("{mode:?}.rar");
+        builder.write_to_path(&dir.join(&archive), None).unwrap();
+
+        let output = unrars(&dir, &["x", "-idc", &archive, "out/"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        let line = format!("\nExtracting  out/\u{fffe}d\u{e090}/x{backslash}y\u{e092}.txt ");
+        assert!(text.contains(&line), "{text}");
+        let path = dir.join("out").join(OsStr::from_bytes(b"d\x90"));
+        assert_eq!(
+            fs::read(path.join(OsStr::from_bytes(written))).unwrap(),
+            b"hello\n"
+        );
+        fs::remove_dir_all(dir.join("out")).unwrap();
+
+        // `e` leaves out the directory that has the mark.
+        let output = unrars(&dir, &["e", "-idc", &archive, "flat/"]);
+        let text = stdout(&output);
+        let line = format!("\nExtracting  flat/x{backslash}y\u{e092}.txt ");
+        assert!(text.contains(&line), "{text}");
+        fs::remove_dir_all(dir.join("flat")).unwrap();
+    }
+}
