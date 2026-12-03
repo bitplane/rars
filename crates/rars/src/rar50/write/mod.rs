@@ -235,12 +235,6 @@ pub fn write_streaming_volumes_with_progress(
         (progress.is_some() || resources.has_cancellation()).then_some(&control);
     crate::write_progress::check_cancelled(progress.map(ProgressReporter))?;
     let encrypted = entries.iter().any(|entry| entry.password.is_some());
-    if encrypted && !entries.iter().all(|entry| entry.password.is_some()) {
-        return Err(Error::UnsupportedFeature {
-            version: options.target,
-            feature: "RAR 5 writer mixing encrypted and plain members",
-        });
-    }
     let shape = PlanShape::new()
         .compressed(true)
         .volumes(true)
