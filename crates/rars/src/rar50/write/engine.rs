@@ -2829,8 +2829,9 @@ impl compress::CompressionProgress for MemberProgress<'_, '_> {
 
 /// Writes a multi-volume archive, handing each volume to `sink` as it is
 /// finished rather than keeping the set in memory. No volume is longer than
-/// `volume_size` bytes, headers and recovery record included.
-#[cfg(test)]
+/// `volume_size` bytes, headers and recovery record included. A compressed
+/// member above [`crate::write_stream::stream_members_above`] is packed
+/// straight into volumes that can be read back.
 pub(super) fn write_volumes<'a>(
     entries: &'a [ArchiveEntry],
     plan: EnginePlan<'a>,
@@ -2838,26 +2839,7 @@ pub(super) fn write_volumes<'a>(
     sink: &mut dyn super::VolumeSink,
     resources: &WriterResources,
 ) -> Result<()> {
-    write_volumes_above(
-        entries,
-        plan,
-        volume_size,
-        sink,
-        resources,
-        crate::write_stream::STREAM_MEMBERS_ABOVE,
-    )
-}
-
-/// As [`write_volumes`], packing a compressed member larger than
-/// `stream_above` straight into volumes that can be read back.
-pub(super) fn write_volumes_above<'a>(
-    entries: &'a [ArchiveEntry],
-    plan: EnginePlan<'a>,
-    volume_size: u64,
-    sink: &mut dyn super::VolumeSink,
-    resources: &WriterResources,
-    stream_above: u64,
-) -> Result<()> {
+    let stream_above = crate::write_stream::stream_members_above();
     if volume_size == 0 {
         return Err(Error::InvalidArgument("RAR 5 volume size is zero"));
     }

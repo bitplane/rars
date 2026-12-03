@@ -609,7 +609,8 @@ fn write_large(
     stream_above: u64,
 ) -> crate::Result<()> {
     seeded(|| {
-        super::write_volumes_above(
+        let _above = crate::write_stream::StreamAbove::set(stream_above);
+        super::write_streaming_volumes_with_progress(
             &large_entries(case),
             case.options(),
             ArchiveExtras::default().with_recovery_percent(case.recovery),
@@ -617,7 +618,6 @@ fn write_large(
             sink,
             resources,
             None,
-            stream_above,
         )
     })
 }
@@ -708,7 +708,8 @@ fn large_members_packed_into_the_volumes_need_no_spool() {
             .collect();
         let write = |sink: &mut dyn VolumeSink| {
             seeded(|| {
-                super::write_volumes_above(
+                let _above = crate::write_stream::StreamAbove::set(ABOVE);
+                super::write_streaming_volumes_with_progress(
                     &entries,
                     case.options(),
                     ArchiveExtras::default().with_recovery_percent(case.recovery),
@@ -716,7 +717,6 @@ fn large_members_packed_into_the_volumes_need_no_spool() {
                     sink,
                     &resources,
                     None,
-                    ABOVE,
                 )
             })
         };
@@ -819,7 +819,8 @@ fn large_members_ending_at_a_volume_edge_match_spooled_ones() {
         for volume_size in 2016..2032 {
             let write = |sink: &mut dyn VolumeSink, above| {
                 seeded(|| {
-                    super::write_volumes_above(
+                    let _above = crate::write_stream::StreamAbove::set(above);
+                    super::write_streaming_volumes_with_progress(
                         &entries,
                         options,
                         ArchiveExtras::default().with_recovery_percent(recovery),
@@ -827,7 +828,6 @@ fn large_members_ending_at_a_volume_edge_match_spooled_ones() {
                         sink,
                         &resources,
                         None,
-                        above,
                     )
                 })
             };

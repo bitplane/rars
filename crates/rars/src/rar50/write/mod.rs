@@ -229,31 +229,6 @@ pub fn write_streaming_volumes_with_progress(
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<()> {
-    write_volumes_above(
-        entries,
-        options,
-        extras,
-        volume_size,
-        sink,
-        resources,
-        progress,
-        crate::write_stream::STREAM_MEMBERS_ABOVE,
-    )
-}
-
-/// A compressed member larger than `stream_above` is packed straight into
-/// volumes the sink can read back.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn write_volumes_above(
-    entries: &[ArchiveEntry],
-    options: WriterOptions,
-    extras: ArchiveExtras<'_>,
-    volume_size: u64,
-    sink: &mut dyn VolumeSink,
-    resources: &WriterResources,
-    progress: Option<&dyn WriteProgress>,
-    stream_above: u64,
-) -> Result<()> {
     let control =
         crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
     let progress: Option<&dyn WriteProgress> =
@@ -313,7 +288,7 @@ pub(super) fn write_volumes_above(
         return Err(Error::NeedPassword);
     }
 
-    engine::write_volumes_above(
+    engine::write_volumes(
         entries,
         engine::EnginePlan {
             compress: compression_plan(
@@ -338,7 +313,6 @@ pub(super) fn write_volumes_above(
         volume_size,
         sink,
         resources,
-        stream_above,
     )
 }
 
@@ -459,7 +433,7 @@ pub fn write_seekable_archive_with_progress<W: Write + Seek>(
         resources,
         progress.map(ProgressReporter),
         crate::write_stream::CallerOutput::seekable(output)
-            .streaming_above(crate::write_stream::STREAM_MEMBERS_ABOVE),
+            .streaming_above(crate::write_stream::stream_members_above()),
     )
 }
 
@@ -490,7 +464,7 @@ pub fn write_readable_archive_with_progress<W: Read + Write + Seek>(
         resources,
         progress.map(ProgressReporter),
         crate::write_stream::CallerOutput::readable(output)
-            .streaming_above(crate::write_stream::STREAM_MEMBERS_ABOVE),
+            .streaming_above(crate::write_stream::stream_members_above()),
     )
 }
 

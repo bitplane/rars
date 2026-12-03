@@ -4,7 +4,7 @@
 //! the window that sets a segment of the streamed parse: crossing the real
 //! 64 MiB took a debug build most of a CI run's test time.
 
-use super::{write_seekable_archive_with_threshold, StreamingEntry, WriterOptions};
+use super::{write_seekable_archive_to, StreamingEntry, WriterOptions};
 use crate::{
     ArchiveReader, ArchiveVersion, Builder, EntrySource, FeatureSet, MemberCoding, WriterResources,
 };
@@ -14,8 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 thread_local! {
-    /// What `seekable_output` streams members above on this thread.
-    pub(super) static STREAM_ABOVE: Cell<u64> = const { Cell::new(super::STREAM_MEMBERS_ABOVE) };
     /// The largest window a member is fitted on this thread.
     pub(super) static DICTIONARY_CAP: Cell<usize> = const { Cell::new(usize::MAX) };
 }
@@ -85,7 +83,7 @@ fn bytes_in(dir: &Path) -> u64 {
 
 #[test]
 fn write_to_path_streams_a_large_member_as_a_seekable_archive_does() {
-    STREAM_ABOVE.set(STREAMS_ABOVE);
+    let _above = crate::write_stream::StreamAbove::set(STREAMS_ABOVE);
     DICTIONARY_CAP.set(DICTIONARY);
     // At 9 threads a segment holds the whole member.
     let _threads = crate::parallel::ThreadCap::set(Some(4));
@@ -117,7 +115,7 @@ fn write_to_path_streams_a_large_member_as_a_seekable_archive_does() {
     let entry = StreamingEntry::new(b"large.bin".to_vec(), EntrySource::from_bytes(data.clone()))
         .with_file_attr(MODE);
     let mut file = std::fs::File::create(&seekable).unwrap();
-    write_seekable_archive_with_threshold(
+    write_seekable_archive_to(
         &[entry],
         WriterOptions::new(ArchiveVersion::Rar40, FeatureSet::store_only()),
         MemberCoding::Compressed,
@@ -125,7 +123,6 @@ fn write_to_path_streams_a_large_member_as_a_seekable_archive_does() {
         &WriterResources::default(),
         None,
         &mut file,
-        STREAMS_ABOVE,
     )
     .unwrap();
     drop(file);
@@ -165,7 +162,8 @@ fn seekable_archives_match_fingerprints_captured_from_master() {
     };
     let seekable = |entries: &[StreamingEntry], options: WriterOptions, coding: MemberCoding| {
         let mut output = Cursor::new(Vec::new());
-        write_seekable_archive_with_threshold(
+        let _above = crate::write_stream::StreamAbove::set(1024);
+        write_seekable_archive_to(
             entries,
             options,
             coding,
@@ -173,7 +171,6 @@ fn seekable_archives_match_fingerprints_captured_from_master() {
             &WriterResources::default(),
             None,
             &mut output,
-            1024,
         )
         .unwrap();
         output.into_inner()

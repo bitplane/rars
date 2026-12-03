@@ -114,33 +114,10 @@ pub(crate) fn write_retained_volumes_to(
     )
 }
 
+/// Members larger than [`stream_members_above`] are coded into the volumes
+/// as they are read.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn split_members(
-    members: &[Member<'_>],
-    options: WriterOptions,
-    coding: &MemberCoding,
-    archive_comment: Option<&[u8]>,
-    volume_size: usize,
-    sink: &mut dyn VolumeSink,
-    resources: &WriterResources,
-    progress: Option<&dyn WriteProgress>,
-) -> Result<()> {
-    split_members_above(
-        members,
-        options,
-        coding,
-        archive_comment,
-        volume_size,
-        sink,
-        resources,
-        progress,
-        STREAM_MEMBERS_ABOVE,
-    )
-}
-
-/// Members larger than `stream_above` are coded into the volumes as they are read.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn split_members_above(
     members: &[Member<'_>],
     mut options: WriterOptions,
     coding: &MemberCoding,
@@ -149,8 +126,8 @@ pub(super) fn split_members_above(
     sink: &mut dyn VolumeSink,
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
-    stream_above: u64,
 ) -> Result<()> {
+    let stream_above = stream_members_above();
     let control =
         crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
     let progress = ProgressReporter(&control);
