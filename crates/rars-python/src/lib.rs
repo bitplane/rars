@@ -4894,10 +4894,6 @@ fn archive_base_name(path: &Path) -> PyResult<Vec<u8>> {
         .map_err(map_error)
 }
 
-fn map_io_error(error: io::Error) -> PyErr {
-    PyOSError::new_err(error.to_string())
-}
-
 /// Only the file being opened can be "not a RAR"; a non-RAR later volume is a broken set.
 /// A file object's own exception, which reached the core only as an `io::Error`.
 fn raised_by_file(error: &rars_rs::Error) -> Option<PyErr> {

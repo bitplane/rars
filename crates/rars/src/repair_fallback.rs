@@ -227,12 +227,13 @@ mod tests {
                 assert_eq!(repaired, expected);
             }
             let out = dir.join("repaired.rar");
-            for report in [
-                ArchiveReader::repair_to_path_with_options(&damaged, &out, options),
-                ArchiveReader::repair_path_to_path_with_options(&source, &out, options),
-                ArchiveReader::repair_reader_to_path_with_options(reader(), &out, options),
-            ] {
-                assert_eq!(report.unwrap(), expected.report);
+            let writes: [&dyn Fn() -> Result<RecoveryRepairReport>; 3] = [
+                &|| ArchiveReader::repair_to_path_with_options(&damaged, &out, options),
+                &|| ArchiveReader::repair_path_to_path_with_options(&source, &out, options),
+                &|| ArchiveReader::repair_reader_to_path_with_options(reader(), &out, options),
+            ];
+            for write in writes {
+                assert_eq!(write().unwrap(), expected.report);
                 assert_eq!(std::fs::read(&out).unwrap(), original);
                 std::fs::remove_file(&out).unwrap();
             }

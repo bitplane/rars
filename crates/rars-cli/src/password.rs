@@ -50,17 +50,6 @@ fn trim_password_line(mut bytes: Password) -> Password {
     bytes
 }
 
-pub(crate) fn read_archive_path_prompting(
-    path: &Path,
-    password: &mut Option<Password>,
-) -> CliResult<DetectedArchive> {
-    read_archive_path_prompting_with_options(
-        path,
-        password,
-        &crate::cli::ReadOptionsArgs::default(),
-    )
-}
-
 pub(crate) fn read_archive_path_prompting_with_options(
     path: &Path,
     password: &mut Option<Password>,
@@ -290,7 +279,9 @@ mod tests {
             .unwrap();
         fs::write(&path, builder.to_bytes().unwrap()).unwrap();
         let mut password = None;
-        let archive = read_archive_path_prompting(&path, &mut password).unwrap();
+        let archive =
+            read_archive_path_prompting_with_options(&path, &mut password, &Default::default())
+                .unwrap();
         ensure_password_for_extract(&archive, &mut password).unwrap();
         assert!(password.is_none());
         let parsed = parse_archives_prompting(
@@ -309,9 +300,10 @@ mod tests {
         .unwrap();
         assert_eq!(error.exit_code(), 1);
         password = Some(Zeroizing::new(b"secret".to_vec()));
-        let error = read_archive_path_prompting(&missing, &mut password)
-            .err()
-            .unwrap();
+        let error =
+            read_archive_path_prompting_with_options(&missing, &mut password, &Default::default())
+                .err()
+                .unwrap();
         assert_eq!(error.exit_code(), 1);
         assert_eq!(password_bytes(&password), Some(b"secret".as_slice()));
         let error = classify_rars_error(Error::InvalidHeader("broken"), |error| {
