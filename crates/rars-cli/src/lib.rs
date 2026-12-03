@@ -1424,18 +1424,16 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
     let appending = append::exists(&archive_path)?;
     if appending {
         append::reject_settings(&[
-            ("--solid", solid),
             ("--encrypt-headers", header_encryption),
-            ("--quick-open", quick_open),
             ("--blake2sp", blake2sp),
-            ("--comment", archive_comment.is_some()),
             ("--archive-name", archive_name.is_some()),
-            ("--recovery-percent", recovery_percent.is_some()),
             ("--volume-size", volume_size.is_some()),
         ])?;
     }
     let (existing, kept_builder) = if appending {
-        let (existing, builder) = append::open(&archive_path, &mut password)?;
+        // Turning an archive solid codes its kept members again; otherwise
+        // they keep their packed data where they can.
+        let (existing, builder) = append::open(&archive_path, &mut password, !solid)?;
         (Some(existing), Some(builder))
     } else {
         (None, None)
@@ -1553,6 +1551,21 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
     progress.spinner("Scanning inputs");
     // Only what was asked for is set on a kept archive's builder: the rest
     // carries its own settings.
+    let kept_builder = kept_builder.map(|mut builder| {
+        if solid {
+            builder = builder.solid(true);
+        }
+        if quick_open {
+            builder = builder.quick_open(true);
+        }
+        if archive_comment.is_some() {
+            builder = builder.comment(archive_comment.clone());
+        }
+        if recovery_percent.is_some() {
+            builder = builder.recovery_percent(recovery_percent);
+        }
+        builder
+    });
     let mut builder = kept_builder.unwrap_or_else(|| {
         rars::Builder::new(target)
             .solid(solid)

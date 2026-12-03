@@ -368,7 +368,7 @@ fn archives_that_cannot_be_carried_over_are_refused_and_left_alone() {
     // Flags that would change the archive's own settings, and a format of
     // another family.
     for flags in [
-        &["--solid"][..],
+        &["--blake2sp"][..],
         &["--volume-size", "1m"],
         &["--format", "rar29"],
     ] {
@@ -383,6 +383,72 @@ fn archives_that_cannot_be_carried_over_are_refused_and_left_alone() {
         assert_eq!(output.status.code(), Some(2), "{flags:?}");
     }
     assert_eq!(names(&plain), ["one.txt"]);
+}
+
+#[test]
+fn adding_can_change_the_archives_own_settings() {
+    let root = scratch::case("add-settings");
+    inputs(&root);
+    let src = root.join("src");
+    let archive = root.join("out.rar");
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .arg("a")
+            .arg(&archive)
+            .arg("one.txt")
+            .output()
+            .unwrap(),
+    );
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .args(["a", "--comment", "a comment", "--quick-open"])
+            .args(["--recovery-percent", "5"])
+            .arg(&archive)
+            .arg("two.txt")
+            .output()
+            .unwrap(),
+    );
+    let read = rars::ArchiveReader::read_path(&archive).unwrap();
+    assert_eq!(
+        read.comment(None).unwrap().as_deref(),
+        Some(&b"a comment"[..])
+    );
+    assert!(read.has_recovery_record());
+    let rars::Archive::Rar50Plus(rar50) = &read else {
+        unreachable!()
+    };
+    assert!(rar50.services().any(|service| service.name == b"QO"));
+    assert!(!rar50.main.is_solid());
+    // Turning it solid codes the kept members again, into one stream.
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .args(["a", "--solid"])
+            .arg(&archive)
+            .arg("sub")
+            .output()
+            .unwrap(),
+    );
+    let read = rars::ArchiveReader::read_path(&archive).unwrap();
+    let rars::Archive::Rar50Plus(rar50) = &read else {
+        unreachable!()
+    };
+    assert!(rar50.main.is_solid());
+    assert!(read.has_recovery_record());
+    assert_eq!(
+        read.comment(None).unwrap().as_deref(),
+        Some(&b"a comment"[..])
+    );
+    assert_eq!(
+        extracted(&archive, None),
+        [
+            file("one.txt", b"one"),
+            file("sub/three.txt", b"three"),
+            file("two.txt", b"two"),
+        ]
+    );
 }
 
 #[cfg(unix)]

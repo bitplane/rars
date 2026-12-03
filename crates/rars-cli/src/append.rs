@@ -32,7 +32,12 @@ pub(crate) fn exists(path: &Path) -> CliResult<bool> {
 
 /// Opens the archive at `path` to add to it, with its members queued in the
 /// builder it returns, or refuses one that cannot be carried over unchanged.
-pub(crate) fn open(path: &Path, password: &mut Option<Password>) -> CliResult<(Existing, Builder)> {
+/// With `copy`, members that can keep their packed data do.
+pub(crate) fn open(
+    path: &Path,
+    password: &mut Option<Password>,
+    copy: bool,
+) -> CliResult<(Existing, Builder)> {
     let archive = read_archive_to_rewrite(path, password)?;
     if archive.is_volume() {
         return Err(format!(
@@ -51,7 +56,12 @@ pub(crate) fn open(path: &Path, password: &mut Option<Password>) -> CliResult<(E
         .into());
     }
     let options = ArchiveReadOptions::with_optional_password(password_bytes(password));
-    let (builder, payloads) = archive.rewrite_builder_copying(options).map_err(|error| {
+    let rewritten = if copy {
+        archive.rewrite_builder_copying(options)
+    } else {
+        archive.rewrite_builder(&[], options, true)
+    };
+    let (builder, payloads) = rewritten.map_err(|error| {
         classify_rars_error(error, |error| {
             format!("failed to read archive '{}': {error}", path.display())
         })
@@ -67,8 +77,8 @@ pub(crate) fn open(path: &Path, password: &mut Option<Password>) -> CliResult<(E
     ))
 }
 
-/// The archive's settings a flag would change. Its members are written again
-/// as they are, so these are refused rather than half applied.
+/// The archive's settings a flag would change but that adding cannot apply
+/// to the members kept, so they are refused rather than half applied.
 pub(crate) fn reject_settings(asked: &[(&str, bool)]) -> CliResult<()> {
     match asked.iter().find(|(_, asked)| *asked) {
         Some((flag, _)) => Err(CliError::usage(format!(
