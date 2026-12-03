@@ -465,6 +465,15 @@ fn encode_compressed_block_with_allowance(
 }
 
 pub fn encode_literal_only(data: &[u8], algorithm_version: u8) -> Result<Vec<u8>> {
+    encode_literal_only_with_allowance(data, algorithm_version, &Allowance::default())
+        .map(Buffer::into_vec)
+}
+
+fn encode_literal_only_with_allowance(
+    data: &[u8],
+    algorithm_version: u8,
+    allowance: &Allowance,
+) -> Result<Buffer<u8>> {
     let distance_size = match algorithm_version {
         0 => DISTANCE_TABLE_SIZE_50,
         1 => DISTANCE_TABLE_SIZE_70,
@@ -500,17 +509,16 @@ pub fn encode_literal_only(data: &[u8], algorithm_version: u8) -> Result<Vec<u8>
     let (table_data, table_bits) = encode_table_lengths_with_bit_count(&lengths, algorithm_version)
         .expect("generated literal table is valid");
     let mut writer = BitWriter {
-        bytes: Buffer::from_vec(table_data),
+        bytes: Buffer::copied(&table_data, allowance)?,
         bit_pos: table_bits,
     };
     for &byte in data {
-        writer.write_bits(
+        writer.try_write_bits(
             usize::from(literal_codes[byte as usize]),
             usize::from(literal_length),
-        );
+        )?;
     }
-    let payload_bits = writer.bit_pos;
-    encode_compressed_block(&writer.finish(), payload_bits, true, true)
+    encode_compressed_block_with_allowance(&writer.bytes, writer.bit_pos, true, true, allowance)
 }
 
 pub fn encode_lz_member(data: &[u8], algorithm_version: u8) -> Result<Vec<u8>> {
@@ -5970,9 +5978,11 @@ impl BitWriter {
     fn new() -> Self {
         Self::with_allowance(&Allowance::default())
     }
+    #[cfg(test)]
     fn write_bits(&mut self, value: usize, count: usize) {
         self.try_write_bits(value, count).unwrap();
     }
+    #[cfg(test)]
     fn finish(self) -> Vec<u8> {
         self.bytes.into_vec()
     }
