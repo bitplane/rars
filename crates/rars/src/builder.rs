@@ -99,7 +99,24 @@ struct BuilderEntry {
     attributes: EntryAttributes,
     /// Packed data carried over from the archive being rewritten, which the
     /// writer copies instead of reading `source`.
-    copied: Option<crate::rar50::write::CopiedPayload>,
+    copied: Option<CopiedData>,
+}
+
+/// A member's packed data in the archive being rewritten, in the form its
+/// family's writer copies.
+#[derive(Debug, Clone)]
+pub(crate) enum CopiedData {
+    Rar50(crate::rar50::write::CopiedPayload),
+    Rar15To40(rar15_40::CopiedMember),
+}
+
+impl CopiedData {
+    fn family(&self) -> ArchiveFamily {
+        match self {
+            Self::Rar50(_) => ArchiveFamily::Rar50Plus,
+            Self::Rar15To40(_) => ArchiveFamily::Rar15To40,
+        }
+    }
 }
 
 /// A member's times in the forms the writers take, encoded once when they're
@@ -781,19 +798,15 @@ impl Builder {
 
     /// Marks a queued file to carry its packed data over from the archive
     /// being rewritten instead of reading its source.
-    pub(crate) fn set_copied_by_id(
-        &mut self,
-        id: usize,
-        copied: crate::rar50::write::CopiedPayload,
-    ) -> Result<()> {
+    pub(crate) fn set_copied_by_id(&mut self, id: usize, copied: CopiedData) -> Result<()> {
         let index = self.index_by_id(id)?;
         let entry = &mut self.entries[index];
-        if self.format.family() != ArchiveFamily::Rar50Plus
+        if self.format.family() != copied.family()
             || entry.is_directory
             || entry.redirection.is_some()
         {
             return Err(Error::InvalidArgument(
-                "only RAR 5 and RAR 7 files can carry copied packed data",
+                "only files of the builder's own family can carry copied packed data",
             ));
         }
         entry.copied = Some(copied);
@@ -1747,6 +1760,11 @@ impl Builder {
             });
         }
         let volume_size = self.volume_payload_size()?;
+        if self.entries.iter().any(|entry| entry.copied.is_some()) {
+            return Err(Error::InvalidArgument(
+                "copied members are not supported in volume output",
+            ));
+        }
         let coding = self.coding();
         match self.format.family() {
             ArchiveFamily::Rar15To40 => {
@@ -1903,7 +1921,11 @@ impl Builder {
         }
         let mut entries = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
-            let source = match (&entry.copied, &entry.source) {
+            let copied = match &entry.copied {
+                Some(CopiedData::Rar50(copied)) => Some(copied),
+                _ => None,
+            };
+            let source = match (copied, &entry.source) {
                 (Some(copied), _) => EntrySource::from_opener(copied.len(), || {
                     Err(Error::InvalidArgument(
                         "a copied member's packed data is not read as a source",
@@ -1950,7 +1972,7 @@ impl Builder {
                 Some(password) => built.with_password(password.to_vec()),
                 None => built,
             };
-            built.copied = entry.copied.clone();
+            built.copied = copied.cloned();
             entries.push(built);
         }
         Ok(ConvertedEntries {
@@ -2080,6 +2102,10 @@ impl Builder {
                     extended_times: entry.times.legacy_extended.as_deref(),
                     is_directory: entry.is_directory,
                     is_symlink: matches!(entry.attributes, EntryAttributes::Unix(mode) if mode & 0o170000 == 0o120000),
+                },
+                copied: match &entry.copied {
+                    Some(CopiedData::Rar15To40(copied)) => Some(copied),
+                    _ => None,
                 },
             })
             .collect()

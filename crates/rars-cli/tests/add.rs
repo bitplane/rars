@@ -262,7 +262,14 @@ fn adding_to_an_encrypted_archive_needs_its_password() {
 #[test]
 fn adding_gives_the_same_bytes_at_any_thread_count() {
     // A solid archive is coded again; a non-solid one keeps its packed data.
-    for (case, settings) in [("solid", &["--solid"][..]), ("non-solid", &[][..])] {
+    for (case, settings) in [
+        ("solid", &["--solid"][..]),
+        ("non-solid", &[][..]),
+        ("rar29-solid", &["--format", "rar29", "--solid"][..]),
+        ("rar29", &["--format", "rar29"][..]),
+        ("rar20", &["--format", "rar20"][..]),
+        ("rar15", &["--format", "rar15"][..]),
+    ] {
         let root = scratch::case(&format!("add-threads-{case}"));
         inputs(&root);
         let src = root.join("src");

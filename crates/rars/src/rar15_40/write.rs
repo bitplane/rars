@@ -289,6 +289,129 @@ pub(crate) struct RetainedFileEntry<'a> {
     pub(crate) file: FileEntry<'a>,
     pub(crate) source: Option<&'a EntrySource>,
     pub(crate) metadata: RetainedMemberMetadata<'a>,
+    /// Packed data carried over from another archive, written in place of
+    /// coding the source.
+    pub(crate) copied: Option<&'a CopiedMember>,
+}
+
+/// A member's packed data in a non-solid RAR 1.5-4.x archive, with the header
+/// fields a reader needs to decode it: its method, unpacker version,
+/// dictionary bits, CRC and encryption state.
+#[derive(Debug, Clone)]
+pub(crate) struct CopiedMember {
+    method: u8,
+    unpack_version: u8,
+    dictionary_flags: u16,
+    file_crc: u32,
+    unpacked_size: u64,
+    encrypted: bool,
+    salt: Option<[u8; 8]>,
+    source: crate::source::ArchiveSource,
+    range: std::ops::Range<usize>,
+}
+
+impl CopiedMember {
+    /// Each of `files`' packed data and the header fields that go with it,
+    /// when it decodes on its own.
+    ///
+    /// RAR 1.5-4.x keeps no password check, so a wrong password would only
+    /// show when the data is decoded. An encrypted file is copied only when it
+    /// has a salt and, for each salt, the smallest file under it decodes with
+    /// `password` to its CRC. RAR draws a salt for each password it encrypts
+    /// with, so the files sharing a salt share that file's password. Unsalted
+    /// encrypted files, from RAR 1.5 and 2.0, are never copied. An empty file
+    /// decodes to nothing under any key and is copied as it is.
+    pub(crate) fn of_files(
+        archive: &super::Archive,
+        files: &[&super::FileHeader],
+        password: Option<&[u8]>,
+    ) -> Vec<Option<Self>> {
+        if archive.main.is_solid() || archive.main.is_volume() {
+            return vec![None; files.len()];
+        }
+        let mut copies: Vec<Option<Self>> = files
+            .iter()
+            .map(|file| Self::of_file(archive, file))
+            .collect();
+        let mut checked: Vec<([u8; 8], bool)> = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            if copies[index].is_none() || !file.is_encrypted() || file.unp_size == 0 {
+                continue;
+            }
+            let opens = match (file.salt, password) {
+                (Some(salt), Some(password)) => {
+                    let known = checked.iter().find(|(known, _)| *known == salt);
+                    match known {
+                        Some(&(_, opens)) => opens,
+                        None => {
+                            let opens =
+                                Self::password_opens(archive, files, &copies, salt, password);
+                            checked.push((salt, opens));
+                            opens
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if !opens {
+                copies[index] = None;
+            }
+        }
+        copies
+    }
+
+    /// Whether `password` decodes the smallest copyable file salted with
+    /// `salt` to its CRC.
+    fn password_opens(
+        archive: &super::Archive,
+        files: &[&super::FileHeader],
+        copies: &[Option<Self>],
+        salt: [u8; 8],
+        password: &[u8],
+    ) -> bool {
+        let smallest = files
+            .iter()
+            .zip(copies)
+            .filter(|(file, copy)| {
+                copy.is_some()
+                    && file.is_encrypted()
+                    && file.unp_size != 0
+                    && file.salt == Some(salt)
+            })
+            .min_by_key(|(file, _)| file.unp_size);
+        smallest.is_some_and(|(file, _)| {
+            file.write_to(archive, Some(password), &mut std::io::sink())
+                .is_ok()
+        })
+    }
+
+    fn of_file(archive: &super::Archive, file: &super::FileHeader) -> Option<Self> {
+        if file.is_solid()
+            || file.is_split_before()
+            || file.is_split_after()
+            || file.is_cut_short()
+            || file.history_lost
+            || file.is_directory()
+            || !matches!(file.unp_ver, 15 | 20 | 26 | 29)
+            || file.known_unp_size().is_none()
+            || file.packed_range.len() as u64 != file.pack_size
+            || (file.is_encrypted() != file.salt.is_some() && file.unp_ver >= 29)
+            || (file.salt.is_some() && file.unp_ver < 29)
+        {
+            return None;
+        }
+        Some(Self {
+            method: file.method,
+            unpack_version: file.unp_ver,
+            dictionary_flags: file.block.flags & FHD_DIRECTORY_MASK,
+            file_crc: file.file_crc,
+            unpacked_size: file.unp_size,
+            encrypted: file.is_encrypted(),
+            salt: file.salt,
+            source: archive.source.clone(),
+            range: file.packed_range.clone(),
+        })
+    }
 }
 
 /// Builder path for retained native metadata and entry kinds. Existing direct
@@ -546,6 +669,13 @@ fn write_archive_to(
             ));
         }
     }
+    // A solid member continues the dictionary of the one before it, which a
+    // copied member's packed data never filled.
+    if options.features.solid && members.iter().any(|member| member.copied.is_some()) {
+        return Err(Error::InvalidArgument(
+            "copied members cannot be written into a solid archive",
+        ));
+    }
     let control =
         crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
     let reporting = &control as &dyn WriteProgress;
@@ -604,7 +734,12 @@ fn write_archive_to(
         .iter()
         .fold(0u64, |total, &size| total.saturating_add(size));
     if options.dictionary_size.is_none() {
-        let reach = crate::write_plan::dictionary_reach(sizes, options.features.solid);
+        let coded = sizes
+            .iter()
+            .zip(members)
+            .filter(|(_, member)| member.copied.is_none())
+            .map(|(&size, _)| size);
+        let reach = crate::write_plan::dictionary_reach(coded, options.features.solid);
         options.dictionary_size = Some(fitted_dictionary_size(options.target, reach));
     }
     let work = WorkTracker::operation(
@@ -808,6 +943,9 @@ fn write_members_to(
                     let Some(unpacked_size) = admitted.unpacked_size else {
                         return Ok(Prepared::Streams(admitted.permit));
                     };
+                    if member.copied.is_some() {
+                        return Ok(Prepared::Copied(admitted.permit));
+                    }
                     let mut held = admitted.permit;
                     // A member its samples say will not compress is stored
                     // the way `--store` stores it, never loaded.
@@ -849,6 +987,10 @@ fn write_members_to(
                         progress,
                         resources,
                     ),
+                    Prepared::Copied(permit) => {
+                        let _held = permit;
+                        write_copied_member(sink, member, options, header_key, progress, resources)
+                    }
                     Prepared::Streams(permit) => {
                         streaming.set(false);
                         stream_to_sink(
@@ -894,6 +1036,8 @@ struct Admitted {
 enum Prepared<'a> {
     Coded(EncodedMember<'a>),
     Streams(Option<MemoryPermit>),
+    /// Its packed data is copied from another archive, not coded here.
+    Copied(Option<MemoryPermit>),
 }
 
 /// Charges the budget for a member about to join a window. The member that
@@ -910,6 +1054,7 @@ fn admit_to_window(
     opens: bool,
 ) -> Result<Option<Admitted>> {
     let streams = match stream_above {
+        _ if member.copied.is_some() => false,
         Some(above) => streams_member(member, options, coding, above)?,
         None => false,
     };
@@ -918,10 +1063,12 @@ fn admit_to_window(
         (None, Some(streamed_workspace(options, coding, ppmd)))
     } else {
         let unpacked_size = measure_member(member, options, progress)?;
-        (
-            Some(unpacked_size),
-            member_charge(member, options, coding, unpacked_size, None)?,
-        )
+        let charge = if member.copied.is_some() {
+            Some(WRITE_WORKSPACE)
+        } else {
+            member_charge(member, options, coding, unpacked_size, None)?
+        };
+        (Some(unpacked_size), charge)
     };
     let permit = match charge {
         None => None,
@@ -2070,6 +2217,7 @@ struct Member<'a> {
     extended_times: Option<&'a [u8]>,
     is_directory: bool,
     is_symlink: bool,
+    copied: Option<&'a CopiedMember>,
     /// [`Self::unpacked_size`], once asked.
     size: std::sync::OnceLock<u64>,
 }
@@ -2103,6 +2251,7 @@ impl<'a> Member<'a> {
             extended_times: None,
             is_directory: false,
             is_symlink: false,
+            copied: None,
             size: std::sync::OnceLock::new(),
         }
     }
@@ -2119,6 +2268,7 @@ impl<'a> Member<'a> {
         member.extended_times = entry.metadata.extended_times;
         member.is_directory = entry.metadata.is_directory;
         member.is_symlink = entry.metadata.is_symlink;
+        member.copied = entry.copied;
         member
     }
 
@@ -2141,6 +2291,7 @@ impl<'a> Member<'a> {
                 entry.file_attr & 0x10 != 0
             },
             is_symlink: false,
+            copied: None,
             size: std::sync::OnceLock::new(),
         }
     }
@@ -2149,6 +2300,9 @@ impl<'a> Member<'a> {
     /// every stage has to see the size the header was written with. A
     /// source that changes size is still caught where it is read.
     fn unpacked_size(&self) -> Result<u64> {
+        if let Some(copied) = self.copied {
+            return Ok(copied.unpacked_size);
+        }
         if let Some(&size) = self.size.get() {
             return Ok(size);
         }
@@ -2804,11 +2958,37 @@ fn member_header(
     salt: Option<[u8; 8]>,
     sizes: HeaderPayload,
 ) -> Result<Vec<u8>> {
-    let target = options.target;
     let mut flags = writer_file_flags(member.password, member.file_comment, solid_continuation);
     if salt.is_some() {
         flags |= FHD_SALT;
     }
+    let dictionary_flags = if member.is_directory && options.target != ArchiveVersion::Rar15 {
+        FHD_DIRECTORY_MASK
+    } else {
+        dictionary_flags_for_options(options)?
+    };
+    file_header(
+        member,
+        options.target,
+        flags,
+        dictionary_flags,
+        salt,
+        sizes,
+        member.unpack_version,
+    )
+}
+
+/// A member's header from its own name, times, attributes and comment, and
+/// the coding fields given.
+fn file_header(
+    member: &Member<'_>,
+    target: ArchiveVersion,
+    mut flags: u16,
+    dictionary_flags: u16,
+    salt: Option<[u8; 8]>,
+    sizes: HeaderPayload,
+    unpack_version: Option<u8>,
+) -> Result<Vec<u8>> {
     let wire_name = member.unicode_name.unwrap_or(member.name);
     if member.unicode_name.is_some() {
         flags |= super::FHD_UNICODE;
@@ -2832,17 +3012,13 @@ fn member_header(
             host_os: member.host_os,
             target,
             method: sizes.method,
-            dictionary_flags: if member.is_directory && target != ArchiveVersion::Rar15 {
-                FHD_DIRECTORY_MASK
-            } else {
-                dictionary_flags_for_options(options)?
-            },
+            dictionary_flags,
             flags,
             salt,
             extra: &extra,
         },
     )?;
-    if let Some(version) = member.unpack_version {
+    if let Some(version) = unpack_version {
         header[24] = version;
         write_file_header_crc(&mut header, 0, wire_name.len(), flags);
     }
@@ -3975,6 +4151,61 @@ fn write_member(
         }
         None => payload.write_to(output, packed_size, resources),
     }
+}
+
+/// Writes a member whose packed data is copied from another archive as it
+/// is, behind a header written again with the source's coding fields.
+fn write_copied_member(
+    sink: &mut CancellableOutput<'_, '_>,
+    member: &Member<'_>,
+    options: WriterOptions,
+    header_key: Option<&HeaderKey>,
+    progress: &WorkTracker<'_>,
+    resources: &WriterResources,
+) -> Result<()> {
+    let copied = member
+        .copied
+        .expect("only copied members are written as copied");
+    progress.check()?;
+    let packed_size = copied.range.len() as u64;
+    let mut flags = writer_file_flags(None, member.file_comment, false);
+    if copied.encrypted {
+        flags |= FHD_PASSWORD;
+    }
+    if copied.salt.is_some() {
+        flags |= FHD_SALT;
+    }
+    let header = file_header(
+        member,
+        options.target,
+        flags,
+        copied.dictionary_flags,
+        copied.salt,
+        HeaderPayload {
+            method: copied.method,
+            unpacked_size: copied.unpacked_size,
+            file_crc: copied.file_crc,
+            packed_size,
+        },
+        Some(copied.unpack_version),
+    )?;
+    let output = sink.writer();
+    match header_key {
+        Some(key) => write_encrypted_header(output, &header, key)?,
+        None => output.write_all(&header)?,
+    }
+    let mut reader = copied.source.owned_range_reader(copied.range.clone())?;
+    if crate::write_stream::copy_in_blocks(&mut reader, packed_size, output, resources)?
+        != packed_size
+    {
+        return Err(Error::SourceChanged(
+            "copied member's source archive ended early",
+        ));
+    }
+    if !progress.advance(copied.unpacked_size) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
 }
 
 /// Patching the CRC in lets a seekable output read the source once.
