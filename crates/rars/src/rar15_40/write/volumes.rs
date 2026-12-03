@@ -400,6 +400,8 @@ pub(super) fn split_members(
         crate::parallel::map_slice_windowed(
             &indices,
             crate::parallel::sliding_window(),
+            // A member that streams is coded as it is written.
+            true,
             |&index, opens| {
                 if streaming.get() && !opens {
                     return Ok(None);

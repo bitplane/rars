@@ -223,6 +223,8 @@ fn write_windowed<'a, W: LegacyWriter<'a>>(
     crate::parallel::map_slice_windowed(
         members,
         window,
+        // A member that streams is coded as it is written.
+        true,
         |member, opens| {
             if W::STREAMS_ALONE && streaming.get() > 0 && !opens {
                 return Ok(None);
