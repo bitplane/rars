@@ -3,7 +3,7 @@
 use super::*;
 use crate::codec::rar13::{
     unpack15_encode, unpack15_encode_with_options_and_progress,
-    EncodeOptions as Rar15EncodeOptions, Unpack15, Unpack15Encoder,
+    EncodeOptions as Rar15EncodeOptions, Unpack15Encoder,
 };
 use crate::features::FeatureSet;
 pub use crate::streaming::{EntrySource, WriterResources};
@@ -492,8 +492,8 @@ pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
     CallerOutput::seekable(output).streaming_above(STREAM_MEMBERS_ABOVE)
 }
 
-/// What a member packed into a spool holds: the encoder's window and index,
-/// and a verifying decoder.
+/// What a member packed into a spool holds besides the spool: the encoder's
+/// window and index, with headroom for reading its source.
 fn streamed_workspace() -> u64 {
     crate::codec::rar13::ENCODER_WORKSPACE.saturating_add(2 * 1024 * 1024)
 }
@@ -502,7 +502,7 @@ fn streamed_workspace() -> u64 {
 /// weight that keeps concurrent writers from piling up, not a prediction.
 ///
 /// A compressed member is held with its packed form. The encoder's match
-/// index and the verifying decoder are a fixed size whatever the member's.
+/// index is a fixed size whatever the member's.
 fn member_workspace(unpacked: u64, compressing: bool) -> u64 {
     if !compressing {
         // Never loaded: written from the caller's bytes or copied from its source.
@@ -663,9 +663,13 @@ fn encode_member<'a>(
     } else if options.compression_level == Some(0) {
         None
     } else {
-        encode_verified_rar15_payload_with_progress(&data, encode_options, &mut advance)?
+        Some(encode_rar15_payload_with_progress(
+            &data,
+            encode_options,
+            &mut advance,
+        )?)
     };
-    let (packed, method) = select_verified_payload(data, packed, solid);
+    let (packed, method) = select_payload(data, packed, solid);
     Ok(Some(
         EncodedMember {
             payload: Payload::Shared(MemberPayload::Packed(packed)),
@@ -727,9 +731,8 @@ fn samples_say_store(
     })
 }
 
-/// [`encode_member`] for a member packed into a spool: the same verification
-/// and stored fallback, reading the member from its source again to check it
-/// instead of holding it.
+/// [`encode_member`] for a member packed into a spool: the same stored
+/// fallback, copied from its source instead of held.
 fn encode_spooled_member<'a>(
     member: &Member<'a>,
     source: &'a EntrySource,
@@ -741,7 +744,7 @@ fn encode_spooled_member<'a>(
 ) -> Result<EncodedMember<'a>> {
     let mut last = 0usize;
     let mut advance = |position: usize| advance_rar15_position(&mut last, work, position);
-    // A solid member is not verified or stored, as in memory.
+    // A solid member is never stored, as in memory.
     if let Some(encoder) = solid_encoder {
         let mut checksum = Rar13Checksum::new();
         let spool = spool_attempt(
@@ -763,7 +766,7 @@ fn encode_spooled_member<'a>(
         });
     }
     let mut checksum = Rar13Checksum::new();
-    let mut spool = spool_attempt(
+    let spool = spool_attempt(
         member,
         unpacked_size,
         resources,
@@ -780,10 +783,8 @@ fn encode_spooled_member<'a>(
     )?;
     let file_crc = Some(checksum.finish());
     work.check()?;
-    // Stored when packing did not help, as `select_verified_payload` does.
-    if spool.len() < unpacked_size as u64
-        && spooled_payload_matches(&mut spool, member, unpacked_size)?
-    {
+    // Stored when packing did not help, as `select_payload` does.
+    if spool.len() < unpacked_size as u64 {
         return Ok(EncodedMember {
             payload: Payload::Spooled(spool),
             method: METHOD_BEST,
@@ -882,20 +883,6 @@ impl Read for SummingReader<'_, '_> {
         self.read += read as u64;
         Ok(read)
     }
-}
-
-/// [`unpack15_payload_matches`] for a spooled payload, against the member
-/// read again from its source.
-fn spooled_payload_matches(
-    spool: &mut crate::streaming::Spool,
-    member: &Member<'_>,
-    len: usize,
-) -> Result<bool> {
-    spool.rewind()?;
-    let mut decoded = MatchesMember::new(member.bytes.open()?);
-    let result = Unpack15::new().decode_member_from_reader(spool, len, false, &mut decoded);
-    spool.park();
-    Ok(result.is_ok() && decoded.at == len)
 }
 
 /// Writes one member's header and payload.
@@ -1469,7 +1456,7 @@ fn split_member(
 }
 
 /// Packs a volume member as the in-memory volume writer always did: on its
-/// own even in a solid set, verified, and stored if packing did not help.
+/// own even in a solid set, and stored if packing did not help.
 fn pack_volume_member(
     member: &Member<'_>,
     unpacked_size: usize,
@@ -1523,9 +1510,9 @@ fn pack_volume_member(
     let file_crc = file_checksum(&data);
     let mut last = 0usize;
     let mut advance = |position: usize| advance_rar15_position(&mut last, work, position);
-    let packed = encode_verified_rar15_payload_with_progress(&data, encode_options, &mut advance)?;
+    let packed = encode_rar15_payload_with_progress(&data, encode_options, &mut advance)?;
     let packed = match packed {
-        Some(packed)
+        packed
             if !crate::write_plan::StoreFallback::new().applies(
                 false,
                 data.len() as u64,
@@ -1870,7 +1857,7 @@ fn advance_rar15_position(last: &mut usize, work: &WorkTracker<'_>, position: us
     work.advance(delta as u64)
 }
 
-fn select_verified_payload(
+fn select_payload(
     data: std::borrow::Cow<'_, [u8]>,
     packed: Option<Vec<u8>>,
     solid: bool,
@@ -1889,81 +1876,14 @@ fn select_verified_payload(
     }
 }
 
-fn encode_verified_rar15_payload_with_progress(
+fn encode_rar15_payload_with_progress(
     data: &[u8],
     options: Rar15EncodeOptions,
     progress: &mut dyn FnMut(usize) -> bool,
-) -> Result<Option<Vec<u8>>> {
-    encode_verified_rar15_payload_using(
-        data,
-        options,
-        progress,
-        unpack15_encode_with_options_and_progress,
-    )
-}
-
-fn encode_verified_rar15_payload_using(
-    data: &[u8],
-    options: Rar15EncodeOptions,
-    progress: &mut dyn FnMut(usize) -> bool,
-    mut encode: impl FnMut(
-        &[u8],
-        Rar15EncodeOptions,
-        &mut dyn FnMut(usize) -> bool,
-    ) -> crate::codec::Result<Vec<u8>>,
-) -> Result<Option<Vec<u8>>> {
-    let packed = match encode(data, options, progress) {
-        Err(crate::codec::Error::Cancelled) => return Err(Error::Cancelled),
-        result => result?,
-    };
-    Ok(unpack15_payload_matches(&packed, data)?.then_some(packed))
-}
-
-/// Decodes `packed` and checks it against `data` as it comes out, so the check
-/// holds a decoder window rather than a second copy of the member.
-fn unpack15_payload_matches(packed: &[u8], data: &[u8]) -> Result<bool> {
-    let mut decoded = MatchesMember::new(data);
-    let result = Unpack15::new().decode_member_from_reader(
-        &mut &packed[..],
-        data.len(),
-        false,
-        &mut decoded,
-    );
-    Ok(result.is_ok() && decoded.at == data.len())
-}
-
-/// Takes decoded bytes only while they are the member's, read from its start.
-struct MatchesMember<R> {
-    member: R,
-    at: usize,
-    expected: Vec<u8>,
-}
-
-impl<R: Read> MatchesMember<R> {
-    fn new(member: R) -> Self {
-        Self {
-            member,
-            at: 0,
-            expected: Vec::new(),
-        }
-    }
-}
-
-impl<R: Read> Write for MatchesMember<R> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.expected.resize(buf.len(), 0);
-        self.member.read_exact(&mut self.expected)?;
-        if self.expected != buf {
-            return Err(std::io::Error::other(
-                "decoded bytes differ from the member",
-            ));
-        }
-        self.at += buf.len();
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+) -> Result<Vec<u8>> {
+    match unpack15_encode_with_options_and_progress(data, options, progress) {
+        Err(crate::codec::Error::Cancelled) => Err(Error::Cancelled),
+        result => Ok(result?),
     }
 }
 
@@ -2567,19 +2487,6 @@ mod tests {
                 assert_eq!(error.kind(), crate::ErrorKind::SourceChanged, "{actual}");
             }
         }
-    }
-
-    #[test]
-    fn verification_decodes_against_the_member_without_a_copy() {
-        let data = b"verification compares as it decodes, verification compares".repeat(40);
-        let packed = super::unpack15_encode(&data).unwrap();
-        assert!(super::unpack15_payload_matches(&packed, &data).unwrap());
-        let mut changed = data.clone();
-        *changed.last_mut().unwrap() ^= 1;
-        assert!(!super::unpack15_payload_matches(&packed, &changed).unwrap());
-        changed = data.clone();
-        changed[0] ^= 1;
-        assert!(!super::unpack15_payload_matches(&packed, &changed).unwrap());
     }
 
     #[test]
@@ -4780,16 +4687,16 @@ mod tests {
     }
 
     #[test]
-    fn verified_payload_selection_preserves_storage_and_solid_history() {
+    fn payload_selection_preserves_storage_and_solid_history() {
         let data = b"original payload";
         let (payload, method) =
-            select_verified_payload(std::borrow::Cow::Borrowed(data), Some(vec![1, 2]), false);
+            select_payload(std::borrow::Cow::Borrowed(data), Some(vec![1, 2]), false);
         assert_eq!(payload, [1, 2]);
         assert_eq!(method, METHOD_BEST);
 
         let owned = data.to_vec();
         let allocation = owned.as_ptr();
-        let (payload, method) = select_verified_payload(
+        let (payload, method) = select_payload(
             std::borrow::Cow::Owned(owned),
             Some(vec![0; data.len() + 1]),
             false,
@@ -4800,40 +4707,17 @@ mod tests {
 
         let packed = vec![0; data.len() + 1];
         let (payload, method) =
-            select_verified_payload(std::borrow::Cow::Borrowed(data), Some(packed.clone()), true);
+            select_payload(std::borrow::Cow::Borrowed(data), Some(packed.clone()), true);
         assert_eq!(payload, packed);
         assert_eq!(method, METHOD_BEST);
     }
 
     #[test]
-    fn verified_encoder_stores_a_payload_that_fails_verification() {
-        let data = b"legacy archive payload";
-        let mut attempts = 0;
-        let packed = encode_verified_rar15_payload_using(
-            data,
+    fn encoder_propagates_cancellation() {
+        let error = encode_rar15_payload_with_progress(
+            &b"legacy archive payload".repeat(64),
             Rar15EncodeOptions::new(),
-            &mut |_| true,
-            |_, _, _| {
-                attempts += 1;
-                Ok(Vec::new())
-            },
-        )
-        .unwrap();
-        assert_eq!(packed, None);
-        let (payload, method) =
-            select_verified_payload(std::borrow::Cow::Borrowed(data), packed, false);
-        assert_eq!(payload, data);
-        assert_eq!(method, METHOD_STORE);
-        assert_eq!(attempts, 1);
-    }
-
-    #[test]
-    fn verified_encoder_propagates_cancellation() {
-        let error = encode_verified_rar15_payload_using(
-            b"legacy archive payload",
-            Rar15EncodeOptions::new(),
-            &mut |_| true,
-            |_, _, _| Err(crate::codec::Error::Cancelled),
+            &mut |_| false,
         )
         .unwrap_err();
         assert_eq!(error, Error::Cancelled);
@@ -5266,14 +5150,14 @@ mod tests {
                     features,
                     compression_level: level,
                 };
-                let packed = encode_verified_rar15_payload_with_progress(
+                let packed = encode_rar15_payload_with_progress(
                     data,
                     rar15_encode_options_for_level(level),
                     &mut |_| true,
                 )
                 .unwrap();
                 let (packed, method) =
-                    select_verified_payload(std::borrow::Cow::Borrowed(data), packed, false);
+                    select_payload(std::borrow::Cow::Borrowed(data), Some(packed), false);
                 let entry = StreamingEntry::new(
                     b"SET.BIN".to_vec(),
                     EntrySource::from_bytes(data.to_vec()),
