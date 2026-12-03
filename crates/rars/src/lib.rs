@@ -1358,8 +1358,10 @@ impl Archive {
     /// output quotas. Returning `Extract(Box::new(std::io::sink()))` also
     /// discards solid output while retaining history, but counts against output
     /// quotas.
-    /// Directories can be skipped. RAR5 redirections can be skipped or stop the
-    /// scan but cannot be extracted through this writer-only callback.
+    /// Directories can be skipped. A link extracts as the data it stores, as
+    /// testing reads it: a RAR 1.5-4 symbolic link's data is its target, and a
+    /// RAR 5 redirection without a data area cannot be extracted through this
+    /// writer-only callback.
     /// This sequential API handles a single physical archive; extracting split
     /// members still requires the existing multivolume extraction API.
     ///

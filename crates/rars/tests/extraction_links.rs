@@ -313,6 +313,83 @@ fn legacy_link_payloads_are_still_tested_and_read() {
     );
 }
 
+/// What `extract_with_control` writes for each member `select` picks.
+fn controlled(
+    archive: &Archive,
+    select: &dyn Fn(&rars::ArchiveMember) -> bool,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let written = RefCell::new(Vec::new());
+    archive
+        .extract_with_control(ArchiveReadOptions::new(), |member| {
+            if !select(member) {
+                return Ok(rars::ExtractionDecision::Skip);
+            }
+            let data = Rc::new(RefCell::new(Vec::new()));
+            written
+                .borrow_mut()
+                .push((member.meta.name.clone(), data.clone()));
+            Ok(rars::ExtractionDecision::Extract(Box::new(Capture(data))))
+        })
+        .unwrap();
+    written
+        .into_inner()
+        .into_iter()
+        .map(|(name, data)| (name, data.take()))
+        .collect()
+}
+
+#[test]
+fn controlled_extraction_reads_the_data_a_link_stores_in_every_format() {
+    let text = b"hello ".repeat(50);
+    for (store, solid) in [(true, false), (false, false), (false, true)] {
+        let archive = fixture(ArchiveVersion::Rar40, store, solid);
+        assert_eq!(
+            controlled(&archive, &|_| true),
+            [
+                (b"before".to_vec(), text.clone()),
+                (b"link".to_vec(), b"before".to_vec()),
+                (b"after".to_vec(), text.clone()),
+            ],
+            "RAR 4 store={store} solid={solid}"
+        );
+    }
+
+    // A RAR 5 redirection carries its target in its header. One that also
+    // stores data reads as that data; one without fails when selected.
+    let Archive::Rar50Plus(mut rar5) = fixture(ArchiveVersion::Rar50, true, false) else {
+        unreachable!()
+    };
+    let link = rar5
+        .files()
+        .find_map(|file| file.redirection.clone())
+        .unwrap();
+    for block in &mut rar5.blocks {
+        if let rars::rar50::Block::File(file) = block {
+            if file.name == b"before" {
+                file.redirection = Some(link.clone());
+            }
+        }
+    }
+    let archive = Archive::Rar50Plus(rar5);
+    assert_eq!(
+        controlled(&archive, &|member| member.meta.name != b"link"),
+        [
+            (b"before".to_vec(), text.clone()),
+            (b"after".to_vec(), text.clone()),
+        ]
+    );
+    let error = archive
+        .extract_with_control(ArchiveReadOptions::new(), |member| {
+            Ok(if member.meta.name == b"link" {
+                rars::ExtractionDecision::Extract(Box::new(io::sink()))
+            } else {
+                rars::ExtractionDecision::Skip
+            })
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), rars::ErrorKind::UnsupportedFeature);
+}
+
 #[test]
 fn a_corrupt_legacy_link_still_fails_writer_extraction() {
     let mut archive = raw_link(b"target", false).pop().unwrap();
