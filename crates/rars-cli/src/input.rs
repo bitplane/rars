@@ -5,7 +5,8 @@ use std::path::{Component, Path, PathBuf};
 
 /// Queues each input under the name it takes in the archive: its path as
 /// given, relative to `base_dir` when there is one, or its file name when
-/// absolute, under `prefix` when there is one.
+/// absolute, under `prefix` when there is one. Members already queued are
+/// left alone: a name only has to be unique among the inputs.
 ///
 /// Relative inputs that come to one name are one file, so an input inside a
 /// directory that is also an input is added once, as rar does: a file manager's
@@ -17,6 +18,7 @@ pub(crate) fn add_inputs(
     prefix: Option<&Path>,
 ) -> CliResult<()> {
     let prefix = prefix.map(archive_prefix).transpose()?.flatten();
+    let queued = builder.len();
     if let Some(base) = base_dir {
         let meta = fs::metadata(base)
             .map_err(|err| format!("failed to stat base directory '{}': {err}", base.display()))?;
@@ -43,13 +45,13 @@ pub(crate) fn add_inputs(
             continue;
         }
         let source = base_dir.map(|base| base.join(path));
-        let queued = builder.len();
+        let before = builder.len();
         builder.add_path(source.as_deref().unwrap_or(path), &archive_name)?;
         if relative {
             let added: Vec<(usize, Vec<u8>)> = builder
                 .member_ids()
                 .zip(builder.names())
-                .skip(queued)
+                .skip(before)
                 .map(|(id, name)| (id, name.to_vec()))
                 .collect();
             for (id, name) in added {
@@ -59,10 +61,10 @@ pub(crate) fn add_inputs(
             }
         }
     }
-    if builder.is_empty() {
+    if builder.len() == queued {
         return Err("no input files or directories found".into());
     }
-    reject_duplicate_input_names(builder.names())
+    reject_duplicate_input_names(builder.names().skip(queued))
 }
 
 /// The prefix as normal components, or `None` when it names no directory at all.
