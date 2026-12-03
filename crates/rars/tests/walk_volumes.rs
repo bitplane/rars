@@ -7,11 +7,11 @@ mod scratch;
 use data::noise;
 
 use rars::extract_engine::{
-    extract_volumes, walk_selected_volumes, walk_volumes, Arriving, DirExtraction, DirMode,
-    VolumeSelection, VolumeSet,
+    extract_selected_volumes, extract_volumes, walk_selected_volumes, walk_volumes, Arriving,
+    DirExtraction, DirMode, VolumeSelection, VolumeSet,
 };
 use rars::output_staging::OverwritePolicy;
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
+use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,12 @@ const VERSIONS: [ArchiveVersion; 5] = [
 type Members = BTreeMap<usize, (Vec<u8>, Vec<u8>)>;
 
 fn build_set(version: ArchiveVersion) -> (Vec<Vec<u8>>, Vec<Archive>) {
+    let (expected, volumes) = build_volume_bytes(version);
+    (expected, parse(volumes))
+}
+
+/// Stored members named `m0`, `m1`, ..., the largest split over many volumes.
+fn build_volume_bytes(version: ArchiveVersion) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let mut builder = Builder::new(version).store(true).volume_size(Some(4096));
     // Legacy volume writing takes one member, so those sets are one long split.
     let lengths: &[usize] = if version.family() == rars::ArchiveFamily::Rar50Plus {
@@ -42,14 +48,16 @@ fn build_set(version: ArchiveVersion) -> (Vec<Vec<u8>>, Vec<Archive>) {
             .unwrap();
         expected.push(data);
     }
-    let volumes = builder
-        .build_volumes(None)
-        .unwrap()
-        .into_iter()
-        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
-        .collect::<Vec<_>>();
+    let volumes = builder.build_volumes(None).unwrap();
     assert!(volumes.len() > 4, "{version:?}: need many volumes");
     (expected, volumes)
+}
+
+fn parse(volumes: Vec<Vec<u8>>) -> Vec<Archive> {
+    volumes
+        .into_iter()
+        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
+        .collect()
 }
 
 struct Collect(Arc<Mutex<Members>>, usize);
@@ -67,6 +75,14 @@ impl Write for Collect {
 }
 
 fn walk(set: VolumeSet<'_>, select: Option<&VolumeSelection<'_>>) -> Members {
+    try_walk(set, ArchiveReadOptions::new(), select).unwrap()
+}
+
+fn try_walk(
+    set: VolumeSet<'_>,
+    read: ArchiveReadOptions<'_>,
+    select: Option<&VolumeSelection<'_>>,
+) -> rars::Result<Members> {
     let members = Arc::new(Mutex::new(Members::new()));
     let mut open = |index, meta: &rars::ExtractedEntryMeta| {
         members
@@ -75,13 +91,11 @@ fn walk(set: VolumeSet<'_>, select: Option<&VolumeSelection<'_>>) -> Members {
             .insert(index, (meta.name.clone(), Vec::new()));
         Ok(Box::new(Collect(Arc::clone(&members), index)) as Box<dyn Write>)
     };
-    let read = ArchiveReadOptions::new();
     match select {
         Some(select) => walk_selected_volumes(set, read, select, &mut open, &mut |_, _| Ok(())),
         None => walk_volumes(set, read, &mut open, &mut |_, _| Ok(())),
-    }
-    .unwrap();
-    Arc::try_unwrap(members).unwrap().into_inner().unwrap()
+    }?;
+    Ok(Arc::try_unwrap(members).unwrap().into_inner().unwrap())
 }
 
 fn numbered(expected: &[Vec<u8>]) -> Members {
@@ -116,7 +130,6 @@ fn a_selection_stops_asking_for_volumes_once_its_last_member_verifies() {
     let chosen = HashSet::from([0]);
     let selection = VolumeSelection {
         members: &chosen,
-        last_name: Some(b"m0".to_vec()),
         last_volume: None,
     };
     let mut pulled = 0;
@@ -140,6 +153,115 @@ fn a_selection_stops_asking_for_volumes_once_its_last_member_verifies() {
     assert_eq!(walk(VolumeSet::Opened(&volumes), Some(&selection)), wanted);
 }
 
+/// Flips a byte of `data` where it lies in a volume after the first.
+fn corrupt_in_a_later_volume(volumes: &mut [Vec<u8>], data: &[u8]) {
+    for volume in &mut volumes[1..] {
+        for start in (0..data.len() - 32).step_by(256) {
+            let needle = &data[start..start + 32];
+            if let Some(at) = volume.windows(32).position(|window| window == needle) {
+                volume[at + 16] ^= 1;
+                return;
+            }
+        }
+    }
+    panic!("member data not found in a later volume");
+}
+
+fn dir_mode() -> DirMode {
+    DirMode {
+        overwrite: OverwritePolicy::Never,
+        in_place: false,
+        restore_times: false,
+        restore_modes: false,
+        symlinks: rars::SymlinkPolicy::Inside,
+        flatten: false,
+        exists_hint: "",
+    }
+}
+
+#[test]
+fn the_last_chosen_member_failing_its_check_fails_the_selection() {
+    for version in VERSIONS {
+        let (expected, mut bytes) = build_volume_bytes(version);
+        // The member split over most of the set.
+        let chosen = usize::from(version.family() == rars::ArchiveFamily::Rar50Plus);
+        corrupt_in_a_later_volume(&mut bytes, &expected[chosen]);
+        let volumes = parse(bytes);
+        let members = HashSet::from([chosen]);
+        let selection = VolumeSelection {
+            members: &members,
+            last_volume: None,
+        };
+        let mut later = volumes[1..].iter().cloned().map(Ok);
+        let arriving = VolumeSet::Arriving(Arriving {
+            first: &volumes[0],
+            later: &mut later,
+        });
+        for set in [VolumeSet::Opened(&volumes), arriving] {
+            let error = try_walk(set, ArchiveReadOptions::new(), Some(&selection)).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                ErrorKind::ChecksumMismatch,
+                "{version:?}: {error}"
+            );
+        }
+
+        let root = scratch::case("walk-volumes-corrupt");
+        let outputs = Mutex::new(DirExtraction::new(
+            &root,
+            version.family(),
+            None,
+            dir_mode(),
+        ));
+        let result = extract_selected_volumes(
+            VolumeSet::Opened(&volumes),
+            ArchiveReadOptions::new(),
+            &selection,
+            &outputs,
+        );
+        assert!(
+            outputs.into_inner().unwrap().finish(result).is_err(),
+            "{version:?}"
+        );
+        let name = format!("m{chosen}");
+        assert!(
+            !root.join(&name).exists(),
+            "{version:?}: {name} was published"
+        );
+    }
+}
+
+#[test]
+fn a_later_member_of_the_same_name_failing_admission_does_not_fail_a_finished_selection() {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .volume_size(Some(4096));
+    let members = [("m0", 200), ("dup", 9_000), ("dup", 30_000), ("m3", 900)];
+    for (index, (name, len)) in members.into_iter().enumerate() {
+        builder
+            .add_bytes(
+                name.as_bytes().to_vec(),
+                noise(index as u32, len),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let volumes = parse(builder.build_volumes(None).unwrap());
+    let chosen = HashSet::from([1]);
+    let selection = VolumeSelection {
+        members: &chosen,
+        last_volume: None,
+    };
+    // The second `dup` is refused before it opens, after the first verified.
+    let read = ArchiveReadOptions::new().with_max_member_output_bytes(9_000);
+    let walked = try_walk(VolumeSet::Opened(&volumes), read, Some(&selection)).unwrap();
+    assert_eq!(
+        walked,
+        Members::from([(1, (b"dup".to_vec(), noise(1, 9_000)))])
+    );
+}
+
 #[test]
 fn opened_and_arriving_sets_write_the_same_directory() {
     for version in VERSIONS {
@@ -151,15 +273,7 @@ fn opened_and_arriving_sets_write_the_same_directory() {
                 &root,
                 version.family(),
                 None,
-                DirMode {
-                    overwrite: OverwritePolicy::Never,
-                    in_place: false,
-                    restore_times: false,
-                    restore_modes: false,
-                    symlinks: rars::SymlinkPolicy::Inside,
-                    flatten: false,
-                    exists_hint: "",
-                },
+                dir_mode(),
             ));
             let mut later = volumes[1..].iter().cloned().map(Ok);
             let set = if arriving {
