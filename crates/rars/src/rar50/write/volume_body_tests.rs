@@ -1045,6 +1045,67 @@ fn small_recovery_volumes_stay_within_the_volume_size() {
     assert!(written > 0);
 }
 
+/// A solid set starts its stream at the first member with data, and its
+/// continuation fragments keep that member's flag. That member opens the
+/// stream, so it is spooled even above the in-place size.
+#[test]
+fn a_solid_volume_set_starts_its_stream_at_the_first_member_with_data() {
+    let scratch = crate::scratch::case("volume-in-place-solid-start");
+    let case = Case {
+        level: 3,
+        solid: true,
+        password: false,
+        header_encryption: false,
+        blake2sp: false,
+        recovery: None,
+    };
+    let entries = [
+        (b"empty.txt".to_vec(), Vec::new()),
+        (b"big.bin".to_vec(), noise(3 * 1024 * 1024, 2)),
+        (b"last.txt".to_vec(), text(4096, 3)),
+    ]
+    .map(|(name, data)| ArchiveEntry::new(name, EntrySource::from_bytes(data)));
+    let write = |resources: &WriterResources, stream_above: u64| {
+        let mut sink = CollectedVolumes::new();
+        seeded(|| {
+            let _above = crate::write_stream::StreamAbove::set(stream_above);
+            super::write_streaming_volumes_with_progress(
+                &entries,
+                case.options(),
+                ArchiveExtras::default(),
+                48 * 1024,
+                &mut sink,
+                resources,
+                None,
+            )
+        })
+        .map(|()| sink.take())
+    };
+    let flags = |volumes: &[Vec<u8>]| {
+        let mut flags = Vec::new();
+        for volume in volumes {
+            let archive =
+                crate::rar50::Archive::parse_owned_with_password(volume.clone(), None).unwrap();
+            for file in archive.files() {
+                flags.push((file.name.clone(), file.compression_info & 0x40 != 0));
+            }
+        }
+        flags
+    };
+    let resources = WriterResources::default().with_temp_dir(&*scratch);
+    let packed = write(&resources, ABOVE).unwrap();
+    let spooled = write(&resources, u64::MAX).unwrap();
+    assert!(packed == spooled);
+    for (name, solid) in flags(&packed) {
+        assert_eq!(
+            solid,
+            name == b"last.txt",
+            "{}",
+            String::from_utf8_lossy(&name)
+        );
+    }
+}
+
 /// Encrypted and plain members by turns, the noise long enough to span
 /// several volumes, so a split member sits on each side of every boundary
 /// between the two.

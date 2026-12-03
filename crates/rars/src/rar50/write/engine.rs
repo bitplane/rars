@@ -543,7 +543,10 @@ pub(super) fn write_archive<'a>(
                         .write(bytes, &mut sink)
                         .map_err(|error| member_error(error, &entry.name, "writing"));
                 }
-                Handed::Opening { input_size } => opening = Some(input_size),
+                Handed::Opening {
+                    input_size,
+                    solid_continuation,
+                } => opening = Some((input_size, solid_continuation)),
                 Handed::Member(member) => {
                     let block = prepare_member(
                         entry,
@@ -607,10 +610,10 @@ pub(super) fn write_archive<'a>(
                     }
                 }
             }
-            if let Some(input_size) = opening {
+            if let Some((input_size, solid_continuation)) = opening {
                 let opened = InPlace::open(
                     entry,
-                    index,
+                    solid_continuation,
                     input_size,
                     &plan,
                     &mut sink,
@@ -1527,7 +1530,7 @@ impl InPlace {
     #[allow(clippy::too_many_arguments)]
     fn open<'a>(
         entry: &'a ArchiveEntry,
-        index: usize,
+        solid_continuation: bool,
         input_size: u64,
         plan: &EnginePlan<'_>,
         sink: &mut CancellableOutput<'_, '_>,
@@ -1557,7 +1560,7 @@ impl InPlace {
                 compress.algorithm_version,
                 compress.method,
                 compress.dictionary_size,
-                compress.solid && index > 0,
+                solid_continuation,
             )?,
             input_size,
             payload_len: 0,
@@ -2963,14 +2966,17 @@ pub(super) fn write_volumes<'a>(
             let writing = |error| member_error(error, &entry.name, "writing volume member");
             let member = match handed {
                 Handed::Member(member) => member,
-                Handed::Opening { input_size } => {
+                Handed::Opening {
+                    input_size,
+                    solid_continuation,
+                } => {
                     // A member packed in place writes straight into the
                     // volume, so what is held back goes in first. Its first
                     // fragment fills the volume to where the body fits.
                     writer.flush_tail().map_err(writing)?;
                     let opened = VolumeInPlace::open(
                         entry,
-                        index,
+                        solid_continuation,
                         input_size,
                         member_ivs[index],
                         &plan,
@@ -4110,7 +4116,7 @@ impl Write for Feed<'_, '_, '_> {
 impl<'a> VolumeInPlace<'a> {
     fn open(
         entry: &'a ArchiveEntry,
-        index: usize,
+        solid_continuation: bool,
         input_size: u64,
         iv: Option<[u8; 16]>,
         plan: &EnginePlan<'_>,
@@ -4134,7 +4140,7 @@ impl<'a> VolumeInPlace<'a> {
                 compress.algorithm_version,
                 compress.method,
                 compress.dictionary_size,
-                compress.solid && index > 0,
+                solid_continuation,
             )?,
             payload_len: 0,
             source: FragmentSource::Held {
