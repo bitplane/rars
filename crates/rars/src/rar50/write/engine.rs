@@ -298,18 +298,11 @@ pub(super) fn write_archive<'a>(
     }
     let total_input = total_input_size(entries)?;
     let total_entries = entries.len();
-    if let Some(progress) = plan.progress {
-        progress.report(crate::WriteProgressEvent::OperationStarted {
-            operation: crate::WriteOperation::Compression,
-            total_bytes: Some(total_input),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    }
-    let work = crate::write_progress::WorkTracker::new(
+    let work = crate::write_progress::WorkTracker::operation(
         plan.progress,
         crate::WriteOperation::Compression,
         total_input,
+        total_entries,
     );
 
     let head_crypt = match &header_keys {
@@ -621,17 +614,7 @@ pub(super) fn write_archive<'a>(
             Ok(())
         },
     )?;
-    if !work.finish() {
-        return Err(Error::Cancelled);
-    }
-    if let Some(progress) = plan.progress {
-        progress.report(crate::WriteProgressEvent::OperationFinished {
-            operation: crate::WriteOperation::Compression,
-            total_bytes: Some(total_input),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    }
+    work.finish_operation()?;
     // An archive without members.
     if let Some(leading) = leading {
         archive_at = begin(&mut sink, &mut mirror)?;
@@ -2914,18 +2897,11 @@ pub(super) fn write_volumes_above<'a>(
     }
     let total_input = total_input_size(entries)?;
     let total_entries = entries.len();
-    if let Some(progress) = plan.progress {
-        progress.report(crate::WriteProgressEvent::OperationStarted {
-            operation: crate::WriteOperation::Compression,
-            total_bytes: Some(total_input),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    }
-    let work = crate::write_progress::WorkTracker::new(
+    let work = crate::write_progress::WorkTracker::operation(
         plan.progress,
         crate::WriteOperation::Compression,
         total_input,
+        total_entries,
     );
     // A set of stored members is read as it is cut into volumes, which
     // compression skipped, so that is the progress it reports, with an entry
@@ -3072,17 +3048,7 @@ pub(super) fn write_volumes_above<'a>(
             Ok(())
         },
     )?;
-    if !work.finish() {
-        return Err(Error::Cancelled);
-    }
-    if let Some(progress) = plan.progress {
-        progress.report(crate::WriteProgressEvent::OperationFinished {
-            operation: crate::WriteOperation::Compression,
-            total_bytes: Some(total_input),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    }
+    work.finish_operation()?;
     writer.finish()?;
     check_cancelled(plan.progress)?;
     report_emission(plan.progress, false);

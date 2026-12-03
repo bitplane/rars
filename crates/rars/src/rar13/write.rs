@@ -394,13 +394,11 @@ fn write_archive_to(
             crate::write_stream::member_error(error, member.name, "reading source")
         })? as u64);
     }
-    let total_work = total_bytes;
-    let reporting = &control as &dyn WriteProgress;
-    report_compression_operation(reporting, true, total_work, members.len());
-    let work = WorkTracker::new(
-        Some(ProgressReporter(reporting)),
+    let work = WorkTracker::operation(
+        Some(ProgressReporter(&control)),
         WriteOperation::Compression,
-        total_work,
+        total_bytes,
+        members.len(),
     );
 
     for (index, member) in members.iter().enumerate() {
@@ -408,7 +406,7 @@ fn write_archive_to(
         let unpacked_size = member.unpacked_size().map_err(|error| {
             crate::write_stream::member_error(error, member.name, "reading source")
         })?;
-        report_compression_entry(reporting, true, index, members.len(), member, unpacked_size);
+        work.entry_started(index, members.len(), member.name, unpacked_size as u64);
         work.check()?;
         let encoded = encode_member(
             member,
@@ -430,20 +428,10 @@ fn write_archive_to(
             })?;
         }
         member.bytes.release();
-        report_compression_entry(
-            reporting,
-            false,
-            index,
-            members.len(),
-            member,
-            unpacked_size,
-        );
+        work.entry_finished(index, members.len(), member.name, unpacked_size as u64);
     }
 
-    if !work.finish() {
-        return Err(Error::Cancelled);
-    }
-    report_compression_operation(reporting, false, total_work, members.len());
+    work.finish_operation()?;
     work.check()?;
     Ok(())
 }
@@ -1399,10 +1387,13 @@ fn split_member(
     } else {
         WriteOperation::Emission
     };
-    let total_work = unpacked_size as u64;
-    report_volume_operation(reporting, operation, true, total_work);
-    let work = WorkTracker::new(Some(ProgressReporter(reporting)), operation, total_work);
-    report_volume_entry(reporting, operation, true, member, unpacked_size);
+    let work = WorkTracker::operation(
+        Some(ProgressReporter(reporting)),
+        operation,
+        unpacked_size as u64,
+        1,
+    );
+    work.entry_started(0, 1, member.name, unpacked_size as u64);
     let packed = if compresses {
         pack_volume_member(
             member,
@@ -1448,13 +1439,10 @@ fn split_member(
     .map_err(|error| {
         crate::write_stream::member_error(error, member.name, "writing volume member")
     });
-    report_volume_entry(reporting, operation, false, member, unpacked_size);
+    work.entry_finished(0, 1, member.name, unpacked_size as u64);
     result?;
     member.bytes.release();
-    if !work.finish() {
-        return Err(Error::Cancelled);
-    }
-    report_volume_operation(reporting, operation, false, total_work);
+    work.finish_operation()?;
     work.check()
 }
 
@@ -1702,109 +1690,6 @@ fn write_volume_set(
         start += len;
     }
     Ok(())
-}
-
-fn report_volume_operation(
-    progress: &dyn WriteProgress,
-    operation: WriteOperation,
-    started: bool,
-    total_bytes: u64,
-) {
-    let (total_bytes, total_entries) = (Some(total_bytes), Some(1));
-    progress.report(if started {
-        WriteProgressEvent::OperationStarted {
-            operation,
-            total_bytes,
-            total_entries,
-            pass: 1,
-        }
-    } else {
-        WriteProgressEvent::OperationFinished {
-            operation,
-            total_bytes,
-            total_entries,
-            pass: 1,
-        }
-    });
-}
-
-fn report_volume_entry(
-    progress: &dyn WriteProgress,
-    operation: WriteOperation,
-    started: bool,
-    member: &Member<'_>,
-    input_bytes: usize,
-) {
-    let (name, input_bytes) = (member.name, input_bytes as u64);
-    progress.report(if started {
-        WriteProgressEvent::EntryStarted {
-            operation,
-            index: 0,
-            total_entries: 1,
-            name,
-            input_bytes,
-        }
-    } else {
-        WriteProgressEvent::EntryFinished {
-            operation,
-            index: 0,
-            total_entries: 1,
-            name,
-            input_bytes,
-        }
-    });
-}
-
-fn report_compression_operation(
-    progress: &dyn WriteProgress,
-    started: bool,
-    total_bytes: u64,
-    total_entries: usize,
-) {
-    if started {
-        progress.report(WriteProgressEvent::OperationStarted {
-            operation: WriteOperation::Compression,
-            total_bytes: Some(total_bytes),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    } else {
-        progress.report(WriteProgressEvent::OperationFinished {
-            operation: WriteOperation::Compression,
-            total_bytes: Some(total_bytes),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    }
-}
-
-fn report_compression_entry(
-    progress: &dyn WriteProgress,
-    started: bool,
-    index: usize,
-    total_entries: usize,
-    member: &Member<'_>,
-    input_bytes: usize,
-) {
-    let name = member.name;
-    let input_bytes = input_bytes as u64;
-    if started {
-        progress.report(WriteProgressEvent::EntryStarted {
-            operation: WriteOperation::Compression,
-            index,
-            total_entries,
-            name,
-            input_bytes,
-        });
-    } else {
-        progress.report(WriteProgressEvent::EntryFinished {
-            operation: WriteOperation::Compression,
-            index,
-            total_entries,
-            name,
-            input_bytes,
-        });
-    }
 }
 
 /// Level 0 stores, as `--store` does, whether or not the archive is solid.
