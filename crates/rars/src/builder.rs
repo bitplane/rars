@@ -287,7 +287,13 @@ pub struct Builder {
     compression_method: Option<rar15_40::Rar29Method>,
     archive_name: Option<Vec<u8>>,
     volume_size: Option<usize>,
-    entries: Vec<BuilderEntry>,
+    // Boxed: moving or removing a member shifts the ones after it, and the
+    // entries are large.
+    #[allow(clippy::vec_box)]
+    entries: Vec<Box<BuilderEntry>>,
+    /// Each entry's ID, in queue order, so finding one reads this rather
+    /// than every entry.
+    ids: Vec<usize>,
     next_entry_id: usize,
     allow_duplicate_names: bool,
 }
@@ -317,6 +323,7 @@ impl Builder {
             archive_name: None,
             volume_size: None,
             entries: Vec::new(),
+            ids: Vec::new(),
             next_entry_id: 0,
             allow_duplicate_names: false,
         }
@@ -1193,10 +1200,12 @@ impl Builder {
     }
 
     fn index_by_id(&self, id: usize) -> Result<usize> {
-        // Members keep the order they were queued in, and IDs are handed out
-        // in that order, so the queue is sorted by ID.
-        self.entries
-            .binary_search_by_key(&id, |entry| entry.id)
+        // IDs are handed out in queue order, so they stay sorted until a
+        // member is moved. A hit is right even when it isn't sorted;
+        // only a miss needs the scan.
+        self.ids
+            .binary_search(&id)
+            .or_else(|_| self.ids.iter().position(|&each| each == id).ok_or(()))
             .map_err(|_| Error::EntryNotFound)
     }
 
@@ -1230,7 +1239,74 @@ impl Builder {
             }
         }
         self.entries.remove(index);
+        self.ids.remove(index);
         Ok(())
+    }
+
+    /// Move exactly one member so it comes just before the member `before`,
+    /// both identified by their stable IDs; the others keep their order.
+    /// Hard links and file copies find their target by name among the members
+    /// before them, so a move that would change the member one of them
+    /// resolves to is rejected and leaves the order as it was.
+    pub fn move_before_by_id(&mut self, id: usize, before: usize) -> Result<()> {
+        let from = self.index_by_id(id)?;
+        let to = self.index_by_id(before)?;
+        if from == to {
+            return Ok(());
+        }
+        let targets = self.redirection_targets();
+        // The member is at one end of the span and goes to the other end.
+        let (span, forward) = if from < to {
+            (from..to, true)
+        } else {
+            (to..from + 1, false)
+        };
+        fn rotate<T>(items: &mut [T], forward: bool) {
+            if forward {
+                items.rotate_left(1);
+            } else {
+                items.rotate_right(1);
+            }
+        }
+        rotate(&mut self.entries[span.clone()], forward);
+        rotate(&mut self.ids[span.clone()], forward);
+        if !targets.is_empty() && self.redirection_targets() != targets {
+            rotate(&mut self.entries[span.clone()], !forward);
+            rotate(&mut self.ids[span], !forward);
+            return Err(Error::InvalidArgument(
+                "moving this member would retarget a hard link or file copy",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Each hard link or file copy's ID with the ID of the nearest member
+    /// before it that has its target's name, ordered by link ID.
+    fn redirection_targets(&self) -> Vec<(usize, Option<usize>)> {
+        let mut targets = Vec::new();
+        if !self.entries.iter().any(|entry| {
+            entry
+                .redirection
+                .as_ref()
+                .is_some_and(|link| link.redirection_type >= 4)
+        }) {
+            return targets;
+        }
+        let mut preceding = std::collections::HashMap::new();
+        for entry in &self.entries {
+            let link = entry
+                .redirection
+                .as_ref()
+                .filter(|link| link.redirection_type >= 4);
+            if let Some(link) = link {
+                targets.push((entry.id, preceding.get(&link.target_name).copied()));
+            }
+            if !entry.is_directory && (entry.redirection.is_none() || link.is_some()) {
+                preceding.insert(&entry.name, entry.id);
+            }
+        }
+        targets.sort_unstable();
+        targets
     }
 
     /// Rename the uniquely named member. Ambiguous names are rejected.
@@ -1295,7 +1371,8 @@ impl Builder {
             .ok_or(Error::InvalidArgument("member ID overflow"))?;
         entry.id = self.next_entry_id;
         self.next_entry_id = next;
-        self.entries.push(entry);
+        self.ids.push(entry.id);
+        self.entries.push(Box::new(entry));
         Ok(())
     }
 

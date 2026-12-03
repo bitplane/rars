@@ -5,7 +5,7 @@ use crate::error::{CliError, CliResult};
 use crate::password::{classify_rars_error, password_bytes, read_archive_to_rewrite, Password};
 use rars::filename::LegacyNameEncoding;
 use rars::{Archive, ArchiveReadOptions, Builder, RewritePayload};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -90,9 +90,11 @@ pub(crate) fn reject_settings(asked: &[(&str, bool)]) -> CliResult<()> {
 }
 
 impl Existing {
-    /// Drops each kept member that an added one replaces: same archive name,
-    /// or with `encoding`, the same name once a legacy name without Unicode is
-    /// read in it. Call once the new inputs are queued after the kept members.
+    /// Drops each kept member that an added one replaces, and puts the added
+    /// one where it was, as rar does. A member is replaced by one with the
+    /// same archive name, or with `encoding`, the same name once a legacy name
+    /// without Unicode is read in it. Call once the new inputs are queued
+    /// after the kept members.
     pub(crate) fn replace_same_named(
         &mut self,
         builder: &mut Builder,
@@ -122,17 +124,32 @@ impl Existing {
         };
         let ids: Vec<usize> = builder.member_ids().collect();
         let names: Vec<Vec<u8>> = builder.names().map(<[u8]>::to_vec).collect();
-        let added: HashSet<&[u8]> = names[self.kept..].iter().map(Vec::as_slice).collect();
+        let added: HashMap<&[u8], usize> = names[self.kept..]
+            .iter()
+            .map(Vec::as_slice)
+            .zip(ids[self.kept..].iter().copied())
+            .collect();
+        let mut placed = HashSet::new();
+        let mut dropped = HashSet::new();
         for (index, (id, name)) in ids.iter().zip(&names).take(self.kept).enumerate() {
             let decoded = decoded
                 .get(index)
                 .filter(|(stored, _)| *stored == name.as_slice())
                 .and_then(|(_, decoded)| decoded.as_deref());
-            if added.contains(name.as_slice()) || decoded.is_some_and(|name| added.contains(name)) {
+            let replacement = added
+                .get(name.as_slice())
+                .or_else(|| decoded.and_then(|name| added.get(name)));
+            if let Some(&replacement) = replacement {
+                // Of kept members sharing a name, the first takes the place.
+                if placed.insert(replacement) {
+                    builder.move_before_by_id(replacement, *id)?;
+                }
                 builder.remove_by_id(*id)?;
-                self.payloads.retain(|payload| payload.id != *id);
+                dropped.insert(*id);
             }
         }
+        self.payloads
+            .retain(|payload| !dropped.contains(&payload.id));
         Ok(())
     }
 
