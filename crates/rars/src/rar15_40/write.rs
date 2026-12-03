@@ -306,21 +306,7 @@ pub(crate) fn write_archive_with_retained_metadata(
     // Builder validates retained records at their setters and constructs each
     // file with its metadata, so neither record validity nor array length can
     // change at this private handoff.
-    let members: Vec<_> = entries
-        .iter()
-        .map(|entry| {
-            let mut member = Member::from_file(&entry.file);
-            if let Some(source) = entry.source {
-                member.bytes = MemberBytes::NamedSource(source, entry.file.name);
-            }
-            member.unicode_name = entry.metadata.unicode_name;
-            member.unpack_version = entry.metadata.unpack_version;
-            member.extended_times = entry.metadata.extended_times;
-            member.is_directory = entry.metadata.is_directory;
-            member.is_symlink = entry.metadata.is_symlink;
-            member
-        })
-        .collect();
+    let members: Vec<_> = entries.iter().map(Member::from_builder_entry).collect();
     write_archive_to(
         &members,
         options,
@@ -2100,7 +2086,21 @@ struct Member<'a> {
 }
 
 impl<'a> Member<'a> {
-    fn from_stored(entry: &'a StoredEntry<'a>) -> Self {
+    /// A file: a slice entry never writes a directory, whatever its attributes.
+    fn from_stored(entry: &StoredEntry<'a>) -> Self {
+        Self::from_file(&FileEntry {
+            name: entry.name,
+            data: entry.data,
+            file_time: entry.file_time,
+            file_attr: entry.file_attr,
+            host_os: entry.host_os,
+            password: entry.password,
+            file_comment: entry.file_comment,
+        })
+    }
+
+    /// A file: a slice entry never writes a directory, whatever its attributes.
+    fn from_file(entry: &FileEntry<'a>) -> Self {
         Self {
             name: entry.name,
             bytes: MemberBytes::Borrowed(entry.data),
@@ -2117,23 +2117,22 @@ impl<'a> Member<'a> {
         }
     }
 
-    fn from_file(entry: &'a FileEntry<'a>) -> Self {
-        Self {
-            name: entry.name,
-            bytes: MemberBytes::Borrowed(entry.data),
-            file_time: entry.file_time,
-            file_attr: entry.file_attr,
-            host_os: entry.host_os,
-            password: entry.password,
-            file_comment: entry.file_comment,
-            unicode_name: None,
-            unpack_version: None,
-            extended_times: None,
-            is_directory: false,
-            is_symlink: false,
+    /// A Builder entry: the Builder says what kind of member it is, and its
+    /// bytes come from the source when it has one.
+    fn from_builder_entry(entry: &'a RetainedFileEntry<'a>) -> Self {
+        let mut member = Self::from_file(&entry.file);
+        if let Some(source) = entry.source {
+            member.bytes = MemberBytes::NamedSource(source, entry.file.name);
         }
+        member.unicode_name = entry.metadata.unicode_name;
+        member.unpack_version = entry.metadata.unpack_version;
+        member.extended_times = entry.metadata.extended_times;
+        member.is_directory = entry.metadata.is_directory;
+        member.is_symlink = entry.metadata.is_symlink;
+        member
     }
 
+    /// A directory when the attribute word says so.
     fn from_streaming(entry: &'a StreamingEntry) -> Self {
         Self {
             name: &entry.name,
@@ -2146,8 +2145,6 @@ impl<'a> Member<'a> {
             unicode_name: None,
             unpack_version: None,
             extended_times: None,
-            // Streaming callers have no retained metadata wrapper. The native
-            // attribute word already distinguishes directory sources.
             is_directory: if entry.host_os == 3 {
                 entry.file_attr & 0o170000 == 0o040000
             } else {
@@ -11095,5 +11092,134 @@ mod tests {
                 options.target
             );
         }
+    }
+}
+
+/// Which source decides that a member is a directory, per entry point: the
+/// Builder's entry kind, a streaming entry's attribute word, and never for a
+/// slice entry or a stored volume set.
+#[cfg(test)]
+mod directory_rule_tests {
+    use super::*;
+    use crate::volume_sink::CollectedVolumes;
+
+    const DIR: u32 = 0x10;
+
+    fn options() -> WriterOptions {
+        WriterOptions::new(ArchiveVersion::Rar40, crate::FeatureSet::store_only())
+    }
+
+    fn directories(archive: &[u8]) -> Vec<bool> {
+        super::super::Archive::parse(archive)
+            .unwrap()
+            .files()
+            .map(|file| file.is_directory())
+            .collect()
+    }
+
+    /// A member with the directory bit set, and a plain file after it.
+    fn streaming() -> [StreamingEntry; 2] {
+        [
+            StreamingEntry::new(b"d".to_vec(), EntrySource::from_bytes(Vec::new()))
+                .with_host_os(0)
+                .with_file_attr(DIR),
+            StreamingEntry::new(b"f".to_vec(), EntrySource::from_bytes(b"x".to_vec())),
+        ]
+    }
+
+    fn file<'a>() -> FileEntry<'a> {
+        FileEntry {
+            name: b"d",
+            data: b"x",
+            file_time: 0,
+            file_attr: DIR,
+            host_os: 0,
+            password: None,
+            file_comment: None,
+        }
+    }
+
+    fn stored<'a>() -> StoredEntry<'a> {
+        StoredEntry {
+            name: b"d",
+            data: b"x",
+            file_time: 0,
+            file_attr: DIR,
+            host_os: 0,
+            password: None,
+            file_comment: None,
+        }
+    }
+
+    #[test]
+    fn a_slice_entry_is_a_file_whatever_its_attributes() {
+        let archive = write_stored_archive(&[stored()], options()).unwrap();
+        assert_eq!(directories(&archive), [false]);
+        let archive = write_compressed_archive(&[file()], options()).unwrap();
+        assert_eq!(directories(&archive), [false]);
+        let volumes = write_stored_volumes(stored(), options(), 4096).unwrap();
+        assert_eq!(directories(&volumes[0]), [false]);
+    }
+
+    #[test]
+    fn a_streaming_entry_is_a_directory_when_its_attributes_say_so() {
+        let mut archive = Vec::new();
+        write_streaming_archive_to(
+            &streaming(),
+            options(),
+            MemberCoding::Stored,
+            None,
+            &WriterResources::default(),
+            None,
+            &mut archive,
+        )
+        .unwrap();
+        assert_eq!(directories(&archive), [true, false]);
+        let mut sink = CollectedVolumes::new();
+        volumes::write_volumes_to(
+            &streaming(),
+            options(),
+            MemberCoding::Stored,
+            4096,
+            &mut sink,
+            &WriterResources::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(directories(&sink.take()[0]), [true, false]);
+    }
+
+    #[test]
+    fn a_stored_volume_set_holds_a_file_whatever_its_attributes() {
+        let mut sink = CollectedVolumes::new();
+        let entry = StreamingEntry::new(b"d".to_vec(), EntrySource::from_bytes(b"x".to_vec()))
+            .with_host_os(0)
+            .with_file_attr(DIR);
+        volumes::write_stored_volumes_to(
+            &entry,
+            options(),
+            4096,
+            &mut sink,
+            &WriterResources::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(directories(&sink.take()[0]), [false]);
+    }
+
+    #[test]
+    fn a_builder_entry_is_a_directory_when_the_builder_added_one() {
+        let mut builder = crate::Builder::new(ArchiveVersion::Rar40);
+        builder.add_directory(b"d".to_vec(), None, None).unwrap();
+        builder
+            .add_bytes(b"f".to_vec(), b"x".to_vec(), None, Some(0o040755))
+            .unwrap();
+        assert_eq!(directories(&builder.to_bytes().unwrap()), [true, false]);
+        let builder = builder.volume_size(Some(4096));
+        let mut sink = CollectedVolumes::new();
+        builder
+            .write_volumes_to(&mut sink, &WriterResources::default(), None)
+            .unwrap();
+        assert_eq!(directories(&sink.take()[0]), [true, false]);
     }
 }

@@ -16,7 +16,7 @@ pub fn write_stored_volumes_to(
     progress: Option<&dyn WriteProgress>,
 ) -> Result<()> {
     let mut member = Member::from_streaming(entry);
-    // This entry point predates directory members and has always written a file.
+    // A stored volume set holds one file, whatever the attribute word says.
     member.is_directory = false;
     split_members(
         &[member],
@@ -91,17 +91,7 @@ pub(crate) fn write_retained_volumes_to(
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<()> {
-    let members: Vec<_> = entries
-        .iter()
-        .map(|entry| {
-            let mut member = Member::from_file(&entry.file);
-            if let Some(source) = entry.source {
-                member.bytes = MemberBytes::NamedSource(source, entry.file.name);
-            }
-            member.is_directory = entry.metadata.is_directory;
-            member
-        })
-        .collect();
+    let members: Vec<_> = entries.iter().map(Member::from_builder_entry).collect();
     split_members(
         &members,
         options,
