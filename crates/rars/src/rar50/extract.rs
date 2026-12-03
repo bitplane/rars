@@ -1718,7 +1718,7 @@ where
     extract_volumes(volumes, options, &mut open, Links::Emit(&mut link))
 }
 
-pub(crate) fn extract_volumes(
+fn extract_volumes(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
@@ -1726,16 +1726,7 @@ pub(crate) fn extract_volumes(
 ) -> Result<()> {
     let mut volumes = volumes.iter().cloned().map(Ok);
     let mut feed = VolumeFeed::complete(&mut volumes, options);
-    extract_from_feed(&mut feed, options, open, links)
-}
-
-pub(crate) fn extract_from_feed(
-    feed: &mut VolumeFeed<'_, '_, Archive>,
-    options: crate::ArchiveReadOptions<'_>,
-    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    links: Links<'_>,
-) -> Result<()> {
-    volumes::extract(feed, options, open, links, &options.reader_allowance())
+    crate::volume_extract::extract(&mut feed, options, open, links)
 }
 
 fn validate_split_fragment(file: &FileHeader, password: Option<&[u8]>) -> Result<()> {

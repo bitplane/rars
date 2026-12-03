@@ -550,9 +550,6 @@ impl Decoder15 {
             state: None,
         }
     }
-    fn reset(&mut self) {
-        self.state = None;
-    }
     fn decode_member_from_reader(
         &mut self,
         input: &mut PackedReader<'_>,
@@ -1257,20 +1254,14 @@ pub fn extract_volumes_to_with_options<F>(
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 {
-    let allowance = &options.reader_allowance();
     let mut volumes = volumes.iter().cloned().map(Ok);
     let mut feed = VolumeFeed::complete(&mut volumes, options);
-    volumes::extract(&mut feed, options, &mut open, allowance)
-}
-
-/// RAR 1.3 has no links, so `_links` never emits.
-pub(crate) fn extract_from_feed(
-    feed: &mut VolumeFeed<'_, '_, Archive>,
-    options: crate::ArchiveReadOptions<'_>,
-    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    _links: crate::extraction_links::Links<'_>,
-) -> Result<()> {
-    volumes::extract(feed, options, open, &options.reader_allowance())
+    crate::volume_extract::extract(
+        &mut feed,
+        options,
+        &mut open,
+        crate::extraction_links::Links::Skip,
+    )
 }
 
 struct Rar13ChecksumWriter<'a, W: Write + ?Sized> {

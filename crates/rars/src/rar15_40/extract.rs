@@ -11,7 +11,7 @@ use crate::codec::rar29::Reader29State;
 ))]
 use crate::codec::workspace::Buffer;
 use crate::codec::workspace::{Allowance, Boxed};
-use crate::extraction_links::{check_legacy_size, legacy_output, Links};
+use crate::extraction_links::{check_legacy_size, Links};
 use crate::volume_extract::{LazyChain, VolumeFeed};
 use std::io::{Read, Write};
 
@@ -417,28 +417,9 @@ pub fn extract_volumes_to<F>(
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 {
-    extract_volumes(volumes, options, &mut open, Links::Skip)
-}
-
-pub(crate) fn extract_volumes(
-    volumes: &[Archive],
-    options: crate::ArchiveReadOptions<'_>,
-    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    links: Links<'_>,
-) -> Result<()> {
-    let allowance = &options.reader_allowance();
     let mut volumes = volumes.iter().cloned().map(Ok);
     let mut feed = VolumeFeed::complete(&mut volumes, options);
-    volumes::extract(&mut feed, options, open, links, allowance)
-}
-
-pub(crate) fn extract_from_feed(
-    feed: &mut VolumeFeed<'_, '_, Archive>,
-    options: crate::ArchiveReadOptions<'_>,
-    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    links: Links<'_>,
-) -> Result<()> {
-    volumes::extract(feed, options, open, links, &options.reader_allowance())
+    crate::volume_extract::extract(&mut feed, options, &mut open, Links::Skip)
 }
 
 #[cfg(feature = "encryption")]
