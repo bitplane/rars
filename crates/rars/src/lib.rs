@@ -1257,69 +1257,22 @@ impl Archive {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
         let mut volumes = volumes.into_iter();
         options.check_cancelled()?;
-        let arriving = matches!(&input, volume_extract::VolumeInput::Arriving(_));
-        let annotate = |error: Error, index| {
-            if arriving {
-                error.in_member_volume(index)
-            } else {
-                error
-            }
-        };
-        match self {
-            Self::Rar13(first) => {
-                let mut set = with_later_volumes(first, &mut volumes, |volume| match volume {
-                    Self::Rar13(volume) => Some(volume),
-                    _ => None,
-                });
-                let mut feed = input.feed(&mut set, options);
-                rar13::extract_from_feed(
-                    &mut feed,
-                    options,
-                    &mut |meta| open(&rar13_meta(meta)),
-                    links,
-                )
-                .map_err(|error| annotate(error, feed.current_index()))
-            }
-            Self::Rar15To40(first) => {
-                let mut set = with_later_volumes(first, &mut volumes, |volume| match volume {
-                    Self::Rar15To40(volume) => Some(volume),
-                    _ => None,
-                });
-                let mut feed = input.feed(&mut set, options);
-                rar15_40::extract_from_feed(
-                    &mut feed,
-                    options,
-                    &mut |meta| open(&rar15_40_meta(meta)),
-                    links,
-                )
-                .map_err(|error| annotate(error, feed.current_index()))
-            }
-            Self::Rar50Plus(first) => {
-                let mut order = arriving.then(|| volume_order::VolumeOrder::after(self));
-                let mut checked = volumes.by_ref().enumerate().map(|(index, volume)| {
-                    let volume = volume?;
-                    if let Some(order) = &mut order {
-                        order.next(&volume).map_err(|error| Error::InVolume {
-                            index: index + 1,
-                            source: Box::new(error),
-                        })?;
-                    }
-                    Ok(volume)
-                });
-                let mut set = with_later_volumes(first, &mut checked, |volume| match volume {
-                    Self::Rar50Plus(volume) => Some(volume),
-                    _ => None,
-                });
-                let mut feed = input.feed(&mut set, options);
-                rar50::extract_from_feed(
-                    &mut feed,
-                    options,
-                    &mut |meta| open(&rar50_meta(meta)),
-                    links,
-                )
-                .map_err(|error| annotate(error, feed.current_index()))
-            }
+        if let (Self::Rar50Plus(_), volume_extract::VolumeInput::Arriving(_)) = (self, &input) {
+            let mut order = volume_order::VolumeOrder::after(self);
+            let mut checked = volumes.enumerate().map(|(index, volume)| {
+                let volume = volume?;
+                order.next(&volume).map_err(|error| Error::InVolume {
+                    index: index + 1,
+                    source: Box::new(error),
+                })?;
+                Ok(volume)
+            });
+            return self
+                .drivers()
+                .volumes(&mut checked, options, open, links, input);
         }
+        self.drivers()
+            .volumes(&mut volumes, options, open, links, input)
     }
 
     /// Visits members in archive order, choosing whether to extract, skip or stop.
@@ -2223,17 +2176,6 @@ fn read_archive_signature(
 #[path = "reader_signature_tests.rs"]
 mod reader_signature_tests;
 
-/// The first volume, then each later one, refused unless it is the same family.
-fn with_later_volumes<'a, A: Clone + Send + Sync>(
-    first: &'a A,
-    later: &'a mut (impl Iterator<Item = Result<Archive>> + Send),
-    family: fn(Archive) -> Option<A>,
-) -> impl Iterator<Item = Result<A>> + Send + 'a {
-    std::iter::once(Ok(first.clone())).chain(later.map(move |volume| {
-        family(volume?).ok_or(Error::InvalidHeader("mixed archive families in volume set"))
-    }))
-}
-
 fn read_options(password: Option<&[u8]>) -> ArchiveReadOptions<'_> {
     match password {
         Some(password) => ArchiveReadOptions::with_password(password),
@@ -2278,31 +2220,19 @@ pub(crate) fn extract_volumes_impl(
         return Err(Error::InvalidHeader("volume set is empty"));
     };
     volume_order::check_set(archives)?;
-    match first.family() {
-        ArchiveFamily::Rar13 => {
-            let typed = rar13_volumes(archives)?;
-            let mut volumes = typed.iter().cloned().map(Ok);
-            let mut feed = volume_extract::VolumeFeed::complete(&mut volumes, options);
-            rar13::extract_from_feed(
-                &mut feed,
-                options,
-                &mut |meta| open(&rar13_meta(meta)),
-                links,
-            )
-        }
-        ArchiveFamily::Rar15To40 => rar15_40::extract_volumes(
-            &rar15_40_volumes(archives)?,
-            options,
-            &mut |meta| open(&rar15_40_meta(meta)),
-            links,
-        ),
-        ArchiveFamily::Rar50Plus => rar50::extract_volumes(
-            &rar50_volumes(archives)?,
-            options,
-            &mut |meta| open(&rar50_meta(meta)),
-            links,
-        ),
+    if archives
+        .iter()
+        .any(|archive| archive.family() != first.family())
+    {
+        return Err(Error::InvalidHeader("mixed archive families in volume set"));
     }
+    first.drivers().volumes(
+        &mut archives[1..].iter().cloned().map(Ok),
+        options,
+        open,
+        links,
+        volume_extract::VolumeInput::Complete,
+    )
 }
 
 /// Verifies every logical payload in a volume set and discards decoded output.
@@ -2618,42 +2548,6 @@ pub fn rar50_meta(meta: &rar50::ExtractedEntryMeta) -> ExtractedEntryMeta {
         attr_source: AttrSource::rar50(meta.host_os),
         is_directory: meta.is_directory,
     }
-}
-
-fn rar13_volumes(archives: &[Archive]) -> Result<Vec<rar13::Archive>> {
-    archives
-        .iter()
-        .map(|archive| match archive {
-            Archive::Rar13(archive) => Ok(archive.clone()),
-            Archive::Rar15To40(_) | Archive::Rar50Plus(_) => {
-                Err(Error::InvalidHeader("mixed archive families in volume set"))
-            }
-        })
-        .collect()
-}
-
-fn rar15_40_volumes(archives: &[Archive]) -> Result<Vec<rar15_40::Archive>> {
-    archives
-        .iter()
-        .map(|archive| match archive {
-            Archive::Rar15To40(archive) => Ok(archive.clone()),
-            Archive::Rar13(_) | Archive::Rar50Plus(_) => {
-                Err(Error::InvalidHeader("mixed archive families in volume set"))
-            }
-        })
-        .collect()
-}
-
-fn rar50_volumes(archives: &[Archive]) -> Result<Vec<rar50::Archive>> {
-    archives
-        .iter()
-        .map(|archive| match archive {
-            Archive::Rar50Plus(archive) => Ok(archive.clone()),
-            Archive::Rar13(_) | Archive::Rar15To40(_) => {
-                Err(Error::InvalidHeader("mixed archive families in volume set"))
-            }
-        })
-        .collect()
 }
 
 #[cfg(all(test, feature = "write"))]

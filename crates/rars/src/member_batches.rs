@@ -851,9 +851,18 @@ pub(crate) trait ReadFamily {
         settled: &mut Settle<'_, crate::ExtractedEntryMeta>,
     ) -> Result<()>;
     fn settles(&self, options: &crate::ArchiveReadOptions<'_>) -> Settles;
+    /// [`crate::volume_extract::extract`] over this volume and `later` ones of the same family.
+    fn volumes(
+        &self,
+        later: &mut (dyn Iterator<Item = Result<crate::Archive>> + Send + '_),
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
+        links: Links<'_>,
+        input: crate::volume_extract::VolumeInput<'_>,
+    ) -> Result<()>;
 }
 
-impl<F: Sequential> ReadFamily for F {
+impl<F: crate::volume_extract::VolumeFamily> ReadFamily for F {
     fn sequential(
         &self,
         options: crate::ArchiveReadOptions<'_>,
@@ -912,6 +921,34 @@ impl<F: Sequential> ReadFamily for F {
 
     fn settles(&self, options: &crate::ArchiveReadOptions<'_>) -> Settles {
         Family::settles(self, options)
+    }
+
+    fn volumes(
+        &self,
+        later: &mut (dyn Iterator<Item = Result<crate::Archive>> + Send + '_),
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut OpenOn<'_, crate::ExtractedEntryMeta>,
+        links: Links<'_>,
+        input: crate::volume_extract::VolumeInput<'_>,
+    ) -> Result<()> {
+        let arriving = matches!(input, crate::volume_extract::VolumeInput::Arriving(_));
+        let mut set = std::iter::once(Ok(self.clone())).chain(later.map(|volume| {
+            F::of(volume?).ok_or(Error::InvalidHeader("mixed archive families in volume set"))
+        }));
+        let mut feed = input.feed(&mut set, options);
+        crate::volume_extract::extract(
+            &mut feed,
+            options,
+            &mut |meta| open(&F::common(meta)),
+            links,
+        )
+        .map_err(|error| {
+            if arriving {
+                error.in_member_volume(feed.current_index())
+            } else {
+                error
+            }
+        })
     }
 }
 

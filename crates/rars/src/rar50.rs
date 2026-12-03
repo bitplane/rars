@@ -31,7 +31,6 @@ pub(crate) mod producer;
 #[cfg(feature = "write")]
 pub(crate) mod write;
 
-pub(crate) use extract::{extract_from_feed, extract_volumes};
 pub use extract::{extract_volumes_to, extract_volumes_to_with_redirections};
 pub(crate) use extract::{packed_bytes, CommentChecksum};
 #[cfg(feature = "write")]

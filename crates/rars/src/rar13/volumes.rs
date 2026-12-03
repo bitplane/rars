@@ -1,141 +1,51 @@
 use super::*;
-use crate::extraction_control::{finish_member, finish_split_member, Resume};
 use crate::output_limit::OutputBudget;
 use crate::source::RangeReader;
 use crate::volume_extract::{
     flush_split, FragmentWalk, LazyChain, SplitFailure, VolumeEnd, VolumeFeed,
 };
 
-pub(super) fn extract(
-    feed: &mut VolumeFeed<'_, '_, Archive>,
-    options: crate::ArchiveReadOptions<'_>,
-    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    allowance: &Allowance,
-) -> Result<()> {
-    options.check_cancelled()?;
-    let Some(mut volume) = feed.next()? else {
-        return Err(Error::InvalidHeader("RAR 1.3 volume set is empty"));
-    };
-    let password = options.password;
-    let mut budget = OutputBudget::new(options);
-    let mut unpack15 = Decoder15::with_allowance(allowance);
-    unpack15.read_control = budget.control.clone();
-    let mut skip = feed.first_file();
+impl crate::volume_extract::VolumeFamily for Archive {
+    const EMPTY: &'static str = "RAR 1.3 volume set is empty";
+    const SPLIT_BEFORE: &'static str = "RAR 1.3 split entry flags are inconsistent";
+    const INTERRUPTED: &'static str = "RAR 1.3 split entry is interrupted by a regular entry";
 
-    loop {
-        let mut resume = None;
-        let count = volume.entries.len();
-        for (index, entry) in volume.entries.iter().enumerate().skip(skip) {
-            options.check_cancelled()?;
-            if !feed.take_member() {
-                return Ok(());
-            }
-            // Until a compressed member has decoded there is no history to carry on from.
-            let solid = volume.main.is_solid() && unpack15.state.is_some();
-            if entry.is_split_before() {
-                return Err(Error::InvalidHeader(
-                    "RAR 1.3 split entry flags are inconsistent",
-                ));
-            }
-            if entry.is_split_after() {
-                if index + 1 != count {
-                    return Err(Error::InvalidHeader(
-                        "RAR 1.3 split entry is interrupted by a regular entry",
-                    ));
-                }
-                let last = match extract_split(
-                    &volume,
-                    entry,
-                    feed,
-                    &mut budget,
-                    &mut unpack15,
-                    solid,
-                    open,
-                ) {
-                    Ok(last) => last,
-                    Err(SplitFailure { error, last: None }) => return Err(error),
-                    // The member's last volume is in hand, so a member error
-                    // handler can carry on past it, as for any other member.
-                    Err(SplitFailure {
-                        error,
-                        last: Some(last),
-                    }) => {
-                        match finish_split_member(
-                            options,
-                            || crate::rar13_member(entry),
-                            volume.main.is_solid(),
-                            error,
-                        )? {
-                            Resume::Fresh => {
-                                unpack15.reset();
-                                unpack15.read_control = budget.control.clone();
-                            }
-                            Resume::Solid => {}
-                        }
-                        *last
-                    }
-                };
-                resume = Some(last);
-                break;
-            }
-            let meta = entry.metadata();
-            if meta.is_directory {
-                options.check_cancelled()?;
-                let _ = open(&meta)?;
-                options.check_cancelled()?;
-                continue;
-            }
-            options.check_cancelled()?;
-            let result = (|| {
-                budget.check(u64::from(entry.header.unp_size), &meta.name)?;
-                let writer = open(&meta)?;
-                options.check_cancelled()?;
-                budget.run_verified(&meta.name, writer, |mut writer| {
-                    entry
-                        .write_compressed_to(&volume, password, &mut unpack15, solid, &mut writer)
-                        .map_err(|error| entry.entry_error("extracting", error))?;
-                    options.check_cancelled()?;
-                    Ok(())
-                })
-            })();
-            let archive_solid = volume.main.is_solid();
-            match finish_member(
-                &mut None,
-                options,
-                || crate::rar13_member(entry),
-                archive_solid,
-                result,
-            )? {
-                Some(Resume::Fresh) => {
-                    unpack15.reset();
-                    unpack15.read_control = budget.control.clone();
-                }
-                Some(Resume::Solid) | None => {}
-            }
-        }
-        if let Some(last) = resume {
-            feed.finished_split();
-            // A continuation is always the first entry of its volume.
-            volume = last;
-            skip = 1;
-            continue;
-        }
-        let end = if volume.main.is_volume() {
-            VolumeEnd::Unknown
-        } else {
-            VolumeEnd::Last
-        };
-        match feed.after(end)? {
-            Some(next) => {
-                volume = next;
-                skip = 0;
-            }
-            None => break,
+    fn of(archive: crate::Archive) -> Option<Self> {
+        match archive {
+            crate::Archive::Rar13(archive) => Some(archive),
+            _ => None,
         }
     }
 
-    options.check_cancelled()?;
-    Ok(())
+    fn split_before(entry: &Entry) -> bool {
+        entry.is_split_before()
+    }
+
+    fn split_after(entry: &Entry) -> bool {
+        entry.is_split_after()
+    }
+
+    fn solid_member(&self, _: &Entry) -> bool {
+        self.main.is_solid()
+    }
+
+    fn volume_end(&self) -> VolumeEnd {
+        VolumeEnd::of(self.main.is_volume(), None)
+    }
+
+    fn extract_split<'o>(
+        &self,
+        first: &Entry,
+        feed: &mut VolumeFeed<'_, 'o, Self>,
+        session: &mut <Self as crate::member_batches::Sequential>::Session<'o>,
+        budget: &mut OutputBudget,
+        open: &mut crate::member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        _: &mut crate::extraction_links::Links<'_>,
+    ) -> std::result::Result<Self, SplitFailure<Self>> {
+        // Until a compressed member has decoded there is no history to carry on from.
+        let solid = session.solid && session.decoder.state.is_some();
+        extract_split(self, first, feed, budget, &mut session.decoder, solid, open)
+    }
 }
 
 /// Decodes a split member while its later volumes arrive; returns the volume holding its end.

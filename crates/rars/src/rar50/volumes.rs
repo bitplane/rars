@@ -1,5 +1,4 @@
 use super::*;
-use crate::extraction_control::{finish_independent, finish_member, finish_split_member, Resume};
 use crate::output_limit::OutputBudget;
 use crate::rar50::{Block, FHFL_UNP_SIZE_UNKNOWN};
 use crate::source::{ArchiveSource, RangeReader};
@@ -8,177 +7,63 @@ use crate::volume_extract::{
 };
 use std::ops::Range;
 
-pub(super) fn extract(
-    feed: &mut VolumeFeed<'_, '_, Archive>,
-    options: crate::ArchiveReadOptions<'_>,
-    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    mut links: Links<'_>,
-    allowance: &Allowance,
-) -> Result<()> {
-    options.check_cancelled()?;
-    let Some(mut volume) = feed.next()? else {
-        return Err(Error::InvalidHeader("RAR 5 volume set is empty"));
-    };
+impl crate::volume_extract::VolumeFamily for Archive {
+    const EMPTY: &'static str = "RAR 5 volume set is empty";
+    const SPLIT_BEFORE: &'static str = "RAR 5 split entry is missing its first part";
+    const INTERRUPTED: &'static str = "RAR 5 split entry is interrupted by a regular entry";
 
-    let mut budget = OutputBudget::new(options);
-    let buffered_decode_limit = rar50_buffered_decode_limit(options);
-    let mut session =
-        DecoderSession::with_allowance(options.password, buffered_decode_limit, allowance);
-    session.decoder.read_control = budget.control.clone();
-    session.scratch = options.rar50_scratch;
-
-    let mut skip = feed.first_file();
-    loop {
-        let mut resume = None;
-        let files: Vec<&FileHeader> = volume.files().collect();
-        let count = files.len();
-        for (index, &file) in files.iter().enumerate().skip(skip) {
-            options.check_cancelled()?;
-            if !feed.take_member() {
-                return Ok(());
-            }
-            if file.is_split_before() || file.is_split_after() {
-                // Split members are terminal, so keep admission ahead of their
-                // structural, decryption and checksum errors.
-                file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
-            }
-            if file.is_split_before() {
-                return Err(Error::InvalidHeader(
-                    "RAR 5 split entry is missing its first part",
-                ));
-            }
-            if file.is_split_after() {
-                if index + 1 != count {
-                    return Err(Error::InvalidHeader(
-                        "RAR 5 split entry is interrupted by a regular entry",
-                    ));
-                }
-                let last = match extract_split(
-                    &volume,
-                    file,
-                    feed,
-                    options,
-                    &mut session,
-                    &mut budget,
-                    open,
-                ) {
-                    Ok(last) => last,
-                    Err(SplitFailure { error, last: None }) => return Err(error),
-                    // The member's last volume is in hand, so a member error
-                    // handler can carry on past it, as for any other member.
-                    Err(SplitFailure {
-                        error,
-                        last: Some(last),
-                    }) => {
-                        let solid = volume.main.is_solid() || file.is_solid();
-                        match finish_split_member(
-                            options,
-                            || crate::rar50_member(file),
-                            solid,
-                            error,
-                        )? {
-                            Resume::Fresh => {
-                                session = DecoderSession::with_allowance(
-                                    options.password,
-                                    buffered_decode_limit,
-                                    allowance,
-                                );
-                                session.decoder.read_control = budget.control.clone();
-                                session.scratch = options.rar50_scratch;
-                            }
-                            Resume::Solid => session.passed_over(),
-                        }
-                        *last
-                    }
-                };
-                resume = Some(last);
-                break;
-            }
-            if let Some(redirection) = file
-                .redirection
-                .as_ref()
-                .filter(|_| redirects(links.mode(), file))
-            {
-                if links.mode() == LinkMode::Emit {
-                    let result = links.emit_rar50(file, redirection, &options);
-                    // A link decodes nothing, so the session carries on as it was.
-                    finish_independent(options, || crate::rar50_member(file), result)?;
-                    options.check_cancelled()?;
-                }
-                continue;
-            }
-            let meta = file.metadata();
-            options.check_cancelled()?;
-            if meta.is_directory {
-                open(&meta)?;
-                options.check_cancelled()?;
-                continue;
-            }
-            if !feed.selection_finished() {
-                session.read_ahead(&volume, &files, index);
-            }
-            let result = (|| {
-                file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
-                file.check_output_limit(&budget)?;
-                let writer = open(&meta)?;
-                options.check_cancelled()?;
-                budget.run_verified(&file.name, writer, |writer| {
-                    session.write_file_to(&volume, file, writer)
-                })
-            })();
-            let solid = volume.main.is_solid() || file.is_solid();
-            match finish_member(
-                &mut None,
-                options,
-                || crate::rar50_member(file),
-                solid,
-                result,
-            )? {
-                Some(Resume::Fresh) => {
-                    session = DecoderSession::with_allowance(
-                        options.password,
-                        buffered_decode_limit,
-                        allowance,
-                    );
-                    session.decoder.read_control = budget.control.clone();
-                    session.scratch = options.rar50_scratch;
-                }
-                Some(Resume::Solid) => session.passed_over(),
-                None => {}
-            }
+    fn of(archive: crate::Archive) -> Option<Self> {
+        match archive {
+            crate::Archive::Rar50Plus(archive) => Some(archive),
+            _ => None,
         }
+    }
+
+    fn split_before(file: &FileHeader) -> bool {
+        file.is_split_before()
+    }
+
+    fn split_after(file: &FileHeader) -> bool {
+        file.is_split_after()
+    }
+
+    fn solid_member(&self, file: &FileHeader) -> bool {
+        self.main.is_solid() || file.is_solid()
+    }
+
+    // Split members are terminal, so keep admission ahead of their
+    // structural, decryption and checksum errors.
+    fn check_split(
+        &self,
+        file: &FileHeader,
+        options: &crate::ArchiveReadOptions<'_>,
+    ) -> Result<()> {
+        file.check_dictionary_limit(options.rar50_dictionary_size_limit)
+    }
+
+    fn volume_end(&self) -> VolumeEnd {
+        let next = self.blocks.iter().find_map(|block| match block {
+            Block::End(end) => Some(end.has_next_volume()),
+            _ => None,
+        });
+        VolumeEnd::of(self.main.is_volume(), next)
+    }
+
+    fn end_volume(session: &mut DecoderSession<'_>) {
         session.end_volume();
-        if let Some(last) = resume {
-            feed.finished_split();
-            // A continuation is always the first file of its volume.
-            volume = last;
-            skip = 1;
-            continue;
-        }
-        match feed.after(volume_end(&volume))? {
-            Some(next) => {
-                volume = next;
-                skip = 0;
-            }
-            None => break,
-        }
     }
 
-    options.check_cancelled()?;
-    Ok(())
-}
-
-fn volume_end(archive: &Archive) -> VolumeEnd {
-    if !archive.main.is_volume() {
-        return VolumeEnd::Last;
-    }
-    match archive.blocks.iter().find_map(|block| match block {
-        Block::End(end) => Some(end.has_next_volume()),
-        _ => None,
-    }) {
-        Some(true) => VolumeEnd::More,
-        Some(false) => VolumeEnd::Last,
-        None => VolumeEnd::Unknown,
+    fn extract_split<'o>(
+        &self,
+        first: &FileHeader,
+        feed: &mut VolumeFeed<'_, 'o, Self>,
+        session: &mut <Self as crate::member_batches::Sequential>::Session<'o>,
+        budget: &mut OutputBudget,
+        open: &mut crate::member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        _: &mut Links<'_>,
+    ) -> std::result::Result<Self, SplitFailure<Self>> {
+        let options = feed.options();
+        extract_split(self, first, feed, options, session, budget, open)
     }
 }
 
