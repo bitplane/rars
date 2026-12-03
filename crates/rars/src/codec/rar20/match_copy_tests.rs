@@ -31,7 +31,6 @@ fn start(
     target: usize,
 ) -> Result<()> {
     if old {
-        let offset = offset.max(1);
         scalar_copy(state, length, offset, target, offset > state.current_pos())
     } else {
         state.copy_match(length, offset, target)
@@ -59,8 +58,8 @@ fn match_lengths_distances_and_checkpoints_agree_with_scalar_copy() {
         let seed: Vec<_> = (0..256).map(|i| (i % 23) as u8).collect();
         for base in [0, MAX_HISTORY] {
             for length in [0, 1, 2, 8, 9, 63, 64, 65, 128, 255, 258, 259, 260] {
-                for offset in [0, 1, 2, 3, 31, 128, 256, 257] {
-                    if base != 0 && offset > seed.len() {
+                for offset in [UNSET_OLD_OFFSET, 1, 2, 3, 31, 128, 256, 257] {
+                    if base != 0 && offset > seed.len() && offset != UNSET_OLD_OFFSET {
                         continue;
                     }
                     for chunk in [0, 1, 63, 64, 65, 260] {
@@ -153,7 +152,7 @@ fn limited_run(old: bool, budget: &Allowance, offset: usize) -> Outcome {
 
 #[test]
 fn refusals_during_a_long_match_leave_a_prefix_and_release_everything() {
-    for offset in [0, 1, 3, 4] {
+    for offset in [UNSET_OLD_OFFSET, 1, 3, 4] {
         let full = limited_run(true, &Allowance::default(), offset);
         assert!(full.result.is_ok());
         let check = |actual: Outcome, at: &str| {
