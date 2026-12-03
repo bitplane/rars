@@ -760,6 +760,7 @@ fn write_members_to(
                 header_key,
                 &mut data_keys,
                 progress,
+                resources,
             )
             .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))?;
             member.bytes.release();
@@ -853,6 +854,7 @@ fn write_members_to(
                         header_key,
                         &mut data_keys,
                         progress,
+                        resources,
                     ),
                     Prepared::Streams(permit) => {
                         streaming.set(false);
@@ -3335,7 +3337,7 @@ impl StreamedOut for Spooled<'_, '_> {
                 "spooled member is not the size its header gives",
             ));
         }
-        spool.copy_to(self.output)?;
+        spool.copy_to(self.output, self.resources)?;
         Ok(())
     }
 }
@@ -3875,6 +3877,7 @@ fn write_member(
     header_key: Option<&HeaderKey>,
     data_keys: &mut DataKeys,
     progress: &WorkTracker<'_>,
+    resources: &WriterResources,
 ) -> Result<()> {
     // The member's charge goes once it is written.
     let _held = encoded.held;
@@ -3959,6 +3962,7 @@ fn write_member(
                     crc: &mut checksum,
                 },
                 packed_size,
+                resources,
             )?;
             if checksum.finish() != file_crc {
                 return Err(Error::SourceChanged(
@@ -3967,7 +3971,7 @@ fn write_member(
             }
             Ok(())
         }
-        None => payload.write_to(output, packed_size),
+        None => payload.write_to(output, packed_size, resources),
     }
 }
 
@@ -9188,6 +9192,7 @@ mod tests {
                     None,
                     &mut super::DataKeys::default(),
                     &work,
+                    &resources,
                 )
                 .unwrap();
                 assert_eq!(resources.workspace_in_use(), 0, "{case}");

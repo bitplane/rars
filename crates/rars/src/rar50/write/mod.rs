@@ -595,12 +595,7 @@ fn compression_plan(
     })
 }
 
-/// Large enough to cut read syscalls and let BLAKE2sp split across two threads.
-const STORED_BLOCK: u64 = 1024 * 1024;
-
-fn stored_block_len(len: u64) -> usize {
-    len.clamp(1, STORED_BLOCK) as usize
-}
+use crate::write_stream::stored_block_len;
 
 /// The source's CRC32, and its BLAKE2sp hash when `blake2sp` asks for one.
 fn source_integrity(
@@ -2499,7 +2494,10 @@ mod tests {
         )
         .unwrap();
         let mut parallel = Vec::new();
-        prepared[0].packed.copy_to(&mut parallel).unwrap();
+        prepared[0]
+            .packed
+            .copy_to(&mut parallel, &crate::WriterResources::default())
+            .unwrap();
         assert_eq!(parallel, serial);
     }
 

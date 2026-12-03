@@ -439,13 +439,18 @@ impl MemberPayload<'_> {
         }
     }
 
-    pub(crate) fn write_to(&self, output: &mut dyn Write, expected: u64) -> Result<()> {
+    pub(crate) fn write_to(
+        &self,
+        output: &mut dyn Write,
+        expected: u64,
+        resources: &crate::WriterResources,
+    ) -> Result<()> {
         match self {
             Self::Packed(packed) => output.write_all(packed)?,
             Self::Borrowed(data) => output.write_all(data)?,
             Self::Copied(source) => {
                 let mut reader = source.open()?;
-                let copied = std::io::copy(&mut reader.by_ref().take(expected), output)?;
+                let copied = copy_in_blocks(&mut *reader, expected, output, resources)?;
                 check_source_length(
                     &mut *reader,
                     copied,
@@ -456,6 +461,40 @@ impl MemberPayload<'_> {
         }
         Ok(())
     }
+}
+
+/// Large enough to cut read syscalls and let BLAKE2sp split across two threads.
+const STORED_BLOCK: u64 = 1024 * 1024;
+
+/// The buffer a copy or a hash of `len` bytes goes through.
+pub(crate) fn stored_block_len(len: u64) -> usize {
+    len.clamp(1, STORED_BLOCK) as usize
+}
+
+/// Copies up to `len` bytes of `reader` to `output` through one buffer of
+/// [`stored_block_len`], charged to `resources`. Fewer than `len` copied
+/// means `reader` ran out.
+pub(crate) fn copy_in_blocks(
+    reader: &mut dyn Read,
+    len: u64,
+    output: &mut dyn Write,
+    resources: &crate::WriterResources,
+) -> Result<u64> {
+    let mut buffer =
+        crate::streaming::preparation::Bytes::zeroed(stored_block_len(len), resources)?;
+    let mut copied = 0u64;
+    while copied < len {
+        let want = (len - copied).min(buffer.len() as u64) as usize;
+        let read = match reader.read(&mut buffer[..want]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        output.write_all(&buffer[..read])?;
+        copied += read as u64;
+    }
+    Ok(copied)
 }
 
 // Consume at most the advertised length plus one probe byte, including for a
@@ -781,7 +820,7 @@ mod tests {
                 let mut output = Vec::new();
                 assert_eq!(
                     MemberPayload::Copied(&source)
-                        .write_to(&mut output, expected)
+                        .write_to(&mut output, expected, &crate::WriterResources::default())
                         .is_ok(),
                     valid
                 );

@@ -4473,7 +4473,9 @@ mod tests {
                     .into_iter()
                     .map(|mut spool| {
                         let mut bytes = Vec::new();
-                        spool.copy_to(&mut bytes).unwrap();
+                        spool
+                            .copy_to(&mut bytes, &crate::WriterResources::default())
+                            .unwrap();
                         bytes
                     })
                     .collect()
@@ -4606,8 +4608,12 @@ mod tests {
             for (mut expected, mut actual) in expected.into_iter().zip(actual) {
                 let mut expected_bytes = Vec::new();
                 let mut actual_bytes = Vec::new();
-                expected.copy_to(&mut expected_bytes).unwrap();
-                actual.copy_to(&mut actual_bytes).unwrap();
+                expected
+                    .copy_to(&mut expected_bytes, &crate::WriterResources::default())
+                    .unwrap();
+                actual
+                    .copy_to(&mut actual_bytes, &crate::WriterResources::default())
+                    .unwrap();
                 assert_eq!(actual_bytes, expected_bytes);
             }
         }
@@ -4661,7 +4667,10 @@ mod tests {
                     .into_iter()
                     .map(|mut member| {
                         let mut bytes = Vec::new();
-                        member.packed.copy_to(&mut bytes).unwrap();
+                        member
+                            .packed
+                            .copy_to(&mut bytes, &crate::WriterResources::default())
+                            .unwrap();
                         (
                             bytes,
                             member.crc32,
@@ -4932,7 +4941,10 @@ mod tests {
             assert_eq!(opens.load(Ordering::Relaxed), 4);
             for mut member in result {
                 let mut bytes = Vec::new();
-                member.packed.copy_to(&mut bytes).unwrap();
+                member
+                    .packed
+                    .copy_to(&mut bytes, &crate::WriterResources::default())
+                    .unwrap();
                 assert_eq!(&*expected, bytes);
             }
             assert_eq!(ledger.used(), 0);
@@ -5108,7 +5120,10 @@ mod tests {
         )
         .unwrap();
         let mut bytes = Vec::new();
-        packed.packed.copy_to(&mut bytes).unwrap();
+        packed
+            .packed
+            .copy_to(&mut bytes, &crate::WriterResources::default())
+            .unwrap();
         assert_eq!(&*expected, bytes);
         drop(packed);
 
@@ -5345,7 +5360,10 @@ mod tests {
                 }
                 assert_eq!(members[1].hash, Some(blake2sp::hash(&data)));
                 let mut fallback_bytes = Vec::new();
-                members[1].packed.copy_to(&mut fallback_bytes).unwrap();
+                members[1]
+                    .packed
+                    .copy_to(&mut fallback_bytes, &crate::WriterResources::default())
+                    .unwrap();
                 let mut plain = compress_members_reporting(
                     &sources[1..2],
                     CompressPlan {
@@ -5358,7 +5376,10 @@ mod tests {
                 )
                 .unwrap();
                 let mut plain_bytes = Vec::new();
-                plain[0].packed.copy_to(&mut plain_bytes).unwrap();
+                plain[0]
+                    .packed
+                    .copy_to(&mut plain_bytes, &crate::WriterResources::default())
+                    .unwrap();
                 assert_eq!(fallback_bytes, plain_bytes);
             }
             assert_eq!(std::fs::read_dir(&*scratch).unwrap().count(), 0);
@@ -5404,7 +5425,10 @@ mod tests {
 
         let bytes = |member: &mut CompressedMember| {
             let mut bytes = Vec::new();
-            member.packed.copy_to(&mut bytes).unwrap();
+            member
+                .packed
+                .copy_to(&mut bytes, &crate::WriterResources::default())
+                .unwrap();
             bytes
         };
         let mut together =
@@ -5498,7 +5522,10 @@ mod tests {
         ];
         for ((_, member), expected) in handed.iter_mut().zip(fingerprints) {
             let mut bytes = Vec::new();
-            member.packed.copy_to(&mut bytes).unwrap();
+            member
+                .packed
+                .copy_to(&mut bytes, &crate::WriterResources::default())
+                .unwrap();
             assert_eq!(
                 (bytes.len(), crate::crc32::crc32(&bytes), member.store),
                 expected
@@ -5604,7 +5631,10 @@ mod tests {
                 assert_eq!(member.hash, Some(blake2sp::hash(&data)));
                 let mut bytes = Vec::new();
                 assert_eq!(
-                    member.packed.copy_to(&mut bytes).unwrap(),
+                    member
+                        .packed
+                        .copy_to(&mut bytes, &crate::WriterResources::default())
+                        .unwrap(),
                     member.packed.len()
                 );
                 if method != 0 {
@@ -5767,7 +5797,10 @@ mod tests {
                     .into_iter()
                     .map(|mut member| {
                         let mut bytes = Vec::new();
-                        member.packed.copy_to(&mut bytes).unwrap();
+                        member
+                            .packed
+                            .copy_to(&mut bytes, &crate::WriterResources::default())
+                            .unwrap();
                         bytes
                     })
                     .collect::<Vec<_>>()
@@ -6091,7 +6124,10 @@ mod tests {
                             .unwrap();
                             let adopted = crate::codec::rar50::adopted_trees() - adopted;
                             let mut packed = Vec::new();
-                            members[0].packed.copy_to(&mut packed).unwrap();
+                            members[0]
+                                .packed
+                                .copy_to(&mut packed, &crate::WriterResources::default())
+                                .unwrap();
                             drop(members);
                             assert_eq!(resources.workspace_in_use(), 0);
                             (packed, adopted)
@@ -6188,7 +6224,10 @@ mod tests {
                             .iter_mut()
                             .map(|member| {
                                 let mut packed = Vec::new();
-                                member.packed.copy_to(&mut packed).unwrap();
+                                member
+                                    .packed
+                                    .copy_to(&mut packed, &crate::WriterResources::default())
+                                    .unwrap();
                                 packed
                             })
                             .collect();
@@ -6275,7 +6314,10 @@ mod tests {
                     let cut = TAILS_CUT.load(Ordering::Relaxed) - cut;
                     let adopted = crate::codec::rar50::adopted_trees() - adopted;
                     let mut packed = Vec::new();
-                    members[0].packed.copy_to(&mut packed).unwrap();
+                    members[0]
+                        .packed
+                        .copy_to(&mut packed, &crate::WriterResources::default())
+                        .unwrap();
                     drop(members);
                     assert_eq!(resources.workspace_in_use(), 0);
                     (packed, cut, adopted)
@@ -6364,7 +6406,9 @@ mod tests {
                         .unwrap();
                         let cut = TAILS_CUT.load(Ordering::Relaxed) - cut;
                         let mut packed = Vec::new();
-                        spools[0].copy_to(&mut packed).unwrap();
+                        spools[0]
+                            .copy_to(&mut packed, &crate::WriterResources::default())
+                            .unwrap();
                         drop(spools);
                         assert_eq!(resources.workspace_in_use(), 0);
                         (packed, cut)
@@ -6431,7 +6475,9 @@ mod tests {
                 })
                 .unwrap();
                 let mut packed = Vec::new();
-                spools[0].copy_to(&mut packed).unwrap();
+                spools[0]
+                    .copy_to(&mut packed, &crate::WriterResources::default())
+                    .unwrap();
                 packed
             };
             let alone = code(1, 1);
