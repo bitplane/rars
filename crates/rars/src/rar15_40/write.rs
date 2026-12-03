@@ -698,7 +698,6 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
     // A streamed member spreads its coding across the pool when nothing else
     // runs.
     const STREAMS_ALONE: bool = true;
-    const REPORTS_ENTRIES: bool = false;
 
     fn encrypts(&self, members: &'a [Member<'a>]) -> bool {
         self.explicit_header_password.is_some()

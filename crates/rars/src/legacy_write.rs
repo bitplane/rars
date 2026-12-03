@@ -24,8 +24,6 @@ pub(crate) trait LegacyWriter<'a>: Sync {
     /// Whether a member that streams spreads its coding across the pool, so
     /// nothing is let in behind it until it is written.
     const STREAMS_ALONE: bool;
-    /// Whether the driver reports each member's start and finish.
-    const REPORTS_ENTRIES: bool;
 
     /// Whether writing `members` needs encryption built in.
     fn encrypts(&self, members: &'a [Self::Member]) -> bool;
@@ -154,14 +152,10 @@ pub(crate) fn write_archive<'a, W: LegacyWriter<'a>>(
         Some(mut chain) => {
             for (index, (member, &unpacked_size)) in members.iter().zip(&sizes).enumerate() {
                 work.check()?;
-                if W::REPORTS_ENTRIES {
-                    work.entry_started(index, members.len(), W::name(member), unpacked_size);
-                }
+                work.entry_started(index, members.len(), W::name(member), unpacked_size);
                 family.write_chained(&mut chain, &mut writing, &mut output, member, &work)?;
                 W::bytes(member).release();
-                if W::REPORTS_ENTRIES {
-                    work.entry_finished(index, members.len(), W::name(member), unpacked_size);
-                }
+                work.entry_finished(index, members.len(), W::name(member), unpacked_size);
             }
         }
         None => write_windowed(
@@ -231,14 +225,12 @@ fn write_windowed<'a, W: LegacyWriter<'a>>(
                 return Ok(None);
             };
             streaming.set(streaming.get() || admission.streams);
-            if W::REPORTS_ENTRIES {
-                work.entry_started(
-                    admitted,
-                    members.len(),
-                    W::name(member),
-                    admission.unpacked_size,
-                );
-            }
+            work.entry_started(
+                admitted,
+                members.len(),
+                W::name(member),
+                admission.unpacked_size,
+            );
             admitted += 1;
             Ok(Some((admission, permit)))
         },
@@ -265,9 +257,7 @@ fn write_windowed<'a, W: LegacyWriter<'a>>(
                 }
             }
             W::bytes(member).release();
-            if W::REPORTS_ENTRIES {
-                work.entry_finished(written, members.len(), W::name(member), unpacked_size);
-            }
+            work.entry_finished(written, members.len(), W::name(member), unpacked_size);
             written += 1;
             Ok(())
         },
@@ -289,4 +279,201 @@ pub(crate) fn charge(
         )),
         Some(charge) => resources.try_acquire_serialising(charge)?.map(Some),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::streaming::{EntrySource, WriterResources};
+    use crate::write_plan::MemberCoding;
+    use crate::{ArchiveVersion, FeatureSet, WriteProgressEvent};
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Seen {
+        Started(usize, Vec<u8>, u64),
+        Finished(usize, Vec<u8>, u64),
+    }
+
+    fn members() -> Vec<(&'static str, Vec<u8>, bool)> {
+        let text = |lines: usize| {
+            (0..lines)
+                .flat_map(|line| format!("line {line} of a member that packs\n").into_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let mut state = 0x9e37_79b9_u32;
+        let noise = (0..crate::incompressible::MIN_MEMBER as usize + 4096)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        vec![
+            ("a.txt", text(900), false),
+            ("noise.bin", noise, false),
+            ("dir", Vec::new(), true),
+            ("empty", Vec::new(), false),
+            // Above the lowered threshold below, so it streams.
+            ("big.txt", text(4000), false),
+            ("b.txt", text(30), false),
+            ("c.txt", text(2000), false),
+        ]
+    }
+
+    /// Writes `members` with the family's streaming writer on a pool of
+    /// `threads`, and returns the entry events it reported.
+    fn events(target: ArchiveVersion, solid: bool, threads: usize) -> Vec<Seen> {
+        let members = members();
+        let seen = Mutex::new(Vec::new());
+        let report = |event: WriteProgressEvent<'_>| {
+            let event = match event {
+                WriteProgressEvent::EntryStarted {
+                    index,
+                    total_entries,
+                    name,
+                    input_bytes,
+                    ..
+                } => {
+                    assert_eq!(total_entries, members.len());
+                    Seen::Started(index, name.to_vec(), input_bytes)
+                }
+                WriteProgressEvent::EntryFinished {
+                    index,
+                    total_entries,
+                    name,
+                    input_bytes,
+                    ..
+                } => {
+                    assert_eq!(total_entries, members.len());
+                    Seen::Finished(index, name.to_vec(), input_bytes)
+                }
+                _ => return,
+            };
+            seen.lock().unwrap().push(event);
+        };
+        let features = FeatureSet {
+            solid,
+            ..FeatureSet::store_only()
+        };
+        let write = || {
+            // Read on the thread that writes.
+            let _above = crate::write_stream::StreamAbove::set(64 * 1024);
+            let resources = WriterResources::default();
+            let mut out = Vec::new();
+            if target.is_rar13_family() {
+                let entries: Vec<_> = members
+                    .iter()
+                    .map(|(name, data, dir)| {
+                        crate::rar13::StreamingEntry::new(
+                            *name,
+                            EntrySource::from_bytes(data.clone()),
+                        )
+                        .with_file_attr(if *dir { 0x10 } else { 0x20 })
+                    })
+                    .collect();
+                crate::rar13::write_streaming_archive_to(
+                    &entries,
+                    crate::rar13::WriterOptions::new(target, features),
+                    MemberCoding::Compressed,
+                    None,
+                    &resources,
+                    Some(&report),
+                    &mut out,
+                )
+            } else {
+                let entries: Vec<_> = members
+                    .iter()
+                    .map(|(name, data, dir)| {
+                        crate::rar15_40::StreamingEntry::new(
+                            *name,
+                            EntrySource::from_bytes(data.clone()),
+                        )
+                        .with_file_attr(if *dir { 0x10 } else { 0x20 })
+                    })
+                    .collect();
+                crate::rar15_40::write_streaming_archive_to(
+                    &entries,
+                    crate::rar15_40::WriterOptions::new(target, features),
+                    MemberCoding::Compressed,
+                    None,
+                    &resources,
+                    Some(&report),
+                    &mut out,
+                )
+            }
+            .unwrap();
+        };
+        #[cfg(feature = "parallel")]
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(write);
+        #[cfg(not(feature = "parallel"))]
+        {
+            let _ = threads;
+            write();
+        }
+        seen.into_inner().unwrap()
+    }
+
+    #[test]
+    fn every_legacy_writer_reports_each_member_in_order() {
+        let sizes: Vec<_> = members()
+            .into_iter()
+            .map(|(name, data, _)| (name.as_bytes().to_vec(), data.len() as u64))
+            .collect();
+        for target in [
+            ArchiveVersion::Rar14,
+            ArchiveVersion::Rar15,
+            ArchiveVersion::Rar20,
+            ArchiveVersion::Rar29,
+        ] {
+            for solid in [false, true] {
+                for threads in [1, 2, 8] {
+                    let seen = events(target, solid, threads);
+                    let case = format!("{target:?}, solid {solid}, {threads} threads: {seen:?}");
+                    let started: Vec<_> = seen
+                        .iter()
+                        .filter_map(|event| match event {
+                            Seen::Started(index, name, size) => {
+                                Some((*index, (name.clone(), *size)))
+                            }
+                            Seen::Finished(..) => None,
+                        })
+                        .collect();
+                    let finished: Vec<_> = seen
+                        .iter()
+                        .filter_map(|event| match event {
+                            Seen::Finished(index, name, size) => {
+                                Some((*index, (name.clone(), *size)))
+                            }
+                            Seen::Started(..) => None,
+                        })
+                        .collect();
+                    let expected: Vec<_> = sizes.iter().cloned().enumerate().collect();
+                    assert_eq!(started, expected, "{case}");
+                    assert_eq!(finished, expected, "{case}");
+                    // A member is started before it finishes, and finishes
+                    // before any member after it does.
+                    for index in 0..sizes.len() {
+                        let start = seen
+                            .iter()
+                            .position(|event| matches!(event, Seen::Started(i, ..) if *i == index))
+                            .unwrap();
+                        let finish = seen
+                            .iter()
+                            .position(|event| matches!(event, Seen::Finished(i, ..) if *i == index))
+                            .unwrap();
+                        assert!(start < finish, "{case}");
+                        if solid {
+                            // A solid run codes one member at a time.
+                            assert_eq!(finish, start + 1, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
