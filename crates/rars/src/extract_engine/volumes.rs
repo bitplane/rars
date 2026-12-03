@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub type LaterVolumes<'a> = dyn Iterator<Item = Result<Archive>> + Send + 'a;
 
@@ -78,8 +79,6 @@ impl Volumes for VolumeSet<'_> {
 #[derive(Debug, Clone)]
 pub struct VolumeSelection<'a> {
     pub members: &'a HashSet<usize>,
-    /// The last chosen member's stored name, when known before the walk.
-    pub last_name: Option<Vec<u8>>,
     /// How many volumes the last chosen member reaches into; without it, a first-volume member
     /// ends where a volume's first member stops continuing.
     pub last_volume: Option<usize>,
@@ -156,6 +155,8 @@ fn walk_selected(
         };
         Some(volume)
     });
+    // The last chosen member's output is flushed only once it has verified.
+    let verified = Arc::new(AtomicBool::new(false));
     // The extractor calls `open` or `link` once per member, in archive order.
     let next = Cell::new(0);
     let advance = || {
@@ -172,30 +173,60 @@ fn walk_selected(
         read,
         &mut |meta| {
             let index = advance()?;
-            if selected.contains(&index) {
-                open(index, meta)
+            if !selected.contains(&index) {
+                return Ok(Box::new(std::io::sink()));
+            }
+            let writer = open(index, meta)?;
+            if index != last {
+                Ok(writer)
+            } else if meta.is_directory {
+                // A directory has no data to verify, and its output is never flushed.
+                verified.store(true, Ordering::Relaxed);
+                Ok(writer)
             } else {
-                Ok(Box::new(std::io::sink()))
+                Ok(Box::new(FlushedOnceVerified {
+                    inner: writer,
+                    verified: Arc::clone(&verified),
+                }))
             }
         },
         Links::Emit(&mut |meta, made| {
-            if selected.contains(&advance()?) {
-                link(meta, made)
-            } else {
-                Ok(())
+            let index = advance()?;
+            if selected.contains(&index) {
+                link(meta, made)?;
+                if index == last {
+                    verified.store(true, Ordering::Relaxed);
+                }
             }
+            Ok(())
         }),
     );
     match result {
         _ if finished.load(Ordering::Relaxed) => Ok(()),
         // A later member's admission checks run before it opens, once the last chosen one verified.
-        Err(error)
-            if next.get() > last
-                && crate::output_staging::failed_entry_name(&error)
-                    .is_some_and(|name| Some(name) != select.last_name.as_deref()) =>
-        {
-            Ok(())
-        }
+        Err(_) if verified.load(Ordering::Relaxed) => Ok(()),
         result => result,
+    }
+}
+
+/// The last chosen member's output, which the extractor flushes only after the member verified.
+struct FlushedOnceVerified {
+    inner: Box<dyn Write>,
+    verified: Arc<AtomicBool>,
+}
+
+impl Write for FlushedOnceVerified {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()?;
+        self.verified.store(true, Ordering::Relaxed);
+        Ok(())
     }
 }

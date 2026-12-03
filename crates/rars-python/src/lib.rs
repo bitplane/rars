@@ -2505,7 +2505,6 @@ impl RarFile {
     fn selection<'s>(&self, selected: &'s HashSet<usize>) -> VolumeSelection<'s> {
         let mut selection = VolumeSelection {
             members: selected,
-            last_name: None,
             last_volume: None,
         };
         let Some(&last) = selected.iter().max() else {
@@ -2518,7 +2517,6 @@ impl RarFile {
                 None => return selection,
             },
         };
-        selection.last_name = Some(listing.infos[last].orig_filename_bytes.to_vec());
         selection.last_volume = listing.places[last]
             .last_volume
             .filter(|&volume| volume > 0);
