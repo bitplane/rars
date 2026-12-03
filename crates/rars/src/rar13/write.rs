@@ -502,15 +502,19 @@ fn write_archive_to(
             work.entry_finished(index, members.len(), member.name, unpacked_size as u64);
         }
     } else {
-        write_independent(
+        crate::legacy_write::write_windowed(
+            &Independent {
+                options,
+                coding: &coding,
+                encode_options,
+                resources,
+                stream_above,
+                patches,
+            },
+            &mut (),
             members,
-            options,
-            &coding,
-            encode_options,
             resources,
             &work,
-            stream_above,
-            patches,
             &mut output,
         )?;
     }
@@ -529,135 +533,142 @@ fn measure(member: &Member<'_>) -> Result<usize> {
 /// Members that do not share an encoder, coded a window at a time on the pool
 /// and written in order as each one lands.
 ///
-/// Each member is charged as it is let into a window and keeps the charge
-/// until it is written. A large member that streams is coded as it is
-/// written, on this thread, since it goes into the archive behind its header.
-#[allow(clippy::too_many_arguments)]
-fn write_independent(
-    members: &[Member<'_>],
+/// A large member that streams is coded as it is written, on this thread,
+/// since it goes into the archive behind its header.
+struct Independent<'r> {
     options: WriterOptions,
-    coding: &MemberCoding,
+    coding: &'r MemberCoding,
     encode_options: Rar15EncodeOptions,
-    resources: &WriterResources,
-    work: &WorkTracker<'_>,
+    resources: &'r WriterResources,
     stream_above: u64,
     patches: bool,
-    output: &mut CancellableOutput<'_, '_>,
-) -> Result<()> {
-    // A rewrite's sources are staged a window at a time, in order.
-    let window = members
-        .iter()
-        .filter_map(|member| member.bytes.source())
-        .map(EntrySource::max_preparation_window)
-        .fold(crate::parallel::sliding_window(), usize::min);
-    let (mut admitted, mut written) = (0, 0);
-    crate::parallel::map_slice_windowed(
-        members,
-        window,
-        |member, opens| {
-            work.check()?;
-            let unpacked_size = measure(member)?;
-            let streams = coding.compresses()
-                && unpacked_size as u64 > stream_above
-                && member.bytes.source().is_some()
-                && member.copied.is_none();
-            let charge = if member.file_attr & 0x10 != 0 {
-                None
-            } else if member.copied.is_some() {
-                Some(WRITE_WORKSPACE)
-            } else if streams {
-                Some(streamed_workspace())
-            } else {
-                Some(member_workspace(unpacked_size as u64, coding.compresses()))
-            };
-            let permit = match charge {
-                None => None,
-                Some(charge) if opens => Some(
-                    resources.acquire_serialising_cancellable(charge, &|| work.is_cancelled())?,
-                ),
-                Some(charge) => match resources.try_acquire_serialising(charge)? {
-                    Some(permit) => Some(permit),
-                    None => return Ok(None),
-                },
-            };
-            work.entry_started(admitted, members.len(), member.name, unpacked_size as u64);
-            admitted += 1;
-            Ok(Some((streams, permit)))
-        },
-        |member, (streams, permit)| {
-            if streams {
-                return Ok(Independent::Streams(permit));
-            }
-            if member.copied.is_some() {
-                return Ok(Independent::Copied(permit));
-            }
-            encode_member(
-                member,
-                options,
-                coding,
-                encode_options,
-                None,
-                resources,
-                work,
-                stream_above,
-                patches,
-                None,
-                permit,
-            )
-            .map(|encoded| {
-                Independent::Coded(encoded.expect("only a member that streams goes in place"))
-            })
-            .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
-        },
-        |member, prepared| {
-            let encoded = match prepared {
-                Independent::Coded(encoded) => Some(encoded),
-                Independent::Copied(permit) => {
-                    let _held = permit;
-                    write_copied_member(output, member, options, work, resources).map_err(
-                        |error| crate::write_stream::member_error(error, member.name, "writing"),
-                    )?;
-                    None
-                }
-                Independent::Streams(permit) => encode_member(
-                    member,
-                    options,
-                    coding,
-                    encode_options,
-                    None,
-                    resources,
-                    work,
-                    stream_above,
-                    patches,
-                    output
-                        .as_seekable()
-                        .map(|output| output as &mut dyn SeekWrite),
-                    permit,
-                )
-                .map_err(|error| {
-                    crate::write_stream::member_error(error, member.name, "preparing")
-                })?,
-            };
-            if let Some(encoded) = encoded {
-                write_member(output, member, encoded, options, work, resources).map_err(
-                    |error| crate::write_stream::member_error(error, member.name, "writing"),
-                )?;
-            }
-            member.bytes.release();
-            work.entry_finished(written, members.len(), member.name, measure(member)? as u64);
-            written += 1;
-            Ok(())
-        },
-    )
 }
 
-/// A member of a window, ready to write.
-enum Independent<'a> {
-    Coded(EncodedMember<'a>),
-    /// Coded as it is written, with the charge it was let in with.
-    Streams(Option<crate::streaming::MemoryPermit>),
-    /// Its packed data is copied from another archive, not coded here.
-    Copied(Option<crate::streaming::MemoryPermit>),
+impl<'a> crate::legacy_write::LegacyWriter<'a> for Independent<'_> {
+    type Member = Member<'a>;
+    type Coded = EncodedMember<'a>;
+    type Writing = ();
+
+    // The coder is serial, so members behind a streaming one code beside it.
+    const STREAMS_ALONE: bool = false;
+    const REPORTS_ENTRIES: bool = true;
+
+    fn name(member: &'a Member<'a>) -> &'a [u8] {
+        member.name
+    }
+
+    fn bytes(member: &'a Member<'a>) -> &'a MemberBytes<'a> {
+        &member.bytes
+    }
+
+    fn is_copied(member: &'a Member<'a>) -> bool {
+        member.copied.is_some()
+    }
+
+    fn admission(
+        &self,
+        member: &'a Member<'a>,
+        work: &WorkTracker<'_>,
+    ) -> Result<crate::legacy_write::Admission> {
+        work.check()?;
+        let unpacked_size = measure(member)? as u64;
+        let compresses = self.coding.compresses();
+        let streams = compresses
+            && unpacked_size > self.stream_above
+            && member.bytes.source().is_some()
+            && member.copied.is_none();
+        let charge = if member.file_attr & 0x10 != 0 {
+            None
+        } else if member.copied.is_some() {
+            Some(WRITE_WORKSPACE)
+        } else if streams {
+            Some(streamed_workspace())
+        } else {
+            Some(member_workspace(unpacked_size, compresses))
+        };
+        Ok(crate::legacy_write::Admission {
+            unpacked_size,
+            streams,
+            charge,
+        })
+    }
+
+    fn code(
+        &self,
+        member: &'a Member<'a>,
+        _unpacked_size: u64,
+        permit: Option<crate::streaming::MemoryPermit>,
+        work: &WorkTracker<'_>,
+    ) -> Result<EncodedMember<'a>> {
+        encode_member(
+            member,
+            self.options,
+            self.coding,
+            self.encode_options,
+            None,
+            self.resources,
+            work,
+            self.stream_above,
+            self.patches,
+            None,
+            permit,
+        )
+        .map(|encoded| encoded.expect("only a member that streams goes in place"))
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
+    }
+
+    fn write(
+        &self,
+        _: &mut (),
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        coded: EncodedMember<'a>,
+        work: &WorkTracker<'_>,
+    ) -> Result<()> {
+        write_member(output, member, coded, self.options, work, self.resources)
+            .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))
+    }
+
+    fn write_copied(
+        &self,
+        _: &mut (),
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        work: &WorkTracker<'_>,
+    ) -> Result<()> {
+        write_copied_member(output, member, self.options, work, self.resources)
+            .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))
+    }
+
+    fn stream(
+        &self,
+        writing: &mut (),
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        permit: Option<crate::streaming::MemoryPermit>,
+        work: &WorkTracker<'_>,
+    ) -> Result<()> {
+        let encoded = encode_member(
+            member,
+            self.options,
+            self.coding,
+            self.encode_options,
+            None,
+            self.resources,
+            work,
+            self.stream_above,
+            self.patches,
+            output
+                .as_seekable()
+                .map(|output| output as &mut dyn SeekWrite),
+            permit,
+        )
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
+        match encoded {
+            Some(encoded) => self.write(writing, output, member, encoded, work),
+            None => Ok(()),
+        }
+    }
 }
 
 struct EncodedMember<'a> {

@@ -67,6 +67,8 @@ pub mod in_flight;
 mod incompressible;
 mod io_util;
 mod key_cache;
+#[cfg(feature = "write")]
+mod legacy_write;
 mod member;
 mod member_batches;
 pub use member::{ArchiveIndex, ArchiveMemberRef, ArchiveMemberRefs};
