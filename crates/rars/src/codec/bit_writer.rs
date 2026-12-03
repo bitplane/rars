@@ -232,6 +232,12 @@ impl BitWriter<Vec<u8>> {
         std::mem::take(&mut self.bytes)
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.bytes.clear();
+        self.word = 0;
+        self.pending = 0;
+    }
+
     /// Appends `other`'s bits, which need not start on a byte boundary here.
     pub(crate) fn append(&mut self, other: &BitWriter) {
         self.flush_admitted();
