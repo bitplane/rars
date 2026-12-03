@@ -489,7 +489,7 @@ mod threaded {
     /// The window [`map_slice_windowed`] keeps by default: a member mapping
     /// on each thread, and three more per thread that may finish behind a
     /// slow one. Their outputs wait in memory until they are written.
-    #[cfg(any(test, feature = "write"))]
+    #[cfg(feature = "write")]
     pub(crate) fn sliding_window() -> usize {
         threads().saturating_mul(4)
     }
@@ -713,7 +713,7 @@ mod sequential {
         1
     }
 
-    #[cfg(any(test, feature = "write"))]
+    #[cfg(feature = "write")]
     #[cfg_attr(all(test, feature = "parallel"), allow(dead_code))]
     pub(crate) fn sliding_window() -> usize {
         1
@@ -1273,8 +1273,8 @@ mod tests {
             },
         );
         assert_eq!(result, Err(11));
-        // A mapping failure discards the whole failed window. Earlier windows
-        // are already published, and every admitted mapping has returned.
+        // A mapping failure is returned after the items before it are
+        // published, and every admitted mapping has returned.
         assert_eq!(emitted, [(3, 6), (1, 2)]);
         assert_eq!(active.load(Ordering::Acquire), 0);
 
@@ -1299,12 +1299,13 @@ mod tests {
         );
         assert_eq!(result, Err(12));
         assert_eq!(emitted, [(3, 6), (1, 2)]);
-        let mut visited = visited.into_inner().unwrap();
-        visited.sort_unstable();
-        assert_eq!(
-            visited,
-            [1, 3],
-            "later windows must not start after consumer failure"
+        let visited = visited.into_inner().unwrap();
+        // 2 may have started beside 1 before 1's output failed; 4 is past the
+        // window while 1 is unconsumed, so it never starts.
+        assert!(visited.contains(&3) && visited.contains(&1), "{visited:?}");
+        assert!(
+            !visited.contains(&4),
+            "nothing past the window starts after a consumer failure"
         );
 
         emitted.clear();
