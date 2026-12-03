@@ -3,6 +3,8 @@
 mod bit_reader;
 #[cfg(any(test, feature = "write"))]
 mod bit_writer;
+#[cfg(feature = "write")]
+pub(crate) mod byte_stats;
 mod cached_bits;
 mod canonical;
 pub(crate) mod fast;

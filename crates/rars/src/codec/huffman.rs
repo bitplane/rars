@@ -1,4 +1,3 @@
-#[cfg(any(test, feature = "write"))]
 use super::workspace::Allowance;
 use super::workspace::Buffer;
 use super::Result;
@@ -275,9 +274,271 @@ pub(crate) fn bits_for_symbol_count(count: usize) -> u8 {
     }
 }
 
+/// One symbol's canonical code.
+#[cfg(feature = "write")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HuffmanCode {
+    pub(crate) code: u16,
+    pub(crate) len: u8,
+}
+
+/// The canonical codes an encoder writes for a table of code lengths, up to
+/// 15 bits each, by symbol.
+#[cfg(feature = "write")]
+pub(crate) struct CodeTable {
+    /// A length of 0 for a symbol without a code.
+    symbols: Buffer<(u16, u8)>,
+}
+
+#[cfg(feature = "write")]
+impl CodeTable {
+    /// `validate` refuses counts per length that oversubscribe the code, with
+    /// the format's own error.
+    pub(crate) fn from_lengths(
+        lengths: &[u8],
+        allowance: &Allowance,
+        validate: impl FnOnce(&[u16; 16]) -> Result<()>,
+    ) -> Result<Self> {
+        let mut counts = [0u16; 16];
+        for &length in lengths {
+            if length != 0 {
+                counts[length as usize] += 1;
+            }
+        }
+        validate(&counts)?;
+        let mut next = [0u16; 16];
+        let mut code = 0;
+        for length in 1..16 {
+            code = (code + counts[length - 1]) << 1;
+            next[length] = code;
+        }
+        let mut symbols = Buffer::filled(lengths.len(), (0u16, 0u8), allowance)?;
+        for (symbol, &length) in lengths.iter().enumerate() {
+            if length != 0 {
+                symbols[symbol] = (next[length as usize], length);
+                next[length as usize] += 1;
+            }
+        }
+        Ok(Self { symbols })
+    }
+
+    pub(crate) fn get(&self, symbol: usize) -> Option<HuffmanCode> {
+        let (code, len) = self.symbols[symbol];
+        (len != 0).then_some(HuffmanCode { code, len })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Option<HuffmanCode>> + '_ {
+        (0..self.symbols.len()).map(|symbol| self.get(symbol))
+    }
+
+    /// For a symbol the caller counted into the lengths, so it has a code.
+    #[inline]
+    pub(crate) fn code_for_present_symbol(&self, symbol: usize) -> (u16, u8) {
+        debug_assert_ne!(self.symbols[symbol].1, 0);
+        self.symbols[symbol]
+    }
+}
+
+/// One symbol of the level alphabet RAR 2.9 and 5 code their tables in, with
+/// the extra bits after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LevelToken {
+    pub(crate) symbol: usize,
+    pub(crate) extra_bits: u8,
+    pub(crate) extra_value: u8,
+}
+
+impl LevelToken {
+    pub(crate) const fn plain(symbol: usize) -> Self {
+        Self {
+            symbol,
+            extra_bits: 0,
+            extra_value: 0,
+        }
+    }
+
+    pub(crate) const fn repeat_previous_short(count: usize) -> Self {
+        Self {
+            symbol: 16,
+            extra_bits: 3,
+            extra_value: (count - 3) as u8,
+        }
+    }
+
+    pub(crate) const fn repeat_previous_long(count: usize) -> Self {
+        Self {
+            symbol: 17,
+            extra_bits: 7,
+            extra_value: (count - 11) as u8,
+        }
+    }
+
+    pub(crate) const fn zero_run_short(count: usize) -> Self {
+        Self {
+            symbol: 18,
+            extra_bits: 3,
+            extra_value: (count - 3) as u8,
+        }
+    }
+
+    pub(crate) const fn zero_run_long(count: usize) -> Self {
+        Self {
+            symbol: 19,
+            extra_bits: 7,
+            extra_value: (count - 11) as u8,
+        }
+    }
+}
+
+/// Where level tokens go as they are found.
+pub(crate) trait LevelTokens {
+    fn push(&mut self, token: LevelToken);
+}
+
+impl LevelTokens for Vec<LevelToken> {
+    fn push(&mut self, token: LevelToken) {
+        Vec::push(self, token);
+    }
+}
+
+/// Into room reserved for one token per length, the most a table takes.
+impl LevelTokens for Buffer<LevelToken> {
+    fn push(&mut self, token: LevelToken) {
+        self.push_admitted(token);
+    }
+}
+
+/// Codes a table of code lengths, up to 15 each, as level tokens, against
+/// the table the reader already holds if there is one.
+///
+/// Symbols 0 to 15 are then read as a delta: the reader adds one to what it
+/// has at that position, modulo 16. The run symbols do not take part. 16 and
+/// 17 repeat the length just decoded and 18 and 19 write zeroes, both
+/// regardless of `base`, so runs are found in the lengths themselves either
+/// way.
+#[cfg(feature = "write")]
+pub(crate) fn level_tokens_against(
+    lengths: &[u8],
+    base: Option<&[u8]>,
+    tokens: &mut impl LevelTokens,
+) {
+    let delta = |pos: usize, value: u8| match base {
+        Some(base) => (value.wrapping_sub(base[pos]) & 0x0f) as usize,
+        None => usize::from(value),
+    };
+    let mut pos = 0usize;
+    let mut previous = None;
+    while pos < lengths.len() {
+        let value = lengths[pos];
+        let mut run = 1usize;
+        while pos + run < lengths.len() && lengths[pos + run] == value {
+            run += 1;
+        }
+
+        if value == 0 {
+            emit_zero_level_run(tokens, pos, run, &delta);
+            previous = Some(0);
+            pos += run;
+            continue;
+        }
+
+        if previous == Some(value) && run >= 3 {
+            emit_repeat_level_run(tokens, run);
+            pos += run;
+            continue;
+        }
+
+        tokens.push(LevelToken::plain(delta(pos, value)));
+        previous = Some(value);
+        pos += 1;
+    }
+}
+
+fn emit_repeat_level_run(tokens: &mut impl LevelTokens, mut run: usize) {
+    while run >= 11 {
+        let mut chunk = run.min(138);
+        if matches!(run - chunk, 1 | 2) {
+            chunk -= 3;
+        }
+        tokens.push(LevelToken::repeat_previous_long(chunk));
+        run -= chunk;
+    }
+    if run >= 3 {
+        tokens.push(LevelToken::repeat_previous_short(run));
+    }
+}
+
+fn emit_zero_level_run(
+    tokens: &mut impl LevelTokens,
+    start: usize,
+    mut run: usize,
+    delta: &dyn Fn(usize, u8) -> usize,
+) {
+    let mut pos = start;
+    while run != 0 {
+        if run >= 11 {
+            let mut chunk = run.min(138);
+            if matches!(run - chunk, 1 | 2) {
+                chunk -= 3;
+            }
+            tokens.push(LevelToken::zero_run_long(chunk));
+            run -= chunk;
+            pos += chunk;
+        } else if run >= 3 {
+            let chunk = run.min(10);
+            tokens.push(LevelToken::zero_run_short(chunk));
+            run -= chunk;
+            pos += chunk;
+        } else {
+            // A run too short for its own symbol is written out position by
+            // position, and each of those is a delta like any other.
+            for pos in pos..pos + run {
+                tokens.push(LevelToken::plain(delta(pos, 0)));
+            }
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_level_runs_cover_the_whole_requested_length() {
+        for count in 3..=1024 {
+            let mut tokens = Vec::<LevelToken>::new();
+            emit_repeat_level_run(&mut tokens, count);
+            let emitted: usize = tokens
+                .iter()
+                .map(|token| match token.symbol {
+                    16 => usize::from(token.extra_value) + 3,
+                    17 => usize::from(token.extra_value) + 11,
+                    other => panic!("unexpected repeat symbol {other}"),
+                })
+                .sum();
+            assert_eq!(emitted, count, "repeat run of {count}");
+        }
+    }
+
+    #[test]
+    fn zero_level_runs_cover_the_whole_requested_length() {
+        for count in 1..=1024 {
+            let mut tokens = Vec::<LevelToken>::new();
+            emit_zero_level_run(&mut tokens, 0, count, &|_, _| 0);
+            let emitted: usize = tokens
+                .iter()
+                .map(|token| match token.symbol {
+                    0 => 1,
+                    18 => usize::from(token.extra_value) + 3,
+                    19 => usize::from(token.extra_value) + 11,
+                    other => panic!("unexpected zero-run symbol {other}"),
+                })
+                .sum();
+            assert_eq!(emitted, count, "zero run of {count}");
+        }
+    }
 
     #[test]
     fn charged_tree_preserves_heap_ties_and_saturating_frequencies() {
