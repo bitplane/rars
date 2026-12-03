@@ -188,7 +188,11 @@ export type RarErrorCode =
 export class RarError extends Error {
   readonly code: RarErrorCode;
   /** Core context records retain raw entry-name bytes; byte counts and offsets
-   * are decimal strings so values beyond Number.MAX_SAFE_INTEGER remain exact. */
+   * are decimal strings so values beyond Number.MAX_SAFE_INTEGER remain exact.
+   * A `RESOURCE_LIMIT` error names its limit in `limitKind` (such as
+   * "total_output") with `limitBytes` and `requiredBytes`, or `limitHeaders`
+   * and `requiredHeaders` for "header_count", plus `usedBytes` and
+   * `dictionaryBytes` where the limit tracks them. */
   readonly details?: unknown;
   /** The member that failed, on the errors `onMemberError` is given. */
   readonly member?: string;

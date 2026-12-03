@@ -5096,7 +5096,29 @@ fn typed_error(error: rars_rs::Error, message: String) -> PyErr {
         },
         ErrorKind::InvalidArgument | ErrorKind::DuplicateEntry => PyValueError::new_err(message),
         ErrorKind::EntryNotFound => PyKeyError::new_err(message),
-        ErrorKind::ResourceLimit => LimitExceeded::new_err(message),
+        ErrorKind::ResourceLimit => {
+            let detail = error.limit_detail();
+            Python::attach(|py| {
+                let error = LimitExceeded::new_err(message);
+                let error = with_attribute(
+                    py,
+                    error,
+                    "limit_kind",
+                    detail.map(|detail| detail.kind.code()),
+                );
+                let error = with_attribute(py, error, "limit", detail.map(|detail| detail.limit));
+                let error =
+                    with_attribute(py, error, "required", detail.map(|detail| detail.required));
+                let error =
+                    with_attribute(py, error, "used", detail.and_then(|detail| detail.used));
+                with_attribute(
+                    py,
+                    error,
+                    "dictionary_size",
+                    detail.and_then(|detail| detail.dictionary_size),
+                )
+            })
+        }
         ErrorKind::Cancelled => Cancelled::new_err(message),
         ErrorKind::WriterFailure => pyo3::exceptions::PyRuntimeError::new_err(message),
         _ => BadRarFile::new_err(message),
