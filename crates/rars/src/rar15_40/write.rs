@@ -954,6 +954,7 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
     fn admission(
         &self,
         member: &'a Member<'a>,
+        _: bool,
         progress: &WorkTracker<'_>,
     ) -> Result<crate::legacy_write::Admission> {
         admission(
