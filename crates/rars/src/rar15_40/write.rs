@@ -3329,24 +3329,8 @@ impl StreamedOut for Spooled<'_, '_> {
     }
 }
 
-/// Codes a member into `out` as it reads, storing it instead if the attempt doesn't pay.
-#[allow(clippy::too_many_arguments)]
-fn stream_member(
-    out: &mut dyn StreamedOut,
-    member: &Member<'_>,
-    options: WriterOptions,
-    coding: &MemberCoding,
-    data_keys: &mut DataKeys,
-    solid: Option<SolidLink<'_>>,
-    resources: &WriterResources,
-    progress: &WorkTracker<'_>,
-) -> Result<u8> {
-    stream_member_admitted(
-        out, member, options, coding, data_keys, solid, resources, None, progress,
-    )
-}
-
-/// [`stream_member`], charged with `admitted` when the member was let into the
+/// Codes a member into `out` as it reads, storing it instead if the attempt
+/// doesn't pay. Charged with `admitted` when the member was let into the
 /// budget earlier and for [`streamed_workspace`] here otherwise.
 #[allow(clippy::too_many_arguments)]
 fn stream_member_admitted(
@@ -11306,6 +11290,63 @@ mod sliding_window_tests {
             let one = write(1);
             for threads in [2, 8] {
                 assert!(write(threads) == one, "{target:?} at {threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_set_of_many_members_is_the_same_at_any_thread_count_and_budget() {
+        let large: Vec<u8> = crate::write_stream::noise(200_000)
+            .iter()
+            .map(|byte| b'a' + byte % 7)
+            .collect();
+        let noise = crate::write_stream::noise(1_200_000);
+        let mut members = vec![large, noise];
+        members.extend((0..40).map(|index| {
+            format!("member {index} ")
+                .repeat(50 + index * 7)
+                .into_bytes()
+        }));
+        let entries: Vec<StreamingEntry> = members
+            .iter()
+            .enumerate()
+            .map(|(index, data)| {
+                StreamingEntry::new(
+                    format!("m{index}").into_bytes(),
+                    EntrySource::from_bytes(data.clone()),
+                )
+            })
+            .collect();
+        for target in [ArchiveVersion::Rar20, ArchiveVersion::Rar29] {
+            let options = WriterOptions::new(target, crate::FeatureSet::store_only());
+            let write = |threads, resources: &WriterResources| {
+                let _cap = crate::parallel::ThreadCap::set(Some(threads));
+                let mut sink = crate::volume_sink::CollectedVolumes::new();
+                volumes::write_volumes_to(
+                    &entries,
+                    options,
+                    MemberCoding::Compressed,
+                    100_000,
+                    &mut sink,
+                    resources,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(resources.workspace_in_use(), 0, "every charge handed back");
+                sink.take()
+            };
+            let one = write(1, &WriterResources::default());
+            assert!(one.len() > 2);
+            for threads in [2, 8] {
+                assert!(
+                    write(threads, &WriterResources::default()) == one,
+                    "{target:?} at {threads} threads"
+                );
+                // Room for a few members at once, so admissions are refused.
+                assert!(
+                    write(threads, &WriterResources::new(24 * 1024 * 1024)) == one,
+                    "{target:?} at {threads} threads in a small budget"
+                );
             }
         }
     }
