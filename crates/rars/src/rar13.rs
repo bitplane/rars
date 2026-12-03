@@ -575,6 +575,18 @@ impl Decoder15 {
 }
 
 impl Archive {
+    /// A copy holding only the member at `index`, which a non-solid archive needs alone to decode.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn with_only_member(&self, index: usize) -> Self {
+        Self {
+            sfx_offset: self.sfx_offset,
+            main: self.main.clone(),
+            entries: self.entries.get(index).cloned().into_iter().collect(),
+            source: self.source.clone(),
+            truncation: self.truncation.clone(),
+        }
+    }
+
     pub fn parse(input: &[u8]) -> Result<Self> {
         Self::parse_with_options(input, crate::ArchiveReadOptions::default())
     }

@@ -82,6 +82,16 @@ impl Archive {
         main_solid || self.member_refs().any(|member| member.is_solid())
     }
 
+    /// A copy holding only the member at `index`.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn only_member(&self, index: usize) -> Self {
+        match self {
+            Self::Rar13(archive) => Self::Rar13(archive.with_only_member(index)),
+            Self::Rar15To40(archive) => Self::Rar15To40(archive.with_only_member(index)),
+            Self::Rar50Plus(archive) => Self::Rar50Plus(archive.with_only_member(index)),
+        }
+    }
+
     /// Reads several members by archive-order index using one decoder session.
     /// See [`Self::read_members_at_with_options`] for selection and budget rules.
     pub fn read_members_at(

@@ -548,3 +548,54 @@ fn readers_are_send_and_static() {
     require::<MemberReader>();
     require::<MembersIter>();
 }
+
+#[test]
+fn each_member_of_a_non_solid_archive_reads_and_fails_as_a_whole_read_does() {
+    let members: Vec<Vec<u8>> = (0..6)
+        .map(|index| format!("member {index} body ").repeat(40).into_bytes())
+        .collect();
+    let last = members.len() - 1;
+    for version in [
+        ArchiveVersion::Rar14,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let mut bytes = build(Builder::new(version), &members);
+        let archive = ArchiveReader::read_owned(bytes.clone()).unwrap();
+        assert!(!archive.is_solid(), "{version:?}");
+        for (index, expected) in members.iter().enumerate() {
+            let mut read = Vec::new();
+            archive
+                .open_member(index, ArchiveReadOptions::new())
+                .unwrap()
+                .read_to_end(&mut read)
+                .unwrap();
+            assert_eq!(&read, expected, "{version:?} member {index}");
+        }
+        // The first byte back from the end whose damage the headers survive and the last member doesn't.
+        let (archive, whole) = (0..bytes.len())
+            .rev()
+            .find_map(|at| {
+                bytes[at] ^= 0x55;
+                let damaged = ArchiveReader::read_owned(bytes.clone()).ok();
+                bytes[at] ^= 0x55;
+                let damaged = damaged?;
+                let error = damaged
+                    .read_member_at_with_options(last, ArchiveReadOptions::new())
+                    .err()?;
+                Some((damaged, error))
+            })
+            .unwrap();
+        let mut read = Vec::new();
+        let streamed = archive
+            .open_member(last, ArchiveReadOptions::new())
+            .unwrap()
+            .read_to_end(&mut read)
+            .unwrap_err();
+        assert_eq!(
+            streamed.downcast::<Error>().unwrap().kind(),
+            whole.kind(),
+            "{version:?}"
+        );
+    }
+}

@@ -538,7 +538,13 @@ mod native {
         len: u64,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Stream> {
-        let archive = archive.clone();
+        // The producer owns its archive. Copying every header to open each
+        // member in turn would cost O(n²), and a non-solid member needs no other.
+        let (archive, target) = if archive.is_solid() {
+            (archive.clone(), target)
+        } else {
+            (archive.only_member(target), 0)
+        };
         let producer = Producer::spawn(
             "rars-member-reader",
             CHUNK_CAPACITY,

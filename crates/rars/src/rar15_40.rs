@@ -818,6 +818,34 @@ impl CommentHeader {
 }
 
 impl Archive {
+    /// A copy holding only the member at `index`, which a non-solid archive needs alone to decode.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn with_only_member(&self, index: usize) -> Self {
+        let mut files = 0;
+        let blocks = self
+            .blocks
+            .iter()
+            .filter(|block| {
+                let Block::File(_) = block else {
+                    return false;
+                };
+                files += 1;
+                files - 1 == index
+            })
+            .cloned()
+            .collect();
+        Self {
+            sfx_offset: self.sfx_offset,
+            main: self.main.clone(),
+            blocks,
+            source: self.source.clone(),
+            key_cache: Arc::clone(&self.key_cache),
+            truncation: self.truncation.clone(),
+            skipped: self.skipped.clone(),
+            damage: self.damage.clone(),
+        }
+    }
+
     pub fn parse(input: &[u8]) -> Result<Self> {
         Self::parse_with_options(input, crate::ArchiveReadOptions::default())
     }
