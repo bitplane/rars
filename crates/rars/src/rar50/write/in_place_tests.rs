@@ -794,3 +794,25 @@ fn solid_outputs_pack_alike_and_differ_only_in_the_padded_size_field() {
     );
     assert!(archive.len() >= streamed.len() && archive.len() <= streamed.len() + 32);
 }
+
+#[test]
+fn an_in_place_member_after_an_empty_one_starts_the_solid_stream() {
+    let members = vec![Vec::new(), noise(3 * 1024 * 1024, 2), text(4096, 3)];
+    let lock = Encryption::headers_only(false);
+    let flags = |bytes: &[u8]| {
+        crate::rar50::Archive::parse(bytes)
+            .unwrap()
+            .files()
+            .map(|file| file.compression_info & 0x40 != 0)
+            .collect::<Vec<_>>()
+    };
+    // Room for one run: the large member must go out as it is packed.
+    let capped = WriterResources::default().with_max_spool_bytes(ONE_RUN);
+    let seekable = solid_seekable(&members, lock, FilterPolicy::None, &capped).unwrap();
+    assert!(solid_streamed(&members, lock, FilterPolicy::None, &capped).is_err());
+    let resources = WriterResources::default();
+    let streamed = solid_streamed(&members, lock, FilterPolicy::None, &resources).unwrap();
+    assert_eq!(flags(&seekable), vec![false, false, true]);
+    assert_eq!(flags(&streamed), flags(&seekable));
+    assert_holds(&seekable, &members, lock);
+}
