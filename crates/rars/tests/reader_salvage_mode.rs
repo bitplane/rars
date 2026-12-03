@@ -1450,3 +1450,30 @@ fn a_rar50_main_header_whose_flags_claim_a_missing_area_is_read_past() {
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(outputs, members);
 }
+
+/// A RAR 1.3 main header whose size is under 7 is read past from 7 bytes
+/// in, as unrar reads it, and reported. Without salvage it still fails.
+#[test]
+fn a_rar13_main_header_shorter_than_its_fields_is_read_past() {
+    let mut builder = Builder::new(ArchiveVersion::Rar14).store(true);
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    let bytes = builder.to_bytes().unwrap();
+    let size = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    let short = [&b"RE~^\x03\x00\x00"[..], &bytes[size..]].concat();
+    assert!(ArchiveReader::read(&short).is_err());
+
+    let (archive, outputs, failed) = salvage(&short, None);
+    assert!(
+        matches!(
+            archive.header_damage(),
+            [damage] if damage.offset == 0
+                && matches!(damage.kind, HeaderDamageKind::Unreadable { .. })
+        ),
+        "{:?}",
+        archive.header_damage()
+    );
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(outputs, vec![(b"a.txt".to_vec(), b"hello\n".to_vec())]);
+}

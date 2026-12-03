@@ -3502,6 +3502,7 @@ mod tests {
             entries: Vec::new(),
             source: ArchiveSource::Memory(Arc::new([])),
             truncation: None,
+            damage: Vec::new(),
         };
         assert_eq!(
             packed_too_short.archive_comment(),
@@ -3520,6 +3521,7 @@ mod tests {
             entries: Vec::new(),
             source: ArchiveSource::Memory(Arc::new([])),
             truncation: None,
+            damage: Vec::new(),
         };
         assert_eq!(unpacked_too_short.archive_comment(), Err(Error::TooShort));
     }
@@ -3536,6 +3538,7 @@ mod tests {
             entries: Vec::new(),
             source: ArchiveSource::Memory(Arc::new([])),
             truncation: None,
+            damage: Vec::new(),
         };
         assert_eq!(
             too_short.authenticity_verification(),
@@ -3556,6 +3559,7 @@ mod tests {
             entries: Vec::new(),
             source: ArchiveSource::Memory(Arc::new([])),
             truncation: None,
+            damage: Vec::new(),
         };
         assert_eq!(
             bad_prefix.authenticity_verification(),

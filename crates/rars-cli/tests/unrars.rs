@@ -3375,3 +3375,55 @@ fn a_damaged_main_header_that_readable_headers_follow() {
     let output = unrars(&dir, &["t", "-idc", "crc4.rar"]);
     assert!(stdout(&output).ends_with("\nTotal errors: 1\n"));
 }
+
+/// Issue #1030: unrar 7.20 reads past a RAR 1.3 main header whose size is
+/// under 7, from 7 bytes in, and lists, tests and extracts the members after
+/// it. It shows a DOS time of 0 as 1979-11-30 00:00, RAR 1.3's checksum as
+/// `????????`, and its format as `RAR 5.0(v13)`.
+#[test]
+fn rar13_members_after_a_short_main_header_and_dos_time_zero() {
+    let dir = scratch::case("unrars-rar13-short-main");
+    let one = |time| {
+        let mut builder = Builder::new(ArchiveVersion::Rar14).store(true);
+        builder
+            .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), time, None)
+            .unwrap();
+        let bytes = builder.to_bytes().unwrap();
+        let size = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+        bytes[size..].to_vec()
+    };
+    let member = one(Some(rars::Timestamp::from_unix_seconds(1_600_000_000)));
+    let short = [&b"RE~^\x03\x00\x0a"[..], &member].concat();
+    fs::write(dir.join("short.rar"), short).unwrap();
+    let output = unrars(&dir, &["l", "-idc", "short.rar"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stderr(&output), format!("{MAIN_CORRUPT}\n"));
+    let text = stdout(&output);
+    // The flags it ignores don't make it solid or locked.
+    assert!(text.contains("\nDetails: RAR 1.4\n"), "{text}");
+    assert!(text.contains(" a.txt\n"), "{text}");
+    let output = unrars(&dir, &["x", "-idc", "short.rar", "out/"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stderr(&output), format!("{MAIN_CORRUPT}\n"));
+    assert!(stdout(&output).ends_with("All OK\n"), "{}", stdout(&output));
+    assert_eq!(fs::read(dir.join("out/a.txt")).unwrap(), b"hello\n");
+
+    let zero = [&b"RE~^\x07\x00\x00"[..], &one(None)].concat();
+    fs::write(dir.join("zero.rar"), zero).unwrap();
+    let output = unrars(&dir, &["v", "-idc", "zero.rar"]);
+    let text = stdout(&output);
+    assert!(
+        text.contains("  1979-11-30 00:00  ????????  a.txt\n"),
+        "{text}"
+    );
+    let output = unrars(&dir, &["lt", "-idc", "zero.rar"]);
+    let text = stdout(&output);
+    assert!(
+        text.contains("\n       mtime: 1979-11-30 00:00:00,000000000\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n Compression: RAR 5.0(v13) -m0 -md=64k\n"),
+        "{text}"
+    );
+}
