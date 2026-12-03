@@ -1127,11 +1127,13 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
         // Mapping the last item on the calling thread before consuming the
-        // first would leave each of these waiting out the timeout.
+        // first would leave each of these waiting out the timeout. The pool
+        // is shared with every other test, so it may be slow to pick up the
+        // last item; the timeout is long, and passing never waits it out.
         fn waits_for(flag: &AtomicBool) -> bool {
             let start = Instant::now();
             while !flag.load(Ordering::Acquire) {
-                if start.elapsed() > Duration::from_secs(5) {
+                if start.elapsed() > Duration::from_secs(60) {
                     return false;
                 }
                 std::thread::yield_now();
