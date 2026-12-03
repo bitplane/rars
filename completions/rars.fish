@@ -35,8 +35,8 @@ complete -c rars -n "__fish_rars_needs_command" -f -a "test" -d 'Verify archive 
 complete -c rars -n "__fish_rars_needs_command" -f -a "extract" -d 'Extract archive contents'
 complete -c rars -n "__fish_rars_needs_command" -f -a "x" -d 'Extract archive contents'
 complete -c rars -n "__fish_rars_needs_command" -f -a "repair" -d 'Repair a damaged archive using its recovery record'
-complete -c rars -n "__fish_rars_needs_command" -f -a "add" -d 'Create a new archive'
-complete -c rars -n "__fish_rars_needs_command" -f -a "a" -d 'Create a new archive'
+complete -c rars -n "__fish_rars_needs_command" -f -a "add" -d 'Create an archive, or add to one that exists'
+complete -c rars -n "__fish_rars_needs_command" -f -a "a" -d 'Create an archive, or add to one that exists'
 complete -c rars -n "__fish_rars_using_subcommand info" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-buffered-decode-limit -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-decode-workers -d 'Threads decoding RAR5/7 blocks ahead of the output; 0 decodes serially (default: up to 8)' -r
