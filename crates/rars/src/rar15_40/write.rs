@@ -11117,14 +11117,20 @@ mod directory_rule_tests {
             .collect()
     }
 
-    fn streaming() -> StreamingEntry {
-        StreamingEntry::new(b"d".to_vec(), EntrySource::from_bytes(Vec::new())).with_file_attr(DIR)
+    /// A member with the directory bit set, and a plain file after it.
+    fn streaming() -> [StreamingEntry; 2] {
+        [
+            StreamingEntry::new(b"d".to_vec(), EntrySource::from_bytes(b"x".to_vec()))
+                .with_host_os(0)
+                .with_file_attr(DIR),
+            StreamingEntry::new(b"f".to_vec(), EntrySource::from_bytes(b"x".to_vec())),
+        ]
     }
 
     fn file<'a>() -> FileEntry<'a> {
         FileEntry {
             name: b"d",
-            data: b"",
+            data: b"x",
             file_time: 0,
             file_attr: DIR,
             host_os: 0,
@@ -11136,7 +11142,7 @@ mod directory_rule_tests {
     fn stored<'a>() -> StoredEntry<'a> {
         StoredEntry {
             name: b"d",
-            data: b"",
+            data: b"x",
             file_time: 0,
             file_attr: DIR,
             host_os: 0,
@@ -11159,7 +11165,7 @@ mod directory_rule_tests {
     fn a_streaming_entry_is_a_directory_when_its_attributes_say_so() {
         let mut archive = Vec::new();
         write_streaming_archive_to(
-            &[streaming()],
+            &streaming(),
             options(),
             MemberCoding::Stored,
             None,
@@ -11168,10 +11174,10 @@ mod directory_rule_tests {
             &mut archive,
         )
         .unwrap();
-        assert_eq!(directories(&archive), [true]);
+        assert_eq!(directories(&archive), [true, false]);
         let mut sink = CollectedVolumes::new();
         volumes::write_volumes_to(
-            &[streaming()],
+            &streaming(),
             options(),
             MemberCoding::Stored,
             4096,
@@ -11180,14 +11186,14 @@ mod directory_rule_tests {
             None,
         )
         .unwrap();
-        assert_eq!(directories(&sink.take()[0]), [true]);
+        assert_eq!(directories(&sink.take()[0]), [true, false]);
     }
 
     #[test]
     fn a_stored_volume_set_holds_a_file_whatever_its_attributes() {
         let mut sink = CollectedVolumes::new();
         volumes::write_stored_volumes_to(
-            &streaming(),
+            &streaming()[0],
             options(),
             4096,
             &mut sink,
@@ -11203,7 +11209,7 @@ mod directory_rule_tests {
         let mut builder = crate::Builder::new(ArchiveVersion::Rar40);
         builder.add_directory(b"d".to_vec(), None, None).unwrap();
         builder
-            .add_bytes(b"f".to_vec(), Vec::new(), None, Some(0o040755))
+            .add_bytes(b"f".to_vec(), b"x".to_vec(), None, Some(0o040755))
             .unwrap();
         assert_eq!(directories(&builder.to_bytes().unwrap()), [true, false]);
         let builder = builder.volume_size(Some(4096));
