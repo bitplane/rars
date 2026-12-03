@@ -231,35 +231,88 @@ fn the_last_chosen_member_failing_its_check_fails_the_selection() {
     }
 }
 
+/// Renames every RAR 5 file header named `from` to `to`, a name of the same length, fixing up each
+/// header's CRC. The builder refuses two members of one name.
+fn rename_rar5_member(volume: &mut [u8], from: &[u8], to: &[u8]) {
+    assert_eq!(from.len(), to.len());
+    let mut at = 0;
+    while let Some(found) = volume[at..]
+        .windows(from.len())
+        .position(|window| window == from)
+    {
+        let name = at + found;
+        at = name + 1;
+        // A header is its CRC, its vint size, then the bytes the CRC covers with the size.
+        for start in name.saturating_sub(64)..name {
+            let (mut size, mut shift, mut body) = (0usize, 0, start + 4);
+            while let Some(&byte) = volume.get(body) {
+                size |= usize::from(byte & 0x7f) << shift;
+                shift += 7;
+                body += 1;
+                if byte & 0x80 == 0 || shift > 21 {
+                    break;
+                }
+            }
+            let end = body + size;
+            if end < name + from.len() || end > volume.len() {
+                continue;
+            }
+            let stored = u32::from_le_bytes(volume[start..start + 4].try_into().unwrap());
+            if crc32fast::hash(&volume[start + 4..end]) != stored {
+                continue;
+            }
+            volume[name..name + to.len()].copy_from_slice(to);
+            let crc = crc32fast::hash(&volume[start + 4..end]);
+            volume[start..start + 4].copy_from_slice(&crc.to_le_bytes());
+            break;
+        }
+    }
+}
+
 #[test]
-fn a_later_member_of_the_same_name_failing_admission_does_not_fail_a_finished_selection() {
+fn a_later_member_refused_before_it_opens_does_not_fail_a_finished_selection() {
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
         .volume_size(Some(4096));
-    let members = [("m0", 200), ("dup", 9_000), ("dup", 30_000), ("m3", 900)];
-    for (index, (name, len)) in members.into_iter().enumerate() {
+    for (index, len) in [200, 9_000, 30_000, 900].into_iter().enumerate() {
         builder
             .add_bytes(
-                name.as_bytes().to_vec(),
+                format!("m{index}").into_bytes(),
                 noise(index as u32, len),
                 None,
                 None,
             )
             .unwrap();
     }
-    let volumes = parse(builder.build_volumes(None).unwrap());
+    let bytes = builder.build_volumes(None).unwrap();
+    // The same set again with the refused member named as the chosen one.
+    let mut duplicated = bytes.clone();
+    for volume in &mut duplicated {
+        rename_rar5_member(volume, b"m2", b"m1");
+    }
+    let names = |volumes: &[Archive]| -> Vec<Vec<u8>> {
+        rars::volume_members(volumes)
+            .unwrap()
+            .into_iter()
+            .map(|member| member.meta.name)
+            .collect()
+    };
     let chosen = HashSet::from([1]);
     let selection = VolumeSelection {
         members: &chosen,
         last_volume: None,
     };
-    // The second `dup` is refused before it opens, after the first verified.
-    let read = ArchiveReadOptions::new().with_max_member_output_bytes(9_000);
-    let walked = try_walk(VolumeSet::Opened(&volumes), read, Some(&selection)).unwrap();
-    assert_eq!(
-        walked,
-        Members::from([(1, (b"dup".to_vec(), noise(1, 9_000)))])
-    );
+    for (set, second) in [(bytes, b"m2"), (duplicated, b"m1")] {
+        let volumes = parse(set);
+        assert_eq!(names(&volumes)[2], second);
+        // `m2` is refused before it opens, after `m1` verified.
+        let read = ArchiveReadOptions::new().with_max_member_output_bytes(9_000);
+        let walked = try_walk(VolumeSet::Opened(&volumes), read, Some(&selection)).unwrap();
+        assert_eq!(
+            walked,
+            Members::from([(1, (b"m1".to_vec(), noise(1, 9_000)))])
+        );
+    }
 }
 
 #[test]
