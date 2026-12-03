@@ -46,7 +46,8 @@ await check("CommonJS and ESM expose the same async API", async () => {
   assert.throws(() => new RarWriter({ version: "RAR50" }), /unknown RAR version/);
   for (const settings of [
     { level: -1 }, { level: 6 }, { recoveryPercent: 0 }, { recoveryPercent: 101 },
-    { version: "rar29", recoveryPercent: 5 }, { encryptHeaders: true },
+    { version: "rar15", recoveryPercent: 5 },
+    { version: "rar40", recoveryPercent: 5, volumeSize: 65536 }, { encryptHeaders: true },
     { version: "rar20", password: "pw", encryptHeaders: true }, { volumeSize: 0 },
     { comment: "note", volumeSize: 4096 },
   ]) {

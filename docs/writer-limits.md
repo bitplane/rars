@@ -35,9 +35,9 @@ Pinned by `writer_limits_table_matches_what_each_format_supports`.
 | `rar14` | volumes | yes | no | no | no | no | yes |
 | `rar15` | single | yes | yes | no | no | yes | yes |
 | `rar15` | volumes | yes | yes | no | no | no | no |
-| `rar20` | single | yes | yes | no | no | yes | yes |
+| `rar20` | single | yes | yes | no | yes | yes | yes |
 | `rar20` | volumes | yes | yes | no | no | no | no |
-| `rar40` | single | yes | yes | yes | no | yes | yes |
+| `rar40` | single | yes | yes | yes | yes | yes | yes |
 | `rar40` | volumes | yes | yes | yes | no | no | no |
 | `rar50`, `rar70` | either | yes | yes | yes | yes | yes | yes |
 
@@ -61,6 +61,7 @@ What each writer holds, what bounds it, and the tests that pin it:
 | `rar50`, `rar70` compressed | blocks in flight | `--memory-limit`, dictionary × jobs; disk only if a spool quota is set | `default_builder_and_explicit_dictionaries_fit_fixed_managed_ceilings`, `two_codec_workers_hold_admitted_capacity_concurrently`, `the_workspace_charge_covers_what_a_member_measured`, `spool_quota_does_not_change_successful_archive_bytes` |
 | `rar50`, `rar70` solid | the dictionary carried between members | dictionary | `solid_multirun_history_fits_fixed_ceiling_and_extracts` |
 | `rar50`, `rar70` recovery | the parity, or 64 MiB stripes of it under pressure | `--memory-limit` | `recovery_memory_mode_switches_to_striping_under_pressure`, `striped_recovery_matches_resident_recovery_byte_for_byte` |
+| `rar20`, `rar40` recovery | the parity and two bytes a sector; to a pipe, the archive is spooled first so it can be read back | the percentage, plus disk | `a_legacy_recovery_record_is_the_same_at_any_thread_count` |
 | `rar50`, `rar70` encrypted | a cipher block; volume sets spool the ciphertext | constant, plus disk | `encrypted_streaming_writer_round_trips_across_input_blocks`, `encrypted_volume_preparation_uses_the_shared_spool_quota` |
 
 Some library calls hold the whole archive by design, because they return it:

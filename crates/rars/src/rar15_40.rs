@@ -1376,6 +1376,7 @@ impl Archive {
         let floor = if has_encrypted_headers
             || comment.is_some()
             || self.files().any(FileHeader::has_ext_time)
+            || self.recovery_newsub().is_some()
         {
             29
         } else {
@@ -1395,6 +1396,37 @@ impl Archive {
         }
     }
 
+    #[cfg(feature = "write")]
+    fn recovery_newsub(&self) -> Option<&NewSubHeader> {
+        self.new_subs()
+            .find(|sub| sub.kind == NewSubKind::RecoveryRecord)
+    }
+
+    /// The percentage a rewrite gives its fresh recovery record: the smallest
+    /// that sizes this archive's record as RAR would, as the record keeps its
+    /// sector counts but not the percentage. `None` without exactly one
+    /// record, or with one whose sizes do not add up.
+    #[cfg(feature = "write")]
+    pub(crate) fn rewrite_recovery_percent(&self) -> Option<u64> {
+        let mut protects = self.protect_records();
+        let (protected, parity) = match (self.recovery_newsub(), protects.next()) {
+            (Some(record), None) => {
+                let protected = record.file.block.offset as u64;
+                let tags = protected.div_ceil(512).checked_mul(2)?;
+                let parity = record.file.unp_size.checked_sub(tags)?;
+                if parity % 512 != 0 {
+                    return None;
+                }
+                (protected, parity / 512)
+            }
+            (None, Some(protect)) if protects.next().is_none() => {
+                (protect.block.offset as u64, u64::from(protect.rec_sectors))
+            }
+            _ => return None,
+        };
+        (parity != 0).then(|| write::recovery_percent_for(protected, parity))
+    }
+
     /// Native metadata checks for the supported RAR 1.5–4.x rewrite subsets.
     #[cfg(feature = "write")]
     pub(crate) fn rewrite_preservation_issues(&self) -> Vec<String> {
@@ -1402,9 +1434,15 @@ impl Archive {
         if self.main.is_volume() {
             issues.push("legacy volume layout".into());
         }
-        if self.main.has_recovery_record() {
+        // A rewrite builds a fresh record, in the form its format takes; the
+        // RAR 1.5 format has none.
+        let kept_recovery = self.main.has_recovery_record()
+            && self.preservation_version() != ArchiveVersion::Rar15
+            && self.rewrite_recovery_percent().is_some();
+        if self.main.has_recovery_record() && !kept_recovery {
             issues.push("legacy recovery records".into());
         }
+        let protect_flag = if kept_recovery { MHD_PROTECT } else { 0 };
         let nested_comment_size = match self.blocks.first() {
             Some(Block::Comment(comment))
                 if self.main.has_archive_comment()
@@ -1415,7 +1453,7 @@ impl Archive {
             }
             _ => 0,
         };
-        if self.main.flags & !(MHD_SOLID | MHD_PASSWORD | MHD_COMMENT) != 0
+        if self.main.flags & !(MHD_SOLID | MHD_PASSWORD | MHD_COMMENT | protect_flag) != 0
             || usize::from(self.main.head_size) != MAIN_HEADER_SIZE + nested_comment_size
             || self.main.reserved1 != 0
             || self.main.reserved2 != 0
@@ -1525,8 +1563,20 @@ impl Archive {
         let mut archive_comments = 0;
         let mut seen_file = false;
         let mut producer_seen = false;
+        let mut recovery_seen = false;
         for block in &self.blocks {
             match block {
+                // Only the record's size is kept, so its form does not matter.
+                Block::NewSub(sub) if sub.kind == NewSubKind::RecoveryRecord => {
+                    if !kept_recovery || std::mem::replace(&mut recovery_seen, true) {
+                        issues.push("legacy recovery or other service records".into());
+                    }
+                }
+                Block::Protect(_) => {
+                    if !kept_recovery || std::mem::replace(&mut recovery_seen, true) {
+                        issues.push("legacy recovery or other service records".into());
+                    }
+                }
                 Block::File(_) => seen_file = true,
                 Block::End(_) => {}
                 Block::Comment(comment) => {
@@ -1595,6 +1645,10 @@ impl Archive {
             }
             // Legacy archives may terminate immediately after the last file.
             Some(Block::File(file)) => Some(file.packed_range.end) == self.source.len().ok(),
+            // RAR 2.x closes with its recovery record and no end block.
+            Some(Block::Protect(protect)) => {
+                kept_recovery && Some(protect.data_range.end) == self.source.len().ok()
+            }
             _ => false,
         };
         if !complete_end {
@@ -2385,13 +2439,11 @@ fn repair_protect_head(
             "RAR 2.x recovery data size is invalid",
         ));
     }
-    // RAR 2.50 records may declare a final sector that starts before
-    // PROTECT_HEAD but overlaps the recovery block. Only complete sectors
-    // before the recovery block are safely repairable.
-    let repairable_blocks = declared_blocks.min(protect.block.offset / 512);
+    // RAR 2.50 and 2.90 count a last short sector, which runs into the
+    // PROTECT_HEAD block, zero-padded at the block, as the RAR 3 record does.
     SectorParity {
         start: protected_start,
-        len: repairable_blocks * 512,
+        len: protected_len.min(protect.block.offset),
         tags: &recovery_data[..tag_len],
         parity: &recovery_data[tag_len..],
         slots: usize::from(protect.rec_sectors),
@@ -5815,6 +5867,7 @@ mod tests {
                 dictionary_size: None,
                 method: Rar29Method::Auto,
                 archive_comment_metadata: None,
+                recovery_percent: None,
             },
         )
         .unwrap();

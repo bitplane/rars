@@ -188,7 +188,7 @@ _arguments "${_arguments_options[@]}" : \
 '--comment=[Archive-level comment]:TEXT:_default' \
 '--archive-name=[Archive name to embed in archive metadata service (RAR 5+)]:NAME:_default' \
 '--file-comment=[Per-file comment (not RAR 3.x/4.x)]:TEXT:_default' \
-'--recovery-percent=[Add a recovery record at the given percentage (1..100; RAR 5+)]:PERCENT:_default' \
+'--recovery-percent=[Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0-4.x volumes)]:PERCENT:_default' \
 '--volume-size=[Split archive into volumes of this size]:SIZE:_default' \
 '--delta-filter=[Delta filter with the given channel count (RAR 2.9+)]:CHANNELS:_default' \
 '--rgb-filter=[RGB image filter with the given pixel width (RAR 2.9/3.x/4.x only)]:WIDTH:_default' \
@@ -235,7 +235,7 @@ _arguments "${_arguments_options[@]}" : \
 '--comment=[Archive-level comment]:TEXT:_default' \
 '--archive-name=[Archive name to embed in archive metadata service (RAR 5+)]:NAME:_default' \
 '--file-comment=[Per-file comment (not RAR 3.x/4.x)]:TEXT:_default' \
-'--recovery-percent=[Add a recovery record at the given percentage (1..100; RAR 5+)]:PERCENT:_default' \
+'--recovery-percent=[Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0-4.x volumes)]:PERCENT:_default' \
 '--volume-size=[Split archive into volumes of this size]:SIZE:_default' \
 '--delta-filter=[Delta filter with the given channel count (RAR 2.9+)]:CHANNELS:_default' \
 '--rgb-filter=[RGB image filter with the given pixel width (RAR 2.9/3.x/4.x only)]:WIDTH:_default' \

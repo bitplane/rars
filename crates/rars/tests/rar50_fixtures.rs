@@ -2754,7 +2754,7 @@ fn a_recovery_record_is_asked_for_by_percentage_alone() {
 
     // And a format with no recovery record at all says which one to use.
     assert!(!rars::supports(
-        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar15,
         rars::WriterOption::RecoveryRecord,
         rars::PlanShape::new(),
     ));

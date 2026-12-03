@@ -345,6 +345,15 @@ impl<W: std::io::Write + ?Sized> std::io::Write for EmissionWriter<'_, W> {
         self.output.flush()
     }
 }
+/// Reading back what was written, as a recovery record does, is not emission.
+impl<W: std::io::Read + ?Sized> std::io::Read for EmissionWriter<'_, W> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        check_cancelled(self.progress).map_err(std::io::Error::other)?;
+        let read = self.output.read(buffer)?;
+        self.position += read as u64;
+        Ok(read)
+    }
+}
 impl<W: std::io::Write + std::io::Seek + ?Sized> std::io::Seek for EmissionWriter<'_, W> {
     fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
         check_cancelled(self.progress).map_err(std::io::Error::other)?;

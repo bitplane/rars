@@ -8,7 +8,7 @@ pub enum WriteOperation {
     Staging,
     /// Compressing or otherwise preparing member payloads.
     Compression,
-    /// Building a RAR 5 recovery record.
+    /// Building a recovery record.
     Recovery,
     /// Writing finished archive bytes to the output.
     Emission,
