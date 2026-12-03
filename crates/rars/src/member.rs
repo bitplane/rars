@@ -89,6 +89,26 @@ impl<'a> ArchiveMemberRef<'a> {
         }
     }
 
+    /// Where this member's header starts in the archive file. RAR 1.3
+    /// headers aren't located, so None there.
+    pub fn header_offset(self) -> Option<u64> {
+        match self {
+            Self::Rar13(_) => None,
+            Self::Rar15To40(file) => Some(file.block.offset as u64),
+            Self::Rar50Plus(file) => Some(file.block.offset as u64),
+        }
+    }
+
+    /// Where this member's packed data lies in the archive file.
+    pub fn packed_range(self) -> std::ops::Range<u64> {
+        let range = match self {
+            Self::Rar13(entry) => &entry.packed_range,
+            Self::Rar15To40(file) => &file.packed_range,
+            Self::Rar50Plus(file) => &file.block.data_range,
+        };
+        range.start as u64..range.end as u64
+    }
+
     /// Copies this member's common and format-specific metadata.
     pub fn to_owned(&self) -> ArchiveMember {
         match *self {

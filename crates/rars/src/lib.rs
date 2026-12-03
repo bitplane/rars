@@ -1081,6 +1081,74 @@ impl Archive {
         }
     }
 
+    /// The signature the archive starts with, after any SFX stub.
+    pub fn signature(&self) -> ArchiveSignature {
+        let (family, length) = match self {
+            Self::Rar13(_) => (ArchiveFamily::Rar13, detect::RAR13_SIGNATURE.len()),
+            Self::Rar15To40(_) => (ArchiveFamily::Rar15To40, detect::RAR15_SIGNATURE.len()),
+            Self::Rar50Plus(_) => (ArchiveFamily::Rar50Plus, detect::RAR50_SIGNATURE.len()),
+        };
+        ArchiveSignature {
+            family,
+            offset: self.sfx_offset(),
+            length,
+        }
+    }
+
+    /// Whether the main header marks the archive solid. [`Self::is_solid`]
+    /// also counts the members' own solid flags.
+    pub fn has_solid_flag(&self) -> bool {
+        match self {
+            Self::Rar13(archive) => archive.main.is_solid(),
+            Self::Rar15To40(archive) => archive.main.is_solid(),
+            Self::Rar50Plus(archive) => archive.main.is_solid(),
+        }
+    }
+
+    /// Whether the main header marks the archive locked against changes.
+    pub fn is_locked(&self) -> bool {
+        match self {
+            Self::Rar13(archive) => archive.main.is_locked(),
+            Self::Rar15To40(archive) => archive.main.is_locked(),
+            Self::Rar50Plus(archive) => archive.main.is_locked(),
+        }
+    }
+
+    /// Whether the main header says the archive has a recovery record.
+    /// RAR 1.3 archives have none.
+    pub fn has_recovery_record(&self) -> bool {
+        match self {
+            Self::Rar13(_) => false,
+            Self::Rar15To40(archive) => archive.main.has_recovery_record(),
+            Self::Rar50Plus(archive) => archive.main.has_recovery_record(),
+        }
+    }
+
+    /// Whether the archive encrypts its headers, not just member data.
+    pub fn has_encrypted_headers(&self) -> bool {
+        match self {
+            Self::Rar13(_) => false,
+            Self::Rar15To40(archive) => archive.main.has_encrypted_headers(),
+            Self::Rar50Plus(archive) => archive.main.encrypted_headers,
+        }
+    }
+
+    /// Where the end-of-archive block starts in the file, if there is one.
+    /// RAR 1.3 archives have none.
+    pub fn end_block_offset(&self) -> Option<u64> {
+        match self {
+            Self::Rar13(_) => None,
+            Self::Rar15To40(archive) => archive.blocks.iter().find_map(|block| match block {
+                rar15_40::Block::End(end) => Some(end.block.offset as u64),
+                _ => None,
+            }),
+            Self::Rar50Plus(archive) => archive.blocks.iter().find_map(|block| match block {
+                rar50::Block::End(end) => Some(end.block.offset as u64),
+                _ => None,
+            }),
+        }
+    }
+
     /// Iterates over file-like members using a common cross-version metadata view.
     pub fn members(&self) -> ArchiveMembers<'_> {
         ArchiveMembers {
@@ -6827,6 +6895,58 @@ mod tests {
             assert_eq!(member.crc32(), expected);
             assert_eq!(member.to_owned().crc32(), expected);
         }
+    }
+
+    #[test]
+    fn archive_flags_and_offsets_read_alike_in_each_family() {
+        for version in [
+            ArchiveVersion::Rar13,
+            ArchiveVersion::Rar29,
+            ArchiveVersion::Rar50,
+        ] {
+            let mut builder = Builder::new(version).store(true);
+            builder
+                .add_bytes(b"file".to_vec(), vec![7; 4096], None, None)
+                .unwrap();
+            let bytes = builder.to_bytes().unwrap();
+            let archive = ArchiveReader::read(&bytes).unwrap();
+            assert!(!archive.has_solid_flag(), "{version:?}");
+            assert!(!archive.is_locked(), "{version:?}");
+            assert!(!archive.has_encrypted_headers(), "{version:?}");
+            assert!(!archive.has_recovery_record(), "{version:?}");
+            let signature = archive.signature();
+            assert_eq!(signature.family, archive.family());
+            assert_eq!(ArchiveReader::detect(&bytes).unwrap(), signature);
+            let member = archive.member_refs().next().unwrap();
+            assert_eq!(
+                member.packed_range().end - member.packed_range().start,
+                4096
+            );
+            match version {
+                ArchiveVersion::Rar13 => {
+                    assert_eq!(member.header_offset(), None);
+                    assert_eq!(archive.end_block_offset(), None);
+                }
+                _ => {
+                    let header = member.header_offset().unwrap();
+                    assert!(header > (signature.offset + signature.length) as u64);
+                    assert!(header < member.packed_range().start);
+                    assert!(archive.end_block_offset().unwrap() >= member.packed_range().end);
+                }
+            }
+        }
+        let fixture = |name| {
+            ArchiveReader::read_path(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures")
+                    .join(name),
+            )
+            .unwrap()
+        };
+        assert!(fixture("rar13/SOLID.RAR").has_solid_flag());
+        assert!(fixture("rar50/wild/rarfile_solid.rar").has_solid_flag());
+        assert!(fixture("rar50/with_recovery.rar").has_recovery_record());
+        assert!(fixture("rar15_40/rar250_protect_head_rr1.rar").has_recovery_record());
     }
 
     #[test]

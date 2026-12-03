@@ -198,7 +198,7 @@ impl WriteProgress for CliProgress {
                 self.set_message(format!(
                     "{}: {}",
                     operation_label(operation, 1),
-                    display_bytes(name)
+                    crate::display_bytes_lossy(name)
                 ));
             }
             // Advanced is the authoritative byte count; entry completion is
@@ -301,18 +301,6 @@ fn operation_label(operation: WriteOperation, pass: usize) -> String {
         WriteOperation::Recovery => "Building recovery record".to_string(),
         _ => "Preparing archive".to_string(),
     }
-}
-
-fn display_bytes(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for ch in String::from_utf8_lossy(bytes).chars() {
-        if ch.is_control() {
-            out.extend(ch.escape_default());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

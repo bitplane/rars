@@ -86,6 +86,7 @@ const UNIX_OWNER_SUBTYPE: [u8; 2] = [0x01, 0x01];
 const LONG_BLOCK: u16 = 0x8000;
 const MHD_VOLUME: u16 = 0x0001;
 const MHD_COMMENT: u16 = 0x0002;
+const MHD_LOCK: u16 = 0x0004;
 const MHD_SOLID: u16 = 0x0008;
 const MHD_NEWNUMBERING: u16 = 0x0010;
 const MHD_PROTECT: u16 = 0x0040;
@@ -170,6 +171,10 @@ impl MainHeader {
 
     pub fn is_solid(&self) -> bool {
         self.flags & MHD_SOLID != 0
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.flags & MHD_LOCK != 0
     }
 
     pub fn uses_new_numbering(&self) -> bool {
