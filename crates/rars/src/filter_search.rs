@@ -3776,7 +3776,7 @@ mod tests {
 
     /// The screens parse at less than the caller's effort. On the period
     /// above that parse never reaches the copy a period back, so delta wins
-    /// its sample; at level 3's own settings the copy is found and delta
+    /// its sample; at a 32-candidate parse the copy is found and delta
     /// loses. The kind that won the screen is measured again at the
     /// caller's settings before it earns a whole-member encode.
     #[test]
@@ -3785,7 +3785,7 @@ mod tests {
         let cheap = TestSearch {
             cheap_screens: true,
         };
-        let level_three = EncodeOptions::new(32)
+        let deeper = EncodeOptions::new(32)
             .with_optimal_parse(true)
             .with_nice_match_length(64)
             .with_parse_passes(2)
@@ -3794,14 +3794,14 @@ mod tests {
         let delta = [FilterSpec::whole(FilterKind::Delta { channels: 1 })];
         let filtered = cheap.filtered_bytes(sample, &delta).unwrap();
         let price = |bytes: &[u8], options| cheap.encode_plain(bytes, options, None).unwrap().len();
-        let screen = cheap.screen_options(level_three);
+        let screen = cheap.screen_options(deeper);
         assert!(screen_wins(price(&filtered, screen), price(sample, screen)));
         assert!(!screen_wins(
-            price(&filtered, level_three),
-            price(sample, level_three)
+            price(&filtered, deeper),
+            price(sample, deeper)
         ));
 
-        let screened = screen_kinds(&cheap, &data, level_three).unwrap();
+        let screened = screen_kinds(&cheap, &data, deeper).unwrap();
         assert!(
             screened.kinds.is_empty(),
             "{:?}",
@@ -3811,12 +3811,12 @@ mod tests {
                 .map(|kind| kind.kind)
                 .collect::<Vec<_>>()
         );
-        let (specs, _) = choose_filter(&cheap, &data, level_three, None).unwrap();
+        let (specs, _) = choose_filter(&cheap, &data, deeper, None).unwrap();
         assert_eq!(specs, vec![]);
 
         // A kind that wins at both keeps its place.
         let screened =
-            screen_kinds(&cheap, &stereo_samples(4 * SCREEN_SAMPLE_LEN), level_three).unwrap();
+            screen_kinds(&cheap, &stereo_samples(4 * SCREEN_SAMPLE_LEN), deeper).unwrap();
         assert!(!screened.kinds.is_empty());
     }
 

@@ -79,20 +79,6 @@ impl From<FilterKind> for FilterSpec {
     }
 }
 
-/// What the RAR 5 compression levels trade for speed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum CompressionTuning {
-    /// rars's own ladder: from level 3 up it packs smaller than rar at the
-    /// same level, for several times the time.
-    #[default]
-    Rars,
-    /// Levels that follow rar's own: each one packs about as small as rar
-    /// at that level, in time closer to rar's. Levels 0 to 2 are the same in
-    /// both tunings.
-    RarLike,
-}
-
 /// How a writer decides which filter, if any, to apply to a member.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]

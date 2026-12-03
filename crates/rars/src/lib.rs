@@ -173,8 +173,7 @@ pub use extraction_links::{extract_volumes_with_links, ExtractedLink};
 pub use features::{Feature, FeatureSet};
 pub use filename::{entry_relative_path, validate_entry_name};
 pub use filter::{
-    formats_supporting_filter, CompressionTuning, FilterKind, FilterPolicy, FilterSpec,
-    UnsupportedFilterKind,
+    formats_supporting_filter, FilterKind, FilterPolicy, FilterSpec, UnsupportedFilterKind,
 };
 pub use output_staging::OverwritePolicy;
 #[cfg(any(feature = "write", feature = "recovery"))]
