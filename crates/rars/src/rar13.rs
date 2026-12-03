@@ -102,6 +102,7 @@ pub struct Archive {
     pub entries: Vec<Entry>,
     pub(super) source: ArchiveSource,
     truncation: Option<Truncation>,
+    damage: Vec<crate::HeaderDamage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -588,6 +589,7 @@ impl Archive {
             entries: self.entries.get(index).cloned().into_iter().collect(),
             source: self.source.clone(),
             truncation: self.truncation.clone(),
+            damage: self.damage.clone(),
         }
     }
 
@@ -723,9 +725,29 @@ impl Archive {
             return Err(Error::TooShort);
         }
         let main_prefix = read_exact_at(&mut file, sfx_offset, MAIN_HEAD_SIZE as usize)?;
-        admit_header(&main_prefix, remaining, true, &mut budget, 0)?;
-        let main_bytes = read_header(&mut file, sfx_offset, &main_prefix, 4, remaining)?;
-        let main = MainHeader::parse(&main_bytes)?;
+        // Salvaging, a main header that says it is under 7 bytes is read
+        // past as unrar reads past it: from 7 bytes in, taking nothing from
+        // it. The file headers after it must still parse.
+        let main = if options.salvage
+            && main_prefix.starts_with(RAR13_SIGNATURE)
+            && read_u16(&main_prefix, 4)? < MAIN_HEAD_SIZE
+        {
+            budget.control.report_damage(
+                sfx_offset,
+                crate::HeaderDamageKind::Unreadable {
+                    reason: "RAR 1.3 main header is shorter than 7 bytes",
+                },
+            );
+            MainHeader {
+                flags: 0,
+                head_size: MAIN_HEAD_SIZE,
+                extra: Vec::new(),
+            }
+        } else {
+            admit_header(&main_prefix, remaining, true, &mut budget, 0)?;
+            let main_bytes = read_header(&mut file, sfx_offset, &main_prefix, 4, remaining)?;
+            MainHeader::parse(&main_bytes)?
+        };
         let mut pos = main.head_size as usize;
         let mut entries = Vec::new();
         let mut truncation = None;
@@ -788,7 +810,14 @@ impl Archive {
             entries,
             source,
             truncation,
+            damage: budget.control.take_damage(),
         })
+    }
+
+    /// The header damage a salvaging parse read past: a main header shorter
+    /// than 7 bytes.
+    pub fn header_damage(&self) -> &[crate::HeaderDamage] {
+        &self.damage
     }
 
     /// Where the file is cut short through a member, when it was parsed with

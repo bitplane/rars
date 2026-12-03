@@ -1245,6 +1245,9 @@ fn list_volumes(
 /// so the comment can't drive a terminal.
 fn comment_text(path: &Path, archive: &Archive, password: Option<&[u8]>) -> Option<String> {
     let comment = match archive.family() {
+        // unrar takes nothing, the comment included, from a RAR 1.3 main
+        // header it calls corrupt.
+        rars::ArchiveFamily::Rar13 if !archive.header_damage().is_empty() => return None,
         rars::ArchiveFamily::Rar13 => {
             let (bytes, _) = read_window(path, archive.sfx_offset() as u64, RAR13_REACH)?;
             rar13_comment(&bytes)?
@@ -1413,10 +1416,7 @@ fn list(
     for member in &members {
         let meta = member.to_owned().meta;
         let marker = if meta.is_encrypted { '*' } else { ' ' };
-        let (date, time) = match meta
-            .stored_modification_time()
-            .and_then(|time| time.local_calendar_fields())
-        {
+        let (date, time) = match calendar_time(*member, &meta) {
             Some((year, month, day, hour, minute, _)) => (
                 format!("{year:04}-{month:02}-{day:02}"),
                 format!("{hour:02}:{minute:02}"),
@@ -1426,8 +1426,14 @@ fn list(
         let name = display_name(&meta.name);
         let attributes = attributes(&meta);
         if style == ListStyle::Verbose {
-            let checksum = match (meta.is_directory, member_crc(*member)) {
-                (false, Some((crc, _))) => format!("{crc:08X}"),
+            let checksum = match (meta.is_directory, member_crc(*member), member) {
+                (false, Some((crc, _)), _) => format!("{crc:08X}"),
+                // A RAR 1.5-4 directory shows the CRC its header stores.
+                (true, Some((crc, _)), rars::ArchiveMemberRef::Rar15To40(_)) => {
+                    format!("{crc:08X}")
+                }
+                // RAR 1.3's checksum isn't a CRC32.
+                (false, None, rars::ArchiveMemberRef::Rar13(_)) => "????????".to_string(),
                 _ => String::new(),
             };
             out.print(format_args!(
@@ -1457,6 +1463,26 @@ fn list(
         out.print(format_args!("{:>22}{:>21}\n", totals.size, totals.count));
     }
     totals
+}
+
+/// When a member was last changed, as local calendar fields. unrar reads a
+/// DOS time of 0, which services and cut headers have, as day 0 of month 0
+/// of 1980.
+fn calendar_time(
+    member: rars::ArchiveMemberRef<'_>,
+    meta: &rars::ArchiveMemberMeta,
+) -> Option<(u16, u8, u8, u8, u8, u8)> {
+    match member {
+        rars::ArchiveMemberRef::Rar15To40(file) if file.file_time == 0 => {
+            Some((1979, 11, 30, 0, 0, 0))
+        }
+        rars::ArchiveMemberRef::Rar13(entry) if entry.header.file_time == 0 => {
+            Some((1979, 11, 30, 0, 0, 0))
+        }
+        _ => meta
+            .stored_modification_time()
+            .and_then(|time| time.local_calendar_fields()),
+    }
 }
 
 const PLAIN_RULE: &str = "----------- ----------  ---------- -----  ----";
@@ -1590,16 +1616,7 @@ fn technical_entry(out: Out, member: rars::ArchiveMemberRef<'_>, service: bool) 
             field("RR%", &format!("{}%", record.percent));
         }
     }
-    let calendar = match member {
-        // unrar reads a DOS time of 0, which services have, as day 0 of
-        // month 0 of 1980.
-        rars::ArchiveMemberRef::Rar15To40(file) if file.file_time == 0 => {
-            Some((1979, 11, 30, 0, 0, 0))
-        }
-        _ => meta
-            .stored_modification_time()
-            .and_then(|time| time.local_calendar_fields()),
-    };
+    let calendar = calendar_time(member, &meta);
     if let Some((year, month, day, hour, minute, second)) = calendar {
         let nanoseconds = meta
             .modification_time()
@@ -1680,6 +1697,16 @@ fn compression(member: rars::ArchiveMemberRef<'_>, directory: bool) -> Option<St
                 (64 * 1024) << bits,
             )
         }
+        // unrar names RAR 1.3's format this way, its version 13 when the
+        // header says 2 and 10 otherwise, and gives its method as stored.
+        rars::ArchiveMemberRef::Rar13(entry) => (
+            format!(
+                "RAR 5.0(v{})",
+                if entry.header.unp_ver == 2 { 13 } else { 10 }
+            ),
+            entry.header.method,
+            64 * 1024,
+        ),
         _ => return None,
     };
     if directory {
@@ -2652,16 +2679,19 @@ fn report_header_damage(out: Out, archive: &Archive) -> usize {
         }
         let Some(name) = header_member(archive, damage.offset) else {
             let main = damage.offset == main_header_offset(archive);
-            // unrar names a damaged RAR 1.5-4 main header without the line
-            // it gives every other damaged header, and counts an error for
-            // each line.
-            if !main || archive.family() != rars::ArchiveFamily::Rar15To40 {
+            // unrar names a damaged main header before RAR 5 without the
+            // line it gives every other damaged header, and counts an error
+            // for each line, except for RAR 1.3's, which has no checksum to
+            // fail.
+            if !main || archive.family() == rars::ArchiveFamily::Rar50Plus {
                 out.error(CORRUPT_HEADER);
                 errors += 1;
             }
             if main {
                 out.error(MAIN_CORRUPT);
-                errors += 1;
+                if archive.family() != rars::ArchiveFamily::Rar13 {
+                    errors += 1;
+                }
             }
             continue;
         };
@@ -3119,7 +3149,11 @@ fn report_rar13_main(
 /// Where the main archive header starts: straight after the signature.
 fn main_header_offset(archive: &Archive) -> u64 {
     let signature = archive.signature();
-    (signature.offset + signature.length) as u64
+    match signature.family {
+        // RAR 1.3's signature starts its main header.
+        rars::ArchiveFamily::Rar13 => signature.offset as u64,
+        _ => (signature.offset + signature.length) as u64,
+    }
 }
 
 /// The name of the file whose header is at `offset`.

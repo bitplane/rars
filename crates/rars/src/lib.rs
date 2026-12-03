@@ -989,7 +989,7 @@ impl Archive {
     /// which fails on such damage instead.
     pub fn header_damage(&self) -> &[HeaderDamage] {
         match self {
-            Self::Rar13(_) => &[],
+            Self::Rar13(archive) => archive.header_damage(),
             Self::Rar15To40(archive) => archive.header_damage(),
             Self::Rar50Plus(archive) => archive.header_damage(),
         }
