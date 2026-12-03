@@ -303,15 +303,6 @@ fn parse_format(name: &str) -> Result<ArchiveVersion, JsValue> {
     })
 }
 
-fn family_name(family: rars_rs::ArchiveFamily) -> &'static str {
-    match family {
-        rars_rs::ArchiveFamily::Rar13 => "rar13",
-        rars_rs::ArchiveFamily::Rar15To40 => "rar15_40",
-        rars_rs::ArchiveFamily::Rar50Plus => "rar50_plus",
-        _ => "unknown",
-    }
-}
-
 /// What is known about one member without decoding it.
 #[wasm_bindgen]
 #[derive(Clone)]
@@ -1290,7 +1281,7 @@ impl RarFile {
     /// `rar15_40` or `rar50_plus`.
     #[wasm_bindgen(getter)]
     pub fn family(&self) -> String {
-        family_name(self.archives[0].family()).to_string()
+        self.archives[0].family().as_str().to_string()
     }
 }
 
@@ -1741,15 +1732,7 @@ fn info_with_encoding(
 
 fn info_from_member(member: rars_rs::ArchiveMember) -> RarInfo {
     let solid = member.is_solid();
-    // RAR 1.3 checksums are 16 bit and RAR 5 may carry a BLAKE2sp hash instead
-    // of a CRC, so the one field JavaScript sees is the CRC-32 where the format
-    // has one and null everywhere else.
-    let crc = match member.detail {
-        rars_rs::ArchiveMemberDetail::Rar13 { .. } => None,
-        rars_rs::ArchiveMemberDetail::Rar15To40 { crc32, .. } => Some(crc32),
-        rars_rs::ArchiveMemberDetail::Rar50Plus { crc32, .. } => crc32,
-        _ => None,
-    };
+    let crc = member.crc32();
     // A malformed extended time record still leaves the main header's time.
     let times = member.times().unwrap_or_else(|_| rars_rs::FileTimes {
         modified: member.meta.modification_time(),

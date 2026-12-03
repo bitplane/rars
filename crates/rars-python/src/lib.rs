@@ -4896,11 +4896,7 @@ fn info_from_member(member: rars_rs::ArchiveMember) -> RarInfo {
 
 fn info_from_member_named(member: rars_rs::ArchiveMember, filename: String) -> RarInfo {
     let solid = member.is_solid();
-    let crc = match member.detail {
-        rars_rs::ArchiveMemberDetail::Rar15To40 { crc32, .. } => Some(crc32),
-        rars_rs::ArchiveMemberDetail::Rar50Plus { crc32, .. } => crc32,
-        _ => None,
-    };
+    let crc = member.crc32();
     let stored_time = member.meta.stored_modification_time();
     // A malformed extended time record still leaves the main header's time.
     let times = member.times().unwrap_or_else(|_| rars_rs::FileTimes {
@@ -4951,13 +4947,7 @@ fn no_payload(info: &RarInfo) -> PyErr {
 }
 
 fn family_member(py: Python<'_>, family: rars_rs::ArchiveFamily) -> PyResult<Bound<'_, PyAny>> {
-    let value = match family {
-        rars_rs::ArchiveFamily::Rar13 => "rar13",
-        rars_rs::ArchiveFamily::Rar15To40 => "rar15_40",
-        rars_rs::ArchiveFamily::Rar50Plus => "rar50_plus",
-        _ => "unknown",
-    };
-    enum_member(py, &ARCHIVE_FAMILY, "ArchiveFamily", value)
+    enum_member(py, &ARCHIVE_FAMILY, "ArchiveFamily", family.as_str())
 }
 
 /// Exactly an `ArchiveVersion` value, so one version has one spelling.

@@ -6,6 +6,29 @@ pub enum ArchiveFamily {
     Rar50Plus,
 }
 
+impl ArchiveFamily {
+    /// A stable name for bindings and machine-readable output: `rar13`,
+    /// `rar15_40` or `rar50_plus`. [`Display`](std::fmt::Display) gives the
+    /// prose name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rar13 => "rar13",
+            Self::Rar15To40 => "rar15_40",
+            Self::Rar50Plus => "rar50_plus",
+        }
+    }
+}
+
+impl std::fmt::Display for ArchiveFamily {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Rar13 => "RAR 1.3/1.4",
+            Self::Rar15To40 => "RAR 1.5-4",
+            Self::Rar50Plus => "RAR 5",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ArchiveVersion {
@@ -115,6 +138,18 @@ mod tests {
 
         for (version, family) in cases {
             assert_eq!(version.family(), family);
+        }
+    }
+
+    #[test]
+    fn names_archive_families() {
+        for (family, name, prose) in [
+            (ArchiveFamily::Rar13, "rar13", "RAR 1.3/1.4"),
+            (ArchiveFamily::Rar15To40, "rar15_40", "RAR 1.5-4"),
+            (ArchiveFamily::Rar50Plus, "rar50_plus", "RAR 5"),
+        ] {
+            assert_eq!(family.as_str(), name);
+            assert_eq!(family.to_string(), prose);
         }
     }
 

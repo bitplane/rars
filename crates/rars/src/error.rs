@@ -371,7 +371,7 @@ impl std::fmt::Display for Error {
                 "compression needs at least {required} bytes of working memory for a {dictionary_size}-byte dictionary, above the configured limit of {limit} bytes"
             ),
             Self::UnsupportedFamilyFeature { family, feature } => {
-                write!(f, "feature {feature} is not supported by {family:?}")
+                write!(f, "feature {feature} is not supported by {family}")
             }
             Self::UnsupportedCompression {
                 family,
@@ -1291,7 +1291,7 @@ mod tests {
                 feature: "recovery repair for RAR 1.3/1.4 archives",
             }
             .to_string(),
-            "feature recovery repair for RAR 1.3/1.4 archives is not supported by Rar13",
+            "feature recovery repair for RAR 1.3/1.4 archives is not supported by RAR 1.3/1.4",
         );
     }
 
