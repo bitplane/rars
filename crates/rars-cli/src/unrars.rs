@@ -723,7 +723,9 @@ fn run(invocation: &Invocation) -> i32 {
         } else {
             tally.refused
         };
-    if errors > 0 {
+    // `p` keeps stdout for the members' data, and unrar doesn't count
+    // errors there.
+    if errors > 0 && invocation.command != Command::Print {
         out.info(&format!("Total errors: {errors}"));
     }
     let no_files = |out: Out| {
@@ -2642,18 +2644,25 @@ fn encrypted_checksum_line(member: &str) -> String {
 /// errors unrar would count for them.
 fn report_header_damage(out: Out, archive: &Archive) -> usize {
     let mut errors = 0;
+    let mut last = None;
     for damage in archive.header_damage() {
+        // A header can fail more than one way: unrar names it once.
+        if last.replace(damage.offset) == Some(damage.offset) {
+            continue;
+        }
         let Some(name) = header_member(archive, damage.offset) else {
             let main = damage.offset == main_header_offset(archive);
             // unrar names a damaged RAR 1.5-4 main header without the line
-            // it gives every other damaged header.
+            // it gives every other damaged header, and counts an error for
+            // each line.
             if !main || archive.family() != rars::ArchiveFamily::Rar15To40 {
                 out.error(CORRUPT_HEADER);
+                errors += 1;
             }
             if main {
                 out.error(MAIN_CORRUPT);
+                errors += 1;
             }
-            errors += 1;
             continue;
         };
         if archive.family() == rars::ArchiveFamily::Rar50Plus {

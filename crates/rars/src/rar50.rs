@@ -2675,6 +2675,15 @@ where
         {
             Err("it is not a main header")
         }
+        // A main header that fails its checksum and then doesn't parse, as
+        // when a flipped flag claims an area it hasn't got, is lost too.
+        Ok(first)
+            if first.damaged
+                && first.block.header_type == HEAD_MAIN
+                && parse_main_header_bytes(&first).is_err() =>
+        {
+            Err("its checksum fails and its fields do not parse")
+        }
         first => Ok(first.map_err(|error| at_offset(error, pos))?),
     };
     let (mut main, header_keys, main_end) = match first {
