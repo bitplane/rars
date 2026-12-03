@@ -167,17 +167,20 @@ pub(super) fn should_store_compressed_payload(
 /// How hard each level looks for a match, and where the default sits.
 ///
 /// Each rung packs smaller than the one below. Level 1 is the greedy parse over
-/// four chain candidates, the quick rung. Level 3 is the default because it is
-/// the knee. Level 5 searches no deeper than level 4: past 128 candidates the
-/// time grows faster than the output shrinks. Its 16 MiB window and longer
-/// parse ([`parse_effort_for_level`]) are what it buys.
+/// four chain candidates, the quick rung. Level 3, the default, runs the
+/// shortest-path parse over eight candidates and judges filters by statistics,
+/// which packs about as small as rar's default. Level 4 searches four times as
+/// deep and trial-encodes its filters. Level 5 is the smallest this writer
+/// packs: past 128 candidates the time grows faster than the output shrinks,
+/// so its 16 MiB window and longer parse ([`parse_effort_for_level`]) are what
+/// it buys.
 fn match_candidates_for_level(level: u8) -> Result<usize> {
     match level {
         0 => Ok(0),
         1 => Ok(4),
         2 => Ok(8),
-        3 => Ok(32),
-        4 => Ok(128),
+        3 => Ok(8),
+        4 => Ok(32),
         5 => Ok(128),
         _ => Err(Error::InvalidArgument(
             "RAR 5 compression level must be in the range 0..5",
@@ -232,9 +235,9 @@ pub(super) fn encode_options_for_level(
         .with_lazy_lookahead(2)
         // Everything above level 2 parses by shortest path. Search depth is
         // worth far less than the parse, so no setting of the other knobs
-        // makes a lazy rung competitive there. What the depth still buys is
-        // the ordering: at 32, 128 and 512 candidates the parse packs steadily
-        // smaller for steadily more time, which is what a level is.
+        // makes a lazy rung competitive there. Depth, nice length, passes and
+        // window together still order the rungs: each packs smaller for more
+        // time, which is what a level is.
         //
         // Level 2 keeps the lazy parse. It is the place to go when the
         // shortest-path parse is too slow for the job and the greedy one packs
@@ -255,8 +258,7 @@ pub(super) fn encode_options_for_level(
 /// three passes; text keeps gaining to about five.
 fn parse_effort_for_level(level: u8) -> (usize, usize) {
     match level {
-        3 => (64, 2),
-        4 => (256, 3),
+        3 | 4 => (64, 2),
         5.. => (512, 5),
         _ => (512, 3),
     }
@@ -312,8 +314,7 @@ pub(super) fn compression_method_for_level(level: Option<u8>) -> Result<u8> {
 fn fitted_dictionary_cap(level: u8) -> u64 {
     let megabytes = match level {
         0..=2 => 1,
-        3 => 4,
-        4 => 8,
+        3 | 4 => 4,
         _ => 16,
     };
     megabytes * 1024 * 1024
@@ -833,11 +834,11 @@ fn choose_owned_filter(
 }
 
 /// Whether the search at these settings judges filters by byte statistics
-/// rather than sample encodes (see [`OwnedSearch::estimates`]): levels 1 and
-/// 2's. There the sample encodes cost about as much as packing the member, and
-/// on the bench classes the statistics pick filters that pack as small.
+/// rather than sample encodes (see [`OwnedSearch::estimates`]): levels 1 to 3.
+/// There the sample encodes cost about as much as packing the member, and on
+/// the bench classes the statistics pick filters that pack as small.
 fn estimated_search(options: EncodeOptions) -> bool {
-    options.max_match_candidates <= match_candidates_for_level(2).expect("level 2 is a level")
+    options.max_match_candidates <= match_candidates_for_level(3).expect("level 3 is a level")
 }
 
 /// The filters for one run of a member too large to search whole, ranged over
@@ -900,7 +901,7 @@ fn piece_filters(
 }
 
 /// The parse a run's filter search measures with: the member's own, but no
-/// more than level 3's.
+/// more than level 4's.
 ///
 /// The search only ranks filters. Its encodes are thrown away, and the run is
 /// coded again later against its history.
@@ -908,13 +909,13 @@ fn run_search_options(options: EncodeOptions) -> EncodeOptions {
     if !options.optimal_parse {
         return options;
     }
-    let (nice, passes) = parse_effort_for_level(3);
+    let (nice, passes) = parse_effort_for_level(4);
     let mut search = options
         .with_nice_match_length(options.nice_match_length.min(nice))
         .with_parse_passes(options.parse_passes.min(passes));
     search.max_match_candidates = options
         .max_match_candidates
-        .min(match_candidates_for_level(3).expect("level 3 is a level"));
+        .min(match_candidates_for_level(4).expect("level 4 is a level"));
     search
 }
 
@@ -1663,14 +1664,14 @@ mod run_search_tests {
     }
 
     #[test]
-    fn run_searches_parse_no_harder_than_level_three() {
+    fn run_searches_parse_no_harder_than_level_four() {
         let dictionary = 4 << 20;
-        let three = encode_options_for_level(Some(3), dictionary).unwrap();
-        for level in 3..=5 {
+        let four = encode_options_for_level(Some(4), dictionary).unwrap();
+        for level in 4..=5 {
             let options = encode_options_for_level(Some(level), dictionary).unwrap();
-            assert_eq!(run_search_options(options), three);
+            assert_eq!(run_search_options(options), four);
         }
-        for level in 1..=2 {
+        for level in 1..=3 {
             let options = encode_options_for_level(Some(level), dictionary).unwrap();
             assert_eq!(run_search_options(options), options);
         }

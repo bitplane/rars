@@ -1919,7 +1919,7 @@ mod tests {
         assert_eq!(capped(1), 1024 * 1024);
         assert_eq!(capped(2), 1024 * 1024);
         assert_eq!(capped(3), 4 * 1024 * 1024);
-        assert_eq!(capped(4), 8 * 1024 * 1024);
+        assert_eq!(capped(4), 4 * 1024 * 1024);
         assert_eq!(capped(5), 16 * 1024 * 1024);
 
         // An absent level is the default level, and picks the same window it
@@ -2072,7 +2072,7 @@ mod tests {
     #[test]
     fn every_level_keeps_its_dictionary_under_the_default_plan() {
         let limit = crate::WriterResources::default().planning_memory_limit();
-        for (level, megabytes) in [(1, 1), (2, 1), (3, 4), (4, 8), (5, 16)] {
+        for (level, megabytes) in [(1, 1), (2, 1), (3, 4), (4, 4), (5, 16)] {
             let options = WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
                 .with_compression_level(level);
             assert_eq!(
@@ -2198,10 +2198,12 @@ mod tests {
             }
         };
 
-        Rar50Writer::new(WriterOptions::new(
-            ArchiveVersion::Rar70,
-            FeatureSet::default(),
-        ))
+        // Level 4 trial-encodes its filters, so the search makes passes of
+        // its own over this one-block member.
+        Rar50Writer::new(
+            WriterOptions::new(ArchiveVersion::Rar70, FeatureSet::default())
+                .with_compression_level(4),
+        )
         .entries([entry].to_vec())
         .filter_policy(FilterPolicy::Auto)
         .progress(&reporter)
