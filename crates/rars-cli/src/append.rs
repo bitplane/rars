@@ -51,13 +51,11 @@ pub(crate) fn open(path: &Path, password: &mut Option<Password>) -> CliResult<(E
         .into());
     }
     let options = ArchiveReadOptions::with_optional_password(password_bytes(password));
-    let (builder, payloads) = archive
-        .rewrite_builder(&[], options, true)
-        .map_err(|error| {
-            classify_rars_error(error, |error| {
-                format!("failed to read archive '{}': {error}", path.display())
-            })
-        })?;
+    let (builder, payloads) = archive.rewrite_builder_copying(options).map_err(|error| {
+        classify_rars_error(error, |error| {
+            format!("failed to read archive '{}': {error}", path.display())
+        })
+    })?;
     let kept = builder.len();
     Ok((
         Existing {
@@ -101,7 +99,7 @@ impl Existing {
     /// the original is not touched until the copy is complete.
     pub(crate) fn write_over(
         self,
-        builder: &mut Builder,
+        mut builder: Builder,
         path: &Path,
         password: Option<&[u8]>,
         staging_directory: &Path,
@@ -120,10 +118,12 @@ impl Existing {
             ArchiveReadOptions::with_optional_password(password),
             &staging,
             None,
-            builder,
+            &mut builder,
             |builder| write(builder, &pending_path),
         );
-        // Closed before the rename: Windows will not replace a file that is open.
+        // Closed before the rename: Windows will not replace a file that is
+        // open, and the builder's copied members read from it too.
+        drop(builder);
         drop(self.archive);
         written.map_err(map_error)?;
         fs::set_permissions(&pending_path, fs::metadata(path)?.permissions())?;

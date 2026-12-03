@@ -288,10 +288,40 @@ pub(super) fn file_specific(
     is_directory: bool,
     resources: &WriterResources,
 ) -> Result<Bytes> {
+    file_specific_with_crc(
+        name,
+        unpacked_size,
+        Some(data_crc32),
+        attributes,
+        mtime,
+        compression_info,
+        host_os,
+        is_directory,
+        resources,
+    )
+}
+
+/// As [`file_specific`], leaving the CRC32 out when there is none, as a
+/// member checked by its BLAKE2sp hash alone has.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn file_specific_with_crc(
+    name: &[u8],
+    unpacked_size: u64,
+    data_crc32: Option<u32>,
+    attributes: u64,
+    mtime: Option<u32>,
+    compression_info: u64,
+    host_os: u64,
+    is_directory: bool,
+    resources: &WriterResources,
+) -> Result<Bytes> {
     if name.is_empty() {
         return Err(Error::InvalidArgument("RAR 5 file name is empty"));
     }
-    let mut file_flags = FHFL_CRC32;
+    let mut file_flags = 0;
+    if data_crc32.is_some() {
+        file_flags |= FHFL_CRC32;
+    }
     if is_directory {
         file_flags |= FHFL_DIRECTORY;
     }
@@ -306,7 +336,9 @@ pub(super) fn file_specific(
     if let Some(mtime) = mtime {
         specific.extend_from_slice(&mtime.to_le_bytes());
     }
-    specific.extend_from_slice(&data_crc32.to_le_bytes());
+    if let Some(data_crc32) = data_crc32 {
+        specific.extend_from_slice(&data_crc32.to_le_bytes());
+    }
     specific.vint(compression_info);
     specific.vint(host_os);
     specific.vint(name.len() as u64);

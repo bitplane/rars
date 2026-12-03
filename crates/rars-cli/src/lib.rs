@@ -1647,7 +1647,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
     if let Some(mut existing) = existing {
         existing.replace_same_named(&mut builder)?;
         existing.write_over(
-            &mut builder,
+            builder,
             &archive_path,
             password_bytes(&password),
             temp_dir

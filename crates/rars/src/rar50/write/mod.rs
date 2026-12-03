@@ -97,6 +97,93 @@ pub struct ArchiveEntry {
     pub password: Option<Vec<u8>>,
     /// Service records attached to this member, such as a file comment.
     pub services: Vec<ServiceEntry>,
+    /// Packed data carried over from another archive as it is. The source
+    /// then gives the packed data's length and is never opened.
+    pub(crate) copied: Option<CopiedPayload>,
+}
+
+/// A member's packed data in another RAR 5 or RAR 7 archive, with the header
+/// fields that describe it. The checksums and encryption record are the
+/// source header's own: MACed checksums stay valid under the same salt.
+#[derive(Debug, Clone)]
+pub(crate) struct CopiedPayload {
+    pub(crate) compression_info: u64,
+    pub(crate) unpacked_size: u64,
+    pub(crate) data_crc32: Option<u32>,
+    pub(crate) hash: Option<[u8; 32]>,
+    pub(crate) encryption: Option<super::FileEncryption>,
+    pub(crate) source: crate::source::ArchiveSource,
+    pub(crate) range: std::ops::Range<usize>,
+}
+
+impl CopiedPayload {
+    pub(crate) fn len(&self) -> u64 {
+        self.range.len() as u64
+    }
+
+    /// `file`'s packed data and the header fields that go with it, when it
+    /// decodes on its own and its header carries nothing a rewritten header
+    /// would lose. An encrypted file needs `password` to pass its check value,
+    /// so a copy never keeps data that the rest of the archive's password
+    /// would not open.
+    pub(crate) fn of_file(
+        archive: &super::Archive,
+        file: &super::FileHeader,
+        password: Option<&[u8]>,
+    ) -> Result<Option<Self>> {
+        let Some(packed_size) = file.block.data_size else {
+            return Ok(None);
+        };
+        if archive.main.is_solid()
+            || archive.main.is_volume()
+            || file.is_solid()
+            || file.is_split_before()
+            || file.is_split_after()
+            || file.is_cut_short()
+            || file.history_lost
+            || file.is_directory()
+            || file.redirection.is_some()
+            || file.service_data.is_some()
+            || file.version.is_some()
+            || file.known_unpacked_size().is_none()
+            || file.block.data_range.len() as u64 != packed_size
+            || file.decoded_compression_info().is_err()
+        {
+            return Ok(None);
+        }
+        let hash = match &file.hash {
+            None => None,
+            Some(hash) => match <[u8; 32]>::try_from(hash.data.as_slice()) {
+                Ok(data) if hash.hash_type == 0 => Some(data),
+                _ => return Ok(None),
+            },
+        };
+        let encryption = match (&file.encryption, file.encrypted) {
+            (None, false) => None,
+            (Some(encryption), true) if encryption.version == 0 && encryption.flags & !3 == 0 => {
+                let Some(password) = password else {
+                    return Ok(None);
+                };
+                let Some(check) = super::PasswordCheckValue::of_file(encryption) else {
+                    return Ok(None);
+                };
+                if !check.matches(password, &archive.key_cache)? {
+                    return Ok(None);
+                }
+                Some(encryption.clone())
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Self {
+            compression_info: file.compression_info,
+            unpacked_size: file.unpacked_size,
+            data_crc32: file.data_crc32,
+            hash,
+            encryption,
+            source: archive.source.clone(),
+            range: file.block.data_range.clone(),
+        }))
+    }
 }
 
 /// A small named record attached to an archive or a member.
@@ -139,6 +226,7 @@ impl ArchiveEntry {
             host_os: 0,
             password: None,
             services: Vec::new(),
+            copied: None,
         }
     }
 
@@ -252,6 +340,11 @@ pub fn write_streaming_volumes_with_progress(
                 WriterOption::ArchiveMetadata,
                 shape,
             )?;
+        }
+        if entries.iter().any(|entry| entry.copied.is_some()) {
+            return Err(Error::InvalidArgument(
+                "copied members are not supported in volume output",
+            ));
         }
         // The volume preparation path does not carry redirection metadata.
         if entries.iter().any(|entry| entry.redirection.is_some()) {
@@ -512,6 +605,13 @@ fn write_planned(
     if let Some(percent) = extras.recovery_percent {
         validate_recovery_percent(percent)?;
     }
+    // A solid member continues the dictionary of the one before it, which a
+    // copied member's packed data never filled.
+    if options.features.solid && entries.iter().any(|entry| entry.copied.is_some()) {
+        return Err(Error::InvalidArgument(
+            "copied members cannot be written into a solid archive",
+        ));
+    }
     let encrypted = entries.iter().any(|entry| entry.password.is_some());
     if options.features.header_encryption && !encrypted && extras.header_password.is_none() {
         return Err(Error::NeedPassword);
@@ -552,6 +652,7 @@ fn dictionary_reach(entries: &[ArchiveEntry], solid: bool) -> u64 {
     crate::write_plan::dictionary_reach(
         entries
             .iter()
+            .filter(|entry| entry.copied.is_none())
             .map(|entry| entry.source.len().unwrap_or(u64::MAX)),
         solid,
     )
@@ -1077,6 +1178,14 @@ fn validate_entry(entry: &ArchiveEntry) -> Result<()> {
         return Err(Error::InvalidArgument(
             "directory entries cannot carry file contents",
         ));
+    }
+    if let Some(copied) = &entry.copied {
+        if entry.is_directory || entry.redirection.is_some() || entry.source.len()? != copied.len()
+        {
+            return Err(Error::InvalidArgument(
+                "a copied member must be a file whose source is its packed data",
+            ));
+        }
     }
     if let Some(times) = entry.file_times {
         times.encode()?;

@@ -261,35 +261,39 @@ fn adding_to_an_encrypted_archive_needs_its_password() {
 
 #[test]
 fn adding_gives_the_same_bytes_at_any_thread_count() {
-    let root = scratch::case("add-threads");
-    inputs(&root);
-    let src = root.join("src");
-    let base = root.join("base.rar");
-    succeeded(
-        rars()
-            .current_dir(&src)
-            .args(["a", "--solid"])
-            .arg(&base)
-            .args(["one.txt", "sub"])
-            .output()
-            .unwrap(),
-    );
-    let mut archives = Vec::new();
-    for threads in ["1", "2", "8"] {
-        let archive = root.join(format!("threads-{threads}.rar"));
-        fs::copy(&base, &archive).unwrap();
+    // A solid archive is coded again; a non-solid one keeps its packed data.
+    for (case, settings) in [("solid", &["--solid"][..]), ("non-solid", &[][..])] {
+        let root = scratch::case(&format!("add-threads-{case}"));
+        inputs(&root);
+        let src = root.join("src");
+        let base = root.join("base.rar");
         succeeded(
             rars()
                 .current_dir(&src)
-                .args(["--threads", threads, "a"])
-                .arg(&archive)
-                .arg("two.txt")
+                .arg("a")
+                .args(settings)
+                .arg(&base)
+                .args(["one.txt", "sub"])
                 .output()
                 .unwrap(),
         );
-        archives.push(fs::read(&archive).unwrap());
+        let mut archives = Vec::new();
+        for threads in ["1", "2", "8"] {
+            let archive = root.join(format!("threads-{threads}.rar"));
+            fs::copy(&base, &archive).unwrap();
+            succeeded(
+                rars()
+                    .current_dir(&src)
+                    .args(["--threads", threads, "a"])
+                    .arg(&archive)
+                    .arg("two.txt")
+                    .output()
+                    .unwrap(),
+            );
+            archives.push(fs::read(&archive).unwrap());
+        }
+        assert!(archives.windows(2).all(|pair| pair[0] == pair[1]), "{case}");
     }
-    assert!(archives.windows(2).all(|pair| pair[0] == pair[1]));
 }
 
 #[test]

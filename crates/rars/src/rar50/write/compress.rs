@@ -1139,6 +1139,76 @@ pub(super) fn compress_members_in_order(
     )
 }
 
+/// As [`compress_members_in_order`], but the members marked in `copied` are
+/// handed on in their places as [`Handed::Copied`], and the rest are planned
+/// and coded as if they were not there: nothing about one non-solid member
+/// depends on another. A copied member's source gives its packed length.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compress_members_around_copies(
+    sources: &[EntrySource],
+    copied: &[bool],
+    plan: &CompressPlan,
+    resources: &WriterResources,
+    advance: &dyn CompressionProgress,
+    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
+    stored_hashed_later: bool,
+    straight: &Straight<'_>,
+    consume: &mut Consume<'_>,
+) -> Result<()> {
+    if !copied.contains(&true) {
+        return compress_members_in_order(
+            sources,
+            plan,
+            resources,
+            advance,
+            error_context,
+            stored_hashed_later,
+            straight,
+            consume,
+        );
+    }
+    let coded: Vec<usize> = (0..sources.len()).filter(|&index| !copied[index]).collect();
+    let coded_sources: Vec<EntrySource> =
+        coded.iter().map(|&index| sources[index].clone()).collect();
+    let mut next = 0;
+    let mut hand_on_copied = |before: usize, consume: &mut Consume<'_>| -> Result<()> {
+        while next < before {
+            let index = next;
+            next += 1;
+            if !copied[index] {
+                continue;
+            }
+            let size = sources[index]
+                .len()
+                .map_err(|error| error_context(index, error))?;
+            advance.started(index, size);
+            consume(index, Handed::Copied)?;
+            if !advance.advance(size) {
+                return Err(Error::Cancelled);
+            }
+            advance.finished(index, size);
+        }
+        Ok(())
+    };
+    if !coded.is_empty() {
+        compress_members_in_order(
+            &coded_sources,
+            plan,
+            resources,
+            &Remapped::new(&coded, advance),
+            &|member, error| error_context(coded[member], error),
+            stored_hashed_later,
+            &|member, size| straight(coded[member], size),
+            &mut |member, handed| {
+                let index = coded[member];
+                hand_on_copied(index, consume)?;
+                consume(index, handed)
+            },
+        )?;
+    }
+    hand_on_copied(sources.len(), consume)
+}
+
 fn hand_on_stored(
     stored: &[usize],
     checksums: &[Integrity],
@@ -1434,6 +1504,8 @@ pub(super) enum Handed<'b> {
     },
     Packed(&'b [u8]),
     Closed(ClosedMember),
+    /// Its packed data is copied from elsewhere, not coded here.
+    Copied,
 }
 
 pub(super) struct ClosedMember {

@@ -180,6 +180,43 @@ impl Archive {
         Ok((builder.allow_duplicate_names(false), payloads))
     }
 
+    /// As [`Archive::rewrite_builder`] with `preserve`, for this archive alone,
+    /// but the files of a non-solid RAR 5 or RAR 7 archive carry their packed
+    /// data over as it is, behind headers written again, and are left out of
+    /// the payloads. Adding to an archive then costs the new members, not the
+    /// archive.
+    ///
+    /// A copied file stays encrypted as it was, so `options.password` must
+    /// pass its password check. Its packed data is read from this archive when
+    /// the builder writes, so the archive must not change until then. Setting
+    /// its source, or changing its encryption, has it coded from that source
+    /// again; a solid builder or volume output refuses copied files. A file
+    /// that can't be copied keeps a payload, as from `rewrite_builder`.
+    pub fn rewrite_builder_copying(
+        &self,
+        options: ArchiveReadOptions<'_>,
+    ) -> Result<(Builder, Vec<RewritePayload>)> {
+        let (mut builder, payloads) = self.rewrite_builder(&[], options, true)?;
+        let Archive::Rar50Plus(archive) = self else {
+            return Ok((builder, payloads));
+        };
+        let files: Vec<_> = archive.files().collect();
+        let mut kept = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            let copied = match files.get(payload.index) {
+                Some(file) => {
+                    crate::rar50::write::CopiedPayload::of_file(archive, file, options.password)?
+                }
+                None => None,
+            };
+            match copied {
+                Some(copied) => builder.set_copied_by_id(payload.id, copied)?,
+                None => kept.push(payload),
+            }
+        }
+        Ok((builder, kept))
+    }
+
     /// Stages `payloads` in one verified pass over the source, puts each into
     /// `builder` as its member's source, and hands the builder to `consume`
     /// for one write. The staged sources go when this returns.
