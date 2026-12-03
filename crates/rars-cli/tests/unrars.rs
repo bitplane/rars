@@ -2924,3 +2924,180 @@ fn lists_attributes_by_the_host_that_wrote_them() {
         );
     }
 }
+
+/// Checks every command on `name` against what unrar 7.20 does with a RAR
+/// 1.3 archive it reads no files from: the comment and `details` a listing
+/// shows, and for `x`, `e` and `t` the comment and no files to extract,
+/// with `Main archive header is corrupt` on stderr where `corrupt`.
+fn assert_empty_rar13(dir: &Path, name: &str, details: &str, comment: Option<&str>, corrupt: bool) {
+    let errors = if corrupt {
+        format!("{MAIN_CORRUPT}\n")
+    } else {
+        String::new()
+    };
+    let comment = comment.map_or(String::new(), |comment| {
+        format!("\nArchive comment:\n{comment}\n")
+    });
+    let heading = format!("{comment}\nArchive: {name}\nDetails: {details}\n");
+    let cases: [(&[&str], String, i32); 8] = [
+        (&["l", "-idc"], format!("{heading}  0 files\n\n"), 0),
+        (&["v", "-idc"], format!("{heading}  0 files\n\n"), 0),
+        (&["lt", "-idc"], format!("{heading}\n"), 0),
+        (&["lb"], String::new(), 0),
+        (
+            &["t", "-idc"],
+            format!("{comment}\nTesting archive {name}\n\nNo files to extract\n"),
+            10,
+        ),
+        (
+            &["x", "-idc", "-o+"],
+            format!("{comment}\nExtracting from {name}\n\nNo files to extract\n"),
+            10,
+        ),
+        (
+            &["e", "-idc", "-o+"],
+            format!("{comment}\nExtracting from {name}\n\nNo files to extract\n"),
+            10,
+        ),
+        (&["p"], String::new(), 10),
+    ];
+    for (args, listing, code) in cases {
+        let mut args = [args, &[name]].concat();
+        if matches!(args[0], "x" | "e") {
+            args.push("out/");
+        }
+        let output = unrars(dir, &args);
+        let case = format!("{name} {args:?}");
+        assert_eq!(stderr(&output), errors, "{case}");
+        assert_eq!(output.status.code(), Some(code), "{case}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), listing, "{case}");
+    }
+    assert!(!dir.join("out").exists(), "{name}");
+}
+
+/// A RAR 1.3 main header: its size, which counts the signature, and flags.
+fn rar13_main(size: u16, flags: u8, rest: &[u8]) -> Vec<u8> {
+    let mut bytes = b"RE~^".to_vec();
+    bytes.extend_from_slice(&size.to_le_bytes());
+    bytes.push(flags);
+    bytes.extend_from_slice(rest);
+    bytes
+}
+
+/// Issue #1018: RAR 1.3 headers carry no checksum, so unrar 7.20 reads
+/// whatever follows a RAR 1.3 signature as a main header: its flags give the
+/// `Details:` notes and the comment, and where no file header follows it the
+/// archive is listed as empty. A size under 7 is corrupt, and then nothing
+/// is taken from it.
+#[test]
+fn rar13_garbage_after_the_signature_is_an_empty_archive() {
+    let dir = scratch::case("unrars-rar13-garbage-main");
+    let text = b"hello world, this is just some text that follows the signature\n".repeat(2);
+    // Size 0x6568 runs past the file, so no file header follows; flags 0x6c
+    // are solid and lock.
+    let cases: [(&str, Vec<u8>, &str, Option<&str>); 8] = [
+        (
+            "hello.rar",
+            b"RE~^hello world".to_vec(),
+            "RAR 1.4, solid, lock",
+            None,
+        ),
+        (
+            "text.rar",
+            [&b"RE~^"[..], &text].concat(),
+            "RAR 1.4, solid, lock",
+            None,
+        ),
+        (
+            "noise.rar",
+            [&b"RE~^"[..], &noise(100)].concat(),
+            "RAR 1.4, volume",
+            None,
+        ),
+        // A packed comment, unpacked from the 0xff bytes the file holds.
+        (
+            "ff.rar",
+            [&b"RE~^"[..], &[0xff; 100]].concat(),
+            "RAR 1.4, solid, volume, lock",
+            Some("\x01"),
+        ),
+        // The comment runs on to the end of the file, past the header's size.
+        (
+            "comment.rar",
+            rar13_main(18, 0x06, b"\x32\x00a comment"),
+            "RAR 1.4, lock",
+            Some("a comment"),
+        ),
+        (
+            "nul.rar",
+            rar13_main(100, 0x02, b"\x09\x00abc\x00defgh"),
+            "RAR 1.4",
+            Some("abc"),
+        ),
+        (
+            "blank.rar",
+            rar13_main(100, 0x02, b"\x00\x00qqqqq"),
+            "RAR 1.4",
+            None,
+        ),
+        // Past a stub, in a file of at most 38 bytes.
+        (
+            "stub.exe",
+            [&[0; 8][..], b"RE~^hello world"].concat(),
+            "RAR 1.4, solid, SFX, lock",
+            None,
+        ),
+    ];
+    for (name, bytes, details, comment) in cases {
+        fs::write(dir.join(name), bytes).unwrap();
+        assert_empty_rar13(&dir, name, details, comment, false);
+    }
+
+    // Sizes under 7: the flags and comment these claim are ignored, and the
+    // zeros after the first are no file header.
+    for (name, bytes) in [
+        ("zeros.rar", [&b"RE~^"[..], &[0; 100]].concat()),
+        ("flags.rar", rar13_main(3, 0x0e, b"\x05\x00hello")),
+    ] {
+        fs::write(dir.join(name), bytes).unwrap();
+        assert_empty_rar13(&dir, name, "RAR 1.4", None, true);
+    }
+
+    // Too short to hold flags, or past a stub in a longer file, it is still
+    // no archive.
+    for (name, bytes) in [
+        ("short.rar", b"RE~^\x07\x00".to_vec()),
+        ("far.rar", [&[0; 24][..], b"RE~^hello world"].concat()),
+    ] {
+        fs::write(dir.join(name), bytes).unwrap();
+        let output = unrars(&dir, &["l", "-idc", name]);
+        assert_eq!(stdout(&output), format!("\n{name} is not RAR archive\n"));
+        let output = unrars(&dir, &["t", "-idc", name]);
+        assert_eq!(output.status.code(), Some(13), "{name}");
+        assert_eq!(stderr(&output), format!("ERROR: Bad archive {name}\n"));
+    }
+}
+
+/// Issue #1018: unrar lists an archive with no files to list as `0 files`,
+/// with no table.
+#[test]
+fn a_listing_with_no_files_says_so() {
+    let dir = scratch::case("unrars-no-files-listed");
+    fs::write(dir.join("empty.rar"), rar13_main(7, 0x08, b"")).unwrap();
+    assert_empty_rar13(&dir, "empty.rar", "RAR 1.4, solid", None, false);
+
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    fs::write(dir.join("a.rar"), builder.to_bytes().unwrap()).unwrap();
+    for command in ["l", "v"] {
+        let output = unrars(&dir, &[command, "-idc", "a.rar", "nothing"]);
+        assert_eq!(output.status.code(), Some(0), "{command}");
+        assert_eq!(
+            stdout(&output),
+            "\nArchive: a.rar\nDetails: RAR 5\n  0 files\n\n",
+            "{command}"
+        );
+    }
+}
