@@ -1,5 +1,6 @@
 //! A builder that writes an existing archive again, for bindings to edit before writing.
 
+use crate::builder::CopiedData;
 use crate::{
     filename, Archive, ArchiveFamily, ArchiveMemberDetail, ArchiveReadOptions, ArchiveVersion,
     AttrSource, Builder, EntrySource, Error, Result, RewriteStaging,
@@ -181,34 +182,60 @@ impl Archive {
     }
 
     /// As [`Archive::rewrite_builder`] with `preserve`, for this archive alone,
-    /// but the files of a non-solid RAR 5 or RAR 7 archive carry their packed
-    /// data over as it is, behind headers written again, and are left out of
-    /// the payloads. Adding to an archive then costs the new members, not the
-    /// archive.
+    /// but the files of a non-solid RAR 1.5 to 4.x, RAR 5 or RAR 7 archive
+    /// carry their packed data over as it is, behind headers written again,
+    /// and are left out of the payloads. Adding to an archive then costs the
+    /// new members, not the archive.
     ///
     /// A copied file stays encrypted as it was, so `options.password` must
-    /// pass its password check. Its packed data is read from this archive when
-    /// the builder writes, so the archive must not change until then. Setting
-    /// its source, or changing its encryption, has it coded from that source
-    /// again; a solid builder or volume output refuses copied files. A file
-    /// that can't be copied keeps a payload, as from `rewrite_builder`.
+    /// open it: a RAR 5 or RAR 7 file must pass its password check, and a
+    /// RAR 2.9 to 4.x one is copied when the smallest file under its salt
+    /// decodes with the password. Encrypted RAR 1.5 and 2.0 files, which have
+    /// neither check nor salt, are coded again. Its packed data is read from
+    /// this archive when the builder writes, so the archive must not change
+    /// until then. Setting its source, or changing its encryption, has it
+    /// coded from that source again; a solid builder or volume output refuses
+    /// copied files. A file that can't be copied keeps a payload, as from
+    /// `rewrite_builder`.
     pub fn rewrite_builder_copying(
         &self,
         options: ArchiveReadOptions<'_>,
     ) -> Result<(Builder, Vec<RewritePayload>)> {
         let (mut builder, payloads) = self.rewrite_builder(&[], options, true)?;
-        let Archive::Rar50Plus(archive) = self else {
-            return Ok((builder, payloads));
-        };
-        let files: Vec<_> = archive.files().collect();
-        let mut kept = Vec::with_capacity(payloads.len());
-        for payload in payloads {
-            let copied = match files.get(payload.index) {
-                Some(file) => {
-                    crate::rar50::write::CopiedPayload::of_file(archive, file, options.password)?
+        let copies: Vec<Option<CopiedData>> = match self {
+            Archive::Rar50Plus(archive) => {
+                let files: Vec<_> = archive.files().collect();
+                payloads
+                    .iter()
+                    .map(|payload| match files.get(payload.index) {
+                        Some(file) => Ok(crate::rar50::write::CopiedPayload::of_file(
+                            archive,
+                            file,
+                            options.password,
+                        )?
+                        .map(CopiedData::Rar50)),
+                        None => Ok(None),
+                    })
+                    .collect::<Result<_>>()?
+            }
+            Archive::Rar15To40(archive) => {
+                let files: Vec<_> = archive.files().collect();
+                let payload_files: Vec<_> = payloads
+                    .iter()
+                    .filter_map(|payload| files.get(payload.index).copied())
+                    .collect();
+                if payload_files.len() != payloads.len() {
+                    return Ok((builder, payloads));
                 }
-                None => None,
-            };
+                crate::rar15_40::CopiedMember::of_files(archive, &payload_files, options.password)
+                    .into_iter()
+                    .map(|copied| copied.map(CopiedData::Rar15To40))
+                    .collect()
+            }
+            Archive::Rar13(_) => return Ok((builder, payloads)),
+        };
+        let mut kept = Vec::with_capacity(payloads.len());
+        for (payload, copied) in payloads.into_iter().zip(copies) {
             match copied {
                 Some(copied) => builder.set_copied_by_id(payload.id, copied)?,
                 None => kept.push(payload),

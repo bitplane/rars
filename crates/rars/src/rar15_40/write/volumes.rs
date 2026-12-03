@@ -91,6 +91,11 @@ pub(crate) fn write_retained_volumes_to(
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<()> {
+    if entries.iter().any(|entry| entry.copied.is_some()) {
+        return Err(Error::InvalidArgument(
+            "copied members are not supported in volume output",
+        ));
+    }
     let members: Vec<_> = entries.iter().map(Member::from_builder_entry).collect();
     split_members(
         &members,

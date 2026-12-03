@@ -1178,3 +1178,263 @@ fn copying_rewrites_code_what_cannot_be_copied() {
         "solid output with copied members: {error:?}"
     );
 }
+
+/// Each RAR 1.5-4.x file's name and packed bytes, in archive order.
+fn legacy_packed_files(archive: &rars::Archive) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let legacy = archive.as_rar15_40().unwrap();
+    legacy
+        .files()
+        .filter(|file| !file.is_directory())
+        .map(|file| (file.name.clone(), file.packed_data(legacy).unwrap()))
+        .collect()
+}
+
+fn legacy_copying_source(
+    version: ArchiveVersion,
+    settings: impl Fn(Builder) -> Builder,
+    comment: bool,
+    path: &std::path::Path,
+    password: Option<&[u8]>,
+) -> rars::Archive {
+    let mut builder = settings(Builder::new(version).compression_level(Some(3)));
+    builder
+        .add_bytes(b"text".to_vec(), b"some text\n".repeat(2000), None, None)
+        .unwrap();
+    builder
+        .add_directory(b"directory".to_vec(), None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"directory/noise".to_vec(), xorshift(5000, 7), None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"empty".to_vec(), Vec::new(), None, None)
+        .unwrap();
+    if comment {
+        builder
+            .set_file_comment(b"text", Some(b"a comment".to_vec()))
+            .unwrap();
+    }
+    builder.write_to_path(path, None).unwrap();
+    ArchiveReader::read_path_with_options(
+        path,
+        ArchiveReadOptions::with_optional_password(password),
+    )
+    .unwrap()
+}
+
+/// Adds `added` to `source` through `rewrite_builder_copying`, encrypted
+/// with `password` when there is one, and writes it to `path`.
+fn add_copying(
+    source: &rars::Archive,
+    root: &std::path::Path,
+    path: &std::path::Path,
+    password: Option<&[u8]>,
+) -> (Vec<rars::RewritePayload>, Option<Vec<u8>>) {
+    let options = ArchiveReadOptions::with_optional_password(password);
+    let (mut builder, payloads) = source.rewrite_builder_copying(options).unwrap();
+    builder
+        .add_bytes(b"added".to_vec(), b"added text\n".repeat(100), None, None)
+        .unwrap();
+    if let Some(password) = password {
+        let id = builder.entry_id(b"added").unwrap();
+        builder
+            .set_entry_encryption_by_id(id, Some(password.to_vec()), None)
+            .unwrap();
+    }
+    let staging = RewriteStaging {
+        directory: root.join("staging"),
+        max_staged_bytes: u64::MAX,
+    };
+    std::fs::create_dir_all(&staging.directory).unwrap();
+    // A stream output writes the same archive. Staged sources are read once,
+    // so only an archive with nothing staged is written twice.
+    let copied_whole = payloads.is_empty();
+    let streamed = source
+        .with_rewrite_payloads(
+            &[],
+            &payloads,
+            options,
+            &staging,
+            None,
+            &mut builder,
+            |builder| {
+                builder.write_to_path(path, None)?;
+                copied_whole.then(|| builder.to_bytes()).transpose()
+            },
+        )
+        .unwrap();
+    (payloads, streamed)
+}
+
+#[test]
+fn copying_rewrites_keep_legacy_packed_data_and_add_members() {
+    let secret = Some(&b"secret"[..]);
+    type Settings = fn(Builder) -> Builder;
+    let plain: Settings = |builder| builder;
+    let encrypted: Settings = |builder| builder.password(Some(b"secret".to_vec()));
+    let headers_encrypted: Settings = |builder| {
+        builder
+            .password(Some(b"secret".to_vec()))
+            .header_encryption(true)
+    };
+    /// Format, settings, password and how many files are coded again.
+    type Case = (
+        ArchiveVersion,
+        &'static str,
+        Settings,
+        Option<&'static [u8]>,
+        usize,
+    );
+    // RAR 1.5 and 2.0 encryption has no salt and no password check, so their
+    // encrypted files are coded again; an empty one decodes to nothing under
+    // any key and is copied.
+    let cases: [Case; 7] = [
+        (ArchiveVersion::Rar15, "plain", plain, None, 0),
+        (ArchiveVersion::Rar15, "encrypted", encrypted, secret, 2),
+        (ArchiveVersion::Rar20, "plain", plain, None, 0),
+        (ArchiveVersion::Rar20, "encrypted", encrypted, secret, 2),
+        (ArchiveVersion::Rar29, "plain", plain, None, 0),
+        (ArchiveVersion::Rar29, "encrypted", encrypted, secret, 0),
+        (
+            ArchiveVersion::Rar29,
+            "headers-encrypted",
+            headers_encrypted,
+            secret,
+            0,
+        ),
+    ];
+    for (version, case, settings, password, coded) in cases {
+        let case = format!("{version:?}-{case}");
+        let root = scratch::case(&format!("rewrite-copying-legacy-{case}"));
+        // Reference readers refuse file comments under encrypted headers.
+        let comment = case != "Rar29-headers-encrypted";
+        let source = legacy_copying_source(
+            version,
+            settings,
+            comment,
+            &root.join("source.rar"),
+            password,
+        );
+        let path = root.join("output.rar");
+        let (payloads, streamed) = add_copying(&source, &root, &path, password);
+        assert_eq!(payloads.len(), coded, "{case}: files coded again");
+        let options = ArchiveReadOptions::with_optional_password(password);
+        let output = ArchiveReader::read_path_with_options(&path, options).unwrap();
+        assert!(output.rewrite_preservation_issues().is_empty(), "{case}");
+        let expected = legacy_packed_files(&source);
+        let mut written = legacy_packed_files(&output);
+        assert_eq!(written.pop().unwrap().0, b"added", "{case}");
+        if coded == 0 {
+            assert_eq!(written, expected, "{case}: packed data is copied as it is");
+        } else {
+            assert_eq!(written[2], expected[2], "{case}: the empty file is copied");
+        }
+        for (name, data) in [
+            (&b"text"[..], b"some text\n".repeat(2000)),
+            (b"directory/noise", xorshift(5000, 7)),
+            (b"empty", Vec::new()),
+            (b"added", b"added text\n".repeat(100)),
+        ] {
+            let read = output.read_member(name, password).unwrap().unwrap();
+            assert_eq!(read, data, "{case}: {}", String::from_utf8_lossy(name));
+        }
+        if comment {
+            let comments = output.member_comments(password).unwrap();
+            assert_eq!(comments[0].as_deref(), Some(&b"a comment"[..]), "{case}");
+        }
+        if let Some(streamed) = streamed {
+            let streamed = ArchiveReader::read_owned_with_options(streamed, options).unwrap();
+            let mut streamed = legacy_packed_files(&streamed);
+            assert_eq!(streamed.pop().unwrap().0, b"added", "{case}");
+            assert_eq!(streamed, written, "{case}: streamed");
+        }
+    }
+}
+
+#[test]
+fn copying_legacy_rewrites_code_what_cannot_be_copied() {
+    let root = scratch::case("rewrite-copying-legacy-fallbacks");
+    // A solid archive's members continue each other's dictionary.
+    let solid = legacy_copying_source(
+        ArchiveVersion::Rar29,
+        |builder| builder.solid(true),
+        false,
+        &root.join("solid.rar"),
+        None,
+    );
+    let (_, payloads) = solid
+        .rewrite_builder_copying(ArchiveReadOptions::default())
+        .unwrap();
+    assert_eq!(payloads.len(), 3);
+
+    // A wrong password leaves encrypted files to the decoder, which refuses it.
+    let mut builder = Builder::new(ArchiveVersion::Rar29).password(Some(b"secret".to_vec()));
+    for name in ["one", "two", "three"] {
+        builder
+            .add_bytes(name.into(), name.repeat(100).into_bytes(), None, None)
+            .unwrap();
+    }
+    let encrypted = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let options = ArchiveReadOptions::with_optional_password(Some(b"wrong"));
+    let (_, payloads) = encrypted.rewrite_builder_copying(options).unwrap();
+    assert_eq!(payloads.len(), 3);
+
+    // A file under another password has a salt of its own, which the password
+    // given does not open, so only that file is coded again.
+    let options = ArchiveReadOptions::with_optional_password(Some(b"secret"));
+    let (mut builder, payloads) = encrypted.rewrite_builder_copying(options).unwrap();
+    assert!(payloads.is_empty());
+    builder
+        .add_bytes(b"other".to_vec(), b"other".repeat(100), None, None)
+        .unwrap();
+    let id = builder.entry_id(b"other").unwrap();
+    builder
+        .set_entry_encryption_by_id(id, Some(b"other".to_vec()), None)
+        .unwrap();
+    let mixed = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let (_, payloads) = mixed.rewrite_builder_copying(options).unwrap();
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0].index, 3);
+
+    // A copied file given a source of its own is coded from that source; a
+    // solid builder and volume output refuse the ones that are still copied.
+    let plain = legacy_copying_source(
+        ArchiveVersion::Rar29,
+        |builder| builder,
+        true,
+        &root.join("plain.rar"),
+        None,
+    );
+    let (mut builder, payloads) = plain
+        .rewrite_builder_copying(ArchiveReadOptions::default())
+        .unwrap();
+    assert!(payloads.is_empty());
+    builder
+        .set_source(b"text", rars::EntrySource::from_bytes(b"replaced".to_vec()))
+        .unwrap();
+    let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        output.read_member(b"text", None).unwrap().unwrap(),
+        b"replaced"
+    );
+    assert_eq!(
+        output
+            .read_member(b"directory/noise", None)
+            .unwrap()
+            .unwrap(),
+        xorshift(5000, 7)
+    );
+    let error = builder.clone().solid(true).to_bytes().unwrap_err();
+    assert!(
+        matches!(error, Error::InvalidArgument(_)),
+        "solid output with copied members: {error:?}"
+    );
+    let error = builder
+        .volume_size(Some(64 * 1024))
+        .build_volumes(None)
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::InvalidArgument(_)),
+        "volume output with copied members: {error:?}"
+    );
+}
