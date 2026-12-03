@@ -194,11 +194,12 @@ pub fn read_volume_members_at(
 
 /// Reads selected logical volume members, preserving order and duplicate indices.
 ///
-/// Missing members, directories and redirections return `None`. The current
-/// volume traversal decodes and verifies the whole set, including unselected
-/// payloads and empty selections; discarded output counts against shared quotas.
-/// Each payload is decoded once. Copies returned for repeated indices do not
-/// consume additional logical output quota. No result buffers escape on failure.
+/// Missing members, directories and redirections return `None`. Members up to
+/// the last selected one are visited. Unselected ones are skipped, except in a
+/// solid set or when split across volumes, where they are decoded and
+/// verified, and discarded output counts against shared quotas. Each payload is
+/// decoded once. Copies returned for repeated indices do not consume
+/// additional logical output quota. No result buffers escape on failure.
 pub fn read_volume_members_at_with_options(
     archives: &[Archive],
     indices: &[usize],
@@ -206,20 +207,40 @@ pub fn read_volume_members_at_with_options(
 ) -> Result<Vec<Option<Vec<u8>>>> {
     options.check_cancelled()?;
     let batch = ReadBatch::new(indices);
-    let mut output_indices = volume_output_indices(archives);
-    crate::extract_volumes_impl(
+    let Some(&last) = indices.iter().max() else {
+        return Ok(batch.finish());
+    };
+    let solid = archives.first().is_some_and(Archive::is_solid);
+    let mut next = 0;
+    let mut selector = |member: &crate::ArchiveMember| {
+        let index = next;
+        next += 1;
+        let meta = &member.meta;
+        // A redirection without a data area opens nothing.
+        let opens = !meta.is_redirection || meta.packed_size > 0;
+        if opens && !meta.is_directory {
+            if let Some(writer) = batch.writer(index) {
+                return Ok(crate::ExtractionDecision::Extract(writer));
+            }
+        }
+        let carried = (solid || meta.is_split_after) && opens && !meta.is_directory;
+        Ok(if carried {
+            crate::ExtractionDecision::Extract(Box::new(std::io::sink()))
+        } else {
+            crate::ExtractionDecision::Skip
+        })
+    };
+    crate::extract_volume_set(
         archives,
         options,
-        &mut |meta| {
-            let index = output_indices.next();
-            if !meta.is_directory {
-                if let Some(writer) = index.and_then(|index| batch.writer(index)) {
-                    return Ok(writer);
-                }
-            }
-            Ok(Box::new(std::io::sink()))
-        },
+        &mut |_| unreachable!("the selector supplies every writer"),
         crate::extraction_links::Links::AsPayload,
+        Some(&mut selector),
+        crate::volume_extract::VolumeInput::Selected(crate::volume_extract::VolumeSelection {
+            volume: 0,
+            first_file: 0,
+            members: last.saturating_add(1),
+        }),
     )?;
     Ok(batch.finish())
 }

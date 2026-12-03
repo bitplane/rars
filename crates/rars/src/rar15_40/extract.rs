@@ -419,7 +419,7 @@ where
 {
     let mut volumes = volumes.iter().cloned().map(Ok);
     let mut feed = VolumeFeed::complete(&mut volumes, options);
-    crate::volume_extract::extract(&mut feed, options, &mut open, Links::Skip)
+    crate::volume_extract::extract(&mut feed, options, &mut open, Links::Skip, None)
 }
 
 #[cfg(feature = "encryption")]

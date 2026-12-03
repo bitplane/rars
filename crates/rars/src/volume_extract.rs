@@ -26,6 +26,8 @@ pub(crate) struct VolumeSelection {
 pub(crate) enum VolumeInput<'a> {
     Complete,
     Arriving(Option<Box<VolumeCompletion<'a>>>),
+    /// Arriving, and ending after this many members without asking for a volume past them.
+    ArrivingUpTo(usize),
     Selected(VolumeSelection),
 }
 
@@ -43,10 +45,21 @@ impl<'a> VolumeInput<'a> {
             Self::Arriving(completion) => {
                 VolumeFeed::arriving(volumes, options).with_completion(completion)
             }
+            Self::ArrivingUpTo(members) => {
+                VolumeFeed::arriving(volumes, options).with_selection(VolumeSelection {
+                    volume: 0,
+                    first_file: 0,
+                    members,
+                })
+            }
             Self::Selected(selection) => {
                 VolumeFeed::complete(volumes, options).with_selection(selection)
             }
         }
+    }
+
+    pub(crate) fn is_arriving(&self) -> bool {
+        matches!(self, Self::Arriving(_) | Self::ArrivingUpTo(_))
     }
 }
 
@@ -322,7 +335,9 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
     options: crate::ArchiveReadOptions<'o>,
     open: &mut OpenOn<'_, F::Meta>,
     mut links: Links<'_>,
+    mut selector: Option<&mut crate::extraction_control::Selector<'_>>,
 ) -> crate::Result<()> {
+    use crate::ExtractionDecision;
     options.check_cancelled()?;
     let allowance = options.reader_allowance();
     let Some(mut volume) = feed.next()? else {
@@ -340,6 +355,23 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
             if !feed.take_member() {
                 return Ok(());
             }
+            let solid = volume.solid_member(file);
+            let mut selected = match crate::extraction_control::select(
+                &mut selector,
+                options,
+                &mut budget,
+                || F::member(file),
+                solid,
+            )? {
+                // A split member's later volumes are walked whether or not it is wanted.
+                Some(ExtractionDecision::Skip) if F::split_after(file) => {
+                    Some(Box::new(std::io::sink()) as Box<dyn Write>)
+                }
+                Some(ExtractionDecision::Skip) => continue,
+                Some(ExtractionDecision::Stop) => return Ok(()),
+                Some(ExtractionDecision::Extract(writer)) => Some(writer),
+                None => None,
+            };
             if F::is_split(file) {
                 volume.check_split(file, &options)?;
             }
@@ -350,8 +382,18 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                 if index + 1 != count {
                     return Err(crate::Error::InvalidHeader(F::INTERRUPTED));
                 }
-                match volume.extract_split(file, feed, &mut session, &mut budget, open, &mut links)
-                {
+                let mut open = |meta: &F::Meta| match selected.take() {
+                    Some(writer) => Ok(writer),
+                    None => open(meta),
+                };
+                match volume.extract_split(
+                    file,
+                    feed,
+                    &mut session,
+                    &mut budget,
+                    &mut open,
+                    &mut links,
+                ) {
                     Ok(last) => {
                         resume = Some(last);
                         break;
@@ -363,7 +405,6 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                         error,
                         last: Some(last),
                     }) => {
-                        let solid = volume.solid_member(file);
                         resume = Some(*last);
                         Some(finish_split_member(
                             options,
@@ -384,10 +425,9 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                     &mut budget,
                     &mut session,
                     &mut links,
-                    None,
+                    selected,
                     open,
                 );
-                let solid = volume.solid_member(file);
                 finish_member(&mut None, options, || F::member(file), solid, result)?
             };
             match resumed {

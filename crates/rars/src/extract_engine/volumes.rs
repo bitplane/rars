@@ -1,11 +1,9 @@
 use crate::extraction_links::Links;
 use crate::output_links::{MakeLink, OpenOutput};
-use crate::{Archive, ArchiveReadOptions, Error, ExtractedEntryMeta, Result};
+use crate::{Archive, ArchiveReadOptions, Error, ExtractedEntryMeta, ExtractionDecision, Result};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 pub type LaterVolumes<'a> = dyn Iterator<Item = Result<Archive>> + Send + 'a;
 
@@ -79,8 +77,7 @@ impl Volumes for VolumeSet<'_> {
 #[derive(Debug, Clone)]
 pub struct VolumeSelection<'a> {
     pub members: &'a HashSet<usize>,
-    /// How many volumes the last chosen member reaches into; without it, a first-volume member
-    /// ends where a volume's first member stops continuing.
+    /// Unused: the walk ends where the last chosen member does.
     pub last_volume: Option<usize>,
 }
 
@@ -100,8 +97,9 @@ pub fn walk_volumes(
     set.walk(read, &mut open, &mut link)
 }
 
-/// [`walk_volumes`] for the members `select` chooses: the rest decode into a sink, and the walk
-/// stops once the last chosen member verifies, without asking `later` for volumes past it.
+/// [`walk_volumes`] for the members `select` chooses. The rest are skipped, or decoded into a sink
+/// where solid history or a split member needs them. The walk stops once the last chosen member
+/// verifies, without asking `later` for volumes past it.
 pub fn walk_selected_volumes(
     set: VolumeSet<'_>,
     read: ArchiveReadOptions<'_>,
@@ -132,101 +130,39 @@ fn walk_selected(
     link: &mut MakeLink<'_>,
 ) -> Result<()> {
     let selected = select.members;
-    let last = selected.iter().copied().max().unwrap_or_default();
-    let finished = AtomicBool::new(false);
-    let mut last_volume_seen = false;
-    let mut pulled = 0;
-    let mut volumes = std::iter::from_fn(|| {
-        // Asking past the volume where the last chosen member ends means it has verified.
-        if last_volume_seen {
-            finished.store(true, Ordering::Relaxed);
-            return None;
-        }
-        let volume = volumes.next()?;
-        pulled += 1;
-        last_volume_seen = match select.last_volume {
-            Some(last_volume) => pulled >= last_volume,
-            None => volume.as_ref().is_ok_and(|volume| {
-                volume
-                    .members()
-                    .next()
-                    .is_some_and(|member| !member.meta.is_split_after)
-            }),
-        };
-        Some(volume)
-    });
-    // The last chosen member's output is flushed only once it has verified.
-    let verified = Arc::new(AtomicBool::new(false));
-    // The extractor calls `open` or `link` once per member, in archive order.
-    let next = Cell::new(0);
-    let advance = || {
-        let index = next.replace(next.get() + 1);
-        if index > last {
-            // A later member is asked for only once the earlier ones verified.
-            finished.store(true, Ordering::Relaxed);
-            return Err(Error::InvalidArgument("selection is complete"));
-        }
-        Ok(index)
+    let Some(&last) = selected.iter().max() else {
+        return Ok(());
     };
-    let result = first.extract_arriving(
-        &mut volumes as &mut LaterVolumes<'_>,
-        read,
-        &mut |meta| {
-            let index = advance()?;
-            if !selected.contains(&index) {
-                return Ok(Box::new(std::io::sink()));
-            }
-            let writer = open(index, meta)?;
-            if index != last {
-                Ok(writer)
-            } else if meta.is_directory {
-                // A directory has no data to verify, and its output is never flushed.
-                verified.store(true, Ordering::Relaxed);
-                Ok(writer)
+    let solid = first.is_solid();
+    let emitting = Cell::new(false);
+    let mut next = 0;
+    let mut selector = |member: &crate::ArchiveMember| {
+        let index = next;
+        next += 1;
+        let meta = &member.meta;
+        let chosen = selected.contains(&index);
+        emitting.set(chosen);
+        if !chosen {
+            // Solid history and a split member's later volumes are read regardless.
+            let carried = (solid || meta.is_split_after) && !meta.is_directory;
+            return Ok(if carried && !meta.is_redirection {
+                ExtractionDecision::Extract(Box::new(std::io::sink()))
             } else {
-                Ok(Box::new(FlushedOnceVerified {
-                    inner: writer,
-                    verified: Arc::clone(&verified),
-                }))
-            }
-        },
-        Links::Emit(&mut |meta, made| {
-            let index = advance()?;
-            if selected.contains(&index) {
-                link(meta, made)?;
-                if index == last {
-                    verified.store(true, Ordering::Relaxed);
-                }
-            }
-            Ok(())
-        }),
-    );
-    match result {
-        _ if finished.load(Ordering::Relaxed) => Ok(()),
-        // A later member's admission checks run before it opens, once the last chosen one verified.
-        Err(_) if verified.load(Ordering::Relaxed) => Ok(()),
-        result => result,
-    }
-}
-
-/// The last chosen member's output, which the extractor flushes only after the member verified.
-struct FlushedOnceVerified {
-    inner: Box<dyn Write>,
-    verified: Arc<AtomicBool>,
-}
-
-impl Write for FlushedOnceVerified {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.write(buf)
-    }
-
-    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        self.inner.write_all(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()?;
-        self.verified.store(true, Ordering::Relaxed);
-        Ok(())
-    }
+                ExtractionDecision::Skip
+            });
+        }
+        if meta.is_redirection || crate::output_links::is_legacy_symlink_member(meta) {
+            // The family makes it through `link` and never writes here.
+            return Ok(ExtractionDecision::Extract(Box::new(std::io::sink())));
+        }
+        open(index, &crate::output_links::member_meta(member)).map(ExtractionDecision::Extract)
+    };
+    first.extract_volume_feed(
+        volumes,
+        read,
+        &mut |_| unreachable!("the selector supplies every writer"),
+        Links::EmitChosen(link, &emitting),
+        Some(&mut selector),
+        crate::volume_extract::VolumeInput::ArrivingUpTo(last + 1),
+    )
 }
