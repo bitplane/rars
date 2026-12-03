@@ -78,6 +78,17 @@ impl<'a> ArchiveMemberRef<'a> {
         crate::filename::decoded_name(self.name_bytes(), self.name_is_unicode(), encoding)
     }
 
+    /// The stored CRC-32 of the unpacked data. `None` for RAR 1.3/1.4, whose
+    /// checksum is 16 bits, and for a RAR 5 member that stores only a BLAKE2sp
+    /// hash.
+    pub fn crc32(self) -> Option<u32> {
+        match self {
+            Self::Rar13(_) => None,
+            Self::Rar15To40(file) => Some(file.file_crc),
+            Self::Rar50Plus(file) => file.data_crc32,
+        }
+    }
+
     /// Copies this member's common and format-specific metadata.
     pub fn to_owned(&self) -> ArchiveMember {
         match *self {

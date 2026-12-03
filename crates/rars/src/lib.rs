@@ -676,6 +676,17 @@ pub struct ArchiveMember {
 }
 
 impl ArchiveMember {
+    /// The stored CRC-32 of the unpacked data. `None` for RAR 1.3/1.4, whose
+    /// checksum is 16 bits, and for a RAR 5 member that stores only a BLAKE2sp
+    /// hash.
+    pub fn crc32(&self) -> Option<u32> {
+        match self.detail {
+            ArchiveMemberDetail::Rar15To40 { crc32, .. } => Some(crc32),
+            ArchiveMemberDetail::Rar50Plus { crc32, .. } => crc32,
+            _ => None,
+        }
+    }
+
     /// The member's times in Unix time, from whichever records its format
     /// keeps. Legacy DOS fields use the established local-zone policy.
     pub fn times(&self) -> crate::Result<crate::FileTimes> {
@@ -6897,6 +6908,26 @@ mod tests {
                     error
                 );
             }
+        }
+    }
+
+    #[test]
+    fn members_report_a_crc32_where_their_format_stores_one() {
+        let payload = b"payload".to_vec();
+        let crc = crate::crc32::crc32(&payload);
+        for (builder, expected) in [
+            (Builder::new(ArchiveVersion::Rar13), None),
+            (Builder::new(ArchiveVersion::Rar29), Some(crc)),
+            (Builder::new(ArchiveVersion::Rar50), Some(crc)),
+        ] {
+            let mut builder = builder.store(true);
+            builder
+                .add_bytes(b"file".to_vec(), payload.clone(), None, None)
+                .unwrap();
+            let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            let member = archive.member_refs().next().unwrap();
+            assert_eq!(member.crc32(), expected);
+            assert_eq!(member.to_owned().crc32(), expected);
         }
     }
 

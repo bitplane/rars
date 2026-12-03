@@ -1255,17 +1255,12 @@ fn split_ratio(meta: &rars::ArchiveMemberMeta) -> String {
 
 /// A member's stored CRC32, and whether it is keyed by the password.
 fn member_crc(member: rars::ArchiveMemberRef<'_>) -> Option<(u32, bool)> {
-    match member {
-        rars::ArchiveMemberRef::Rar50Plus(file) => {
-            let mac = file
-                .encryption
-                .as_ref()
-                .is_some_and(|encryption| encryption.flags & 0x0002 != 0);
-            file.data_crc32.map(|crc| (crc, mac))
-        }
-        rars::ArchiveMemberRef::Rar15To40(file) => Some((file.file_crc, false)),
-        _ => None,
-    }
+    let mac = matches!(
+        member,
+        rars::ArchiveMemberRef::Rar50Plus(file)
+            if file.encryption.as_ref().is_some_and(|encryption| encryption.flags & 0x0002 != 0)
+    );
+    member.crc32().map(|crc| (crc, mac))
 }
 
 /// `lt`: a block of fields for each member, and with `lta` for each RAR 5
