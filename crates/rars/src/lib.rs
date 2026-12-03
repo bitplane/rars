@@ -977,31 +977,20 @@ impl Archive {
     ) -> Result<()> {
         let _cap = parallel::ThreadCap::set(options.threads);
         options.check_cancelled()?;
-        match self {
-            Self::Rar13(archive) => archive.extract_settled(
-                options,
-                &mut |meta| open(&rar13_meta(meta)),
-                &mut |meta, verified| settled(&rar13_meta(meta), verified),
-            ),
-            Self::Rar15To40(archive) => archive.extract_settled(
-                options,
-                &mut |meta| open(&rar15_40_meta(meta)),
-                link,
-                &mut |meta, verified| settled(&rar15_40_meta(meta), verified),
-            ),
-            Self::Rar50Plus(archive) => output_links::extract_rar50_settled_with_links(
-                archive, options, open, link, settled,
-            ),
-        }
+        self.drivers().settled(options, open, link, settled)
     }
 
     /// Where settled extraction writes and settles this archive's outputs.
     pub(crate) fn settles(&self, options: &ArchiveReadOptions<'_>) -> member_batches::Settles {
-        use member_batches::Family;
+        self.drivers().settles(options)
+    }
+
+    /// This archive's extraction drivers.
+    pub(crate) fn drivers(&self) -> &dyn member_batches::ReadFamily {
         match self {
-            Self::Rar13(archive) => archive.settles(options),
-            Self::Rar15To40(archive) => archive.settles(options),
-            Self::Rar50Plus(archive) => archive.settles(options),
+            Self::Rar13(archive) => archive,
+            Self::Rar15To40(archive) => archive,
+            Self::Rar50Plus(archive) => archive,
         }
     }
 
@@ -1158,15 +1147,15 @@ impl Archive {
     {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
         options.check_cancelled()?;
-        match self {
-            Self::Rar13(archive) => {
-                archive.extract_to_with_options(options, |meta| open(&rar13_meta(meta)))
-            }
-            Self::Rar15To40(archive) => {
-                archive.extract_to(options, |meta| open(&rar15_40_meta(meta)))
-            }
-            Self::Rar50Plus(archive) => archive.extract_to(options, |meta| open(&rar50_meta(meta))),
-        }
+        self.drivers()
+            .sequential(
+                options,
+                &mut open,
+                extraction_links::Links::Skip,
+                None,
+                None,
+            )
+            .map(|_| ())
     }
 
     /// Extracts the volume set this first volume begins, pulling each later
@@ -1387,11 +1376,7 @@ impl Archive {
         F: FnMut(&ArchiveMember) -> Result<ExtractionDecision>,
     {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
-        match self {
-            Self::Rar13(archive) => archive.extract_controlled(options, &mut decide, None),
-            Self::Rar15To40(archive) => archive.extract_controlled(options, &mut decide, None),
-            Self::Rar50Plus(archive) => archive.extract_controlled(options, &mut decide, None),
-        }
+        self.extract_controlled(options, &mut decide, None)
     }
 
     /// Like [`Self::extract_with_control`], with explicit recovery after independent
@@ -1414,17 +1399,23 @@ impl Archive {
         E: FnMut(&ArchiveMember, &Error) -> Result<ExtractionErrorAction>,
     {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
-        match self {
-            Self::Rar13(archive) => {
-                archive.extract_controlled(options, &mut decide, Some(&mut on_error))
-            }
-            Self::Rar15To40(archive) => {
-                archive.extract_controlled(options, &mut decide, Some(&mut on_error))
-            }
-            Self::Rar50Plus(archive) => {
-                archive.extract_controlled(options, &mut decide, Some(&mut on_error))
-            }
-        }
+        self.extract_controlled(options, &mut decide, Some(&mut on_error))
+    }
+
+    /// Controlled extraction: the selector supplies every writer, and a link reads as the data it stores.
+    fn extract_controlled(
+        &self,
+        options: ArchiveReadOptions<'_>,
+        selector: &mut extraction_control::Selector<'_>,
+        on_error: Option<&mut extraction_control::ErrorHandler<'_>>,
+    ) -> Result<ExtractionOutcome> {
+        self.drivers().sequential(
+            options,
+            &mut |_| unreachable!("controlled selection supplies writer"),
+            extraction_links::Links::AsPayload,
+            Some(selector),
+            on_error,
+        )
     }
 
     /// Extracts independent non-solid members in parallel, buffering decoded
@@ -1456,20 +1447,8 @@ impl Archive {
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
-        options.check_cancelled()?;
-        match self {
-            Self::Rar13(archive) => archive.extract_parallel(
-                options,
-                &mut |meta| open(&rar13_meta(meta)),
-                extraction_links::Links::Skip,
-            ),
-            Self::Rar15To40(archive) => {
-                archive.extract_to_parallel_buffered(options, |meta| open(&rar15_40_meta(meta)))
-            }
-            Self::Rar50Plus(archive) => {
-                archive.extract_to_parallel_buffered(options, |meta| open(&rar50_meta(meta)))
-            }
-        }
+        self.drivers()
+            .parallel(options, &mut open, extraction_links::Links::Skip, false)
     }
 
     /// Returns one member's decoded bytes, or `None` when the archive has no
@@ -1655,20 +1634,15 @@ impl Archive {
         F: FnMut(&ExtractedEntryMeta) -> Result<()>,
     {
         let _cap = crate::parallel::ThreadCap::set(options.threads);
-        options.check_cancelled()?;
-        match self {
-            Self::Rar50Plus(archive) => {
-                return archive.test_to(options, &mut |meta| tested(&rar50_meta(meta)));
-            }
-            Self::Rar15To40(archive) => {
-                return archive.test_to(options, &mut |meta| tested(&rar15_40_meta(meta)));
-            }
-            Self::Rar13(_) => {}
-        }
-        self.extract_to_parallel_buffered_with_options(options, |meta| {
-            tested(meta)?;
-            Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-        })
+        self.drivers().parallel(
+            options,
+            &mut |meta| {
+                tested(meta)?;
+                Ok(Box::new(std::io::sink()) as Box<dyn Write>)
+            },
+            extraction_links::Links::AsPayload,
+            true,
+        )
     }
 
     /// The archive comment, decrypting its payload with the supplied password.

@@ -615,3 +615,50 @@ fn split_callbacks_preserve_cancellation_errors_and_incomplete_volume_detection(
         Error::InvalidHeader("RAR 5 split entry is missing its first part")
     ));
 }
+
+#[test]
+fn testing_reports_the_same_members_and_failure_at_any_thread_count() {
+    for version in [
+        ArchiveVersion::Rar14,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let mut builder = Builder::new(version).store(true);
+        for index in 0..6u8 {
+            let data = vec![b'a' + index; 4096 + usize::from(index)];
+            builder
+                .add_bytes(vec![b'm', b'0' + index], data, None, None)
+                .unwrap();
+        }
+        let mut bytes = builder.to_bytes().unwrap();
+        let test = |bytes: &[u8], threads| {
+            let archive = ArchiveReader::read_owned(bytes.to_vec()).unwrap();
+            let mut seen = Vec::new();
+            let result = archive.test_with_options_and_callback(
+                ArchiveReadOptions::new().with_threads(threads),
+                |meta| {
+                    seen.push(meta.name.clone());
+                    Ok(())
+                },
+            );
+            (seen, result.map_err(|error| error.kind()))
+        };
+        let (seen, result) = test(&bytes, 1);
+        assert_eq!(seen.len(), 6, "{version:?}");
+        assert!(result.is_ok(), "{version:?}");
+        let middle = bytes
+            .windows(4096)
+            .position(|window| window.iter().all(|&byte| byte == b'c'))
+            .unwrap();
+        bytes[middle + 100] ^= 1;
+        let broken = test(&bytes, 1);
+        assert_eq!(broken.1, Err(ErrorKind::ChecksumMismatch), "{version:?}");
+        for threads in [2, 8] {
+            assert_eq!(
+                test(&bytes, threads),
+                broken,
+                "{version:?} at {threads} threads"
+            );
+        }
+    }
+}
