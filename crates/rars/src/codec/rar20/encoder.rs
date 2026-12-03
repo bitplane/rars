@@ -634,22 +634,27 @@ fn code_lz_block(
         matches.as_ref(),
         again(&mut progress),
     )?;
-    let table_lengths = table_lengths_for_tokens(&tokens, fixed_table, more)?;
-    let mut best = BitWriter::default();
-    write_lz_block(
-        &mut best,
-        &tokens,
-        header,
-        fixed_table,
-        &table_lengths,
-        more,
-    )?;
+    let counts = SymbolCounts::of_tokens(&tokens, more)?;
+    let table_lengths = counts.table_lengths(fixed_table);
     if fixed_table.is_some() {
-        return Ok(best);
+        let mut bits = BitWriter::default();
+        write_lz_block(
+            &mut bits,
+            &tokens,
+            header,
+            fixed_table,
+            &table_lengths,
+            more,
+        )?;
+        return Ok(bits);
     }
-    // Each pass's tokens die once packed; a pass that reproduces the last one
-    // packs to the same length, which ends the loop.
-    drop(tokens);
+    // Each pass is priced from its counts and only the one kept is written.
+    // The passes are compared on whole bytes, as written blocks would be.
+    let mut best = Pass {
+        bytes: counts.block_bits(header, &table_lengths).div_ceil(8),
+        tokens,
+        table_lengths,
+    };
 
     // Re-parse against the prices the first pass implies, then again against
     // the prices that produced. A greedy parse has converged by the first
@@ -662,7 +667,7 @@ fn code_lz_block(
     for _ in 0..refinements {
         let prices = absent_priced(&best_table);
         let cost_model = CostModel::new(&prices);
-        let mut next_tokens = encode_tokens_with_progress(
+        let next_tokens = encode_tokens_with_progress(
             window,
             start,
             options,
@@ -671,34 +676,52 @@ fn code_lz_block(
             poll.as_mut()
                 .map(|poll| poll as &mut dyn FnMut(usize) -> bool),
         )?;
-        let next_table = table_lengths_for_tokens(&next_tokens, None, more)?;
-        let mut next = BitWriter::default();
-        write_lz_block(&mut next, &next_tokens, header, None, &next_table, more)?;
+        let counts = SymbolCounts::of_tokens(&next_tokens, more)?;
+        let next_table = counts.table_lengths(None);
+        let mut next = Pass {
+            bytes: counts.block_bits(header, &next_table).div_ceil(8),
+            tokens: next_tokens,
+            table_lengths: next_table,
+        };
         // The repeats are tried on the packed result only. Prices drawn from a
         // table with them in would make the next parse shun the very matches
         // that become repeats.
-        if matches.is_some() && use_repeats(&mut next_tokens) {
-            let repeat_table = table_lengths_for_tokens(&next_tokens, None, more)?;
-            let mut repeated = BitWriter::default();
-            write_lz_block(
-                &mut repeated,
-                &next_tokens,
-                header,
-                None,
-                &repeat_table,
-                more,
-            )?;
-            if repeated.byte_len() < next.byte_len() {
-                next = repeated;
+        if matches.is_some() {
+            let (counts, swapped) = SymbolCounts::with_repeats(&next.tokens, more)?;
+            if swapped {
+                let repeat_table = counts.table_lengths(None);
+                let bytes = counts.block_bits(header, &repeat_table).div_ceil(8);
+                if bytes < next.bytes {
+                    use_repeats(&mut next.tokens);
+                    next.table_lengths = repeat_table;
+                    next.bytes = bytes;
+                }
             }
         }
-        if next.byte_len() >= best.byte_len() {
+        if next.bytes >= best.bytes {
             break;
         }
         best_table = next_table;
         best = next;
     }
-    Ok(best)
+    let mut bits = BitWriter::default();
+    write_lz_block(
+        &mut bits,
+        &best.tokens,
+        header,
+        None,
+        &best.table_lengths,
+        more,
+    )?;
+    debug_assert_eq!(bits.byte_len(), best.bytes);
+    Ok(bits)
+}
+
+/// A pass's tokens, the tables they imply, and how many bytes they code to.
+struct Pass {
+    tokens: Vec<EncodeToken>,
+    table_lengths: [u8; TABLE_COUNT],
+    bytes: usize,
 }
 
 /// The table a priced pass reads its prices from, with every symbol the last
@@ -740,56 +763,133 @@ fn use_repeats(tokens: &mut [EncodeToken]) -> bool {
     swapped
 }
 
-/// `more` when another block follows, whose tables symbol 269 announces.
+/// What a block's tokens code: how often each symbol of each table is used,
+/// and the extra bits beside them.
+struct SymbolCounts {
+    main: [usize; MAIN_COUNT],
+    offsets: [usize; OFFSET_COUNT],
+    lengths: [usize; LENGTH_COUNT],
+    extra_bits: usize,
+}
+
+impl SymbolCounts {
+    /// `more` when another block follows, whose tables symbol 269 announces.
+    fn of_tokens(tokens: &[EncodeToken], more: bool) -> Result<Self> {
+        Ok(Self::count(tokens, more, false)?.0)
+    }
+
+    /// The counts `tokens` would have after [`use_repeats`], and whether it
+    /// would swap any.
+    fn with_repeats(tokens: &[EncodeToken], more: bool) -> Result<(Self, bool)> {
+        Self::count(tokens, more, true)
+    }
+
+    fn count(tokens: &[EncodeToken], more: bool, repeats: bool) -> Result<(Self, bool)> {
+        let mut counts = Self {
+            main: [0; MAIN_COUNT],
+            offsets: [0; OFFSET_COUNT],
+            lengths: [0; LENGTH_COUNT],
+            extra_bits: 0,
+        };
+        counts.main[269] = usize::from(more);
+        let mut last_match = None;
+        let mut swapped = false;
+        for &token in tokens {
+            if repeats {
+                let this = match token {
+                    EncodeToken::Literal(_) => None,
+                    EncodeToken::RepeatLast => last_match,
+                    EncodeToken::OldOffset { length, offset, .. }
+                    | EncodeToken::Match { length, offset } => {
+                        Some((usize::from(length), offset as usize))
+                    }
+                    EncodeToken::ShortOffset { offset } => Some((2, offset as usize)),
+                };
+                if this.is_some() {
+                    let repeat = last_match == this && token != EncodeToken::RepeatLast;
+                    last_match = this;
+                    if repeat {
+                        counts.main[256] += 1;
+                        swapped = true;
+                        continue;
+                    }
+                }
+            }
+            match token {
+                EncodeToken::Literal(byte) => counts.main[byte as usize] += 1,
+                EncodeToken::RepeatLast => counts.main[256] += 1,
+                EncodeToken::OldOffset {
+                    index,
+                    length,
+                    offset,
+                } => {
+                    counts.main[257 + usize::from(index)] += 1;
+                    let (slot, _) =
+                        old_length_slot_for_match(usize::from(length), offset as usize)?;
+                    counts.lengths[slot] += 1;
+                    counts.extra_bits += usize::from(LENGTH_BITS[slot]);
+                }
+                EncodeToken::ShortOffset { offset } => {
+                    let (slot, _) = short_slot_for_match(offset as usize)?;
+                    counts.main[261 + slot] += 1;
+                    counts.extra_bits += usize::from(SHORT_BITS[slot]);
+                }
+                EncodeToken::Match { length, offset } => {
+                    let (length, offset) = (usize::from(length), offset as usize);
+                    let encoded_length = length - match_length_adjustment(offset);
+                    let (slot, _) = length_slot_for_match(encoded_length)?;
+                    counts.main[270 + slot] += 1;
+                    let (offset_slot, _) = offset_slot_for_match(offset)?;
+                    counts.offsets[offset_slot] += 1;
+                    counts.extra_bits +=
+                        usize::from(LENGTH_BITS[slot]) + usize::from(OFFSET_BITS[offset_slot]);
+                }
+            }
+        }
+        Ok((counts, swapped))
+    }
+
+    fn table_lengths(&self, fixed_table: Option<FixedEncodeTable>) -> [u8; TABLE_COUNT] {
+        if let Some(table) = fixed_table {
+            return table.lengths();
+        }
+        let mut table_lengths = [0u8; TABLE_COUNT];
+        table_lengths[..MAIN_COUNT]
+            .copy_from_slice(&huffman::lengths_for_frequency_array(&self.main, 15));
+        table_lengths[MAIN_COUNT..MAIN_COUNT + OFFSET_COUNT]
+            .copy_from_slice(&huffman::lengths_for_frequency_array(&self.offsets, 15));
+        table_lengths[MAIN_COUNT + OFFSET_COUNT..TABLE_COUNT]
+            .copy_from_slice(&huffman::lengths_for_frequency_array(&self.lengths, 15));
+        table_lengths
+    }
+
+    /// The bits [`write_lz_block`] writes for these tokens under
+    /// `table_lengths`.
+    fn block_bits(&self, header: bool, table_lengths: &[u8; TABLE_COUNT]) -> usize {
+        let mut bits = self.extra_bits;
+        let frequencies = self.main.iter().chain(&self.offsets).chain(&self.lengths);
+        for (&count, &length) in frequencies.zip(table_lengths) {
+            bits += count * usize::from(length);
+        }
+        if header {
+            let level_tokens = encode_table_level_tokens(table_lengths);
+            let level_lengths = level_code_lengths_for_tokens(&level_tokens);
+            bits += 2 + 4 * LEVEL_COUNT;
+            for token in &level_tokens {
+                bits += usize::from(level_lengths[token.symbol]) + usize::from(token.extra_bits);
+            }
+        }
+        bits
+    }
+}
+
+#[cfg(test)]
 fn table_lengths_for_tokens(
     tokens: &[EncodeToken],
     fixed_table: Option<FixedEncodeTable>,
     more: bool,
 ) -> Result<[u8; TABLE_COUNT]> {
-    if let Some(table) = fixed_table {
-        return Ok(table.lengths());
-    }
-    let mut main_frequencies = [0usize; MAIN_COUNT];
-    main_frequencies[269] = usize::from(more);
-    let mut offset_frequencies = [0usize; OFFSET_COUNT];
-    let mut length_frequencies = [0usize; LENGTH_COUNT];
-    for token in tokens {
-        match *token {
-            EncodeToken::Literal(byte) => main_frequencies[byte as usize] += 1,
-            EncodeToken::RepeatLast => main_frequencies[256] += 1,
-            EncodeToken::OldOffset {
-                index,
-                length,
-                offset,
-            } => {
-                main_frequencies[257 + usize::from(index)] += 1;
-                let (slot, _) = old_length_slot_for_match(usize::from(length), offset as usize)?;
-                length_frequencies[slot] += 1;
-            }
-            EncodeToken::ShortOffset { offset } => {
-                let (slot, _) = short_slot_for_match(offset as usize)?;
-                main_frequencies[261 + slot] += 1;
-            }
-            EncodeToken::Match { length, offset } => {
-                let (length, offset) = (usize::from(length), offset as usize);
-                let encoded_length = length - match_length_adjustment(offset);
-                let (slot, _) = length_slot_for_match(encoded_length)?;
-                main_frequencies[270 + slot] += 1;
-                let (offset_slot, _) = offset_slot_for_match(offset)?;
-                offset_frequencies[offset_slot] += 1;
-            }
-        }
-    }
-    let mut table_lengths = [0u8; TABLE_COUNT];
-    table_lengths[..MAIN_COUNT]
-        .copy_from_slice(&huffman::lengths_for_frequency_array(&main_frequencies, 15));
-    table_lengths[MAIN_COUNT..MAIN_COUNT + OFFSET_COUNT].copy_from_slice(
-        &huffman::lengths_for_frequency_array(&offset_frequencies, 15),
-    );
-    table_lengths[MAIN_COUNT + OFFSET_COUNT..TABLE_COUNT].copy_from_slice(
-        &huffman::lengths_for_frequency_array(&length_frequencies, 15),
-    );
-    Ok(table_lengths)
+    Ok(SymbolCounts::of_tokens(tokens, more)?.table_lengths(fixed_table))
 }
 
 fn write_lz_block(
