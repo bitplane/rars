@@ -2293,7 +2293,7 @@ mod tests {
             fn prices_calls_alone(&self) -> bool {
                 false
             }
-            fn screen_options(&self, options: ()) -> () {
+            fn screen_options(&self, options: ()) {
                 options
             }
             fn screened_kinds(&self, _: &[u8]) -> Result<Buffer<FilterKind>> {
@@ -2910,7 +2910,7 @@ mod tests {
             fn prices_calls_alone(&self) -> bool {
                 false
             }
-            fn screen_options(&self, options: ()) -> () {
+            fn screen_options(&self, options: ()) {
                 options
             }
 
@@ -4064,7 +4064,7 @@ mod tests {
         fn prices_calls_alone(&self) -> bool {
             false
         }
-        fn screen_options(&self, options: ()) -> () {
+        fn screen_options(&self, options: ()) {
             options
         }
         fn screened_kinds(&self, _: &[u8]) -> Result<Buffer<FilterKind>> {
