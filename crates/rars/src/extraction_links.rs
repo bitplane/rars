@@ -131,6 +131,9 @@ pub(crate) enum Links<'a> {
     /// Left out, though a legacy link's payload is decoded to keep solid history.
     Skip,
     Emit(&'a mut MakeLink<'a>),
+    /// [`Self::Emit`] while the flag is set and [`Self::AsPayload`] otherwise,
+    /// so a selector can pass over a solid link without making it.
+    EmitChosen(&'a mut MakeLink<'a>, &'a std::cell::Cell<bool>),
     /// Opened as a member; a RAR 5 redirection only when it carries a data area.
     AsPayload,
 }
@@ -148,7 +151,16 @@ impl<'a> Links<'a> {
         match self {
             Self::Skip => Links::Skip,
             Self::Emit(link) => Links::Emit(&mut **link),
+            Self::EmitChosen(link, chosen) => Links::EmitChosen(&mut **link, chosen),
             Self::AsPayload => Links::AsPayload,
+        }
+    }
+
+    fn emitter(&mut self) -> Option<&mut MakeLink<'a>> {
+        match self {
+            Self::Emit(link) => Some(&mut **link),
+            Self::EmitChosen(link, chosen) if chosen.get() => Some(&mut **link),
+            _ => None,
         }
     }
 
@@ -156,7 +168,8 @@ impl<'a> Links<'a> {
         match self {
             Self::Skip => LinkMode::Skip,
             Self::Emit(_) => LinkMode::Emit,
-            Self::AsPayload => LinkMode::AsPayload,
+            Self::EmitChosen(_, chosen) if chosen.get() => LinkMode::Emit,
+            Self::EmitChosen(..) | Self::AsPayload => LinkMode::AsPayload,
         }
     }
 
@@ -167,7 +180,7 @@ impl<'a> Links<'a> {
         redirection: &crate::rar50::FileRedirection,
         options: &ArchiveReadOptions<'_>,
     ) -> Result<()> {
-        let Self::Emit(link) = self else {
+        let Some(link) = self.emitter() else {
             return Ok(());
         };
         options.check_cancelled()?;
@@ -228,10 +241,10 @@ pub(crate) fn divert_legacy_link(
     if !legacy_meta_is_link(meta) {
         return Ok(false);
     }
-    let link = match links {
-        Links::Skip => return Ok(true),
-        Links::AsPayload => return Ok(false),
-        Links::Emit(link) => link,
+    let link = match links.mode() {
+        LinkMode::Skip => return Ok(true),
+        LinkMode::AsPayload => return Ok(false),
+        LinkMode::Emit => links.emitter().expect("emitting links"),
     };
     (|| {
         control.check()?;
@@ -281,11 +294,11 @@ pub(crate) fn decode_legacy_output(
     open: impl FnOnce() -> Result<Box<dyn Write>>,
     decode: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<Option<Box<dyn Write>>> {
-    let mut writer: Box<dyn Write> = match links {
+    let mut writer: Box<dyn Write> = match links.mode() {
         _ if !legacy_meta_is_link(meta) => open()?,
-        Links::AsPayload => open()?,
-        Links::Skip => Box::new(std::io::sink()),
-        Links::Emit(_) => {
+        LinkMode::AsPayload => open()?,
+        LinkMode::Skip => Box::new(std::io::sink()),
+        LinkMode::Emit => {
             let mut target = Buffer::new(allowance);
             decode(&mut target)?;
             divert_legacy_link(meta, &target, links, control)?;
@@ -312,6 +325,20 @@ mod tests {
             host_os: 3,
             is_directory: false,
         }
+    }
+
+    #[test]
+    fn emitted_legacy_targets_are_capped_at_64_kib() {
+        let size = LEGACY_TARGET_LIMIT + 1;
+        assert!(check_legacy_size(&meta(), LEGACY_TARGET_LIMIT, LinkMode::Emit).is_ok());
+        assert!(check_legacy_size(&meta(), size, LinkMode::AsPayload).is_ok());
+        let error = check_legacy_size(&meta(), size, LinkMode::Emit).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("legacy symbolic link target exceeds 64 KiB"),
+            "{error}"
+        );
     }
 
     #[test]
