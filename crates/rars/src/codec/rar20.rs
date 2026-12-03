@@ -17,6 +17,7 @@ mod history_tests;
 #[cfg(test)]
 mod match_copy_tests;
 
+use super::bit_reader::{self, fill_levels, BitFormat};
 use super::packed_window::DRAINED;
 use super::workspace::{Allowance, Buffer};
 use super::{Error, Result, RAR20_ENDED_EARLY};
@@ -398,16 +399,16 @@ impl Reader20State {
                     }
                     let count = 3 + self.bits.read_bits(2)? as usize;
                     let value = new_levels[pos - 1];
-                    fill_levels(&mut new_levels, &mut pos, count, value)?;
+                    fill_levels::<Rar20Bits>(&mut new_levels, &mut pos, count, value)?;
                 }
                 17 => {
                     let count = 3 + self.bits.read_bits(3)? as usize;
-                    fill_levels(&mut new_levels, &mut pos, count, 0)?;
+                    fill_levels::<Rar20Bits>(&mut new_levels, &mut pos, count, 0)?;
                 }
                 _ => {
                     // 18: the pre-table contains exactly 19 symbols.
                     let count = 11 + self.bits.read_bits(7)? as usize;
-                    fill_levels(&mut new_levels, &mut pos, count, 0)?;
+                    fill_levels::<Rar20Bits>(&mut new_levels, &mut pos, count, 0)?;
                 }
             }
         }
@@ -793,18 +794,6 @@ struct AudioState {
     dif: [u32; 11],
 }
 
-fn fill_levels(levels: &mut [u8], pos: &mut usize, count: usize, value: u8) -> Result<()> {
-    let end = pos
-        .checked_add(count)
-        .ok_or(Error::InvalidData("RAR 2.0 table run overflows"))?;
-    let end = end.min(levels.len());
-    for item in &mut levels[*pos..end] {
-        *item = value;
-    }
-    *pos = end;
-    Ok(())
-}
-
 #[derive(Debug)]
 struct Huffman<const LOOKUP: bool = true> {
     state: super::canonical::Huffman,
@@ -852,7 +841,7 @@ impl<const LOOKUP: bool> Huffman<LOOKUP> {
     fn decode(&self, bits: &mut BitReader) -> Result<usize> {
         if !LOOKUP {
             return self.state.decode(
-                || bits.read_bit(),
+                || bits.read_bit().map(u16::from),
                 "RAR 2.0 empty Huffman table",
                 "RAR 2.0 invalid Huffman code",
             );
@@ -892,116 +881,16 @@ fn validate_huffman_counts(count: &[u16; 16]) -> Result<()> {
 }
 
 #[derive(Debug)]
-struct BitReader {
-    input: Buffer<u8>,
-    bit_pos: usize,
-    // Bit position to refill the window at; `DRAINED` once the source is.
-    refill_at: usize,
+struct Rar20Bits;
+
+impl BitFormat for Rar20Bits {
+    const TOO_WIDE: &'static str = "RAR 2.0 bit read is too wide";
+    const TABLE_RUN_OVERFLOWS: &'static str = "RAR 2.0 table run overflows";
 }
 
+type BitReader = bit_reader::BitReader<Rar20Bits>;
+
 impl BitReader {
-    fn with_allowance(allowance: &Allowance) -> Self {
-        Self {
-            input: Buffer::new(allowance),
-            bit_pos: 0,
-            refill_at: DRAINED,
-        }
-    }
-
-    fn streaming(allowance: &Allowance) -> Self {
-        Self {
-            refill_at: 0,
-            ..Self::with_allowance(allowance)
-        }
-    }
-
-    #[inline]
-    fn top_up(&mut self, src: &mut dyn Read) -> Result<()> {
-        if self.bit_pos >= self.refill_at {
-            self.refill_at = super::packed_window::refill(&mut self.input, &mut self.bit_pos, src)?;
-        }
-        Ok(())
-    }
-
-    fn try_clone(&self) -> Result<Self> {
-        Ok(Self {
-            input: Buffer::copied(&self.input, &self.input.allowance())?,
-            bit_pos: self.bit_pos,
-            refill_at: self.refill_at,
-        })
-    }
-    fn append(&mut self, input: &[u8]) -> Result<()> {
-        self.compact();
-        self.input.extend_from_slice(input)
-    }
-
-    fn compact(&mut self) {
-        let bytes = self.bit_pos / 8;
-        if bytes == 0 {
-            return;
-        }
-        self.input.discard_prefix(bytes);
-        self.bit_pos -= bytes * 8;
-    }
-
-    #[inline]
-    fn read_bit(&mut self) -> Result<u16> {
-        let byte = *self
-            .input
-            .get(self.bit_pos / 8)
-            .ok_or(Error::NeedMoreInput)?;
-        let bit = (byte >> (7 - self.bit_pos % 8)) & 1;
-        self.bit_pos += 1;
-        Ok(u16::from(bit))
-    }
-
-    fn read_bits(&mut self, count: u8) -> Result<u32> {
-        let value = self.peek_bits(count)?;
-        self.bit_pos += count as usize;
-        Ok(value)
-    }
-
-    fn peek_bits(&self, count: u8) -> Result<u32> {
-        if count > 24 {
-            return Err(Error::InvalidData("RAR 2.0 bit read is too wide"));
-        }
-        if count == 0 {
-            return Ok(0);
-        }
-        // The at most four bytes the bits span, read at once and shifted
-        // into place.
-        let byte_pos = self.bit_pos / 8;
-        let bit_offset = self.bit_pos % 8;
-        let needed = (bit_offset + usize::from(count)).div_ceil(8);
-        let bytes = self
-            .input
-            .get(byte_pos..byte_pos + needed)
-            .ok_or(Error::NeedMoreInput)?;
-        let word = bytes.iter().fold(0u32, |w, &b| (w << 8) | u32::from(b));
-        let shift = needed * 8 - bit_offset - usize::from(count);
-        Ok((word >> shift) & ((1u32 << count) - 1))
-    }
-
-    /// The next 15 bits, most significant first, with zeros past the end of
-    /// the input, and how many of them are real (at most 15).
-    #[inline]
-    fn peek15(&self) -> (u32, usize) {
-        let byte_pos = self.bit_pos / 8;
-        let bit_offset = self.bit_pos % 8;
-        let rest = self.input.get(byte_pos..).unwrap_or_default();
-        let (word, available) = match rest {
-            [a, b, c, ..] => (u32::from_be_bytes([0, *a, *b, *c]), 15),
-            [a, b] => (
-                u32::from_be_bytes([0, *a, *b, 0]),
-                (16 - bit_offset).min(15),
-            ),
-            [a] => (u32::from_be_bytes([0, *a, 0, 0]), 8 - bit_offset),
-            [] => (0, 0),
-        };
-        let peek = (word >> (24 - bit_offset - 15)) & 0x7fff;
-        (peek, available)
-    }
-
     fn remaining_bytes_from_current(&self) -> usize {
         self.input.len().saturating_sub(self.bit_pos / 8)
     }
@@ -1011,13 +900,6 @@ impl BitReader {
     fn only_zero_padding_left(&self) -> bool {
         let left = (self.input.len() * 8).saturating_sub(self.bit_pos);
         self.refill_at == DRAINED && left < 8 && self.peek_bits(left as u8) == Ok(0)
-    }
-}
-
-#[cfg(all(test, feature = "write"))]
-impl BitReader {
-    fn new() -> Self {
-        Self::with_allowance(&Allowance::default())
     }
 }
 

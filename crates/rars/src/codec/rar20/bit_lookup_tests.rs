@@ -25,7 +25,7 @@ fn word_reads_preserve_values_errors_and_positions_at_every_alignment_and_tail()
                 bits.append(&input).unwrap();
                 for position in 0..=size * 8 + 8 {
                     bits.bit_pos = position;
-                    let expected = original_peek(&input, position, 1).map(|bit| bit as u16);
+                    let expected = original_peek(&input, position, 1).map(|bit| bit as u8);
                     assert_eq!(bits.read_bit(), expected);
                     assert_eq!(bits.bit_pos, position + usize::from(expected.is_ok()));
                     for count in 0..=25 {
