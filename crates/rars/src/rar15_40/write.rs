@@ -1,4 +1,5 @@
 use super::*;
+use crate::codec::byte_stats::counts_entropy;
 use crate::codec::rar13::{
     unpack15_encode_with_options_and_progress, EncodeOptions as Rar15EncodeOptions, Unpack15Encoder,
 };
@@ -1296,24 +1297,6 @@ fn differences_look_random(data: &[u8]) -> bool {
     counts
         .iter()
         .all(|counts| counts_entropy(counts) > REDUCED_SEARCH_RANDOM_ABOVE_BITS)
-}
-
-/// The entropy in bits a symbol of the distribution `counts` describes, 8
-/// for an empty one.
-fn counts_entropy(counts: &[u32; 256]) -> f64 {
-    let total: u64 = counts.iter().map(|&count| u64::from(count)).sum();
-    if total == 0 {
-        return 8.0;
-    }
-    let total = total as f64;
-    counts
-        .iter()
-        .filter(|&&count| count != 0)
-        .map(|&count| {
-            let p = f64::from(count) / total;
-            -p * p.log2()
-        })
-        .sum()
 }
 
 impl crate::filter_search::FilterSearch for Rar29Search {

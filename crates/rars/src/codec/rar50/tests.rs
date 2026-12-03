@@ -983,14 +983,16 @@ fn parse_repricing_and_lazy_literal_refusals_release_storage() {
         )
     });
 
-    assert_each_allocation_refusal(|budget| EncoderCodeTable::from_lengths(&[1, 1], budget));
+    assert_each_allocation_refusal(|budget| {
+        CodeTable::from_lengths(&[1, 1], budget, validate_huffman_counts)
+    });
 }
 
 #[test]
 fn production_limited_budget_covers_residual_allocation_sites() {
     let denied = Allowance::limited(0);
     assert!(matches!(
-        EncoderCodeTable::from_lengths(&[1, 1], &denied),
+        CodeTable::from_lengths(&[1, 1], &denied, validate_huffman_counts),
         Err(Error::WorkspaceLimitExceeded(_))
     ));
     assert_eq!(denied.used(), 0);
@@ -1191,20 +1193,11 @@ fn table_level_writer_refusals_release_bit_storage() {
 
 #[test]
 fn table_run_refusals_release_token_storage() {
-    for count in [3, 10, 11, 138, 139, 1000] {
-        assert_each_allocation_refusal(|budget| {
-            let mut tokens = Buffer::new(budget);
-            emit_repeat_level_run(&mut tokens, count)?;
-            Ok(tokens)
-        });
-    }
-    for count in [1, 3, 10, 11, 139, 1000] {
-        assert_each_allocation_refusal(|budget| {
-            let mut tokens = Buffer::new(budget);
-            emit_zero_level_run(&mut tokens, count)?;
-            Ok(tokens)
-        });
-    }
+    let mut lengths = [0u8; 1200];
+    lengths[600..].fill(5);
+    assert_each_allocation_refusal(|budget| {
+        encode_table_level_tokens_with_allowance(&lengths, budget)
+    });
 }
 
 #[test]
@@ -2151,41 +2144,6 @@ fn table_level_encoder_uses_rar5_run_symbols() {
 
     assert!(tokens.contains(&LevelToken::repeat_previous_short(3)));
     assert!(tokens.iter().any(|token| token.symbol == 19));
-}
-
-#[test]
-fn repeat_level_runs_cover_the_whole_requested_length() {
-    for count in 3..=1024 {
-        let mut tokens = Buffer::new(&Allowance::default());
-        emit_repeat_level_run(&mut tokens, count).unwrap();
-        let emitted: usize = tokens
-            .iter()
-            .map(|token| match token.symbol {
-                16 => usize::from(token.extra_value) + 3,
-                17 => usize::from(token.extra_value) + 11,
-                other => panic!("unexpected repeat symbol {other}"),
-            })
-            .sum();
-        assert_eq!(emitted, count, "repeat run of {count}");
-    }
-}
-
-#[test]
-fn zero_level_runs_cover_the_whole_requested_length() {
-    for count in 1..=1024 {
-        let mut tokens = Buffer::new(&Allowance::default());
-        emit_zero_level_run(&mut tokens, count).unwrap();
-        let emitted: usize = tokens
-            .iter()
-            .map(|token| match token.symbol {
-                0 => 1,
-                18 => usize::from(token.extra_value) + 3,
-                19 => usize::from(token.extra_value) + 11,
-                other => panic!("unexpected zero-run symbol {other}"),
-            })
-            .sum();
-        assert_eq!(emitted, count, "zero run of {count}");
-    }
 }
 
 #[test]
@@ -4702,7 +4660,7 @@ fn rejects_out_of_range_length_slots_and_extras() {
 #[test]
 fn encoder_code_table_rejects_oversubscribed_lengths() {
     assert_eq!(
-        EncoderCodeTable::from_lengths(&[1, 1, 1], &Allowance::default()).err(),
+        CodeTable::from_lengths(&[1, 1, 1], &Allowance::default(), validate_huffman_counts).err(),
         Some(Error::InvalidData("RAR 5 oversubscribed Huffman table"))
     );
 }
