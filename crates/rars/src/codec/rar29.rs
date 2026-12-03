@@ -1139,11 +1139,7 @@ impl Reader29State {
     }
 
     fn parse_vm_code_owned(&mut self, first_byte: u32, data: Buffer<u8>) -> Result<()> {
-        let mut vm = BitReader {
-            input: data,
-            bit_pos: 0,
-            refill_at: DRAINED,
-        };
+        let mut vm = BitReader::from_buffer(data);
         let program_index = if first_byte & 0x80 != 0 {
             let value = vm.read_encoded_u32()?;
             if value == 0 {

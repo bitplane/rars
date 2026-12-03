@@ -41,10 +41,17 @@ impl<F: BitFormat> BitReader<F> {
     }
 
     pub(super) fn from_bytes_with_allowance(input: &[u8], allowance: &Allowance) -> Result<Self> {
-        Ok(Self {
-            input: Buffer::copied(input, allowance)?,
-            ..Self::with_allowance(allowance)
-        })
+        Buffer::copied(input, allowance).map(Self::from_buffer)
+    }
+
+    /// A reader over all of `input`, with no source to refill from.
+    pub(super) fn from_buffer(input: Buffer<u8>) -> Self {
+        Self {
+            input,
+            bit_pos: 0,
+            refill_at: DRAINED,
+            format: PhantomData,
+        }
     }
 
     pub(super) fn try_clone(&self) -> Result<Self> {
