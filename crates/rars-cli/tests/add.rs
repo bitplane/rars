@@ -269,6 +269,7 @@ fn adding_gives_the_same_bytes_at_any_thread_count() {
         ("rar29", &["--format", "rar29"][..]),
         ("rar20", &["--format", "rar20"][..]),
         ("rar15", &["--format", "rar15"][..]),
+        ("rar14", &["--format", "rar14"][..]),
     ] {
         let root = scratch::case(&format!("add-threads-{case}"));
         inputs(&root);

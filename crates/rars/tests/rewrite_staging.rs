@@ -1179,8 +1179,20 @@ fn copying_rewrites_code_what_cannot_be_copied() {
     );
 }
 
-/// Each RAR 1.5-4.x file's name and packed bytes, in archive order.
+/// Each RAR 1.3-4.x file's name and packed bytes, in archive order.
 fn legacy_packed_files(archive: &rars::Archive) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if let Some(rar13) = archive.as_rar13() {
+        return rar13
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_directory())
+            .map(|entry| {
+                let mut packed = Vec::new();
+                entry.write_packed_data(rar13, &mut packed).unwrap();
+                (entry.name.clone(), packed)
+            })
+            .collect();
+    }
     let legacy = archive.as_rar15_40().unwrap();
     legacy
         .files()
@@ -1285,10 +1297,12 @@ fn copying_rewrites_keep_legacy_packed_data_and_add_members() {
         Option<&'static [u8]>,
         usize,
     );
-    // RAR 1.5 and 2.0 encryption has no salt and no password check, so their
-    // encrypted files are coded again; an empty one decodes to nothing under
-    // any key and is copied.
-    let cases: [Case; 7] = [
+    // RAR 1.3 to 2.0 encryption has no salt and no password check, so their
+    // encrypted files are coded again; from RAR 1.5 an empty one decodes to
+    // nothing under any key and is copied.
+    let cases: [Case; 9] = [
+        (ArchiveVersion::Rar14, "plain", plain, None, 0),
+        (ArchiveVersion::Rar14, "encrypted", encrypted, secret, 3),
         (ArchiveVersion::Rar15, "plain", plain, None, 0),
         (ArchiveVersion::Rar15, "encrypted", encrypted, secret, 2),
         (ArchiveVersion::Rar20, "plain", plain, None, 0),
@@ -1326,7 +1340,7 @@ fn copying_rewrites_keep_legacy_packed_data_and_add_members() {
         assert_eq!(written.pop().unwrap().0, b"added", "{case}");
         if coded == 0 {
             assert_eq!(written, expected, "{case}: packed data is copied as it is");
-        } else {
+        } else if coded == 2 {
             assert_eq!(written[2], expected[2], "{case}: the empty file is copied");
         }
         for (name, data) in [
@@ -1355,17 +1369,19 @@ fn copying_rewrites_keep_legacy_packed_data_and_add_members() {
 fn copying_legacy_rewrites_code_what_cannot_be_copied() {
     let root = scratch::case("rewrite-copying-legacy-fallbacks");
     // A solid archive's members continue each other's dictionary.
-    let solid = legacy_copying_source(
-        ArchiveVersion::Rar29,
-        |builder| builder.solid(true),
-        false,
-        &root.join("solid.rar"),
-        None,
-    );
-    let (_, payloads) = solid
-        .rewrite_builder_copying(ArchiveReadOptions::default())
-        .unwrap();
-    assert_eq!(payloads.len(), 3);
+    for version in [ArchiveVersion::Rar14, ArchiveVersion::Rar29] {
+        let solid = legacy_copying_source(
+            version,
+            |builder| builder.solid(true),
+            false,
+            &root.join(format!("solid-{version:?}.rar")),
+            None,
+        );
+        let (_, payloads) = solid
+            .rewrite_builder_copying(ArchiveReadOptions::default())
+            .unwrap();
+        assert_eq!(payloads.len(), 3, "{version:?}");
+    }
 
     // A wrong password leaves encrypted files to the decoder, which refuses it.
     let mut builder = Builder::new(ArchiveVersion::Rar29).password(Some(b"secret".to_vec()));

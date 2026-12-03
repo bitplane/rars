@@ -155,6 +155,55 @@ pub fn write_compressed_archive(
 pub(crate) struct BorrowedFileEntry<'a> {
     pub(crate) file: FileEntry<'a>,
     pub(crate) source: Option<&'a EntrySource>,
+    /// Packed data carried over from another archive, written in place of
+    /// coding the source.
+    pub(crate) copied: Option<&'a CopiedMember>,
+}
+
+/// A plain member's packed data in a non-solid RAR 1.3 archive, with the
+/// header fields a reader needs to decode it.
+#[derive(Debug, Clone)]
+pub(crate) struct CopiedMember {
+    method: u8,
+    file_crc: u16,
+    unpacked_size: u32,
+    source: crate::source::ArchiveSource,
+    range: std::ops::Range<usize>,
+}
+
+impl CopiedMember {
+    /// Each of `entries`' packed data and the header fields that go with it,
+    /// when it decodes on its own. RAR 1.3 encryption has neither a salt nor
+    /// a password check, so nothing could show that the password given opens
+    /// an encrypted member: those are coded again.
+    pub(crate) fn of_entries(
+        archive: &super::Archive,
+        entries: &[&super::Entry],
+    ) -> Vec<Option<Self>> {
+        entries
+            .iter()
+            .map(|entry| {
+                let header = &entry.header;
+                let copies = !archive.main.is_solid()
+                    && !archive.main.is_volume()
+                    && header.flags & LHD_SOLID == 0
+                    && !entry.is_encrypted()
+                    && !entry.is_split_before()
+                    && !entry.is_split_after()
+                    && !entry.cut_short
+                    && !entry.is_directory()
+                    && header.unp_ver == DEFAULT_UNP_VER
+                    && entry.packed_range.len() as u64 == u64::from(header.pack_size);
+                copies.then(|| Self {
+                    method: header.method,
+                    file_crc: header.file_crc,
+                    unpacked_size: header.unp_size,
+                    source: archive.source.clone(),
+                    range: entry.packed_range.clone(),
+                })
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn write_archive_with_sources(
@@ -264,6 +313,7 @@ struct Member<'a> {
     file_attr: u8,
     password: Option<&'a [u8]>,
     file_comment: Option<&'a [u8]>,
+    copied: Option<&'a CopiedMember>,
     /// [`Self::unpacked_size`], once asked.
     size: std::sync::OnceLock<u64>,
 }
@@ -288,6 +338,7 @@ impl<'a> Member<'a> {
             file_attr: entry.file_attr,
             password: entry.password,
             file_comment: entry.file_comment,
+            copied: None,
             size: std::sync::OnceLock::new(),
         }
     }
@@ -297,6 +348,7 @@ impl<'a> Member<'a> {
         if let Some(source) = entry.source {
             member.bytes = MemberBytes::NamedSource(source, entry.file.name);
         }
+        member.copied = entry.copied;
         member
     }
 
@@ -308,6 +360,7 @@ impl<'a> Member<'a> {
             file_attr: entry.file_attr,
             password: entry.password.as_deref(),
             file_comment: entry.file_comment.as_deref(),
+            copied: None,
             size: std::sync::OnceLock::new(),
         }
     }
@@ -316,6 +369,9 @@ impl<'a> Member<'a> {
     /// every stage has to see the size the header was written with. A
     /// source that changes size is still caught where it is read.
     fn unpacked_size(&self) -> Result<usize> {
+        if let Some(copied) = self.copied {
+            return Ok(copied.unpacked_size as usize);
+        }
         let size = match self.size.get() {
             Some(&size) => size,
             None => {
@@ -375,6 +431,13 @@ fn write_archive_to(
         return Err(Error::UnsupportedVersion(options.target));
     }
     validate_plan(options, coding.shape())?;
+    // A solid member continues the dictionary of the one before it, which a
+    // copied member's packed data never filled.
+    if options.features.solid && members.iter().any(|member| member.copied.is_some()) {
+        return Err(Error::InvalidArgument(
+            "copied members cannot be written into a solid archive",
+        ));
+    }
     if coding.is_filtered() {
         return Err(Error::UnsupportedWriterOption {
             target: options.target,
@@ -496,9 +559,12 @@ fn write_independent(
             let unpacked_size = measure(member)?;
             let streams = coding.compresses()
                 && unpacked_size as u64 > stream_above
-                && member.bytes.source().is_some();
+                && member.bytes.source().is_some()
+                && member.copied.is_none();
             let charge = if member.file_attr & 0x10 != 0 {
                 None
+            } else if member.copied.is_some() {
+                Some(WRITE_WORKSPACE)
             } else if streams {
                 Some(streamed_workspace())
             } else {
@@ -522,6 +588,9 @@ fn write_independent(
             if streams {
                 return Ok(Independent::Streams(permit));
             }
+            if member.copied.is_some() {
+                return Ok(Independent::Copied(permit));
+            }
             encode_member(
                 member,
                 options,
@@ -543,6 +612,13 @@ fn write_independent(
         |member, prepared| {
             let encoded = match prepared {
                 Independent::Coded(encoded) => Some(encoded),
+                Independent::Copied(permit) => {
+                    let _held = permit;
+                    write_copied_member(output, member, options, work, resources).map_err(
+                        |error| crate::write_stream::member_error(error, member.name, "writing"),
+                    )?;
+                    None
+                }
                 Independent::Streams(permit) => encode_member(
                     member,
                     options,
@@ -580,6 +656,8 @@ enum Independent<'a> {
     Coded(EncodedMember<'a>),
     /// Coded as it is written, with the charge it was let in with.
     Streams(Option<crate::streaming::MemoryPermit>),
+    /// Its packed data is copied from another archive, not coded here.
+    Copied(Option<crate::streaming::MemoryPermit>),
 }
 
 struct EncodedMember<'a> {
@@ -1148,6 +1226,50 @@ fn write_member(
             Ok(())
         }
     }
+}
+
+/// Writes a member whose packed data is copied from another archive as it
+/// is, behind a header written again with the source's method and checksum.
+fn write_copied_member(
+    output: &mut CancellableOutput<'_, '_>,
+    member: &Member<'_>,
+    options: WriterOptions,
+    work: &WorkTracker<'_>,
+    resources: &WriterResources,
+) -> Result<()> {
+    let copied = member
+        .copied
+        .expect("only copied members are written as copied");
+    work.check()?;
+    if member.password.is_some() {
+        return Err(Error::InvalidArgument(
+            "a copied RAR 1.3 member cannot be encrypted",
+        ));
+    }
+    let packed_size = u32::try_from(copied.range.len())
+        .map_err(|_| Error::InvalidArgument("RAR 1.3 file is larger than 32-bit size fields"))?;
+    let header = member_header(
+        member,
+        options,
+        copied.unpacked_size as usize,
+        copied.file_crc,
+        packed_size,
+        copied.method,
+    )?;
+    output.writer().write_all(&header)?;
+    let mut reader = copied.source.owned_range_reader(copied.range.clone())?;
+    let packed_size = u64::from(packed_size);
+    if crate::write_stream::copy_in_blocks(&mut reader, packed_size, output.writer(), resources)?
+        != packed_size
+    {
+        return Err(Error::SourceChanged(
+            "copied member's source archive ended early",
+        ));
+    }
+    if !work.advance(u64::from(copied.unpacked_size)) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
 }
 
 fn member_header(
@@ -2347,6 +2469,7 @@ mod tests {
                     file_comment: entry.file_comment.as_deref(),
                 },
                 source: Some(&entry.source),
+                copied: None,
             })
             .collect();
         let write = |resources: &super::WriterResources| {
