@@ -3653,6 +3653,47 @@ mod tests {
     }
 
     #[test]
+    fn solid_volume_extraction_starts_history_at_the_first_compressed_member() {
+        let text = b"the first compressed member starts the solid history; ".repeat(40);
+        let more = b"and the next one carries it on from there. ".repeat(40);
+        let entry = |name, data, file_attr| FileEntry {
+            name,
+            data,
+            file_time: 0,
+            file_attr,
+            password: None,
+            file_comment: None,
+        };
+        let input = [
+            entry(&b"empty.txt"[..], &b""[..], 0x20),
+            entry(&b"docs"[..], &b""[..], 0x10),
+            entry(&b"first.txt"[..], &text[..], 0x20),
+            entry(&b"second.txt"[..], &more[..], 0x20),
+        ];
+        let mut features = FeatureSet::store_only();
+        features.solid = true;
+        let options = WriterOptions {
+            target: ArchiveVersion::Rar14,
+            features,
+            ..WriterOptions::default()
+        };
+        let bytes = write_compressed_archive(&input, options).unwrap();
+        let archive = Archive::parse(&bytes).unwrap();
+        assert!(archive.main.is_solid());
+        assert!(archive.entries[2].header.method != METHOD_STORE);
+        assert!(archive.entries[3].header.method != METHOD_STORE);
+
+        let volumes = collect_extract_volumes(std::slice::from_ref(&archive), None).unwrap();
+        let single = collect_extract(&archive, None).unwrap();
+        assert_eq!(volumes.len(), input.len());
+        for ((from_volumes, from_single), input) in volumes.iter().zip(&single).zip(&input) {
+            assert_eq!(from_volumes.name, input.name);
+            assert_eq!(from_volumes.data, input.data);
+            assert_eq!(from_single.data, input.data);
+        }
+    }
+
+    #[test]
     #[cfg(feature = "encryption")]
     fn writes_and_reads_encrypted_compressed_archive() {
         let input = [FileEntry {

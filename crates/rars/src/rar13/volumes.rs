@@ -20,7 +20,6 @@ pub(super) fn extract(
     let mut budget = OutputBudget::new(options);
     let mut unpack15 = Decoder15::with_allowance(allowance);
     unpack15.read_control = budget.control.clone();
-    let mut extracted_count = 0usize;
     let mut skip = feed.first_file();
 
     loop {
@@ -31,7 +30,8 @@ pub(super) fn extract(
             if !feed.take_member() {
                 return Ok(());
             }
-            let solid = volume.main.is_solid() && extracted_count != 0;
+            // Until a compressed member has decoded there is no history to carry on from.
+            let solid = volume.main.is_solid() && unpack15.state.is_some();
             if entry.is_split_before() {
                 return Err(Error::InvalidHeader(
                     "RAR 1.3 split entry flags are inconsistent",
@@ -52,10 +52,7 @@ pub(super) fn extract(
                     solid,
                     open,
                 ) {
-                    Ok(last) => {
-                        extracted_count += 1;
-                        last
-                    }
+                    Ok(last) => last,
                     Err(SplitFailure { error, last: None }) => return Err(error),
                     // The member's last volume is in hand, so a member error
                     // handler can carry on past it, as for any other member.
@@ -72,9 +69,8 @@ pub(super) fn extract(
                             Resume::Fresh => {
                                 unpack15.reset();
                                 unpack15.read_control = budget.control.clone();
-                                extracted_count = 0;
                             }
-                            Resume::Solid => extracted_count += 1,
+                            Resume::Solid => {}
                         }
                         *last
                     }
@@ -87,7 +83,6 @@ pub(super) fn extract(
                 options.check_cancelled()?;
                 let _ = open(&meta)?;
                 options.check_cancelled()?;
-                extracted_count += 1;
                 continue;
             }
             options.check_cancelled()?;
@@ -114,9 +109,8 @@ pub(super) fn extract(
                 Some(Resume::Fresh) => {
                     unpack15.reset();
                     unpack15.read_control = budget.control.clone();
-                    extracted_count = 0;
                 }
-                Some(Resume::Solid) | None => extracted_count += 1,
+                Some(Resume::Solid) | None => {}
             }
         }
         if let Some(last) = resume {
