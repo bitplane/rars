@@ -378,6 +378,8 @@ fn write_archive_to(
         });
     }
 
+    let coding = level_coding(options, &coding).clone();
+
     let mut head = Vec::new();
     write_main_header(&mut head, options.features, archive_comment)?;
     output.writer().write_all(&head)?;
@@ -1362,6 +1364,7 @@ fn split_member(
             because: None,
         });
     }
+    let coding = level_coding(options, coding);
     let unpacked_size = member
         .unpacked_size()
         .and_then(|size| validate_member(member.name, size).map(|()| size))
@@ -1801,6 +1804,14 @@ fn report_compression_entry(
             name,
             input_bytes,
         });
+    }
+}
+
+/// Level 0 stores, as `--store` does, whether or not the archive is solid.
+fn level_coding(options: WriterOptions, coding: &MemberCoding) -> &MemberCoding {
+    match coding {
+        MemberCoding::Compressed if options.compression_level == Some(0) => &MemberCoding::Stored,
+        coding => coding,
     }
 }
 
@@ -5613,5 +5624,89 @@ mod tests {
             ("seekable_encrypted", "240181:7df228a2"),
         ];
         crate::write_stream::assert_fingerprints(&cases, &expected);
+    }
+
+    #[test]
+    fn level_zero_stores_solid_members_as_rar_2_9_does() {
+        let text = b"level zero stores, level zero stores, level zero stores".repeat(40);
+        let rar13_entry = |name: &'static [u8]| FileEntry {
+            name,
+            data: &text,
+            file_time: 0,
+            file_attr: 0x20,
+            password: None,
+            file_comment: None,
+        };
+        let rar29_entry = |name: &'static [u8]| crate::rar15_40::FileEntry {
+            name,
+            data: &text,
+            file_time: 0,
+            file_attr: 0x20,
+            host_os: 3,
+            password: None,
+            file_comment: None,
+        };
+        for solid in [false, true] {
+            let mut options = WriterOptions::default();
+            options.features.solid = solid;
+            options.compression_level = Some(0);
+            let archive =
+                write_compressed_archive(&[rar13_entry(b"A.TXT"), rar13_entry(b"B.TXT")], options)
+                    .unwrap();
+            let methods: Vec<_> = Archive::parse(&archive)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|entry| entry.header.method)
+                .collect();
+            assert_eq!(methods, [METHOD_STORE; 2], "RAR 1.3, solid: {solid}");
+            let extracted: Vec<_> = collect_extract(&Archive::parse(&archive).unwrap(), None)
+                .unwrap()
+                .into_iter()
+                .map(|entry| (entry.name, entry.data))
+                .collect();
+            assert_eq!(
+                extracted,
+                [
+                    (b"A.TXT".to_vec(), text.clone()),
+                    (b"B.TXT".to_vec(), text.clone())
+                ],
+                "RAR 1.3, solid: {solid}"
+            );
+
+            let mut options = crate::rar15_40::WriterOptions {
+                target: crate::ArchiveVersion::Rar29,
+                ..Default::default()
+            };
+            options.features.solid = solid;
+            options.compression_level = Some(0);
+            let archive = crate::rar15_40::write_compressed_archive(
+                &[rar29_entry(b"a.txt"), rar29_entry(b"b.txt")],
+                options,
+            )
+            .unwrap();
+            let methods: Vec<_> = crate::rar15_40::Archive::parse(&archive)
+                .unwrap()
+                .files()
+                .map(|header| header.method)
+                .collect();
+            assert_eq!(methods, [0x30; 2], "RAR 2.9, solid: {solid}");
+        }
+
+        let options = WriterOptions {
+            compression_level: Some(0),
+            ..Default::default()
+        };
+        let volumes = write_compressed_volumes(rar13_entry(b"A.TXT"), options, 1024).unwrap();
+        let volumes: Vec<_> = volumes
+            .iter()
+            .map(|volume| Archive::parse(volume).unwrap())
+            .collect();
+        assert!(volumes.len() > 1);
+        for volume in &volumes {
+            assert_eq!(volume.entries[0].header.method, METHOD_STORE);
+        }
+        let extracted = collect_extract_volumes(&volumes, None).unwrap();
+        assert_eq!(extracted[0].data, text);
     }
 }
