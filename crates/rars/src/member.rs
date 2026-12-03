@@ -51,6 +51,15 @@ impl<'a> ArchiveMemberRef<'a> {
         }
     }
 
+    /// Whether this header's member continues into a later volume.
+    pub(crate) fn is_split_after(self) -> bool {
+        match self {
+            Self::Rar13(entry) => entry.is_split_after(),
+            Self::Rar15To40(file) => file.is_split_after(),
+            Self::Rar50Plus(file) => file.is_split_after(),
+        }
+    }
+
     /// Whether this member declares a dependency on preceding decoded history.
     /// RAR 1.3 has no member flag; consult its archive main header.
     pub fn is_solid(self) -> bool {
