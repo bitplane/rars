@@ -210,8 +210,8 @@ mod threaded {
         items: &[T],
         window: usize,
         mut admit: A,
-        mut finished: D,
-        mut consumed: R,
+        finished: D,
+        consumed: R,
         map: F,
         mut consume: C,
     ) -> Result<(), E>
@@ -225,6 +225,53 @@ mod threaded {
         D: FnMut(T),
         R: FnMut(T),
         C: FnMut(O) -> Result<(), E>,
+    {
+        let window = window.max(1);
+        slide(
+            items,
+            window,
+            window.saturating_mul(LOOKAHEAD),
+            false,
+            |item, idle| Ok(admit(item, idle)),
+            finished,
+            consumed,
+            map,
+            |_, output| consume(output),
+        )
+    }
+
+    /// The engine of [`map_ordered_with_tickets`] and [`map_slice_windowed`]:
+    /// at most `window` items mapping and `ahead` started but not consumed.
+    ///
+    /// With `fans_out`, items may block on what their siblings hold, so work
+    /// inside them may not fan out while more than one is running. An item
+    /// that starts alone, because `admit` would let nothing in beside it, may
+    /// fan out, and nothing else is admitted until it is done.
+    ///
+    /// A failed admission is a failure at that item: nothing after it is
+    /// admitted, and it is returned once the items before it are consumed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn slide<T, K, O, E, F, A, D, R, C>(
+        items: &[T],
+        window: usize,
+        ahead: usize,
+        fans_out: bool,
+        mut admit: A,
+        mut finished: D,
+        mut consumed: R,
+        map: F,
+        mut consume: C,
+    ) -> Result<(), E>
+    where
+        T: Copy + Send,
+        K: Send,
+        O: Send,
+        E: Send,
+        F: Fn(T, K) -> Result<O, E> + Sync,
+        A: FnMut(T, bool) -> Result<Option<K>, E>,
+        D: FnMut(T),
+        R: FnMut(T),
+        C: FnMut(T, O) -> Result<(), E>,
     {
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -256,9 +303,31 @@ mod threaded {
             Running,
             Done(Option<Result<O, E>>),
         }
+        // A caller inside the pool runs the pool's work while it waits, or
+        // a pool of one would never start what it spawned.
+        fn wait<O, E>(receiver: &mpsc::Receiver<Report<O, E>>) -> Report<O, E> {
+            if rayon::current_thread_index().is_none() {
+                return receiver.recv().expect("this thread holds a sender");
+            }
+            loop {
+                match receiver.try_recv() {
+                    Ok(report) => return report,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        unreachable!("this thread holds a sender")
+                    }
+                }
+                if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                    if let Ok(report) = receiver.recv_timeout(std::time::Duration::from_micros(200))
+                    {
+                        return report;
+                    }
+                }
+            }
+        }
 
         let window = window.max(1);
-        let ahead = window.saturating_mul(LOOKAHEAD);
+        let ahead = ahead.max(window);
         let stop = AtomicBool::new(false);
         let (map, stop) = (&map, &stop);
         let (sender, receiver) = mpsc::channel::<Report<O, E>>();
@@ -268,26 +337,59 @@ mod threaded {
             // The started items not yet consumed, from `head` on.
             let mut slots = VecDeque::new();
             let (mut head, mut next, mut running) = (0, 0, 0);
+            // Admitted this round, started together once the round ends.
+            let mut round = Vec::new();
+            // An item running alone, which may fan out, holds admission shut.
+            let mut alone = false;
+            let (mut failed, mut failure) = (false, None);
+            #[cfg(any(test, feature = "write"))]
+            let mut fan_out: Option<FanOut> = None;
             let finish = |result| {
                 stop.store(true, Ordering::Release);
                 result
             };
             loop {
-                while next < items.len() && running < window && next - head < ahead {
+                while !failed
+                    && !alone
+                    && next < items.len()
+                    && running + round.len() < window
+                    && next - head < ahead
+                {
                     let item = items[next];
                     let idle = next == head;
-                    let Some(ticket) = admit(item, idle) else {
-                        assert!(!idle, "an idle call always admits");
-                        break;
-                    };
-                    if next + 1 == items.len() {
+                    match admit(item, idle) {
+                        Ok(Some(ticket)) => round.push((next, ticket)),
+                        Ok(None) => {
+                            assert!(!idle, "an idle call always admits");
+                            break;
+                        }
+                        Err(error) => {
+                            failed = true;
+                            failure = Some(error);
+                        }
+                    }
+                    next += 1;
+                }
+                if fans_out && !round.is_empty() {
+                    if running == 0 && round.len() == 1 {
+                        alone = true;
+                    } else {
+                        #[cfg(any(test, feature = "write"))]
+                        if fan_out.is_none() {
+                            fan_out = Some(FanOut::start());
+                        }
+                    }
+                }
+                for (index, ticket) in round.drain(..) {
+                    let item = items[index];
+                    if index + 1 == items.len() {
                         slots.push_back(Slot::Done(Some(map(item, ticket))));
                         finished(item);
                     } else {
                         slots.push_back(Slot::Running);
                         running += 1;
                         let reporter = Reporter {
-                            index: next,
+                            index,
                             sender: Some(sender.clone()),
                         };
                         scope.spawn(move |_| {
@@ -296,15 +398,22 @@ mod threaded {
                             reporter.send((!stopped).then(|| map(item, ticket)));
                         });
                     }
-                    next += 1;
+                }
+                if let Some(error) = failure.take() {
+                    slots.push_back(Slot::Done(Some(Err(error))));
                 }
                 match slots.front() {
                     None => return Ok(()),
                     Some(Slot::Done(_)) => {}
                     Some(Slot::Running) => {
-                        let (index, result) = receiver.recv().expect("this thread holds a sender");
+                        let (index, result) = wait(&receiver);
                         slots[index - head] = Slot::Done(result);
                         running -= 1;
+                        alone = false;
+                        #[cfg(any(test, feature = "write"))]
+                        if running == 0 {
+                            fan_out = None;
+                        }
                         finished(items[index]);
                         continue;
                     }
@@ -313,7 +422,7 @@ mod threaded {
                     // A task panicked; leaving the scope raises it.
                     return finish(Ok(()));
                 };
-                match result.and_then(&mut consume) {
+                match result.and_then(|output| consume(items[head], output)) {
                     Ok(()) => consumed(items[head]),
                     Err(error) => return finish(Err(error)),
                 }
@@ -322,21 +431,19 @@ mod threaded {
         })
     }
 
-    /// Maps `items` in parallel but keeps only a window of results alive,
-    /// handing each to `consume` in order before starting the next window.
+    /// Maps `items` on the pool and hands each result to `consume` in order,
+    /// on the calling thread, keeping at most `window` items started and not
+    /// yet consumed, and mapping no more at once than there are threads. A
+    /// slow item holds back only the consumption of the items after it: they
+    /// keep starting until the window is full.
     ///
-    /// Mapping everything up front is simpler, but it holds every result at
-    /// once; when the results are compressed file payloads that is the
-    /// difference between one copy of the archive in memory and two.
-    ///
-    /// `admit` lets each item into a window, in order and on the calling
-    /// thread, and what it returns goes with the item until it is consumed: a
-    /// budget's permit, say, held until the item's result is written. A window
-    /// is consumed only once all of it is mapped, so no item may wait on what
-    /// an earlier item of its window holds. `admit(item, true)` opens a window,
-    /// with nothing of this call's held, and may wait; `admit(item, false)`
-    /// returns `None` rather than wait, which closes the window, and the item
-    /// opens the next one.
+    /// `admit` lets each item in, in order and on the calling thread, and
+    /// what it returns goes with the item until it is consumed: a budget's
+    /// permit, say, held until the item's result is written. An item may not
+    /// wait on what an earlier unconsumed item holds. `admit(item, true)`
+    /// comes with nothing of this call's held, and may wait; `admit(item,
+    /// false)` returns `None` rather than wait, and is asked again once
+    /// something more has finished or been consumed.
     #[cfg(any(test, feature = "write"))]
     pub(crate) fn map_slice_windowed<'a, T, A, O, E, D, F, C>(
         items: &'a [T],
@@ -355,36 +462,31 @@ mod threaded {
         C: FnMut(&'a T, O) -> Result<(), E>,
     {
         let window = window.max(1);
-        let mut rest = items;
-        while !rest.is_empty() {
-            let mut admitted = Vec::with_capacity(window.min(rest.len()));
-            for item in rest.iter().take(window) {
-                match admit(item, admitted.is_empty())? {
-                    Some(ticket) => admitted.push((item, ticket)),
-                    None if admitted.is_empty() => {
-                        unreachable!("the item that opens a window is always admitted")
-                    }
-                    None => break,
-                }
-            }
-            rest = &rest[admitted.len()..];
-            // A lone item has no sibling to steal, so its own work may still fan out.
-            let fan_out = (admitted.len() > 1).then(FanOut::start);
-            let mapped: Result<Vec<(&'a T, O)>, E> = admitted
-                .into_par_iter()
-                .map(|(item, ticket)| map(item, ticket).map(|output| (item, output)))
-                .collect();
-            drop(fan_out);
-            for (item, output) in mapped? {
-                consume(item, output)?;
-            }
-        }
-        Ok(())
+        let items: Vec<&'a T> = items.iter().collect();
+        slide(
+            &items,
+            window.min(threads()),
+            window,
+            true,
+            |item, idle| admit(item, idle),
+            |_| {},
+            |_| {},
+            |item, ticket| map(item, ticket),
+            |item, output| consume(item, output),
+        )
     }
 
     /// How many members to keep in flight at once.
     pub(crate) fn default_window() -> usize {
         threads()
+    }
+
+    /// The window [`map_slice_windowed`] keeps by default: a member mapping
+    /// on each thread, and three more per thread that may finish behind a
+    /// slow one. Their outputs wait in memory until they are written.
+    #[cfg(any(test, feature = "write"))]
+    pub(crate) fn sliding_window() -> usize {
+        threads().saturating_mul(4)
     }
 
     /// Runs both, side by side when there is a thread free.
@@ -606,6 +708,12 @@ mod sequential {
         1
     }
 
+    #[cfg(any(test, feature = "write"))]
+    #[cfg_attr(all(test, feature = "parallel"), allow(dead_code))]
+    pub(crate) fn sliding_window() -> usize {
+        1
+    }
+
     pub(crate) fn may_spawn() -> bool {
         false
     }
@@ -820,9 +928,9 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_admission_closes_the_window_and_opens_the_next() {
+    fn a_refused_admission_waits_until_nothing_is_held() {
         let input = [1, 2, 3, 4, 5, 6];
-        // One at a time, every item opens its own window and may wait.
+        // One at a time, every item is admitted with nothing held and may wait.
         let sequential = admission_log(|admit, consume| {
             sequential::map_slice_windowed(&input, 4, admit, |_, ticket| Ok(ticket + 1), consume)
         });
@@ -835,8 +943,9 @@ mod tests {
             not(all(target_arch = "wasm32", target_os = "unknown"))
         ))]
         {
-            // A window is written before the item it refused is admitted
-            // again, now opening the next one, where it may wait.
+            // A refused item is asked again as items finish, and is let in
+            // with nothing held once everything before it is written. How
+            // often it is refused first depends on timing.
             let threaded = admission_log(|admit, consume| {
                 super::threaded::map_slice_windowed(
                     &input,
@@ -846,14 +955,129 @@ mod tests {
                     consume,
                 )
             });
+            let threaded: Vec<_> = threaded
+                .into_iter()
+                .filter(|entry| !entry.starts_with('R'))
+                .collect();
             assert_eq!(
                 threaded,
-                [
-                    "A1*", "A2", "R3", "C1", "C2", "A3*", "A4", "R5", "C3", "C4", "A5*", "A6",
-                    "C5", "C6"
-                ]
+                ["A1*", "A2", "C1", "C2", "A3*", "A4", "C3", "C4", "A5*", "A6", "C5", "C6"]
             );
         }
+    }
+
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn windowed_maps_start_past_a_slow_item_and_consume_in_order() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let fifth_done = AtomicBool::new(false);
+        let waited = AtomicBool::new(false);
+        let items: Vec<usize> = (0..12).collect();
+        let mut consumed = Vec::new();
+        let run = || {
+            super::threaded::map_slice_windowed(
+                &items,
+                8,
+                |_, _| Ok::<_, ()>(Some(())),
+                |&item, ()| {
+                    if item == 0 {
+                        // A window consumed whole would never start item 5 while this runs.
+                        let start = Instant::now();
+                        while !fifth_done.load(Ordering::Acquire)
+                            && start.elapsed() < Duration::from_secs(10)
+                        {
+                            std::thread::yield_now();
+                        }
+                        waited.store(fifth_done.load(Ordering::Acquire), Ordering::Release);
+                    }
+                    if item == 5 {
+                        fifth_done.store(true, Ordering::Release);
+                    }
+                    Ok(item)
+                },
+                |&item, output| {
+                    assert_eq!(item, output);
+                    consumed.push(item);
+                    Ok(())
+                },
+            )
+        };
+        pool.install(run).unwrap();
+        assert!(waited.load(Ordering::Acquire));
+        assert_eq!(consumed, items);
+    }
+
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn windowed_maps_return_a_failed_admission_after_the_items_before_it() {
+        let items: Vec<usize> = (0..8).collect();
+        let mut consumed = Vec::new();
+        let mut asked = Vec::new();
+        let result = super::threaded::map_slice_windowed(
+            &items,
+            3,
+            |&item, _| {
+                asked.push(item);
+                if item == 4 {
+                    Err(item)
+                } else {
+                    Ok(Some(()))
+                }
+            },
+            |&item, ()| Ok(item),
+            |&item, _| {
+                consumed.push(item);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(4));
+        assert_eq!(consumed, [0, 1, 2, 3]);
+        assert_eq!(
+            asked,
+            [0, 1, 2, 3, 4],
+            "nothing is admitted after a failure"
+        );
+    }
+
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_windowed_map_inside_a_pool_of_one_runs_what_it_spawned() {
+        let pool = super::private_pool(1);
+        let items: Vec<usize> = (0..6).collect();
+        let mut consumed = Vec::new();
+        pool.install(|| {
+            super::threaded::slide(
+                &items,
+                3,
+                3,
+                false,
+                |_, _| Ok::<_, ()>(Some(())),
+                |_| {},
+                |_| {},
+                |item, ()| Ok(item),
+                |item, output| {
+                    assert_eq!(item, output);
+                    consumed.push(item);
+                    Ok(())
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(consumed, items);
     }
 
     #[cfg(all(

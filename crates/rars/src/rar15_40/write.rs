@@ -771,12 +771,12 @@ fn write_members_to(
             .iter()
             .filter_map(|member| member.bytes.source())
             .map(EntrySource::max_preparation_window)
-            .fold(crate::parallel::default_window(), usize::min);
+            .fold(crate::parallel::sliding_window(), usize::min);
         // Each member is charged as it is let into a window, in order, and
         // keeps the charge until it is written: a coded member holds its
         // packed form until then, and a streamed one holds its coder while it
-        // is written. Only the member opening a window waits for room, so a
-        // window never waits on what its own members hold.
+        // is written. Only a member let in with nothing held waits for room,
+        // so none waits on what another member holds.
         crate::parallel::map_slice_windowed(
             members,
             window,
@@ -11241,6 +11241,51 @@ mod stored_dictionary_tests {
             assert_eq!(dictionaries(&archive), [0x60], "{target:?}");
             for volume in &volumes {
                 assert_eq!(dictionaries(volume), [0x60], "{target:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sliding_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_large_member_among_small_ones_writes_the_same_archive_at_any_thread_count() {
+        let large: Vec<u8> = crate::write_stream::noise(200_000)
+            .iter()
+            .map(|byte| b'a' + byte % 7)
+            .collect();
+        let small: Vec<Vec<u8>> = (0..40)
+            .map(|index| {
+                format!("member {index} ")
+                    .repeat(50 + index * 7)
+                    .into_bytes()
+            })
+            .collect();
+        let names: Vec<String> = (0..=small.len()).map(|index| format!("m{index}")).collect();
+        let entries: Vec<FileEntry<'_>> = std::iter::once(&large)
+            .chain(&small)
+            .zip(&names)
+            .map(|(data, name)| FileEntry {
+                name: name.as_bytes(),
+                data,
+                file_time: 0,
+                file_attr: 0x20,
+                host_os: 0,
+                password: None,
+                file_comment: None,
+            })
+            .collect();
+        for target in [ArchiveVersion::Rar20, ArchiveVersion::Rar29] {
+            let options = WriterOptions::new(target, crate::FeatureSet::store_only());
+            let write = |threads| {
+                let _cap = crate::parallel::ThreadCap::set(Some(threads));
+                write_compressed_archive(&entries, options).unwrap()
+            };
+            let one = write(1);
+            for threads in [2, 8] {
+                assert!(write(threads) == one, "{target:?} at {threads} threads");
             }
         }
     }
