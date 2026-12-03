@@ -414,39 +414,180 @@ fn write_archive_to(
         members.len(),
     );
 
-    for (index, member) in members.iter().enumerate() {
-        work.check()?;
-        let unpacked_size = member.unpacked_size().map_err(|error| {
-            crate::write_stream::member_error(error, member.name, "reading source")
-        })?;
-        work.entry_started(index, members.len(), member.name, unpacked_size as u64);
-        work.check()?;
-        let encoded = encode_member(
-            member,
+    // Stored members copied from a source have their checksum patched in.
+    let patches = output.can_seek();
+    if solid_encoder.is_some() {
+        for (index, member) in members.iter().enumerate() {
+            work.check()?;
+            let unpacked_size = measure(member)?;
+            work.entry_started(index, members.len(), member.name, unpacked_size as u64);
+            work.check()?;
+            let encoded = encode_member(
+                member,
+                options,
+                &coding,
+                encode_options,
+                solid_encoder.as_mut(),
+                resources,
+                &work,
+                stream_above,
+                patches,
+                output
+                    .as_seekable()
+                    .map(|output| output as &mut dyn SeekWrite),
+                None,
+            )
+            .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
+            if let Some(encoded) = encoded {
+                write_member(&mut output, member, encoded, options, &work, resources).map_err(
+                    |error| crate::write_stream::member_error(error, member.name, "writing"),
+                )?;
+            }
+            member.bytes.release();
+            work.entry_finished(index, members.len(), member.name, unpacked_size as u64);
+        }
+    } else {
+        write_independent(
+            members,
             options,
             &coding,
             encode_options,
-            solid_encoder.as_mut(),
             resources,
             &work,
             stream_above,
-            output
-                .as_seekable()
-                .map(|output| output as &mut dyn SeekWrite),
-        )
-        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
-        if let Some(encoded) = encoded {
-            write_member(&mut output, member, encoded, options, &work, resources).map_err(
-                |error| crate::write_stream::member_error(error, member.name, "writing"),
-            )?;
-        }
-        member.bytes.release();
-        work.entry_finished(index, members.len(), member.name, unpacked_size as u64);
+            patches,
+            &mut output,
+        )?;
     }
 
     work.finish_operation()?;
     work.check()?;
     Ok(())
+}
+
+fn measure(member: &Member<'_>) -> Result<usize> {
+    member
+        .unpacked_size()
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "reading source"))
+}
+
+/// Members that do not share an encoder, coded a window at a time on the pool
+/// and written in order as each one lands.
+///
+/// Each member is charged as it is let into a window and keeps the charge
+/// until it is written. A large member that streams is coded as it is
+/// written, on this thread, since it goes into the archive behind its header.
+#[allow(clippy::too_many_arguments)]
+fn write_independent(
+    members: &[Member<'_>],
+    options: WriterOptions,
+    coding: &MemberCoding,
+    encode_options: Rar15EncodeOptions,
+    resources: &WriterResources,
+    work: &WorkTracker<'_>,
+    stream_above: u64,
+    patches: bool,
+    output: &mut CancellableOutput<'_, '_>,
+) -> Result<()> {
+    // A rewrite's sources are staged a window at a time, in order.
+    let window = members
+        .iter()
+        .filter_map(|member| member.bytes.source())
+        .map(EntrySource::max_preparation_window)
+        .fold(crate::parallel::sliding_window(), usize::min);
+    let (mut admitted, mut written) = (0, 0);
+    crate::parallel::map_slice_windowed(
+        members,
+        window,
+        |member, opens| {
+            work.check()?;
+            let unpacked_size = measure(member)?;
+            let streams = coding.compresses()
+                && unpacked_size as u64 > stream_above
+                && member.bytes.source().is_some();
+            let charge = if member.file_attr & 0x10 != 0 {
+                None
+            } else if streams {
+                Some(streamed_workspace())
+            } else {
+                Some(member_workspace(unpacked_size as u64, coding.compresses()))
+            };
+            let permit = match charge {
+                None => None,
+                Some(charge) if opens => Some(
+                    resources.acquire_serialising_cancellable(charge, &|| work.is_cancelled())?,
+                ),
+                Some(charge) => match resources.try_acquire_serialising(charge)? {
+                    Some(permit) => Some(permit),
+                    None => return Ok(None),
+                },
+            };
+            work.entry_started(admitted, members.len(), member.name, unpacked_size as u64);
+            admitted += 1;
+            Ok(Some((streams, permit)))
+        },
+        |member, (streams, permit)| {
+            if streams {
+                return Ok(Independent::Streams(permit));
+            }
+            encode_member(
+                member,
+                options,
+                coding,
+                encode_options,
+                None,
+                resources,
+                work,
+                stream_above,
+                patches,
+                None,
+                permit,
+            )
+            .map(|encoded| {
+                Independent::Coded(encoded.expect("only a member that streams goes in place"))
+            })
+            .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
+        },
+        |member, prepared| {
+            let encoded = match prepared {
+                Independent::Coded(encoded) => Some(encoded),
+                Independent::Streams(permit) => encode_member(
+                    member,
+                    options,
+                    coding,
+                    encode_options,
+                    None,
+                    resources,
+                    work,
+                    stream_above,
+                    patches,
+                    output
+                        .as_seekable()
+                        .map(|output| output as &mut dyn SeekWrite),
+                    permit,
+                )
+                .map_err(|error| {
+                    crate::write_stream::member_error(error, member.name, "preparing")
+                })?,
+            };
+            if let Some(encoded) = encoded {
+                write_member(output, member, encoded, options, work, resources).map_err(
+                    |error| crate::write_stream::member_error(error, member.name, "writing"),
+                )?;
+            }
+            member.bytes.release();
+            work.entry_finished(written, members.len(), member.name, measure(member)? as u64);
+            written += 1;
+            Ok(())
+        },
+    )
+}
+
+/// A member of a window, ready to write.
+enum Independent<'a> {
+    Coded(EncodedMember<'a>),
+    /// Coded as it is written, with the charge it was let in with.
+    Streams(Option<crate::streaming::MemoryPermit>),
 }
 
 struct EncodedMember<'a> {
@@ -518,6 +659,10 @@ fn member_workspace(unpacked: u64, compressing: bool) -> u64 {
 
 /// Codes one member, holding its bytes only while it is being coded. `None`
 /// when a large member has gone straight into `in_place`, header and all.
+///
+/// `patches` says a stored member copied from a source can have its checksum
+/// patched in. `admitted` is the charge a window let the member in with,
+/// which covers its samples too; without one the member waits for its own.
 #[allow(clippy::too_many_arguments)]
 fn encode_member<'a>(
     member: &Member<'a>,
@@ -528,10 +673,10 @@ fn encode_member<'a>(
     resources: &WriterResources,
     work: &WorkTracker<'_>,
     stream_above: u64,
+    patches: bool,
     in_place: Option<&mut dyn SeekWrite>,
+    mut admitted: Option<crate::streaming::MemoryPermit>,
 ) -> Result<Option<EncodedMember<'a>>> {
-    // Stored members copied from a source have their checksum patched in.
-    let patches = in_place.is_some();
     work.check()?;
     let unpacked_size = member.unpacked_size()?;
     validate_member(member.name, unpacked_size)?;
@@ -551,9 +696,13 @@ fn encode_member<'a>(
     }
     // A member its samples say will not compress is stored the way `--store`
     // stores it, never loaded or packed.
+    let sample_charge = admitted.is_none().then_some(resources);
     let coding = if solid_encoder.is_none()
-        && samples_say_store(member, options, coding, unpacked_size, resources, work)?
+        && samples_say_store(member, options, coding, unpacked_size, sample_charge, work)?
     {
+        if let Some(permit) = &mut admitted {
+            permit.shrink_to(WRITE_WORKSPACE);
+        }
         &MemberCoding::Stored
     } else {
         coding
@@ -565,8 +714,11 @@ fn encode_member<'a>(
         coding.compresses() && unpacked_size as u64 > stream_above,
         member.bytes.source(),
     ) {
-        let permit = resources
-            .acquire_serialising_cancellable(streamed_workspace(), &|| work.is_cancelled())?;
+        let permit = match admitted {
+            Some(permit) => permit,
+            None => resources
+                .acquire_serialising_cancellable(streamed_workspace(), &|| work.is_cancelled())?,
+        };
         if let Some(output) = in_place {
             write_in_place(
                 output,
@@ -592,10 +744,13 @@ fn encode_member<'a>(
         )
         .map(|encoded| Some(encoded.holding(permit)));
     }
-    let permit = resources.acquire_serialising_cancellable(
-        member_workspace(unpacked_size as u64, coding.compresses()),
-        &|| work.is_cancelled(),
-    )?;
+    let permit = match admitted {
+        Some(permit) => permit,
+        None => resources.acquire_serialising_cancellable(
+            member_workspace(unpacked_size as u64, coding.compresses()),
+            &|| work.is_cancelled(),
+        )?,
+    };
 
     // A stored member never needs to be resident: the writer copies it
     // straight through, encrypting as it goes. Its checksum is summed on the
@@ -692,7 +847,7 @@ fn samples_say_store(
     options: WriterOptions,
     coding: &MemberCoding,
     unpacked_size: usize,
-    resources: &WriterResources,
+    sample_charge: Option<&WriterResources>,
     work: &WorkTracker<'_>,
 ) -> Result<bool> {
     let len = unpacked_size as u64;
@@ -707,12 +862,17 @@ fn samples_say_store(
     {
         return Ok(false);
     }
-    // A sample, what it packs to, and the coder's index.
+    // A sample, what it packs to, and the coder's index. A member sampled is
+    // at least `MIN_MEMBER` long, so a charge for coding it covers these.
     let sample = crate::incompressible::SAMPLE_LEN as u64;
-    let _permit = resources.acquire_serialising_cancellable(
-        (2 * sample).saturating_add(crate::codec::rar13::ENCODER_WORKSPACE),
-        &|| work.is_cancelled(),
-    )?;
+    let _permit = sample_charge
+        .map(|resources| {
+            resources.acquire_serialising_cancellable(
+                (2 * sample).saturating_add(crate::codec::rar13::ENCODER_WORKSPACE),
+                &|| work.is_cancelled(),
+            )
+        })
+        .transpose()?;
     let mut reader = member.bytes.open()?;
     crate::incompressible::looks_incompressible(&mut *reader, len, |sample| {
         work.check()?;
@@ -2031,6 +2191,8 @@ mod tests {
                     &resources,
                     &work,
                     u64::MAX,
+                    false,
+                    None,
                     None,
                 )
                 .unwrap()
@@ -2351,6 +2513,85 @@ mod tests {
         }
     }
 
+    /// Independent members are coded side by side and written in order, so
+    /// the archive is the one a single thread writes: members coded whole,
+    /// one its samples store, a directory, and one that streams past the
+    /// threshold, to an output that can seek and to one that cannot.
+    #[test]
+    fn independent_members_code_alike_on_any_thread_count() {
+        let mut state = 0x9e37_79b9_u32;
+        let noise: Vec<u8> = (0..crate::incompressible::MIN_MEMBER as usize + 4096)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let entries: Vec<_> = [
+            ("a.log", synthetic_log_payload(800)),
+            ("noise.bin", noise),
+            ("b.log", synthetic_log_payload(40)),
+            ("empty", Vec::new()),
+            ("big.log", synthetic_log_payload(3000)),
+            ("c.txt", b"short and plain\n".to_vec()),
+        ]
+        .into_iter()
+        .map(|(name, data)| super::StreamingEntry::new(name, super::EntrySource::from_bytes(data)))
+        .chain([
+            super::StreamingEntry::new("dir", super::EntrySource::from_bytes(Vec::new()))
+                .with_file_attr(0x10),
+        ])
+        .collect();
+        let members: Vec<_> = entries.iter().map(super::Member::from_streaming).collect();
+        let write = |level, seekable: bool| {
+            let options = WriterOptions {
+                target: ArchiveVersion::Rar14,
+                features: FeatureSet::store_only(),
+                compression_level: Some(level),
+            };
+            let mut out = std::io::Cursor::new(Vec::new());
+            let output = if seekable {
+                super::CallerOutput::seekable(&mut out)
+            } else {
+                super::CallerOutput::stream(&mut out)
+            };
+            super::write_archive_to(
+                &members,
+                options,
+                super::MemberCoding::Compressed,
+                None,
+                &WriterResources::default(),
+                None,
+                output.streaming_above(64 * 1024),
+            )
+            .unwrap();
+            out.into_inner()
+        };
+        for level in [0, 1, 3] {
+            for seekable in [false, true] {
+                let mut first: Option<Vec<u8>> = None;
+                for threads in [1, 2, 8] {
+                    #[cfg(feature = "parallel")]
+                    let archive = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .unwrap()
+                        .install(|| write(level, seekable));
+                    #[cfg(not(feature = "parallel"))]
+                    let archive = write(level, seekable);
+                    match &first {
+                        None => first = Some(archive),
+                        Some(first) => assert!(
+                            *first == archive,
+                            "level {level}, seekable {seekable}: {threads} threads wrote another archive"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_large_member_is_coded_in_place_on_a_seekable_output() {
         check_in_place_archive(None);
@@ -2432,6 +2673,8 @@ mod tests {
                 &resources,
                 &work,
                 u64::MAX,
+                false,
+                None,
                 None,
             ),
             Err(crate::Error::Cancelled)
