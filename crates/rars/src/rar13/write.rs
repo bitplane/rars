@@ -1807,7 +1807,6 @@ fn report_compression_entry(
     }
 }
 
-/// Everything this writer refuses, in one place, before anything is written.
 /// Level 0 stores, as `--store` does, whether or not the archive is solid.
 fn level_coding(options: WriterOptions, coding: &MemberCoding) -> &MemberCoding {
     match coding {
@@ -1816,6 +1815,7 @@ fn level_coding(options: WriterOptions, coding: &MemberCoding) -> &MemberCoding 
     }
 }
 
+/// Everything this writer refuses, in one place, before anything is written.
 fn validate_plan(options: WriterOptions, shape: PlanShape) -> Result<()> {
     crate::write_plan::validate_features(options.target, options.features, shape)?;
     crate::write_plan::validate_compression_level(options.target, options.compression_level)
