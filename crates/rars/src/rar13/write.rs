@@ -174,16 +174,7 @@ pub(crate) fn write_archive_with_sources(
     progress: Option<&dyn WriteProgress>,
     output: CallerOutput<'_>,
 ) -> Result<()> {
-    let members: Vec<_> = entries
-        .iter()
-        .map(|entry| {
-            let mut member = Member::from_file(&entry.file);
-            if let Some(source) = entry.source {
-                member.bytes = MemberBytes::NamedSource(source, entry.file.name);
-            }
-            member
-        })
-        .collect();
+    let members: Vec<_> = entries.iter().map(Member::from_builder_entry).collect();
     write_archive_to(
         &members,
         options,
@@ -284,7 +275,18 @@ struct Member<'a> {
 }
 
 impl<'a> Member<'a> {
-    fn from_stored(entry: &'a StoredEntry<'a>) -> Self {
+    fn from_stored(entry: &StoredEntry<'a>) -> Self {
+        Self::from_file(&FileEntry {
+            name: entry.name,
+            data: entry.data,
+            file_time: entry.file_time,
+            file_attr: entry.file_attr,
+            password: entry.password,
+            file_comment: entry.file_comment,
+        })
+    }
+
+    fn from_file(entry: &FileEntry<'a>) -> Self {
         Self {
             name: entry.name,
             bytes: MemberBytes::Borrowed(entry.data),
@@ -295,15 +297,12 @@ impl<'a> Member<'a> {
         }
     }
 
-    fn from_file(entry: &'a FileEntry<'a>) -> Self {
-        Self {
-            name: entry.name,
-            bytes: MemberBytes::Borrowed(entry.data),
-            file_time: entry.file_time,
-            file_attr: entry.file_attr,
-            password: entry.password,
-            file_comment: entry.file_comment,
+    fn from_builder_entry(entry: &BorrowedFileEntry<'a>) -> Self {
+        let mut member = Self::from_file(&entry.file);
+        if let Some(source) = entry.source {
+            member.bytes = MemberBytes::NamedSource(source, entry.file.name);
         }
+        member
     }
 
     fn from_streaming(entry: &'a StreamingEntry) -> Self {
@@ -1272,10 +1271,7 @@ pub(crate) fn write_volumes_with_source_to(
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<()> {
-    let mut member = Member::from_file(&entry.file);
-    if let Some(source) = entry.source {
-        member.bytes = MemberBytes::NamedSource(source, entry.file.name);
-    }
+    let member = Member::from_builder_entry(entry);
     split_member(
         &member,
         options,
