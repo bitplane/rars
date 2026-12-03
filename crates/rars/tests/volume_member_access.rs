@@ -209,6 +209,57 @@ mod writer {
         select_independent_members(Some(b"secret"));
     }
 
+    /// What a listing says about a member's whole contents.
+    fn checks(member: &rars::ArchiveMember) -> (u64, Option<u32>, Option<rars::ArchiveMemberHash>) {
+        let (crc, hash) = match &member.detail {
+            rars::ArchiveMemberDetail::Rar13 { file_checksum, .. } => {
+                (Some(u32::from(*file_checksum)), None)
+            }
+            rars::ArchiveMemberDetail::Rar15To40 { crc32, .. } => (Some(*crc32), None),
+            rars::ArchiveMemberDetail::Rar50Plus { crc32, hash, .. } => (*crc32, hash.clone()),
+            _ => unreachable!("every family is matched"),
+        };
+        (member.meta.unpacked_size, crc, hash)
+    }
+
+    #[test]
+    fn a_split_member_lists_the_whole_files_size_and_checksum() {
+        let data = payload(7, 3 * VOLUME_SIZE + 1_000);
+        for version in [
+            ArchiveVersion::Rar14,
+            ArchiveVersion::Rar29,
+            ArchiveVersion::Rar50,
+        ] {
+            for stored in [false, true] {
+                let builder = || {
+                    let mut builder = Builder::new(version).store(stored);
+                    add(&mut builder, 2, &data);
+                    builder
+                };
+                let single =
+                    rars::ArchiveReader::read_reader(Cursor::new(builder().to_bytes().unwrap()))
+                        .unwrap();
+                let whole = single.members().next().unwrap();
+                let volumes = builder()
+                    .volume_size(Some(VOLUME_SIZE))
+                    .build_volumes(None)
+                    .unwrap();
+                assert!(volumes.len() >= 3, "{version:?}, stored={stored}");
+                let (archives, _) = guarded_set(volumes);
+                let members = rars::volume_members(&archives).unwrap();
+                assert_eq!(members.len(), 1);
+                let member = &members[0];
+                assert!(!member.meta.is_split_before && !member.meta.is_split_after);
+                assert_eq!(member.meta.unpacked_size, data.len() as u64);
+                assert_eq!(
+                    checks(member),
+                    checks(&whole),
+                    "{version:?}, stored={stored}",
+                );
+            }
+        }
+    }
+
     #[test]
     fn solid_lookup_decodes_and_charges_the_prefix() {
         let first = payload(1, 30_000);

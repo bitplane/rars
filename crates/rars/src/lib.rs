@@ -2366,7 +2366,9 @@ where
 /// Returns the logical members in a volume set in archive order.
 ///
 /// Continuation headers are folded into the member that began on an earlier
-/// volume. Packed sizes are accumulated across all fragments.
+/// volume. Packed sizes are accumulated across all fragments. The unpacked
+/// size and checksums come from the fragment that ends the member, the only
+/// one that records them for the whole file.
 pub fn volume_members(archives: &[Archive]) -> Result<Vec<ArchiveMember>> {
     check_volume_members(archives)?;
     let mut members: Vec<ArchiveMember> = Vec::new();
@@ -2379,11 +2381,45 @@ pub fn volume_members(archives: &[Archive]) -> Result<Vec<ArchiveMember>> {
                 .packed_size
                 .saturating_add(member.meta.packed_size);
             previous.meta.is_split_after = member.meta.is_split_after;
+            if !member.meta.is_split_after {
+                take_whole_member_checks(previous, member);
+            }
         } else {
             members.push(member);
         }
     }
     Ok(members)
+}
+
+/// Earlier fragments of a split member checksum only their own packed data,
+/// and a RAR5 one may leave its size unknown.
+fn take_whole_member_checks(merged: &mut ArchiveMember, last: ArchiveMember) {
+    merged.meta.unpacked_size = last.meta.unpacked_size;
+    match (&mut merged.detail, last.detail) {
+        (
+            ArchiveMemberDetail::Rar13 { file_checksum, .. },
+            ArchiveMemberDetail::Rar13 {
+                file_checksum: last,
+                ..
+            },
+        ) => *file_checksum = last,
+        (
+            ArchiveMemberDetail::Rar15To40 { crc32, .. },
+            ArchiveMemberDetail::Rar15To40 { crc32: last, .. },
+        ) => *crc32 = last,
+        (
+            ArchiveMemberDetail::Rar50Plus { crc32, hash, .. },
+            ArchiveMemberDetail::Rar50Plus {
+                crc32: last_crc32,
+                hash: last_hash,
+                ..
+            },
+        ) => {
+            *crc32 = last_crc32;
+            *hash = last_hash;
+        }
+        _ => {}
+    }
 }
 
 fn check_volume_members(archives: &[Archive]) -> Result<()> {
