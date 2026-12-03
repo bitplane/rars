@@ -29,8 +29,8 @@ set edit:completion:arg-completer[rars] = {|@words|
             cand extract 'Extract archive contents'
             cand x 'Extract archive contents'
             cand repair 'Repair a damaged archive using its recovery record'
-            cand add 'Create a new archive'
-            cand a 'Create a new archive'
+            cand add 'Create an archive, or add to one that exists'
+            cand a 'Create an archive, or add to one that exists'
         }
         &'rars;info'= {
             cand --legacy-name-encoding 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)'

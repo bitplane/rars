@@ -32,8 +32,8 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             [CompletionResult]::new('extract', 'extract', [CompletionResultType]::ParameterValue, 'Extract archive contents')
             [CompletionResult]::new('x', 'x', [CompletionResultType]::ParameterValue, 'Extract archive contents')
             [CompletionResult]::new('repair', 'repair', [CompletionResultType]::ParameterValue, 'Repair a damaged archive using its recovery record')
-            [CompletionResult]::new('add', 'add', [CompletionResultType]::ParameterValue, 'Create a new archive')
-            [CompletionResult]::new('a', 'a', [CompletionResultType]::ParameterValue, 'Create a new archive')
+            [CompletionResult]::new('add', 'add', [CompletionResultType]::ParameterValue, 'Create an archive, or add to one that exists')
+            [CompletionResult]::new('a', 'a', [CompletionResultType]::ParameterValue, 'Create an archive, or add to one that exists')
             break
         }
         'rars;info' {
