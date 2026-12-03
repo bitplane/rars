@@ -1667,12 +1667,13 @@ fn host_os(meta: &rars::ArchiveMemberMeta) -> Option<&'static str> {
     Some(match (meta.family, host) {
         (rars::ArchiveFamily::Rar50Plus, 0) => "Windows",
         (rars::ArchiveFamily::Rar50Plus, 1) => "Unix",
-        (rars::ArchiveFamily::Rar15To40, 0) => "MS DOS",
+        (rars::ArchiveFamily::Rar15To40, 0) => "DOS",
         (rars::ArchiveFamily::Rar15To40, 1) => "OS/2",
         (rars::ArchiveFamily::Rar15To40, 2) => "Windows",
         (rars::ArchiveFamily::Rar15To40, 3) => "Unix",
         (rars::ArchiveFamily::Rar15To40, 4) => "Mac OS",
         (rars::ArchiveFamily::Rar15To40, 5) => "BeOS",
+        (rars::ArchiveFamily::Rar15To40, 6) => "WinCE",
         _ => return None,
     })
 }
@@ -2369,18 +2370,39 @@ where
         Ok(rars::ExtractionErrorAction::Continue)
     };
     let state = Mutex::new(state);
-    // Starts the line of a member whose output has just opened, if it has one.
-    let opened = |state: &ExtractEngine<'_>, before: usize, member: &[u8], link: bool| {
+    let made = Mutex::new(MadeDirectories::new(
+        destination.clone(),
+        archive.family(),
+        invocation.command == (Command::Extract { flat: true }),
+    ));
+    // Starts the line of a member whose output has just opened, if it has
+    // one, after those of the directories `missing` made on the way.
+    let opened = |state: &ExtractEngine<'_>,
+                  before: usize,
+                  member: &[u8],
+                  link: bool,
+                  missing: Vec<(PathBuf, usize)>| {
         if state.opened() == before {
             progress.pass(member);
             return;
         }
         let output = state.last_opened().expect("an output opened");
-        let shown = shown_output(member, &output.path);
+        let mut own = None;
+        for (shown, below) in lock(&made).made(member, missing) {
+            match below {
+                0 => own = Some(shown),
+                _ => progress.made(&shown),
+            }
+        }
         if output.meta.is_directory {
-            progress.whole("Creating", member, &shown);
+            match own {
+                Some(shown) => progress.whole("Creating", member, &shown),
+                // It was there already.
+                None => progress.pass(member),
+            }
             return;
         }
+        let shown = shown_output(member, &output.path);
         // Staged, an output `-or` renames gets its name when it is published.
         let renamed = policy == OverwritePolicy::Rename
             && !state.in_place()
@@ -2404,9 +2426,10 @@ where
                 return Ok(state.pass_over());
             }
             let written = written(invocation, meta);
+            let missing = lock(&made).missing(&written);
             let before = state.opened();
             let writer = failures.callback(state.open_settled(&written))?;
-            opened(&state, before, &meta.name, false);
+            opened(&state, before, &meta.name, false, missing);
             Ok(Box::new(Counted {
                 writer,
                 progress: Arc::clone(progress),
@@ -2428,9 +2451,11 @@ where
                 link => link,
             };
             let mut state = lock(&state);
+            let written = written(invocation, meta);
+            let missing = lock(&made).missing(&written);
             let before = state.opened();
-            failures.callback(state.create_link(&written(invocation, meta), link))?;
-            opened(&state, before, &meta.name, true);
+            failures.callback(state.create_link(&written, link))?;
+            opened(&state, before, &meta.name, true, missing);
             Ok(())
         },
         |_, outcome| {
@@ -2475,6 +2500,108 @@ where
         warnings: skipped_links > 0,
         all_kept: passed_over > 0 && outputs.iter().all(|output| output.meta.is_directory),
     })
+}
+
+/// The directories `x` makes on the way to each output, which unrar names
+/// in `Creating` lines of their own, outermost first, as it makes them:
+/// the destination too, but none that was there before.
+struct MadeDirectories {
+    destination: PathBuf,
+    family: rars::ArchiveFamily,
+    flat: bool,
+    /// The destination and the directories leading to it that weren't
+    /// there at the start, outermost first, until an output opens.
+    missing: Vec<PathBuf>,
+    /// Directories under the destination already named or found there.
+    known: HashSet<PathBuf>,
+}
+
+impl MadeDirectories {
+    fn new(destination: PathBuf, family: rars::ArchiveFamily, flat: bool) -> Self {
+        let mut missing: Vec<PathBuf> = destination
+            .ancestors()
+            .take_while(|dir| {
+                !dir.as_os_str().is_empty() && std::fs::symlink_metadata(dir).is_err()
+            })
+            .map(Path::to_path_buf)
+            .collect();
+        missing.reverse();
+        Self {
+            destination,
+            family,
+            flat,
+            missing,
+            known: HashSet::new(),
+        }
+    }
+
+    /// The directories under the destination on the way to `meta`'s output,
+    /// and the output itself if it is a directory, that aren't there yet,
+    /// each with how many components of the member's name lie below it.
+    /// Asked before the output opens, since in place that makes them.
+    fn missing(&self, meta: &rars::ExtractedEntryMeta) -> Vec<(PathBuf, usize)> {
+        if self.flat {
+            return Vec::new();
+        }
+        let Ok(Some((_, relative))) = rars::extract_engine::member_output_path(
+            meta,
+            self.family,
+            None,
+            rars::filename::NameRules::host(),
+        ) else {
+            return Vec::new();
+        };
+        let depth = relative.components().count();
+        let mut path = self.destination.clone();
+        let mut missing = Vec::new();
+        for (index, part) in relative.components().enumerate() {
+            let below = depth - index - 1;
+            if below == 0 && !meta.is_directory {
+                break;
+            }
+            path.push(part);
+            if !self.known.contains(&path) && std::fs::symlink_metadata(&path).is_err() {
+                missing.push((path.clone(), below));
+            }
+        }
+        missing
+    }
+
+    /// How unrar shows each directory made on the way to `member`'s output,
+    /// with how many components of the name lie below it: those up to the
+    /// destination first, then those `missing` found that no other output
+    /// has made since.
+    fn made(&mut self, member: &[u8], missing: Vec<(PathBuf, usize)>) -> Vec<(String, usize)> {
+        let mut lines: Vec<(String, usize)> = self
+            .missing
+            .drain(..)
+            // As unrar shows it: `out/` is `out`.
+            .map(|dir| {
+                (
+                    shown(&dir).trim_end_matches(['/', '\\']).to_string(),
+                    usize::MAX,
+                )
+            })
+            .collect();
+        for (path, below) in missing {
+            let shown = shown_output(self.parent(member, below), &path);
+            if self.known.insert(path) {
+                lines.push((shown, below));
+            }
+        }
+        lines
+    }
+
+    /// `member` without its last `levels` components.
+    fn parent<'m>(&self, member: &'m [u8], levels: usize) -> &'m [u8] {
+        let rar5 = self.family == rars::ArchiveFamily::Rar50Plus;
+        let separator = |byte: &u8| *byte == b'/' || (!rar5 && *byte == b'\\');
+        let mut end = member.len();
+        for _ in 0..levels {
+            end = member[..end].iter().rposition(separator).unwrap_or(0);
+        }
+        &member[..end]
+    }
 }
 
 /// A member as it is written: without the `-ap` path.

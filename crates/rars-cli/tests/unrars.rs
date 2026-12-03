@@ -3427,3 +3427,156 @@ fn rar13_members_after_a_short_main_header_and_dos_time_zero() {
         "{text}"
     );
 }
+
+/// Issue #1040: unrar 7.20 prints a `Creating` line for each directory `x`
+/// makes, outermost first and before the line of the member it makes it
+/// for: the destination, and parents no directory member names. It prints
+/// none for a directory that was there, a directory member's own included.
+#[test]
+fn directories_x_makes_are_named_as_it_makes_them() {
+    let dir = scratch::case("unrars-creating");
+    let time = Some(rars::Timestamp::from_unix_seconds(1_600_000_000));
+    for version in [
+        ArchiveVersion::Rar14,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let separator = if version == ArchiveVersion::Rar50 {
+            "/"
+        } else {
+            "\\"
+        };
+        let mut builder = Builder::new(version).store(true);
+        for (name, directory) in [
+            ("a/b/f.txt", false),
+            ("a/c/g.txt", false),
+            ("a/b/h.txt", false),
+            ("d/f.txt", false),
+            ("d", true),
+            ("e", true),
+        ] {
+            let name = name.replace('/', separator).into_bytes();
+            match directory {
+                true => builder.add_directory(name, time, None),
+                false => builder.add_bytes(name, b"hello\n".to_vec(), time, None),
+            }
+            .unwrap();
+        }
+        let archive = format!("{version:?}.rar");
+        builder.write_to_path(&dir.join(&archive), None).unwrap();
+        // The lines `x` prints for members and directories, each as its
+        // verb and path.
+        let lines = |args: &[&str]| {
+            let output = unrars(&dir, args);
+            assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+            stdout(&output)
+                .lines()
+                .filter(|line| line.starts_with("Creating ") || line.starts_with("Extracting  "))
+                .map(|line| {
+                    let words: Vec<&str> = line.split_whitespace().take(2).collect();
+                    words.join(" ").replace('\\', "/")
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let new = format!("new-{version:?}");
+        let target = format!("{new}/sub/");
+        assert_eq!(
+            lines(&["x", "-idc", &archive, &target]),
+            [
+                format!("Creating {new}"),
+                format!("Creating {new}/sub"),
+                format!("Creating {new}/sub/a"),
+                format!("Creating {new}/sub/a/b"),
+                format!("Extracting {new}/sub/a/b/f.txt"),
+                format!("Creating {new}/sub/a/c"),
+                format!("Extracting {new}/sub/a/c/g.txt"),
+                format!("Extracting {new}/sub/a/b/h.txt"),
+                format!("Creating {new}/sub/d"),
+                format!("Extracting {new}/sub/d/f.txt"),
+                format!("Creating {new}/sub/e"),
+            ],
+            "{version:?}"
+        );
+
+        let old = format!("old-{version:?}");
+        fs::create_dir_all(dir.join(&old).join("a/b")).unwrap();
+        fs::create_dir_all(dir.join(&old).join("e")).unwrap();
+        assert_eq!(
+            lines(&["x", "-idc", &archive, &format!("{old}/")]),
+            [
+                format!("Extracting {old}/a/b/f.txt"),
+                format!("Creating {old}/a/c"),
+                format!("Extracting {old}/a/c/g.txt"),
+                format!("Extracting {old}/a/b/h.txt"),
+                format!("Creating {old}/d"),
+                format!("Extracting {old}/d/f.txt"),
+            ],
+            "{version:?}"
+        );
+
+        // In place, opening a member makes its directories, so they are
+        // looked for before.
+        let kept = format!("kept-{version:?}");
+        let made = lines(&["x", "-idc", "-kb", &archive, &format!("{kept}/")]);
+        assert_eq!(
+            made[..3],
+            [
+                format!("Creating {kept}"),
+                format!("Creating {kept}/a"),
+                format!("Creating {kept}/a/b"),
+            ]
+        );
+
+        let flat = format!("flat-{version:?}");
+        assert_eq!(
+            lines(&["e", "-idc", "-o+", &archive, &format!("{flat}/")]),
+            [
+                format!("Creating {flat}"),
+                format!("Extracting {flat}/f.txt"),
+                format!("Extracting {flat}/g.txt"),
+                format!("Extracting {flat}/h.txt"),
+                format!("Extracting {flat}/f.txt"),
+            ],
+            "{version:?}"
+        );
+        assert!(lines(&["x", "-inul", "-o+", &archive, &format!("{flat}/")]).is_empty());
+    }
+}
+
+/// Issue #1040: in a RAR 1.5-4 technical listing unrar 7.20 calls host 0
+/// `DOS` and host 6 `WinCE`.
+#[test]
+fn rar4_hosts_are_named_as_unrar_names_them() {
+    let dir = scratch::case("unrars-host-names");
+    let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    let mut bytes = builder.to_bytes().unwrap();
+    let u16_at =
+        |bytes: &[u8], at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+    // Past the signature and any header before the file's.
+    let mut at = 7;
+    while bytes[at + 2] != 0x74 {
+        let data = match u16_at(&bytes, at + 3) & 0x8000 {
+            0 => 0,
+            _ => u32::from_le_bytes(bytes[at + 7..at + 11].try_into().unwrap()) as usize,
+        };
+        at += u16_at(&bytes, at + 5) + data;
+    }
+    let size = u16_at(&bytes, at + 5);
+    for (host, name) in [(0, "DOS"), (6, "WinCE")] {
+        bytes[at + 15] = host;
+        let crc = rars::crc32::crc32(&bytes[at + 2..at + size]) as u16;
+        bytes[at..at + 2].copy_from_slice(&crc.to_le_bytes());
+        let archive = format!("host{host}.rar");
+        fs::write(dir.join(&archive), &bytes).unwrap();
+        let output = unrars(&dir, &["lt", "-idc", &archive]);
+        let text = stdout(&output);
+        assert!(
+            text.contains(&format!("\n     Host OS: {name}\n")),
+            "{text}"
+        );
+    }
+}

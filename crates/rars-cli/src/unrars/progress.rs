@@ -185,6 +185,15 @@ impl Progress {
             .progress(format_args!("{verb:<11} {shown:<57} OK\n"));
     }
 
+    /// A directory made on the way to a member's output, in a line of its
+    /// own before the member's.
+    pub(super) fn made(&self, shown: &str) {
+        let mut state = lock(&self.state);
+        self.settle_line(&mut state);
+        self.out
+            .progress(format_args!("{:<11} {shown:<57} OK\n", "Creating"));
+    }
+
     /// Passes a member the run doesn't show.
     pub(super) fn pass(&self, member: &[u8]) {
         let mut state = lock(&self.state);
