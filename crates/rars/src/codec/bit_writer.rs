@@ -185,6 +185,7 @@ impl<S: ByteSink> BitWriter<S> {
         Ok(())
     }
 
+    #[cfg(feature = "write")]
     pub(crate) fn write_bit(&mut self, bit: bool) {
         self.write_bits(u32::from(bit), 1u32);
     }
@@ -219,6 +220,7 @@ impl BitWriter<Buffer<u8>> {
     }
 
     /// Admits the bytes the writer needs to hold `bits` in all.
+    #[cfg(feature = "write")]
     pub(crate) fn reserve_total_bits(&mut self, bits: usize) -> Result<(), Error> {
         self.bytes.reserve_total_capacity(bits.div_ceil(8))
     }
