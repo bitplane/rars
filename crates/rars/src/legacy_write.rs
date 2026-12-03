@@ -1,28 +1,72 @@
-//! The member loop the RAR 1.3 and RAR 1.5-4 writers share.
+//! The archive driver the RAR 1.3 and RAR 1.5-4 writers share.
 
 use crate::error::Result;
 use crate::streaming::{EntrySource, MemoryPermit, WriterResources};
-use crate::write_progress::WorkTracker;
-use crate::write_stream::{CancellableOutput, MemberBytes};
+use crate::write_progress::{ProgressReporter, WorkTracker};
+use crate::write_stream::{CallerOutput, CancellableOutput, MemberBytes};
+use crate::{WriteOperation, WriteProgress};
 
-/// What a family's writer does to each member that does not share an encoder
-/// with the one before it. The driver lets members in, has them coded on the
-/// pool and writes them in order; this says how.
+/// What a family's writer does around and to each member. The driver checks
+/// the settings, writes what goes ahead of the members, codes a solid run in
+/// order and other members on the pool, and closes the archive; this says how.
 ///
-/// Each method reports its own errors against the member, so the stage named
-/// in them stays the family's.
+/// Each member's method reports its own errors against the member, so the
+/// stage named in them stays the family's.
 pub(crate) trait LegacyWriter<'a>: Sync {
     type Member: Sync + 'a;
     /// A member coded on the pool, waiting to be written.
     type Coded: Send;
     /// What writing a member changes, such as the keys drawn so far.
-    type Writing;
+    type Writing: Default;
+    /// What a solid run carries from one member to the next.
+    type Chain;
 
     /// Whether a member that streams spreads its coding across the pool, so
     /// nothing is let in behind it until it is written.
     const STREAMS_ALONE: bool;
     /// Whether the driver reports each member's start and finish.
     const REPORTS_ENTRIES: bool;
+
+    /// Whether writing `members` needs encryption built in.
+    fn encrypts(&self, members: &'a [Self::Member]) -> bool;
+    /// Checks the settings against `members` before anything is written,
+    /// and takes what it needs to know about `output`.
+    fn validate(
+        &mut self,
+        members: &'a [Self::Member],
+        output: &CancellableOutput<'_, '_>,
+    ) -> Result<()>;
+    fn unpacked_size(member: &'a Self::Member) -> Result<u64>;
+    /// Settles what follows from the members' sizes.
+    fn fit(&mut self, _members: &'a [Self::Member], _sizes: &[u64]) {}
+    /// The main header and whatever goes ahead of the first member.
+    fn write_head(
+        &self,
+        writing: &mut Self::Writing,
+        output: &mut CancellableOutput<'_, '_>,
+        work: &WorkTracker<'_>,
+    ) -> Result<()>;
+    /// The encoder a solid run shares, or `None` when each member is coded
+    /// on its own.
+    fn chain(
+        &self,
+        members: &'a [Self::Member],
+        work: &WorkTracker<'_>,
+    ) -> Result<Option<Self::Chain>>;
+    /// Codes a member into the solid run and writes it.
+    fn write_chained(
+        &self,
+        chain: &mut Self::Chain,
+        writing: &mut Self::Writing,
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Self::Member,
+        work: &WorkTracker<'_>,
+    ) -> Result<()>;
+    fn write_end(
+        &self,
+        writing: &mut Self::Writing,
+        output: &mut CancellableOutput<'_, '_>,
+    ) -> Result<()>;
 
     fn name(member: &'a Self::Member) -> &'a [u8];
     fn bytes(member: &'a Self::Member) -> &'a MemberBytes<'a>;
@@ -66,6 +110,74 @@ pub(crate) trait LegacyWriter<'a>: Sync {
     ) -> Result<()>;
 }
 
+/// Writes one archive of `members` to `output`.
+pub(crate) fn write_archive<'a, W: LegacyWriter<'a>>(
+    mut family: W,
+    members: &'a [W::Member],
+    resources: &WriterResources,
+    progress: Option<&dyn WriteProgress>,
+    output: CallerOutput<'_>,
+) -> Result<()> {
+    if family.encrypts(members) {
+        crate::crypto::require_encryption()?;
+    }
+    let control =
+        crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
+    let reporter = Some(ProgressReporter(&control as &dyn WriteProgress));
+    crate::write_progress::check_cancelled(reporter)?;
+    let mut output = output.cancellable(reporter);
+    family.validate(members, &output)?;
+
+    let sizes = members
+        .iter()
+        .map(|member| {
+            W::unpacked_size(member).map_err(|error| {
+                crate::write_stream::member_error(error, W::name(member), "reading source")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let total_bytes = sizes
+        .iter()
+        .fold(0u64, |total, &size| total.saturating_add(size));
+    family.fit(members, &sizes);
+    let work = WorkTracker::operation(
+        reporter,
+        WriteOperation::Compression,
+        total_bytes,
+        members.len(),
+    );
+
+    let mut writing = W::Writing::default();
+    family.write_head(&mut writing, &mut output, &work)?;
+    // Solid members share one encoder, so they are coded in order.
+    match family.chain(members, &work)? {
+        Some(mut chain) => {
+            for (index, (member, &unpacked_size)) in members.iter().zip(&sizes).enumerate() {
+                work.check()?;
+                if W::REPORTS_ENTRIES {
+                    work.entry_started(index, members.len(), W::name(member), unpacked_size);
+                }
+                family.write_chained(&mut chain, &mut writing, &mut output, member, &work)?;
+                W::bytes(member).release();
+                if W::REPORTS_ENTRIES {
+                    work.entry_finished(index, members.len(), W::name(member), unpacked_size);
+                }
+            }
+        }
+        None => write_windowed(
+            &family,
+            &mut writing,
+            members,
+            resources,
+            &work,
+            &mut output,
+        )?,
+    }
+    family.write_end(&mut writing, &mut output)?;
+    work.finish_operation()?;
+    work.check()
+}
+
 /// A member's size, whether it streams, and the budget it is charged; a
 /// directory holds nothing and is charged nothing.
 pub(crate) struct Admission {
@@ -91,7 +203,7 @@ enum Prepared<C> {
 /// member that opens a window waits for room; any other is turned away when
 /// there is none, which closes the window, since the room it needs may be held
 /// by the members ahead of it.
-pub(crate) fn write_windowed<'a, W: LegacyWriter<'a>>(
+fn write_windowed<'a, W: LegacyWriter<'a>>(
     family: &W,
     writing: &mut W::Writing,
     members: &'a [W::Member],

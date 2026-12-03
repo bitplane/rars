@@ -406,7 +406,6 @@ fn collect_archive(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_archive_to(
     members: &[Member<'_>],
     options: WriterOptions,
@@ -416,112 +415,21 @@ fn write_archive_to(
     progress: Option<&dyn WriteProgress>,
     output: CallerOutput<'_>,
 ) -> Result<()> {
-    if members.iter().any(|member| member.password.is_some()) {
-        crate::crypto::require_encryption()?;
-    }
-
-    let control =
-        crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
-    let progress = Some(&control as &dyn WriteProgress);
-    crate::write_progress::check_cancelled(progress.map(ProgressReporter))?;
-    // Bytes in memory never spool, so a writer given only those sets no threshold.
-    let stream_above = output.stream_above.unwrap_or(u64::MAX);
-    let mut output = output.cancellable(progress.map(ProgressReporter));
-    if !options.target.is_rar13_family() {
-        return Err(Error::UnsupportedVersion(options.target));
-    }
-    validate_plan(options, coding.shape())?;
-    // A solid member continues the dictionary of the one before it, which a
-    // copied member's packed data never filled.
-    if options.features.solid && members.iter().any(|member| member.copied.is_some()) {
-        return Err(Error::InvalidArgument(
-            "copied members cannot be written into a solid archive",
-        ));
-    }
-    if coding.is_filtered() {
-        return Err(Error::UnsupportedWriterOption {
-            target: options.target,
-            option: crate::write_plan::WriterOption::Filter,
-            because: None,
-        });
-    }
-
-    let coding = coding.at_level(options.compression_level).clone();
-
-    let mut head = Vec::new();
-    write_main_header(&mut head, options.features, archive_comment)?;
-    output.writer().write_all(&head)?;
-
-    let encode_options = rar15_encode_options_for_level(options.compression_level);
-    let mut solid_encoder = (options.features.solid && coding.compresses())
-        .then(|| Unpack15Encoder::with_options(encode_options));
-
-    let mut total_bytes = 0u64;
-    for member in members {
-        total_bytes = total_bytes.saturating_add(member.unpacked_size().map_err(|error| {
-            crate::write_stream::member_error(error, member.name, "reading source")
-        })? as u64);
-    }
-    let work = WorkTracker::operation(
-        Some(ProgressReporter(&control)),
-        WriteOperation::Compression,
-        total_bytes,
-        members.len(),
-    );
-
-    // Stored members copied from a source have their checksum patched in.
-    let patches = output.can_seek();
-    if solid_encoder.is_some() {
-        for (index, member) in members.iter().enumerate() {
-            work.check()?;
-            let unpacked_size = measure(member)?;
-            work.entry_started(index, members.len(), member.name, unpacked_size as u64);
-            work.check()?;
-            let encoded = encode_member(
-                member,
-                options,
-                &coding,
-                encode_options,
-                solid_encoder.as_mut(),
-                resources,
-                &work,
-                stream_above,
-                patches,
-                output
-                    .as_seekable()
-                    .map(|output| output as &mut dyn SeekWrite),
-                None,
-            )
-            .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
-            if let Some(encoded) = encoded {
-                write_member(&mut output, member, encoded, options, &work, resources).map_err(
-                    |error| crate::write_stream::member_error(error, member.name, "writing"),
-                )?;
-            }
-            member.bytes.release();
-            work.entry_finished(index, members.len(), member.name, unpacked_size as u64);
-        }
-    } else {
-        crate::legacy_write::write_windowed(
-            &Independent {
-                options,
-                coding: &coding,
-                encode_options,
-                resources,
-                stream_above,
-                patches,
-            },
-            &mut (),
-            members,
+    crate::legacy_write::write_archive(
+        ArchiveWriter {
+            options,
+            coding,
+            archive_comment,
+            encode_options: rar15_encode_options_for_level(options.compression_level),
             resources,
-            &work,
-            &mut output,
-        )?;
-    }
-
-    work.finish_operation()?;
-    work.check()?;
-    Ok(())
+            stream_above: u64::MAX,
+            patches: false,
+        },
+        members,
+        resources,
+        progress,
+        output,
+    )
 }
 
 fn measure(member: &Member<'_>) -> Result<usize> {
@@ -530,24 +438,26 @@ fn measure(member: &Member<'_>) -> Result<usize> {
         .map_err(|error| crate::write_stream::member_error(error, member.name, "reading source"))
 }
 
-/// Members that do not share an encoder, coded a window at a time on the pool
-/// and written in order as each one lands.
+/// One RAR 1.3 archive's settings, for the legacy writers' shared driver.
 ///
-/// A large member that streams is coded as it is written, on this thread,
-/// since it goes into the archive behind its header.
-struct Independent<'r> {
+/// A large member that streams is coded as it is written, on the calling
+/// thread, since it goes into the archive behind its header.
+struct ArchiveWriter<'a> {
     options: WriterOptions,
-    coding: &'r MemberCoding,
+    coding: MemberCoding,
+    archive_comment: Option<&'a [u8]>,
     encode_options: Rar15EncodeOptions,
-    resources: &'r WriterResources,
+    resources: &'a WriterResources,
     stream_above: u64,
+    /// Stored members copied from a source have their checksum patched in.
     patches: bool,
 }
 
-impl<'a> crate::legacy_write::LegacyWriter<'a> for Independent<'_> {
+impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
     type Member = Member<'a>;
     type Coded = EncodedMember<'a>;
     type Writing = ();
+    type Chain = Unpack15Encoder;
 
     // The coder is serial, so members behind a streaming one code beside it.
     const STREAMS_ALONE: bool = false;
@@ -563,6 +473,96 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for Independent<'_> {
 
     fn is_copied(member: &'a Member<'a>) -> bool {
         member.copied.is_some()
+    }
+
+    fn encrypts(&self, members: &'a [Member<'a>]) -> bool {
+        members.iter().any(|member| member.password.is_some())
+    }
+
+    fn validate(
+        &mut self,
+        members: &'a [Member<'a>],
+        output: &CancellableOutput<'_, '_>,
+    ) -> Result<()> {
+        let options = self.options;
+        if !options.target.is_rar13_family() {
+            return Err(Error::UnsupportedVersion(options.target));
+        }
+        validate_plan(options, self.coding.shape())?;
+        // A solid member continues the dictionary of the one before it, which a
+        // copied member's packed data never filled.
+        if options.features.solid && members.iter().any(|member| member.copied.is_some()) {
+            return Err(Error::InvalidArgument(
+                "copied members cannot be written into a solid archive",
+            ));
+        }
+        if self.coding.is_filtered() {
+            return Err(Error::UnsupportedWriterOption {
+                target: options.target,
+                option: crate::write_plan::WriterOption::Filter,
+                because: None,
+            });
+        }
+        self.coding = self.coding.at_level(options.compression_level).clone();
+        // Bytes in memory never spool, so a writer given only those sets no threshold.
+        self.stream_above = output.stream_above.unwrap_or(u64::MAX);
+        self.patches = output.can_seek();
+        Ok(())
+    }
+
+    fn unpacked_size(member: &'a Member<'a>) -> Result<u64> {
+        Ok(member.unpacked_size()? as u64)
+    }
+
+    fn write_head(
+        &self,
+        _: &mut (),
+        output: &mut CancellableOutput<'_, '_>,
+        _: &WorkTracker<'_>,
+    ) -> Result<()> {
+        let mut head = Vec::new();
+        write_main_header(&mut head, self.options.features, self.archive_comment)?;
+        output.writer().write_all(&head)?;
+        Ok(())
+    }
+
+    fn chain(&self, _: &'a [Member<'a>], _: &WorkTracker<'_>) -> Result<Option<Unpack15Encoder>> {
+        Ok((self.options.features.solid && self.coding.compresses())
+            .then(|| Unpack15Encoder::with_options(self.encode_options)))
+    }
+
+    fn write_chained(
+        &self,
+        chain: &mut Unpack15Encoder,
+        writing: &mut (),
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        work: &WorkTracker<'_>,
+    ) -> Result<()> {
+        let encoded = encode_member(
+            member,
+            self.options,
+            &self.coding,
+            self.encode_options,
+            Some(chain),
+            self.resources,
+            work,
+            self.stream_above,
+            self.patches,
+            output
+                .as_seekable()
+                .map(|output| output as &mut dyn SeekWrite),
+            None,
+        )
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
+        match encoded {
+            Some(encoded) => self.write(writing, output, member, encoded, work),
+            None => Ok(()),
+        }
+    }
+
+    fn write_end(&self, _: &mut (), _: &mut CancellableOutput<'_, '_>) -> Result<()> {
+        Ok(())
     }
 
     fn admission(
@@ -603,7 +603,7 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for Independent<'_> {
         encode_member(
             member,
             self.options,
-            self.coding,
+            &self.coding,
             self.encode_options,
             None,
             self.resources,
@@ -651,7 +651,7 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for Independent<'_> {
         let encoded = encode_member(
             member,
             self.options,
-            self.coding,
+            &self.coding,
             self.encode_options,
             None,
             self.resources,

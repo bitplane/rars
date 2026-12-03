@@ -638,7 +638,7 @@ fn collect_archive(
 #[allow(clippy::too_many_arguments)]
 fn write_archive_to(
     members: &[Member<'_>],
-    mut options: WriterOptions,
+    options: WriterOptions,
     coding: MemberCoding,
     archive_comment: Option<&[u8]>,
     resources: &WriterResources,
@@ -647,298 +647,298 @@ fn write_archive_to(
     explicit_header_password: Option<&[u8]>,
     archive_comment_password: Option<&[u8]>,
 ) -> Result<()> {
-    if explicit_header_password.is_some()
-        || archive_comment_password.is_some()
-        || members.iter().any(|member| member.password.is_some())
-    {
-        crate::crypto::require_encryption()?;
-    }
-
-    crate::write_stream::refuse_managed_memory(resources, options.target.family())?;
-
-    if let Some(password) = archive_comment_password {
-        if password.is_empty()
-            || archive_comment.is_none()
-            || !matches!(
-                options.target,
-                ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-            )
-        {
-            return Err(Error::InvalidArgument(
-                "encrypted legacy archive comments require a password and RAR3/4 CMT output",
-            ));
-        }
-    }
-    // A solid member continues the dictionary of the one before it, which a
-    // copied member's packed data never filled.
-    if options.features.solid && members.iter().any(|member| member.copied.is_some()) {
-        return Err(Error::InvalidArgument(
-            "copied members cannot be written into a solid archive",
-        ));
-    }
-    let control =
-        crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
-    let reporting = &control as &dyn WriteProgress;
-    let progress = Some(reporting);
-    crate::write_progress::check_cancelled(progress.map(ProgressReporter))?;
-    let mut output = output.cancellable(progress.map(ProgressReporter));
-    let output = &mut output;
-    let has_file_comment = members.iter().any(|member| member.file_comment.is_some());
-    if has_file_comment && options.features.header_encryption {
-        return Err(Error::UnsupportedWriterOption {
-            target: options.target,
-            option: WriterOption::FileComment,
-            because: Some("embedded legacy file comments with header encryption are incompatible with reference readers"),
-        });
-    }
-    validate_plan(
-        options,
-        coding.shape(),
-        archive_comment.is_some(),
-        has_file_comment,
-    )?;
-    if let MemberCoding::Filtered(policy) = &coding {
-        validate_rar29_filter_policy(policy, options.method)?;
-    }
-    let header_password = if options.features.header_encryption {
-        validate_header_encrypted_archive_options(
-            options.target,
-            explicit_header_password.is_some()
-                || members.iter().any(|member| member.password.is_some()),
-        )?;
-        Some(if let Some(password) = explicit_header_password {
-            header_encryption_password(
-                std::iter::once(Some(password)).chain(
-                    members
-                        .iter()
-                        .filter_map(|member| member.password)
-                        .map(Some),
-                ),
-            )?
-        } else {
-            header_encryption_password(members.iter().map(|member| member.password))?
-        })
-    } else {
-        None
-    };
-
-    let sizes = members
-        .iter()
-        .map(|member| {
-            member.unpacked_size().map_err(|error| {
-                crate::write_stream::member_error(error, member.name, "reading source")
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let total_bytes = sizes
-        .iter()
-        .fold(0u64, |total, &size| total.saturating_add(size));
-    if options.dictionary_size.is_none() {
-        let coded = sizes
-            .iter()
-            .zip(members)
-            .filter(|(_, member)| member.copied.is_none())
-            .map(|(&size, _)| size);
-        let reach = crate::write_plan::dictionary_reach(coded, options.features.solid);
-        options.dictionary_size = Some(fitted_dictionary_size(options.target, reach));
-    }
-    let work = WorkTracker::operation(
-        Some(ProgressReporter(reporting)),
-        WriteOperation::Compression,
-        total_bytes,
-        members.len(),
-    );
-
-    let header_key = header_password.map(HeaderKey::derive).transpose()?;
-    let result = write_members_to(
-        members,
-        options,
-        &coding,
-        archive_comment,
-        header_key.as_ref(),
-        archive_comment_password.or(header_comment_password(options.target, header_password)),
-        resources,
-        &work,
-        output,
-    );
-    result?;
-    work.finish_operation()?;
-    work.check()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_members_to(
-    members: &[Member<'_>],
-    options: WriterOptions,
-    coding: &MemberCoding,
-    archive_comment: Option<&[u8]>,
-    header_key: Option<&HeaderKey>,
-    archive_comment_password: Option<&[u8]>,
-    resources: &WriterResources,
-    progress: &WorkTracker<'_>,
-    sink: &mut CancellableOutput<'_, '_>,
-) -> Result<()> {
-    let coding = coding.at_level(options.compression_level);
-    let stream_above = sink.stream_above;
-    // Stored members copied from a source have their CRC patched in.
-    let patches = sink.can_seek();
-    let mut data_keys = DataKeys::default();
-    let output = sink.writer();
-    output.write_all(RAR15_SIGNATURE)?;
-    let mut main_flags = 0;
-    if options.features.solid {
-        main_flags |= MHD_SOLID;
-    }
-    if header_key.is_some() {
-        main_flags |= MHD_PASSWORD;
-    }
-    if archive_comment.is_some() && uses_old_style_archive_comment(options.target) {
-        main_flags |= MHD_COMMENT;
-    }
-    let mut head = Vec::new();
-    write_main_header(&mut head, main_flags);
-    output.write_all(&head)?;
-    let comment = encode_archive_comment(
-        archive_comment,
-        options,
-        header_key,
-        archive_comment_password,
-        &mut data_keys,
-    )?;
-    write_lead(
-        output,
-        options.target,
-        &comment,
-        header_key,
-        progress.reporter(),
-    )?;
-
-    // Solid members share one encoder, so they are coded in order. Independent
-    // ones are coded a window at a time and written as each window lands.
-    if options.features.solid {
-        let mut solid_encoder = Some(SolidEncoder::for_chain(
-            members,
+    crate::legacy_write::write_archive(
+        ArchiveWriter {
             options,
             coding,
-            stream_above,
+            archive_comment,
+            explicit_header_password,
+            archive_comment_password,
+            header_key: None,
             resources,
-            progress,
-        )?);
-        let mut solid_run_has_member = false;
-        for member in members {
-            let streams = match stream_above {
-                Some(above) => streams_member(member, options, coding, above).map_err(|error| {
-                    crate::write_stream::member_error(error, member.name, "preparing")
-                })?,
-                None => false,
-            };
-            if streams {
-                let method = stream_to_sink(
-                    sink,
-                    member,
-                    options,
-                    coding,
-                    header_key,
-                    &mut data_keys,
-                    Some(SolidLink {
-                        encoder: &mut solid_encoder,
-                        continues: solid_run_has_member,
-                    }),
-                    resources,
-                    None,
-                    progress,
-                )
-                .map_err(|error| {
-                    crate::write_stream::member_error(error, member.name, "writing")
-                })?;
-                // A streamed member is never empty, so only storing it ends the run.
-                solid_run_has_member = method != 0x30;
-                member.bytes.release();
-                continue;
-            }
-            let encoded = encode_member(
-                member,
-                options,
-                coding,
-                &mut solid_encoder,
-                patches,
-                resources,
-                progress,
-            )
-            .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
-            // A directory header carries no data but still sits in the chain.
-            // 7-Zip restarts its decoder at any header without FHD_SOLID,
-            // directories included, so one inside a run must say the run goes
-            // on; UnRAR passes over directory headers either way.
-            let solid_continuation =
-                (encoded.method != 0x30 || member.is_directory) && solid_run_has_member;
-            solid_run_has_member = solid_chain_runs_on(
-                solid_run_has_member,
-                member.is_directory,
-                encoded.method,
-                encoded.unpacked_size,
-                matches!(&encoded.payload, MemberPayload::Packed(data) if !data.is_empty()),
-            );
-            write_member(
-                sink,
-                member,
-                encoded,
-                options,
-                solid_continuation,
-                header_key,
-                &mut data_keys,
-                progress,
-                resources,
-            )
-            .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))?;
-            member.bytes.release();
-        }
-    } else {
-        crate::legacy_write::write_windowed(
-            &Independent {
-                options,
-                coding,
-                stream_above,
-                patches,
-                header_key,
-                resources,
-            },
-            &mut data_keys,
-            members,
-            resources,
-            progress,
-            sink,
-        )?;
-    }
-    let output = sink.writer();
-    if let Some(key) = header_key {
-        write_encrypted_end_block(output, &end_block(ENDARC_FLAGS), key)?;
-    } else if writes_end_block(options.target) {
-        output.write_all(&end_block(ENDARC_FLAGS))?;
-    }
-    Ok(())
+            stream_above: None,
+            patches: false,
+        },
+        members,
+        resources,
+        progress,
+        output,
+    )
 }
 
-/// Members that do not share an encoder, coded a window at a time on the pool
-/// and written in order as each one lands.
-struct Independent<'r> {
+/// One RAR 1.5-4 archive's settings, for the legacy writers' shared driver.
+struct ArchiveWriter<'a> {
     options: WriterOptions,
-    coding: &'r MemberCoding,
+    coding: MemberCoding,
+    archive_comment: Option<&'a [u8]>,
+    explicit_header_password: Option<&'a [u8]>,
+    /// The archive comment's own password, or the header password where the
+    /// comment is encrypted with it.
+    archive_comment_password: Option<&'a [u8]>,
+    header_key: Option<HeaderKey>,
+    resources: &'a WriterResources,
     stream_above: Option<u64>,
+    /// Stored members copied from a source have their CRC patched in.
     patches: bool,
-    header_key: Option<&'r HeaderKey>,
-    resources: &'r WriterResources,
 }
 
-impl<'a> crate::legacy_write::LegacyWriter<'a> for Independent<'_> {
+/// What a solid run carries from one member to the next.
+struct SolidRun {
+    encoder: Option<SolidEncoder>,
+    /// Whether the run has a member for the next to continue.
+    has_member: bool,
+}
+
+impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
     type Member = Member<'a>;
     type Coded = EncodedMember<'a>;
     type Writing = DataKeys;
+    type Chain = SolidRun;
 
     // A streamed member spreads its coding across the pool when nothing else
     // runs.
     const STREAMS_ALONE: bool = true;
     const REPORTS_ENTRIES: bool = false;
+
+    fn encrypts(&self, members: &'a [Member<'a>]) -> bool {
+        self.explicit_header_password.is_some()
+            || self.archive_comment_password.is_some()
+            || members.iter().any(|member| member.password.is_some())
+    }
+
+    fn validate(
+        &mut self,
+        members: &'a [Member<'a>],
+        output: &CancellableOutput<'_, '_>,
+    ) -> Result<()> {
+        let options = self.options;
+        crate::write_stream::refuse_managed_memory(self.resources, options.target.family())?;
+        if let Some(password) = self.archive_comment_password {
+            if password.is_empty()
+                || self.archive_comment.is_none()
+                || !matches!(
+                    options.target,
+                    ArchiveVersion::Rar30 | ArchiveVersion::Rar40
+                )
+            {
+                return Err(Error::InvalidArgument(
+                    "encrypted legacy archive comments require a password and RAR3/4 CMT output",
+                ));
+            }
+        }
+        // A solid member continues the dictionary of the one before it, which a
+        // copied member's packed data never filled.
+        if options.features.solid && members.iter().any(|member| member.copied.is_some()) {
+            return Err(Error::InvalidArgument(
+                "copied members cannot be written into a solid archive",
+            ));
+        }
+        let has_file_comment = members.iter().any(|member| member.file_comment.is_some());
+        if has_file_comment && options.features.header_encryption {
+            return Err(Error::UnsupportedWriterOption {
+                target: options.target,
+                option: WriterOption::FileComment,
+                because: Some("embedded legacy file comments with header encryption are incompatible with reference readers"),
+            });
+        }
+        validate_plan(
+            options,
+            self.coding.shape(),
+            self.archive_comment.is_some(),
+            has_file_comment,
+        )?;
+        if let MemberCoding::Filtered(policy) = &self.coding {
+            validate_rar29_filter_policy(policy, options.method)?;
+        }
+        let header_password = if options.features.header_encryption {
+            validate_header_encrypted_archive_options(
+                options.target,
+                self.explicit_header_password.is_some()
+                    || members.iter().any(|member| member.password.is_some()),
+            )?;
+            Some(if let Some(password) = self.explicit_header_password {
+                header_encryption_password(
+                    std::iter::once(Some(password)).chain(
+                        members
+                            .iter()
+                            .filter_map(|member| member.password)
+                            .map(Some),
+                    ),
+                )?
+            } else {
+                header_encryption_password(members.iter().map(|member| member.password))?
+            })
+        } else {
+            None
+        };
+        self.archive_comment_password = self
+            .archive_comment_password
+            .or(header_comment_password(options.target, header_password));
+        self.header_key = header_password.map(HeaderKey::derive).transpose()?;
+        self.coding = self.coding.at_level(options.compression_level).clone();
+        self.stream_above = output.stream_above;
+        self.patches = output.can_seek();
+        Ok(())
+    }
+
+    fn unpacked_size(member: &'a Member<'a>) -> Result<u64> {
+        member.unpacked_size()
+    }
+
+    fn fit(&mut self, members: &'a [Member<'a>], sizes: &[u64]) {
+        if self.options.dictionary_size.is_some() {
+            return;
+        }
+        let coded = sizes
+            .iter()
+            .zip(members)
+            .filter(|(_, member)| member.copied.is_none())
+            .map(|(&size, _)| size);
+        let reach = crate::write_plan::dictionary_reach(coded, self.options.features.solid);
+        self.options.dictionary_size = Some(fitted_dictionary_size(self.options.target, reach));
+    }
+
+    fn write_head(
+        &self,
+        data_keys: &mut DataKeys,
+        sink: &mut CancellableOutput<'_, '_>,
+        progress: &WorkTracker<'_>,
+    ) -> Result<()> {
+        let options = self.options;
+        let header_key = self.header_key.as_ref();
+        let output = sink.writer();
+        output.write_all(RAR15_SIGNATURE)?;
+        let mut main_flags = 0;
+        if options.features.solid {
+            main_flags |= MHD_SOLID;
+        }
+        if header_key.is_some() {
+            main_flags |= MHD_PASSWORD;
+        }
+        if self.archive_comment.is_some() && uses_old_style_archive_comment(options.target) {
+            main_flags |= MHD_COMMENT;
+        }
+        let mut head = Vec::new();
+        write_main_header(&mut head, main_flags);
+        output.write_all(&head)?;
+        let comment = encode_archive_comment(
+            self.archive_comment,
+            options,
+            header_key,
+            self.archive_comment_password,
+            data_keys,
+        )?;
+        write_lead(
+            output,
+            options.target,
+            &comment,
+            header_key,
+            progress.reporter(),
+        )
+    }
+
+    fn chain(
+        &self,
+        members: &'a [Member<'a>],
+        progress: &WorkTracker<'_>,
+    ) -> Result<Option<SolidRun>> {
+        if !self.options.features.solid {
+            return Ok(None);
+        }
+        Ok(Some(SolidRun {
+            encoder: Some(SolidEncoder::for_chain(
+                members,
+                self.options,
+                &self.coding,
+                self.stream_above,
+                self.resources,
+                progress,
+            )?),
+            has_member: false,
+        }))
+    }
+
+    fn write_chained(
+        &self,
+        run: &mut SolidRun,
+        data_keys: &mut DataKeys,
+        sink: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        progress: &WorkTracker<'_>,
+    ) -> Result<()> {
+        let (options, coding) = (self.options, &self.coding);
+        let streams = match self.stream_above {
+            Some(above) => streams_member(member, options, coding, above).map_err(|error| {
+                crate::write_stream::member_error(error, member.name, "preparing")
+            })?,
+            None => false,
+        };
+        if streams {
+            let method = stream_to_sink(
+                sink,
+                member,
+                options,
+                coding,
+                self.header_key.as_ref(),
+                data_keys,
+                Some(SolidLink {
+                    encoder: &mut run.encoder,
+                    continues: run.has_member,
+                }),
+                self.resources,
+                None,
+                progress,
+            )
+            .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))?;
+            // A streamed member is never empty, so only storing it ends the run.
+            run.has_member = method != 0x30;
+            return Ok(());
+        }
+        let encoded = encode_member(
+            member,
+            options,
+            coding,
+            &mut run.encoder,
+            self.patches,
+            self.resources,
+            progress,
+        )
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
+        // A directory header carries no data but still sits in the chain.
+        // 7-Zip restarts its decoder at any header without FHD_SOLID,
+        // directories included, so one inside a run must say the run goes
+        // on; UnRAR passes over directory headers either way.
+        let solid_continuation = (encoded.method != 0x30 || member.is_directory) && run.has_member;
+        run.has_member = solid_chain_runs_on(
+            run.has_member,
+            member.is_directory,
+            encoded.method,
+            encoded.unpacked_size,
+            matches!(&encoded.payload, MemberPayload::Packed(data) if !data.is_empty()),
+        );
+        write_member(
+            sink,
+            member,
+            encoded,
+            options,
+            solid_continuation,
+            self.header_key.as_ref(),
+            data_keys,
+            progress,
+            self.resources,
+        )
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))
+    }
+
+    fn write_end(&self, _: &mut DataKeys, sink: &mut CancellableOutput<'_, '_>) -> Result<()> {
+        let output = sink.writer();
+        if let Some(key) = &self.header_key {
+            write_encrypted_end_block(output, &end_block(ENDARC_FLAGS), key)?;
+        } else if writes_end_block(self.options.target) {
+            output.write_all(&end_block(ENDARC_FLAGS))?;
+        }
+        Ok(())
+    }
 
     fn name(member: &'a Member<'a>) -> &'a [u8] {
         member.name
@@ -960,7 +960,7 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for Independent<'_> {
         admission(
             member,
             self.options,
-            self.coding,
+            &self.coding,
             self.stream_above,
             progress,
         )
@@ -977,13 +977,13 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for Independent<'_> {
         let prepare = || {
             // A member its samples say will not compress is stored the way
             // `--store` stores it, never loaded.
-            let coding = if samples_say_store(member, self.options, self.coding, None, progress)? {
+            let coding = if samples_say_store(member, self.options, &self.coding, None, progress)? {
                 if let Some(permit) = &mut held {
                     permit.shrink_to(WRITE_WORKSPACE);
                 }
                 &MemberCoding::Stored
             } else {
-                self.coding
+                &self.coding
             };
             encode_measured(
                 member,
@@ -1015,7 +1015,7 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for Independent<'_> {
             coded,
             self.options,
             false,
-            self.header_key,
+            self.header_key.as_ref(),
             data_keys,
             progress,
             self.resources,
@@ -1034,7 +1034,7 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for Independent<'_> {
             output,
             member,
             self.options,
-            self.header_key,
+            self.header_key.as_ref(),
             progress,
             self.resources,
         )
@@ -1053,8 +1053,8 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for Independent<'_> {
             output,
             member,
             self.options,
-            self.coding,
-            self.header_key,
+            &self.coding,
+            self.header_key.as_ref(),
             data_keys,
             None,
             self.resources,
