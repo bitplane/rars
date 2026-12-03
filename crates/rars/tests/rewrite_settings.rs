@@ -748,9 +748,11 @@ fn preservation_preflight_checks_every_derived_service_field() {
         });
     });
     check(q, |service| service.file_flags |= 8);
-    check(q, |service| service.block.flags |= 4);
+    // Skip-if-unknown and a Unix host are what RAR for Unix writes, and the
+    // record is regenerated; split-before and an unknown host are refused.
+    check(q, |service| service.block.flags |= 8);
     check(q, |service| service.attributes = 1);
-    check(q, |service| service.host_os = 1);
+    check(q, |service| service.host_os = 2);
     check(q, |service| service.compression_info = 1);
     check(b"RR", |service| service.service_data = Some(vec![0]));
 
@@ -815,9 +817,9 @@ fn preservation_preflight_checks_comment_service_metadata_and_duplicates() {
         });
     });
     check(|service| service.file_flags |= 8);
-    check(|service| service.block.flags |= 4);
+    check(|service| service.block.flags |= 8);
     check(|service| service.attributes = 1);
-    check(|service| service.host_os = 1);
+    check(|service| service.host_os = 2);
     check(|service| service.compression_info |= 1 << 15);
     check(|service| service.compression_info |= 1);
 
