@@ -273,6 +273,41 @@ pub(crate) struct ArchiveOutput<W, S> {
 /// Smaller members keep the whole-member engine and filter trials.
 pub(crate) const STREAM_MEMBERS_ABOVE: u64 = 64 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_STREAM_ABOVE: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(STREAM_MEMBERS_ABOVE) };
+}
+
+/// The size a compressed member is coded above as it is read. Tests lower it
+/// on their own thread with [`StreamAbove::set`], so a member streams without
+/// coding 64 MiB in a debug build; read it on the calling thread, never on a
+/// worker.
+pub(crate) fn stream_members_above() -> u64 {
+    #[cfg(test)]
+    return TEST_STREAM_ABOVE.get();
+    #[cfg(not(test))]
+    STREAM_MEMBERS_ABOVE
+}
+
+/// [`stream_members_above`] lowered on this thread until dropped.
+#[cfg(test)]
+pub(crate) struct StreamAbove(u64);
+
+#[cfg(test)]
+impl StreamAbove {
+    pub(crate) fn set(limit: u64) -> Self {
+        Self(TEST_STREAM_ABOVE.replace(limit))
+    }
+}
+
+#[cfg(test)]
+impl Drop for StreamAbove {
+    fn drop(&mut self) {
+        TEST_STREAM_ABOVE.set(self.0);
+    }
+}
+
 pub(crate) type CallerOutput<'a> = ArchiveOutput<&'a mut dyn Write, SeekableOutput<'a>>;
 
 /// Every write checks cancellation, so a large copy stops promptly.

@@ -212,7 +212,7 @@ const RAR29_AUDIO_SAMPLE_SIZE: usize = 8192;
 /// different tables, and one set fitted to both is worse than either. Below
 /// 32K, re-sending the tables starts to cost more than fitting them gains.
 const RAR29_LZ_BLOCK_SIZE: usize = 64 * 1024;
-use crate::write_stream::STREAM_MEMBERS_ABOVE;
+use crate::write_stream::{stream_members_above, STREAM_MEMBERS_ABOVE};
 
 /// How much of a member one RAR 2.9 filter search covers. A longer member, or
 /// a longer streamed segment, is searched a piece at a time and coded once
@@ -433,29 +433,6 @@ pub fn write_seekable_archive_to<W: Write + Seek>(
     progress: Option<&dyn WriteProgress>,
     output: &mut W,
 ) -> Result<()> {
-    write_seekable_archive_with_threshold(
-        entries,
-        options,
-        coding,
-        archive_comment,
-        resources,
-        progress,
-        output,
-        STREAM_MEMBERS_ABOVE,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_seekable_archive_with_threshold(
-    entries: &[StreamingEntry],
-    options: WriterOptions,
-    coding: MemberCoding,
-    archive_comment: Option<&[u8]>,
-    resources: &WriterResources,
-    progress: Option<&dyn WriteProgress>,
-    output: &mut dyn SeekWrite,
-    stream_above: u64,
-) -> Result<()> {
     let members: Vec<_> = entries.iter().map(Member::from_streaming).collect();
     write_archive_to(
         &members,
@@ -464,7 +441,7 @@ fn write_seekable_archive_with_threshold(
         archive_comment,
         resources,
         progress,
-        CallerOutput::seekable(output).streaming_above(stream_above),
+        seekable_output(output),
         None,
         None,
     )
@@ -472,17 +449,11 @@ fn write_seekable_archive_with_threshold(
 
 /// An output that cannot seek, large members spooled.
 pub(crate) fn stream_output(output: &mut dyn Write) -> CallerOutput<'_> {
-    CallerOutput::stream(output).streaming_above(STREAM_MEMBERS_ABOVE)
+    CallerOutput::stream(output).streaming_above(stream_members_above())
 }
 
 pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
-    // A test lowers the threshold on its own thread, so a member streams
-    // through the builder without coding 64 MiB in a debug build.
-    #[cfg(test)]
-    let stream_above = builder_path_tests::STREAM_ABOVE.get();
-    #[cfg(not(test))]
-    let stream_above = STREAM_MEMBERS_ABOVE;
-    CallerOutput::seekable(output).streaming_above(stream_above)
+    CallerOutput::seekable(output).streaming_above(stream_members_above())
 }
 
 /// Streams one member: patched in place, or spooled first.
@@ -6052,7 +6023,8 @@ mod tests {
         progress: Option<&dyn crate::WriteProgress>,
     ) -> crate::Result<SeekCounting> {
         let mut out = SeekCounting::default();
-        super::write_seekable_archive_with_threshold(
+        let _above = crate::write_stream::StreamAbove::set(256 * 1024);
+        super::write_seekable_archive_to(
             entries,
             options,
             coding,
@@ -6060,7 +6032,6 @@ mod tests {
             &crate::WriterResources::default(),
             progress,
             &mut out,
-            256 * 1024,
         )?;
         Ok(out)
     }
@@ -6143,7 +6114,9 @@ mod tests {
                     crate::WriterResources::default()
                 };
                 let mut out = SeekCounting::default();
-                super::write_seekable_archive_with_threshold(
+                // `install` runs this on a pool thread, which is where the writer reads it.
+                let _above = crate::write_stream::StreamAbove::set(256 * 1024);
+                super::write_seekable_archive_to(
                     &members,
                     options,
                     coding(),
@@ -6151,7 +6124,6 @@ mod tests {
                     &resources,
                     None,
                     &mut out,
-                    256 * 1024,
                 )
                 .unwrap();
                 assert!(out.seeks > 0, "not streamed");
@@ -8365,7 +8337,8 @@ mod tests {
     ) -> crate::Result<Vec<Vec<u8>>> {
         let members: Vec<_> = entries.iter().map(super::Member::from_streaming).collect();
         let mut sink = crate::volume_sink::CollectedVolumes::new();
-        super::volumes::split_members_above(
+        let _above = crate::write_stream::StreamAbove::set(stream_above);
+        super::volumes::split_members(
             &members,
             options,
             &coding,
@@ -8374,7 +8347,6 @@ mod tests {
             &mut sink,
             &crate::WriterResources::default(),
             progress,
-            stream_above,
         )?;
         Ok(sink.take())
     }

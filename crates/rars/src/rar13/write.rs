@@ -11,7 +11,7 @@ pub use crate::write_plan::MemberCoding;
 use crate::write_plan::{PlanShape, WriterOption};
 use crate::write_progress::{ProgressReporter, WorkTracker};
 use crate::write_stream::{
-    CallerOutput, CancellableOutput, MemberBytes, MemberPayload, SeekWrite, STREAM_MEMBERS_ABOVE,
+    stream_members_above, CallerOutput, CancellableOutput, MemberBytes, MemberPayload, SeekWrite,
 };
 use crate::ArchiveVersion;
 use crate::{WriteOperation, WriteProgress, WriteProgressEvent};
@@ -475,11 +475,11 @@ enum Payload<'a> {
 
 /// An output that cannot seek, large members spooled.
 pub(crate) fn stream_output(output: &mut dyn Write) -> CallerOutput<'_> {
-    CallerOutput::stream(output).streaming_above(STREAM_MEMBERS_ABOVE)
+    CallerOutput::stream(output).streaming_above(stream_members_above())
 }
 
 pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
-    CallerOutput::seekable(output).streaming_above(STREAM_MEMBERS_ABOVE)
+    CallerOutput::seekable(output).streaming_above(stream_members_above())
 }
 
 /// What a member packed into a spool holds besides the spool: the encoder's
@@ -1199,7 +1199,6 @@ pub fn write_stored_volumes(
         &mut sink,
         &WriterResources::default(),
         None,
-        STREAM_MEMBERS_ABOVE,
     )?;
     Ok(sink.take())
 }
@@ -1230,7 +1229,6 @@ pub fn write_compressed_volumes_with_progress(
         &mut sink,
         &WriterResources::default(),
         progress,
-        STREAM_MEMBERS_ABOVE,
     )?;
     Ok(sink.take())
 }
@@ -1261,7 +1259,6 @@ pub fn write_volumes_to(
         sink,
         resources,
         progress,
-        STREAM_MEMBERS_ABOVE,
     )
 }
 
@@ -1287,7 +1284,6 @@ pub(crate) fn write_volumes_with_source_to(
         sink,
         resources,
         progress,
-        STREAM_MEMBERS_ABOVE,
     )
 }
 
@@ -1334,9 +1330,9 @@ fn split_member(
     sink: &mut dyn VolumeSink,
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
-    stream_above: u64,
 ) -> Result<()> {
     crate::write_stream::refuse_managed_memory(resources, options.target.family())?;
+    let stream_above = stream_members_above();
     let control =
         crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
     let reporting = &control as &dyn WriteProgress;
@@ -2091,7 +2087,6 @@ mod tests {
                 &mut sink,
                 &resources,
                 None,
-                STREAM_MEMBERS_ABOVE,
             )
             .unwrap();
             // Every fragment's payload went out while the member was charged
@@ -2124,6 +2119,7 @@ mod tests {
         for stream_above in [u64::MAX, 1024] {
             let resources = WriterResources::default();
             let mut sink = crate::volume_sink::ChargedVolumes::new(&resources);
+            let _above = crate::write_stream::StreamAbove::set(stream_above);
             split_member(
                 &Member::from_streaming(&entry),
                 options,
@@ -2132,7 +2128,6 @@ mod tests {
                 &mut sink,
                 &resources,
                 None,
-                stream_above,
             )
             .unwrap();
             // Every fragment's payload went out while the member was charged.
@@ -5129,6 +5124,7 @@ mod tests {
                     // From a source, in memory and packed into a spool.
                     for stream_above in [u64::MAX, 1024] {
                         let mut sink = CollectedVolumes::new();
+                        let _above = crate::write_stream::StreamAbove::set(stream_above);
                         split_member(
                             &Member::from_streaming(&entry),
                             options,
@@ -5137,7 +5133,6 @@ mod tests {
                             &mut sink,
                             &WriterResources::default(),
                             None,
-                            stream_above,
                         )
                         .unwrap();
                         assert!(sink.take() == compressed, "{case}, {stream_above}");
