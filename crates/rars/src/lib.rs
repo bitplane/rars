@@ -87,6 +87,7 @@ pub mod output_times;
 pub mod output_tree;
 mod parallel;
 mod parse_budget;
+mod parse_source;
 mod partial_volumes;
 pub use partial_volumes::{drop_incomplete_members, IncompleteMember, MissingPart};
 #[doc(hidden)]
@@ -1938,17 +1939,12 @@ impl ArchiveReader {
         options.check_cancelled()?;
         let signature =
             find_archive_start(input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(rar13::Archive::parse_with_options(
-                input, options,
-            )?)),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_with_options(input, options)?,
-            )),
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(rar50::Archive::parse_with_options(
-                input, options,
-            )?)),
-        }
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Borrowed(input),
+            options,
+            Arc::default(),
+        )
     }
 
     /// Parses an archive from an owned memory buffer using explicit read options.
@@ -1967,17 +1963,12 @@ impl ArchiveReader {
         options.check_cancelled()?;
         let signature =
             find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(rar13::Archive::parse_owned_with_options(
-                input, options,
-            )?)),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_owned_cached(input, options, key_cache)?,
-            )),
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(rar50::Archive::parse_owned_cached(
-                input, options, key_cache,
-            )?)),
-        }
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Owned(input),
+            options,
+            key_cache,
+        )
     }
 
     /// Parses an archive from a path with default read options.
@@ -2043,37 +2034,16 @@ impl ArchiveReader {
         )?;
         options.check_cancelled()?;
         let signature = signature.ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(rar13::Archive::parse_seekable(
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Reader {
                 cursor,
-                len as u64,
-                signature.offset,
+                len,
                 source,
-                options,
-            )?)),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_seekable_cached(
-                    cursor,
-                    len as u64,
-                    signature.offset,
-                    source,
-                    options,
-                    key_cache,
-                )?,
-            )),
-            // The legacy parsers bound headers by the source length; RAR 5
-            // bounds them by the archive's own length, past any SFX prefix.
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(
-                rar50::Archive::parse_file_backed_cached(
-                    &mut cursor,
-                    len.checked_sub(signature.offset).ok_or(Error::TooShort)?,
-                    signature.offset,
-                    source,
-                    options,
-                    key_cache,
-                )?,
-            )),
-        }
+            },
+            options,
+            key_cache,
+        )
     }
 
     /// Parses an archive from a path using explicit read options.
@@ -2096,21 +2066,12 @@ impl ArchiveReader {
         let signature = read_archive_signature(&mut file, len.min(SFX_SCAN_LIMIT as u64) as usize)?;
         options.check_cancelled()?;
         let signature = signature.ok_or(Error::UnsupportedSignature)?;
-        match signature.family {
-            ArchiveFamily::Rar13 => Ok(Archive::Rar13(
-                rar13::Archive::parse_path_with_signature_and_options(path, signature, options)?,
-            )),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_path_with_signature_cached(
-                    path, signature, options, key_cache,
-                )?,
-            )),
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(
-                rar50::Archive::parse_path_with_signature_cached(
-                    path, signature, options, key_cache,
-                )?,
-            )),
-        }
+        parse_source::parse(
+            signature,
+            parse_source::ParseSource::Path(path),
+            options,
+            key_cache,
+        )
     }
 }
 

@@ -667,6 +667,26 @@ impl Archive {
         )
     }
 
+    pub(crate) fn parse_source(
+        signature: ArchiveSignature,
+        source: crate::parse_source::ParseSource<'_>,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> Result<Self> {
+        use crate::parse_source::ParseSource;
+        match source {
+            ParseSource::Borrowed(input) => Self::parse_with_options(input, options),
+            ParseSource::Owned(input) => Self::parse_owned_with_options(input, options),
+            ParseSource::Reader {
+                cursor,
+                len,
+                source,
+            } => Self::parse_seekable(cursor, len as u64, signature.offset, source, options),
+            ParseSource::Path(path) => {
+                Self::parse_path_with_signature_and_options(path, signature, options)
+            }
+        }
+    }
+
     fn parse_shared(input: Arc<[u8]>, options: crate::ArchiveReadOptions<'_>) -> Result<Self> {
         options.check_cancelled()?;
         let sig = find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
