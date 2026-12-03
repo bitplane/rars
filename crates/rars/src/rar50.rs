@@ -55,8 +55,8 @@ const HFL_DATA: u64 = 0x0002;
 const HFL_SPLIT_BEFORE: u64 = 0x0008;
 const HFL_SPLIT_AFTER: u64 = 0x0010;
 /// Asks an updater to drop the block if it does not know the type. RAR sets
-/// it on its main, service and end headers; it carries no data, and a
-/// rewrite that regenerates those headers loses nothing by clearing it.
+/// it on its main, quick-open, recovery and end headers; it carries no data,
+/// and a rewrite that regenerates those headers loses nothing by clearing it.
 #[cfg(feature = "write")]
 pub(crate) const HFL_SKIP_IF_UNKNOWN: u64 = 0x0004;
 
