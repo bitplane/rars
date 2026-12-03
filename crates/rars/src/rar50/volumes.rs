@@ -1,6 +1,6 @@
 use super::*;
 use crate::output_limit::OutputBudget;
-use crate::rar50::{Block, FHFL_UNP_SIZE_UNKNOWN};
+use crate::rar50::FHFL_UNP_SIZE_UNKNOWN;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::volume_extract::{
     flush_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
