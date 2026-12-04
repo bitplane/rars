@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstat, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -47,6 +47,28 @@ try {
     const one = fresh();
     await archive.get("run.sh").extract(one);
     assert.equal(await modeOf(path.join(one, "run.sh")), 0o750);
+  });
+
+  await check("a directory's mode loses what the umask clears and a file's does not", async () => {
+    const archive = await RarArchive.open(await new RarWriter({ level: 0 })
+      .addDirectory("d777", { mode: 0o040777 })
+      .addDirectory("d1777", { mode: 0o041777 })
+      .addDirectory("d700", { mode: 0o040700 })
+      .add("f777", "f777", { mode: 0o100777 })
+      .bytes());
+    const umask = process.umask(0o027);
+    const out = fresh();
+    try {
+      await archive.extractAll(out);
+    } finally {
+      process.umask(umask);
+    }
+    for (const [name, mode] of [["d777", 0o750], ["d1777", 0o750], ["d700", 0o700], ["f777", 0o777]]) {
+      assert.equal((await lstat(path.join(out, name))).mode & 0o7777, mode, name);
+    }
+    for (const name of ["d777", "d1777", "d700"]) {
+      assert.deepEqual(await readdir(path.join(out, name)), [], `${name} keeps no probe`);
+    }
   });
 
   await check("restoreModes: false keeps the umask defaults", async () => {
@@ -154,7 +176,7 @@ try {
     return warnings;
   }
 
-  const { mkdir, readdir, readlink } = await import("node:fs/promises");
+  const { mkdir, readlink } = await import("node:fs/promises");
   const isDirectory = async (file) => (await lstat(file)).isDirectory();
 
   await check("inside links are made, the rest warn, and a member under a made link replaces it", async () => {
