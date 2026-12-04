@@ -943,12 +943,12 @@ fn dos_read_only_files_become_0444_and_others_keep_the_defaults() {
     assert_eq!(mode_of(&out.join("dir")), dir_default);
 }
 
+/// Its permission bits apply all the same, as unrar 7.20 applies them.
 #[cfg(unix)]
 #[test]
-fn a_unix_value_without_file_type_bits_is_not_applied() {
+fn a_unix_value_without_file_type_bits_is_applied() {
     use rars::rar15_40::{write_stored_archive, StoredEntry, WriterOptions};
     let root = scratch::case("extract-to-dir-untyped-mode");
-    let (file_default, _) = default_modes(&root);
     let archive = write_stored_archive(
         &[StoredEntry {
             name: b"untyped",
@@ -968,7 +968,7 @@ fn a_unix_value_without_file_type_bits_is_not_applied() {
         .extract_to_dir(&out, &ExtractDirOptions::new())
         .unwrap();
 
-    assert_eq!(mode_of(&out.join("untyped")), file_default);
+    assert_eq!(mode_of(&out.join("untyped")), 0o600);
 }
 
 #[cfg(unix)]
