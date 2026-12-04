@@ -409,13 +409,16 @@ jobs:
         run: |
           mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
           printf '[profile.dev.package.rars]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+      # Pull requests run a pairwise set's tests and build the rest; pushes to
+      # master, and pull requests labelled `full-tests`, run every set.
       - name: Lint and test the library without workspace feature unification
         env:
           SETS: ${{ matrix.features }}
+          COVERAGE: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-tests') && '--pairwise' || '' }}
         run: |
           set -euo pipefail
           for features in $SETS; do
-            python3 scripts/check-unit-features.py --features "$features"
+            python3 scripts/check-unit-features.py --features "$features" $COVERAGE
           done
       # Windows gives the CLI a 1 MiB main thread; this test catches a stack
       # frame there that optimisation would hide, so it alone runs unoptimised.
