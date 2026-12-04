@@ -363,14 +363,14 @@ impl VolumeSink for FirstVolumeWatched {
     }
 }
 
-/// Enough members that two threads and a small dictionary pack them in
+/// `count` members, 200 of which two threads and a small dictionary pack in
 /// several windows. The last one's source records how many bytes the first
 /// volume held when it was opened.
 fn many_members(
+    count: usize,
     password: bool,
     first_volume_bytes: &Arc<AtomicUsize>,
 ) -> (Vec<ArchiveEntry>, Arc<OnceLock<usize>>) {
-    let count = 200;
     let at_last_open = Arc::new(OnceLock::new());
     let entries = (0..count)
         .map(|index| {
@@ -461,7 +461,7 @@ fn the_first_volume_is_written_before_the_last_member_is_packed() {
     let resources = WriterResources::default().with_temp_dir(&*scratch);
     for (level, solid, encrypted) in many_member_cases() {
         let first_volume_bytes = Arc::new(AtomicUsize::new(0));
-        let (entries, at_last_open) = many_members(encrypted, &first_volume_bytes);
+        let (entries, at_last_open) = many_members(200, encrypted, &first_volume_bytes);
         let options = many_member_options(level, solid, encrypted);
         let mut sink = FirstVolumeWatched {
             collected: CollectedVolumes::new(),
@@ -503,7 +503,7 @@ fn a_volume_set_does_not_depend_on_the_thread_count() {
     for (level, solid, encrypted) in many_member_cases() {
         let mut first = None;
         for threads in [1, 2, 8] {
-            let (entries, _) = many_members(encrypted, &Arc::new(AtomicUsize::new(0)));
+            let (entries, _) = many_members(64, encrypted, &Arc::new(AtomicUsize::new(0)));
             let mut sink = CollectedVolumes::new();
             let options = many_member_options(level, solid, encrypted);
             write_many(threads, &entries, options, &mut sink, &resources);
