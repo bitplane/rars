@@ -1,7 +1,7 @@
 //! The `Extracting` and `Testing` lines of `unrars`, with unrar's running
 //! percentage.
 
-use super::{display_name, lock, Out};
+use super::{display_name, lock, Backslash, Out};
 use rars::Archive;
 use std::io::Write;
 use std::path::Path;
@@ -396,7 +396,10 @@ impl Progress {
         };
         state.cursor = 1;
         line.verb = "...";
-        line.shown = display_name(&line.member);
+        let backslash = volume.map_or(Backslash::Separator, |volume| {
+            Backslash::of_name(volume, &line.member)
+        });
+        line.shown = display_name(&line.member, backslash);
         line.span = Some(span);
         line.written = 0;
         line.percent = None;
