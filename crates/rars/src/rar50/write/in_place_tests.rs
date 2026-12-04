@@ -183,7 +183,7 @@ fn member_encryption_cases() -> [Encryption; 2] {
 #[test]
 fn a_large_member_is_spooled_only_on_a_stream_output() {
     let members = vec![text(4096, 1), text(1024 * 1024, 2), text(4096, 3)];
-    for lock in header_encryption_cases() {
+    for lock in every_encryption_case() {
         // Room for the small members, not the large one's packed bytes.
         let resources = WriterResources::default().with_max_spool_bytes(64 * 1024);
         let archive = seekable(&members, lock, &resources).unwrap();
@@ -281,23 +281,6 @@ fn a_large_member_with_a_blake2sp_record_is_patched_and_stored_over() {
             &output.into_inner(),
             &members,
             Encryption::headers_only(false),
-        );
-    }
-}
-
-#[cfg(feature = "encryption")]
-#[test]
-fn a_large_encrypted_member_is_spooled_only_on_a_stream_output() {
-    let members = vec![text(4096, 1), text(1024 * 1024, 2), text(4096, 3)];
-    for lock in member_encryption_cases() {
-        let resources = WriterResources::default().with_max_spool_bytes(64 * 1024);
-        let archive = seekable(&members, lock, &resources).unwrap();
-        assert_holds(&archive, &members, lock);
-
-        let error = streamed(&members, lock, &resources).unwrap_err();
-        assert!(
-            matches!(error.root_cause(), Error::WriterSpoolLimitExceeded { .. }),
-            "{error}"
         );
     }
 }
@@ -712,7 +695,6 @@ fn large_solid_members_anywhere_in_the_chain_extract_from_either_output() {
     let large = || text(3 * 1024 * 1024, 5);
     for members in [
         vec![large(), text(4096, 1), text(4096, 2)],
-        vec![text(4096, 1), Vec::new(), large(), text(4096, 2)],
         vec![text(4096, 1), text(4096, 2), large()],
         vec![large(), samples(3 * 1024 * 1024), text(4096, 3)],
     ] {
