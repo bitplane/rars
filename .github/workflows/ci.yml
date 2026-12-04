@@ -410,12 +410,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           key: ${{ matrix.group }}
-      # As in Rust checks: unoptimised rars spends test runs decoding. The plain
-      # write group stays at opt-level 0, where the 1 MiB-stack test
-      # (a_solid_ppmd_chain_codes_on_a_1_mib_stack) can still catch a large
-      # stack frame that optimisation would hide.
+      # As in Rust checks: unoptimised rars spends test runs decoding.
       - name: Optimise the rars crate in test builds
-        if: matrix.group != 'write'
         shell: bash
         run: |
           mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
@@ -428,6 +424,11 @@ jobs:
           for features in $SETS; do
             python3 scripts/check-unit-features.py --features "$features"
           done
+      # Windows gives the CLI a 1 MiB main thread; this test catches a stack
+      # frame there that optimisation would hide, so it alone runs unoptimised.
+      - name: Code a solid PPMd chain on a 1 MiB stack unoptimised
+        if: matrix.group == 'write'
+        run: cargo test -p rars --locked --lib --no-default-features --features write --config 'profile.dev.package.rars.opt-level=0' a_solid_ppmd_chain_codes_on_a_1_mib_stack
       - name: Check encoder memory bounds without workspace feature unification
         if: matrix.memory != ''
         env:
