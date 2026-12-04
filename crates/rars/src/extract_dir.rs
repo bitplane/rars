@@ -37,9 +37,10 @@ pub struct ExtractDirOptions<'a> {
     /// their own times.
     pub restore_times: bool,
     /// Gives each file and directory the permissions the archive records, on
-    /// Unix. On by default. A Unix mode is applied as stored; a DOS read-only
-    /// file becomes `0o444`; anything else keeps the default permissions less
-    /// the umask. Off, every file and directory keeps those defaults.
+    /// Unix. On by default. A Unix mode is applied as stored, a directory's
+    /// less the umask; a DOS read-only file becomes `0o444`; anything else
+    /// keeps the default permissions less the umask. Off, every file and
+    /// directory keeps those defaults.
     /// Symbolic links keep their own modes.
     pub restore_modes: bool,
     /// Which symbolic links and junctions are made. [`SymlinkPolicy::Inside`] by default.

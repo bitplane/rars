@@ -51,10 +51,13 @@ pub fn create_mode(meta: &ExtractedEntryMeta) -> u32 {
 
 /// Modes set by path once extraction ends: files first, then directories
 /// deepest first, so a parent's mode can't deny access to what is under it.
+/// A file takes its mode exactly; a directory loses what the umask clears, as
+/// unrar 7.20's do.
 #[derive(Debug, Default)]
 pub struct PathModes {
     files: Vec<(PathBuf, u32)>,
     directories: Vec<(PathBuf, u32)>,
+    directory_bits: Option<u32>,
 }
 
 impl PathModes {
@@ -69,14 +72,67 @@ impl PathModes {
         }
     }
 
+    /// Learns which bits the umask leaves a new directory by making one in
+    /// the first recorded directory that allows it, else keeps them all.
+    /// Reading the umask itself means setting it, which races every thread
+    /// creating files. Making and removing the probe changes its parent's
+    /// modified time, so this comes before times are restored.
+    pub fn learn_directory_bits(&mut self) {
+        if self.directory_bits.is_none() && !self.directories.is_empty() {
+            let bits = self
+                .directories
+                .iter()
+                .find_map(|(path, _)| kept_directory_bits(path).ok());
+            self.directory_bits = Some(bits.unwrap_or(0o777));
+        }
+    }
+
     pub fn restore(mut self) -> std::io::Result<()> {
+        self.learn_directory_bits();
+        let kept = self.directory_bits.unwrap_or(0o777);
         self.directories
             .sort_by_cached_key(|(path, _)| std::cmp::Reverse(path.components().count()));
-        for (path, mode) in self.files.iter().chain(&self.directories) {
+        for (path, mode) in &self.files {
             set_mode(path, *mode)?;
+        }
+        for (path, mode) in &self.directories {
+            set_mode(path, mode & kept)?;
         }
         Ok(())
     }
+}
+
+/// The bits of `0o777` a directory made in `parent` keeps: the umask, or a
+/// default ACL, clears the rest.
+#[cfg(unix)]
+fn kept_directory_bits(parent: &Path) -> std::io::Result<u32> {
+    use crate::atomic64::AtomicU64;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::sync::atomic::Ordering;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let probe = parent.join(format!(
+            ".rars-mode-{}-{:016x}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::DirBuilder::new().mode(0o777).create(&probe) {
+            Ok(()) => {
+                let bits = fs::symlink_metadata(&probe)
+                    .map(|metadata| metadata.permissions().mode() & 0o777);
+                fs::remove_dir(&probe)?;
+                return bits;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+#[cfg(not(unix))]
+fn kept_directory_bits(_parent: &Path) -> std::io::Result<u32> {
+    Ok(0o777)
 }
 
 #[cfg(unix)]
@@ -262,6 +318,52 @@ mod tests {
                 expected
             );
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directories_set_by_path_lose_what_the_umask_clears_and_files_do_not() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let dir = crate::scratch::case("output-modes-umask");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let reference = dir.join("reference");
+        fs::DirBuilder::new()
+            .mode(0o777)
+            .create(&reference)
+            .unwrap();
+        let kept = mode(&reference);
+        let mut modes = PathModes::default();
+        for (name, attr, directory) in [
+            ("d777", 0o777, true),
+            ("d1777", 0o1777, true),
+            ("d700", 0o040700, true),
+            ("f777", 0o100777, false),
+        ] {
+            let path = dir.join(name);
+            if directory {
+                fs::create_dir(&path).unwrap();
+            } else {
+                fs::write(&path, b"payload").unwrap();
+            }
+            modes.record(path, &meta(AttrSource::Unix, attr, directory));
+        }
+        modes.restore().unwrap();
+        for (name, expected) in [
+            ("d777", kept),
+            ("d1777", kept),
+            ("d700", 0o700 & kept),
+            ("f777", 0o777),
+        ] {
+            assert_eq!(
+                mode(&dir.join(name)),
+                expected,
+                "{name} umask kept {kept:o}"
+            );
+        }
+        for name in ["d777", "d1777", "d700"] {
+            let left = fs::read_dir(dir.join(name)).unwrap().count();
+            assert_eq!(left, 0, "{name} keeps no probe");
         }
     }
 

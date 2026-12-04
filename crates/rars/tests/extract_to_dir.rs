@@ -867,9 +867,11 @@ fn unix_modes_rar5() -> Vec<u8> {
             )
             .unwrap();
     }
-    builder
-        .add_directory(b"private".to_vec(), None, Some(0o700))
-        .unwrap();
+    for (name, mode) in [("private", 0o700), ("d777", 0o777), ("d1777", 0o1777)] {
+        builder
+            .add_directory(name.as_bytes().to_vec(), None, Some(mode))
+            .unwrap();
+    }
     builder
         .add_bytes(
             b"private/604".to_vec(),
@@ -883,8 +885,9 @@ fn unix_modes_rar5() -> Vec<u8> {
 
 #[cfg(unix)]
 #[test]
-fn unix_modes_are_restored_exactly_at_any_thread_count() {
+fn unix_modes_are_restored_at_any_thread_count() {
     let root = scratch::case("extract-to-dir-unix-modes");
+    let (_, dir_default) = default_modes(&root);
     let archive = read(unix_modes_rar5());
     for threads in [1, 2, 8] {
         let out = root.join(threads.to_string());
@@ -899,8 +902,10 @@ fn unix_modes_are_restored_exactly_at_any_thread_count() {
             ("750", 0o750),
             ("777", 0o777),
             ("400", 0o400),
-            ("private", 0o700),
+            ("private", 0o700 & dir_default),
             ("private/604", 0o604),
+            ("d777", dir_default),
+            ("d1777", dir_default),
         ] {
             assert_eq!(mode_of(&out.join(name)), mode, "threads={threads} {name}");
         }
@@ -986,7 +991,9 @@ fn modes_are_left_alone_when_asked() {
     for name in ["600", "755", "750", "777", "400", "private/604"] {
         assert_eq!(mode_of(&out.join(name)), file_default, "{name}");
     }
-    assert_eq!(mode_of(&out.join("private")), dir_default);
+    for name in ["private", "d777", "d1777"] {
+        assert_eq!(mode_of(&out.join(name)), dir_default, "{name}");
+    }
 }
 
 #[cfg(unix)]
