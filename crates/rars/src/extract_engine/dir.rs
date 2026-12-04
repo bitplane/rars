@@ -35,6 +35,8 @@ pub struct DirExtraction<'a> {
     skipped_links: Arc<Mutex<Vec<SkippedLink>>>,
     /// Flattened under `Always`: a member that replaced an earlier one is listed once.
     listed_once: bool,
+    /// What of the source archive's Mark of the Web to stamp on extracted files.
+    zone: Option<crate::motw::Zone>,
 }
 
 impl<'a> DirExtraction<'a> {
@@ -78,7 +80,16 @@ impl<'a> DirExtraction<'a> {
             engine,
             skipped_links,
             listed_once: mode.flatten && mode.overwrite == OverwritePolicy::Always,
+            zone: None,
         }
+    }
+
+    /// The source archive's Mark of the Web to stamp on extracted files, read
+    /// from the archive once. Stamped before their times are restored: writing
+    /// the stream is a write to the file, so it would move the modification
+    /// time a later restoration set.
+    pub(crate) fn mark_of_the_web(&mut self, zone: Option<crate::motw::Zone>) {
+        self.zone = zone;
     }
 
     /// See [`ExtractEngine::publish_waiter`].
@@ -95,6 +106,9 @@ impl<'a> DirExtraction<'a> {
             return Err(error);
         }
         let outputs = self.engine.publish()?;
+        if let Some(zone) = self.zone.take() {
+            crate::motw::mark(outputs.iter().map(|output| output.path.as_path()), &zone);
+        }
         restore_output_metadata(&outputs)?;
         let mut paths: Vec<_> = outputs.into_iter().map(|output| output.path).collect();
         if self.listed_once {

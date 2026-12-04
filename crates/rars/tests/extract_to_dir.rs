@@ -2,6 +2,8 @@
 //! `Archive::extract_to_dir` and `extract_volumes_to_dir` against the
 //! expectations the Python binding's `extractall` tests hold it to.
 
+#[cfg(windows)]
+use rars::MarkOfTheWeb;
 use rars::{
     Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind,
     ExtractDirOptions, ExtractionErrorAction, OverwritePolicy, SymlinkPolicy, Timestamp,
@@ -1275,6 +1277,123 @@ fn unix_host_link_targets_are_written_with_backslashes() {
         r"d\x"
     );
     assert_eq!(fs::read_link(out.join("up")).unwrap().as_os_str(), r"..\x");
+}
+
+/// The `Zone.Identifier` stream's path, named like Windows names it.
+#[cfg(windows)]
+fn zone_stream(path: &Path) -> std::ffi::OsString {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    stream
+}
+
+/// Writes `content` as `path`'s `Zone.Identifier` stream.
+#[cfg(windows)]
+fn write_zone(path: &Path, content: &[u8]) {
+    fs::write(zone_stream(path), content).unwrap();
+}
+
+/// `path`'s `Zone.Identifier` stream, if the filesystem kept one.
+#[cfg(windows)]
+fn read_zone(path: &Path) -> Option<Vec<u8>> {
+    fs::read(zone_stream(path)).ok()
+}
+
+/// Whether the drive `root` sits on can hold a `Zone.Identifier` stream, so
+/// the Mark-of-the-Web tests can assert real stamps; FAT and exFAT cannot.
+#[cfg(windows)]
+fn zone_streams_supported(root: &Path) -> bool {
+    let probe = root.join("zone-probe");
+    if fs::write(&probe, b"x").is_err() {
+        return false;
+    }
+    let supported = fs::write(zone_stream(&probe), b"[ZoneTransfer]\r\nZoneId=3\r\n").is_ok()
+        && fs::read(zone_stream(&probe)).is_ok();
+    let _ = fs::remove_file(&probe);
+    supported
+}
+
+/// An archive a browser's Zone.Identifier marks: its files and directories
+/// extracted under the default carry the zone, but not the download URLs.
+#[cfg(windows)]
+#[test]
+fn mark_of_the_web_propagates_the_zone_to_extracted_files() {
+    let root = scratch::case("extract-to-dir-mark-of-the-web");
+    if !zone_streams_supported(&root) {
+        return;
+    }
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    builder
+        .add_bytes(
+            b"tool.exe".to_vec(),
+            b"MZ\r\n".to_vec(),
+            time(FILE_TIME),
+            None,
+        )
+        .unwrap();
+    builder
+        .add_bytes(
+            b"readme.txt".to_vec(),
+            b"hi\r\n".to_vec(),
+            time(FILE_TIME),
+            None,
+        )
+        .unwrap();
+    builder
+        .add_directory(b"data".to_vec(), time(DIR_TIME), None)
+        .unwrap();
+    builder
+        .add_bytes(
+            b"data/note.txt".to_vec(),
+            b"note\r\n".to_vec(),
+            time(FILE_TIME),
+            None,
+        )
+        .unwrap();
+    let archive_path = root.join("from-internet.rar");
+    fs::write(&archive_path, builder.to_bytes().unwrap()).unwrap();
+    let urls: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/in.rar\r\nHostUrl=https://example.com/in.rar\r\n";
+    write_zone(&archive_path, urls);
+
+    let archive = ArchiveReader::read_path(&archive_path).unwrap();
+
+    // The default carries only the zone, so the URLs stay private.
+    let out = root.join("zone");
+    archive
+        .extract_to_dir(&out, &ExtractDirOptions::default())
+        .unwrap();
+    for file in ["tool.exe", "readme.txt", "data/note.txt"] {
+        assert_eq!(
+            read_zone(&out.join(file)).as_deref(),
+            Some(&b"[ZoneTransfer]\r\nZoneId=3\r\n"[..]),
+            "{file}"
+        );
+    }
+    // Directories carry no stream.
+    assert_eq!(read_zone(&out.join("data")), None);
+    // The stamp landed before the files took their archive times, so it did
+    // not move them.
+    assert_eq!(
+        modified(&out.join("tool.exe")),
+        stored_time(&archive, b"tool.exe")
+    );
+
+    // `Everything` carries the stream the archive had, URLs and all.
+    let out = root.join("everything");
+    archive
+        .extract_to_dir(
+            &out,
+            &ExtractDirOptions::new().with_motw(MarkOfTheWeb::Everything),
+        )
+        .unwrap();
+    assert_eq!(read_zone(&out.join("tool.exe")).as_deref(), Some(&urls[..]));
+
+    // `Off` leaves extracted files unmarked, however the archive came in.
+    let out = root.join("off");
+    archive
+        .extract_to_dir(&out, &ExtractDirOptions::new().with_motw(MarkOfTheWeb::Off))
+        .unwrap();
+    assert_eq!(read_zone(&out.join("tool.exe")), None);
 }
 
 fn policy(skip: bool) -> SymlinkPolicy {

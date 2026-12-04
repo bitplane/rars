@@ -10,7 +10,8 @@ use std::sync::Mutex;
 /// Options for [`Archive::extract_to_dir`] and [`extract_volumes_to_dir`].
 ///
 /// The default refuses to overwrite, restores modification times and modes,
-/// and reads with [`ArchiveReadOptions::default`].
+/// carries the source archive's Mark of the Web onto extracted files, and
+/// reads with [`ArchiveReadOptions::default`].
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ExtractDirOptions<'a> {
@@ -45,6 +46,10 @@ pub struct ExtractDirOptions<'a> {
     pub restore_modes: bool,
     /// Which symbolic links and junctions are made. [`SymlinkPolicy::Inside`] by default.
     pub symlinks: SymlinkPolicy,
+    /// What of the source archive's Mark of the Web extracted files carry. See
+    /// [`crate::MarkOfTheWeb`]; [`crate::MarkOfTheWeb::Zone`] by default. On
+    /// every platform but Windows there is no stream and this does nothing.
+    pub motw: crate::MarkOfTheWeb,
 }
 
 /// Which symbolic links and junctions extraction makes, as RAR's `-ol` switches choose.
@@ -71,6 +76,7 @@ impl Default for ExtractDirOptions<'_> {
             restore_times: true,
             restore_modes: true,
             symlinks: SymlinkPolicy::Inside,
+            motw: crate::MarkOfTheWeb::default(),
         }
     }
 }
@@ -113,6 +119,14 @@ impl<'a> ExtractDirOptions<'a> {
     #[must_use]
     pub fn with_symlinks(mut self, symlinks: SymlinkPolicy) -> Self {
         self.symlinks = symlinks;
+        self
+    }
+
+    /// Sets what of the source archive's Mark of the Web extracted files carry,
+    /// on Windows. See [`Self::motw`].
+    #[must_use]
+    pub fn with_motw(mut self, motw: crate::MarkOfTheWeb) -> Self {
+        self.motw = motw;
         self
     }
 }
@@ -162,7 +176,8 @@ impl Archive {
     /// verifies, so a member that fails leaves nothing at its destination; an
     /// existing hard link, FIFO or symbolic link there is never written
     /// through. Modes are restored as [`ExtractDirOptions::restore_modes`]
-    /// says.
+    /// says, before which, on Windows, each extracted file is stamped with the
+    /// archive's Mark of the Web as [`ExtractDirOptions::motw`] chooses.
     ///
     /// Links are created: symbolic links and junctions as
     /// [`ExtractDirOptions::symlinks`] says, by default only when their target
@@ -179,9 +194,14 @@ impl Archive {
         dir: impl AsRef<Path>,
         options: &ExtractDirOptions<'_>,
     ) -> Result<ExtractedDir> {
-        extract_into(dir.as_ref(), self.family(), options, |read, outputs| {
-            crate::extract_engine::extract_archive(self, read, None, outputs)
-        })
+        let motw = crate::motw::source_zone(self, options.motw);
+        extract_into(
+            dir.as_ref(),
+            self.family(),
+            options,
+            motw,
+            |read, outputs| crate::extract_engine::extract_archive(self, read, None, outputs),
+        )
     }
 }
 
@@ -207,15 +227,21 @@ pub fn extract_volumes_to_dir(
     let first = volumes
         .first()
         .ok_or(Error::InvalidHeader("volume set is empty"))?;
-    extract_into(dir.as_ref(), first.family(), options, |read, outputs| {
-        crate::extract_engine::extract_volumes(volumes, read, outputs)
-    })
+    let motw = crate::motw::source_zone(first, options.motw);
+    extract_into(
+        dir.as_ref(),
+        first.family(),
+        options,
+        motw,
+        |read, outputs| crate::extract_engine::extract_volumes(volumes, read, outputs),
+    )
 }
 
 fn extract_into(
     dir: &Path,
     family: ArchiveFamily,
     options: &ExtractDirOptions<'_>,
+    motw: Option<crate::motw::Zone>,
     extract: impl FnOnce(ArchiveReadOptions<'_>, &Mutex<DirExtraction<'_>>) -> Result<()>,
 ) -> Result<ExtractedDir> {
     options.read.check_cancelled()?;
@@ -242,12 +268,9 @@ fn extract_into(
         flatten: false,
         exists_hint: "; set ExtractDirOptions::overwrite to replace it or keep both",
     };
-    let outputs = Mutex::new(DirExtraction::new(
-        dir,
-        family,
-        read.legacy_name_encoding,
-        mode,
-    ));
+    let mut extraction = DirExtraction::new(dir, family, read.legacy_name_encoding, mode);
+    extraction.mark_of_the_web(motw);
+    let outputs = Mutex::new(extraction);
     let result = extract(read, &outputs);
     outputs
         .into_inner()

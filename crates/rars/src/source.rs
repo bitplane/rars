@@ -346,6 +346,15 @@ impl ArchiveSource {
         Self::File(Arc::new(FileSource::new(path)))
     }
 
+    /// The path a file-backed source reads from, for finding filesystem
+    /// metadata beside it, such as a Mark of the Web stream.
+    pub(crate) fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::File(source) => Some(&source.path),
+            Self::Memory(_) | Self::Reader(_) => None,
+        }
+    }
+
     /// Keep file read-ahead inside each range while controlled extraction is active.
     pub(crate) fn bound_file_read_ahead(&self, enabled: bool) -> Option<FileReadAheadLimit<'_>> {
         match self {
