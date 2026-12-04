@@ -1426,12 +1426,9 @@ fn list(
         let name = display_name(&meta.name);
         let attributes = attributes(&meta);
         if style == ListStyle::Verbose {
+            // A directory shows the CRC its header stores, if it stores one.
             let checksum = match (meta.is_directory, member_crc(*member), member) {
-                (false, Some((crc, _)), _) => format!("{crc:08X}"),
-                // A RAR 1.5-4 directory shows the CRC its header stores.
-                (true, Some((crc, _)), rars::ArchiveMemberRef::Rar15To40(_)) => {
-                    format!("{crc:08X}")
-                }
+                (_, Some((crc, _)), _) => format!("{crc:08X}"),
                 // RAR 1.3's checksum isn't a CRC32.
                 (false, None, rars::ArchiveMemberRef::Rar13(_)) => "????????".to_string(),
                 _ => String::new(),
@@ -1633,15 +1630,14 @@ fn technical_entry(out: Out, member: rars::ArchiveMemberRef<'_>, service: bool) 
     } else {
         field("Attributes", &attributes(&meta));
     }
-    if !meta.is_directory {
-        // A part that goes on into the next volume has the checksum of its
-        // packed data.
-        match member_crc(member) {
-            Some((crc, _)) if meta.is_split_after => field("Pack-CRC32", &format!("{crc:08X}")),
-            Some((crc, true)) => field("CRC32 MAC", &format!("{crc:08X}")),
-            Some((crc, false)) => field("CRC32", &format!("{crc:08X}")),
-            None => {}
-        }
+    // A part that goes on into the next volume has the checksum of its
+    // packed data. A directory shows the CRC its header stores, if it stores
+    // one, as a file does.
+    match member_crc(member) {
+        Some((crc, _)) if meta.is_split_after => field("Pack-CRC32", &format!("{crc:08X}")),
+        Some((crc, true)) => field("CRC32 MAC", &format!("{crc:08X}")),
+        Some((crc, false)) => field("CRC32", &format!("{crc:08X}")),
+        None => {}
     }
     if let Some(host) = host_os(&meta) {
         field("Host OS", &host);

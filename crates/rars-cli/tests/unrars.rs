@@ -3622,3 +3622,33 @@ fn marked_rar5_names_are_written_as_bytes_for_any_host() {
         fs::remove_dir_all(dir.join("flat")).unwrap();
     }
 }
+
+/// A directory shows the CRC32 its header stores, as a file does: always
+/// from RAR 1.5 on, where `Builder` stores 0. RAR 1.3 stores none.
+#[test]
+fn directories_show_the_crc_their_header_stores() {
+    let dir = scratch::case("unrars-directory-crc");
+    for version in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let mut builder = Builder::new(version).store(true);
+        builder.add_directory(b"d".to_vec(), None, None).unwrap();
+        builder.add_directory(b"d/e".to_vec(), None, None).unwrap();
+        let archive = format!("{version:?}.rar");
+        builder.write_to_path(&dir.join(&archive), None).unwrap();
+        let stored = version != ArchiveVersion::Rar13;
+
+        let text = stdout(&unrars(&dir, &["lt", &archive]));
+        let lines = text.matches("\n       CRC32: 00000000\n").count();
+        assert_eq!(lines, if stored { 2 } else { 0 }, "{version:?}: {text}");
+        let text = stdout(&unrars(&dir, &["v", &archive]));
+        for name in ["d", "d/e"] {
+            let shown = format!("  00000000  {name}\n");
+            assert_eq!(text.contains(&shown), stored, "{version:?}: {text}");
+        }
+    }
+}
