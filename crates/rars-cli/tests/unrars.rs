@@ -3838,3 +3838,51 @@ fn rar5_backslashes_show_and_match_as_unrar_does() {
         "{text}"
     );
 }
+
+/// Issue #1053: RAR 3.x keeps a DOS time's odd second, and ctime and atime
+/// with their fractions, in the extended time record. unrar 7.20 shows all
+/// three in `lt`.
+#[test]
+fn rar3_extended_times_are_listed_as_unrar_lists_them() {
+    let dir = scratch::case("unrars-rar3-extended-times");
+    let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    let mut bytes = builder.to_bytes().unwrap();
+    let u16_at =
+        |bytes: &[u8], at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+    let mut at = 7;
+    while bytes[at + 2] != 0x74 {
+        let data = match u16_at(&bytes, at + 3) & 0x8000 {
+            0 => 0,
+            _ => u32::from_le_bytes(bytes[at + 7..at + 11].try_into().unwrap()) as usize,
+        };
+        at += u16_at(&bytes, at + 5) + data;
+    }
+    assert_eq!(u16_at(&bytes, at + 3) & 0x1000, 0);
+    let end = at + u16_at(&bytes, at + 5);
+    // 2026-12-04 00:24:34 as DOS fields.
+    bytes[at + 20..at + 24].copy_from_slice(&0x5d84_0311u32.to_le_bytes());
+    // mtime: an odd second. ctime: 01:21:20, an odd second and three
+    // fraction bytes. atime: 01:21:20 and one fraction byte.
+    let record = [
+        0x90, 0xcf, 0xaa, 0x0a, 0x84, 0x5d, 4, 5, 6, 0xaa, 0x0a, 0x84, 0x5d, 7,
+    ];
+    bytes.splice(end..end, record);
+    let flags = (u16_at(&bytes, at + 3) | 0x1000) as u16;
+    bytes[at + 3..at + 5].copy_from_slice(&flags.to_le_bytes());
+    let size = (end - at + record.len()) as u16;
+    bytes[at + 5..at + 7].copy_from_slice(&size.to_le_bytes());
+    let crc = rars::crc32::crc32(&bytes[at + 2..at + usize::from(size)]) as u16;
+    bytes[at..at + 2].copy_from_slice(&crc.to_le_bytes());
+    fs::write(dir.join("times.rar"), &bytes).unwrap();
+
+    let text = stdout(&unrars(&dir, &["lt", "-idc", "times.rar"]));
+    let lines = "       mtime: 2026-12-04 00:24:35,000000000\n       \
+                 ctime: 2026-12-04 01:21:21,039450000\n       \
+                 atime: 2026-12-04 01:21:20,045875200\n";
+    assert!(text.contains(lines), "{text}");
+    let text = stdout(&unrars(&dir, &["l", "-idc", "times.rar"]));
+    assert!(text.contains("  2026-12-04 00:24  a.txt\n"), "{text}");
+}

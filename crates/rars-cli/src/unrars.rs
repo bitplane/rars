@@ -1479,10 +1479,29 @@ fn calendar_time(
         rars::ArchiveMemberRef::Rar13(entry) if entry.header.file_time == 0 => {
             Some((1979, 11, 30, 0, 0, 0))
         }
+        rars::ArchiveMemberRef::Rar15To40(file) => {
+            let (year, month, day, hour, minute, second) = meta
+                .stored_modification_time()
+                .and_then(|time| time.local_calendar_fields())?;
+            // RAR 3.x keeps an odd second in the extended time flags.
+            let odd = file.mtime_refinement().is_some_and(|r| r.add_second);
+            Some((year, month, day, hour, minute, second + u8::from(odd)))
+        }
         _ => meta
             .stored_modification_time()
             .and_then(|time| time.local_calendar_fields()),
     }
+}
+
+/// A time as `lt` shows it: local calendar fields and nanoseconds.
+fn technical_time(time: rars::Timestamp) -> Option<String> {
+    let seconds = u32::try_from(time.unix_seconds()).ok()?;
+    let (year, month, day, hour, minute, second) =
+        rars::StoredTimestamp::UnixSeconds(seconds).local_calendar_fields()?;
+    let nanoseconds = time.nanoseconds();
+    Some(format!(
+        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02},{nanoseconds:09}"
+    ))
 }
 
 const PLAIN_RULE: &str = "----------- ----------  ---------- -----  ----";
@@ -1582,7 +1601,9 @@ fn list_technical(
 }
 
 fn technical_entry(out: Out, member: rars::ArchiveMemberRef<'_>, service: bool) {
-    let meta = member.to_owned().meta;
+    let owned = member.to_owned();
+    let times = owned.times().unwrap_or_default();
+    let meta = owned.meta;
     let field = |label: &str, value: &dyn std::fmt::Display| {
         out.print(format_args!("{label:>12}: {value}\n"));
     };
@@ -1632,6 +1653,11 @@ fn technical_entry(out: Out, member: rars::ArchiveMemberRef<'_>, service: bool) 
                 "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02},{nanoseconds:09}"
             ),
         );
+    }
+    for (label, time) in [("ctime", times.created), ("atime", times.accessed)] {
+        if let Some(text) = time.and_then(technical_time) {
+            field(label, &text);
+        }
     }
     if service {
         field("Attributes", &".B");
