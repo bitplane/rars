@@ -49,8 +49,12 @@ fn unix(entry: rars::rar50::ArchiveEntry, mode: u64) -> rars::rar50::ArchiveEntr
 }
 
 fn directory(name: &str, mode: u64) -> rars::rar50::ArchiveEntry {
-    let entry = rars::rar50::ArchiveEntry::new(name, rars::EntrySource::from_bytes(Vec::new()));
-    unix(entry.with_directory(true), mode)
+    unix(directory_entry(name), mode)
+}
+
+fn directory_entry(name: &str) -> rars::rar50::ArchiveEntry {
+    rars::rar50::ArchiveEntry::new(name, rars::EntrySource::from_bytes(Vec::new()))
+        .with_directory(true)
 }
 
 fn unix_file(name: &str, mode: u64) -> rars::rar50::ArchiveEntry {
@@ -303,4 +307,109 @@ fn every_link_is_made_as_stored_and_never_written_through() {
     assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
     assert!(!root.join("cli/outside").exists());
     assert!(!root.join("unrars/outside").exists());
+}
+
+/// Stored Unix modes, whether each is a directory's, and the permission bits
+/// it extracts with. RAR always writes file-type bits, so only a crafted or
+/// damaged header has none, or a type that doesn't match the member.
+const CRAFTED_MODES: [(&str, u32, bool, u32); 9] = [
+    ("f040", 0o040, false, 0o040),
+    ("f000", 0, false, 0),
+    ("f600", 0o600, false, 0o600),
+    ("setid", 0o6755, false, 0o755),
+    ("fifo", 0o010644, false, 0o644),
+    ("unknown", 0o170644, false, 0o644),
+    ("dtyped", 0o100750, true, 0o750),
+    ("d700", 0o700, true, 0o700),
+    ("sticky", 0o1700, true, 0o700),
+];
+
+/// `CRAFTED_MODES` from a RAR 2.9 Unix host: `Builder` writes type bits, so
+/// each file header's attributes are patched over.
+fn write_crafted_legacy_modes(path: &Path) {
+    let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+    for (name, _, directory, _) in CRAFTED_MODES {
+        let name = name.as_bytes().to_vec();
+        if directory {
+            builder.add_directory(name, None, Some(0o755)).unwrap();
+        } else {
+            builder
+                .add_bytes(name, b"payload".to_vec(), None, Some(0o644))
+                .unwrap();
+        }
+    }
+    let mut bytes = builder.to_bytes().unwrap();
+    let mut at = 7;
+    while at < bytes.len() {
+        let field = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]) as usize;
+        let (kind, flags, size) = (bytes[at + 2], field(at + 3), field(at + 5));
+        let packed = if flags & 0x8000 != 0 {
+            u32::from_le_bytes(bytes[at + 7..at + 11].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+        if kind == 0x74 {
+            let name = &bytes[at + 32..at + 32 + field(at + 26)];
+            let (_, mode, _, _) = CRAFTED_MODES
+                .into_iter()
+                .find(|(stored, ..)| stored.as_bytes() == name)
+                .unwrap();
+            bytes[at + 28..at + 32].copy_from_slice(&mode.to_le_bytes());
+            let crc = rars::crc32::crc32(&bytes[at + 2..at + size]) as u16;
+            bytes[at..at + 2].copy_from_slice(&crc.to_le_bytes());
+        }
+        at += size + packed;
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+/// A Unix mode's permission bits apply whatever its file-type bits say, or
+/// whether it has any, as unrar 7.20 applies them; the member stays what its
+/// header says it is. unrar also sets a file's set-id and sticky bits, and a
+/// directory's sticky bit, which never come from an archive here.
+#[test]
+fn unix_modes_apply_without_type_bits_but_never_set_id_bits() {
+    let root = scratch::case("cli-crafted-unix-modes");
+    let entries: Vec<_> = CRAFTED_MODES
+        .into_iter()
+        .map(|(name, mode, directory, _)| {
+            let entry = if directory {
+                directory_entry(name)
+            } else {
+                rars::rar50::ArchiveEntry::new(
+                    name,
+                    rars::EntrySource::from_bytes(b"payload".to_vec()),
+                )
+            };
+            unix(entry, mode.into())
+        })
+        .collect();
+    write_entries(&root.join("rar5.rar"), &entries);
+    write_crafted_legacy_modes(&root.join("rar29.rar"));
+    for archive in ["rar5", "rar29"] {
+        let rar = root.join(format!("{archive}.rar"));
+        let cli = root.join(format!("{archive}-cli"));
+        succeeded(&rars_extract(&rar, &cli, &[]));
+        let x = format!("{archive}-unrars/");
+        succeeded(&unrars(
+            &root,
+            &["x", "-idq", &format!("{archive}.rar"), &x],
+        ));
+        for out in [cli, root.join(x)] {
+            for (name, stored, directory, expected) in CRAFTED_MODES {
+                let path = out.join(name);
+                let metadata = fs::symlink_metadata(&path).unwrap();
+                let kind = metadata.file_type();
+                let what = format!("{path:?} stored {stored:o}");
+                assert_eq!(
+                    (kind.is_dir(), kind.is_file()),
+                    (directory, !directory),
+                    "{what}"
+                );
+                assert_eq!(metadata.permissions().mode() & 0o7777, expected, "{what}");
+            }
+            fs::set_permissions(out.join("f000"), fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(fs::read(out.join("f000")).unwrap(), b"payload");
+        }
+    }
 }

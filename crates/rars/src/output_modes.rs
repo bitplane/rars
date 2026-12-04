@@ -16,12 +16,12 @@ pub fn restored_mode(meta: &ExtractedEntryMeta) -> Option<u32> {
         AttrSource::Dos => {
             (!meta.is_directory && attr & FILE_ATTRIBUTE_READONLY != 0).then_some(0o444)
         }
-        // A st_mode is applied verbatim, but only when it carries file-type
-        // bits. Without them the value is not a mode, and stripping a file to
-        // whatever the low bits happen to say is worse than leaving it.
-        AttrSource::Unix if attr & 0o170000 != 0 => Some((attr & 0o777) as u32),
-        // Missing type bits and unknown (including future) hosts leave modes unchanged.
-        _ => None,
+        // A st_mode's permission bits apply whatever its type bits say, or
+        // whether it has any, as unrar 7.20 does. unrar also sets a file's
+        // set-id and sticky bits; those never come from an archive here.
+        AttrSource::Unix => Some((attr & 0o777) as u32),
+        // Unknown (including future) hosts leave modes unchanged.
+        AttrSource::Unknown => None,
     }
 }
 
@@ -186,12 +186,18 @@ mod tests {
     }
 
     #[test]
-    fn modes_follow_attribute_source_and_type_bits() {
+    fn modes_follow_attribute_source_whatever_the_type_bits() {
         for (source, attr, directory, expected) in [
             (AttrSource::Dos, 0, false, None),
             (AttrSource::Dos, 1, false, Some(0o444)),
             (AttrSource::Dos, 1, true, None),
-            (AttrSource::Unix, 0o777, false, None),
+            (AttrSource::Unix, 0o777, false, Some(0o777)),
+            (AttrSource::Unix, 0o040, false, Some(0o040)),
+            (AttrSource::Unix, 0, false, Some(0)),
+            (AttrSource::Unix, 0o755, true, Some(0o755)),
+            (AttrSource::Unix, 0o104755, false, Some(0o755)),
+            (AttrSource::Unix, 0o170644, false, Some(0o644)),
+            (AttrSource::Unix, 0o040644, false, Some(0o644)),
             (AttrSource::Unix, 0o100754, false, Some(0o754)),
             (AttrSource::Unix, 0o040700, true, Some(0o700)),
             (AttrSource::Unix, u64::MAX, false, Some(0o777)),
@@ -221,7 +227,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn modes_set_by_path_respect_attribute_source_and_type_bits() {
+    fn modes_set_by_path_respect_attribute_source() {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
         let dir = crate::scratch::case("output-modes-by-path");
@@ -229,7 +235,9 @@ mod tests {
             (AttrSource::Dos, 0, false, 0o640),
             (AttrSource::Dos, 1, false, 0o444),
             (AttrSource::Dos, 1, true, 0o640),
-            (AttrSource::Unix, 0o777, false, 0o640),
+            (AttrSource::Unix, 0o777, false, 0o777),
+            (AttrSource::Unix, 0o040, false, 0o040),
+            (AttrSource::Unix, 0o700, true, 0o700),
             (AttrSource::Unix, 0o100754, false, 0o754),
             (AttrSource::Unix, u64::MAX, false, 0o777),
             (AttrSource::Unknown, u64::MAX, false, 0o640),
