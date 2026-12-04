@@ -4,8 +4,7 @@
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::sinks;
 use sinks::SyncCapture;
 
 use rars::{rar15_40, ArchiveReadOptions, ArchiveVersion, Builder, Error};

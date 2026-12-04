@@ -8,10 +8,8 @@
 use rars::rar50::Block;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, RewriteStaging};
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::fixtures;
+use crate::scratch;
 use fixtures::fixture;
 
 const DEFAULTS: &str = "rar50/rar723_unix_defaults.rar";

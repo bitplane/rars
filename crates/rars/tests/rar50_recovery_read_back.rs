@@ -4,10 +4,8 @@ use rars::rar50::{self, ArchiveEntry, ArchiveExtras, WriterOptions};
 use rars::{ArchiveVersion, Builder, EntrySource, Error, FeatureSet, WriterResources};
 use std::io::{Cursor, Seek, SeekFrom, Write};
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::data;
+use crate::scratch;
 use data::xorshift;
 
 struct WriteOnly(Cursor<Vec<u8>>);

@@ -1,15 +1,10 @@
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 #[cfg(feature = "write")]
-#[path = "support/scratch.rs"]
-mod scratch;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::scratch;
+use crate::sinks;
 #[cfg(feature = "write")]
-#[path = "support/vint.rs"]
-mod vint;
-#[path = "support/volume_size.rs"]
-mod volume_size;
+use crate::vint;
+use crate::volume_size;
 use fixtures::fixture;
 use sinks::Capture;
 #[cfg(feature = "write")]

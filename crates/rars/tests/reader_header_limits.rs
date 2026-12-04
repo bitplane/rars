@@ -1,8 +1,7 @@
 #![cfg(feature = "write")]
 
+use crate::scratch;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind};
-#[path = "support/scratch.rs"]
-mod scratch;
 
 fn headers(a: &Archive, raw: &[u8]) -> Vec<u64> {
     match a {

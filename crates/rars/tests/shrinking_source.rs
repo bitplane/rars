@@ -11,8 +11,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 struct Truncating {
     data: Arc<Vec<u8>>,

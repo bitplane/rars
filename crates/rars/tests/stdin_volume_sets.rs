@@ -4,12 +4,9 @@
 //! the last says its member's size is unknown, and the last says what it is.
 //! The sets here are built by our writer and patched to match.
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/sinks.rs"]
-mod sinks;
-#[path = "support/vint.rs"]
-mod vint;
+use crate::data;
+use crate::sinks;
+use crate::vint;
 use data::xorshift;
 use sinks::{CollectLast, Outputs};
 use vint::{read_vint, vint};

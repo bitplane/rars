@@ -12,10 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-#[path = "support/scratch.rs"]
-mod scratch;
-#[path = "support/vint.rs"]
-mod vint;
+use crate::scratch;
+use crate::vint;
 use vint::read_vint;
 
 const DIR_TIME: i64 = 1_600_000_000;

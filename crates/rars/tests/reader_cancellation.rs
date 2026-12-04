@@ -9,10 +9,8 @@ use std::{
     rc::Rc,
 };
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::data;
+use crate::scratch;
 #[cfg(feature = "encryption")]
 use data::xorshift;
 

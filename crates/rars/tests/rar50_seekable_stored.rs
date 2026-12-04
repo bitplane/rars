@@ -1,9 +1,7 @@
 #![cfg(feature = "write")]
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/sources.rs"]
-mod sources;
+use crate::data;
+use crate::sources;
 use data::bytes;
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, WriterOptions};
 use rars::{ArchiveVersion, EntrySource, ErrorKind, FeatureSet, WriterResources};

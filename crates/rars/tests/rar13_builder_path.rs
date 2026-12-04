@@ -1,16 +1,13 @@
 #![cfg(feature = "write")]
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/sources.rs"]
-mod sources;
+use crate::data;
+use crate::sources;
 use data::bytes;
 use rars::{ArchiveVersion, Builder, EntrySource, WriterResources};
 use sources::counted;
 use std::sync::atomic::Ordering;
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 #[test]
 fn write_to_path_reads_a_stored_rar14_member_once() {

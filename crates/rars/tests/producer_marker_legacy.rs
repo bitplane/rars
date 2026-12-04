@@ -1,7 +1,6 @@
 #![cfg(feature = "write")]
 
-#[path = "support/volume_size.rs"]
-mod volume_size;
+use crate::volume_size;
 use rars::rar15_40::{Archive, Block, NewSubHeader, NewSubKind};
 use rars::{ArchiveReader, ArchiveVersion, Builder};
 

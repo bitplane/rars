@@ -1,9 +1,7 @@
 #![cfg(feature = "write")]
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::data;
+use crate::sinks;
 #[cfg(feature = "encryption")]
 use data::xorshift;
 use sinks::Capture;

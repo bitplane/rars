@@ -1,7 +1,6 @@
 #![cfg(feature = "write")]
 
-#[path = "support/data.rs"]
-mod data;
+use crate::data;
 use data::xorshift;
 
 use rars::{ArchiveVersion, Builder};

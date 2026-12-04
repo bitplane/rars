@@ -13,8 +13,7 @@ use std::sync::{
     Arc,
 };
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 const DICTIONARY: u64 = 128 * 1024;
 

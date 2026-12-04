@@ -1,8 +1,7 @@
 #![cfg(feature = "write")]
 
+use crate::scratch;
 use rars::{Archive, ArchiveReader, ArchiveVersion, Builder, Error};
-#[path = "support/scratch.rs"]
-mod scratch;
 
 fn stored(version: ArchiveVersion, encrypted: bool, volumes: bool) -> Vec<Vec<u8>> {
     let mut builder = Builder::new(version)

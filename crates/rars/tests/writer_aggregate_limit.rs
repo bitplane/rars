@@ -1,7 +1,6 @@
 #![cfg(feature = "write")]
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 use rars::{ArchiveReader, ArchiveVersion, Builder, ErrorKind, WriterResources};
 
 fn builder(version: ArchiveVersion) -> Builder {

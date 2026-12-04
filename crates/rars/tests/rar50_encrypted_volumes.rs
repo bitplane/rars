@@ -1,8 +1,7 @@
 #![cfg(all(feature = "write", feature = "encryption", feature = "recovery"))]
 //! What RAR 7.12 checks in a password-protected RAR 5 set that rars writes.
 
-#[path = "support/data.rs"]
-mod data;
+use crate::data;
 use data::xorshift;
 
 use rars::rar50::{Archive, Block};

@@ -4,13 +4,10 @@
 //! here is written by rars and then damaged.
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[path = "support/scratch.rs"]
-mod scratch;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::scratch;
+use crate::sinks;
+use crate::vint;
 use sinks::SyncCapture;
-#[path = "support/vint.rs"]
-mod vint;
 use vint::{read_vint, vint};
 
 use rars::rar15_40::{write_compressed_archive, FileEntry, Rar29Method, WriterOptions};

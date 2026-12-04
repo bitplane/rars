@@ -1,5 +1,4 @@
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::sinks;
 use sinks::Capture;
 
 use rars::rar13::{extract_volumes_to, file_checksum, Archive, Entry, ExtractedEntryMeta};

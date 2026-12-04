@@ -3,10 +3,8 @@
 //! Volume sets with volumes missing: the members wholly inside the volumes
 //! present still read, and the split ones are named.
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::data;
+use crate::sinks;
 use data::half_noise;
 use sinks::CollectByName;
 

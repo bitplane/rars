@@ -1,11 +1,8 @@
 #![cfg(feature = "write")]
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/sinks.rs"]
-mod sinks;
-#[path = "support/volume_size.rs"]
-mod volume_size;
+use crate::data;
+use crate::sinks;
+use crate::volume_size;
 use data::xorshift;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind};
 use sinks::SyncCapture;

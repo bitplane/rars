@@ -1,11 +1,8 @@
 #![cfg(feature = "write")]
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/sinks.rs"]
-mod sinks;
-#[path = "support/vint.rs"]
-mod vint;
+use crate::data;
+use crate::sinks;
+use crate::vint;
 use data::noise;
 use sinks::{CollectLast, Outputs};
 use vint::{read_vint, vint};

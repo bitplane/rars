@@ -1,7 +1,6 @@
 #![cfg(feature = "write")]
 
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::sinks;
 use rars::rar15_40::{
     write_stored_volumes_to, CollectedVolumes, EntrySource, StreamingEntry, WriterOptions,
 };
@@ -46,7 +45,7 @@ fn stream(
 ///
 /// Every set carries a producer record naming the library version, so a version
 /// bump changes these. The release hook regenerates them with the RAR 5
-/// fixtures: `RARS_BLESS_GOLDEN=1 cargo test -p rars --test legacy_streaming_volumes`.
+/// fixtures: `RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_streaming_volumes::`.
 #[test]
 #[cfg(feature = "encryption")]
 fn streamed_volumes_match_the_in_memory_writer_byte_for_byte() {
@@ -93,7 +92,7 @@ fn streamed_volumes_match_the_in_memory_writer_byte_for_byte() {
     let expected = std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
             "missing golden fixture {}: {error}\n\
-             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test legacy_streaming_volumes",
+             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_streaming_volumes::",
             path.display()
         )
     });
@@ -101,7 +100,7 @@ fn streamed_volumes_match_the_in_memory_writer_byte_for_byte() {
         assert_eq!(
             produced, expected,
             "if this change is intentional, regenerate with \
-             RARS_BLESS_GOLDEN=1 cargo test -p rars --test legacy_streaming_volumes"
+             RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_streaming_volumes::"
         );
     }
     assert_eq!(expected.lines().count(), produced.lines().count());

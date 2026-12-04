@@ -1,6 +1,5 @@
 #![cfg(feature = "write")]
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::sinks;
 use sinks::Capture;
 
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ExtractedLink};

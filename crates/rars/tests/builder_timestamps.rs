@@ -3,8 +3,7 @@
 use rars::{ArchiveReader, ArchiveVersion, Builder, FileTimes, Timestamp};
 use std::time::{Duration, UNIX_EPOCH};
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 #[test]
 fn timestamps_convert_to_and_from_system_time_on_both_sides_of_the_epoch() {

@@ -8,8 +8,7 @@ use rars::{ArchiveReader, ArchiveVersion, FeatureSet, MemberCoding, WriterResour
 use std::io::{self, BufWriter, Read, Seek, SeekFrom};
 use std::process::Command;
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 const SIZE: u64 = (4 << 30) + 4099;
 

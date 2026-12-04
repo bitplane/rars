@@ -1,7 +1,6 @@
 #![cfg(feature = "write")]
 
-#[path = "support/volume_size.rs"]
-mod volume_size;
+use crate::volume_size;
 use rars::{ArchiveReader, ArchiveVersion, Builder};
 
 const DATA: &[u8] = concat!("rars/", env!("CARGO_PKG_VERSION"), "\nmarker-schema=1\n").as_bytes();
