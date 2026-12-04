@@ -5985,23 +5985,17 @@ mod tests {
         }
     }
 
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn one_password_derives_data_and_header_keys_once_per_write() {
-        let derivations = || crate::crypto::rar30::DERIVATIONS.with(std::cell::Cell::get);
-        for case in EncryptedWrite::cases() {
-            let before = derivations();
-            case.write();
-            let expected = 1 + usize::from(case.header_encryption);
-            assert_eq!(derivations() - before, expected, "{case}");
-        }
-    }
-
+    /// One password derives the data key and the header key once each per
+    /// write, members share one data salt, and headers share another.
     #[test]
     #[cfg(feature = "encryption")]
     fn members_share_one_data_salt_and_headers_share_another() {
+        let derivations = || crate::crypto::rar30::DERIVATIONS.with(std::cell::Cell::get);
         for case in EncryptedWrite::cases() {
+            let before = derivations();
             let parts = case.write();
+            let expected = 1 + usize::from(case.header_encryption);
+            assert_eq!(derivations() - before, expected, "{case}");
             assert_eq!(parts.len() > 1, case.volume_size.is_some(), "{case}");
             let volumes = parts
                 .iter()
@@ -6852,19 +6846,19 @@ mod tests {
             };
             let (specs, _) = search(1, 0);
             assert!(!specs.is_empty(), "level {level} found no filter");
-            for threads in [2, 4] {
-                for granted in [0, 1, usize::MAX] {
-                    let (found, peak) = search(threads, granted);
-                    assert_eq!(found, specs, "level {level}, {threads} threads, {granted}");
-                    // Beside the two pieces' searches, encodes never
-                    // outnumber the threads.
-                    assert!(
-                        peak + 2 <= threads,
-                        "level {level}, {threads} threads, {granted}"
-                    );
-                    if granted == usize::MAX && threads > 2 {
-                        assert!(peak > 1, "level {level}, {threads} threads ran in turn");
-                    }
+            // Two threads are both taken by the pieces' searches, so no
+            // encode asks for room and what is granted cannot matter.
+            for (threads, granted) in [(2, usize::MAX), (4, 0), (4, 1), (4, usize::MAX)] {
+                let (found, peak) = search(threads, granted);
+                assert_eq!(found, specs, "level {level}, {threads} threads, {granted}");
+                // Beside the two pieces' searches, encodes never
+                // outnumber the threads.
+                assert!(
+                    peak + 2 <= threads,
+                    "level {level}, {threads} threads, {granted}"
+                );
+                if granted == usize::MAX && threads > 2 {
+                    assert!(peak > 1, "level {level}, {threads} threads ran in turn");
                 }
             }
         }
@@ -7593,10 +7587,9 @@ mod tests {
         // Several segments a member, so records meet their boundaries.
         let mut segmented = rar40();
         segmented.dictionary_size = Some(128 * 1024);
+        // E8 and delta take the paths E8E9 and audio do; delta is named below.
         for (data, kind) in [
-            (&large, FilterKind::E8),
             (&large, FilterKind::E8E9),
-            (&audio, FilterKind::Delta { channels: 4 }),
             (&audio, FilterKind::Audio { channels: 4 }),
         ] {
             let members = entries(&[("small.txt", small), ("large.bin", data)]);
@@ -7713,15 +7706,12 @@ mod tests {
         let coding = || named(crate::FilterKind::E8E9);
         let mut solid40 = rar40();
         solid40.features.solid = true;
-        // Unchained, forced PPMd is held to the in-memory bytes in
-        // `a_member_with_a_named_filter_streams_what_the_in_memory_writer_writes`.
+        // Unchained, a named filter streams in
+        // `a_member_with_a_named_filter_streams_what_the_in_memory_writer_writes`
+        // and pipes in `a_piped_member_is_spooled_into_the_archive_a_file_gets`.
         let mut solid_ppmd = solid40;
         solid_ppmd.method = super::Rar29Method::Ppmd;
-        for (name, options) in [
-            ("rar40", rar40()),
-            ("solid rar40", solid40),
-            ("solid PPMd rar40", solid_ppmd),
-        ] {
+        for (name, options) in [("solid rar40", solid40), ("solid PPMd rar40", solid_ppmd)] {
             let out = streamed_with(&members, options, coding(), None).unwrap();
             assert!(out.seeks > 0, "{name}: not streamed");
             let file = out.inner.into_inner();

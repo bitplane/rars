@@ -433,12 +433,8 @@ mod tests {
             .into_iter()
             .map(|(name, data, _)| (name.as_bytes().to_vec(), data.len() as u64))
             .collect();
-        for target in [
-            ArchiveVersion::Rar14,
-            ArchiveVersion::Rar15,
-            ArchiveVersion::Rar20,
-            ArchiveVersion::Rar29,
-        ] {
+        // One target per family: the events come from the shared writer.
+        for target in [ArchiveVersion::Rar14, ArchiveVersion::Rar29] {
             for solid in [false, true] {
                 for threads in [1, 2, 4] {
                     let seen = events(target, solid, threads);
