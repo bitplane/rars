@@ -1,5 +1,7 @@
 # Pull requests run every test except the slow ones listed below; pushes to
 # master run them all, and so does a pull request labelled `full-tests`.
+# scripts/check-unit-features.py skips the library's own entries in every
+# feature set, so they run only with every feature on.
 #
 # The list holds tests that took 5 s or more on CI's 4-core runner. Before
 # adding a test here, try to make it cheaper first (see #403): most slow tests

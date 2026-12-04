@@ -9,6 +9,7 @@ import argparse
 import itertools
 import os
 from pathlib import Path
+import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,16 @@ FEATURES = ("write", "recovery", "encryption", "parallel")
 # features at all. The workspace clippy run lints them with every feature on.
 # Every set still builds with warnings denied.
 LINTED = {("write",), ()}
+
+
+def slow_unit_tests():
+    """The library unit tests .config/nextest.toml keeps out of pull requests.
+
+    Every feature set skips them: they run with every feature on in Rust
+    checks on master, and on pull requests labelled `full-tests`.
+    """
+    text = (ROOT / ".config/nextest.toml").read_text()
+    return re.findall(r"binary_id\(rars\) & test\(=([^)]+)\)", text)
 
 
 def main():
@@ -50,13 +61,14 @@ def main():
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([*flags, "-D", "warnings"])
     else:
         env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " -D warnings").strip()
+    skips = [arg for name in slow_unit_tests() for arg in ("--skip", name)]
     logs = target / "unit-feature-tests"
     logs.mkdir(parents=True, exist_ok=True)
     for features in combinations:
         name = "-".join(features) or "none"
         flags = ["--features", ",".join(features)] if features else []
         selection = ["--locked", "-p", "rars", "--lib", "--no-default-features", *flags]
-        commands = [["cargo", "test", *selection]]
+        commands = [["cargo", "test", *selection, "--", "--exact", *skips]]
         if features in LINTED:
             # The test profile lints the unit-test target of this subset.
             commands.insert(0, ["cargo", "clippy", *selection, "--profile", "test",
