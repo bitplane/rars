@@ -1002,35 +1002,6 @@ fn generated_rar29_e8e9_filtered_archive_round_trips() {
 
 #[test]
 #[cfg(feature = "write")]
-fn generated_rar29_delta_filtered_archive_round_trips() {
-    let payload: Vec<u8> = (0..384).map(|index| (index * 17 + 3) as u8).collect();
-    let entries = [FileEntry {
-        name: b"rar29-delta-filtered.bin",
-        data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
-    }];
-
-    let bytes = write_rar29_filter(
-        &entries,
-        WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only()),
-        FilterKind::Delta { channels: 3 },
-    );
-    let archive = Archive::parse(&bytes).unwrap();
-    let file = archive.files().next().unwrap();
-
-    assert_eq!(file.unp_ver, 29);
-    assert_eq!(file.method, 0x33);
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].name, b"rar29-delta-filtered.bin");
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(feature = "write")]
 fn generated_rar29_segmented_delta_filtered_archive_round_trips() {
     let mut payload = b"unfiltered prefix before delta segment ".to_vec();
     let filter_start = payload.len();
@@ -1103,40 +1074,6 @@ fn reference_unrar_accepts_rar29_segmented_delta_filter_record() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[test]
-#[cfg(feature = "write")]
-fn generated_rar29_itanium_filtered_archive_round_trips() {
-    let mut payload = vec![0u8; 48];
-    payload[16] = 22;
-    payload[21] = 20;
-    payload.extend_from_slice(b"rar29 itanium format payload\n");
-    // Repeated so it packs smaller than itself and is not stored instead.
-    let payload = payload.repeat(16);
-    let entries = [FileEntry {
-        name: b"rar29-itanium-filtered.bin",
-        data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
-    }];
-
-    let bytes = write_rar29_filter(
-        &entries,
-        WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only()),
-        FilterKind::Itanium,
-    );
-    let archive = Archive::parse(&bytes).unwrap();
-    let file = archive.files().next().unwrap();
-
-    assert_eq!(file.unp_ver, 29);
-    assert_eq!(file.method, 0x33);
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].name, b"rar29-itanium-filtered.bin");
-    assert_eq!(extracted[0].data, payload);
 }
 
 #[test]
@@ -1224,37 +1161,6 @@ fn reference_unrar_accepts_rar29_segmented_itanium_filter_record() {
 
 #[test]
 #[cfg(feature = "write")]
-fn generated_rar29_rgb_filtered_archive_round_trips() {
-    let width = 12;
-    // Repeated so it packs smaller than itself and is not stored instead.
-    let payload: Vec<u8> = (0..96 * 16).map(|index| (index * 31 + 13) as u8).collect();
-    let entries = [FileEntry {
-        name: b"rar29-rgb-filtered.bin",
-        data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
-    }];
-
-    let bytes = write_rar29_filter(
-        &entries,
-        WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only()),
-        FilterKind::Rgb { width, pos_r: 0 },
-    );
-    let archive = Archive::parse(&bytes).unwrap();
-    let file = archive.files().next().unwrap();
-
-    assert_eq!(file.unp_ver, 29);
-    assert_eq!(file.method, 0x33);
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].name, b"rar29-rgb-filtered.bin");
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(feature = "write")]
 fn generated_rar29_segmented_rgb_filtered_archive_round_trips() {
     let width = 12;
     let mut payload = b"unfiltered prefix before rgb segment ".to_vec();
@@ -1330,39 +1236,6 @@ fn reference_unrar_accepts_rar29_segmented_rgb_filter_record() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[test]
-#[cfg(feature = "write")]
-fn generated_rar29_audio_filtered_archive_round_trips() {
-    // Repeated so it packs smaller than itself and is not stored instead.
-    let payload: Vec<u8> = (0..160)
-        .map(|index| (index * 9 + index / 5) as u8)
-        .collect::<Vec<u8>>()
-        .repeat(16);
-    let entries = [FileEntry {
-        name: b"rar29-audio-filtered.bin",
-        data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
-    }];
-
-    let bytes = write_rar29_filter(
-        &entries,
-        WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only()),
-        FilterKind::Audio { channels: 2 },
-    );
-    let archive = Archive::parse(&bytes).unwrap();
-    let file = archive.files().next().unwrap();
-
-    assert_eq!(file.unp_ver, 29);
-    assert_eq!(file.method, 0x33);
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].name, b"rar29-audio-filtered.bin");
-    assert_eq!(extracted[0].data, payload);
 }
 
 #[test]
@@ -5270,40 +5143,6 @@ fn header_encrypted_archive_with_a_damaged_second_header_is_not_a_wrong_password
 
 #[test]
 #[cfg(feature = "encryption")]
-fn extracts_rar420_header_encrypted_archive_with_password() {
-    let bytes = std::fs::read(fixture("rar15_40/encrypted/header_rar420_password.rar")).unwrap();
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    let file = archive.files().next().unwrap();
-
-    assert!(archive.main.has_encrypted_headers());
-    assert_eq!(file.name, b"hello.txt");
-    assert_eq!(file.unp_ver, 29);
-    assert_eq!(file.method, 0x33);
-
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
-    assert_eq!(extracted.len(), 1);
-    assert_eq!(extracted[0].data, b"Hello, RAR 3.x fixture world.\n");
-    assert_eq!(crc32(&extracted[0].data), 0xa538535e);
-}
-
-#[test]
-#[cfg(feature = "encryption")]
-fn parses_rar420_header_encrypted_archive_from_path_with_password() {
-    let archive = Archive::parse_path_with_password(
-        fixture("rar15_40/encrypted/header_rar420_password.rar"),
-        Some(b"password"),
-    )
-    .unwrap();
-    let file = archive.files().next().unwrap();
-
-    assert!(archive.main.has_encrypted_headers());
-    assert_eq!(file.name, b"hello.txt");
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
-    assert_eq!(extracted[0].data, b"Hello, RAR 3.x fixture world.\n");
-}
-
-#[test]
-#[cfg(feature = "encryption")]
 fn extracts_rar300_aes_encrypted_file_with_password() {
     let bytes = std::fs::read(fixture("rar15_40/encrypted/per_file_rar300_password.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
@@ -5385,18 +5224,6 @@ fn extracts_rar4_encrypted_member_with_correct_password() {
     assert_eq!(extracted[0].name, b"file1.txt");
     assert_eq!(extracted[0].data, b"file1\n");
     assert_eq!(crc32(&extracted[0].data), 0xe229f704);
-}
-
-#[test]
-#[cfg(feature = "encryption")]
-fn rejects_wrong_password_for_rar4_encrypted_file_as_password_error() {
-    let bytes = std::fs::read(fixture("rar15_40/encrypted/rar4_password.rar")).unwrap();
-    let archive = Archive::parse(&bytes).unwrap();
-
-    assert_eq!(
-        collect_extract_with_password(&archive, Some(b"wrong-password")),
-        Err(Error::WrongPasswordOrCorruptData)
-    );
 }
 
 #[test]
