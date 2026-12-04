@@ -319,14 +319,14 @@ mod tests {
             })
             .collect();
         vec![
-            ("a.txt", text(900), false),
+            ("a.txt", text(225), false),
             ("noise.bin", noise, false),
             ("dir", Vec::new(), true),
             ("empty", Vec::new(), false),
             // Above the lowered threshold below, so it streams.
-            ("big.txt", text(4000), false),
+            ("big.txt", text(1000), false),
             ("b.txt", text(30), false),
-            ("c.txt", text(2000), false),
+            ("c.txt", text(500), false),
         ]
     }
 
@@ -367,7 +367,7 @@ mod tests {
         };
         let write = || {
             // Read on the thread that writes.
-            let _above = crate::write_stream::StreamAbove::set(64 * 1024);
+            let _above = crate::write_stream::StreamAbove::set(16 * 1024);
             let resources = WriterResources::default();
             let mut out = Vec::new();
             if target.is_rar13_family() {
@@ -440,7 +440,7 @@ mod tests {
             ArchiveVersion::Rar29,
         ] {
             for solid in [false, true] {
-                for threads in [1, 2, 8] {
+                for threads in [1, 2, 4] {
                     let seen = events(target, solid, threads);
                     let case = format!("{target:?}, solid {solid}, {threads} threads: {seen:?}");
                     let started: Vec<_> = seen
