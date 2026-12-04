@@ -1,6 +1,6 @@
 //! Writes the `rars` man pages to `man/` and its shell completions to
 //! `completions/`, from the clap definition the binary parses with. `just
-//! manpages` runs it; CI runs it too and fails if the committed files differ.
+//! manpages` runs it, and a test fails if the committed files differ.
 //!
 //! `man/unrars.1` is written by hand, since `unrars` parses unrar's syntax
 //! without clap, and is left alone here.
@@ -111,4 +111,60 @@ fn write_completions(command: &mut clap::Command, dir: &Path) -> io::Result<()> 
         fs::write(dir.join(shell.file_name("rars")), script)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn files(dir: &Path, keep: fn(&str) -> bool) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter_map(|path| {
+                let name = path.file_name()?.to_str()?.to_owned();
+                keep(&name).then(|| (name, fs::read(&path).unwrap()))
+            })
+            .collect()
+    }
+
+    fn stale(
+        committed: &BTreeMap<String, Vec<u8>>,
+        written: &BTreeMap<String, Vec<u8>>,
+    ) -> Vec<String> {
+        let mut names: Vec<String> = committed.keys().chain(written.keys()).cloned().collect();
+        names.sort();
+        names.dedup();
+        names.retain(|name| committed.get(name) != written.get(name));
+        names
+    }
+
+    /// The pages and completions in the repository are what this writes; a
+    /// changed option needs `just manpages` and the result committed.
+    #[test]
+    fn committed_pages_and_completions_are_up_to_date() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = std::env::temp_dir().join(format!("rars-manpages-{}", std::process::id()));
+        let mut command = rars_cli::command();
+        command.build();
+        write_man_pages(&command, &out.join("man")).unwrap();
+        write_completions(&mut command, &out.join("completions")).unwrap();
+
+        let page = |name: &str| name == "rars.1" || name.starts_with("rars-");
+        let mut differ = stale(
+            &files(&root.join("man"), page),
+            &files(&out.join("man"), page),
+        );
+        let any = |_: &str| true;
+        differ.extend(stale(
+            &files(&root.join("completions"), any),
+            &files(&out.join("completions"), any),
+        ));
+        fs::remove_dir_all(&out).unwrap();
+        assert!(
+            differ.is_empty(),
+            "stale: {differ:?}; run `just manpages` and commit the result"
+        );
+    }
 }
