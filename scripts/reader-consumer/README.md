@@ -41,4 +41,4 @@ python3 scripts/check-reader-features.py --features write,encryption   # one com
 ```
 
 `scripts/check-unit-features.py` does the same for the library's unit tests,
-with warnings denied.
+with warnings denied, leaving out the slow tests `.config/nextest.toml` lists.
