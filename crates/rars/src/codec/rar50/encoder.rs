@@ -2814,7 +2814,7 @@ fn runs_share_a_seed_tree_unless_one_hash_holds_most_of_the_window() {
 fn runs_seeded_together_code_as_runs_seeded_alone() {
     const KIB: usize = 1024;
     let mut state = 0x7ee5_0b5e_5eed_4321u64;
-    let mut window: Vec<u8> = (0..3 * 1024 * KIB)
+    let mut window: Vec<u8> = (0..768 * KIB)
         .map(|_| {
             state ^= state << 13;
             state ^= state >> 7;
@@ -2822,10 +2822,10 @@ fn runs_seeded_together_code_as_runs_seeded_alone() {
             b"abcdefgh"[(state % 8) as usize]
         })
         .collect();
-    window.copy_within(0..256 * KIB, 1024 * KIB);
-    window.copy_within(1024 * KIB..1280 * KIB, 2560 * KIB);
+    window.copy_within(0..64 * KIB, 256 * KIB);
+    window.copy_within(256 * KIB..320 * KIB, 640 * KIB);
     let options = EncodeOptions {
-        max_match_distance: 1024 * KIB,
+        max_match_distance: 256 * KIB,
         max_match_candidates: 16,
         optimal_parse: true,
         ..EncodeOptions::default()
@@ -2834,9 +2834,9 @@ fn runs_seeded_together_code_as_runs_seeded_alone() {
     .with_parse_passes(2);
     let allowance = Allowance::default();
     let runs: Vec<Range<usize>> = (1..6)
-        .map(|run| run * 512 * KIB..(run + 1) * 512 * KIB)
+        .map(|run| run * 128 * KIB..(run + 1) * 128 * KIB)
         .collect();
-    let blocks = [(256 * KIB, false), (512 * KIB, false)];
+    let blocks = [(64 * KIB, false), (128 * KIB, false)];
     let alone: Vec<Vec<Buffer<u8>>> = runs
         .iter()
         .map(|run| {

@@ -2522,16 +2522,17 @@ mod tests {
     #[cfg(all(feature = "write", feature = "parallel"))]
     fn a_seed_tree_hands_each_run_the_tree_it_would_have_seeded() {
         const KIB: usize = 1024;
-        let input = busy_input(5 * 1024 * KIB);
-        let reach = 1024 * KIB;
+        // A reach of two seed shares, so the histories split at 2 threads.
+        let input = busy_input(2560 * KIB);
+        let reach = 512 * KIB;
         let (nice, cut) = (48, 12);
         let allowance = super::Allowance::default();
         let runs = [
-            512 * KIB..1024 * KIB,
+            256 * KIB..512 * KIB,
+            512 * KIB..768 * KIB,
+            768 * KIB..1024 * KIB,
             1024 * KIB..1536 * KIB,
-            1536 * KIB..2048 * KIB,
-            2048 * KIB..3072 * KIB,
-            4608 * KIB..5 * 1024 * KIB,
+            2304 * KIB..2560 * KIB,
         ];
         let window = |run: &std::ops::Range<usize>| reach.min(run.end);
         let history = |run: &std::ops::Range<usize>| run.start.saturating_sub(reach)..run.start;
@@ -2555,6 +2556,7 @@ mod tests {
             .collect();
         for threads in [1, 2, 8] {
             crate::parallel::private_pool(threads).install(|| {
+                assert!(threads == 1 || super::seed_shares(reach) > 1);
                 for (run, expected) in runs.iter().zip(&expected) {
                     let base = history(run).start;
                     let own = &input[base..run.end];
@@ -2660,7 +2662,7 @@ mod tests {
     #[test]
     #[cfg(all(feature = "write", feature = "parallel"))]
     fn a_skewed_split_seeds_the_tree_one_thread_seeds() {
-        let input = skewed_input(1 << 20);
+        let input = skewed_input(520 * 1024);
         let (nice, cut) = (48, 12);
         let allowance = super::Allowance::default();
         let seed = |shares| {

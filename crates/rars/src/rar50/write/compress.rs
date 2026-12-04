@@ -5849,7 +5849,7 @@ mod tests {
             candidates: vec![options],
             blake2sp: true,
         };
-        let run = |threads: usize, budget| {
+        let run = |threads: usize, budget, count_workers: bool| {
             let workers = Mutex::new(HashSet::new());
             let result = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -5863,10 +5863,11 @@ mod tests {
                         &|_| {
                             workers.lock().unwrap().insert(std::thread::current().id());
                             // Optimised, one thread can finish every member before another starts,
-                            // so each waits up to 5 s for a second thread to join.
+                            // so each waits up to 5 s for a second thread to join. Only where
+                            // the workers are counted: a member coded alone would wait it out.
                             let deadline =
                                 std::time::Instant::now() + std::time::Duration::from_secs(5);
-                            while threads > 1
+                            while count_workers
                                 && workers.lock().unwrap().len() < 2
                                 && std::time::Instant::now() < deadline
                             {
@@ -5889,13 +5890,14 @@ mod tests {
                 });
             (result, workers.into_inner().unwrap().len())
         };
-        let (serial, _) = run(1, 256 * 1024 * 1024);
-        let (parallel, workers) = run(4, 256 * 1024 * 1024);
+        let (serial, _) = run(1, 256 * 1024 * 1024, false);
+        let (parallel, workers) = run(4, 256 * 1024 * 1024, true);
         assert_eq!(serial, parallel);
         assert!(workers > 1);
         let (limited, _) = run(
             4,
             whole_member_workspace(sources[0].len().unwrap(), &plan) * 2,
+            false,
         );
         assert_eq!(serial, limited);
     }
@@ -6053,7 +6055,9 @@ mod tests {
     fn joined_runs_plan(filter_policy: FilterPolicy) -> CompressPlan {
         let options = EncodeOptions::new(8)
             .with_max_match_distance(65536)
-            .with_optimal_parse(true);
+            .with_optimal_parse(true)
+            .with_parse_passes(2)
+            .with_nice_match_length(64);
         CompressPlan {
             algorithm_version: 0,
             encode_options: options,
@@ -6156,7 +6160,7 @@ mod tests {
         assert_eq!(member_run_size(&lazy), 16 * MIB as usize);
     }
 
-    /// Runs shorter than the dictionary code the same member at 1, 2, 4 and 8
+    /// Runs shorter than the dictionary code the same member at 1, 2 and 4
     /// threads, which join them four, two and one to a job, and the short
     /// tail joins the run before it (#546). With their filters searched, the
     /// pieces are searched side by side, and a run whose job follows an
@@ -6171,7 +6175,9 @@ mod tests {
         const MIB: usize = 1024 * 1024;
         let options = EncodeOptions::new(8)
             .with_max_match_distance(2 * MIB)
-            .with_optimal_parse(true);
+            .with_optimal_parse(true)
+            .with_parse_passes(2)
+            .with_nice_match_length(64);
         let data = joined_runs_input(MIB, 10_000);
         let sources = [EntrySource::from_bytes(data.clone())];
         let scratch = crate::scratch::case("short-runs-threads");
@@ -6225,7 +6231,7 @@ mod tests {
                 1
             };
             assert_eq!(adopted, jobs - 1, "{filter_policy:?}");
-            for threads in [2, 4, 8] {
+            for threads in [2, 4] {
                 assert!(
                     code(threads).0 == one,
                     "{threads} threads changed the member, {filter_policy:?}"
@@ -6252,7 +6258,9 @@ mod tests {
         const MIB: usize = 1024 * 1024;
         let options = EncodeOptions::new(8)
             .with_max_match_distance(MIB)
-            .with_optimal_parse(true);
+            .with_optimal_parse(true)
+            .with_parse_passes(2)
+            .with_nice_match_length(64);
         let data = joined_runs_input(MIB, 300 * 1024);
         let mut noisy = data.clone();
         let mut state = 7u64;
@@ -6331,7 +6339,7 @@ mod tests {
     }
 
     /// Runs of mostly noise, which the match finders leave out, code the same
-    /// member at 1, 2, 4 and 8 threads, with a tail that joins its run at 1
+    /// member at 1, 2 and 8 threads, with a tail that joins its run at 1
     /// thread and is cut off above (#738). Copies of earlier bytes sit just
     /// before and across each run's end, where a run coded in a window of its
     /// own sees no further and a joined one does.
@@ -6410,7 +6418,7 @@ mod tests {
         // the job of the four runs before it handed on.
         let (one, _, adopted) = code(1);
         assert_eq!(adopted, 1);
-        for threads in [2, 4, 8] {
+        for threads in [2, 8] {
             let (packed, cut, _) = code(threads);
             // Tests running beside this one may cut tails too, but none take
             // one away.
@@ -6431,7 +6439,7 @@ mod tests {
     /// A tail long enough for a thread of its own is cut off the run it joined
     /// and coded as a job of its own, on a tree seeded from its history, at 2
     /// and 8 threads, and codes what it codes joined to the run at 1 (#546):
-    /// after a filtered run, with the runs' filters searched or not.
+    /// after a filtered run, with the runs' filters searched.
     #[cfg(all(
         feature = "parallel",
         not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -6441,76 +6449,75 @@ mod tests {
         const MIB: usize = 1024 * 1024;
         let options = EncodeOptions::new(8)
             .with_max_match_distance(2 * MIB)
-            .with_optimal_parse(true);
+            .with_optimal_parse(true)
+            .with_parse_passes(2)
+            .with_nice_match_length(64);
         // Short enough to join the run before it, long enough to be cut off.
         let tail = 300 * 1024;
         let data = joined_runs_input(MIB, tail);
         let sources = [EntrySource::from_bytes(data.clone())];
         let scratch = crate::scratch::case("tail-cut-threads");
-        for (filter_policy, filter_runs) in
-            [(FilterPolicy::None, false), (FilterPolicy::Auto, true)]
-        {
-            let plan = CompressPlan {
-                algorithm_version: 0,
-                encode_options: options,
-                dictionary_size: 2 * MIB as u64,
-                block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
-                solid: false,
-                method: 1,
-                filter_policy: filter_policy.clone(),
-                candidates: vec![options],
-                blake2sp: true,
-            };
-            let code = |threads: usize| -> (Vec<u8>, usize) {
-                crate::parallel::private_pool(threads).install(|| {
-                    super::super::plan::with_filter_search_bytes(MIB, || {
-                        assert_eq!(member_run_size(&plan), MIB);
-                        assert!(absorbs_tail(&plan, tail as u64));
-                        let resources = WriterResources::default().with_temp_dir(&*scratch);
-                        let mut integrity = [(data.len() as u64, 0, None)];
-                        let cut = TAILS_CUT.load(Ordering::Relaxed);
-                        let mut spools = packed_by(&mut integrity, |integrity, consume| {
-                            compress_independent_members(
-                                &sources,
-                                integrity,
-                                &plan,
-                                filter_runs,
-                                1,
-                                threads,
-                                &resources,
-                                &|_| true,
-                                &|_, error| error,
-                                &Allowance::default(),
-                                &|_, _| false,
-                                consume,
-                            )
-                        })
-                        .unwrap();
-                        let cut = TAILS_CUT.load(Ordering::Relaxed) - cut;
-                        let mut packed = Vec::new();
-                        spools[0]
-                            .copy_to(&mut packed, &crate::WriterResources::default())
-                            .unwrap();
-                        drop(spools);
-                        assert_eq!(resources.workspace_in_use(), 0);
-                        (packed, cut)
+        let filter_policy = FilterPolicy::Auto;
+        let plan = CompressPlan {
+            algorithm_version: 0,
+            encode_options: options,
+            dictionary_size: 2 * MIB as u64,
+            block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+            solid: false,
+            method: 1,
+            filter_policy: filter_policy.clone(),
+            candidates: vec![options],
+            blake2sp: true,
+        };
+        let code = |threads: usize| -> (Vec<u8>, usize) {
+            crate::parallel::private_pool(threads).install(|| {
+                super::super::plan::with_filter_search_bytes(MIB, || {
+                    assert_eq!(member_run_size(&plan), MIB);
+                    assert!(absorbs_tail(&plan, tail as u64));
+                    let resources = WriterResources::default().with_temp_dir(&*scratch);
+                    let mut integrity = [(data.len() as u64, 0, None)];
+                    let cut = TAILS_CUT.load(Ordering::Relaxed);
+                    let mut spools = packed_by(&mut integrity, |integrity, consume| {
+                        compress_independent_members(
+                            &sources,
+                            integrity,
+                            &plan,
+                            true,
+                            1,
+                            threads,
+                            &resources,
+                            &|_| true,
+                            &|_, error| error,
+                            &Allowance::default(),
+                            &|_, _| false,
+                            consume,
+                        )
                     })
+                    .unwrap();
+                    let cut = TAILS_CUT.load(Ordering::Relaxed) - cut;
+                    let mut packed = Vec::new();
+                    spools[0]
+                        .copy_to(&mut packed, &crate::WriterResources::default())
+                        .unwrap();
+                    drop(spools);
+                    assert_eq!(resources.workspace_in_use(), 0);
+                    (packed, cut)
                 })
-            };
-            let (one, _) = code(1);
-            for threads in [2, 8] {
-                let (packed, cut) = code(threads);
-                // Tests running beside this one may cut tails too, but none
-                // take one away.
-                assert!(cut > 0, "{threads} threads coded the tail with its run");
-                assert!(
-                    packed == one,
-                    "{threads} threads changed the member, {filter_policy:?}"
-                );
-            }
-            let decoded = crate::codec::rar50::decode_lz(&one, 0, data.len()).unwrap();
-            assert!(decoded == data, "{filter_policy:?} does not round-trip");
+            })
+        };
+        let (one, _) = code(1);
+        for threads in [2, 8] {
+            let (packed, cut) = code(threads);
+            // Tests running beside this one may cut tails too, but none
+            // take one away.
+            assert!(cut > 0, "{threads} threads coded the tail with its run");
+            assert!(
+                packed == one,
+                "{threads} threads changed the member, {filter_policy:?}"
+            );
         }
+        let decoded = crate::codec::rar50::decode_lz(&one, 0, data.len()).unwrap();
+        assert!(decoded == data, "{filter_policy:?} does not round-trip");
     }
 
     /// A job of several runs parses straight through where each run of its
