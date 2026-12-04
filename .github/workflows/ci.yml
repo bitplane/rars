@@ -27,8 +27,6 @@ jobs:
     name: Minimum Rust (1.89)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      CARGO_BUILD_JOBS: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -269,7 +267,6 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     env:
-      CARGO_BUILD_JOBS: 2
       RUST_TEST_THREADS: 2
       RAYON_NUM_THREADS: 2
     steps:
@@ -292,7 +289,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CARGO_BUILD_JOBS: 1
+      CARGO_BUILD_JOBS: 4
       RUST_TEST_THREADS: 2
       RAYON_NUM_THREADS: 2
     steps:
@@ -321,8 +318,6 @@ jobs:
       fail-fast: false
       matrix:
         target: [wasm32-unknown-unknown, i686-unknown-linux-musl]
-    env:
-      CARGO_BUILD_JOBS: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -341,8 +336,6 @@ jobs:
     name: Library and CLI without 64-bit atomics
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      CARGO_BUILD_JOBS: 1
     steps:
       - uses: actions/checkout@v7
         with:
