@@ -96,19 +96,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # `just manpages` output is committed; a changed option without its
-      # regenerated man page and completions fails here. git status also sees
-      # a page for a new subcommand, which git diff would not.
-      - name: Man pages and completions are up to date
-        run: |
-          cargo run -p rars-manpages --locked
-          if [ -n "$(git status --porcelain -- man completions)" ]; then
-            git status --short -- man completions
-            git diff -- man completions
-            echo "::error::man/ or completions/ is stale; run 'just manpages' and commit the result"
-            exit 1
-          fi
-
       # Unit and integration tests, every binary at once rather than one after
       # another; nextest does not run doctests, so they follow. External-decoder
       # tests skip unavailable tools; the release gate requires them.
@@ -120,6 +107,21 @@ jobs:
         run: |
           cargo nextest run --workspace --locked --no-fail-fast
           cargo test --workspace --locked --doc
+
+      # `just manpages` output is committed; a changed option without its
+      # regenerated man page and completions fails here. git status also sees
+      # a page for a new subcommand, which git diff would not. It runs after the
+      # tests, whose build it reuses, and whether or not they passed.
+      - name: Man pages and completions are up to date
+        if: ${{ !cancelled() }}
+        run: |
+          cargo run -p rars-manpages --locked
+          if [ -n "$(git status --porcelain -- man completions)" ]; then
+            git status --short -- man completions
+            git diff -- man completions
+            echo "::error::man/ or completions/ is stale; run 'just manpages' and commit the result"
+            exit 1
+          fi
 
   python:
     name: Python bindings (${{ matrix.os }})
@@ -283,7 +285,7 @@ jobs:
       # The only aarch64 runner, so the only one that runs the NEON BLAKE2s kernel.
       - name: Test BLAKE2sp on NEON
         if: runner.arch == 'ARM64'
-        run: cargo test -p rars --lib --locked blake2s
+        run: cargo test -p rars --lib --locked --no-default-features blake2s
 
   reader-features:
     name: Independent reader feature matrix

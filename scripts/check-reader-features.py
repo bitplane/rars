@@ -41,9 +41,12 @@ def main():
         print(f"Checking {name}", flush=True)
         commands = [
             ["cargo", "clippy", "-p", "rars", "--no-default-features", *flags, "--lib", *common, "--", "-D", "warnings"],
-            ["cargo", "clippy", *consumer, *flags, "--all-targets", *common, "--", "-D", "warnings"],
             ["cargo", "test", *consumer, *flags, *common],
         ]
+        if not combination:
+            # The consumer's own code is the same in every set, so one lint covers it;
+            # rars itself is linted above.
+            commands.insert(1, ["cargo", "clippy", *consumer, "--all-targets", *common, "--", "-D", "warnings"])
         with (logs / f"{name}.log").open("w") as log:
             for command in commands:
                 log.write("$ " + " ".join(command) + "\n")

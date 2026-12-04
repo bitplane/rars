@@ -14,7 +14,8 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 FEATURES = ("write", "recovery", "encryption", "parallel")
-# Clippy builds a set's unit tests a second time, so it runs on two: write
+# Clippy checks a set's unit tests a second time when they also run, so of
+# those sets it lints two (with --pairwise it lints every set it doesn't run): write
 # alone, which compiles the fewest helpers the writer's tests lean on (its
 # `useless_vec` buffers only had to be a Vec with encryption on), and no
 # features at all. The workspace clippy run lints them with every feature on.
@@ -37,7 +38,7 @@ def main():
     parser.add_argument("--features", help="One comma-separated subset, or 'none'")
     parser.add_argument("--pairwise", action="store_true",
                         help="Run the tests only of sets that cover every pair of features "
-                             "in all four on/off states; build the others' tests without running them")
+                             "in all four on/off states; lint the others' tests without running them")
     parser.add_argument("-j", "--jobs", type=int,
                         help="Parallel cargo jobs (default: CARGO_BUILD_JOBS, else 1)")
     args = parser.parse_args()
@@ -73,14 +74,16 @@ def main():
         selection = ["--locked", "-p", "rars", "--lib", "--no-default-features", *flags]
         # No features, and every set with all but one, cover each pair of
         # features in all four on/off states; Rust checks runs all of them.
+        # The test profile lints the unit-test target of this subset.
+        lint = ["cargo", "clippy", *selection, "--profile", "test", "--", "-D", "warnings"]
+        test = ["cargo", "test", *selection, "--", "--exact", *skips]
         if args.pairwise and 0 < len(features) < len(FEATURES) - 1:
-            commands = [["cargo", "test", *selection, "--no-run"]]
+            # Checking without code generation still catches what building would.
+            commands = [lint]
+        elif features in LINTED:
+            commands = [lint, test]
         else:
-            commands = [["cargo", "test", *selection, "--", "--exact", *skips]]
-        if features in LINTED:
-            # The test profile lints the unit-test target of this subset.
-            commands.insert(0, ["cargo", "clippy", *selection, "--profile", "test",
-                                "--", "-D", "warnings"])
+            commands = [test]
         print(f"Testing library units: {name}", flush=True)
         log_path = logs / (name + ".log")
         with log_path.open("w") as log:
