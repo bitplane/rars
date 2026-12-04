@@ -75,11 +75,35 @@ function numbered(target, n) {
   return path.join(path.dirname(target), `${name.slice(0, split)}(${n})${name.slice(split)}`);
 }
 
+let probes = 0;
+// The bits of 0o777 a directory made in `parent` keeps: the umask, or a default ACL, clears
+// the rest. Reading the umask itself means setting it, which races every thread creating
+// files.
+function keptDirectoryBits(fsSync, parent) {
+  const { threadId } = require("node:worker_threads");
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const probe = path.join(parent, `.rars-mode-${process.pid}-${threadId}-${probes++}`);
+    try {
+      fsSync.mkdirSync(probe, 0o777);
+    } catch (error) {
+      if (error.code === "EEXIST") continue;
+      throw error;
+    }
+    try {
+      return fsSync.lstatSync(probe).mode & 0o777;
+    } finally {
+      fsSync.rmdirSync(probe);
+    }
+  }
+  throw alreadyExists(parent);
+}
+
 // Writes verified entries under `directory`, as Python's extractall does: an existing file
 // is refused unless overwrite is true, or kept with the new one beside it as name(N).ext
 // under "rename". Directory times are set last, after their contents are written.
 // A file takes its mode through its own descriptor before it is published; a mode denying
-// its owner read waits for the end, as do directories', set deepest first.
+// its owner read waits for the end, as do directories', set deepest first and less what
+// the umask clears, as unrar 7.20's are.
 function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }) {
   const root = path.resolve(directory);
   const written = [];
@@ -246,11 +270,22 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
       }
     },
     finish() {
+      // The probe changes its parent's modified time, so it comes before times are set.
+      let kept = 0o777;
+      for (const [target, , mode] of directories) {
+        if (mode === undefined) continue;
+        try {
+          kept = keptDirectoryBits(fsSync, target);
+          break;
+        } catch {}
+      }
       const depth = (directory) => directory.split(path.sep).length;
       directories.sort(([left], [right]) => depth(right) - depth(left));
       for (const [target, mtime] of directories) setTime(target, mtime);
       for (const [file, mode] of lateModes) fsSync.chmodSync(file, mode);
-      for (const [target, , mode] of directories) if (mode !== undefined) fsSync.chmodSync(target, mode);
+      for (const [target, , mode] of directories) {
+        if (mode !== undefined) fsSync.chmodSync(target, mode & kept);
+      }
       return { written, skipped };
     },
   };

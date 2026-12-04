@@ -58,12 +58,12 @@ export class RarArchive {
    * written only once verified. `overwrite` is false (refuse an existing file), true, or
    * "rename" (write beside it as name(N).ext); `flatten` drops stored directories;
    * `restoreTimes` (default true) sets modification times. `restoreModes` (default true)
-   * sets the Unix modes the archive records, and 0o444 on a DOS read-only file; off Windows
-   * only. Links are written too, as `symlinks` says, after unrar's -ol, -ola and -ol-:
-   * "inside" (the default) skips one that could lead outside `directory` with an
-   * `UnsafeLinkWarning` process warning; "all" makes every one as stored; "skip" leaves
-   * symlinks and junctions out, without a warning, and a hard link or copy to one fails as
-   * its own member. Nothing is written through a link: a later member stored under one this
+   * sets the Unix modes the archive records, a directory's less the umask, and 0o444 on a
+   * DOS read-only file; off Windows only. Links are written too, as `symlinks` says, after
+   * unrar's -ol, -ola and -ol-: "inside" (the default) skips one that could lead outside
+   * `directory` with an `UnsafeLinkWarning` process warning; "all" makes every one as
+   * stored; "skip" leaves symlinks and junctions out, without a warning, and a hard link or
+   * copy to one fails as its own member. Nothing is written through a link: a later member stored under one this
    * call made replaces it with a directory.
    * `volumes` gives the set's later parts as they arrive, as for `test()`.
    *
