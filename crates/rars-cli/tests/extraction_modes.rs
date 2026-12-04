@@ -413,3 +413,51 @@ fn unix_modes_apply_without_type_bits_but_never_set_id_bits() {
         }
     }
 }
+
+/// `program` run by `sh` with the umask `umask`, which this process keeps.
+fn under_umask(umask: &str, program: &str) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(format!("umask {umask} && exec \"$0\" \"$@\""))
+        .arg(program);
+    command
+}
+
+/// A directory's Unix mode loses what the umask clears, as unrar 7.20's
+/// does, and a file's doesn't. Neither takes a sticky bit from an archive.
+#[test]
+fn directory_modes_lose_what_the_umask_clears_and_file_modes_do_not() {
+    let root = scratch::case("cli-umask-modes");
+    let entries = [
+        unix(directory_entry("d777"), 0o777),
+        unix(directory_entry("d1777"), 0o1777),
+        directory("typed", 0o040777),
+        unix_file("f777", 0o777),
+    ];
+    write_entries(&root.join("modes.rar"), &entries);
+    let cli = under_umask("027", env!("CARGO_BIN_EXE_rars"))
+        .args(["extract", "modes.rar", "cli"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    succeeded(&cli);
+    let x = under_umask("027", env!("CARGO_BIN_EXE_unrars"))
+        .args(["x", "-idq", "modes.rar", "unrars/"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    succeeded(&x);
+    for out in ["cli", "unrars"] {
+        for (name, expected) in [
+            ("d777", 0o750),
+            ("d1777", 0o750),
+            ("typed", 0o750),
+            ("f777", 0o777),
+        ] {
+            let path = root.join(out).join(name);
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, expected, "{path:?}");
+        }
+    }
+}

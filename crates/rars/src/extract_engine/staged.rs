@@ -44,16 +44,17 @@ pub fn restore_output_metadata(outputs: &[ExtractedOutput]) -> std::io::Result<(
         .iter()
         .filter(|output| output.restore_metadata)
         .collect();
+    let mut modes = crate::output_modes::PathModes::default();
+    for output in restored.iter().filter(|output| output.restore_mode) {
+        modes.record(output.path.clone(), &output.meta);
+    }
+    modes.learn_directory_bits();
     let mut times = crate::output_times::OutputTimes::new();
-    for output in restored.iter().filter(|output| output.restore_time) {
+    for output in restored.into_iter().filter(|output| output.restore_time) {
         times.opened(output.path.clone(), &output.meta);
     }
     times.finish();
     times.restore()?;
-    let mut modes = crate::output_modes::PathModes::default();
-    for output in restored.into_iter().filter(|output| output.restore_mode) {
-        modes.record(output.path.clone(), &output.meta);
-    }
     modes.restore()
 }
 

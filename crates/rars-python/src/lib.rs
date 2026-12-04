@@ -1654,8 +1654,8 @@ impl RarFile {
     /// directories; symlinks are kept only when they point at a bare name.
     ///
     /// `restore_modes=True`, on Unix, gives files and directories the modes the
-    /// archive records, and a DOS read-only file 0o444; others keep the umask
-    /// default.
+    /// archive records, a directory's less the umask, and a DOS read-only file
+    /// 0o444; others keep the umask default.
     ///
     /// `symlinks` chooses which symlinks and junctions are made, as unrar's `-ol`
     /// switches do: `"inside"` (the default) makes those that stay inside `path`
