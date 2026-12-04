@@ -2694,7 +2694,8 @@ mod tests {
             .unwrap();
             out.into_inner()
         };
-        for level in [0, 1, 3] {
+        // Stored and coded; the coded levels share the parallel path.
+        for level in [0, 3] {
             for seekable in [false, true] {
                 let mut first: Option<Vec<u8>> = None;
                 for threads in [1, 2, 8] {
