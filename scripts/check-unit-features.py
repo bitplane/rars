@@ -35,6 +35,9 @@ def slow_unit_tests():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", help="One comma-separated subset, or 'none'")
+    parser.add_argument("--pairwise", action="store_true",
+                        help="Run the tests only of sets that cover every pair of features "
+                             "in all four on/off states; build the others' tests without running them")
     parser.add_argument("-j", "--jobs", type=int,
                         help="Parallel cargo jobs (default: CARGO_BUILD_JOBS, else 1)")
     args = parser.parse_args()
@@ -68,7 +71,12 @@ def main():
         name = "-".join(features) or "none"
         flags = ["--features", ",".join(features)] if features else []
         selection = ["--locked", "-p", "rars", "--lib", "--no-default-features", *flags]
-        commands = [["cargo", "test", *selection, "--", "--exact", *skips]]
+        # No features, and every set with all but one, cover each pair of
+        # features in all four on/off states; Rust checks runs all of them.
+        if args.pairwise and 0 < len(features) < len(FEATURES) - 1:
+            commands = [["cargo", "test", *selection, "--no-run"]]
+        else:
+            commands = [["cargo", "test", *selection, "--", "--exact", *skips]]
         if features in LINTED:
             # The test profile lints the unit-test target of this subset.
             commands.insert(0, ["cargo", "clippy", *selection, "--profile", "test",
