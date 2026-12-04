@@ -25,7 +25,7 @@ fn rar50_entry_name(name: &[u8], host_os: u64) -> Vec<u8> {
 fn rar50_output_relative_path(name: &[u8], host_os: u64) -> crate::Result<PathBuf> {
     rar50_relative_path(
         name,
-        host_os == HOST5_UNIX,
+        host_os == 0,
         false,
         crate::filename::NameRules::host(),
     )?
@@ -1463,6 +1463,39 @@ fn marked_rar5_names_go_back_to_their_bytes_for_any_host() {
         }
         // A hard link or copy names its target by the same rule.
         assert_eq!(rar50_entry_name(&name, host), posix, "{source:?}");
+    }
+}
+
+/// A RAR 5 backslash is `_` for a Windows host and a character for any
+/// other, as RAR 7.12 and unrar 7.20 write it on Linux. Under Windows rules
+/// it is `_` whatever the host, as a Windows name can't hold one.
+#[test]
+fn rar5_backslash_is_kept_for_any_host_but_windows() {
+    use crate::filename::NameRules;
+    for host in [0, 1, 2, 5, 100] {
+        let meta = ExtractedEntryMeta::new(br"d\e/x\y.txt".to_vec(), None, 0, false)
+            .with_attr_source(crate::AttrSource::rar50(host));
+        let kept = if host == 0 {
+            ["d_e", "x_y.txt"]
+        } else {
+            [r"d\e", r"x\y.txt"]
+        };
+        // A Windows path can't show a backslash inside a component.
+        let rules = if cfg!(windows) {
+            vec![(NameRules::WINDOWS, ["d_e", "x_y.txt"])]
+        } else {
+            vec![
+                (NameRules::ANY, kept),
+                (NameRules::WINDOWS, ["d_e", "x_y.txt"]),
+            ]
+        };
+        for (rules, expected) in rules {
+            let (_, path) = member_output_path(&meta, ArchiveFamily::Rar50Plus, None, rules)
+                .unwrap()
+                .unwrap();
+            let parts: Vec<_> = path.iter().map(|part| part.to_str().unwrap()).collect();
+            assert_eq!(parts, expected, "host {host} {rules:?}");
+        }
     }
 }
 

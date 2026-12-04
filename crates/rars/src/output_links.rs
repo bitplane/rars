@@ -7,22 +7,24 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// A RAR5 name as native bytes: `/` is its only separator, so other hosts' backslashes become `_`.
+/// A RAR5 name as native bytes: `/` is its only separator, so a backslash
+/// from a host that isn't `unix_host` becomes `_`.
 pub fn rar50_native_name(name: &[u8], unix_host: bool) -> Vec<u8> {
-    rar50_name_bytes(name, unix_host, cfg!(unix)).into_owned()
+    rar50_name_bytes(name, !unix_host, cfg!(unix)).into_owned()
 }
 
 /// A RAR5 name for a filesystem whose names are bytes when `byte_names`, or
 /// Unicode otherwise. On the first, a name marked with U+FFFE goes back to its
 /// bytes whatever its host, as RAR 7.12 and unrar 7.20 do, though only a Unix
-/// host writes the mark.
-pub(crate) fn rar50_name_bytes(name: &[u8], unix_host: bool, byte_names: bool) -> Cow<'_, [u8]> {
+/// host writes the mark, and a backslash stays unless the host is Windows.
+/// Windows names can't hold a backslash, so there it is always `_`.
+pub(crate) fn rar50_name_bytes(name: &[u8], windows_host: bool, byte_names: bool) -> Cow<'_, [u8]> {
     let name = if byte_names {
         crate::filename::decode_rar50(name)
     } else {
         Cow::Borrowed(name)
     };
-    if (unix_host && byte_names) || !name.contains(&b'\\') {
+    if (!windows_host && byte_names) || !name.contains(&b'\\') {
         return name;
     }
     Cow::Owned(
@@ -54,10 +56,10 @@ fn symlink_parts(link: ExtractedLink<'_>) -> Option<(&[u8], bool)> {
     }
 }
 
-fn native_target(target: &[u8], family: ArchiveFamily, unix_host: bool) -> Cow<'_, [u8]> {
+fn native_target(target: &[u8], family: ArchiveFamily, windows_host: bool) -> Cow<'_, [u8]> {
     // Legacy targets are native Unix bytes, not member names.
     if family == ArchiveFamily::Rar50Plus {
-        Cow::Owned(rar50_native_name(target, unix_host))
+        Cow::Owned(rar50_name_bytes(target, windows_host, cfg!(unix)).into_owned())
     } else {
         Cow::Borrowed(target)
     }
@@ -501,8 +503,8 @@ pub fn link_target_in(
 ) -> Result<Option<PathBuf>> {
     let Some((target, windows)) = symlink_parts(link) else {
         // Hard links and copies name an earlier member, so they follow member-name rules.
-        let unix_host = meta.attr_source == crate::AttrSource::Unix;
-        let target = native_target(link.target(), family, unix_host);
+        let windows_host = meta.attr_source == crate::AttrSource::Dos;
+        let target = native_target(link.target(), family, windows_host);
         return match crate::filename::output_relative_path(
             &target,
             false,

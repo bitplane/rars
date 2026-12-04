@@ -3652,3 +3652,40 @@ fn directories_show_the_crc_their_header_stores() {
         }
     }
 }
+
+/// A RAR 5 backslash is `_` for a Windows host and a character for any
+/// other, as unrar writes it on Linux. Windows can't hold one in a name.
+#[test]
+fn rar5_backslashes_are_kept_for_hosts_other_than_windows() {
+    let dir = scratch::case("unrars-rar5-host-backslash");
+    for host in [0, 1, 2, 5, 100] {
+        let archive = format!("host{host}.rar");
+        rar5_by_hand_as(
+            &dir.join(&archive),
+            host,
+            0o100644,
+            &[(br"x\y.txt", b"one\n", b"", 0)],
+        );
+        let out = format!("out{host}/");
+        let output = unrars(&dir, &["x", "-idc", &archive, &out]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let written = if host == 0 || cfg!(windows) {
+            "x_y.txt"
+        } else {
+            r"x\y.txt"
+        };
+        assert_eq!(
+            fs::read(dir.join(&out).join(written)).unwrap(),
+            b"one\n",
+            "host {host}"
+        );
+        if cfg!(unix) {
+            let line = format!("\nExtracting  {out}{written} ");
+            assert!(
+                stdout(&output).contains(&line),
+                "host {host}: {}",
+                stdout(&output)
+            );
+        }
+    }
+}
