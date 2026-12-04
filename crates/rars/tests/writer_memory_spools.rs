@@ -131,7 +131,8 @@ fn a_write_whose_spools_stay_small_creates_no_temp_files() {
 fn a_spool_past_the_threshold_goes_to_disk() {
     let root = scratch::case("memory-spools-large");
     let resources = WriterResources::default().with_temp_dir(&*root);
-    let mut builder = Builder::new(ArchiveVersion::Rar50);
+    // Nibbles pack to half their size at any level; level 1 is the quickest.
+    let mut builder = Builder::new(ArchiveVersion::Rar50).compression_level(Some(1));
     builder
         .add_bytes(b"large".to_vec(), nibbles(12 * 1024 * 1024, 11), None, None)
         .unwrap();

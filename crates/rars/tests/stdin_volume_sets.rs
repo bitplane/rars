@@ -293,8 +293,10 @@ fn a_set_from_stdin_is_decoded_as_its_volumes_arrive() {
             "{version:?} stored={stored} encrypted={}",
             password.is_some()
         );
+        // Level 1 packs the noise no tighter and writes the set fastest.
         let mut builder = Builder::new(version)
             .store(stored)
+            .compression_level(Some(1))
             .password(password.map(<[u8]>::to_vec))
             .volume_size(Some(128 << 10));
         builder

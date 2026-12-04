@@ -108,7 +108,8 @@ static MEASURING: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tier {
-    /// An explicit 1 MiB dictionary and 2.5 MiB members.
+    /// An explicit 1 MiB dictionary and 2.5 MiB members, or ten windows for
+    /// RAR 1.3 and 1.5.
     Small,
     /// Each level's fitted dictionary, members two and a half of it long.
     Fitted,
@@ -380,10 +381,16 @@ impl Writer {
 /// RAR 4 streams a binary member longer than this rather than holding it.
 const RAR4_STREAMS_BINARY_ABOVE: u64 = 16 * MIB;
 
+/// RAR 1.3 and 1.5's fixed window.
+const FIXED_WINDOW: u64 = 64 * KIB;
+
 fn member_size(writer: Writer, path: Path, tier: Tier, level: u8) -> usize {
-    let size = match tier {
-        Tier::Small => 5 * MIB / 2,
-        Tier::Fitted => writer.dictionary(tier, level).unwrap_or(MIB) * 5 / 2,
+    let size = match (writer.dictionary(tier, level), tier) {
+        // Ten windows wrap the window as often as a longer member does, and
+        // these coders are slow enough that 2.5 MiB dominates the sample.
+        (None, _) => 10 * FIXED_WINDOW,
+        (_, Tier::Small) => 5 * MIB / 2,
+        (Some(dictionary), Tier::Fitted) => dictionary * 5 / 2,
     };
     match path {
         Path::Streamed => (RAR4_STREAMS_BINARY_ABOVE + size) as usize,
@@ -711,6 +718,8 @@ fn charges_cover_what_writers_allocate_on_a_sample() {
     check(Tier::Small, quick_cases());
 }
 
+/// The member opens with zeros, which code far faster than noise at level 5,
+/// and ends in noise coded behind a full dictionary of history.
 #[test]
 fn rar5_level5_fitted_dictionary_charge_covers_three_symbol_noise() {
     let case = Case {
@@ -723,7 +732,11 @@ fn rar5_level5_fitted_dictionary_charge_covers_three_symbol_noise() {
     let _one = MEASURING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let members = members(&case, Tier::Fitted);
+    let size = member_size(case.writer, case.path, Tier::Fitted, case.level);
+    let zeros = case.writer.dictionary(Tier::Fitted, case.level).unwrap() as usize * 3 / 2;
+    let mut data = vec![0; zeros];
+    data.extend(case.input.bytes(size - zeros, 1));
+    let members = [("member0.bin".to_string(), EntrySource::from_bytes(data))];
     let (charged, allocated) = measure(case.threads, || {
         let resources = WriterResources::default();
         write(&case, None, &members, &resources);

@@ -1902,12 +1902,13 @@ fn modern_writer_memory_limit_is_forwarded_for_success_and_refusal() {
 #[test]
 fn raising_the_memory_limit_never_changes_the_archive() {
     // A member too large to code whole in the default limit is coded in
-    // blocks.
+    // blocks. At level 5, just over 4 MiB fits an 8 MiB dictionary and is
+    // already too large.
     let root = scratch("raised-memory-limit");
     let source = root.join("payload.bin");
     let mut state = 0x2545_f491_4f6c_dd1du64;
-    let mut payload = Vec::with_capacity(8 << 20);
-    while payload.len() < 8 << 20 {
+    let mut payload = Vec::with_capacity(17 << 18);
+    while payload.len() < 17 << 18 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
