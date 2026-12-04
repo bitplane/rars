@@ -6680,7 +6680,7 @@ mod tests {
         // Searched as if it began the file, a later segment would see calls
         // back to before its start as calls the filter cannot convert, and
         // leave them unfiltered.
-        let code = x86_calls(6 * 1024 * 1024);
+        let code = x86_calls(4 * 1024 * 1024 + 64 * 1024);
         let members = entries(&[("code.bin", &code)]);
         let options = rar40().with_dictionary_size(64 * 1024);
 
@@ -7586,8 +7586,9 @@ mod tests {
     #[test]
     fn a_member_with_a_named_filter_streams_what_the_in_memory_writer_writes() {
         use crate::FilterKind;
-        let large = binary_member(1024 * 1024 + 4321);
-        let audio = audio();
+        let large = binary_member(640 * 1024 + 4321);
+        let mut audio = audio();
+        audio.truncate(768 * 1024);
         let small: &[u8] = b"small and below the threshold\n";
         // Several segments a member, so records meet their boundaries.
         let mut segmented = rar40();
@@ -7634,7 +7635,10 @@ mod tests {
         // what LZ does here.
         for (data, kind) in [
             (&large[..512 * 1024 + 4321], FilterKind::E8E9),
-            (&audio[..768 * 1024], FilterKind::Delta { channels: 4 }),
+            (
+                &audio[..512 * 1024 + 4321],
+                FilterKind::Delta { channels: 4 },
+            ),
         ] {
             let members = entries(&[("small.txt", small), ("large.bin", data)]);
             for (window, mut options) in [("fitted", rar40()), ("128K", segmented)] {
@@ -7693,7 +7697,7 @@ mod tests {
     fn a_named_filter_streams_on_a_solid_chain_and_through_a_pipe() {
         // Each over the 256 KiB the large members stream and spool above, and
         // no larger: forced PPMd codes them at a few hundred KiB a second.
-        let large = binary_member(512 * 1024 + 4321);
+        let large = binary_member(300 * 1024 + 4321);
         let noise = noise(300 * 1024 + 7);
         let files: [(&str, &[u8]); 4] = [
             ("before.bin", &large[1000..41000]),
@@ -7960,7 +7964,7 @@ mod tests {
     #[test]
     fn a_piped_member_is_spooled_into_the_archive_a_file_gets() {
         // Over the 256 KiB members are spooled above.
-        let large = binary_member(512 * 1024 + 4321);
+        let large = binary_member(300 * 1024 + 4321);
         // Noise doesn't pay to compress, so its attempt restarts as stored.
         let noise = noise(300 * 1024 + 7);
         let members = entries(&[
@@ -7991,7 +7995,7 @@ mod tests {
     #[cfg(feature = "encryption")]
     fn a_piped_password_protected_member_is_spooled_and_encrypted() {
         // Over the 256 KiB members are spooled above.
-        let large = binary_member(512 * 1024 + 4321);
+        let large = binary_member(300 * 1024 + 4321);
         let noise = noise(300 * 1024 + 7);
         let members: Vec<_> = entries(&[("large.bin", &large), ("noise.bin", &noise)])
             .into_iter()
@@ -8815,7 +8819,7 @@ mod tests {
         // The noise fills the volume the member starts in, so it is all the member is judged by.
         // RAR 1.5 hands its packed bytes on a 1 MiB window at a time, so it needs more.
         let mut mixed = noise(1_200_000);
-        mixed.extend_from_slice(&word_text(1024 * 1024));
+        mixed.extend_from_slice(&word_text(256 * 1024));
         let contents = [("mixed.bin", &mixed[..])];
         let (members, _) = counted_entries(&contents);
         let coding = || crate::MemberCoding::Compressed;
@@ -11253,9 +11257,10 @@ mod tests {
         assert_eq!(output.into_inner(), unpatched.into_inner());
     }
 
-    /// Two megabytes of each kind of member the sampling has to tell apart.
+    /// Just over the sampled minimum of each kind of member the sampling has
+    /// to tell apart.
     fn sampled_kinds() -> [(&'static str, Vec<u8>); 3] {
-        let len = 2 * 1024 * 1024;
+        let len = crate::incompressible::MIN_MEMBER as usize + 64 * 1024;
         let mut half = word_text(len / 2);
         half.extend_from_slice(&noise(len / 2));
         [
@@ -11408,15 +11413,7 @@ mod tests {
                 .inner
                 .into_inner();
             let volumes = |stream_above| {
-                volume_set(
-                    &members,
-                    options,
-                    coding(),
-                    3 * 1024 * 1024,
-                    stream_above,
-                    None,
-                )
-                .unwrap()
+                volume_set(&members, options, coding(), 1536 * 1024, stream_above, None).unwrap()
             };
             for (path, set) in [
                 ("whole", vec![whole]),
@@ -11425,6 +11422,7 @@ mod tests {
                 ("streamed volumes", volumes(256 * 1024)),
             ] {
                 let case = format!("{:?}, {path}", options.target);
+                assert!(set.len() > 1 || !path.ends_with("volumes"), "{case}");
                 let methods: Vec<_> = crate::rar15_40::Archive::parse(&set[0])
                     .unwrap()
                     .files()
