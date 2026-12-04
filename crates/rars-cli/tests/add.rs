@@ -709,3 +709,82 @@ fn a_replacement_takes_the_place_of_the_member_it_replaces() {
         );
     }
 }
+
+/// Bytes no compressor shrinks, so the archive is as large as its inputs.
+fn noise(len: usize, seed: u32) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9) | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect()
+}
+
+#[test]
+fn adding_to_a_legacy_archive_with_a_recovery_record_rebuilds_the_record() {
+    let root = scratch::case("add-legacy-recovery");
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("one.bin"), noise(120_000, 1)).unwrap();
+    fs::write(src.join("two.bin"), noise(30_000, 2)).unwrap();
+    let base = root.join("base.rar");
+    succeeded(
+        rars()
+            .current_dir(&src)
+            .args(["a", "--format", "rar30", "--recovery-percent", "5"])
+            .arg(&base)
+            .arg("one.bin")
+            .output()
+            .unwrap(),
+    );
+    let mut archives = Vec::new();
+    for threads in ["1", "2", "8"] {
+        let archive = root.join(format!("threads-{threads}.rar"));
+        fs::copy(&base, &archive).unwrap();
+        succeeded(
+            rars()
+                .current_dir(&src)
+                .args(["--threads", threads, "a"])
+                .arg(&archive)
+                .arg("two.bin")
+                .output()
+                .unwrap(),
+        );
+        archives.push(fs::read(&archive).unwrap());
+    }
+    assert!(archives.windows(2).all(|pair| pair[0] == pair[1]));
+    let added = &archives[0];
+    let rars::Archive::Rar15To40(archive) = rars::ArchiveReader::read_owned(added.clone()).unwrap()
+    else {
+        panic!("adding keeps the RAR 3 format");
+    };
+    assert!(archive.main.has_recovery_record());
+    assert!(archive
+        .new_subs()
+        .any(|sub| sub.kind == rars::rar15_40::NewSubKind::RecoveryRecord));
+
+    let damaged = root.join("damaged.rar");
+    let mut bytes = added.clone();
+    bytes[60_000..61_000].fill(0);
+    fs::write(&damaged, bytes).unwrap();
+    let fixed = root.join("fixed.rar");
+    succeeded(
+        rars()
+            .arg("repair")
+            .arg(&damaged)
+            .arg(&fixed)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(&fs::read(&fixed).unwrap(), added);
+    assert_eq!(
+        extracted(&fixed, None),
+        [
+            file("one.bin", &noise(120_000, 1)),
+            file("two.bin", &noise(30_000, 2)),
+        ]
+    );
+}

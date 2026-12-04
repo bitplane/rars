@@ -442,7 +442,14 @@ export function createApi(runtime) {
       if (!Number.isInteger(options.recoveryPercent)) {
         throw new TypeError("recoveryPercent must be an integer");
       }
-      if (!modern) throw invalid(`${version} cannot write a recovery record`);
+      if (!modern) {
+        if (!["rar20", "rar29", "rar30", "rar40"].includes(version)) {
+          throw invalid(`${version} cannot write a recovery record`);
+        }
+        if (options.volumeSize !== undefined) {
+          throw invalid(`${version} cannot write a recovery record into volumes`);
+        }
+      }
       if (options.recoveryPercent < 1 || options.recoveryPercent > 100) {
         throw invalid("recoveryPercent must be from 1 to 100");
       }

@@ -1435,6 +1435,37 @@ fn mapped_path(
     }
 }
 
+/// A RAR 5 name marked with U+FFFE goes back to its bytes whatever the host
+/// that wrote it, as unrar 7.20 does, and only a Unix host's backslash stays a
+/// character. Under Windows rules the marked characters are the name.
+#[cfg(not(windows))]
+#[test]
+fn marked_rar5_names_go_back_to_their_bytes_for_any_host() {
+    use crate::filename::NameRules;
+    use crate::AttrSource;
+    let name = crate::filename::encode_rar50(b"d\x90/x\\y\x92.txt").into_owned();
+    let marked = "\u{fffe}d\u{e090}/x_y\u{e092}.txt".as_bytes();
+    for (source, host, posix) in [
+        (AttrSource::Unix, HOST5_UNIX, &b"d\x90/x\\y\x92.txt"[..]),
+        (AttrSource::Dos, 0, b"d\x90/x_y\x92.txt"),
+    ] {
+        let meta = ExtractedEntryMeta::new(name.clone(), None, 0, false).with_attr_source(source);
+        for (rules, expected) in [(NameRules::ANY, posix), (NameRules::WINDOWS, marked)] {
+            let (stored, path) = member_output_path(&meta, ArchiveFamily::Rar50Plus, None, rules)
+                .unwrap()
+                .unwrap();
+            assert_eq!(&*stored, name.as_slice());
+            assert_eq!(
+                path.as_os_str().as_encoded_bytes(),
+                expected,
+                "{source:?} {rules:?}"
+            );
+        }
+        // A hard link or copy names its target by the same rule.
+        assert_eq!(rar50_entry_name(&name, host), posix, "{source:?}");
+    }
+}
+
 #[cfg(feature = "parallel")]
 #[test]
 fn members_opening_in_parallel_publish_on_the_calling_thread() {

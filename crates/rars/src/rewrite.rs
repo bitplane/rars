@@ -330,7 +330,8 @@ impl Archive {
                             .new_subs()
                             .find(|sub| sub.kind == crate::rar15_40::NewSubKind::ArchiveComment)
                             .map(|sub| (sub.file.file_time, sub.file.host_os)),
-                    ))
+                    )
+                    .recovery_percent(archive.rewrite_recovery_percent()))
             }
             Archive::Rar50Plus(archive) => {
                 let version = if archive

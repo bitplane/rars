@@ -558,6 +558,48 @@ fn legacy_names_keep_their_bytes_by_default() {
     assert_eq!(fs::read(out.join(name)).unwrap(), b"payload");
 }
 
+/// A RAR 5 name marked with U+FFFE goes back to its bytes whatever the host
+/// that wrote it, as unrar does. A member added without a mode has a Windows
+/// host, whose backslash still becomes `_`.
+#[cfg(unix)]
+#[test]
+fn marked_rar5_names_go_back_to_their_bytes_for_any_host() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let root = scratch::case("extract-to-dir-marked-names");
+    let probe = root.join(OsStr::from_bytes(b"probe-\xff"));
+    if fs::write(&probe, b"").is_err() {
+        eprintln!("filesystem refuses non-UTF-8 names");
+        return;
+    }
+    fs::remove_file(probe).unwrap();
+    let names = [&b"a\x81b.txt"[..], b"d\x90/f\x91.txt", b"x\\y\x92.txt"];
+    for (mode, backslash) in [(None, &b"x_y\x92.txt"[..]), (Some(0o644), b"x\\y\x92.txt")] {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        for name in names {
+            let marked = rars::filename::encode_rar50(name).into_owned();
+            builder
+                .add_bytes(marked, name.to_vec(), None, mode)
+                .unwrap();
+        }
+        let out = root.join(format!("{mode:?}"));
+
+        read(builder.to_bytes().unwrap())
+            .extract_to_dir(&out, &ExtractDirOptions::default())
+            .unwrap();
+
+        let written = [names[0], b"d\x90", names[1], backslash];
+        let expected = written
+            .iter()
+            .map(|name| PathBuf::from(OsStr::from_bytes(name)))
+            .collect();
+        assert_eq!(tree(&out), expected, "{mode:?}");
+        for (name, path) in names.iter().zip([names[0], names[1], backslash]) {
+            assert_eq!(&fs::read(out.join(OsStr::from_bytes(path))).unwrap(), name);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn legacy_symlinks_follow_the_same_rules() {

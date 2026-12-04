@@ -301,26 +301,40 @@ fn builder_publishes_successful_writes_and_cleans_up_failed_renames() {
 
 #[test]
 fn legacy_recovery_requests_fail_before_reading_sources_or_writing_output() {
+    let unopened = || {
+        EntrySource::from_opener(7, || {
+            panic!("unsupported recovery request must be rejected before opening input")
+        })
+    };
+    // RAR 2.0 to 4.x write a record into a single archive only.
     for version in [
-        ArchiveVersion::Rar13,
-        ArchiveVersion::Rar14,
-        ArchiveVersion::Rar15,
         ArchiveVersion::Rar20,
         ArchiveVersion::Rar29,
         ArchiveVersion::Rar30,
         ArchiveVersion::Rar40,
     ] {
+        let mut builder = Builder::new(version).recovery_percent(Some(10));
+        builder
+            .add_source(b"file".to_vec(), unopened(), None, None)
+            .unwrap();
+        assert_eq!(
+            builder
+                .volume_size(Some(1024))
+                .build_volumes(None)
+                .unwrap_err()
+                .kind(),
+            rars::ErrorKind::UnsupportedFeature
+        );
+    }
+    for version in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar14,
+        ArchiveVersion::Rar15,
+    ] {
         for percent in [0, 10] {
             let mut builder = Builder::new(version).recovery_percent(Some(percent));
             builder
-                .add_source(
-                    b"file".to_vec(),
-                    EntrySource::from_opener(7, || {
-                        panic!("unsupported recovery request must be rejected before opening input")
-                    }),
-                    None,
-                    None,
-                )
+                .add_source(b"file".to_vec(), unopened(), None, None)
                 .unwrap();
             assert_eq!(
                 builder.to_bytes().unwrap_err().kind(),

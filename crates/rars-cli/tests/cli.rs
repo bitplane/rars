@@ -7048,9 +7048,14 @@ const REJECTED_COMBINATIONS: &[(&[&str], &str)] = &[
          or --format rar70",
     ),
     (
-        &["--format", "rar29", "--recovery-percent", "5"],
-        "error: --recovery-percent is not supported by --format rar29; use --format rar50 \
-         or --format rar70",
+        &["--format", "rar15", "--recovery-percent", "5"],
+        "error: --recovery-percent is not supported by --format rar15; use --format rar20, \
+         --format rar29, --format rar30, --format rar40, --format rar50 or --format rar70",
+    ),
+    (
+        &["--format", "rar40", "--volume-size", "1m", "--recovery-percent", "5"],
+        "error: --recovery-percent is not supported by --format rar40 (in a volume set); use \
+         --format rar50 or --format rar70",
     ),
     (
         &["--format", "rar29", "--archive-name", "set.rar"],

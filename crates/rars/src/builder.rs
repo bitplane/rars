@@ -463,7 +463,9 @@ impl Builder {
         self
     }
 
-    /// Add a recovery record covering this percentage of the archive.
+    /// Add a recovery record covering this percentage of the archive, from 1
+    /// to 100. RAR 2.0 to 4.x write the record RAR 2.90 and 3.x do, sized as
+    /// they size it, on a single archive only; RAR 1.3 to 1.5 have none.
     pub fn recovery_percent(mut self, percent: Option<u64>) -> Self {
         self.recovery_percent = percent;
         self
@@ -1605,7 +1607,7 @@ impl Builder {
             SingleOutput::File(output) => {
                 let mut output = EmissionWriter::new(output, reporting);
                 self.write_legacy_single(
-                    crate::write_stream::seekable_output(&mut output),
+                    crate::write_stream::readable_output(&mut output),
                     resources,
                     Some(&progress),
                 )?;
@@ -1626,7 +1628,7 @@ impl Builder {
     /// Large compressed RAR 1.3 to 4.x members are coded straight
     /// into the file, and RAR 1.3 to 4.x, RAR 5
     /// and RAR 7 stored members are read once, as a file can seek back to fill
-    /// in their headers. A RAR 5 or RAR 7 recovery record reads the file back.
+    /// in their headers. A recovery record reads the file back.
     ///
     /// Any spooling the writer needs goes beside the output rather than in the
     /// system temporary directory, which is often a memory-backed filesystem
@@ -2245,6 +2247,7 @@ impl Builder {
     fn rar15_options(&self) -> rar15_40::WriterOptions {
         let mut options = rar15_40::WriterOptions::new(self.format, self.features());
         options.archive_comment_metadata = self.legacy_archive_comment_metadata;
+        options.recovery_percent = self.recovery_percent;
         if let Some(level) = self.compression {
             options = options.with_compression_level(level);
         }
