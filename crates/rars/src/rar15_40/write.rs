@@ -6818,7 +6818,7 @@ mod tests {
         }
         // Longer than one trial span, so the trial ranks finalists on
         // windows, and with code, a table and samples for every screen.
-        let piece = 512 * 1024;
+        let piece = 320 * 1024;
         let table = relocations(1024);
         let mut data = x86_calls(piece - table.len());
         data.extend_from_slice(&table);
