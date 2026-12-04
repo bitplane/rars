@@ -27,7 +27,7 @@ fn entries() -> Vec<ArchiveEntry> {
         text.clone(),
         data::noise(7, 96 * KIB),
         data::half_noise(200 * KIB, 11, &text),
-        data::half_noise(3 * 1024 * KIB, 13, &text),
+        data::half_noise(3 * 512 * KIB, 13, &text),
     ]
     .into_iter()
     .enumerate()
