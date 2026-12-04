@@ -78,7 +78,7 @@ def main():
         lint = ["cargo", "clippy", *selection, "--profile", "test", "--", "-D", "warnings"]
         test = ["cargo", "test", *selection, "--", "--exact", *skips]
         if args.pairwise and 0 < len(features) < len(FEATURES) - 1:
-            # Checking without code generation still catches what building would.
+            # A check without code generation finds the compile errors and warnings.
             commands = [lint]
         elif features in LINTED:
             commands = [lint, test]
