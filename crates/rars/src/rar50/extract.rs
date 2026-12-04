@@ -3842,44 +3842,52 @@ mod tests {
     }
 
     #[test]
-    fn archive_extract_to_skips_redirection_entries_without_opening_writer() {
-        let mut redirect = plain_file(b"link", b"", None);
-        redirect.redirection = Some(super::super::FileRedirection {
-            redirection_type: 1,
-            flags: 0,
-            target_name: b"target".to_vec(),
-        });
-        let archive = archive_with_blocks(vec![Block::File(redirect)], Vec::new());
-        archive
-            .extract_to(
-                crate::ArchiveReadOptions::default().with_rar50_dictionary_size_limit(0),
-                never_open,
-            )
-            .unwrap();
-    }
-
-    #[test]
-    fn archive_extract_to_with_redirections_reports_redirection_entries() {
-        let mut redirect = plain_file(b"link", b"", None);
-        redirect.redirection = Some(super::super::FileRedirection {
-            redirection_type: 1,
-            flags: 0,
-            target_name: b"target".to_vec(),
-        });
-        let archive = archive_with_blocks(vec![Block::File(redirect)], Vec::new());
-        let mut seen = Vec::new();
-        archive
-            .extract_to_with_redirections(
-                crate::ArchiveReadOptions::default(),
-                never_open,
-                |meta, redirection| {
-                    seen.push((meta.name.clone(), redirection.target_name.clone()));
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-        assert_eq!(seen, vec![(b"link".to_vec(), b"target".to_vec())]);
+    fn redirection_entries_are_skipped_or_reported_without_opening_a_writer() {
+        // (through volumes, reported, redirection type)
+        for (volumes, reported, redirection_type) in [
+            (false, false, 1),
+            (false, true, 1),
+            (true, false, 1),
+            (true, true, 5),
+        ] {
+            let mut redirect = plain_file(b"link", b"", None);
+            redirect.redirection = Some(super::super::FileRedirection {
+                redirection_type,
+                flags: 0,
+                target_name: b"target".to_vec(),
+            });
+            let archive = archive_with_blocks(vec![Block::File(redirect)], Vec::new());
+            let archives = std::slice::from_ref(&archive);
+            if !reported {
+                let options =
+                    crate::ArchiveReadOptions::default().with_rar50_dictionary_size_limit(0);
+                if volumes {
+                    extract_volumes_to(archives, options, never_open).unwrap();
+                } else {
+                    archive.extract_to(options, never_open).unwrap();
+                }
+                continue;
+            }
+            let mut seen = Vec::new();
+            let report = |meta: &ExtractedEntryMeta, redirection: &FileRedirection| {
+                seen.push((meta.name.clone(), redirection.target_name.clone()));
+                Ok(())
+            };
+            let options = crate::ArchiveReadOptions::default();
+            if volumes {
+                extract_volumes_to_with_redirections(archives, options, never_open, report)
+                    .unwrap();
+            } else {
+                archive
+                    .extract_to_with_redirections(options, never_open, report)
+                    .unwrap();
+            }
+            assert_eq!(
+                seen,
+                vec![(b"link".to_vec(), b"target".to_vec())],
+                "volumes {volumes}"
+            );
+        }
     }
 
     #[test]
@@ -3917,47 +3925,6 @@ mod tests {
             }
             assert_eq!(seen, 1);
         }
-    }
-
-    #[test]
-    fn extract_volumes_to_skips_redirection_entries_without_opening_writer() {
-        let mut redirect = plain_file(b"link", b"", None);
-        redirect.redirection = Some(super::super::FileRedirection {
-            redirection_type: 1,
-            flags: 0,
-            target_name: b"target".to_vec(),
-        });
-        let volumes = vec![archive_with_blocks(vec![Block::File(redirect)], Vec::new())];
-        extract_volumes_to(
-            &volumes,
-            crate::ArchiveReadOptions::default().with_rar50_dictionary_size_limit(0),
-            never_open,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn extract_volumes_to_with_redirections_reports_redirection_entries() {
-        let mut redirect = plain_file(b"link", b"", None);
-        redirect.redirection = Some(super::super::FileRedirection {
-            redirection_type: 5,
-            flags: 0,
-            target_name: b"target".to_vec(),
-        });
-        let volumes = vec![archive_with_blocks(vec![Block::File(redirect)], Vec::new())];
-        let mut seen = Vec::new();
-        extract_volumes_to_with_redirections(
-            &volumes,
-            crate::ArchiveReadOptions::default(),
-            never_open,
-            |meta, redirection| {
-                seen.push((meta.name.clone(), redirection.target_name.clone()));
-                Ok(())
-            },
-        )
-        .unwrap();
-
-        assert_eq!(seen, vec![(b"link".to_vec(), b"target".to_vec())]);
     }
 
     #[test]

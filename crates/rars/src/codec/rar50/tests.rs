@@ -2290,42 +2290,22 @@ fn detects_rar50_align_mode_when_align_lengths_are_not_uniform_four() {
 }
 
 #[test]
-fn decodes_synthetic_literal_only_block() {
-    let (payload, payload_bits) = literal_only_payload(b"ABBA");
-    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
+fn literal_only_members_round_trip_in_both_table_shapes() {
+    let cases: [(&[u8], u8); 3] = [
+        (
+            b"literal-only RAR5 codec stream\nwith repeated words words words",
+            0,
+        ),
+        (b"small RAR7-compatible literal block", 1),
+        (b"", 0),
+    ];
+    for (data, algorithm_version) in cases {
+        let input = encode_literal_only(data, algorithm_version).unwrap();
 
-    let output = decode_literal_only(&input, 0, 4).unwrap();
+        let output = decode_literal_only(&input, algorithm_version, data.len()).unwrap();
 
-    assert_eq!(output, b"ABBA");
-}
-
-#[test]
-fn encodes_literal_only_member_that_decoder_reads() {
-    let data = b"literal-only RAR5 codec stream\nwith repeated words words words";
-    let input = encode_literal_only(data, 0).unwrap();
-
-    let output = decode_literal_only(&input, 0, data.len()).unwrap();
-
-    assert_eq!(output, data);
-}
-
-#[test]
-fn encodes_literal_only_rar70_table_shape_that_decoder_reads() {
-    let data = b"small RAR7-compatible literal block";
-    let input = encode_literal_only(data, 1).unwrap();
-
-    let output = decode_literal_only(&input, 1, data.len()).unwrap();
-
-    assert_eq!(output, data);
-}
-
-#[test]
-fn encodes_empty_literal_only_member() {
-    let input = encode_literal_only(b"", 0).unwrap();
-
-    let output = decode_literal_only(&input, 0, 0).unwrap();
-
-    assert!(output.is_empty());
+        assert_eq!(output, data, "version {algorithm_version}");
+    }
 }
 
 #[test]
@@ -2691,17 +2671,32 @@ fn encode_lz_member_with_filter(data: &[u8], kind: crate::FilterKind) -> Result<
 }
 
 #[test]
-fn encodes_lz_member_with_delta_filter_record() {
-    let data: Vec<u8> = (0..96).map(|index| (index * 7 + index / 3) as u8).collect();
-    let input =
-        encode_lz_member_with_filter(&data, crate::FilterKind::Delta { channels: 3 }).unwrap();
-    let block = parse_compressed_block(&input).unwrap();
-    let (lengths, _) = read_table_lengths(&input[block.payload], 0).unwrap();
+fn encodes_lz_member_with_each_filter_record() {
+    let delta: Vec<u8> = (0..96).map(|index| (index * 7 + index / 3) as u8).collect();
+    let mut e8 = b"\xe8\0\0\0\0plain text after call".to_vec();
+    e8.extend_from_slice(&[0xe8, 3, 0, 0, 0, b'X']);
+    let cases = [
+        (delta, crate::FilterKind::Delta { channels: 3 }),
+        (e8, crate::FilterKind::E8),
+        (
+            b"\xe9\0\0\0\0jump target through e9".to_vec(),
+            crate::FilterKind::E8E9,
+        ),
+        (
+            vec![0x04, 0x00, 0x00, 0xeb, b'A', b'R', b'M', b'!'],
+            crate::FilterKind::Arm,
+        ),
+    ];
+    for (data, kind) in cases {
+        let input = encode_lz_member_with_filter(&data, kind).unwrap();
+        let block = parse_compressed_block(&input).unwrap();
+        let (lengths, _) = read_table_lengths(&input[block.payload], 0).unwrap();
 
-    let output = decode_lz(&input, 0, data.len()).unwrap();
+        let output = decode_lz(&input, 0, data.len()).unwrap();
 
-    assert_eq!(output, data);
-    assert_ne!(lengths.main[256], 0);
+        assert_eq!(output, data, "{kind:?}");
+        assert_ne!(lengths.main[256], 0, "{kind:?}");
+    }
 }
 
 #[test]
@@ -2844,20 +2839,6 @@ fn filter_transform_rejects_offset_beyond_record_width() {
         Err(Error::InvalidData("RAR 5 filter offset is too large"))
     );
     assert_eq!(data, [0xe8, 0, 0, 0, 0]);
-}
-
-#[test]
-fn encodes_lz_member_with_e8_filter_record() {
-    let mut data = b"\xe8\0\0\0\0plain text after call".to_vec();
-    data.extend_from_slice(&[0xe8, 3, 0, 0, 0, b'X']);
-    let input = encode_lz_member_with_filter(&data, crate::FilterKind::E8).unwrap();
-    let block = parse_compressed_block(&input).unwrap();
-    let (lengths, _) = read_table_lengths(&input[block.payload], 0).unwrap();
-
-    let output = decode_lz(&input, 0, data.len()).unwrap();
-
-    assert_eq!(output, data);
-    assert_ne!(lengths.main[256], 0);
 }
 
 #[test]
@@ -3317,19 +3298,6 @@ fn streaming_filter_records_reconstruct_buffered_output() {
 }
 
 #[test]
-fn encodes_lz_member_with_e8e9_filter_record() {
-    let data = b"\xe9\0\0\0\0jump target through e9".to_vec();
-    let input = encode_lz_member_with_filter(&data, crate::FilterKind::E8E9).unwrap();
-    let block = parse_compressed_block(&input).unwrap();
-    let (lengths, _) = read_table_lengths(&input[block.payload], 0).unwrap();
-
-    let output = decode_lz(&input, 0, data.len()).unwrap();
-
-    assert_eq!(output, data);
-    assert_ne!(lengths.main[256], 0);
-}
-
-#[test]
 fn encodes_lz_member_with_ranged_e8e9_filter_record() {
     let mut data = b"\xe8\0\0\0\0plain prefix outside filter range".to_vec();
     let range_start = data.len();
@@ -3394,19 +3362,6 @@ fn encodes_lz_member_with_multiple_filter_records() {
     assert_eq!(output, data);
     assert_eq!(first.start, first_start);
     assert_eq!(second.start, second_start);
-}
-
-#[test]
-fn encodes_lz_member_with_arm_filter_record() {
-    let data = [0x04, 0x00, 0x00, 0xeb, b'A', b'R', b'M', b'!'];
-    let input = encode_lz_member_with_filter(&data, crate::FilterKind::Arm).unwrap();
-    let block = parse_compressed_block(&input).unwrap();
-    let (lengths, _) = read_table_lengths(&input[block.payload], 0).unwrap();
-
-    let output = decode_lz(&input, 0, data.len()).unwrap();
-
-    assert_eq!(output, data);
-    assert_ne!(lengths.main[256], 0);
 }
 
 #[test]
@@ -4221,33 +4176,18 @@ fn decoders_stop_at_declared_size_before_a_nonfinal_block() {
 }
 
 #[test]
-fn decodes_synthetic_new_match_block() {
-    let (payload, payload_bits) = new_match_payload();
-    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
+fn decodes_synthetic_match_blocks() {
+    for (name, (payload, payload_bits), expected) in [
+        ("new match", new_match_payload(), &b"ABAB"[..]),
+        ("last length", repeat_payload(257), &b"ABABAB"[..]),
+        ("repeat distance", repeat_payload(258), &b"ABABAB"[..]),
+    ] {
+        let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
 
-    let output = decode_lz(&input, 0, 4).unwrap();
+        let output = decode_lz(&input, 0, expected.len()).unwrap();
 
-    assert_eq!(output, b"ABAB");
-}
-
-#[test]
-fn decodes_synthetic_last_length_match_block() {
-    let (payload, payload_bits) = repeat_payload(257);
-    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
-
-    let output = decode_lz(&input, 0, 6).unwrap();
-
-    assert_eq!(output, b"ABABAB");
-}
-
-#[test]
-fn decodes_synthetic_repeat_distance_match_block() {
-    let (payload, payload_bits) = repeat_payload(258);
-    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
-
-    let output = decode_lz(&input, 0, 6).unwrap();
-
-    assert_eq!(output, b"ABABAB");
+        assert_eq!(output, expected, "{name}");
+    }
 }
 
 #[test]

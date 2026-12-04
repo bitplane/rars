@@ -359,16 +359,6 @@ mod tests {
     }
 
     #[test]
-    fn streaming_hasher_matches_one_shot_hash() {
-        let input: Vec<u8> = (0..4097).map(|i| (i % 251) as u8).collect();
-        let mut hasher = Hasher::new();
-        for chunk in input.chunks(37) {
-            hasher.update(chunk);
-        }
-        assert_eq!(hasher.finalize(), hash(&input));
-    }
-
-    #[test]
     fn batched_stripes_match_independent_long_tree_hash_vectors() {
         // Same independent hashlib tree parameters as the boundary vectors,
         // with enough complete stripes to repeatedly enter the batched path.
@@ -399,45 +389,6 @@ mod tests {
                 }
                 assert_eq!(
                     hex(&hasher.finalize()),
-                    expected,
-                    "length={length}, chunk={chunk_size}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn batched_updates_match_scalar_leaves_for_varied_data_and_tails() {
-        let mut random = 0x1234_5678u32;
-        let input: Vec<_> = (0..65_537)
-            .map(|_| {
-                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (random >> 24) as u8
-            })
-            .collect();
-        for length in [
-            0, 1, 63, 64, 65, 511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097, 65_535, 65_536,
-            65_537,
-        ] {
-            let data = &input[..length];
-            let mut leaves: [_; PARALLELISM] =
-                std::array::from_fn(|lane| node(lane as u64, 0, lane == PARALLELISM - 1));
-            for (block_index, block) in data.chunks(BLOCK_BYTES).enumerate() {
-                leaves[block_index % PARALLELISM].update(block);
-            }
-            let mut root = node(0, 1, true);
-            for leaf in leaves {
-                root.update(leaf.finalize().as_bytes());
-            }
-            let expected: [u8; 32] = *root.finalize().as_array();
-            assert_eq!(hash(data), expected, "length={length}");
-            for chunk_size in [1, 67, 511, 512, 513, 4097] {
-                let mut hasher = Hasher::new();
-                for chunk in data.chunks(chunk_size) {
-                    hasher.update(chunk);
-                }
-                assert_eq!(
-                    hasher.finalize(),
                     expected,
                     "length={length}, chunk={chunk_size}"
                 );

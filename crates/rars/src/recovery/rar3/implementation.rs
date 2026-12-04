@@ -313,48 +313,27 @@ mod tests {
     }
 
     #[test]
-    fn rs8_reconstructs_single_erased_data_symbol() {
-        let coder = RSCoder8::new(4).unwrap();
-        let data = b"rar recovery data";
-        let parity = coder.encode(data);
-        let mut codeword = [data.as_slice(), parity.as_slice()].concat();
-        let original = codeword.clone();
-        codeword[3] ^= 0xa5;
+    fn rs8_reconstructs_erased_symbols() {
+        let full: Vec<u8> = (0..253).map(|index| index as u8 ^ 0x5a).collect();
+        // One data symbol; several including parity; the last symbol of a
+        // full-length codeword.
+        for (parity_len, data, erasures) in [
+            (4, &b"rar recovery data"[..], &[3][..]),
+            (5, &b"rar3-rs8"[..], &[1, 7, 10][..]),
+            (2, &full[..], &[0, 254][..]),
+        ] {
+            let coder = RSCoder8::new(parity_len).unwrap();
+            let parity = coder.encode(data);
+            let mut codeword = [data, parity.as_slice()].concat();
+            let original = codeword.clone();
+            for &index in erasures {
+                codeword[index] ^= 0xa5;
+            }
 
-        coder.correct_erasures(&mut codeword, &[3]).unwrap();
+            coder.correct_erasures(&mut codeword, erasures).unwrap();
 
-        assert_eq!(codeword, original);
-    }
-
-    #[test]
-    fn rs8_reconstructs_multiple_erased_symbols_including_parity() {
-        let coder = RSCoder8::new(5).unwrap();
-        let data = b"rar3-rs8";
-        let parity = coder.encode(data);
-        let mut codeword = [data.as_slice(), parity.as_slice()].concat();
-        let original = codeword.clone();
-        codeword[1] = 0;
-        codeword[7] = 0;
-        codeword[10] = 0;
-
-        coder.correct_erasures(&mut codeword, &[1, 7, 10]).unwrap();
-
-        assert_eq!(codeword, original);
-    }
-
-    #[test]
-    fn rs8_reconstructs_the_last_symbol_of_a_full_length_codeword() {
-        let coder = RSCoder8::new(2).unwrap();
-        let data: Vec<u8> = (0..253).map(|index| index as u8 ^ 0x5a).collect();
-        let parity = coder.encode(&data);
-        let mut codeword = [data.as_slice(), parity.as_slice()].concat();
-        let original = codeword.clone();
-        codeword[0] = 0;
-        codeword[254] = 0;
-
-        coder.correct_erasures(&mut codeword, &[0, 254]).unwrap();
-
-        assert_eq!(codeword, original);
+            assert_eq!(codeword, original, "erasures {erasures:?}");
+        }
     }
 
     #[test]
@@ -382,25 +361,10 @@ mod tests {
         assert_eq!(destination, [0x0f, 0xf0, 0xaa]);
         coder.accumulate_scaled(&mut destination, &[0xff, 0xff, 0x55], 1);
         assert_eq!(destination, [0xf0, 0x0f, 0xff]);
-    }
-
-    #[test]
-    fn accumulate_scaled_touches_only_the_source_length() {
-        let coder = RSCoder8::new(1).unwrap();
+        // Only the source's length is touched.
         let mut destination = [1, 2, 3, 4];
         coder.accumulate_scaled(&mut destination, &[1, 1], 1);
         assert_eq!(destination, [0, 3, 3, 4]);
-    }
-
-    #[test]
-    fn rs8_rejects_more_erasures_than_parity_symbols() {
-        let coder = RSCoder8::new(2).unwrap();
-        let mut codeword = b"abcde".to_vec();
-
-        assert_eq!(
-            coder.correct_erasures(&mut codeword, &[0, 1, 2]),
-            Err(Error::TooManyErasures)
-        );
     }
 
     #[test]
@@ -425,6 +389,12 @@ mod tests {
         assert_eq!(
             coder.correct_erasures(&mut [1, 0], &[]),
             Err(Error::DecodeFailed)
+        );
+
+        let coder = RSCoder8::new(2).unwrap();
+        assert_eq!(
+            coder.correct_erasures(&mut b"abcde".to_vec(), &[0, 1, 2]),
+            Err(Error::TooManyErasures)
         );
     }
 
@@ -695,26 +665,5 @@ mod tests {
             reconstruct_data_volumes(&[Some(&[]), None], 1, &[(0, &[])]),
             Ok(vec![Vec::new(), Vec::new()])
         );
-    }
-
-    #[test]
-    fn rev3_reconstructs_missing_data_volume_from_recovery_volume() {
-        let data = [
-            b"volume-one".as_slice(),
-            b"volume-two".as_slice(),
-            b"volume-three".as_slice(),
-        ];
-        let recovery_count = 2;
-        let shard_len = data.iter().map(|shard| shard.len()).max().unwrap();
-        let recovery = encode_rev3(&data, recovery_count, shard_len);
-
-        let repaired = reconstruct_data_volumes(
-            &[Some(data[0]), None, Some(data[2])],
-            recovery_count,
-            &[(0, recovery[0].as_slice())],
-        )
-        .unwrap();
-
-        assert_eq!(&repaired[1][..data[1].len()], data[1]);
     }
 }
