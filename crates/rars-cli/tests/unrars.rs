@@ -3622,3 +3622,152 @@ fn marked_rar5_names_are_written_as_bytes_for_any_host() {
         fs::remove_dir_all(dir.join("flat")).unwrap();
     }
 }
+
+/// `e`, `-ep` and `p` make nothing of a directory, so with only directories
+/// to work on unrar has no files to extract, and makes no destination. `x`
+/// and `t` are all OK.
+#[test]
+fn directories_alone_leave_e_no_files_to_extract() {
+    let dir = scratch::case("unrars-directories-alone");
+    for version in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let mut builder = Builder::new(version).store(true);
+        builder.add_directory(b"d".to_vec(), None, None).unwrap();
+        builder.add_directory(b"d/e".to_vec(), None, None).unwrap();
+        builder
+            .add_bytes(b"g/a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+        let archive = format!("{version:?}.rar");
+        builder.write_to_path(&dir.join(&archive), None).unwrap();
+        let no_files = format!("\nExtracting from {archive}\n\nNo files to extract\n");
+        for args in [
+            &["e", "-idc", &archive, "d", "out/"][..],
+            &["x", "-ep", "-idc", &archive, "d", "out/"],
+            &["e", "-idc", "-x*.txt", &archive, "out/"],
+        ] {
+            let output = unrars(&dir, args);
+            assert_eq!(output.status.code(), Some(10), "{version:?} {args:?}");
+            assert_eq!(stdout(&output), no_files, "{version:?} {args:?}");
+            assert_eq!(stderr(&output), "", "{version:?} {args:?}");
+            assert!(!dir.join("out").exists(), "{version:?} {args:?}");
+        }
+        for args in [
+            &["e", "-idq", &archive, "d"][..],
+            &["e", "-inul", &archive, "d"],
+            &["p", &archive, "d"],
+            &["p", "-inul", &archive, "d"],
+        ] {
+            let output = unrars(&dir, args);
+            assert_eq!(output.status.code(), Some(10), "{version:?} {args:?}");
+            assert_eq!(output.stdout, b"", "{version:?} {args:?}");
+            assert_eq!(stderr(&output), "", "{version:?} {args:?}");
+        }
+        for args in [
+            &["x", "-idc", &archive, "d", "out/"][..],
+            &["t", "-idc", &archive, "d"],
+        ] {
+            let output = unrars(&dir, args);
+            assert_eq!(output.status.code(), Some(0), "{version:?} {args:?}");
+            assert!(
+                stdout(&output).ends_with("\nAll OK\n"),
+                "{version:?} {args:?}"
+            );
+        }
+        assert!(dir.join("out/d/e").is_dir(), "{version:?}");
+        fs::remove_dir_all(dir.join("out")).unwrap();
+    }
+}
+
+/// RAR 5 keeps a backslash as part of a name. unrar shows it, and matches
+/// masks against it, as `_` for a Windows host and as itself for any other,
+/// where a mask with no wildcards still takes it to end a directory.
+#[test]
+fn rar5_backslashes_show_and_match_as_unrar_does() {
+    let dir = scratch::case("unrars-rar5-backslashes");
+    for (mode, archive, backslash) in [(None, "windows.rar", "_"), (Some(0o644), "unix.rar", "\\")]
+    {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        builder
+            .add_bytes(br"x\y.txt".to_vec(), b"one\n".to_vec(), None, mode)
+            .unwrap();
+        builder
+            .add_directory(br"d\e".to_vec(), None, mode.map(|_| 0o755))
+            .unwrap();
+        builder
+            .add_bytes(br"d\e/f.txt".to_vec(), b"two\n".to_vec(), None, mode)
+            .unwrap();
+        builder.write_to_path(&dir.join(archive), None).unwrap();
+        let name = |name: &str| name.replace('\\', backslash);
+
+        let listed = unrars(&dir, &["lb", archive]);
+        assert_eq!(stdout(&listed), name("x\\y.txt\nd\\e\nd\\e/f.txt\n"));
+        for command in ["l", "v"] {
+            let text = stdout(&unrars(&dir, &[command, archive]));
+            for member in [r"x\y.txt", r"d\e", r"d\e/f.txt"] {
+                assert!(
+                    text.contains(&format!("  {}\n", name(member))),
+                    "{command} {archive}: {text}"
+                );
+            }
+        }
+        let text = stdout(&unrars(&dir, &["lt", archive]));
+        assert!(
+            text.contains(&format!("        Name: {}\n", name(r"d\e/f.txt"))),
+            "{archive}: {text}"
+        );
+
+        let tested = unrars(&dir, &["t", "-idc", archive]);
+        assert_eq!(tested.status.code(), Some(0), "{}", stderr(&tested));
+        let text = stdout(&tested);
+        assert!(
+            text.contains(&format!("\nTesting     {:<57} OK\n", name(r"d\e"))),
+            "{archive}: {text}"
+        );
+        for member in [r"x\y.txt", r"d\e/f.txt"] {
+            let start = format!("\nTesting     {} ", name(member));
+            assert!(text.contains(&start), "{archive}: {text}");
+        }
+
+        // What each mask selects from the Unix and Windows host archives.
+        // On Windows, a backslash in a mask is a separator.
+        for (mask, unix, windows) in [
+            ("x", "x\\y.txt\n", ""),
+            ("x*", "x\\y.txt\n", "x_y.txt\n"),
+            ("y*", "", ""),
+            ("x_y.txt", "", "x_y.txt\n"),
+            ("d/e", "", ""),
+            ("d", "d\\e\nd\\e/f.txt\n", ""),
+            (r"x\*", "x\\y.txt\n", ""),
+            (r"d\e", "d\\e\nd\\e/f.txt\n", ""),
+        ] {
+            if cfg!(windows) && mask.contains('\\') {
+                continue;
+            }
+            let selected = if backslash == "_" { windows } else { unix };
+            let output = unrars(&dir, &["lb", archive, mask]);
+            assert_eq!(stdout(&output), selected, "{archive} {mask}");
+        }
+        let output = unrars(&dir, &["t", "-idc", archive, "d"]);
+        let code = if backslash == "_" { 10 } else { 0 };
+        assert_eq!(output.status.code(), Some(code), "{archive}");
+    }
+
+    // A link's target shows as stored, whatever the host.
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    builder
+        .add_unix_symlink(br"ln\k".to_vec(), br"t\u.txt".to_vec(), false, None, None)
+        .unwrap();
+    builder.write_to_path(&dir.join("link.rar"), None).unwrap();
+    let text = stdout(&unrars(&dir, &["lt", "link.rar"]));
+    assert!(
+        text.contains(
+            "        Name: ln\\k\n        Type: Unix symbolic link\n      Target: t\\u.txt\n"
+        ),
+        "{text}"
+    );
+}

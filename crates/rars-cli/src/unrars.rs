@@ -225,7 +225,8 @@ impl Invocation {
     /// Whether the masks, `-n` and `-x` select a member. As with unrar, `-ap`
     /// leaves out only the directory it names; members outside it are
     /// extracted where they are.
-    fn selects(&self, name: &[u8]) -> bool {
+    fn selects(&self, name: &[u8], backslash: Backslash) -> bool {
+        let name = &unrar_name(name, backslash);
         selected(&self.masks, name)
             && (self.include.is_empty() || selected(&self.include, name))
             && !(!self.exclude.is_empty() && selected(&self.exclude, name))
@@ -840,11 +841,12 @@ fn run_archive(
         announce(out, invocation.command, path);
     }
     if may_ask && !listing && password.is_none() {
-        let locked = archive
-            .members()
-            .find(|member| member.meta.is_encrypted && invocation.selects(&member.meta.name));
+        let locked = archive.members().find(|member| {
+            member.meta.is_encrypted
+                && invocation.selects(&member.meta.name, Backslash::of_meta(&member.meta))
+        });
         if let Some(member) = locked {
-            let name = display_name(&member.meta.name);
+            let name = display_name(&member.meta.name, Backslash::of_meta(&member.meta));
             *password = prompt_password(Some(&name));
             // unrar asks again while the password fails the member's check.
             let file = archive
@@ -1364,7 +1366,7 @@ fn list(
     // unrar lists the older copies `rar -ver` kept, `-ver` or not.
     let members: Vec<_> = archive
         .member_refs()
-        .filter(|member| invocation.selects(member.name_bytes()))
+        .filter(|member| invocation.selects(member.name_bytes(), Backslash::of_ref(*member)))
         .collect();
     let mut totals = Totals::default();
     for member in &members {
@@ -1379,7 +1381,8 @@ fn list(
     totals.rows = members.len();
     if style == ListStyle::Bare {
         for member in &members {
-            out.print(format_args!("{}\n", display_name(member.name_bytes())));
+            let name = display_name(member.name_bytes(), Backslash::of_ref(*member));
+            out.print(format_args!("{name}\n"));
         }
         return totals;
     }
@@ -1395,8 +1398,8 @@ fn list(
     out.print(format_args!("{heading}\n"));
     match style {
         ListStyle::Technical { all } => {
-            list_technical(out, archive, &members, all, &|name| {
-                invocation.selects(name)
+            list_technical(out, archive, &members, all, &|member| {
+                invocation.selects(member.name_bytes(), Backslash::of_ref(member))
             });
             return totals;
         }
@@ -1423,7 +1426,7 @@ fn list(
             ),
             None => ("????-??-??".to_string(), "??:??".to_string()),
         };
-        let name = display_name(&meta.name);
+        let name = display_name(&meta.name, Backslash::of_meta(&meta));
         let attributes = attributes(&meta);
         if style == ListStyle::Verbose {
             let checksum = match (meta.is_directory, member_crc(*member), member) {
@@ -1524,7 +1527,7 @@ fn list_technical(
     archive: &Archive,
     members: &[rars::ArchiveMemberRef<'_>],
     all: bool,
-    selects: &dyn Fn(&[u8]) -> bool,
+    selects: &dyn Fn(rars::ArchiveMemberRef<'_>) -> bool,
 ) {
     // As unrar does, `lta` lists services where they are among the files,
     // then the archive's end.
@@ -1533,7 +1536,9 @@ fn list_technical(
             let mut ended = false;
             for block in &archive.blocks {
                 match block {
-                    rars::rar50::Block::File(file) if selects(&file.name) => {
+                    rars::rar50::Block::File(file)
+                        if selects(rars::ArchiveMemberRef::Rar50Plus(file)) =>
+                    {
                         technical_entry(out, rars::ArchiveMemberRef::Rar50Plus(file), false);
                     }
                     rars::rar50::Block::Service(service) => {
@@ -1549,7 +1554,9 @@ fn list_technical(
             let mut ended = false;
             for block in &archive.blocks {
                 match block {
-                    rars::rar15_40::Block::File(file) if selects(&file.name) => {
+                    rars::rar15_40::Block::File(file)
+                        if selects(rars::ArchiveMemberRef::Rar15To40(file)) =>
+                    {
                         technical_entry(out, rars::ArchiveMemberRef::Rar15To40(file), false);
                     }
                     rars::rar15_40::Block::NewSub(service) => {
@@ -1582,7 +1589,7 @@ fn technical_entry(out: Out, member: rars::ArchiveMemberRef<'_>, service: bool) 
     let field = |label: &str, value: &dyn std::fmt::Display| {
         out.print(format_args!("{label:>12}: {value}\n"));
     };
-    field("Name", &display_name(&meta.name));
+    field("Name", &display_name(&meta.name, Backslash::of_meta(&meta)));
     let link = match member {
         rars::ArchiveMemberRef::Rar50Plus(file) => file.redirection.as_ref(),
         _ => None,
@@ -1604,7 +1611,8 @@ fn technical_entry(out: Out, member: rars::ArchiveMemberRef<'_>, service: bool) 
     };
     field("Type", &kind);
     if let Some(link) = link {
-        field("Target", &display_name(&link.target_name));
+        // unrar shows a target as stored, whatever the host.
+        field("Target", &display_name(&link.target_name, Backslash::Kept));
     }
     if !meta.is_directory {
         field("Size", &meta.unpacked_size);
@@ -1789,8 +1797,73 @@ impl Notes {
     }
 }
 
-fn display_name(name: &[u8]) -> String {
-    display_text(unrar_text(name, true)).replace('\\', "/")
+/// What unrar makes of a backslash in a member's name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backslash {
+    /// RAR 1.3-4, where it separates directories: `/`.
+    Separator,
+    /// RAR 5 from a Windows host: `_`.
+    Underscore,
+    /// RAR 5 from any other host: an ordinary character.
+    Kept,
+}
+
+impl Backslash {
+    fn of(family: rars::ArchiveFamily, windows_host: bool) -> Self {
+        match (family, windows_host) {
+            (rars::ArchiveFamily::Rar50Plus, true) => Self::Underscore,
+            (rars::ArchiveFamily::Rar50Plus, false) => Self::Kept,
+            _ => Self::Separator,
+        }
+    }
+
+    fn of_meta(meta: &rars::ArchiveMemberMeta) -> Self {
+        Self::of(meta.family, meta.host_os == Some(0))
+    }
+
+    fn of_ref(member: rars::ArchiveMemberRef<'_>) -> Self {
+        match member {
+            rars::ArchiveMemberRef::Rar50Plus(file) => {
+                Self::of(rars::ArchiveFamily::Rar50Plus, file.host_os == 0)
+            }
+            _ => Self::Separator,
+        }
+    }
+
+    /// For a member as extraction or testing reaches it, where a RAR 5
+    /// Windows host shows as DOS attributes.
+    fn of_extracted(family: rars::ArchiveFamily, meta: &rars::ExtractedEntryMeta) -> Self {
+        Self::of(family, meta.attr_source == rars::AttrSource::Dos)
+    }
+
+    /// For a member known only by name, as an error names one.
+    fn of_name(archive: &Archive, name: &[u8]) -> Self {
+        archive
+            .member_refs()
+            .find(|member| member.name_bytes() == name)
+            .map_or(Self::of(archive.family(), false), Self::of_ref)
+    }
+}
+
+/// A member's name as unrar shows it and matches masks against it.
+fn unrar_name(name: &[u8], backslash: Backslash) -> std::borrow::Cow<'_, [u8]> {
+    let replacement = match backslash {
+        Backslash::Separator => b'/',
+        Backslash::Underscore => b'_',
+        Backslash::Kept => return std::borrow::Cow::Borrowed(name),
+    };
+    if !name.contains(&b'\\') {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    std::borrow::Cow::Owned(
+        name.iter()
+            .map(|&byte| if byte == b'\\' { replacement } else { byte })
+            .collect(),
+    )
+}
+
+fn display_name(name: &[u8], backslash: Backslash) -> String {
+    display_text(unrar_text(&unrar_name(name, backslash), true))
 }
 
 /// Bytes as unrar shows text that may not be UTF-8: each byte that isn't
@@ -1938,16 +2011,18 @@ fn dos_attributes(file_attr: u64) -> String {
 /// `rar -ver` kept older copies of, only the latest unless `-ver` asks for all.
 struct Wanted<'i> {
     invocation: &'i Invocation,
+    family: rars::ArchiveFamily,
     /// Names of the older copies in the volumes read so far.
     older: Mutex<HashSet<Vec<u8>>>,
-    /// Members chosen so far.
+    /// Members chosen so far that the command makes something of.
     matched: AtomicUsize,
 }
 
 impl<'i> Wanted<'i> {
-    fn new(invocation: &'i Invocation) -> Self {
+    fn new(invocation: &'i Invocation, family: rars::ArchiveFamily) -> Self {
         Self {
             invocation,
+            family,
             older: Mutex::default(),
             matched: AtomicUsize::new(0),
         }
@@ -1965,15 +2040,22 @@ impl<'i> Wanted<'i> {
         }
     }
 
-    fn wants(&self, name: &[u8]) -> bool {
+    fn wants(&self, name: &[u8], backslash: Backslash) -> bool {
         (self.invocation.versions || !lock(&self.older).contains(name))
-            && self.invocation.selects(name)
+            && self.invocation.selects(name, backslash)
     }
 
     /// Whether the run wants a member it has reached, counting it if so.
-    fn choose(&self, name: &[u8]) -> bool {
-        let wanted = self.wants(name);
-        if wanted {
+    /// `e`, `-ep` and `p` make nothing of a directory, so it doesn't count:
+    /// with only directories chosen, unrar has no files to extract.
+    fn choose(&self, meta: &rars::ExtractedEntryMeta) -> bool {
+        let wanted = self.wants(&meta.name, Backslash::of_extracted(self.family, meta));
+        let nothing_made = meta.is_directory
+            && matches!(
+                self.invocation.command,
+                Command::Extract { flat: true } | Command::Print
+            );
+        if wanted && !nothing_made {
             self.matched.fetch_add(1, Ordering::Relaxed);
         }
         wanted
@@ -1988,14 +2070,12 @@ impl<'i> Wanted<'i> {
 ///   name, in any directory;
 /// - a mask with wildcards and a path is matched against the whole path, and
 ///   its `*` reaches into subdirectories.
+///
+/// `name` is as [`unrar_name`] gives it.
 fn selected(masks: &[Vec<u8>], name: &[u8]) -> bool {
     if masks.is_empty() {
         return true;
     }
-    let name: Vec<u8> = name
-        .iter()
-        .map(|&byte| if byte == b'\\' { b'/' } else { byte })
-        .collect();
     masks.iter().any(|mask| {
         // Only Windows reads a backslash in a mask as a separator.
         let mut mask: Vec<u8> = mask
@@ -2011,15 +2091,17 @@ fn selected(masks: &[Vec<u8>], name: &[u8]) -> bool {
         while mask.len() > 1 && mask.ends_with(b"/") {
             mask.pop();
         }
-        mask_selects(&mask, &name)
+        mask_selects(&mask, name)
     })
 }
 
 fn mask_selects(mask: &[u8], name: &[u8]) -> bool {
     if !has_wildcard(mask) {
+        // A RAR 5 backslash ends the mask as a separator would, though it
+        // matches only itself.
         return name.len() >= mask.len()
             && same_bytes(&name[..mask.len()], mask)
-            && (name.len() == mask.len() || name[mask.len()] == b'/');
+            && (name.len() == mask.len() || matches!(name[mask.len()], b'/' | b'\\'));
     }
     let subject = if mask.contains(&b'/') {
         name
@@ -2087,7 +2169,7 @@ fn run_members(
     let announce = move |volume: &Path| announce(out, command, volume);
     // The first volume's line is already out.
     read.insert(path.to_path_buf());
-    let wanted = Wanted::new(invocation);
+    let wanted = Wanted::new(invocation, archive.family());
     wanted.note_versions(archive);
     let later_wanted = &wanted;
     let header_errors = AtomicUsize::new(report_header_damage(out, archive));
@@ -2218,7 +2300,7 @@ fn run_members(
             tally.errors += 1;
             tally.fail(report_failure(out, archive, path, &error));
             if let Some((member, encrypted)) = cut {
-                let member = display_name(&member);
+                let member = display_name(&member, Backslash::of_name(archive, &member));
                 out.error(
                     &if encrypted && archive.family() != rars::ArchiveFamily::Rar50Plus {
                         encrypted_checksum_line(&member)
@@ -2324,7 +2406,10 @@ impl<'r> Failures<'r> {
         if self.callback_failed.load(Ordering::Relaxed) || error.kind() == ErrorKind::Io {
             return Failure::Abort;
         }
-        if !self.wanted.wants(&member.meta.name) {
+        if !self
+            .wanted
+            .wants(&member.meta.name, Backslash::of_meta(&member.meta))
+        {
             return Failure::Unwanted;
         }
         // It may have failed before its output opened.
@@ -2332,7 +2417,7 @@ impl<'r> Failures<'r> {
         let (line, code) = member_error_line(
             self.archive,
             self.path,
-            &display_name(&member.meta.name),
+            &display_name(&member.meta.name, Backslash::of_meta(&member.meta)),
             member.meta.is_encrypted,
             error,
         );
@@ -2466,7 +2551,7 @@ where
             check_stdout().map_err(|error| state.refuse(error))?;
             // The library has moved past the member before.
             progress.settle();
-            if !failures.wanted.choose(&meta.name) {
+            if !failures.wanted.choose(meta) {
                 progress.pass(&meta.name);
                 return Ok(state.pass_over());
             }
@@ -2482,7 +2567,7 @@ where
         },
         |meta, link| {
             progress.settle();
-            if !failures.wanted.choose(&meta.name) {
+            if !failures.wanted.choose(meta) {
                 progress.pass(&meta.name);
                 return Ok(());
             }
@@ -2678,20 +2763,15 @@ where
     // ends, with no error for it.
     let visit = |meta: &rars::ExtractedEntryMeta, link: bool| -> bool {
         progress.settle();
-        let chosen = failures.wanted.choose(&meta.name);
+        let chosen = failures.wanted.choose(meta);
+        let shown = || display_name(&meta.name, Backslash::of_extracted(archive.family(), meta));
         if !chosen || command != Command::Test {
             progress.pass(&meta.name);
         } else if meta.is_directory {
-            progress.whole("Testing", &meta.name, &display_name(&meta.name));
+            progress.whole("Testing", &meta.name, &shown());
         } else {
             let how = if link { Opened::Link } else { Opened::File };
-            progress.start(
-                "Testing",
-                &meta.name,
-                &meta.name,
-                display_name(&meta.name),
-                how,
-            );
+            progress.start("Testing", &meta.name, &meta.name, shown(), how);
         }
         chosen
     };
@@ -2761,7 +2841,7 @@ fn report_truncation(
         rars::TruncatedBlock::Service(name) if !name.is_empty() => {
             out.error(&format!(
                 "Truncated at the service block: {}",
-                display_name(name)
+                display_name(name, Backslash::of(family, false))
             ));
         }
         _ => {}
@@ -2771,7 +2851,8 @@ fn report_truncation(
 
 /// Reports a failure that ended the run, returning its exit code.
 fn report_failure(out: Out, archive: &Archive, path: &Path, error: &rars::Error) -> i32 {
-    let member = rars::output_staging::failed_entry_name(error).map(display_name);
+    let member = rars::output_staging::failed_entry_name(error)
+        .map(|name| display_name(name, Backslash::of_name(archive, name)));
     if let Some(index) = missing_volume(error) {
         let name = archive
             .volume_path(path, index)
@@ -2872,7 +2953,7 @@ fn report_header_damage(out: Out, archive: &Archive) -> usize {
         }
         out.error(&format!(
             "{} - the file header is corrupt",
-            display_name(name)
+            display_name(name, Backslash::of_name(archive, name))
         ));
         // unrar counts a damaged file header as two errors.
         errors += 2;
@@ -3430,7 +3511,8 @@ mod tests {
         };
         assert!(selected(&masks(&[]), b"any/thing"));
         assert!(selected(&masks(&["*.txt"]), b"sub/a.txt"));
-        assert!(selected(&masks(&["sub/a.txt"]), br"sub\a.txt"));
+        let rar4_name = unrar_name(br"sub\a.txt", Backslash::Separator);
+        assert!(selected(&masks(&["sub/a.txt"]), &rar4_name));
         assert!(!selected(&masks(&["other/*.txt"]), b"sub/a.txt"));
         assert!(selected(&masks(&["s?b/*"]), b"sub/b.bin"));
         assert!(!selected(&masks(&["a.txt"]), b"sub/b.txt"));
