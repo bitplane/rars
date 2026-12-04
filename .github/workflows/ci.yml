@@ -364,23 +364,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # On pull requests only the empty set and the three-feature sets run
+        # their tests; the rest build them, so they share jobs.
         include:
-          - group: read
-            features: none parallel encryption encryption,parallel
-          - group: recovery
-            features: recovery recovery,parallel recovery,encryption recovery,encryption,parallel
-          - group: write
-            features: write
+          - group: read & recovery
+            features: none parallel encryption encryption,parallel recovery recovery,parallel recovery,encryption recovery,encryption,parallel
+          - group: write & write+encryption
+            features: write write,encryption
             memory: write
-          - group: write+parallel
-            features: write,parallel
+            stack: true
+          - group: write+parallel & write+recovery
+            features: write,parallel write,recovery
             memory: write,parallel
-          - group: write+encryption
-            features: write,encryption
           - group: write+encryption+parallel
             features: write,encryption,parallel
-          - group: write+recovery
-            features: write,recovery
           - group: write+recovery+parallel
             features: write,recovery,parallel
           # write,recovery,encryption,parallel is the default set minus
@@ -424,7 +421,7 @@ jobs:
       # Windows gives the CLI a 1 MiB main thread; this test catches a stack
       # frame there that optimisation would hide, so it alone runs unoptimised.
       - name: Code a solid PPMd chain on a 1 MiB stack unoptimised
-        if: matrix.group == 'write'
+        if: matrix.stack
         run: cargo test -p rars --locked --lib --no-default-features --features write --config 'profile.dev.package.rars.opt-level=0' a_solid_ppmd_chain_codes_on_a_1_mib_stack
       - name: Check encoder memory bounds without workspace feature unification
         if: matrix.memory != ''
