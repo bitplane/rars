@@ -300,9 +300,10 @@ pub(crate) fn encode_legacy_unicode(name: &[u8]) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-/// Restore a RAR5 Unix mapped name to filename bytes. Call only for Unix-host
-/// names when writing to a Unix filesystem. Unmarked names, including malformed
-/// UTF-8 from tolerant archive readers, retain their exact bytes.
+/// Restore a RAR5 Unix mapped name to filename bytes. Call only when writing to
+/// a filesystem whose names are bytes; the mark means the same whatever the
+/// member's host. Unmarked names, including malformed UTF-8 from tolerant
+/// archive readers, retain their exact bytes.
 pub fn decode_rar50(name: &[u8]) -> Cow<'_, [u8]> {
     let Ok(text) = std::str::from_utf8(name) else {
         return Cow::Borrowed(name);

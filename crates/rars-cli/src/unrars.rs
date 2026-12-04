@@ -1820,9 +1820,9 @@ fn shown(path: &Path) -> String {
 /// the name the output leaves out, as `e` leaves out its directories, isn't
 /// shown.
 fn shown_output(member: &[u8], output: &Path) -> String {
-    // Bytes against bytes: a RAR 5 name holds those that aren't UTF-8 as
-    // U+E000 plus the byte.
-    let member = rars::filename::decode_rar50(member);
+    if let Some(shown) = shown_marked_output(member, output) {
+        return shown;
+    }
     let path = output.as_os_str().as_encoded_bytes();
     let separator = |byte: &u8| *byte == b'/' || *byte == b'\\';
     let kept = member
@@ -1838,6 +1838,51 @@ fn shown_output(member: &[u8], output: &Path) -> String {
             .utf8_chunks()
             .all(|chunk| chunk.invalid().is_empty()),
     )
+}
+
+/// [`shown_output`] for a name marked with U+FFFE, as RAR 5 stores one that
+/// isn't UTF-8. unrar shows the part of the name the output keeps as it is
+/// stored, mark and all, though the file it writes has the bytes. `None` for
+/// a name with no mark.
+fn shown_marked_output(member: &[u8], output: &Path) -> Option<String> {
+    let name = std::str::from_utf8(member).ok()?;
+    if !name.contains('\u{fffe}') {
+        return None;
+    }
+    let mut path = output.as_os_str().as_encoded_bytes();
+    let mut kept = Vec::new();
+    for ch in name.chars().rev() {
+        let mut stored = [0; 4];
+        let stored = ch.encode_utf8(&mut stored).as_bytes();
+        // Where names are bytes, the output has the byte a marked character
+        // stands for, and no mark.
+        let byte = [(u32::from(ch).wrapping_sub(0xe000)) as u8];
+        let written: &[u8] = match ch {
+            '\u{fffe}' => &[],
+            '\u{e080}'..='\u{e0ff}' => &byte,
+            _ => stored,
+        };
+        if let Some(rest) = path
+            .strip_suffix(stored)
+            .or_else(|| path.strip_suffix(written))
+        {
+            kept.push(ch);
+            path = rest;
+            continue;
+        }
+        // A separator as the platform writes it, or a backslash made `_`.
+        match (ch, path.split_last()) {
+            ('/', Some((&last @ (b'/' | b'\\'), rest)))
+            | ('\\', Some((&last @ (b'/' | b'\\' | b'_'), rest))) => {
+                kept.push(char::from(last));
+                path = rest;
+            }
+            _ => break,
+        }
+    }
+    let mut shown = unrar_text(path, true);
+    shown.extend(kept.into_iter().rev());
+    Some(shown)
 }
 
 /// `drwxr-xr-x` for attributes from a Unix host, DOS letters for a DOS or

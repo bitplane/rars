@@ -80,17 +80,16 @@ pub fn member_output_path<'a>(
 ///
 /// This is the opposite of RAR 1.5-4.x, where a backslash **is** the wire
 /// separator.
+///
+/// A name marked with U+FFFE goes back to its bytes for any host, except under
+/// Windows rules, where the marked characters are a name Windows can hold.
 fn rar50_relative_path(
     name: &[u8],
     unix_host: bool,
     directory: bool,
     rules: crate::filename::NameRules,
 ) -> crate::Result<Option<PathBuf>> {
-    let native = if unix_host && !rules.windows() {
-        crate::filename::decode_rar50(name)
-    } else {
-        Cow::Owned(crate::output_links::rar50_native_name(name, false))
-    };
+    let native = crate::output_links::rar50_name_bytes(name, unix_host, !rules.windows());
     crate::filename::output_relative_path(&native, false, directory, rules)
 }
 
