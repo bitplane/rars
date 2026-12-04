@@ -1,11 +1,9 @@
 #![cfg(feature = "write")]
 
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
 #[cfg(unix)]
-#[path = "support/scratch.rs"]
-mod scratch;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::scratch;
+use crate::sinks;
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
 use sinks::SyncCapture;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::{

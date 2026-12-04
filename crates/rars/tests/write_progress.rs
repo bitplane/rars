@@ -1,7 +1,6 @@
 #![cfg(feature = "write")]
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
 use rars::{

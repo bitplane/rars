@@ -1,7 +1,6 @@
 #![cfg(feature = "write")]
 
-#[path = "support/volume_size.rs"]
-mod volume_size;
+use crate::volume_size;
 use rars::rar50::{self, Archive, Block};
 use rars::{ArchiveReadOptions, Error};
 use std::cell::RefCell;
@@ -9,10 +8,8 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
 
-#[path = "support/scratch.rs"]
-mod scratch;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::scratch;
+use crate::sinks;
 use sinks::Capture;
 
 fn options(limit: u64, password: Option<&[u8]>) -> ArchiveReadOptions<'_> {

@@ -253,10 +253,8 @@ fn solid_rar5_streaming_and_selected_reads_share_the_operation_quota() {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[path = "support/scratch.rs"]
-mod scratch;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::scratch;
+use crate::sinks;
 use sinks::Capture;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

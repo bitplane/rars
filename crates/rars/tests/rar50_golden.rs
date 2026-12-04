@@ -11,7 +11,7 @@
 //! `unrar` tests instead.
 //!
 //! Regenerate after an intentional format change with:
-//! `RARS_BLESS_GOLDEN=1 cargo test -p rars --test rar50_golden`
+//! `RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration rar50_golden::`
 //! Producer records include the library version, so a version bump also requires
 //! regenerating these fixtures (including their recovery parity). The release
 //! hook does this automatically for rars version bumps.
@@ -67,7 +67,7 @@ fn assert_golden(name: &str, produced: &[u8]) {
     let expected = std::fs::read(&path).unwrap_or_else(|error| {
         panic!(
             "missing golden fixture {}: {error}\n\
-             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test rar50_golden",
+             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration rar50_golden::",
             path.display()
         )
     });
@@ -83,7 +83,7 @@ fn assert_golden(name: &str, produced: &[u8]) {
     panic!(
         "{} changed: golden is {} bytes, produced {} bytes, first difference at {:?}\n\
          if this change is intentional, regenerate with \
-         RARS_BLESS_GOLDEN=1 cargo test -p rars --test rar50_golden",
+         RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration rar50_golden::",
         name,
         expected.len(),
         produced.len(),
@@ -110,14 +110,14 @@ fn assert_golden_digest(name: &str, produced: &[u8]) {
     let expected = std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
             "missing golden digest {}: {error}\n\
-             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test rar50_golden",
+             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration rar50_golden::",
             path.display()
         )
     });
     assert_eq!(
         expected, digest,
         "{name} digest changed; if intentional, regenerate with \
-         RARS_BLESS_GOLDEN=1 cargo test -p rars --test rar50_golden"
+         RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration rar50_golden::"
     );
 }
 

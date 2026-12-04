@@ -12,8 +12,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 const SIZE: u64 = (4 << 30) + 4099;
 const VOLUME_SIZE: usize = 1 << 30;

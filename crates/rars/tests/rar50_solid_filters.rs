@@ -3,8 +3,7 @@
 //! A solid archive chooses filters too: for each run of each member, with x86
 //! addresses converted from the member's own offset and not the stream's.
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
 use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};

@@ -1,9 +1,7 @@
 #![cfg(feature = "write")]
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[path = "support/scratch.rs"]
-mod scratch;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::scratch;
+use crate::sinks;
 use rars::rar50::{ArchiveEntry, Rar50Writer, WriterOptions};
 use rars::{
     Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, EntrySource, Error, FeatureSet,

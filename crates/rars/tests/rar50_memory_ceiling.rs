@@ -4,8 +4,7 @@
 //! how many jobs run side by side, never what they write, so an archive
 //! written under one is the archive written without one, at any thread count.
 
-#[path = "support/data.rs"]
-mod data;
+use crate::data;
 
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
 use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};

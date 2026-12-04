@@ -1,7 +1,6 @@
 #![cfg(feature = "write")]
 
-#[path = "support/data.rs"]
-mod data;
+use crate::data;
 #[cfg(feature = "encryption")]
 use data::xorshift;
 

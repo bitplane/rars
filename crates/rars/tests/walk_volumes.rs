@@ -1,11 +1,8 @@
 #![cfg(feature = "write")]
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/scratch.rs"]
-mod scratch;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::data;
+use crate::scratch;
+use crate::sinks;
 use data::{half_noise, noise};
 use sinks::SyncCapture;
 

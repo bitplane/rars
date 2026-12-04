@@ -1,13 +1,8 @@
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scratch.rs"]
-mod scratch;
-#[path = "support/sinks.rs"]
-mod sinks;
-#[path = "support/volume_size.rs"]
-mod volume_size;
+use crate::data;
+use crate::fixtures;
+use crate::scratch;
+use crate::sinks;
+use crate::volume_size;
 use fixtures::fixture;
 use sinks::Capture;
 

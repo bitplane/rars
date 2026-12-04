@@ -1,7 +1,6 @@
 #![cfg(feature = "write")]
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 use rars::{ArchiveFamily, ArchiveReader, ArchiveVersion, Builder};
 

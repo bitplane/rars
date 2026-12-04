@@ -1,11 +1,9 @@
 #![cfg(feature = "write")]
 
-use rars::{Archive, ArchiveReader, ArchiveVersion, Builder};
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::data;
+use crate::scratch;
 use data::noise;
+use rars::{Archive, ArchiveReader, ArchiveVersion, Builder};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 

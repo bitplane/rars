@@ -12,6 +12,10 @@ documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
 exclude = ["tests/fixtures/rar13/SFXSRC.EXE"]
+# Integration tests share one binary, `tests/integration.rs`, so the library is
+# linked once. A new test file goes there as a module unless it needs a process
+# of its own, like the targets declared below.
+autotests = false
 
 [lints]
 workspace = true
@@ -85,6 +89,29 @@ memmap2.workspace = true
 # Publishes a staged output with one rename that refuses an existing destination.
 [target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))'.dependencies]
 rustix.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+# A counting global allocator, or resident memory read from /proc: each of
+# these needs the process to itself.
+[[test]]
+name = "charge_covers_peak"
+path = "tests/charge_covers_peak.rs"
+
+[[test]]
+name = "legacy_ppmd_read_memory"
+path = "tests/legacy_ppmd_read_memory.rs"
+
+[[test]]
+name = "rar50_admission_memory"
+path = "tests/rar50_admission_memory.rs"
+
+# CI builds this one alone under feature sets of its own.
+[[test]]
+name = "encoder_memory_regression"
+path = "tests/encoder_memory_regression.rs"
 
 [dev-dependencies]
 # Tests ask the global pool how many threads extraction can really use.

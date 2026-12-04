@@ -2,10 +2,8 @@
 //! Spools that stay small are held in memory, charged to the writer's budget,
 //! and make no temporary files. Large ones still go to disk.
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::data;
+use crate::scratch;
 use data::xorshift;
 
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};

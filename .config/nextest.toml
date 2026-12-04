@@ -57,15 +57,15 @@ not (
     (binary_id(rars::charge_covers_peak) & test(=rar4_level2_fitted_piece_search_charge_covers_every_input)) |
     (binary_id(rars::charge_covers_peak) & test(=rar5_level5_fitted_dictionary_charge_covers_three_symbol_noise)) |
     (binary_id(rars::encoder_memory_regression) & test(=default_builder_and_explicit_dictionaries_fit_fixed_managed_ceilings)) |
-    (binary_id(rars::extraction_control) & test(=parallel_extraction_under_a_workspace_limit_matches_sequential)) |
-    (binary_id(rars::legacy_large_volumes) & test(=a_stored_member_over_4_gib_splits_across_volumes_with_large_headers)) |
-    (binary_id(rars::rar15_40_fixtures) & test(=streaming_and_buffered_writers_agree_byte_for_byte)) |
+    (binary_id(rars::integration) & test(=extraction_control::parallel_extraction_under_a_workspace_limit_matches_sequential)) |
+    (binary_id(rars::integration) & test(=legacy_large_volumes::a_stored_member_over_4_gib_splits_across_volumes_with_large_headers)) |
+    (binary_id(rars::integration) & test(=rar15_40_fixtures::streaming_and_buffered_writers_agree_byte_for_byte)) |
     (binary_id(rars::rar50_admission_memory) & test(=admitted_block_jobs_stay_inside_the_budget_on_noise)) |
-    (binary_id(rars::rar50_fixtures) & test(=streaming_writer_handles_solid_encrypted_headers_and_recovery_together)) |
-    (binary_id(rars::rar50_ledger_auto_threads) & test(=filtered_runs_under_a_ledger_write_alike_at_any_thread_count)) |
-    (binary_id(rars::rar50_memory_ceiling) & test(=a_ceiling_changes_how_many_jobs_run_and_not_the_archive)) |
-    (binary_id(rars::stdin_volume_sets) & test(=a_set_from_stdin_is_decoded_as_its_volumes_arrive)) |
-    (binary_id(rars::writer_memory_spools) & test(=a_spool_past_the_threshold_goes_to_disk)) |
-    (binary_id(rars::writer_memory_spools) & test(=a_tight_budget_sends_spools_to_disk_and_stays_within_it))
+    (binary_id(rars::integration) & test(=rar50_fixtures::streaming_writer_handles_solid_encrypted_headers_and_recovery_together)) |
+    (binary_id(rars::integration) & test(=rar50_ledger_auto_threads::filtered_runs_under_a_ledger_write_alike_at_any_thread_count)) |
+    (binary_id(rars::integration) & test(=rar50_memory_ceiling::a_ceiling_changes_how_many_jobs_run_and_not_the_archive)) |
+    (binary_id(rars::integration) & test(=stdin_volume_sets::a_set_from_stdin_is_decoded_as_its_volumes_arrive)) |
+    (binary_id(rars::integration) & test(=writer_memory_spools::a_spool_past_the_threshold_goes_to_disk)) |
+    (binary_id(rars::integration) & test(=writer_memory_spools::a_tight_budget_sends_spools_to_disk_and_stays_within_it))
 )
 """

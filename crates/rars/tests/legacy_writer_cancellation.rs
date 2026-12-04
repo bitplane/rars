@@ -9,10 +9,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::data;
+use crate::scratch;
 use data::xorshift;
 
 const FORMATS: [ArchiveVersion; 7] = [

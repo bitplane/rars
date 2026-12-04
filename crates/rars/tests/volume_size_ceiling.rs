@@ -3,8 +3,7 @@
 //! `volume_size` is the size of each volume file, headers included, the way
 //! RAR's own `-v` switch counts it.
 
-#[path = "support/data.rs"]
-mod data;
+use crate::data;
 use data::noise;
 
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error};

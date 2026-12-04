@@ -2,8 +2,7 @@
 
 use rars::{ArchiveReader, ArchiveVersion, Builder};
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 #[test]
 fn explicit_directories_survive_all_rar5_writer_paths() {

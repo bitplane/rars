@@ -99,8 +99,7 @@ fn a_record_that_ends_the_archive_is_still_rebuilt_with_its_end_header() {
     assert_eq!(archive.repair_recovery_with_report(None).unwrap(), whole);
 }
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 fn with_damaged_header(mut archive: Vec<u8>) -> Vec<u8> {
     // Main-header CRC: only the raw recovery fallback can read it.

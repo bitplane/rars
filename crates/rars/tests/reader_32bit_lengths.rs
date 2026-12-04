@@ -1,5 +1,4 @@
-#[path = "support/vint.rs"]
-mod vint;
+use crate::vint;
 use vint::vint;
 
 use rars::{ArchiveReadOptions, ArchiveReader, Error};

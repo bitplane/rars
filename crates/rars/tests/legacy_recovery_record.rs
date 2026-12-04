@@ -6,10 +6,8 @@
 use rars::rar15_40::{self, NewSubKind};
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, RewriteStaging};
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::fixtures;
+use crate::scratch;
 use fixtures::fixture;
 
 fn noise(len: usize, seed: u32) -> Vec<u8> {

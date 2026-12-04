@@ -3,12 +3,9 @@
 //! refused. Zero padding after a member's last code, malformed optional old
 //! blocks, and a file that ends in or before a block that follows every member.
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::data;
+use crate::fixtures;
+use crate::sinks;
 use data::lcg;
 use fixtures::fixture;
 use sinks::SyncCapture;

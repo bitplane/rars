@@ -2,10 +2,8 @@
 //! RAR 5 members carry a CRC32, as rar writes them, and a BLAKE2sp hash record
 //! beside it only when asked for, the hash rar's `-htb` writes.
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::data;
+use crate::scratch;
 use data::xorshift;
 
 use rars::rar50::{Archive, Block};

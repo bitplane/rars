@@ -1,7 +1,5 @@
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::fixtures;
+use crate::sinks;
 use fixtures::fixture;
 
 use rars::crc32::crc32;

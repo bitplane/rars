@@ -6,8 +6,7 @@
 
 use rars::{ArchiveReader, ArchiveVersion, Builder, EntrySource};
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 #[test]
 fn write_to_path_round_trips_encrypted_and_solid_legacy_archives() {

@@ -5,8 +5,7 @@ use rars::{
     FilterKind, FilterPolicy, MemberCoding, WriteCancellation, WriterResources,
 };
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 use std::{
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
     sync::{

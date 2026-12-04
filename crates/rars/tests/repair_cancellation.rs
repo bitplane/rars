@@ -11,8 +11,7 @@ use std::{
     },
 };
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 struct CancelOnRead {
     input: Cursor<Vec<u8>>,

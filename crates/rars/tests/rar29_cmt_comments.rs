@@ -1,9 +1,7 @@
 #![cfg(all(feature = "write", feature = "encryption"))]
 
-#[path = "support/data.rs"]
-mod data;
-#[path = "support/sinks.rs"]
-mod sinks;
+use crate::data;
+use crate::sinks;
 use data::half_noise;
 use sinks::Capture;
 

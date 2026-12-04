@@ -352,8 +352,7 @@ fn unpacked_rar13_comment_uses_the_same_output_policy() {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 #[test]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

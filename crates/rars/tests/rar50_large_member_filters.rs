@@ -4,8 +4,7 @@
 //! asked for, and runs that start mid-member convert x86 addresses from their
 //! own offset.
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
 use rars::{
