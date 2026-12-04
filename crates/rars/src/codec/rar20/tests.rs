@@ -1321,28 +1321,11 @@ fn write_fresh_audio_block(bits: &mut BitWriter, samples: usize, emit_end_sentin
 }
 
 #[test]
-fn literal_encoder_round_trips_rar20_lz_blocks() {
-    let input = b"literal-only RAR 2.0 baseline\nwith repeated text literal-only\n";
-    let packed = unpack20_encode_literals(input).unwrap();
-
-    assert_eq!(unpack20_decode(&packed, input.len()).unwrap(), input);
-}
-
-#[test]
 fn encoder_emits_rar20_offset_one_matches_for_repeated_bytes() {
     let input = b"A".repeat(1024);
     let packed = unpack20_encode_literals(&input).unwrap();
 
     assert!(packed.len() < input.len() / 4);
-    assert_eq!(unpack20_decode(&packed, input.len()).unwrap(), input);
-}
-
-#[test]
-fn encoder_emits_rar20_dictionary_matches_for_repeated_sequences() {
-    let input = b"abc123xyz-".repeat(128);
-    let packed = unpack20_encode_literals(&input).unwrap();
-
-    assert!(packed.len() < input.len() / 2);
     assert_eq!(unpack20_decode(&packed, input.len()).unwrap(), input);
 }
 

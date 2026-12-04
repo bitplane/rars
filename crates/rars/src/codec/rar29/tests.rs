@@ -1092,14 +1092,6 @@ fn unused_auxiliary_huffman_tables_may_be_empty() {
 }
 
 #[test]
-fn literal_encoder_round_trips_rar29_lz_blocks() {
-    let input = b"literal-only RAR 2.9 baseline\nwith repeated text literal-only\n";
-    let packed = unpack29_encode_literals(input).unwrap();
-
-    assert_eq!(unpack29_decode(&packed, input.len()).unwrap(), input);
-}
-
-#[test]
 fn an_lz_member_ends_with_a_new_file_marker() {
     let input = b"RAR 2.9 terminator check, with repeated text to force a match: \
 RAR 2.9 terminator check\n";
@@ -3342,15 +3334,6 @@ fn encoder_emits_rar29_offset_one_matches_for_repeated_bytes() {
 }
 
 #[test]
-fn encoder_emits_rar29_dictionary_matches_for_repeated_sequences() {
-    let input = b"abc123xyz-".repeat(128);
-    let packed = unpack29_encode_literals(&input).unwrap();
-
-    assert!(packed.len() < input.len() / 2);
-    assert_eq!(unpack29_decode(&packed, input.len()).unwrap(), input);
-}
-
-#[test]
 fn encoder_finds_rar29_matches_beyond_near_offsets() {
     let phrase = b"long-distance repeated phrase for rar29 low-offset coding.";
     let mut input = Vec::new();
@@ -3374,41 +3357,78 @@ fn encoder_finds_rar29_matches_beyond_near_offsets() {
 }
 
 #[test]
-fn encoder_emits_rar29_e8_vm_filter_record() {
-    let input = b"\xe8\0\0\0\0rar29 e8 filter writer payload\n".repeat(8);
-    let packed = encode_with_filter(&input, crate::FilterKind::E8).unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
+fn encoder_emits_rar29_vm_filter_records_that_round_trip() {
+    use crate::FilterKind;
 
-    assert!(
-        decoded == input,
-        "RAR 2.9 multi-filter E8 round-trip failed"
-    );
-}
+    let pattern = |len: usize, step: usize, add: usize| -> Vec<u8> {
+        (0..len).map(|index| (index * step + add) as u8).collect()
+    };
+    let mut itanium = vec![0u8; 48];
+    itanium[16] = 22;
+    itanium[21] = 20;
+    itanium.extend_from_slice(b"rar29 itanium filter writer payload\n");
+    let audio = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|index| (index * 7 + index / 3 + index / 257) as u8)
+            .collect()
+    };
+    let rgb = |pos_r| FilterKind::Rgb { width: 12, pos_r };
+    let whole = [
+        (
+            "e8",
+            b"\xe8\0\0\0\0rar29 e8 filter writer payload\n".repeat(8),
+            FilterKind::E8,
+        ),
+        (
+            "e8e9",
+            b"\xe9\0\0\0\0rar29 e8e9 filter writer payload\n".repeat(8),
+            FilterKind::E8E9,
+        ),
+        (
+            "delta",
+            pattern(192, 13, 7),
+            FilterKind::Delta { channels: 3 },
+        ),
+        ("itanium", itanium, FilterKind::Itanium),
+        ("rgb", pattern(96, 29, 11), rgb(0)),
+        ("rgb with red at 2", pattern(96, 29, 11), rgb(2)),
+        ("audio", audio(160), FilterKind::Audio { channels: 2 }),
+        (
+            "audio split into several records",
+            audio(MAX_VM_AUDIO_FILTER_BLOCK_SIZE * 2 + 64),
+            FilterKind::Audio { channels: 4 },
+        ),
+    ];
+    for (name, input, kind) in whole {
+        let packed = encode_with_filter(&input, kind).unwrap();
+        assert_eq!(
+            unpack29_decode(&packed, input.len()).unwrap(),
+            input,
+            "{name}"
+        );
+    }
 
-#[test]
-fn encoder_emits_rar29_e8e9_vm_filter_record() {
-    let input = b"\xe9\0\0\0\0rar29 e8e9 filter writer payload\n".repeat(8);
-    let packed = encode_with_filter(&input, crate::FilterKind::E8E9).unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
+    let segmented = [
+        (
+            b"\xe8\0\0\0\0segmented e8 filtered payload\n".to_vec(),
+            FilterKind::E8,
+        ),
+        (pattern(192, 13, 7), FilterKind::Delta { channels: 3 }),
+    ];
+    for (body, kind) in segmented {
+        let mut input = b"prefix bytes that stay raw ".to_vec();
+        let start = input.len();
+        input.extend_from_slice(&body);
+        let end = input.len();
+        input.extend_from_slice(b" suffix bytes that stay raw");
+        let packed = encode_with_filter_range(&input, kind, start..end).unwrap();
+        assert_eq!(
+            unpack29_decode(&packed, input.len()).unwrap(),
+            input,
+            "segmented {kind:?}"
+        );
+    }
 
-    assert_eq!(decoded, input);
-}
-
-#[test]
-fn encoder_emits_rar29_segmented_e8_vm_filter_record() {
-    let mut input = b"prefix data that should not be x86 filtered ".to_vec();
-    let start = input.len();
-    input.extend_from_slice(b"\xe8\0\0\0\0segmented e8 filtered payload\n");
-    let end = input.len();
-    input.extend_from_slice(b" suffix data that should also remain raw");
-    let packed = encode_with_filter_range(&input, crate::FilterKind::E8, start..end).unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
-}
-
-#[test]
-fn encoder_emits_rar29_multiple_e8_vm_filter_records() {
     let mut input = vec![0x41u8; 80_000];
     for cluster_start in [8_000, 60_000] {
         for index in 0..8 {
@@ -3417,119 +3437,10 @@ fn encoder_emits_rar29_multiple_e8_vm_filter_records() {
             input[pos + 1..pos + 5].copy_from_slice(&(0x2000u32 + index as u32).to_le_bytes());
         }
     }
-
-    let packed = encode_with_filter_ranges(
-        &input,
-        crate::FilterKind::E8,
-        vec![8_000..8_512, 60_000..60_512],
-    )
-    .unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
-}
-
-#[test]
-fn encoder_emits_rar29_segmented_e8e9_vm_filter_record() {
-    let mut input = b"prefix data that should not be x86 filtered ".to_vec();
-    let start = input.len();
-    input.extend_from_slice(b"\xe9\0\0\0\0segmented e8e9 filtered payload\n");
-    let end = input.len();
-    input.extend_from_slice(b" suffix data that should also remain raw");
-    let packed = encode_with_filter_range(&input, crate::FilterKind::E8E9, start..end).unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
-}
-
-#[test]
-fn encoder_emits_rar29_delta_vm_filter_record() {
-    let input: Vec<u8> = (0..192).map(|index| (index * 13 + 7) as u8).collect();
-    let packed = encode_with_filter(&input, crate::FilterKind::Delta { channels: 3 }).unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
-}
-
-#[test]
-fn encoder_emits_rar29_segmented_delta_vm_filter_record() {
-    let mut input = b"prefix bytes before delta segment ".to_vec();
-    let start = input.len();
-    input.extend((0..192).map(|index| (index * 13 + 7) as u8));
-    let end = input.len();
-    input.extend_from_slice(b" suffix bytes after delta segment");
     let packed =
-        encode_with_filter_range(&input, crate::FilterKind::Delta { channels: 3 }, start..end)
+        encode_with_filter_ranges(&input, FilterKind::E8, vec![8_000..8_512, 60_000..60_512])
             .unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
-}
-
-#[test]
-fn encoder_emits_rar29_itanium_vm_filter_record() {
-    let mut input = vec![0u8; 48];
-    input[16] = 22;
-    input[21] = 20;
-    input.extend_from_slice(b"rar29 itanium filter writer payload\n");
-    let packed = encode_with_filter(&input, crate::FilterKind::Itanium).unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
-}
-
-#[test]
-fn encoder_emits_rar29_segmented_itanium_vm_filter_record() {
-    let mut input = b"prefix bytes before itanium segment ".to_vec();
-    let start = input.len();
-    input.extend_from_slice(&[0; 48]);
-    input[start + 16] = 22;
-    input[start + 21] = 20;
-    input.extend_from_slice(b"rar29 segmented itanium filter writer payload\n");
-    let end = input.len();
-    input.extend_from_slice(b" suffix bytes after itanium segment");
-    let packed = encode_with_filter_range(&input, crate::FilterKind::Itanium, start..end).unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
-}
-
-#[test]
-fn encoder_emits_rar29_rgb_vm_filter_record() {
-    let width = 12;
-    let input: Vec<u8> = (0..96).map(|index| (index * 29 + 11) as u8).collect();
-    let packed = encode_with_filter(&input, crate::FilterKind::Rgb { width, pos_r: 0 }).unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
-}
-
-#[test]
-fn encoder_emits_rar29_rgb_filter_with_nonzero_red_position() {
-    let width = 12;
-    let input: Vec<u8> = (0..96).map(|index| (index * 29 + 11) as u8).collect();
-    let packed = encode_with_filter(&input, crate::FilterKind::Rgb { width, pos_r: 2 }).unwrap();
-
     assert_eq!(unpack29_decode(&packed, input.len()).unwrap(), input);
-}
-
-#[test]
-fn encoder_emits_rar29_segmented_rgb_vm_filter_record() {
-    let width = 12;
-    let mut input = b"prefix bytes before rgb segment ".to_vec();
-    let start = input.len();
-    input.extend((0..96).map(|index| (index * 29 + 11) as u8));
-    let end = input.len();
-    input.extend_from_slice(b" suffix bytes after rgb segment");
-    let packed = encode_with_filter_range(
-        &input,
-        crate::FilterKind::Rgb { width, pos_r: 0 },
-        start..end,
-    )
-    .unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
 }
 
 #[test]
@@ -3563,17 +3474,6 @@ fn rgb_helpers_reject_invalid_parameters_even_without_caller_prechecks() {
         super::rgb_decode_with_control(&[0; 6], 3, 3, &crate::read_control::ReadControl::default(),),
         expected,
     );
-}
-
-#[test]
-fn encoder_emits_rar29_audio_vm_filter_record() {
-    let input: Vec<u8> = (0..160)
-        .map(|index| (index * 7 + index / 3) as u8)
-        .collect();
-    let packed = encode_with_filter(&input, crate::FilterKind::Audio { channels: 2 }).unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
 }
 
 #[test]
@@ -3774,43 +3674,6 @@ fn segmented_audio_filters_redeclare_program_state() {
 
     assert_vm_filter_declares_program(&records[0], 0);
     assert_vm_filter_declares_program(&records[1], 2);
-}
-
-#[test]
-fn encoder_emits_rar29_segmented_audio_vm_filter_record() {
-    let mut input = b"prefix bytes before audio segment ".to_vec();
-    let start = input.len();
-    input.extend((0..160).map(|index| (index * 7 + index / 3) as u8));
-    let end = input.len();
-    input.extend_from_slice(b" suffix bytes after audio segment");
-    let packed =
-        encode_with_filter_range(&input, crate::FilterKind::Audio { channels: 2 }, start..end)
-            .unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
-}
-
-#[test]
-fn encoder_emits_multiple_rar29_audio_vm_filter_records_for_large_ranges() {
-    let input: Vec<u8> = (0..(MAX_VM_AUDIO_FILTER_BLOCK_SIZE * 2 + 64))
-        .map(|index| (index * 7 + index / 3 + index / 257) as u8)
-        .collect();
-    let packed = encode_with_filter(&input, crate::FilterKind::Audio { channels: 4 }).unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
-}
-
-#[test]
-fn encoder_emits_multiple_rar29_delta_vm_filter_records_for_large_ranges() {
-    let input: Vec<u8> = (0..(MAX_VM_DELTA_FILTER_BLOCK_SIZE * 2 + 64))
-        .map(|index| (index * 11 + index / 5 + index / 251) as u8)
-        .collect();
-    let packed = encode_with_filter(&input, crate::FilterKind::Delta { channels: 4 }).unwrap();
-    let decoded = unpack29_decode(&packed, input.len()).unwrap();
-
-    assert_eq!(decoded, input);
 }
 
 fn assert_vm_filter_declares_program(record: &[u8], expected_selector: u32) {

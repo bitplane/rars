@@ -9,6 +9,10 @@ fn normal_encoder_round_trips_terminal_literal_flag_groups() {
     }
 }
 
+/// Match-heavy input drives `nlzb` above `nhfb`, which widens the literal
+/// flag to two bits, which is what lets a flag reach the last bit of a
+/// flags byte with a bit still to place. The encoder must not pad the byte:
+/// the decoder reads padding as a flag.
 #[test]
 fn final_literal_flag_crosses_into_a_terminal_flags_group() {
     let first = match_heavy_payload(176, 8000);
@@ -682,9 +686,9 @@ fn cancellation_interrupts_buffered_symbol_work() {
 use super::{
     decode_num_bit_cost, find_long_lz, find_long_lz_with_buckets, find_lz_token, find_old_dist_lz,
     find_short_lz, flag_fits, long_lz_buckets, should_lazy_emit_literal, unpack15_decode,
-    unpack15_encode, unpack15_encode_with_options, EncodeOptions, LongLz, LzPlanState, MatchToken,
-    OldDistLz, Rar13MatchFinder, ShortLz, Unpack15, Unpack15Encoder, DEC_HF0, DEC_HF1, DEC_HF2,
-    DEC_HF3, DEC_HF4, DEC_L1, DEC_L2, POS_HF0, POS_HF1, POS_HF2, POS_HF3, POS_HF4, POS_L1, POS_L2,
+    unpack15_encode, EncodeOptions, LongLz, LzPlanState, MatchToken, OldDistLz, Rar13MatchFinder,
+    ShortLz, Unpack15, Unpack15Encoder, DEC_HF0, DEC_HF1, DEC_HF2, DEC_HF3, DEC_HF4, DEC_L1,
+    DEC_L2, POS_HF0, POS_HF1, POS_HF2, POS_HF3, POS_HF4, POS_L1, POS_L2,
 };
 
 fn decode_num_prefix_is_stable(
@@ -1282,14 +1286,6 @@ fn planner_emits_safe_old_distance_token() {
 }
 
 #[test]
-fn encoder_exits_stmode_when_literal_runs_trigger_decoder_mode() {
-    let input: Vec<_> = (0..96).map(|index| (index * 73 + 19) as u8).collect();
-    let packed = unpack15_encode(&input).unwrap();
-
-    assert_eq!(unpack15_decode(&packed, input.len()).unwrap(), input);
-}
-
-#[test]
 fn encoder_emits_stmode_literals_for_long_literal_runs() {
     let input: Vec<_> = (0..128).map(|index| (index * 73 + 19) as u8).collect();
     let mut encoder = Unpack15Encoder::new();
@@ -1481,26 +1477,6 @@ fn encoder_round_trips_source_shaped_payload() {
         .position(|(actual, expected)| actual != expected);
     assert_eq!(first_diff, None, "first differing byte in decoded payload");
     assert_eq!(decoded, input);
-}
-
-/// Match-heavy input drives `nlzb` above `nhfb`, which widens the literal
-/// flag to two bits, which is what lets a flag reach the last bit of a
-/// flags byte with a bit still to place. The encoder must not pad the byte:
-/// the decoder reads padding as a flag.
-#[test]
-fn a_flag_straddling_two_flags_bytes_round_trips() {
-    let input = match_heavy_payload(176, 8000);
-
-    let packed =
-        unpack15_encode_with_options(&input, EncodeOptions::new().with_lazy_matching(false))
-            .unwrap();
-    let decoded = unpack15_decode(&packed, input.len()).unwrap();
-
-    let first_diff = decoded
-        .iter()
-        .zip(&input)
-        .position(|(actual, expected)| actual != expected);
-    assert_eq!(first_diff, None, "first differing byte in decoded payload");
 }
 
 fn match_heavy_payload(seed: u64, len: usize) -> Vec<u8> {
