@@ -3623,6 +3623,73 @@ fn marked_rar5_names_are_written_as_bytes_for_any_host() {
     }
 }
 
+/// A directory shows the CRC32 its header stores, as a file does: always
+/// from RAR 1.5 on, where `Builder` stores 0. RAR 1.3 stores none.
+#[test]
+fn directories_show_the_crc_their_header_stores() {
+    let dir = scratch::case("unrars-directory-crc");
+    for version in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let mut builder = Builder::new(version).store(true);
+        builder.add_directory(b"d".to_vec(), None, None).unwrap();
+        builder.add_directory(b"d/e".to_vec(), None, None).unwrap();
+        let archive = format!("{version:?}.rar");
+        builder.write_to_path(&dir.join(&archive), None).unwrap();
+        let stored = version != ArchiveVersion::Rar13;
+
+        let text = stdout(&unrars(&dir, &["lt", &archive]));
+        let lines = text.matches("\n       CRC32: 00000000\n").count();
+        assert_eq!(lines, if stored { 2 } else { 0 }, "{version:?}: {text}");
+        let text = stdout(&unrars(&dir, &["v", &archive]));
+        for name in ["d", "d/e"] {
+            let shown = format!("  00000000  {name}\n");
+            assert_eq!(text.contains(&shown), stored, "{version:?}: {text}");
+        }
+    }
+}
+
+/// A RAR 5 backslash is `_` for a Windows host and a character for any
+/// other, as unrar writes it on Linux. Windows can't hold one in a name.
+#[test]
+fn rar5_backslashes_are_kept_for_hosts_other_than_windows() {
+    let dir = scratch::case("unrars-rar5-host-backslash");
+    for host in [0, 1, 2, 5, 100] {
+        let archive = format!("host{host}.rar");
+        rar5_by_hand_as(
+            &dir.join(&archive),
+            host,
+            0o100644,
+            &[(br"x\y.txt", b"one\n", b"", 0)],
+        );
+        let out = format!("out{host}/");
+        let output = unrars(&dir, &["x", "-idc", &archive, &out]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let written = if host == 0 || cfg!(windows) {
+            "x_y.txt"
+        } else {
+            r"x\y.txt"
+        };
+        assert_eq!(
+            fs::read(dir.join(&out).join(written)).unwrap(),
+            b"one\n",
+            "host {host}"
+        );
+        if cfg!(unix) {
+            let line = format!("\nExtracting  {out}{written} ");
+            assert!(
+                stdout(&output).contains(&line),
+                "host {host}: {}",
+                stdout(&output)
+            );
+        }
+    }
+}
+
 /// `e`, `-ep` and `p` make nothing of a directory, so with only directories
 /// to work on unrar has no files to extract, and makes no destination. `x`
 /// and `t` are all OK.

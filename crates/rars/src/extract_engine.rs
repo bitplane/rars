@@ -58,8 +58,8 @@ pub fn member_output_path<'a>(
     rules: crate::filename::NameRules,
 ) -> crate::Result<Option<(Cow<'a, [u8]>, PathBuf)>> {
     if family == crate::ArchiveFamily::Rar50Plus {
-        let unix_host = meta.attr_source == crate::AttrSource::Unix;
-        let path = rar50_relative_path(&meta.name, unix_host, meta.is_directory, rules)?;
+        let windows_host = meta.attr_source == crate::AttrSource::Dos;
+        let path = rar50_relative_path(&meta.name, windows_host, meta.is_directory, rules)?;
         return Ok(path.map(|path| (Cow::Borrowed(meta.name.as_slice()), path)));
     }
     let name = crate::filename::decoded_name(&meta.name, meta.name_is_unicode, encoding)?;
@@ -74,9 +74,9 @@ pub fn member_output_path<'a>(
 ///
 /// Windows cannot hold a backslash in a filename, so it becomes `_` there
 /// whatever the archive says. Elsewhere it is an ordinary character: the
-/// reference keeps it verbatim for a Unix-host entry, and flattens it to `_`
-/// for a Windows-host one, where the byte came from a platform that meant it
-/// as a separator. Measured on RAR 7.12 and WinRAR 7.21's Rar.exe.
+/// reference flattens it to `_` for a Windows-host entry, where the byte came
+/// from a platform that meant it as a separator, and keeps it verbatim for
+/// any other host. Measured on RAR 7.12, WinRAR 7.21's Rar.exe and unrar 7.20.
 ///
 /// This is the opposite of RAR 1.5-4.x, where a backslash **is** the wire
 /// separator.
@@ -85,11 +85,11 @@ pub fn member_output_path<'a>(
 /// Windows rules, where the marked characters are a name Windows can hold.
 fn rar50_relative_path(
     name: &[u8],
-    unix_host: bool,
+    windows_host: bool,
     directory: bool,
     rules: crate::filename::NameRules,
 ) -> crate::Result<Option<PathBuf>> {
-    let native = crate::output_links::rar50_name_bytes(name, unix_host, !rules.windows());
+    let native = crate::output_links::rar50_name_bytes(name, windows_host, !rules.windows());
     crate::filename::output_relative_path(&native, false, directory, rules)
 }
 
