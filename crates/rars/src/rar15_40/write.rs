@@ -10982,7 +10982,8 @@ mod tests {
     /// models too, so none of them packs text larger a level up.
     #[test]
     fn rar29_text_packs_no_larger_a_level_up_in_chains_forced_and_streamed() {
-        let text = word_text(320 * 1024);
+        // Over the 256 KiB the whole member streams above.
+        let text = word_text(272 * 1024);
         let parts: [(&str, &[u8]); 3] = [
             ("one.txt", &text[..40 * 1024]),
             ("two.txt", &text[40 * 1024..100 * 1024]),
