@@ -9,11 +9,12 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request supersedes its last run. Pushes to master all
-# finish: each one saves the dependency caches pull requests restore, and a
-# cancelled run saves nothing.
+# A new push to a pull request supersedes its last run. A run on master always
+# finishes, since it saves the dependency caches pull requests restore and a
+# cancelled run saves nothing; but only the newest of the pushes behind it
+# waits, so merges in quick succession don't queue a run each.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
