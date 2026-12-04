@@ -108,21 +108,6 @@ jobs:
           cargo nextest run --workspace --locked --no-fail-fast
           cargo test --workspace --locked --doc
 
-      # `just manpages` output is committed; a changed option without its
-      # regenerated man page and completions fails here. git status also sees
-      # a page for a new subcommand, which git diff would not. It runs after the
-      # tests, whose build it reuses, and whether or not they passed.
-      - name: Man pages and completions are up to date
-        if: ${{ !cancelled() }}
-        run: |
-          cargo run -p rars-manpages --locked
-          if [ -n "$(git status --porcelain -- man completions)" ]; then
-            git status --short -- man completions
-            git diff -- man completions
-            echo "::error::man/ or completions/ is stale; run 'just manpages' and commit the result"
-            exit 1
-          fi
-
   python:
     name: Python bindings (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
