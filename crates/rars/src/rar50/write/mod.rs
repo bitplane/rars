@@ -1098,15 +1098,6 @@ fn validate_plan(options: WriterOptions, shape: PlanShape, explicit_filter: bool
     crate::write_plan::validate_features(options.target, options.features, shape)?;
     crate::write_plan::validate_compression_level(options.target, options.compression_level)?;
     let _ = dictionary_size_for_options(options, 0, u64::MAX)?;
-    // Quick-open is an index of the headers, so it has nothing to index once
-    // they are encrypted.
-    if options.features.quick_open && options.features.header_encryption {
-        return Err(Error::UnsupportedWriterOption {
-            target: options.target,
-            option: WriterOption::Feature(crate::Feature::QuickOpen),
-            because: Some("with header encryption"),
-        });
-    }
     // Solid members share one dictionary and are coded as one chain. The chain
     // chooses filters for each run of each member, where the member lies, and
     // has nowhere to put a filter named for the whole archive. Relations
@@ -1768,24 +1759,17 @@ mod tests {
 
     #[test]
     #[cfg(feature = "encryption")]
-    fn quick_open_with_encrypted_headers_is_rejected_by_plan_validation() {
+    fn quick_open_with_encrypted_headers_passes_plan_validation() {
         let mut features = crate::FeatureSet::store_only();
         features.quick_open = true;
         features.header_encryption = true;
         let options = super::WriterOptions::new(crate::ArchiveVersion::Rar50, features);
-        let error = super::validate_plan(
+        super::validate_plan(
             options,
             crate::write_plan::PlanShape::new().compressed(true),
             false,
         )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            crate::Error::UnsupportedWriterOption {
-                option: crate::write_plan::WriterOption::Feature(crate::Feature::QuickOpen),
-                ..
-            }
-        ));
+        .unwrap();
     }
 
     #[test]

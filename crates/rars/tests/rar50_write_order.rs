@@ -166,10 +166,6 @@ fn seekable_and_stream_outputs_extract_the_same_with_every_layout_feature() {
         for quick_open in [false, true] {
             for &header_encryption in &encryption {
                 for &recovery_percent in &recovery {
-                    // Quick open is refused with encrypted headers.
-                    if quick_open && header_encryption {
-                        continue;
-                    }
                     let password = header_encryption.then_some(b"secret".as_slice());
                     let entries: Vec<_> = data
                         .iter()
@@ -209,6 +205,17 @@ fn seekable_and_stream_outputs_extract_the_same_with_every_layout_feature() {
                         let reader =
                             rars::ArchiveReader::read_with_options(archive, read_options).unwrap();
                         reader.test(password).unwrap();
+                        if header_encryption && quick_open {
+                            // Behind encrypted headers UnRAR reads headers
+                            // from the quick-open record only when a file
+                            // comes right after the main header.
+                            let parsed =
+                                rar50::Archive::parse_with_password(archive, password).unwrap();
+                            assert!(
+                                matches!(parsed.blocks.first(), Some(rar50::Block::File(_))),
+                                "{case}: a file follows the main header"
+                            );
+                        }
                         for (index, bytes) in data.iter().enumerate() {
                             let name = format!("member{index}.bin");
                             assert_eq!(

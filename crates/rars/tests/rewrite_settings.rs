@@ -690,12 +690,14 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
         .iter()
         .any(|issue| issue.contains("locator refers to a missing service")));
 
-    let mut conflicting_encryption = seed;
-    conflicting_encryption.main.encrypted_headers = true;
-    assert!(Archive::Rar50Plus(conflicting_encryption)
+    // A quick-open index behind encrypted headers is derived data like any
+    // other: a rewrite writes it anew, encrypted under the header key.
+    let mut encrypted_headers = seed;
+    encrypted_headers.main.encrypted_headers = true;
+    assert!(!Archive::Rar50Plus(encrypted_headers)
         .rewrite_preservation_issues()
         .iter()
-        .any(|issue| issue.contains("quick-open index with encrypted headers")));
+        .any(|issue| issue.contains("quick-open")));
 }
 
 #[test]
