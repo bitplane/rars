@@ -1,12 +1,12 @@
-use super::block_ops::{BlockOps, Flat, Replay};
+use super::block_ops::{Flat, Replay};
 use super::blocks_ahead::{
-    decode_pool, enter_blocks_past_declared, held_bytes, Batch, Tables, BATCH_BYTES,
+    decode_pool, enter_blocks_past_declared, held_bytes, Batch, Spare, Tables, BATCH_BYTES,
 };
 use super::{enter, read_compressed_block_salvaging, DecodeMode, ReaderState, Result};
 use crate::codec::workspace::Allowance;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 // Packed input and decoded operations held for members not yet replayed; one
 // larger member is still taken when less is held.
@@ -30,7 +30,7 @@ pub(crate) enum Offered {
 /// A member's blocks, decoding on the pool, for the buffered decoder to replay.
 pub(crate) struct Claimed {
     batches: Vec<Arc<Batch>>,
-    spare: Arc<Mutex<Vec<BlockOps>>>,
+    spare: Arc<Spare>,
 }
 
 impl std::fmt::Debug for Claimed {
@@ -74,7 +74,7 @@ pub(crate) struct MembersAhead {
     carry: Option<Carry>,
     last: Option<u64>,
     replayed: Option<u64>,
-    spare: Arc<Mutex<Vec<BlockOps>>>,
+    spare: Arc<Spare>,
 }
 
 impl MembersAhead {

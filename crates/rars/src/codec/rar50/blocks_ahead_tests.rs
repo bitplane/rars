@@ -509,3 +509,63 @@ fn decode_pools_are_kept_per_worker_count() {
     assert!(!Arc::ptr_eq(&two, &pools.get(2).unwrap()));
     assert_eq!(pools.0.len(), DECODE_POOL_SIZES);
 }
+
+#[test]
+fn replayed_tables_are_rebuilt_for_a_later_block_unless_still_held() {
+    let allowance = Allowance::default();
+    let block = |bytes: Vec<u8>| {
+        read_compressed_block_salvaging(&mut &bytes[..], &allowance, false).unwrap()
+    };
+    // Every literal 8 bits long, unlike prose's tables.
+    let mut lengths = TableLengths {
+        main: vec![0; MAIN_TABLE_SIZE],
+        distance: vec![0; DISTANCE_TABLE_SIZE_50],
+        align: vec![0; ALIGN_TABLE_SIZE],
+        length: vec![0; LENGTH_TABLE_SIZE],
+    };
+    lengths.main[..256].fill(8);
+    let (packed, bits) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
+    let first = block(encode_compressed_block(&packed, bits, true, false).unwrap());
+    let second = block(lz_stream(&prose(1_500, 3), &[], 1_500));
+    assert!(second.header.has_tables);
+    let reusing = block(encode_compressed_block(&[], 0, false, false).unwrap());
+    let spare_tables = |spare: &Spare| spare.tables.lock().unwrap().len();
+
+    let spare = Spare::default();
+    let (replayed, _) = spare.enter(&first, 0, None).unwrap();
+    let (held, _) = spare.enter(&first, 0, None).unwrap();
+    spare.keep(BlockOps::default(), vec![replayed, Arc::clone(&held)]);
+    assert_eq!(spare_tables(&spare), 1);
+
+    let (inherited, _) = spare.enter(&reusing, 0, Some(&held)).unwrap();
+    assert!(Arc::ptr_eq(&inherited, &held));
+    assert_eq!(spare_tables(&spare), 1);
+
+    let (rebuilt, bits) = spare.enter(&second, 0, None).unwrap();
+    assert_eq!(spare_tables(&spare), 0);
+    let (built, built_bits) = enter(&second, 0, None).unwrap();
+    assert_eq!(bits, built_bits);
+    assert_eq!(decodes(&rebuilt), decodes(&built));
+}
+
+fn decodes(tables: &ReaderTables) -> (Vec<Option<(usize, usize)>>, String) {
+    let codes = [
+        &tables.main,
+        &tables.distance,
+        &tables.align,
+        &tables.length,
+    ]
+    .into_iter()
+    .filter(|table| !table.is_empty())
+    .flat_map(|table| (0..1 << 15).map(|peek| table.state.decode_peeked(peek)))
+    .collect();
+    let modes = format!(
+        "{:?} {:?} {:?} {:?} {}",
+        tables.main.literals,
+        tables.distance.literals,
+        tables.align.literals,
+        tables.length.literals,
+        tables.align_mode
+    );
+    (codes, modes)
+}
