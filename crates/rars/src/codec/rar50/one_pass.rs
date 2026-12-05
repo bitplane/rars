@@ -11,10 +11,10 @@ const FAST_MARGIN: usize = 32;
 const REFILLED: u32 = 56;
 // Wider distance slots go to the checked loop, so a distance's plain bits and
 // its alignment code fit one refill.
-const FAR_SLOT_BITS: usize = 30;
+pub(super) const FAR_SLOT_BITS: usize = 30;
 const _: () = assert!(FAR_SLOT_BITS as u32 - 4 + CODE_BITS <= REFILLED);
-const CODE_BITS: u32 = 15;
-const LENGTH_EXTRA_BITS: u32 = 9;
+pub(super) const CODE_BITS: u32 = 15;
+pub(super) const LENGTH_EXTRA_BITS: u32 = 9;
 
 /// Bounds the region so no symbol it takes can flush, grow, lap or overrun the output.
 pub(super) struct Lane<'a> {
@@ -160,7 +160,13 @@ pub(super) fn decode(
 /// Kept out of line: only a solid member's first matches reach its predecessor.
 // A match longer than the distance back to the join runs on into `bytes`.
 #[inline(never)]
-fn copy_from_before(bytes: &mut [u8], before: &[u8], at: usize, distance: usize, length: usize) {
+pub(super) fn copy_from_before(
+    bytes: &mut [u8],
+    before: &[u8],
+    at: usize,
+    distance: usize,
+    length: usize,
+) {
     let back = distance - at;
     let take = length.min(back);
     let start = before.len() - back;
@@ -181,7 +187,7 @@ fn copy_from_before(bytes: &mut [u8], before: &[u8], at: usize, distance: usize,
 
 /// `None` consumes nothing, so the checked loop can decode the code again.
 #[inline(always)]
-fn decode_symbol(table: &HuffmanState, bits: &mut BitReader<'_>) -> Option<usize> {
+pub(super) fn decode_symbol(table: &HuffmanState, bits: &mut BitReader<'_>) -> Option<usize> {
     let peek = bits.peek_buffered();
     let entry = table.quick_entry(peek);
     let (symbol, len) = if entry != 0 {

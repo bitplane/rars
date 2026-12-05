@@ -1,5 +1,9 @@
 //! A block's symbols need only its tables, so they decode ahead of the window
 //! as operations; replaying them in order resolves what earlier blocks decide.
+use super::super::lz_copy::{ring_copy, stride_copy, COPY_WIDTH};
+use super::one_pass::{
+    self, copy_from_before, decode_symbol, Lane, CODE_BITS, FAR_SLOT_BITS, LENGTH_EXTRA_BITS,
+};
 use super::{
     distance_from_slot_parts, distance_slot_bit_count, length_bonus, length_from_slot_parts,
     length_slot_extra_bits, read_filter, read_filter_record, BitReader, Buffer, DecodedChunk,
@@ -19,7 +23,11 @@ const MAX_LITERALS: usize = 4 * 1024 * 1024;
 const MAX_OPS: usize = 48;
 #[cfg(any(test, fuzzing))]
 const MAX_LITERALS: usize = 300;
-// Literals copied between cancellation polls.
+// Literal runs up to this many SHORT_MATCH chunks are copied without a `memcpy` call.
+const LITERAL_CHUNKS: usize = 8;
+// How many operations ahead of its copy a match's source is prefetched.
+const PREFETCH_AHEAD: usize = 32;
+// Bytes replayed between cancellation polls.
 const LITERAL_POLL: usize = 64 * 1024;
 
 const TAG_SHIFT: u32 = 61;
@@ -166,27 +174,24 @@ impl BlockOps {
         run_start: &mut usize,
     ) -> Result<Option<usize>> {
         let mut bits = BitReader::at(payload, bit_pos);
+        let fast_end = one_pass::fast_end(&bits, payload_bits);
         while bits.position() < payload_bits {
             if self.ops.len() >= MAX_OPS || self.literals.len() >= MAX_LITERALS {
                 return Ok(Some(bits.position()));
+            }
+            self.decode_fast(tables, &mut bits, fast_end, payload_bits, run_start);
+            // The region hands back the symbol it could not take, or stops at a limit.
+            if bits.position() >= payload_bits
+                || self.ops.len() >= MAX_OPS
+                || self.literals.len() >= MAX_LITERALS
+            {
+                continue;
             }
             let symbol = tables.main.decode(&mut bits)?;
             match symbol {
                 0..=255 => {
                     self.literals.push(symbol as u8);
-                    loop {
-                        let len = self.literals.len();
-                        self.literals.resize(len + LITERAL_BURST, 0);
-                        let count = bits.literal_burst(
-                            &tables.main,
-                            payload_bits,
-                            &mut self.literals[len..],
-                        );
-                        self.literals.truncate(len + count);
-                        if count < LITERAL_BURST || self.literals.len() >= MAX_LITERALS {
-                            break;
-                        }
-                    }
+                    self.literal_bursts(tables, &mut bits, payload_bits);
                 }
                 256 => {
                     self.filters.push(read_filter(&mut bits, 0)?);
@@ -213,6 +218,100 @@ impl BlockOps {
         Ok(None)
     }
 
+    /// [`one_pass::decode`]'s bounds-free reads, so the workers keep ahead of the replay.
+    #[inline(always)]
+    fn decode_fast(
+        &mut self,
+        tables: &ReaderTables,
+        bits: &mut BitReader<'_>,
+        fast_end: usize,
+        payload_bits: usize,
+        run_start: &mut usize,
+    ) {
+        let mut b = *bits;
+        while b.byte_pos() < fast_end
+            && self.ops.len() < MAX_OPS
+            && self.literals.len() < MAX_LITERALS
+        {
+            let first = b;
+            b.ensure(CODE_BITS);
+            let Some(symbol) = decode_symbol(&tables.main, &mut b) else {
+                b = first;
+                break;
+            };
+            match symbol {
+                0..=255 => {
+                    self.literals.push(symbol as u8);
+                    self.literal_bursts(tables, &mut b, payload_bits);
+                }
+                257 => self.push(run_start, REPEAT_LAST, 0, 0),
+                258..=261 => {
+                    b.ensure(CODE_BITS + LENGTH_EXTRA_BITS);
+                    let Some(slot) = decode_symbol(&tables.length, &mut b) else {
+                        b = first;
+                        break;
+                    };
+                    let extra = b.take(u32::from(length_slot_extra_bits(slot)));
+                    let length = length_from_slot_parts(slot, extra);
+                    self.push(run_start, REPEAT, length, symbol - 258);
+                }
+                262.. => {
+                    let slot = symbol - 262;
+                    b.ensure(LENGTH_EXTRA_BITS + CODE_BITS);
+                    let extra = b.take(u32::from(length_slot_extra_bits(slot)));
+                    let length = length_from_slot_parts(slot, extra);
+                    let Some(slot) = decode_symbol(&tables.distance, &mut b) else {
+                        b = first;
+                        break;
+                    };
+                    let count = if slot < 4 { 0 } else { (slot - 2) >> 1 };
+                    if count > FAR_SLOT_BITS {
+                        b = first;
+                        break;
+                    }
+                    b.ensure(FAR_SLOT_BITS as u32 - 4 + CODE_BITS);
+                    let extra = if count >= 4 && tables.align_mode {
+                        let high = b.take(count as u32 - 4);
+                        let Some(low) = decode_symbol(&tables.align, &mut b) else {
+                            b = first;
+                            break;
+                        };
+                        u64::from(high) << 4 | low as u64
+                    } else {
+                        u64::from(b.take(count as u32))
+                    };
+                    let distance = distance_from_slot_parts(slot, count, extra);
+                    self.push(run_start, MATCH, length + length_bonus(distance), distance);
+                }
+                // A filter's record is read by the checked loop.
+                256 => {
+                    b = first;
+                    break;
+                }
+            }
+        }
+        *bits = b;
+    }
+
+    /// Literals after the first, a burst at a time, while each burst fills.
+    #[inline(always)]
+    fn literal_bursts(
+        &mut self,
+        tables: &ReaderTables,
+        bits: &mut BitReader<'_>,
+        payload_bits: usize,
+    ) {
+        loop {
+            let len = self.literals.len();
+            self.literals.resize(len + LITERAL_BURST, 0);
+            let count = bits.literal_burst(&tables.main, payload_bits, &mut self.literals[len..]);
+            self.literals.truncate(len + count);
+            if count < LITERAL_BURST || self.literals.len() >= MAX_LITERALS {
+                break;
+            }
+        }
+    }
+
     /// Replays the list up to where the serial decoder would stop, counting what it reaches.
     pub(super) fn apply<E>(
         &self,
@@ -229,61 +328,56 @@ impl BlockOps {
         let mut last_length = *repeats.last_length;
         let mut literals = self.literals.as_slice();
         let mut block_filters = self.filters.iter();
-        // Bytes the unchecked copies may write before the output needs a look.
-        let mut budget = output.fast_budget();
+        let mut ops = self.ops.as_slice();
         let mut walk = || {
-            for &op in &self.ops {
+            loop {
+                let taken = output.replay_lane(
+                    ops,
+                    &mut literals,
+                    &mut reps,
+                    &mut last_length,
+                    &mut reached.symbols,
+                );
+                ops = &ops[taken..];
+                // The lane stopped short of this one, so it takes the checked path.
+                let Some((&op, rest)) = ops.split_first() else {
+                    break;
+                };
+                ops = rest;
                 if output.written() >= output_size {
                     break;
                 }
                 poller.check_codec(output.written())?;
-                // The literals before this symbol, then the symbol itself.
-                let prefix = op.prefix();
-                if prefix < budget {
-                    output.push_literals_within_budget(literals, prefix);
-                    literals = &literals[prefix..];
-                    reached.symbols += prefix;
-                    budget -= prefix;
-                } else {
-                    let (run, rest) = literals.split_at(prefix);
-                    literals = rest;
-                    let visible = run.len().min(output_size - output.written());
-                    reached.symbols += visible;
-                    output.push_literals(&run[..visible], sink)?;
-                    budget = output.fast_budget();
-                    if output.written() >= output_size {
-                        break;
-                    }
-                    poller.check_codec(output.written())?;
+                let (run, rest) = literals.split_at(op.prefix());
+                literals = rest;
+                let visible = run.len().min(output_size - output.written());
+                reached.symbols += visible;
+                output.push_literals(&run[..visible], sink)?;
+                if output.written() >= output_size {
+                    break;
                 }
                 let tag = op.tag();
                 if (MATCH..=REPEAT_LAST).contains(&tag) {
                     reached.symbols += 1;
-                    // A new distance pushes all four along; a repeat moves its own to the front.
-                    // Selects rather than branches, since the kinds of symbol interleave at random.
-                    let fresh = tag == MATCH;
-                    let index = select_unpredictable(fresh, 3, op.value());
-                    let distance = select_unpredictable(fresh, op.value(), pick(reps, index));
+                    let index = if tag == MATCH { 3 } else { op.value() };
+                    let distance = if tag == MATCH {
+                        op.value()
+                    } else {
+                        pick(reps, index)
+                    };
                     if tag == REPEAT {
                         initialized(distance)?;
                     }
-                    let length = select_unpredictable(tag == REPEAT_LAST, last_length, op.length());
-                    let [r0, r1, r2, r3] = reps;
-                    reps = [
-                        distance,
-                        select_unpredictable(index >= 1, r0, r1),
-                        select_unpredictable(index >= 2, r1, r2),
-                        select_unpredictable(index >= 3, r2, r3),
-                    ];
+                    let length = if tag == REPEAT_LAST {
+                        last_length
+                    } else {
+                        op.length()
+                    };
+                    reps = moved(reps, index, distance);
                     last_length = length;
-                    if length <= budget && output.copy_within_budget(distance, length) {
-                        budget -= length;
-                        continue;
-                    }
                     if length != 0 {
                         output.copy_match(distance, length, sink)?;
                     }
-                    budget = output.fast_budget();
                     continue;
                 }
                 match tag {
@@ -315,7 +409,6 @@ impl BlockOps {
                     }
                     tag => unreachable!("operation tag {tag}"),
                 }
-                budget = output.fast_budget();
             }
             Ok(())
         };
@@ -324,6 +417,80 @@ impl BlockOps {
         *repeats.last_length = last_length;
         walked
     }
+}
+
+/// One compare per bound, so the checked path only takes what reaches past the lane or stored bytes.
+#[inline(never)]
+fn walk_lane(
+    ops: &[Op],
+    literals: &mut &[u8],
+    reps: &mut [usize; 4],
+    last_length: &mut usize,
+    symbols: &mut usize,
+    lane: &mut Lane<'_>,
+) -> usize {
+    let bytes = &mut *lane.bytes;
+    let before = lane.before;
+    let stop = lane.stop;
+    let dictionary = lane.dictionary;
+    let reachable = lane.window.wrapping_sub(lane.at);
+    let mut at = lane.at;
+    let mut rest = *literals;
+    let mut taken = 0;
+    let mut ahead = Ahead {
+        index: 0,
+        at,
+        reps: *reps,
+        last_length: *last_length,
+    };
+    for (index, &op) in ops.iter().enumerate() {
+        let prefix = op.prefix();
+        // Branches rather than the selects of `moved`: predicted, they keep
+        // each distance off the last operation's dependency chain.
+        let [r0, r1, r2, r3] = *reps;
+        let (distance, length, next) = match op.tag() {
+            MATCH => (op.value(), op.length(), [op.value(), r0, r1, r2]),
+            REPEAT => match op.value() {
+                0 => (r0, op.length(), [r0, r1, r2, r3]),
+                1 => (r1, op.length(), [r1, r0, r2, r3]),
+                2 => (r2, op.length(), [r2, r0, r1, r3]),
+                _ => (r3, op.length(), [r3, r0, r1, r2]),
+            },
+            REPEAT_LAST => (r0, *last_length, [r0, r1, r2, r3]),
+            _ => break,
+        };
+        let start = at + prefix;
+        // One compare refuses an unset repeat's zero along with the rest.
+        let reach = reachable.wrapping_add(start).min(dictionary);
+        if distance.wrapping_sub(1) >= reach || prefix + length > stop - at {
+            break;
+        }
+        // Two steps per operation taken, so the cursor reaches its lead only
+        // in lanes long enough to repay it.
+        for _ in 0..2 {
+            if ahead.index < ops.len() && ahead.index <= index + PREFETCH_AHEAD {
+                ahead.prefetch(ops[ahead.index], bytes, before);
+            }
+        }
+        copy_literals(bytes, at, rest, prefix);
+        rest = &rest[prefix..];
+        *reps = next;
+        *last_length = length;
+        if distance >= COPY_WIDTH && distance <= start {
+            stride_copy(bytes, start - distance, start, length);
+        } else if distance <= start || before.is_empty() {
+            ring_copy(bytes, start, distance, length);
+        } else {
+            copy_from_before(bytes, before, start, distance, length);
+        }
+        at = start + length;
+        taken += 1;
+    }
+    // Each operation taken is one symbol after its literals.
+    *symbols += literals.len() - rest.len() + taken;
+    *literals = rest;
+    lane.at = at;
+    taken
 }
 
 /// Where the buffered decoder writes a member: flat, with its filters kept for the end.
@@ -375,6 +542,41 @@ impl<'f, 'a> Replay<'f, 'a> {
     #[inline(always)]
     fn budget(&self) -> usize {
         (self.flat.output.len() - SHORT_MATCH).min(self.flat.output_size) - self.written
+    }
+
+    /// [`walk_lane`] within [`Self::budget`]; returns how many operations it took.
+    #[inline(always)]
+    fn replay_lane(
+        &mut self,
+        state: &mut ReaderState,
+        ops: &[Op],
+        literals: &mut &[u8],
+        symbols: &mut usize,
+    ) -> usize {
+        // Bounded so a long list still polls for cancellation.
+        let room = self.budget().min(LITERAL_POLL);
+        if room == 0 {
+            return 0;
+        }
+        let at = self.written;
+        let mut lane = Lane {
+            bytes: &mut self.flat.output[..],
+            before: &state.history[state.history.len() - state.history_window..],
+            at,
+            stop: at + room,
+            window: state.history_window + at,
+            dictionary: self.flat.dictionary_size,
+        };
+        let taken = walk_lane(
+            ops,
+            literals,
+            &mut state.reps,
+            &mut state.last_length,
+            symbols,
+            &mut lane,
+        );
+        self.written = lane.at;
+        taken
     }
 
     /// Makes `count` more bytes fit; never asked past the declared size.
@@ -523,8 +725,15 @@ impl BlockOps {
         let output_size = out.output_size();
         let mut literals = self.literals.as_slice();
         let mut block_filters = self.filters.iter();
-        let mut budget = out.budget();
-        for &op in &self.ops {
+        let mut ops = self.ops.as_slice();
+        loop {
+            let taken = out.replay_lane(state, ops, &mut literals, &mut reached.symbols);
+            ops = &ops[taken..];
+            // The lane stopped short of this one, so it takes the checked path.
+            let Some((&op, rest)) = ops.split_first() else {
+                return Ok(Walked::All);
+            };
+            ops = rest;
             if out.full() {
                 return Ok(if op.tag() == BLOCK {
                     Walked::BlockEnd
@@ -534,22 +743,13 @@ impl BlockOps {
             }
             poller.check_codec(out.written)?;
             let prefix = op.prefix();
-            // Strictly within the budget, so the output cannot have filled.
-            if prefix < budget {
-                out.push_literals(literals, prefix);
-                literals = &literals[prefix..];
-                reached.symbols += prefix;
-                budget -= prefix;
-            } else {
-                let visible = prefix.min(output_size - out.written);
-                out.make_room(visible)?;
-                out.push_literals(literals, visible);
-                literals = &literals[prefix..];
-                reached.symbols += visible;
-                if out.full() {
-                    return Ok(Walked::Within);
-                }
-                budget = out.budget();
+            let visible = prefix.min(output_size - out.written);
+            out.make_room(visible)?;
+            out.push_literals(literals, visible);
+            literals = &literals[prefix..];
+            reached.symbols += visible;
+            if out.full() {
+                return Ok(Walked::Within);
             }
             let tag = op.tag();
             match tag {
@@ -569,22 +769,13 @@ impl BlockOps {
                     } else {
                         op.length()
                     };
-                    // Selects, as in `apply`: the kinds of symbol interleave at random.
-                    let [r0, r1, r2, r3] = state.reps;
-                    state.reps = [
-                        distance,
-                        select_unpredictable(index >= 1, r0, r1),
-                        select_unpredictable(index >= 2, r1, r2),
-                        select_unpredictable(index >= 3, r2, r3),
-                    ];
+                    state.reps = moved(state.reps, index, distance);
                     state.last_length = length;
-                    if length <= budget {
+                    if length <= out.budget() {
                         let zero_fill = out.zero_fills(state, distance);
                         out.copy_in_room(state, distance, length, zero_fill);
-                        budget -= length;
                     } else {
                         *out.flat.overrun = out.copy_match(state, distance, length)?;
-                        budget = out.budget();
                     }
                 }
                 LITERALS => {
@@ -600,7 +791,6 @@ impl BlockOps {
                     if visible < run.len() {
                         return Ok(Walked::Within);
                     }
-                    budget = out.budget();
                 }
                 FILTER => {
                     reached.symbols += 1;
@@ -621,7 +811,6 @@ impl BlockOps {
                 tag => unreachable!("operation tag {tag}"),
             }
         }
-        Ok(Walked::All)
     }
 }
 
@@ -646,63 +835,108 @@ impl StreamingOutput {
         }
     }
 
+    /// [`walk_lane`] within [`Self::fast_budget`]; returns how many operations it took.
+    #[inline(always)]
+    fn replay_lane(
+        &mut self,
+        ops: &[Op],
+        literals: &mut &[u8],
+        reps: &mut [usize; 4],
+        last_length: &mut usize,
+        symbols: &mut usize,
+    ) -> usize {
+        let room = self.fast_budget();
+        if room == 0 {
+            return 0;
+        }
+        let end = self.ring.end;
+        let mut lane = Lane {
+            bytes: &mut self.ring.bytes[..],
+            before: &[],
+            at: end,
+            stop: end + room,
+            window: self.ring.len,
+            dictionary: self.dictionary_size,
+        };
+        let taken = walk_lane(ops, literals, reps, last_length, symbols, &mut lane);
+        let count = lane.at - end;
+        self.advance_unflushed(count);
+        taken
+    }
+
     #[inline(always)]
     fn advance_unflushed(&mut self, count: usize) {
         self.ring.advance(count);
         self.pending += count;
         self.written += count;
     }
+}
 
-    /// Appends the first `count` bytes of `literals` within a [`Self::fast_budget`].
-    #[inline(always)]
-    fn push_literals_within_budget(&mut self, literals: &[u8], count: usize) {
-        let end = self.ring.end;
-        if let Some(bytes) = literals
-            .first_chunk::<SHORT_MATCH>()
-            .filter(|_| count <= SHORT_MATCH)
-        {
-            self.ring.bytes[end..end + SHORT_MATCH].copy_from_slice(bytes);
-        } else {
-            self.ring.bytes[end..end + count].copy_from_slice(&literals[..count]);
-        }
-        self.advance_unflushed(count);
-    }
+/// Where an operation further on starts, so its source can be prefetched before its turn.
+struct Ahead {
+    index: usize,
+    at: usize,
+    reps: [usize; 4],
+    last_length: usize,
+}
 
-    /// A match within a [`Self::fast_budget`] whose source is stored and
-    /// contiguous; false leaves it to [`Self::copy_match`].
+impl Ahead {
+    /// Hints the cache to a match's source, following the repeat state as [`walk_lane`] will.
+    // Repeats the walk's match rather than share it: a shared one compiled slower.
     #[inline(always)]
-    fn copy_within_budget(&mut self, distance: usize, length: usize) -> bool {
-        let end = self.ring.end;
-        if distance == 0
-            || distance > end
-            || distance > self.ring.len
-            || distance > self.dictionary_size
-        {
-            return false;
-        }
-        let source = end - distance;
-        if length <= SHORT_MATCH && distance >= length {
-            let bytes: [u8; SHORT_MATCH] = self.ring.bytes[source..source + SHORT_MATCH]
-                .try_into()
-                .expect("fixed-width slice");
-            self.ring.bytes[end..end + SHORT_MATCH].copy_from_slice(&bytes);
-        } else if distance >= length {
-            self.ring.bytes.copy_within(source..source + length, end);
-        } else if distance >= SHORT_MATCH {
-            // Each piece reads only bytes already written, so the overlap repeats.
-            for offset in (0..length).step_by(SHORT_MATCH) {
-                let from = source + offset;
-                let bytes: [u8; SHORT_MATCH] = self.ring.bytes[from..from + SHORT_MATCH]
-                    .try_into()
-                    .expect("fixed-width slice");
-                let to = end + offset;
-                self.ring.bytes[to..to + SHORT_MATCH].copy_from_slice(&bytes);
+    fn prefetch(&mut self, op: Op, bytes: &[u8], before: &[u8]) {
+        let start = self.at + op.prefix();
+        let [r0, r1, r2, r3] = self.reps;
+        let (distance, length, next) = match op.tag() {
+            MATCH => (op.value(), op.length(), [op.value(), r0, r1, r2]),
+            REPEAT => match op.value() {
+                0 => (r0, op.length(), [r0, r1, r2, r3]),
+                1 => (r1, op.length(), [r1, r0, r2, r3]),
+                2 => (r2, op.length(), [r2, r0, r1, r3]),
+                _ => (r3, op.length(), [r3, r0, r1, r2]),
+            },
+            REPEAT_LAST => (r0, self.last_length, self.reps),
+            LITERALS => {
+                self.at = start + op.value();
+                self.index += 1;
+                return;
             }
+            _ => {
+                self.at = start;
+                self.index += 1;
+                return;
+            }
+        };
+        if let Some(source) = start.checked_sub(distance) {
+            crate::simd::prefetch_read(bytes, source);
+        } else if before.is_empty() {
+            crate::simd::prefetch_read(bytes, (bytes.len() + start).wrapping_sub(distance));
         } else {
-            return false;
+            crate::simd::prefetch_read(before, (before.len() + start).wrapping_sub(distance));
         }
-        self.advance_unflushed(length);
-        true
+        self.reps = next;
+        self.last_length = length;
+        self.at = start + length;
+        self.index += 1;
+    }
+}
+
+/// Whole chunks, over-copying up to `SHORT_MATCH - 1` bytes past `count`, cost less than a `memcpy` call.
+#[inline(always)]
+fn copy_literals(bytes: &mut [u8], at: usize, literals: &[u8], count: usize) {
+    if count <= LITERAL_CHUNKS * SHORT_MATCH && literals.len() >= LITERAL_CHUNKS * SHORT_MATCH {
+        // The first chunk unconditionally: most runs fit it, so no branch asks.
+        let first: &[u8; SHORT_MATCH] = literals.first_chunk().expect("literals cover a chunk");
+        bytes[at..at + SHORT_MATCH].copy_from_slice(first);
+        for chunk in 1..count.div_ceil(SHORT_MATCH) {
+            let from = chunk * SHORT_MATCH;
+            let piece: &[u8; SHORT_MATCH] = literals[from..]
+                .first_chunk()
+                .expect("literals cover every chunk");
+            bytes[at + from..at + from + SHORT_MATCH].copy_from_slice(piece);
+        }
+    } else {
+        bytes[at..at + count].copy_from_slice(&literals[..count]);
     }
 }
 
@@ -754,6 +988,19 @@ fn repeat_length(tables: &ReaderTables, bits: &mut BitReader<'_>) -> Result<usiz
     let length_slot = tables.length.decode(bits)?;
     let length_extra = bits.read_bits(length_slot_extra_bits(length_slot))?;
     Ok(length_from_slot_parts(length_slot, length_extra))
+}
+
+/// A new distance pushes all four along; a repeat moves its own to the front.
+// Selects rather than branches, since the kinds of symbol interleave at random.
+#[inline(always)]
+fn moved(reps: [usize; 4], index: usize, distance: usize) -> [usize; 4] {
+    let [r0, r1, r2, r3] = reps;
+    [
+        distance,
+        select_unpredictable(index >= 1, r0, r1),
+        select_unpredictable(index >= 2, r1, r2),
+        select_unpredictable(index >= 3, r2, r3),
+    ]
 }
 
 /// `reps[index]` for an index below four, without indexing memory.
