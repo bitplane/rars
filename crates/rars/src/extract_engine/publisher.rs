@@ -52,6 +52,9 @@ pub(crate) struct Unpublished {
     pub(crate) hardlink_target: Option<PathBuf>,
     /// A directory whose existing time is taken just before it is published.
     pub(crate) time_on_publish: bool,
+    /// The Mark of the Web a directory takes once it is published. Files take
+    /// theirs as they are created.
+    pub(crate) directory_zone: Option<std::sync::Arc<crate::motw::Zone>>,
 }
 
 pub type PublishReport = dyn FnMut(&ExtractedOutput) + Send;
@@ -475,6 +478,9 @@ impl PublishStep for PublishState {
 
     fn publish(&mut self, mut next: Unpublished) -> crate::Result<()> {
         self.publish_one(&mut next)?;
+        if let Some(zone) = &next.directory_zone {
+            crate::motw::stamp(&next.output.path, zone);
+        }
         if let Some(report) = &mut self.on_published {
             report(&next.output);
         }

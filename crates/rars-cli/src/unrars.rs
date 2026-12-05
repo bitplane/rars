@@ -535,7 +535,8 @@ Switches
   -ol     Make symbolic links that stay inside the output; skip the rest
   -ola    Make every symbolic link as stored; nothing is written through one
   -ol-    Leave symbolic links out
-  -om     Mark extracted files with the archive's Mark of the Web zone (Windows);
+  -om     Mark extracted files with the archive's Mark of the Web zone, or on
+          macOS its quarantine;
           -om1 with the whole stream; -om=<ext;mask...> only those files;
           -om- not at all, the default
   -ai     Ignore file attributes: set no file or directory modes

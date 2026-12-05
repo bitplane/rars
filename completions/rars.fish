@@ -100,7 +100,7 @@ rename\t'Write beside an existing file as name(N).ext'"
 complete -c rars -n "__fish_rars_using_subcommand extract" -l symlinks -d 'Which symbolic links and junctions to make, like unrar -ol, -ola and -ol-; hard links and file copies are always made' -r -f -a "inside\t'Only those whose target stays inside the output directory; the rest are skipped and reported'
 all\t'Every one as stored, wherever it leads; nothing is ever written through one'
 skip\t'None'"
-complete -c rars -n "__fish_rars_using_subcommand extract" -l mark-of-the-web -d 'On Windows, what of the archive\'s Mark of the Web extracted files carry, like unrar -om and -om1' -r -f -a "off\t'None'
+complete -c rars -n "__fish_rars_using_subcommand extract" -l mark-of-the-web -d 'What of the archive\'s Mark of the Web extracted files carry, like unrar -om and -om1; on macOS, zone and everything carry its quarantine' -r -f -a "off\t'None'
 zone\t'The security zone alone, leaving out the download URLs'
 everything\t'The whole Zone.Identifier stream, download URLs included'"
 complete -c rars -n "__fish_rars_using_subcommand extract" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
@@ -134,7 +134,7 @@ rename\t'Write beside an existing file as name(N).ext'"
 complete -c rars -n "__fish_rars_using_subcommand x" -l symlinks -d 'Which symbolic links and junctions to make, like unrar -ol, -ola and -ol-; hard links and file copies are always made' -r -f -a "inside\t'Only those whose target stays inside the output directory; the rest are skipped and reported'
 all\t'Every one as stored, wherever it leads; nothing is ever written through one'
 skip\t'None'"
-complete -c rars -n "__fish_rars_using_subcommand x" -l mark-of-the-web -d 'On Windows, what of the archive\'s Mark of the Web extracted files carry, like unrar -om and -om1' -r -f -a "off\t'None'
+complete -c rars -n "__fish_rars_using_subcommand x" -l mark-of-the-web -d 'What of the archive\'s Mark of the Web extracted files carry, like unrar -om and -om1; on macOS, zone and everything carry its quarantine' -r -f -a "off\t'None'
 zone\t'The security zone alone, leaving out the download URLs'
 everything\t'The whole Zone.Identifier stream, download URLs included'"
 complete -c rars -n "__fish_rars_using_subcommand x" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r

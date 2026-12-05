@@ -105,6 +105,8 @@ pub(crate) struct StagedFile {
     early: Option<EarlyMetadata>,
     closed: std::sync::Arc<Closed>,
     created_modes: CreatedModes,
+    /// The source archive's Mark of the Web, stamped as the file is created.
+    zone: Option<std::sync::Arc<crate::motw::Zone>>,
 }
 
 /// What a [`StagedFile`] did as it closed.
@@ -118,7 +120,21 @@ pub(crate) struct Closed {
 impl StagedFile {
     /// Created on the thread that opens it, when that thread also writes it: quicker than at first write.
     pub(crate) fn create(&mut self) -> std::io::Result<()> {
-        self.file.file().map(drop)
+        self.file().map(drop)
+    }
+
+    /// Stamps the Mark of the Web on the file as it is created.
+    pub(crate) fn mark(&mut self, zone: Option<std::sync::Arc<crate::motw::Zone>>) {
+        self.zone = zone;
+    }
+
+    /// The file, created and stamped now if it isn't yet.
+    fn file(&mut self) -> std::io::Result<&mut std::fs::File> {
+        let file = self.file.file()?;
+        if let Some(zone) = self.zone.take() {
+            crate::motw::stamp_file(file, &zone);
+        }
+        Ok(file)
     }
 
     /// A file to create as `name` in `dir` once it is first used.
@@ -141,6 +157,7 @@ impl StagedFile {
             early,
             closed: std::sync::Arc::clone(&closed),
             created_modes,
+            zone: None,
         };
         (staged, closed)
     }
@@ -148,15 +165,15 @@ impl StagedFile {
 
 impl std::io::Write for StagedFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.file.write(buf)
+        self.file()?.write(buf)
     }
 
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        self.file.write_all(buf)
+        self.file()?.write_all(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
+        self.file()?.flush()
     }
 }
 
@@ -164,10 +181,14 @@ impl Drop for StagedFile {
     fn drop(&mut self) {
         let early = self.early;
         let created_modes = self.created_modes.clone();
+        let zone = self.zone.take();
         // An empty member nothing flushed is still a file.
         let Ok(file) = self.file.file() else {
             return;
         };
+        if let Some(zone) = zone {
+            crate::motw::stamp_file(file, &zone);
+        }
         self.closed
             .created
             .store(true, std::sync::atomic::Ordering::Release);

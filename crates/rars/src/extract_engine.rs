@@ -154,7 +154,7 @@ pub struct ExtractEngine<'a> {
     /// What each member opened and not yet settled left.
     unsettled: VecDeque<Opened>,
     /// The source archive's Mark of the Web, stamped on each file as it is created.
-    zone: Option<crate::motw::Zone>,
+    zone: Option<std::sync::Arc<crate::motw::Zone>>,
     /// Members outside this set are written without [`Self::zone`].
     marked: Option<Box<Selection<'a>>>,
 }
@@ -231,9 +231,10 @@ impl<'a> ExtractEngine<'a> {
     }
 
     /// Stamps what `policy` keeps of `archive`'s Mark of the Web on each file
-    /// written, on Windows, as [`crate::MarkOfTheWeb`] describes. Off unless set.
+    /// written, on Windows and macOS, as [`crate::MarkOfTheWeb`] describes. Off
+    /// unless set.
     pub fn mark_of_the_web(&mut self, archive: &crate::Archive, policy: crate::MarkOfTheWeb) {
-        self.zone = crate::motw::source_zone(archive, policy);
+        self.zone = crate::motw::source_zone(archive, policy).map(std::sync::Arc::new);
     }
 
     /// Stamps [`Self::mark_of_the_web`] only on the members `marked` selects.
@@ -242,7 +243,10 @@ impl<'a> ExtractEngine<'a> {
     }
 
     /// The Mark of the Web a file written for `meta` takes, if any.
-    fn zone_for(&self, meta: &crate::ExtractedEntryMeta) -> Option<&crate::motw::Zone> {
+    fn zone_for(
+        &self,
+        meta: &crate::ExtractedEntryMeta,
+    ) -> Option<&std::sync::Arc<crate::motw::Zone>> {
         self.zone
             .as_ref()
             .filter(|_| self.marked.as_ref().is_none_or(|marked| marked(meta)))
@@ -527,6 +531,7 @@ impl<'a> ExtractEngine<'a> {
                         self.restore_modes,
                         self.created_modes.clone(),
                     );
+                    file.mark(self.zone_for(meta).cloned());
                     if !self.written_elsewhere {
                         file.create()?;
                     }
@@ -551,7 +556,7 @@ impl<'a> ExtractEngine<'a> {
                     self.publisher.state().renames(),
                 )?;
                 self.record_staged_path(&path, meta.is_directory)?;
-                // The only way files are created on Windows, the one platform with streams.
+                // The only way files are created on Windows.
                 if let Some(zone) = self.zone_for(meta).filter(|_| !meta.is_directory) {
                     crate::motw::stamp(&path, zone);
                 }
@@ -579,6 +584,12 @@ impl<'a> ExtractEngine<'a> {
             redirection: false,
             hardlink_target: None,
             time_on_publish: !self.in_place && self.keep_directory_time,
+            // As macOS's own extractors do, so a bundle is checked as a whole;
+            // Windows' leave directories unmarked.
+            directory_zone: self
+                .zone_for(meta)
+                .filter(|_| meta.is_directory && cfg!(target_vendor = "apple"))
+                .cloned(),
         });
         Ok(writer)
     }
@@ -713,6 +724,7 @@ impl<'a> ExtractEngine<'a> {
             redirection: true,
             hardlink_target,
             time_on_publish: false,
+            directory_zone: None,
         });
         // The library reports a link once every member before it has settled.
         self.settled = self.unpublished.len();
@@ -1093,6 +1105,9 @@ impl<'a> ExtractEngine<'a> {
                 }
             }
         };
+        if let Some(zone) = self.zone_for(meta) {
+            crate::motw::stamp_file(&file, zone);
+        }
         let (writer, done) = crate::output_tree::HeldFile::new(file);
         let pending = Pending::InPlace(InPlace {
             file: done,
