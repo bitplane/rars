@@ -57,7 +57,7 @@ impl<R: Read, C: PayloadCipher> DecryptingReader<R, C> {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "write"))]
     pub(crate) fn inner(&self) -> &R {
         &self.inner
     }
