@@ -200,10 +200,6 @@ fn a_damaged_copy_written_to_a_readable_output_repairs_from_its_record() {
     };
     for quick_open in [false, true] {
         for &header_encryption in &header_encryption {
-            // Quick open is refused with encrypted headers.
-            if quick_open && header_encryption {
-                continue;
-            }
             let password = header_encryption.then_some(b"secret".as_slice());
             let case = format!("quick open {quick_open}, header encryption {header_encryption}");
             let archive = write(

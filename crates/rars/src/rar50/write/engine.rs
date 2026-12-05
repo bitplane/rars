@@ -27,9 +27,10 @@ use super::headers::write_vint;
 use super::headers::{
     block_header_image, encrypted_header_block, encrypted_main_header_block, file_specific,
     fresh_iv, header_encryption_keys, header_encryption_password, prepared_header_image,
-    repeated_header_image, stored_file_specific, write_end_header, write_extra_record,
-    write_file_encryption_record, write_hash_record_with_value, write_head_crypt,
-    write_main_header, HeaderEncryptionKeys, PreparedHeader, WriteKeys,
+    quick_open_parts, repeated_header_image, stored_file_specific, write_end_header,
+    write_extra_record, write_file_encryption_record, write_hash_record_with_value,
+    write_head_crypt, write_main_header, HeaderEncryptionKeys, PreparedHeader, QuickOpenEncryption,
+    WriteKeys,
 };
 use super::headers::{prepared_header_image_at_least, reserved_header_image};
 use super::layout::{recovery_covers, resolve_layout, settle_layout, LayoutInputs};
@@ -460,7 +461,15 @@ pub(super) fn write_archive<'a>(
     };
 
     let mut leading = Vec::<PreparedBlock>::with_capacity(2);
-    leading.push(producer_block(header_keys.as_ref(), resources)?);
+    // Behind encrypted headers UnRAR reads headers from the quick-open
+    // record only when a file comes right after the main header, so there
+    // the producer block goes after the files.
+    let mut trailing_producer = None;
+    if header_keys.is_some() && plan.quick_open {
+        trailing_producer = Some(producer_block(header_keys.as_ref(), resources)?);
+    } else {
+        leading.push(producer_block(header_keys.as_ref(), resources)?);
+    }
     if let Some(comment) = &plan.archive_comment {
         leading.push(prepare_comment(
             comment,
@@ -472,6 +481,14 @@ pub(super) fn write_archive<'a>(
     // Drawn here whether the main header goes out before the members or after,
     // so a seekable and a stream output draw in the same order.
     let main_iv = header_keys.as_ref().map(|_| fresh_iv()).transpose()?;
+    // With encrypted headers the quick-open data is encrypted too, under the
+    // header key with an IV of its own, drawn here for the same reason.
+    let quick_open_iv = header_keys
+        .as_ref()
+        .filter(|_| plan.quick_open)
+        .map(|_| fresh_iv())
+        .transpose()?;
+    let quick_open_cipher = header_keys.as_ref().zip(quick_open_iv);
     // Written in front of the first member, so a write that stops before any
     // member is ready leaves the output untouched. A caller's output may
     // already hold a prefix, so where the archive starts is returned.
@@ -664,6 +681,18 @@ pub(super) fn write_archive<'a>(
             )?;
         }
     }
+    if let Some(block) = trailing_producer {
+        match held.as_mut() {
+            Some(held) => held.push(block),
+            None => emit(
+                block,
+                &mut sink,
+                &mut mirror,
+                &mut quick_open_payload,
+                &mut written,
+            )?,
+        }
+    }
 
     let mut layout = None;
     if main_patched_in {
@@ -703,11 +732,10 @@ pub(super) fn write_archive<'a>(
             Error::InvalidArgument("RAR 5 locator offset outgrew its reserved width"),
         )?;
         if let Some((payload, checksum)) = quick_open {
-            let header = stored_service_header(
-                b"QO",
+            let header = quick_open_header(
                 payload.len(),
                 checksum,
-                &[],
+                quick_open_cipher,
                 header_keys.as_ref(),
                 resources,
             )?;
@@ -741,12 +769,10 @@ pub(super) fn write_archive<'a>(
                 }
                 offset += block.len()?;
             }
-            let payload_len = payload.len();
-            let header = stored_service_header(
-                b"QO",
-                payload_len,
-                checksum.finish(),
-                &[],
+            let header = quick_open_header(
+                payload.len(),
+                checksum,
+                quick_open_cipher,
                 header_keys.as_ref(),
                 resources,
             )?;
@@ -793,16 +819,15 @@ pub(super) fn write_archive<'a>(
 
     if let Some((prepared, mut payload)) = quick_open_payload {
         let patched = if quick_open_patched {
-            let payload_len = payload.len();
             let mut checksum = ChecksumSink::new(false);
             payload.copy_to(&mut checksum, resources)?;
-            let (specific, extra) =
-                stored_service_parts(b"QO", payload_len, checksum.crc.finish(), &[], resources)?;
+            let (data_len, specific, extra) =
+                quick_open_header_parts(payload.len(), checksum.crc, quick_open_cipher, resources)?;
             Some(repeated_header_image(
                 &prepared,
                 HEAD_SERVICE,
                 HFL_EXTRA | HFL_DATA,
-                Some(payload_len),
+                Some(data_len),
                 &specific,
                 &extra,
                 header_keys.as_ref(),
@@ -816,13 +841,15 @@ pub(super) fn write_archive<'a>(
             mirror: mirror.as_mut().map(|spool| spool as &mut dyn Write),
         };
         tee.write_all(patched.as_deref().unwrap_or(&prepared))?;
-        write_payload(
-            Payload::Packed(payload),
-            &mut tee,
-            resources,
-            plan.progress,
-            None,
-        )?;
+        let payload = match quick_open_cipher {
+            Some((keys, iv)) => Payload::Encrypted {
+                plain: Box::new(PlainPayload::Packed(payload)),
+                keys: keys.keys.clone(),
+                iv,
+            },
+            None => Payload::Packed(payload),
+        };
+        write_payload(payload, &mut tee, resources, plan.progress, None)?;
     }
 
     if let Some(recovery_percent) = plan.recovery_percent {
@@ -1021,7 +1048,7 @@ impl WrittenHeaders {
         mut self,
         quick_open_at: u64,
         resources: &WriterResources,
-    ) -> Result<(Spool, u32)> {
+    ) -> Result<(Spool, crate::crc32::Crc32)> {
         let mut payload = Spool::create(resources)?;
         let mut checksum = crate::crc32::Crc32::new();
         let mut header = Bytes::zeroed(self.longest, resources)?;
@@ -1036,7 +1063,7 @@ impl WrittenHeaders {
             )?;
         }
         payload.park();
-        Ok((payload, checksum.finish()))
+        Ok((payload, checksum))
     }
 }
 
@@ -1191,6 +1218,61 @@ fn append_quick_open_entry(
         payload_crc.update(part);
     }
     Ok(())
+}
+
+/// The quick-open service header for `records_len` bytes of records whose
+/// running CRC32 is `records_crc`.
+fn quick_open_header(
+    records_len: u64,
+    records_crc: crate::crc32::Crc32,
+    cipher: Option<(&HeaderEncryptionKeys, [u8; 16])>,
+    header_keys: Option<&HeaderEncryptionKeys>,
+    resources: &WriterResources,
+) -> Result<PreparedHeader> {
+    let (data_len, specific, extra) =
+        quick_open_header_parts(records_len, records_crc, cipher, resources)?;
+    prepared_header_image(
+        HEAD_SERVICE,
+        HFL_EXTRA | HFL_DATA,
+        Some(data_len),
+        &specific,
+        &extra,
+        header_keys,
+        resources,
+    )
+}
+
+/// The quick-open data length and header parts. With encrypted headers RAR
+/// encrypts the data too, under the header key with an IV of its own: the
+/// records are padded with zeros to the cipher block, the padded length is
+/// the size of both the data and what it unpacks to, and the CRC32 of the
+/// padded records is a MAC.
+fn quick_open_header_parts(
+    records_len: u64,
+    mut records_crc: crate::crc32::Crc32,
+    cipher: Option<(&HeaderEncryptionKeys, [u8; 16])>,
+    resources: &WriterResources,
+) -> Result<(u64, Bytes, Bytes)> {
+    let Some((keys, iv)) = cipher else {
+        let (specific, extra) =
+            quick_open_parts(records_len, records_crc.finish(), None, resources)?;
+        return Ok((records_len, specific, extra));
+    };
+    let data_len = padded_to_cipher_block(records_len)?;
+    // Fewer than sixteen bytes of padding.
+    records_crc.update(&[0; 15][..(data_len - records_len) as usize]);
+    let encryption = QuickOpenEncryption {
+        salt: keys.salt,
+        iv,
+        check_value: keys.keys.checked_password_record()?,
+    };
+    let (specific, extra) = quick_open_parts(
+        data_len,
+        keys.keys.checked_crc_mac(records_crc.finish())?,
+        Some(encryption),
+        resources,
+    )?;
+    Ok((data_len, specific, extra))
 }
 
 /// A stored service block borrowing a named payload such as a comment.
@@ -5007,11 +5089,13 @@ mod hashed_on_copy_tests {
 
     #[test]
     fn encrypted_archives_match_the_streamed_ones_under_the_same_entropy() {
-        let cases: [(bool, bool, Option<u64>); 4] = [
+        let cases: [(bool, bool, Option<u64>); 6] = [
             (false, false, None),
             (true, false, None),
             (false, true, None),
             (true, false, Some(5)),
+            (true, true, None),
+            (true, true, Some(5)),
         ];
         for (header_encryption, quick_open, recovery) in cases {
             if recovery.is_some() && !cfg!(feature = "recovery") {

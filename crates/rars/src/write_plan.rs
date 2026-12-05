@@ -163,8 +163,8 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
                 | ArchiveVersion::Rar50
                 | ArchiveVersion::Rar70
         ),
-        // Quick-open indexes headers, so it cannot cover encrypted ones, and
-        // no volume writer emits the index.
+        // No volume writer emits the quick-open index. With encrypted headers
+        // its data is encrypted under the header key, as RAR does.
         WriterOption::Feature(Feature::QuickOpen) => {
             family == ArchiveFamily::Rar50Plus && !shape.volumes
         }

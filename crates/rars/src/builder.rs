@@ -441,8 +441,8 @@ impl Builder {
 
     /// Write a quick-open record, a copy of the headers at the end of the
     /// archive that lets a reader list it without walking every member, as
-    /// rar's `-qo` does. RAR 5 and later, single archives only; it cannot be
-    /// combined with header encryption.
+    /// rar's `-qo` does. RAR 5 and later, single archives only. With header
+    /// encryption its data is encrypted under the header key, as RAR 7 does.
     pub fn quick_open(mut self, quick_open: bool) -> Self {
         self.quick_open = quick_open;
         self

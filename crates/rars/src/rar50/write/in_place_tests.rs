@@ -340,9 +340,16 @@ fn seeded_encrypted_outputs_differ_only_in_the_padded_size_field() {
     }
 }
 
-fn quick_open_records(archive: &[u8]) -> Vec<(usize, Vec<u8>)> {
-    let parsed = crate::rar50::Archive::parse(archive).unwrap();
-    let block_at = crate::detect::RAR50_SIGNATURE.len()
+/// The headers the quick-open record of `archive` repeats, each with the
+/// offset its record says the header is at. With encrypted headers the
+/// record's data is encrypted under the header key with an IV of its own and
+/// padded with zeros to the cipher block, and the padded length is its
+/// unpacked size, as RAR writes it.
+fn quick_open_records(archive: &[u8], lock: Encryption) -> Vec<(usize, Vec<u8>)> {
+    let password = lock.headers.then_some(PASSWORD);
+    let parsed = crate::rar50::Archive::parse_with_password(archive, password).unwrap();
+    // Locator offsets count from the main header.
+    let block_at = parsed.main.block.offset
         + parsed.main.locator().unwrap().quick_open_offset.unwrap() as usize;
     let service = parsed
         .services()
@@ -352,7 +359,31 @@ fn quick_open_records(archive: &[u8]) -> Vec<(usize, Vec<u8>)> {
         service.block.offset, block_at,
         "the locator points at the block"
     );
-    let payload = &archive[service.block.data_range.clone()];
+    let mut payload = archive[service.block.data_range.clone()].to_vec();
+    assert_eq!(service.encrypted, lock.headers);
+    #[cfg(feature = "encryption")]
+    if lock.headers {
+        let encryption = service.encryption.as_ref().unwrap();
+        let keys = crate::crypto::rar50::Rar50Keys::derive(
+            PASSWORD,
+            encryption.salt,
+            encryption.kdf_count,
+        )
+        .unwrap();
+        keys.check_password(&encryption.check_value.unwrap())
+            .unwrap();
+        assert_eq!(service.unpacked_size, payload.len() as u64);
+        assert_eq!(payload.len() % 16, 0);
+        crate::crypto::rar50::Rar50Cipher::new(keys.key, encryption.iv)
+            .decrypt_in_place(&mut payload)
+            .unwrap();
+        let padding = payload.iter().rev().take_while(|&&byte| byte == 0).count();
+        assert!(
+            padding < 16 || payload.is_empty(),
+            "{padding} bytes of padding"
+        );
+        payload.truncate(payload.len() - padding);
+    }
     let vint = |at: &mut usize| {
         let mut value = 0u64;
         for shift in (0..70).step_by(7) {
@@ -368,9 +399,12 @@ fn quick_open_records(archive: &[u8]) -> Vec<(usize, Vec<u8>)> {
     let mut records = Vec::new();
     let mut at = 0;
     while at < payload.len() {
-        at += 4;
+        let crc = u32::from_le_bytes(payload[at..at + 4].try_into().unwrap());
+        let start = at + 4;
+        at = start;
         let end = vint(&mut at);
         let end = at + end;
+        assert_eq!(crate::crc32::crc32(&payload[start..end]), crc);
         assert_eq!(vint(&mut at), 0);
         let distance = vint(&mut at);
         let len = vint(&mut at);
@@ -388,39 +422,40 @@ fn quick_open_repeats_every_header_as_finally_written() {
         noise(600 * 1024, 7),
         text(4096, 3),
     ];
-    let mut features = FeatureSet::store_only();
-    features.quick_open = true;
-    let options =
-        WriterOptions::new(crate::ArchiveVersion::Rar50, features).with_compression_level(1);
-    let write = |output: CallerOutput<'_>| {
-        write_archive_reporting(
-            &entries(&members, Encryption::headers_only(false)),
-            options,
-            ArchiveExtras::default(),
-            &WriterResources::default(),
-            None,
-            output.streaming_above(ABOVE),
-        )
-        .unwrap()
-    };
-    let mut seekable = Cursor::new(Vec::new());
-    write(CallerOutput::seekable(&mut seekable));
-    let mut streamed = Vec::new();
-    write(CallerOutput::stream(&mut streamed));
-    for archive in [seekable.into_inner(), streamed] {
-        assert_holds(&archive, &members, Encryption::headers_only(false));
-        let parsed = crate::rar50::Archive::parse(&archive).unwrap();
-        let headers: Vec<_> = parsed
-            .files()
-            .map(|file| {
-                (
-                    file.block.offset,
-                    archive[file.block.offset..file.block.header_range.end].to_vec(),
-                )
-            })
-            .collect();
-        assert_eq!(headers.len(), members.len());
-        assert_eq!(quick_open_records(&archive), headers);
+    for lock in header_encryption_cases() {
+        let mut options = options(lock);
+        options.features.quick_open = true;
+        let write = |output: CallerOutput<'_>| {
+            write_archive_reporting(
+                &entries(&members, lock),
+                options,
+                extras(lock),
+                &WriterResources::default(),
+                None,
+                output.streaming_above(ABOVE),
+            )
+            .unwrap()
+        };
+        let mut seekable = Cursor::new(Vec::new());
+        write(CallerOutput::seekable(&mut seekable));
+        let mut streamed = Vec::new();
+        write(CallerOutput::stream(&mut streamed));
+        for archive in [seekable.into_inner(), streamed] {
+            assert_holds(&archive, &members, lock);
+            let parsed =
+                crate::rar50::Archive::parse_with_password(&archive, lock.password()).unwrap();
+            let headers: Vec<_> = parsed
+                .files()
+                .map(|file| {
+                    (
+                        file.block.offset,
+                        archive[file.block.offset..file.block.data_range.start].to_vec(),
+                    )
+                })
+                .collect();
+            assert_eq!(headers.len(), members.len());
+            assert_eq!(quick_open_records(&archive, lock), headers);
+        }
     }
 }
 
@@ -447,7 +482,10 @@ fn quick_open_after_a_prefix_leaves_the_prefix_alone() {
     assert_eq!(output[..prefix.len()], prefix);
     let archive = &output[prefix.len()..];
     assert_holds(archive, &members, Encryption::headers_only(false));
-    assert_eq!(quick_open_records(archive).len(), members.len());
+    assert_eq!(
+        quick_open_records(archive, Encryption::headers_only(false)).len(),
+        members.len()
+    );
 }
 
 fn filtered(lock: Encryption) -> ArchiveExtras<'static> {
@@ -567,11 +605,7 @@ fn a_record_read_back_covers_headers_patched_in_place() {
         text(4096, 3),
     ];
     for lock in header_encryption_cases() {
-        // Quick open is refused with encrypted headers.
-        for quick_open in [false, true]
-            .into_iter()
-            .filter(|&on| !(on && lock.headers))
-        {
+        for quick_open in [false, true] {
             let mut options = options(lock);
             options.features.quick_open = quick_open;
             let mut output = Cursor::new(Vec::new());

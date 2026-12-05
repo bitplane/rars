@@ -12,7 +12,10 @@
 //! and leaves its length alone. That makes the fixed point cheap to solve here,
 //! over a few dozen bytes, instead of over the whole archive.
 
-use super::headers::{block_header_image, resolved_main_extra, stored_file_specific};
+use super::headers::{
+    block_header_image, quick_open_parts, resolved_main_extra, stored_file_specific,
+    QuickOpenEncryption,
+};
 use super::ArchiveMetadataEntry;
 use crate::detect::RAR50_SIGNATURE;
 use crate::rar50::{FHEXTRA_SUBDATA, HEAD_MAIN, HEAD_SERVICE, HFL_DATA, HFL_EXTRA};
@@ -99,9 +102,7 @@ pub(super) fn settle_layout(
 ) -> Result<ResolvedLayout> {
     let signature_len = RAR50_SIGNATURE.len() as u64;
     let quick_open_block_len = match inputs.quick_open_payload_len {
-        Some(payload_len) => {
-            stored_service_block_len(b"QO", payload_len, &[], inputs.header_encrypted, resources)?
-        }
+        Some(payload_len) => quick_open_block_len(payload_len, inputs.header_encrypted, resources)?,
         None => 0,
     };
 
@@ -212,6 +213,40 @@ pub(super) fn stored_service_block_len(
         .ok_or(Error::InvalidArgument("RAR 5 service block size overflows"))
 }
 
+/// Size of the quick-open block for `records_len` bytes of records, header and
+/// data together. With encrypted headers the data is encrypted too: padded to
+/// the cipher block, behind a header with an encryption record.
+pub(super) fn quick_open_block_len(
+    records_len: u64,
+    header_encrypted: bool,
+    resources: &WriterResources,
+) -> Result<u64> {
+    if !header_encrypted {
+        return stored_service_block_len(b"QO", records_len, &[], false, resources);
+    }
+    let data_len = records_len
+        .checked_next_multiple_of(16)
+        .ok_or(Error::InvalidArgument("RAR 5 service block size overflows"))?;
+    // The salt, IV, check value and CRC are fixed-width fields.
+    let encryption = QuickOpenEncryption {
+        salt: [0; 16],
+        iv: [0; 16],
+        check_value: [0; 12],
+    };
+    let (specific, extra) = quick_open_parts(data_len, 0, Some(encryption), resources)?;
+    let header = block_header_image(
+        HEAD_SERVICE,
+        HFL_EXTRA | HFL_DATA,
+        Some(data_len),
+        &specific,
+        &extra,
+        resources,
+    )?;
+    emitted_header_len(header.len() as u64, true)
+        .checked_add(data_len)
+        .ok_or(Error::InvalidArgument("RAR 5 service block size overflows"))
+}
+
 /// An encrypted header is a 16-byte IV followed by the plaintext padded up to
 /// the AES block size.
 fn emitted_header_len(plain_len: u64, header_encrypted: bool) -> u64 {
@@ -310,10 +345,8 @@ mod tests {
 
         if let Some(offset) = layout.recovery_offset {
             let quick_open_block_len = match inputs.quick_open_payload_len {
-                Some(len) => stored_service_block_len(
-                    b"QO",
+                Some(len) => quick_open_block_len(
                     len,
-                    &[],
                     inputs.header_encrypted,
                     &crate::WriterResources::default(),
                 )

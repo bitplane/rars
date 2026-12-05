@@ -189,6 +189,12 @@ fn identity_cases() -> Vec<Case> {
                 recovery: cfg!(feature = "recovery").then_some(5),
                 ..plain
             },
+            Case {
+                headers: true,
+                quick_open: true,
+                recovery: cfg!(feature = "recovery").then_some(5),
+                ..plain
+            },
         ]);
     }
     cases
