@@ -249,3 +249,88 @@ fn symbols_handed_back_mid_region_decode_as_the_model() {
         expected
     );
 }
+
+// Decode-ahead's workers decode operations through the same fast region,
+// and its replay copies them through lanes that stop at each flush.
+#[test]
+fn every_symbol_kind_decodes_ahead_across_the_edge_of_the_fast_region() {
+    for (seed, literal_alphabet) in [(1, 256), (2, 26)] {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+        let tokens = mixed_tokens(&mut rng, 700, literal_alphabet, 0, usize::MAX);
+        for count in 560..=700 {
+            let tokens = &tokens[..count];
+            let expected = model(Vec::new(), tokens);
+            let packed = encode_token_block(tokens, 0, DISTANCE_TABLE_SIZE_50, true).unwrap();
+            for workers in [1, 7] {
+                assert_eq!(
+                    streamed(
+                        &mut Unpack50Decoder::new().with_decode_workers(workers),
+                        &packed,
+                        expected.len(),
+                        DEFAULT_DICTIONARY_SIZE,
+                        false
+                    ),
+                    expected,
+                    "seed={seed}, count={count}, workers={workers}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_through_a_wrapped_ring_matches_the_model_at_one_two_and_many_threads() {
+    for dictionary in [4096, DEFAULT_DICTIONARY_SIZE] {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ 6);
+        let tokens = mixed_tokens(&mut rng, 40_000, 256, 0, dictionary);
+        let expected = model(Vec::new(), &tokens);
+        assert!(expected.len() > 8 * STREAM_FLUSH_THRESHOLD);
+        let packed = encode_token_block(&tokens, 0, DISTANCE_TABLE_SIZE_50, true).unwrap();
+        // No workers is one thread; one worker is two, with the calling thread.
+        for workers in [0, 1, 7] {
+            assert_eq!(
+                streamed(
+                    &mut Unpack50Decoder::new().with_decode_workers(workers),
+                    &packed,
+                    expected.len(),
+                    dictionary,
+                    false
+                ),
+                expected,
+                "dictionary={dictionary}, workers={workers}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_list_opening_on_repeats_reads_the_state_the_last_left() {
+    // Tests cap a list at 48 operations, so after the first four distances
+    // every match is a repeat and later lists open on the incoming state.
+    let mut tokens: Vec<EncodeToken> = (0..64u8).map(EncodeToken::Literal).collect();
+    let distances = [5, 17, 33, 61];
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ 7);
+    for index in 0..300 {
+        let distance = distances[if index < 4 { index } else { rng.below(4) }];
+        tokens.push(EncodeToken::Match {
+            length: 2 + index % 7,
+            distance,
+        });
+        tokens.push(EncodeToken::Literal(index as u8));
+    }
+    let expected = model(Vec::new(), &tokens);
+    let packed = encode_token_block(&tokens, 0, DISTANCE_TABLE_SIZE_50, true).unwrap();
+    for workers in [0, 1, 7] {
+        assert_eq!(
+            streamed(
+                &mut Unpack50Decoder::new().with_decode_workers(workers),
+                &packed,
+                expected.len(),
+                DEFAULT_DICTIONARY_SIZE,
+                false
+            ),
+            expected,
+            "workers={workers}"
+        );
+    }
+}

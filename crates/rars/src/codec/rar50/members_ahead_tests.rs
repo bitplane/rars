@@ -451,3 +451,29 @@ fn a_claim_a_failure_left_unused_is_not_replayed_for_the_next_member() {
         .unwrap();
     assert_eq!(decoded.to_vec(), text);
 }
+
+#[test]
+fn a_solid_chain_replays_alike_at_one_two_and_many_threads() {
+    let first = prose(30_000, 43);
+    let second = [&first[2_000..12_000], &prose(9_000, 47), &first[20_000..]].concat();
+    let members = [
+        Member {
+            stream: lz_stream(&first, &[], 5_000),
+            size: first.len(),
+            solid: false,
+        },
+        Member {
+            stream: lz_stream(&second, &first, 5_000),
+            size: second.len(),
+            solid: true,
+        },
+    ];
+    let serial = run_chain(&members, None);
+    assert_eq!(serial.outcomes[0].output.as_ref(), Ok(&first));
+    assert_eq!(serial.outcomes[1].output.as_ref(), Ok(&second));
+    for workers in [1, 7] {
+        let ahead = run_chain(&members, Some(workers));
+        assert_eq!(ahead.outcomes, serial.outcomes, "workers={workers}");
+        assert_eq!(ahead.claimed, [0, 1], "workers={workers}");
+    }
+}
