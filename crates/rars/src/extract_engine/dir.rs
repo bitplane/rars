@@ -81,6 +81,11 @@ impl<'a> DirExtraction<'a> {
         }
     }
 
+    /// See [`ExtractEngine::mark_of_the_web`].
+    pub fn mark_of_the_web(&mut self, archive: &crate::Archive, policy: crate::MarkOfTheWeb) {
+        self.engine.mark_of_the_web(archive, policy);
+    }
+
     /// See [`ExtractEngine::publish_waiter`].
     pub fn publish_waiter(&self) -> impl Fn() + Send + Sync + 'static {
         self.engine.publish_waiter()

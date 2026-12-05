@@ -153,6 +153,8 @@ pub struct ExtractEngine<'a> {
     may_publish_on_thread: bool,
     /// What each member opened and not yet settled left.
     unsettled: VecDeque<Opened>,
+    /// The source archive's Mark of the Web, stamped on each file as it is created.
+    zone: Option<crate::motw::Zone>,
 }
 
 /// What opening a member left, until it settles.
@@ -214,6 +216,7 @@ impl<'a> ExtractEngine<'a> {
             // In place, opening writes the destination; flattened, it claims names publishing keeps.
             may_publish_on_thread: !in_place && !flatten,
             unsettled: VecDeque::new(),
+            zone: None,
         };
         state
             .publisher
@@ -222,6 +225,12 @@ impl<'a> ExtractEngine<'a> {
         let on_thread = state.may_publish_on_thread;
         state.publisher.publish_on_thread(on_thread);
         state
+    }
+
+    /// Stamps what `policy` keeps of `archive`'s Mark of the Web on each file
+    /// written, on Windows, as [`crate::MarkOfTheWeb`] describes. Off unless set.
+    pub fn mark_of_the_web(&mut self, archive: &crate::Archive, policy: crate::MarkOfTheWeb) {
+        self.zone = crate::motw::source_zone(archive, policy);
     }
 
     /// For callers whose own output follows each publish as it happens.
@@ -527,6 +536,10 @@ impl<'a> ExtractEngine<'a> {
                     self.publisher.state().renames(),
                 )?;
                 self.record_staged_path(&path, meta.is_directory)?;
+                // The only way files are created on Windows, the one platform with streams.
+                if let Some(zone) = self.zone.as_ref().filter(|_| !meta.is_directory) {
+                    crate::motw::stamp(&path, zone);
+                }
                 (Some(path.clone()), path, None, writer)
             }
         };
@@ -643,6 +656,11 @@ impl<'a> ExtractEngine<'a> {
             publisher.forget_walks();
         }
         let (path, made) = created?;
+        if let Some(zone) = &self.zone {
+            if matches!(made, crate::output_links::MadeLink::Copy { .. }) {
+                crate::motw::stamp(&path, zone);
+            }
+        }
         if made == crate::output_links::MadeLink::Symlink {
             self.made_links.insert(relative.to_path_buf());
         }

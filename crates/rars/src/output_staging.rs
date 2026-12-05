@@ -304,6 +304,7 @@ fn copy_verified_output(source: &Path, destination: &Path) -> std::io::Result<()
         .create_new(true)
         .open(destination)?;
     std::io::copy(&mut File::open(source)?, &mut output)?;
+    crate::motw::carry(source, destination);
     Ok(())
 }
 

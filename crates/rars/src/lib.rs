@@ -135,6 +135,7 @@ mod rewrite_staging;
 pub use rewrite_staging::RewriteStaging;
 mod local_zone;
 mod memory_limit;
+mod motw;
 mod output_pipeline;
 mod simd;
 mod source;
@@ -181,6 +182,7 @@ pub use filename::{entry_relative_path, validate_entry_name};
 pub use filter::{
     formats_supporting_filter, FilterKind, FilterPolicy, FilterSpec, UnsupportedFilterKind,
 };
+pub use motw::MarkOfTheWeb;
 pub use output_staging::OverwritePolicy;
 #[cfg(any(feature = "write", feature = "recovery"))]
 pub use progress::{WriteOperation, WriteProgress, WriteProgressEvent};
@@ -967,6 +969,18 @@ impl Archive {
             Self::Rar13(_) => ArchiveFamily::Rar13,
             Self::Rar15To40(_) => ArchiveFamily::Rar15To40,
             Self::Rar50Plus(_) => ArchiveFamily::Rar50Plus,
+        }
+    }
+
+    /// The path an archive read from a file reads, so code beside the archive
+    /// can find filesystem metadata such as its Mark of the Web. `None` for an
+    /// archive read from memory or another reader, where the zone to propagate
+    /// is for the caller to know.
+    pub(crate) fn file_source_path(&self) -> Option<&Path> {
+        match self {
+            Self::Rar13(archive) => archive.source.file_path(),
+            Self::Rar15To40(archive) => archive.source.file_path(),
+            Self::Rar50Plus(archive) => archive.source.file_path(),
         }
     }
 
