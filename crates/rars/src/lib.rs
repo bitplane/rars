@@ -271,7 +271,7 @@ pub struct ArchiveReadOptions<'a> {
     /// The most pool threads that decode RAR5/7 blocks ahead of the output:
     /// one streamed member's, and in a solid archive, the members after the
     /// one being written; zero decodes on the calling thread alone. Unset
-    /// uses one fewer than the pool's threads, at most eight.
+    /// uses as many as the pool's threads, at most eight, and none at one.
     ///
     /// Output, errors and the point where a damaged member stops are the same
     /// at every setting. Each worker holds one batch of blocks, about 256 KiB
