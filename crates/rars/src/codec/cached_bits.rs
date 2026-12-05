@@ -57,6 +57,53 @@ impl<'a> CachedBits<'a> {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn byte_pos(&self) -> usize {
+        self.byte_pos
+    }
+
+    pub(super) fn input_len(&self) -> usize {
+        self.input.len()
+    }
+
+    /// [`Self::refill`] without its end test, for a caller that knows eight bytes lie ahead.
+    // Indexed rather than `get`: a quiet `None` would give the loop around it
+    // a second way out.
+    #[inline(always)]
+    pub(super) fn refill_ahead(&mut self) {
+        let bytes: [u8; 8] = self.input[self.byte_pos..self.byte_pos + 8]
+            .try_into()
+            .expect("eight bytes");
+        self.cache |= u64::from_be_bytes(bytes) >> self.cache_bits;
+        let whole = (64 - self.cache_bits) & !7;
+        self.byte_pos += (whole / 8) as usize;
+        self.cache_bits += whole;
+    }
+
+    #[inline(always)]
+    pub(super) fn ensure(&mut self, count: u32) {
+        if self.cache_bits < count {
+            self.refill_ahead();
+        }
+    }
+
+    /// [`Self::read_bits`] without its tests, for bits already buffered.
+    #[inline(always)]
+    pub(super) fn take(&mut self, count: u32) -> u32 {
+        debug_assert!(count <= 32 && count <= self.cache_bits);
+        // Two shifts, so a count of zero takes nothing rather than shifting by 64.
+        let value = ((self.cache >> 1) >> (63 - count)) as u32;
+        self.skip(count as usize);
+        value
+    }
+
+    /// [`Self::peek15`] without its refill, for 15 bits already buffered.
+    #[inline(always)]
+    pub(super) fn peek_buffered(&self) -> u32 {
+        debug_assert!(self.cache_bits >= 15);
+        (self.cache >> 49) as u32
+    }
+
     /// The next 15 bits, most significant first, with zeros past the end of
     /// the input, and how many of them are real (at most 15).
     #[inline(always)]
