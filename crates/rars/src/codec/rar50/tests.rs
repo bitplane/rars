@@ -278,6 +278,30 @@ fn bounded_reader_admits_input_before_reading_and_releases_on_errors() {
 }
 
 #[test]
+fn a_single_pass_parse_prices_under_a_limited_allowance() {
+    // Pricing once grows its token buffer under the member's allowance, which
+    // has a ceiling here, so the charge has to cover the old and new storage
+    // while the buffer grows.
+    let data: Vec<_> = (0..LZ_BLOCK_SIZE + 257)
+        .map(|i| ((i * 17) ^ (i >> 9)) as u8)
+        .collect();
+    let options = EncodeOptions::new(16)
+        .with_optimal_parse(true)
+        .with_max_match_distance(8192)
+        .with_parse_passes(1);
+    let expected = Unpack50Encoder::with_options(options)
+        .encode_member(&data, 0)
+        .unwrap();
+    let allowance = Allowance::limited(16 * 1024 * 1024);
+    let mut state = EncoderState::new(options, &allowance);
+    let packed = state.encode(&data, 0, None, None).unwrap();
+    assert_eq!(&*packed, expected);
+    drop(packed);
+    drop(state);
+    assert_eq!(allowance.used(), 0);
+}
+
+#[test]
 fn filtered_state_owns_transform_scratch_history_and_outputs() {
     let data: Vec<_> = (0..LZ_BLOCK_SIZE + 257)
         .map(|i| ((i * 17) ^ (i >> 9)) as u8)

@@ -4995,7 +4995,9 @@ fn price_optimal_tokens<T: From<EncodeToken>, const BOUNDED: bool>(
     let mut index = span;
     while index > 0 {
         if BOUNDED && reversed.len() == reversed.capacity() {
-            reversed.grow_in_place(reversed.capacity().max(2).saturating_mul(2).min(span))?;
+            // The tokens' budget may have a ceiling, so the charge covers the
+            // old and new storage while an allocator that copies holds both.
+            reversed.grow_exact(reversed.capacity().max(2).saturating_mul(2).min(span))?;
         }
         let length = arrive_length[index] as usize;
         if length == 0 {
