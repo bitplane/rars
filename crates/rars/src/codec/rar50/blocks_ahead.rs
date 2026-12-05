@@ -2,9 +2,10 @@
 //! reads ahead and replays them, so output and errors match the serial decoder.
 use super::block_ops::{skip_symbols, BlockOps, Reached, Repeats, Replay, Stop, Walked};
 use super::{
-    end_past_declared, enter, read_compressed_block_salvaging, read_table_lengths_with_allowance,
-    refuse_stream_past_declared, BitReader, DecodedChunk, Error, OwnedCompressedBlock,
-    PendingFilter, ReaderState, ReaderTables, Result, StreamDecodeError, StreamingOutput,
+    end_past_declared, enter, enter_reusing, read_compressed_block_salvaging,
+    read_table_lengths_with_allowance, refuse_stream_past_declared, BitReader, DecodedChunk, Error,
+    OwnedCompressedBlock, PendingFilter, ReaderState, ReaderTables, Result, StreamDecodeError,
+    StreamingOutput,
 };
 use crate::codec::workspace::Allowance;
 use std::collections::VecDeque;
@@ -21,6 +22,49 @@ pub(super) const BATCH_BYTES: usize = 256 * 1024;
 pub(super) const BATCH_BYTES: usize = 256;
 
 pub(super) type Tables = Arc<ReaderTables>;
+
+/// Fresh tables per block, freed on the replaying thread, leave pages in every core's malloc cache.
+#[derive(Default)]
+pub(super) struct Spare {
+    ops: Mutex<Vec<BlockOps>>,
+    tables: Mutex<Vec<ReaderTables>>,
+}
+
+impl Spare {
+    fn ops(&self) -> BlockOps {
+        let mut ops = lock(&self.ops).pop().unwrap_or_default();
+        ops.clear();
+        ops
+    }
+
+    fn enter(
+        &self,
+        block: &OwnedCompressedBlock,
+        algorithm_version: u8,
+        previous: Option<&Tables>,
+    ) -> Result<(Tables, usize)> {
+        let reuse = block
+            .header
+            .has_tables
+            .then(|| lock(&self.tables).pop())
+            .flatten();
+        enter_reusing(block, algorithm_version, previous, reuse)
+    }
+
+    pub(super) fn keep(&self, ops: BlockOps, tables: Vec<Tables>) {
+        lock(&self.ops).push(ops);
+        let mut spare = lock(&self.tables);
+        spare.extend(
+            tables
+                .into_iter()
+                .filter_map(|tables| Arc::try_unwrap(tables).ok()),
+        );
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Operations for a batch's blocks up to `stop`, which ended block `index`.
 pub(super) struct Decoded {
@@ -65,6 +109,7 @@ impl Batch {
     /// Decodes blocks from `index` on until one does not end cleanly.
     pub(super) fn decode_from(
         &self,
+        spare: &Spare,
         index: usize,
         ops: &mut BlockOps,
         tables: &mut Vec<Tables>,
@@ -72,7 +117,7 @@ impl Batch {
         for index in index..self.blocks.len() {
             let block = &self.blocks[index];
             let previous = tables.last().or(self.inherited.as_ref());
-            let (entered, bit_pos) = match enter(block, self.algorithm_version, previous) {
+            let (entered, bit_pos) = match spare.enter(block, self.algorithm_version, previous) {
                 Ok(entered) => entered,
                 Err(error) => return (index, Stop::Failed(error)),
             };
@@ -86,11 +131,10 @@ impl Batch {
         (self.blocks.len() - 1, Stop::BlockEnd)
     }
 
-    fn decode(&self, spare: &Mutex<Vec<BlockOps>>) -> Decoded {
-        let mut ops = spare.lock().unwrap().pop().unwrap_or_default();
-        ops.clear();
+    fn decode(&self, spare: &Spare) -> Decoded {
+        let mut ops = spare.ops();
         let mut tables = Vec::with_capacity(self.blocks.len());
-        let (index, stop) = self.decode_from(0, &mut ops, &mut tables);
+        let (index, stop) = self.decode_from(spare, 0, &mut ops, &mut tables);
         Decoded {
             ops,
             index,
@@ -100,7 +144,7 @@ impl Batch {
     }
 
     /// A worker's turn: skipped if the batch was claimed or the decode ended.
-    pub(super) fn run(&self, spare: &Mutex<Vec<BlockOps>>, abandoned: &AtomicBool) {
+    pub(super) fn run(&self, spare: &Spare, abandoned: &AtomicBool) {
         {
             let mut turn = self.turn.lock().unwrap();
             if abandoned.load(Ordering::Relaxed) || !matches!(*turn, Turn::Queued) {
@@ -114,7 +158,7 @@ impl Batch {
     }
 
     /// Decodes here if no worker has started, so this never waits on idle work.
-    pub(super) fn take(&self, spare: &Mutex<Vec<BlockOps>>) -> Decoded {
+    pub(super) fn take(&self, spare: &Spare) -> Decoded {
         let mut turn = self.turn.lock().unwrap();
         loop {
             match std::mem::replace(&mut *turn, Turn::Running) {
@@ -298,7 +342,7 @@ impl ReaderState {
     pub(super) fn replay_batch(
         &mut self,
         batch: &Batch,
-        spare: &Mutex<Vec<BlockOps>>,
+        spare: &Spare,
         out: &mut Replay<'_, '_>,
         reached_tables: &mut Option<Tables>,
     ) -> (Result<()>, usize) {
@@ -347,7 +391,7 @@ impl ReaderState {
                     (index, stop)
                 }
                 Stop::BlockEnd if index + 1 == batch.blocks.len() => break Ok(()),
-                Stop::BlockEnd => batch.decode_from(index + 1, &mut ops, &mut tables),
+                Stop::BlockEnd => batch.decode_from(spare, index + 1, &mut ops, &mut tables),
             };
         };
         if let Some(reached) = reached.blocks.checked_sub(1) {
@@ -356,9 +400,7 @@ impl ReaderState {
         if in_symbols {
             *reached_tables = None;
         }
-        if let Ok(mut spare) = spare.lock() {
-            spare.push(ops);
-        }
+        spare.keep(ops, tables);
         (replayed, reached.blocks)
     }
 
@@ -386,7 +428,7 @@ impl ReaderState {
             unparsed: None,
             done: false,
         };
-        let spare = Mutex::new(Vec::new());
+        let spare = Spare::default();
         let abandoned = AtomicBool::new(false);
 
         let pool = decode_pool(workers);
@@ -457,7 +499,9 @@ impl ReaderState {
                             (index, stop)
                         }
                         Stop::BlockEnd if index + 1 == batch.blocks.len() => break Ok(()),
-                        Stop::BlockEnd => batch.decode_from(index + 1, &mut ops, &mut tables),
+                        Stop::BlockEnd => {
+                            batch.decode_from(&spare, index + 1, &mut ops, &mut tables)
+                        }
                     };
                 };
                 if let Some(reached) = reached.blocks.checked_sub(1) {
@@ -467,7 +511,7 @@ impl ReaderState {
                     reached_tables = None;
                 }
                 replayed?;
-                spare.lock().unwrap().push(ops);
+                spare.keep(ops, tables);
                 if output.written() >= output_size {
                     let mut rest = enter_blocks_past_declared(
                         &batch.blocks[reached.blocks..],

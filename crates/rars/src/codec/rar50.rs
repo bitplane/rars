@@ -274,17 +274,28 @@ struct ReaderTables {
     align_mode: bool,
 }
 impl ReaderTables {
+    fn assign(&mut self, lengths: &OwnedLengths) -> Result<()> {
+        self.main.assign(&lengths.main)?;
+        self.distance.assign(&lengths.distance)?;
+        self.align.assign(&lengths.align)?;
+        self.length.assign(&lengths.length)?;
+        self.align_mode = lengths
+            .align
+            .iter()
+            .any(|&length| length != 0 && length != 4);
+        Ok(())
+    }
+
     fn from_lengths(lengths: &OwnedLengths, allowance: &Allowance) -> Result<Self> {
-        Ok(Self {
-            main: HuffmanState::from_lengths(&lengths.main, allowance)?,
-            distance: HuffmanState::from_lengths(&lengths.distance, allowance)?,
-            align: HuffmanState::from_lengths(&lengths.align, allowance)?,
-            length: HuffmanState::from_lengths(&lengths.length, allowance)?,
-            align_mode: lengths
-                .align
-                .iter()
-                .any(|&length| length != 0 && length != 4),
-        })
+        let mut tables = Self {
+            main: HuffmanState::with_allowance(allowance),
+            distance: HuffmanState::with_allowance(allowance),
+            align: HuffmanState::with_allowance(allowance),
+            length: HuffmanState::with_allowance(allowance),
+            align_mode: false,
+        };
+        tables.assign(lengths)?;
+        Ok(tables)
     }
 }
 
@@ -2839,6 +2850,15 @@ fn enter(
     algorithm_version: u8,
     previous: Option<&Arc<ReaderTables>>,
 ) -> Result<(Arc<ReaderTables>, usize)> {
+    enter_reusing(block, algorithm_version, previous, None)
+}
+
+fn enter_reusing(
+    block: &OwnedCompressedBlock,
+    algorithm_version: u8,
+    previous: Option<&Arc<ReaderTables>>,
+    reuse: Option<ReaderTables>,
+) -> Result<(Arc<ReaderTables>, usize)> {
     if !block.header.has_tables {
         return previous
             .map(|tables| (Arc::clone(tables), 0))
@@ -2847,7 +2867,13 @@ fn enter(
     let allowance = block.payload.allowance();
     let (lengths, table_bits) =
         read_table_lengths_with_allowance(&block.payload, algorithm_version, &allowance)?;
-    let tables = ReaderTables::from_lengths(&lengths, &allowance)?;
+    let tables = match reuse {
+        Some(mut tables) => {
+            tables.assign(&lengths)?;
+            tables
+        }
+        None => ReaderTables::from_lengths(&lengths, &allowance)?,
+    };
     Ok((Arc::new(tables), table_bits))
 }
 
@@ -3289,7 +3315,18 @@ impl HuffmanState {
     pub fn is_empty(&self) -> bool {
         self.state.is_empty()
     }
+    fn with_allowance(allowance: &Allowance) -> Self {
+        Self {
+            state: super::canonical::Huffman::with_allowance(allowance),
+            literals: ByteLiterals::Scalar,
+        }
+    }
     fn from_lengths(lengths: &[u8], allowance: &Allowance) -> Result<Self> {
+        let mut table = Self::with_allowance(allowance);
+        table.assign(lengths)?;
+        Ok(table)
+    }
+    fn assign(&mut self, lengths: &[u8]) -> Result<()> {
         let mut count = [0u16; 16];
         for &length in lengths {
             if length > 15 {
@@ -3302,11 +3339,9 @@ impl HuffmanState {
             }
         }
         validate_huffman_counts(&count)?;
-
-        Ok(Self {
-            state: super::canonical::Huffman::from_counts_with_lookup(lengths, count, allowance)?,
-            literals: ByteLiterals::of(lengths, &count),
-        })
+        self.state.assign_with_lookup(lengths, count)?;
+        self.literals = ByteLiterals::of(lengths, &count);
+        Ok(())
     }
     fn try_clone(&self) -> Result<Self> {
         Ok(Self {
