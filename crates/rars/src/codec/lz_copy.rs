@@ -9,9 +9,9 @@ use super::workspace::Buffer;
 use super::Result;
 
 // Matches up to this long are copied without a call to `memcpy`.
-const SHORT_MATCH: usize = 64;
+pub(super) const SHORT_MATCH: usize = 64;
 // Matches at least this far back are copied in blocks of this width.
-const COPY_WIDTH: usize = 16;
+pub(super) const COPY_WIDTH: usize = 16;
 /// Literals decoded per burst before the loop polls again.
 pub(super) const LITERAL_BURST: usize = 256;
 
@@ -60,6 +60,92 @@ pub(super) fn append_match(output: &mut Buffer<u8>, distance: usize, length: usi
         }
     }
     Ok(())
+}
+
+/// Fixed-width copies cost less than a `memmove` call; the caller leaves room for up to `COPY_WIDTH - 1` bytes past the match.
+// Exact for a source at least `COPY_WIDTH` back, since each stride then reads
+// only bytes already in place. Up to `SHORT_MATCH` bytes take no loop.
+#[inline(always)]
+pub(super) fn stride_copy(bytes: &mut [u8], src: usize, at: usize, length: usize) {
+    debug_assert!(at - src >= COPY_WIDTH);
+    let stride = |bytes: &mut [u8], offset: usize| {
+        let chunk = stride_at(bytes, src + offset);
+        bytes[at + offset..at + offset + COPY_WIDTH].copy_from_slice(&chunk);
+    };
+    stride(bytes, 0);
+    if length > COPY_WIDTH {
+        stride(bytes, COPY_WIDTH);
+        if length > 2 * COPY_WIDTH {
+            stride(bytes, 2 * COPY_WIDTH);
+            if length > 3 * COPY_WIDTH {
+                stride(bytes, 3 * COPY_WIDTH);
+                long_strides(bytes, src, at, length);
+            }
+        }
+    }
+}
+
+// A call to `memmove` per match cost more than these copies.
+#[inline(never)]
+fn long_strides(bytes: &mut [u8], src: usize, at: usize, length: usize) {
+    let mut offset = SHORT_MATCH;
+    while offset < length {
+        let chunk = stride_at(bytes, src + offset);
+        bytes[at + offset..at + offset + COPY_WIDTH].copy_from_slice(&chunk);
+        offset += COPY_WIDTH;
+    }
+}
+
+#[inline(always)]
+fn stride_at(bytes: &[u8], from: usize) -> [u8; COPY_WIDTH] {
+    bytes[from..from + COPY_WIDTH]
+        .try_into()
+        .expect("fixed-width slice")
+}
+
+/// [`stride_copy`]'s step between two slices.
+#[inline(always)]
+pub(super) fn copy_stride(from: &[u8], src: usize, to: &mut [u8], at: usize) {
+    to[at..at + COPY_WIDTH].copy_from_slice(&stride_at(from, src));
+}
+
+/// The general match copy, for one that must neither reach the ring's end nor overwrite source bytes it has yet to read.
+// A source before the ring's start (`distance > at`) wraps to its end.
+pub(super) fn ring_copy(ring: &mut [u8], at: usize, distance: usize, length: usize) {
+    let size = ring.len();
+    debug_assert!(at + length <= size && (1..=size).contains(&distance));
+    let mut done = 0;
+    while done < length {
+        let pos = at + done;
+        if distance <= pos {
+            if distance == 1 {
+                let byte = ring[pos - 1];
+                ring[pos..at + length].fill(byte);
+                return;
+            }
+            let start = pos - distance;
+            if length - done <= SHORT_MATCH {
+                // A call to `memmove` per run cost more than the copy.
+                for i in 0..length - done {
+                    ring[pos + i] = ring[start + i];
+                }
+                return;
+            }
+            // Bytes from `start` repeat with the match's period, so each copy
+            // can take all that is in place: overlapping runs double.
+            while done < length {
+                let take = (length - done).min(at + done - start);
+                ring.copy_within(start..start + take, at + done);
+                done += take;
+            }
+            return;
+        }
+        let src = pos + size - distance;
+        let take = (length - done).min(size - src);
+        let (front, back) = ring.split_at_mut(src);
+        front[pos..pos + take].copy_from_slice(&back[..take]);
+        done += take;
+    }
 }
 
 /// Whether `table`'s lookup decodes the next symbol to a literal.

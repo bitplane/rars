@@ -5985,5 +5985,9 @@ mod tests;
 mod pricing_tests;
 
 #[cfg(test)]
+#[path = "one_pass_tests.rs"]
+mod one_pass_tests;
+
+#[cfg(test)]
 #[path = "literal_pricing_tests.rs"]
 mod literal_pricing_tests;

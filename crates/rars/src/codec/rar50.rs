@@ -21,6 +21,7 @@ mod members_ahead;
 ))]
 pub(crate) use members_ahead::{Claimed, MembersAhead, Offered};
 mod filter_thread;
+mod one_pass;
 #[cfg(all(test, feature = "write", feature = "parallel"))]
 pub(crate) use encoder::adopted_trees;
 #[cfg(feature = "write")]
@@ -62,6 +63,8 @@ pub const LENGTH_TABLE_SIZE: usize = 44;
 const DEFAULT_DICTIONARY_SIZE: usize = 4 * 1024 * 1024;
 const MAX_INITIAL_OUTPUT_CAPACITY: usize = 1024 * 1024;
 const STREAM_FLUSH_THRESHOLD: usize = 64 * 1024;
+// Output a buffered member's one-pass region zeroes and fills at a time.
+const ONE_PASS_FLAT_BYTES: usize = 16 * 1024;
 // Literals decoded per burst before the loop polls again.
 const LITERAL_BURST: usize = 256;
 /// The longest filter the streaming decoder holds back to apply in place:
@@ -1016,7 +1019,26 @@ impl ReaderState {
                 let payload_bits = block.header.payload_bits;
 
                 let mut poller = self.read_control.poller();
+                let fast_end = if mode.uses_lz() {
+                    one_pass::fast_end(&bits, payload_bits)
+                } else {
+                    0
+                };
                 while bits.position() < payload_bits && output.len() < output_size {
+                    if bits.byte_pos() < fast_end {
+                        self.one_pass(
+                            &tables,
+                            &mut bits,
+                            fast_end,
+                            payload_bits,
+                            &mut output,
+                            output_size,
+                            dictionary_size,
+                        );
+                        if bits.position() >= payload_bits || output.len() >= output_size {
+                            break;
+                        }
+                    }
                     poller.check_codec(output.len())?;
                     let symbol = tables.main.decode(&mut bits)?;
                     match symbol {
@@ -1445,7 +1467,21 @@ impl ReaderState {
             let payload_bits = block.header.payload_bits;
 
             let mut poller = self.read_control.poller();
+            let fast_end = one_pass::fast_end(&bits, payload_bits);
             while bits.position() < payload_bits && output.written() < output_size {
+                if bits.byte_pos() < fast_end {
+                    output.one_pass(
+                        &tables,
+                        &mut bits,
+                        fast_end,
+                        payload_bits,
+                        &mut self.reps,
+                        &mut self.last_length,
+                    );
+                    if bits.position() >= payload_bits || output.written() >= output_size {
+                        break;
+                    }
+                }
                 poller.check_codec(output.written())?;
                 let symbol = tables.main.decode(&mut bits)?;
                 match symbol {
@@ -1636,6 +1672,51 @@ impl ReaderState {
             }
         }
         self.remember_history(&bytes, dictionary_size)
+    }
+
+    /// A few pages at a time, since the spare capacity is zeroed before the region fills it.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn one_pass(
+        &mut self,
+        tables: &ReaderTables,
+        bits: &mut BitReader<'_>,
+        fast_end: usize,
+        payload_bits: usize,
+        output: &mut Buffer<u8>,
+        output_size: usize,
+        dictionary_size: usize,
+    ) {
+        let at = output.len();
+        let room = (output_size - at)
+            .min(ONE_PASS_FLAT_BYTES)
+            .min(output.capacity().saturating_sub(at + SHORT_MATCH));
+        if room == 0 {
+            return;
+        }
+        // Within the capacity, so nothing is charged and nothing can fail.
+        if output.resize(at + room + SHORT_MATCH, 0).is_err() {
+            return;
+        }
+        let mut lane = one_pass::Lane {
+            bytes: &mut output[..],
+            before: &self.history[self.history.len() - self.history_window..],
+            at,
+            stop: at + room,
+            window: self.history_window + at,
+            dictionary: dictionary_size,
+        };
+        one_pass::decode(
+            tables,
+            bits,
+            fast_end,
+            payload_bits,
+            &mut self.reps,
+            &mut self.last_length,
+            &mut lane,
+        );
+        let end = lane.at;
+        output.truncate(end);
     }
 
     fn reset(&mut self) {
@@ -2133,6 +2214,57 @@ impl StreamingOutput {
         debug_assert!(self.all_zero);
         let room = self.history_limit.saturating_sub(self.ring.window());
         self.ring.zeros += count.min(room);
+    }
+
+    /// Bounded so no symbol the region takes could flush, grow or wrap the ring, or pass the limit.
+    #[inline(always)]
+    fn one_pass(
+        &mut self,
+        tables: &ReaderTables,
+        bits: &mut BitReader<'_>,
+        fast_end: usize,
+        payload_bits: usize,
+        reps: &mut [usize; 4],
+        last_length: &mut usize,
+    ) {
+        // Zeroes are implied rather than stored while every byte is zero.
+        if self.all_zero {
+            return;
+        }
+        let end = self.ring.end;
+        let capacity = self.ring.capacity();
+        // The flush comes at the threshold, so a symbol must end short of it.
+        let mut room = (STREAM_FLUSH_THRESHOLD - 1)
+            .saturating_sub(self.pending)
+            .min(self.output_limit - self.written)
+            .min(capacity.saturating_sub(end + SHORT_MATCH));
+        if capacity < self.max_capacity {
+            room = room.min(capacity.saturating_sub(self.ring.len + SHORT_MATCH));
+        }
+        if room == 0 {
+            return;
+        }
+        let mut lane = one_pass::Lane {
+            bytes: &mut self.ring.bytes[..],
+            before: &[],
+            at: end,
+            stop: end + room,
+            window: self.ring.len,
+            dictionary: self.dictionary_size,
+        };
+        one_pass::decode(
+            tables,
+            bits,
+            fast_end,
+            payload_bits,
+            reps,
+            last_length,
+            &mut lane,
+        );
+        let count = lane.at - end;
+        self.ring.advance(count);
+        self.pending += count;
+        self.written += count;
     }
 
     /// The usual match needs no flush, growth or sink call; false leaves it to the general copy.
