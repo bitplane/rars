@@ -1539,10 +1539,6 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
     if rar13_volumes && input_paths.len() != 1 {
         return Err(RAR13_VOLUME_INPUTS.into());
     }
-    // Quick-open indexes plaintext headers, so the two cannot combine.
-    if family == rars::ArchiveFamily::Rar50Plus && quick_open && header_encryption {
-        return Err("RAR 5 quick-open cannot be combined with header encryption".into());
-    }
 
     if rar13_volumes {
         let input = &input_paths[0];
