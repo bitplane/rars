@@ -1667,10 +1667,11 @@ impl RarFile {
     /// `"skip"` makes none, without a warning. A hard link or file copy to a link
     /// left out fails as its own member.
     ///
-    /// `mark_of_the_web`, on Windows, chooses what of a `RarFile` opened from a
-    /// path's Mark of the Web each extracted file carries: `"zone"` (the
-    /// default) its security zone alone, `"everything"` its whole
-    /// `Zone.Identifier` stream, download URLs included, or `"off"` none.
+    /// `mark_of_the_web` chooses what of a `RarFile` opened from a path's Mark
+    /// of the Web each extracted file carries: `"zone"` (the default) its
+    /// security zone alone, `"everything"` its whole `Zone.Identifier` stream,
+    /// download URLs included, or `"off"` none. On macOS either of the first
+    /// two carries the archive's quarantine; elsewhere it does nothing.
     ///
     /// `on_member_error` carries on past members that fail, as `testrar` does,
     /// and none of their output is kept. It can't be combined with `members`.

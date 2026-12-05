@@ -47,8 +47,8 @@ pub struct ExtractDirOptions<'a> {
     /// Which symbolic links and junctions are made. [`SymlinkPolicy::Inside`] by default.
     pub symlinks: SymlinkPolicy,
     /// What of the source archive's Mark of the Web extracted files carry. See
-    /// [`crate::MarkOfTheWeb`]; [`crate::MarkOfTheWeb::Zone`] by default. On
-    /// every platform but Windows there is no stream and this does nothing.
+    /// [`crate::MarkOfTheWeb`]; [`crate::MarkOfTheWeb::Zone`] by default. Only
+    /// Windows and macOS mark files; elsewhere this does nothing.
     pub motw: crate::MarkOfTheWeb,
 }
 
@@ -123,7 +123,7 @@ impl<'a> ExtractDirOptions<'a> {
     }
 
     /// Sets what of the source archive's Mark of the Web extracted files carry,
-    /// on Windows. See [`Self::motw`].
+    /// on Windows and macOS. See [`Self::motw`].
     #[must_use]
     pub fn with_motw(mut self, motw: crate::MarkOfTheWeb) -> Self {
         self.motw = motw;
@@ -176,9 +176,9 @@ impl Archive {
     /// verifies, so a member that fails leaves nothing at its destination; an
     /// existing hard link, FIFO or symbolic link there is never written
     /// through. Modes are restored as [`ExtractDirOptions::restore_modes`]
-    /// says. On Windows each file is stamped as it is created with the
-    /// archive's Mark of the Web, as [`ExtractDirOptions::motw`] chooses, so
-    /// even the files a failed run keeps carry it.
+    /// says. On Windows and macOS each file is stamped as it is created with
+    /// the archive's Mark of the Web, as [`ExtractDirOptions::motw`] chooses,
+    /// so even the files a failed run keeps carry it.
     ///
     /// Links are created: symbolic links and junctions as
     /// [`ExtractDirOptions::symlinks`] says, by default only when their target

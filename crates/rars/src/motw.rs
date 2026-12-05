@@ -13,9 +13,13 @@
 //! can choose more or less of the stream. Unblocking the archive in Windows
 //! deletes its stream, which leaves nothing to carry.
 //!
-//! Alternate data streams exist only on Windows's NTFS. Reading and writing
-//! them are compiled out elsewhere, and [`MarkOfTheWeb`] is then a no-op;
-//! only the stream's parsing below runs on every platform, so the stamp's
+//! macOS has the same idea in the `com.apple.quarantine` extended attribute,
+//! which Gatekeeper checks before running what carries it. It is copied as it
+//! is under either choice: it holds no download address, only a key to the
+//! user's own quarantine database, where the address stays behind.
+//!
+//! Elsewhere there is neither, and [`MarkOfTheWeb`] is a no-op; only the
+//! Windows stream's parsing below runs on every platform, so the stamp's
 //! shape is tested anywhere.
 
 use std::path::Path;
@@ -26,8 +30,9 @@ use std::path::Path;
 ///
 /// The stream's security zone is what makes Windows treat a file as coming
 /// from the internet; the download URLs stored beside it say where it came
-/// from. The default, [`Self::Zone`], carries the zone alone. Off Windows
-/// there is no stream and every choice does nothing.
+/// from. The default, [`Self::Zone`], carries the zone alone. On macOS
+/// `Zone` and `Everything` both carry the archive's quarantine, directories
+/// included; elsewhere every choice does nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum MarkOfTheWeb {
@@ -44,9 +49,9 @@ pub enum MarkOfTheWeb {
 /// A `Zone.Identifier` stream stamped on extracted files, read from the
 /// archive once so every stamp carries the same content.
 pub(crate) struct Zone {
-    /// Only the Windows marking reads it; elsewhere just carrying the type
-    /// past the engine is enough.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Only Windows and macOS read it; elsewhere just carrying the type past
+    /// the engine is enough.
+    #[cfg_attr(not(any(windows, target_vendor = "apple")), allow(dead_code))]
     content: Vec<u8>,
 }
 
@@ -75,12 +80,24 @@ fn read_zone(path: &Path, policy: MarkOfTheWeb) -> Option<Zone> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_vendor = "apple")]
+fn read_zone(path: &Path, _policy: MarkOfTheWeb) -> Option<Zone> {
+    // Values are a few dozen bytes; one longer than this is no quarantine
+    // Gatekeeper wrote.
+    let mut content = vec![0; 1024];
+    let len = rustix::fs::getxattr(path, QUARANTINE, &mut content[..]).ok()?;
+    content.truncate(len);
+    Some(Zone { content })
+}
+
+#[cfg(not(any(windows, target_vendor = "apple")))]
 fn read_zone(_path: &Path, _policy: MarkOfTheWeb) -> Option<Zone> {
-    // No alternate data streams to read: the platform cannot have marked the
-    // archive, so there is nothing to propagate.
+    // Nothing on this platform marks a download, so there is nothing to carry.
     None
 }
+
+#[cfg(target_vendor = "apple")]
+const QUARANTINE: &str = "com.apple.quarantine";
 
 #[cfg(windows)]
 fn stream_path(path: &Path) -> std::ffi::OsString {
@@ -100,18 +117,47 @@ pub(crate) fn stamp(path: &Path, zone: &Zone) {
     {
         let _ = std::fs::write(stream_path(path), &zone.content);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_vendor = "apple")]
+    {
+        let _ = rustix::fs::setxattr(
+            path,
+            QUARANTINE,
+            &zone.content,
+            rustix::fs::XattrFlags::empty(),
+        );
+    }
+    #[cfg(not(any(windows, target_vendor = "apple")))]
     let _ = (path, zone);
 }
 
-/// Carries `source`'s `Zone.Identifier` stream, if it has one, to
+/// [`stamp`] through the file's own descriptor, where the platform marks one
+/// that way; Windows names its stream by path, so it stamps by path instead.
+pub(crate) fn stamp_file(file: &std::fs::File, zone: &Zone) {
+    #[cfg(target_vendor = "apple")]
+    {
+        let _ = rustix::fs::fsetxattr(
+            file,
+            QUARANTINE,
+            &zone.content,
+            rustix::fs::XattrFlags::empty(),
+        );
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = (file, zone);
+}
+
+/// Carries `source`'s mark, its `Zone.Identifier` stream or quarantine, if it has one, to
 /// `destination`, which a copy of its data made without it.
 pub(crate) fn carry(source: &Path, destination: &Path) {
     #[cfg(windows)]
     if let Ok(content) = std::fs::read(stream_path(source)) {
         let _ = std::fs::write(stream_path(destination), content);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_vendor = "apple")]
+    if let Some(zone) = read_zone(source, MarkOfTheWeb::Everything) {
+        stamp(destination, &zone);
+    }
+    #[cfg(not(any(windows, target_vendor = "apple")))]
     let _ = (source, destination);
 }
 

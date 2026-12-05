@@ -430,9 +430,9 @@ class RarFile:
         was delivered for it, unless it failed on its password.
         `restore_modes` sets the recorded modes on Unix, and 0o444 on a DOS read-only file.
         `symlinks` chooses which symlinks and junctions are made; see `Symlinks`.
-        `mark_of_the_web`, on Windows, chooses what of the archive's Mark of the Web each
-        extracted file carries: its zone alone, the whole stream, or none. It needs a
-        `RarFile` opened from a path."""
+        `mark_of_the_web` chooses what of the archive's Mark of the Web each extracted file
+        carries on Windows: its zone alone, the whole stream, or none; on macOS, the first
+        two carry its quarantine. It needs a `RarFile` opened from a path."""
     def testrar(
         self,
         *,
