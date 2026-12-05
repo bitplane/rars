@@ -585,10 +585,10 @@ mod threaded {
         match policy {
             DecodeWorkers::Serial => 0,
             DecodeWorkers::AtMost(cap) => cap.min(threads()),
+            // A worker per thread: the calling thread mostly waits on them.
             // Unit tests take the worker path even on one core.
-            DecodeWorkers::Auto => (threads() - 1)
-                .min(DEFAULT_BLOCK_DECODE_WORKERS)
-                .max(usize::from(cfg!(test))),
+            DecodeWorkers::Auto if threads() == 1 => usize::from(cfg!(test)),
+            DecodeWorkers::Auto => threads().min(DEFAULT_BLOCK_DECODE_WORKERS),
         }
     }
 }
@@ -797,6 +797,7 @@ mod tests {
                 let _two = ThreadCap::set(Some(2));
                 assert_eq!(threads(), uncapped.min(2));
                 assert!(block_decode_workers(DecodeWorkers::AtMost(8)) <= 2);
+                assert_eq!(block_decode_workers(DecodeWorkers::Auto), threads());
             }
             assert_eq!(threads(), 1);
         }
