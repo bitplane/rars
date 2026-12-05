@@ -4168,7 +4168,7 @@ fn decode_member_from_reader_accepts_incremental_input() {
 }
 
 #[test]
-fn decoders_stop_at_declared_size_before_a_nonfinal_block() {
+fn a_block_that_cannot_be_read_after_the_declared_size_ends_the_member() {
     let (payload, payload_bits) = literal_only_payload(b"AB");
     let block = encode_compressed_block(&payload, payload_bits, true, false).unwrap();
     let mut input = block.clone();
@@ -4196,7 +4196,6 @@ fn decoders_stop_at_declared_size_before_a_nonfinal_block() {
         )
         .unwrap();
     assert_eq!(streamed, b"AB");
-    assert_eq!(reader, &input[block.len()..]);
 }
 
 #[test]

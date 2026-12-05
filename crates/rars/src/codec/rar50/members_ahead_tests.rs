@@ -207,17 +207,33 @@ fn members_that_reuse_earlier_tables_decode_ahead_as_the_serial_decoder_does() {
 }
 
 #[test]
-fn a_member_that_stops_before_its_last_tables_leaves_its_successor_to_the_serial_decoder() {
+fn a_member_that_reaches_its_size_before_a_tables_block_hands_those_tables_on() {
+    let (first, _) = member(&[table_block(b'A', &[0b0110_1001], true)]);
+    let (mut stopping, _) = member(&[
+        plain_block(b'A', &[0x5a; 7], false),
+        table_block(b'C', &[], true),
+    ]);
+    stopping.size = 56;
+    let (next, text) = member(&[plain_block(b'C', &[0x3c; 5], true)]);
+    let (outcomes, claimed) = assert_ahead_matches_serial(&[first, stopping, next]);
+    assert_eq!(outcomes[2].output.as_ref(), Ok(&text));
+    assert_eq!(claimed, [0, 1, 2]);
+}
+
+#[test]
+fn a_member_with_symbols_in_a_block_after_its_size_fails_as_the_serial_decoder_does() {
     let (first, _) = member(&[table_block(b'A', &[0b0110_1001], true)]);
     let (mut stopping, _) = member(&[
         plain_block(b'A', &[0x5a; 7], false),
         table_block(b'C', &[0x0f], true),
     ]);
     stopping.size = 56;
-    let (next, text) = member(&[plain_block(b'A', &[0x3c; 5], true)]);
-    let (outcomes, claimed) = assert_ahead_matches_serial(&[first, stopping, next]);
-    assert_eq!(outcomes[2].output.as_ref(), Ok(&text));
-    assert_eq!(claimed, [0, 1]);
+    let (next, _) = member(&[plain_block(b'C', &[0x3c; 5], true)]);
+    let (outcomes, _) = assert_ahead_matches_serial(&[first, stopping, next]);
+    assert_eq!(
+        outcomes[1].output,
+        Err("InvalidData(\"RAR 5 stream continues past the declared size\")".to_owned())
+    );
 }
 
 #[test]

@@ -223,13 +223,14 @@ fn workers_stop_at_the_declared_size_as_the_serial_decoder_does() {
     let data = prose(12_000, 11);
     let stream = lz_stream(&data, &[], 700);
     // At 699 the block's last match straddles the declared size.
-    for output_size in [699, 700, 7_000] {
-        let serial = assert_workers_match_serial(&stream, output_size);
+    for output_size in [699_usize, 700, 7_000] {
+        let ended = lz_stream(&data[..output_size.next_multiple_of(700)], &[], 700);
+        let serial = assert_workers_match_serial(&ended, output_size);
         assert_eq!(serial.error, None);
         assert_eq!(serial.bytes(), data[..output_size]);
     }
-    // Inside a block, the symbols after the declared size are refused.
-    for output_size in [0, 1, 701, 6_000, 11_000] {
+    // Symbols after the declared size are refused, in its block or a later one.
+    for output_size in [0, 1, 699, 700, 701, 6_000, 7_000, 11_000] {
         let serial = assert_workers_match_serial(&stream, output_size);
         assert_eq!(
             serial.error.as_deref(),

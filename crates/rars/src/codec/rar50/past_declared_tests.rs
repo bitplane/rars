@@ -77,39 +77,61 @@ fn single_block(build: impl FnOnce(&mut Bits)) -> Vec<u8> {
 
 // The buffered decoder, then the streamed one serially and with block workers.
 fn decode_every_way(stream: &[u8], declared: usize) -> Vec<Result<Vec<u8>>> {
-    let mut outcomes = vec![Unpack50Decoder::new().decode_member_with_dictionary(
-        stream,
-        0,
-        declared,
-        DEFAULT_DICTIONARY_SIZE,
-        false,
-        DecodeMode::Lz,
-    )];
-    for workers in [0, 1, 4] {
-        let mut out = Vec::new();
-        let result = Unpack50Decoder::new()
-            .with_decode_workers(workers)
-            .decode_member_from_reader_with_dictionary_to_sink(
-                &mut &*stream,
+    decode_chain_every_way(&[(stream, declared)])
+        .into_iter()
+        .map(|mut chain| chain.pop().unwrap())
+        .collect()
+}
+
+// Each way decodes the members in turn as one solid stream.
+fn decode_chain_every_way(members: &[(&[u8], usize)]) -> Vec<Vec<Result<Vec<u8>>>> {
+    let mut buffered = Unpack50Decoder::new();
+    let mut outcomes = vec![members
+        .iter()
+        .enumerate()
+        .map(|(index, &(stream, declared))| {
+            buffered.decode_member_with_dictionary(
+                stream,
                 0,
                 declared,
                 DEFAULT_DICTIONARY_SIZE,
-                false,
-                |chunk| {
-                    match chunk {
-                        DecodedChunk::Bytes(bytes) => out.extend_from_slice(bytes),
-                        DecodedChunk::Repeated { byte, len } => {
-                            out.extend(std::iter::repeat_n(byte, len));
-                        }
+                index != 0,
+                DecodeMode::Lz,
+            )
+        })
+        .collect()];
+    for workers in [0, 1, 2, 8] {
+        let mut decoder = Unpack50Decoder::new().with_decode_workers(workers);
+        outcomes.push(
+            members
+                .iter()
+                .enumerate()
+                .map(|(index, &(stream, declared))| {
+                    let mut out = Vec::new();
+                    let result = decoder.decode_member_from_reader_with_dictionary_to_sink(
+                        &mut &*stream,
+                        0,
+                        declared,
+                        DEFAULT_DICTIONARY_SIZE,
+                        index != 0,
+                        |chunk| {
+                            match chunk {
+                                DecodedChunk::Bytes(bytes) => out.extend_from_slice(bytes),
+                                DecodedChunk::Repeated { byte, len } => {
+                                    out.extend(std::iter::repeat_n(byte, len));
+                                }
+                            }
+                            Ok::<(), std::convert::Infallible>(())
+                        },
+                    );
+                    match result {
+                        Ok(()) => Ok(out),
+                        Err(StreamDecodeError::Decode(error)) => Err(error),
+                        Err(error) => panic!("{error:?}"),
                     }
-                    Ok::<(), std::convert::Infallible>(())
-                },
-            );
-        outcomes.push(match result {
-            Ok(()) => Ok(out),
-            Err(StreamDecodeError::Decode(error)) => Err(error),
-            Err(error) => panic!("{error:?}"),
-        });
+                })
+                .collect(),
+        );
     }
     outcomes
 }
@@ -231,4 +253,90 @@ fn a_trailing_filter_record_of_an_unsupported_type_stays_legal() {
         filter_record(writer, 4);
     });
     assert_decodes(&stream, 4, b"ABAB");
+}
+
+// One-bit codes, C 0 and D 1, unlike every code in `writer`.
+fn other_tables() -> Bits {
+    let mut lengths = TableLengths {
+        main: vec![0; MAIN_TABLE_SIZE],
+        distance: vec![0; DISTANCE_TABLE_SIZE_50],
+        align: vec![0; ALIGN_TABLE_SIZE],
+        length: vec![0; LENGTH_TABLE_SIZE],
+    };
+    lengths.main[b'C' as usize] = 1;
+    lengths.main[b'D' as usize] = 1;
+    let (bytes, len) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
+    Bits { bytes, len }
+}
+
+// A member that reaches its declared size in a block that is not its last.
+fn ended_before_a_tables_block(text: &[u8], trailing: impl FnOnce(&mut Bits)) -> Vec<u8> {
+    let mut first = writer();
+    literals(&mut first, text);
+    let mut tables = other_tables();
+    trailing(&mut tables);
+    [block(first, true, false), block(tables, true, true)].concat()
+}
+
+fn reuses_tables(build: impl FnOnce(&mut Bits)) -> Vec<u8> {
+    let mut writer = Bits::default();
+    build(&mut writer);
+    block(writer, false, true)
+}
+
+#[test]
+fn a_solid_successor_takes_the_tables_of_a_block_after_the_declared_size() {
+    // Long enough a text puts the tables block in a later batch of block workers.
+    for len in [4, 4096] {
+        let text: Vec<u8> = b"AB".iter().copied().cycle().take(len).collect();
+        let first = ended_before_a_tables_block(&text, |_| {});
+        let second = reuses_tables(|writer| {
+            writer.write_bits(0b0, 1);
+            writer.write_bits(0b0, 1);
+            writer.write_bits(0b1, 1);
+        });
+        for chain in decode_chain_every_way(&[(&first, len), (&second, 3)]) {
+            assert_eq!(chain, [Ok(text.clone()), Ok(b"CCD".to_vec())], "len={len}");
+        }
+    }
+}
+
+#[test]
+fn a_literal_in_a_block_after_the_declared_size_is_refused() {
+    let stream = ended_before_a_tables_block(b"ABAB", |writer| writer.write_bits(0b1, 1));
+    assert_refused(&stream, 4);
+}
+
+struct FailsAfter<'a>(&'a [u8]);
+
+impl Read for FailsAfter<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.is_empty() {
+            return Err(std::io::Error::other("source went away"));
+        }
+        self.0.read(buf)
+    }
+}
+
+#[test]
+fn a_failing_read_after_the_declared_size_still_fails_the_member() {
+    let mut first = writer();
+    literals(&mut first, b"ABAB");
+    let stream = block(first, true, false);
+    for workers in [0, 1, 2, 8] {
+        let result = Unpack50Decoder::new()
+            .with_decode_workers(workers)
+            .decode_member_from_reader_with_dictionary_to_sink(
+                &mut FailsAfter(&stream),
+                0,
+                4,
+                DEFAULT_DICTIONARY_SIZE,
+                false,
+                |_| Ok::<(), std::convert::Infallible>(()),
+            );
+        assert!(
+            matches!(result, Err(StreamDecodeError::Decode(Error::Io(_)))),
+            "workers={workers}: {result:?}"
+        );
+    }
 }

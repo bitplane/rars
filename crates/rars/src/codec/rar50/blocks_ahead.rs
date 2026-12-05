@@ -2,9 +2,9 @@
 //! reads ahead and replays them, so output and errors match the serial decoder.
 use super::block_ops::{skip_symbols, BlockOps, Reached, Repeats, Replay, Stop, Walked};
 use super::{
-    read_compressed_block_salvaging, read_table_lengths_with_allowance,
-    refuse_stream_past_declared, DecodedChunk, Error, OwnedCompressedBlock, PendingFilter,
-    ReaderState, ReaderTables, Result, StreamDecodeError, StreamingOutput,
+    end_past_declared, enter, read_compressed_block_salvaging, read_table_lengths_with_allowance,
+    refuse_stream_past_declared, BitReader, DecodedChunk, Error, OwnedCompressedBlock,
+    PendingFilter, ReaderState, ReaderTables, Result, StreamDecodeError, StreamingOutput,
 };
 use crate::codec::workspace::Allowance;
 use std::collections::VecDeque;
@@ -21,24 +21,6 @@ pub(super) const BATCH_BYTES: usize = 256 * 1024;
 pub(super) const BATCH_BYTES: usize = 256;
 
 pub(super) type Tables = Arc<ReaderTables>;
-
-/// A block's own tables, or the ones before it, and where its symbols start.
-pub(super) fn enter(
-    block: &OwnedCompressedBlock,
-    algorithm_version: u8,
-    previous: Option<&Tables>,
-) -> Result<(Tables, usize)> {
-    if !block.header.has_tables {
-        return previous
-            .map(|tables| (Arc::clone(tables), 0))
-            .ok_or(Error::InvalidData("RAR 5 block reuses missing tables"));
-    }
-    let allowance = block.payload.allowance();
-    let (lengths, table_bits) =
-        read_table_lengths_with_allowance(&block.payload, algorithm_version, &allowance)?;
-    let tables = ReaderTables::from_lengths(&lengths, &allowance)?;
-    Ok((Arc::new(tables), table_bits))
-}
 
 /// Operations for a batch's blocks up to `stop`, which ended block `index`.
 pub(super) struct Decoded {
@@ -294,15 +276,32 @@ pub(super) fn refuse_past_declared_in_batch(
     refuse_stream_past_declared(&tables[index], bits, block.header.payload_bits)
 }
 
+/// As [`ReaderState::read_blocks_past_declared`] reads them, so a solid successor gets the same tables.
+pub(super) fn enter_blocks_past_declared<'a>(
+    blocks: impl IntoIterator<Item = &'a OwnedCompressedBlock>,
+    algorithm_version: u8,
+    tables: &mut Option<Tables>,
+) -> Result<()> {
+    for block in blocks {
+        let (entered, bit_pos) = enter(block, algorithm_version, tables.as_ref())?;
+        // A refused block leaves no tables, as a failure among symbols does.
+        *tables = None;
+        let bits = BitReader::at(&block.payload, bit_pos);
+        refuse_stream_past_declared(&entered, bits, block.header.payload_bits)?;
+        *tables = Some(entered);
+    }
+    Ok(())
+}
+
 impl ReaderState {
-    /// Leaves `reached_tables` as the serial decoder would; true when every block was reached.
+    /// Leaves `reached_tables` as the serial decoder would; returns how many blocks were reached.
     pub(super) fn replay_batch(
         &mut self,
         batch: &Batch,
         spare: &Mutex<Vec<BlockOps>>,
         out: &mut Replay<'_, '_>,
         reached_tables: &mut Option<Tables>,
-    ) -> (Result<()>, bool) {
+    ) -> (Result<()>, usize) {
         let mut poller = self.read_control.poller();
         let Decoded {
             mut ops,
@@ -360,7 +359,7 @@ impl ReaderState {
         if let Ok(mut spare) = spare.lock() {
             spare.push(ops);
         }
-        (replayed, reached.blocks == batch.blocks.len())
+        (replayed, reached.blocks)
     }
 
     pub(super) fn decode_blocks_ahead<E>(
@@ -469,7 +468,40 @@ impl ReaderState {
                 }
                 replayed?;
                 spare.lock().unwrap().push(ops);
-                if scan.done && queue.is_empty() || output.written() >= output_size {
+                if output.written() >= output_size {
+                    let mut rest = enter_blocks_past_declared(
+                        &batch.blocks[reached.blocks..],
+                        algorithm_version,
+                        &mut reached_tables,
+                    );
+                    while rest.is_ok() {
+                        let next = match queue.pop_front() {
+                            Some(next) => next,
+                            None => match scan.next() {
+                                (Some(batch), failure) => {
+                                    queue.extend(failure.map(Err));
+                                    Ok(batch)
+                                }
+                                (None, Some(failure)) => Err(failure),
+                                (None, None) => break,
+                            },
+                        };
+                        let next = match next {
+                            Ok(next) => next,
+                            Err(error) => {
+                                rest = end_past_declared(error);
+                                break;
+                            }
+                        };
+                        rest = enter_blocks_past_declared(
+                            &next.blocks,
+                            algorithm_version,
+                            &mut reached_tables,
+                        );
+                    }
+                    return rest.map_err(Into::into);
+                }
+                if scan.done && queue.is_empty() {
                     return Ok(());
                 }
             };
@@ -478,7 +510,6 @@ impl ReaderState {
             result
         });
 
-        // A solid successor continues from the last block replayed, not the last scanned.
         drop(scan);
         self.tables = reached_tables;
         result

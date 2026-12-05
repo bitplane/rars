@@ -733,6 +733,37 @@ impl ReaderState {
         }
     }
 
+    /// From `bit_pos` in `block`, where the declared size was reached: later blocks may set a solid successor's tables.
+    fn read_blocks_past_declared(
+        &mut self,
+        mut block: OwnedCompressedBlock,
+        mut bit_pos: usize,
+        input: &mut impl Read,
+        algorithm_version: u8,
+        allowance: &Allowance,
+    ) -> Result<Option<Resume>> {
+        loop {
+            if self.ran_past {
+                return Ok(Some(Resume { block, bit_pos }));
+            }
+            if block.header.is_last {
+                return Ok(None);
+            }
+            block = match read_compressed_block_salvaging(input, allowance, false) {
+                Ok(block) => block,
+                Err(error) => return end_past_declared(error).map(|()| None),
+            };
+            let tables;
+            (tables, bit_pos) = enter(&block, algorithm_version, self.tables.as_ref())?;
+            let bits = BitReader::at(&block.payload, bit_pos);
+            let past = refuse_stream_past_declared(&tables, bits, block.header.payload_bits);
+            // A refused block leaves no tables, as a failure among symbols does.
+            self.tables = None;
+            self.note_past_declared(past)?;
+            self.tables = Some(tables);
+        }
+    }
+
     fn flatten_streamed_history(&mut self, dictionary_size: usize) -> Result<()> {
         if let Some(history) = self.streamed_history.take() {
             self.history = history.into_buffer()?;
@@ -1141,8 +1172,15 @@ impl ReaderState {
                     let past = refuse_stream_past_declared(&tables, bits, payload_bits);
                     self.note_past_declared(past)?;
                     self.tables = Some(tables);
-                    if self.ran_past && mode == DecodeMode::Lz {
-                        resume = Some(Resume { block, bit_pos });
+                    let ran_past = self.read_blocks_past_declared(
+                        block,
+                        bit_pos,
+                        input,
+                        algorithm_version,
+                        &self.history.allowance(),
+                    )?;
+                    if mode == DecodeMode::Lz {
+                        resume = ran_past;
                     }
                     break;
                 }
@@ -1558,7 +1596,13 @@ impl ReaderState {
                 let past = refuse_stream_past_declared(&tables, bits, payload_bits);
                 self.note_past_declared(past)?;
                 self.tables = Some(tables);
-                return Ok(self.ran_past.then_some(Resume { block, bit_pos }));
+                return Ok(self.read_blocks_past_declared(
+                    block,
+                    bit_pos,
+                    input,
+                    algorithm_version,
+                    &output.ring.allowance(),
+                )?);
             }
             self.tables = Some(tables);
             if block.header.is_last {
@@ -2780,6 +2824,32 @@ pub(crate) enum FilterType {
 }
 
 const PAST_DECLARED: Error = Error::InvalidData("RAR 5 stream continues past the declared size");
+
+/// Past a member's declared size, junk or the input's end ends it; a failing source still fails it.
+fn end_past_declared(error: Error) -> Result<()> {
+    match error {
+        Error::InvalidData(_) | Error::NeedMoreInput => Ok(()),
+        error => Err(error),
+    }
+}
+
+/// A block's own tables, or the ones before it, and where its symbols start.
+fn enter(
+    block: &OwnedCompressedBlock,
+    algorithm_version: u8,
+    previous: Option<&Arc<ReaderTables>>,
+) -> Result<(Arc<ReaderTables>, usize)> {
+    if !block.header.has_tables {
+        return previous
+            .map(|tables| (Arc::clone(tables), 0))
+            .ok_or(Error::InvalidData("RAR 5 block reuses missing tables"));
+    }
+    let allowance = block.payload.allowance();
+    let (lengths, table_bits) =
+        read_table_lengths_with_allowance(&block.payload, algorithm_version, &allowance)?;
+    let tables = ReaderTables::from_lengths(&lengths, &allowance)?;
+    Ok((Arc::new(tables), table_bits))
+}
 
 /// Past the declared size a block may hold only whole filter records and the zero bits writers pad with.
 fn refuse_stream_past_declared(

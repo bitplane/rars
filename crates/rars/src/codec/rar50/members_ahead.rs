@@ -1,6 +1,8 @@
 use super::block_ops::{BlockOps, Flat, Replay};
-use super::blocks_ahead::{decode_pool, enter, held_bytes, Batch, Tables, BATCH_BYTES};
-use super::{read_compressed_block_salvaging, DecodeMode, ReaderState, Result};
+use super::blocks_ahead::{
+    decode_pool, enter_blocks_past_declared, held_bytes, Batch, Tables, BATCH_BYTES,
+};
+use super::{enter, read_compressed_block_salvaging, DecodeMode, ReaderState, Result};
 use crate::codec::workspace::Allowance;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -268,10 +270,19 @@ impl ReaderState {
         let mut replayed = Ok(());
         let mut whole = false;
         for (index, batch) in claimed.batches.iter().enumerate() {
-            let (batch_replayed, batch_whole) =
+            let (batch_replayed, reached) =
                 self.replay_batch(batch, &claimed.spare, &mut out, &mut tables);
             replayed = batch_replayed;
-            whole = batch_whole && index + 1 == claimed.batches.len();
+            whole = reached == batch.blocks.len() && index + 1 == claimed.batches.len();
+            if replayed.is_ok() && out.full() {
+                let rest = batch.blocks[reached..].iter().chain(
+                    claimed.batches[index + 1..]
+                        .iter()
+                        .flat_map(|batch| &batch.blocks),
+                );
+                replayed = enter_blocks_past_declared(rest, batch.algorithm_version, &mut tables);
+                whole = replayed.is_ok();
+            }
             if replayed.is_err() || out.full() {
                 break;
             }
