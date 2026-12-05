@@ -4,11 +4,7 @@ mod volumes;
 use crate::codec::rar13::Reader15State;
 use crate::codec::rar20::Reader20State;
 use crate::codec::rar29::Reader29State;
-#[cfg(any(
-    feature = "encryption",
-    all(test, feature = "write"),
-    feature = "recovery"
-))]
+#[cfg(any(all(test, feature = "write"), feature = "recovery"))]
 use crate::codec::workspace::Buffer;
 use crate::codec::workspace::{Allowance, Boxed};
 use crate::extraction_links::{check_legacy_size, Links};
