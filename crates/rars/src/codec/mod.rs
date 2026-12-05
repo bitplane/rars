@@ -11,6 +11,8 @@ pub(crate) mod fast;
 pub mod filters;
 #[cfg(any(test, feature = "write"))]
 mod huffman;
+#[cfg(feature = "write")]
+mod lazy_parse;
 mod lz_copy;
 mod lz_slots;
 #[cfg(any(test, feature = "write"))]

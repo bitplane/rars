@@ -9,6 +9,7 @@ use super::*;
 use crate::codec::bit_writer::BitWriter;
 use crate::codec::byte_stats::{byte_counts, counts_entropy};
 use crate::codec::huffman::{level_tokens_against, CodeTable, LevelToken, LevelTokens};
+use crate::codec::lazy_parse::{self, MatchCandidate};
 use std::io::Read;
 use std::ops::ControlFlow;
 
@@ -3457,7 +3458,11 @@ fn parse_range<C: Candidates>(
                 pending_match = cached_next;
                 continue;
             }
-            let MatchCandidate { length, offset, .. } = candidate;
+            let MatchCandidate {
+                length,
+                distance: offset,
+                ..
+            } = candidate;
             tokens.push(EncodeToken::Match {
                 length: length as u32,
                 offset: offset as u32,
@@ -3522,29 +3527,9 @@ fn lazy_match_decision<C: Candidates>(
     if !options.lazy_matching {
         return (false, None);
     }
-    let lookahead = options.lazy_lookahead.max(1);
-    let mut cached_next = None;
-    for offset in 1..=lookahead {
-        if pos + offset >= end {
-            break;
-        }
-        let next = best_match_before(input, pos + offset, end, pos, finder, options, state, near);
-        if offset == 1 {
-            cached_next = next;
-        }
-        let skipped_literal_score = offset as isize * 8;
-        if next.is_some_and(|next| next.score > current.score + skipped_literal_score) {
-            return (true, cached_next);
-        }
-    }
-    (false, None)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MatchCandidate {
-    length: usize,
-    offset: usize,
-    score: isize,
+    lazy_parse::defer(pos, end, options.lazy_lookahead, current, |at| {
+        best_match_before(input, at, end, pos, finder, options, state, near)
+    })
 }
 
 /// The running price of each token kind, measured off the range coder as the
@@ -4471,20 +4456,12 @@ fn consider_match_candidate(
     let Ok(cost) = estimated_match_cost(state, length, offset) else {
         return;
     };
-    let score = (length as isize * 8) - cost as isize;
-    let candidate = MatchCandidate {
+    MatchCandidate {
         length,
-        offset,
-        score,
-    };
-    if best.is_none_or(|best| {
-        candidate.score > best.score
-            || (candidate.score == best.score
-                && (candidate.length > best.length
-                    || (candidate.length == best.length && candidate.offset < best.offset)))
-    }) {
-        *best = Some(candidate);
+        distance: offset,
+        score: (length as isize * 8) - cost as isize,
     }
+    .offer(best);
 }
 
 fn estimated_match_cost(state: &EncoderMatchState, length: usize, offset: usize) -> Result<usize> {
