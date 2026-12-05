@@ -14,6 +14,7 @@ use crate::codec::rar29::{
 };
 use crate::crc32::Crc32;
 pub use crate::filter::{FilterKind, FilterPolicy, FilterSpec};
+use crate::legacy_write::WRITE_WORKSPACE;
 pub use crate::streaming::EntrySource;
 use crate::streaming::{MemoryPermit, WriterResources};
 use crate::write_plan::{MemberCoding, PlanShape, WriterOption};
@@ -2433,10 +2434,6 @@ struct EncodedMember<'a> {
     held: Option<MemoryPermit>,
 }
 
-/// What writing one member holds beyond its payload: the buffer a stored
-/// member is copied and encrypted through.
-const WRITE_WORKSPACE: u64 = 1024 * 1024;
-
 /// The PPMd models a RAR 2.9 member holds while it is coded.
 ///
 /// A model's pool is mapped and committed as the model touches it, so a
@@ -3943,27 +3940,24 @@ fn samples_say_store(
     charge: Option<&WriterResources>,
     progress: &WorkTracker<'_>,
 ) -> Result<bool> {
-    if !samples_judge(member, options, coding)? {
+    if member.is_directory || member.is_symlink {
         return Ok(false);
     }
-    let len = member.unpacked_size()?;
-    let _permit = match charge {
-        Some(resources) => Some(
-            resources.acquire_serialising_cancellable(probe_workspace(options)?, &|| {
-                progress.is_cancelled()
-            })?,
-        ),
-        None => None,
-    };
-    let mut reader = member.bytes.open()?;
-    let store = crate::incompressible::looks_incompressible(&mut *reader, len, |sample| {
-        progress.check()?;
-        probe_packed_len(options.target, sample, &|| progress.is_cancelled())
-    })?;
+    let store = crate::legacy_write::samples_say_store(
+        coding,
+        options.compression_level,
+        options.features.solid,
+        &member.bytes,
+        || member.unpacked_size(),
+        charge,
+        || probe_workspace(options),
+        progress,
+        |sample| probe_packed_len(options.target, sample, &|| progress.is_cancelled()),
+    )?;
     if !store || options.target != ArchiveVersion::Rar20 {
         return Ok(store);
     }
-    let len = usize::try_from(len)
+    let len = usize::try_from(member.unpacked_size()?)
         .map_err(|_| Error::InvalidArgument("member is larger than this host can hold"))?;
     match rar20_probe_sample(len, options)? {
         Some(_) => rar20_samples_expand(member, len, options, progress),
@@ -4305,14 +4299,12 @@ fn write_copied_member(
         Some(key) => write_encrypted_header(output, &header, key)?,
         None => output.write_all(&header)?,
     }
-    let mut reader = copied.source.owned_range_reader(copied.range.clone())?;
-    if crate::write_stream::copy_in_blocks(&mut reader, packed_size, output, resources)?
-        != packed_size
-    {
-        return Err(Error::SourceChanged(
-            "copied member's source archive ended early",
-        ));
-    }
+    crate::write_stream::copy_packed_range(
+        &copied.source,
+        copied.range.clone(),
+        output,
+        resources,
+    )?;
     if !progress.advance(copied.unpacked_size) {
         return Err(Error::Cancelled);
     }

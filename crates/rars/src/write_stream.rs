@@ -485,6 +485,25 @@ pub(crate) fn stored_block_len(len: u64) -> usize {
     len.clamp(1, STORED_BLOCK) as usize
 }
 
+/// Copies `range` of `source`, a member's packed data in another archive, to
+/// `output` as it is. A source that ends before the range does has changed
+/// since it was read.
+pub(crate) fn copy_packed_range(
+    source: &crate::source::ArchiveSource,
+    range: std::ops::Range<usize>,
+    output: &mut dyn Write,
+    resources: &crate::WriterResources,
+) -> Result<()> {
+    let len = range.len() as u64;
+    let mut reader = source.owned_range_reader(range)?;
+    if copy_in_blocks(&mut reader, len, output, resources)? != len {
+        return Err(Error::SourceChanged(
+            "copied member's source archive ended early",
+        ));
+    }
+    Ok(())
+}
+
 /// Copies up to `len` bytes of `reader` to `output` through one buffer of
 /// [`stored_block_len`], charged to `resources`. Fewer than `len` copied
 /// means `reader` ran out.

@@ -6,6 +6,7 @@ use crate::codec::rar13::{
     EncodeOptions as Rar15EncodeOptions, Unpack15Encoder,
 };
 use crate::features::FeatureSet;
+use crate::legacy_write::WRITE_WORKSPACE;
 pub use crate::streaming::{EntrySource, WriterResources};
 pub use crate::write_plan::MemberCoding;
 use crate::write_plan::{PlanShape, WriterOption};
@@ -702,10 +703,6 @@ impl EncodedMember<'_> {
     }
 }
 
-/// What writing one member holds beyond its payload: the buffer a stored or
-/// spooled member is copied and encrypted through.
-const WRITE_WORKSPACE: u64 = 1024 * 1024;
-
 /// A member's bytes as they go into the archive, before any encryption.
 enum Payload<'a> {
     Shared(MemberPayload<'a>),
@@ -928,34 +925,22 @@ fn samples_say_store(
     sample_charge: Option<&WriterResources>,
     work: &WorkTracker<'_>,
 ) -> Result<bool> {
-    let len = unpacked_size as u64;
-    if crate::incompressible::screens(
+    crate::legacy_write::samples_say_store(
         coding,
         options.compression_level,
         options.features.solid,
-        member.bytes.source(),
-        || Ok(len),
-    )?
-    .is_none()
-    {
-        return Ok(false);
-    }
-    // A sample, what it packs to, and the coder's index. A member sampled is
-    // at least `MIN_MEMBER` long, so a charge for coding it covers these.
-    let sample = crate::incompressible::SAMPLE_LEN as u64;
-    let _permit = sample_charge
-        .map(|resources| {
-            resources.acquire_serialising_cancellable(
-                (2 * sample).saturating_add(crate::codec::rar13::ENCODER_WORKSPACE),
-                &|| work.is_cancelled(),
-            )
-        })
-        .transpose()?;
-    let mut reader = member.bytes.open()?;
-    crate::incompressible::looks_incompressible(&mut *reader, len, |sample| {
-        work.check()?;
+        &member.bytes,
+        || Ok(unpacked_size as u64),
+        sample_charge,
+        // A sample, what it packs to, and the coder's index. A member sampled
+        // is at least `MIN_MEMBER` long, so a charge for coding it covers these.
+        || {
+            let sample = crate::incompressible::SAMPLE_LEN as u64;
+            Ok((2 * sample).saturating_add(crate::codec::rar13::ENCODER_WORKSPACE))
+        },
+        work,
         // Packed alone at level 1, the cheapest packing there is.
-        match unpack15_encode_with_options_and_progress(
+        |sample| match unpack15_encode_with_options_and_progress(
             sample,
             Rar15EncodeOptions::for_level(Some(1)),
             &mut |_| !work.is_cancelled(),
@@ -963,8 +948,8 @@ fn samples_say_store(
             Ok(packed) => Ok(packed.len()),
             Err(crate::codec::Error::Cancelled) => Err(Error::Cancelled),
             Err(error) => Err(error.into()),
-        }
-    })
+        },
+    )
 }
 
 /// [`encode_member`] for a member packed into a spool: the same stored
@@ -1274,15 +1259,12 @@ fn write_copied_member(
         copied.method,
     )?;
     output.writer().write_all(&header)?;
-    let mut reader = copied.source.owned_range_reader(copied.range.clone())?;
-    let packed_size = u64::from(packed_size);
-    if crate::write_stream::copy_in_blocks(&mut reader, packed_size, output.writer(), resources)?
-        != packed_size
-    {
-        return Err(Error::SourceChanged(
-            "copied member's source archive ended early",
-        ));
-    }
+    crate::write_stream::copy_packed_range(
+        &copied.source,
+        copied.range.clone(),
+        output.writer(),
+        resources,
+    )?;
     if !work.advance(u64::from(copied.unpacked_size)) {
         return Err(Error::Cancelled);
     }

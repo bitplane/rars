@@ -1992,13 +1992,12 @@ fn write_payload(
             Ok(None)
         }
         Payload::Copied(copied) => {
-            let mut reader = copied.source.owned_range_reader(copied.range.clone())?;
-            let len = copied.len();
-            if crate::write_stream::copy_in_blocks(&mut reader, len, output, resources)? != len {
-                return Err(Error::SourceChanged(
-                    "copied member's source archive ended early",
-                ));
-            }
+            crate::write_stream::copy_packed_range(
+                &copied.source,
+                copied.range.clone(),
+                output,
+                resources,
+            )?;
             Ok(None)
         }
         Payload::Encrypted { plain, keys, iv } => {
