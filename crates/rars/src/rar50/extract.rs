@@ -1817,26 +1817,24 @@ impl Read for PackedReader<'_> {
 type Rar50DecryptingReader<R> = crate::crypto::unavailable::Reader<R>;
 
 #[cfg(feature = "encryption")]
-const DECRYPT_WINDOW: usize = 64 * 1024;
+type Rar50DecryptingReader<R> = crate::crypto::reader::DecryptingReader<R, Rar50Cipher>;
 
-/// Decrypts a RAR 5 AES-256-CBC payload as it is read.
-///
-/// The source is usually an unbuffered `File::take`, so every `read` here is a
-/// syscall, and this reads a window rather than one 16-byte AES block at a time.
-///
-/// `window[pos..plain_end]` is decrypted and not yet handed out, and
-/// `window[plain_end..filled]` is ciphertext short of a whole block.
 #[cfg(feature = "encryption")]
-struct Rar50DecryptingReader<R> {
-    inner: R,
-    cipher: Rar50Cipher,
-    window: [u8; DECRYPT_WINDOW],
-    pos: usize,
-    plain_end: usize,
-    filled: usize,
-    /// Salvaging a member whose volumes gave out: the cipher block cut at
-    /// the gap ends the stream rather than failing the read.
-    drop_cut_block: bool,
+impl crate::crypto::reader::PayloadCipher for Rar50Cipher {
+    fn block_len(&self) -> usize {
+        16
+    }
+
+    fn decrypt(&mut self, data: &mut [u8]) {
+        self.decrypt_in_place(data).expect("data is whole blocks");
+    }
+
+    fn cut_block(&self) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "truncated RAR 5 encrypted stream",
+        )
+    }
 }
 
 #[cfg(feature = "encryption")]
@@ -1846,73 +1844,7 @@ impl<R: Read> Rar50DecryptingReader<R> {
     }
 
     fn new(inner: R, key: [u8; 32], iv: [u8; 16]) -> Self {
-        Self {
-            inner,
-            cipher: Rar50Cipher::new(key, iv),
-            window: [0; DECRYPT_WINDOW],
-            pos: 0,
-            plain_end: 0,
-            filled: 0,
-            drop_cut_block: false,
-        }
-    }
-
-    /// Ends the stream at a final partial cipher block instead of failing.
-    /// Only for salvage, where the walk stops a member's data at a missing
-    /// volume, wherever in a block that falls. The whole blocks before it
-    /// still decrypt, and the member's own failure is still reported.
-    pub(super) fn dropping_cut_block(mut self, drop: bool) -> Self {
-        self.drop_cut_block = drop;
-        self
-    }
-
-    /// Refills the window once everything decrypted has been handed out.
-    /// Returns false at a clean end of stream.
-    fn fill_window(&mut self) -> std::io::Result<bool> {
-        self.window.copy_within(self.plain_end..self.filled, 0);
-        self.filled -= self.plain_end;
-        self.pos = 0;
-        self.plain_end = 0;
-        // Stops at one whole block, not a full window, so a source that
-        // returns short reads is never waited on for more than is needed.
-        // Bytes already read stay in the window if the source errors, so a
-        // retry (read_to_end retries Interrupted) loses nothing.
-        while self.filled < 16 {
-            let count = self.inner.read(&mut self.window[self.filled..])?;
-            if count == 0 {
-                if self.filled == 0 || self.drop_cut_block {
-                    self.filled = 0;
-                    return Ok(false);
-                }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "truncated RAR 5 encrypted stream",
-                ));
-            }
-            self.filled += count;
-        }
-        let whole = self.filled / 16 * 16;
-        self.cipher
-            .decrypt_in_place(&mut self.window[..whole])
-            .expect("window is decrypted in whole blocks");
-        self.plain_end = whole;
-        Ok(true)
-    }
-}
-
-#[cfg(feature = "encryption")]
-impl<R: Read> Read for Rar50DecryptingReader<R> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        if self.pos == self.plain_end && !self.fill_window()? {
-            return Ok(0);
-        }
-        let count = out.len().min(self.plain_end - self.pos);
-        out[..count].copy_from_slice(&self.window[self.pos..self.pos + count]);
-        self.pos += count;
-        Ok(count)
+        Self::with_cipher(inner, Rar50Cipher::new(key, iv))
     }
 }
 
@@ -2554,9 +2486,9 @@ mod tests {
         assert!(out == plain, "decrypted output differs");
         // 1 MiB through a 64 KiB window: 16 fills plus the EOF probe.
         assert!(
-            reader.inner.calls <= 17,
+            reader.inner().calls <= 17,
             "{} source reads for 1 MiB",
-            reader.inner.calls
+            reader.inner().calls
         );
     }
 
@@ -2621,7 +2553,7 @@ mod tests {
             );
             // An empty destination must neither consume nor validate input.
             assert_eq!(reader.read(&mut []).unwrap(), 0);
-            assert_eq!(reader.inner.0.position(), 0);
+            assert_eq!(reader.inner().0.position(), 0);
             let mut out = Vec::new();
             let result = reader.read_to_end(&mut out);
             let complete_length = length / 16 * 16;

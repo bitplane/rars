@@ -6,6 +6,8 @@ pub mod rar15;
 pub mod rar20;
 pub mod rar30;
 pub mod rar50;
+#[cfg(feature = "encryption")]
+pub(crate) mod reader;
 
 #[cfg(not(feature = "encryption"))]
 pub(crate) mod unavailable;
