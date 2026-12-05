@@ -155,6 +155,8 @@ pub struct ExtractEngine<'a> {
     unsettled: VecDeque<Opened>,
     /// The source archive's Mark of the Web, stamped on each file as it is created.
     zone: Option<crate::motw::Zone>,
+    /// Members outside this set are written without [`Self::zone`].
+    marked: Option<Box<Selection<'a>>>,
 }
 
 /// What opening a member left, until it settles.
@@ -217,6 +219,7 @@ impl<'a> ExtractEngine<'a> {
             may_publish_on_thread: !in_place && !flatten,
             unsettled: VecDeque::new(),
             zone: None,
+            marked: None,
         };
         state
             .publisher
@@ -231,6 +234,18 @@ impl<'a> ExtractEngine<'a> {
     /// written, on Windows, as [`crate::MarkOfTheWeb`] describes. Off unless set.
     pub fn mark_of_the_web(&mut self, archive: &crate::Archive, policy: crate::MarkOfTheWeb) {
         self.zone = crate::motw::source_zone(archive, policy);
+    }
+
+    /// Stamps [`Self::mark_of_the_web`] only on the members `marked` selects.
+    pub fn mark_only(&mut self, marked: Box<Selection<'a>>) {
+        self.marked = Some(marked);
+    }
+
+    /// The Mark of the Web a file written for `meta` takes, if any.
+    fn zone_for(&self, meta: &crate::ExtractedEntryMeta) -> Option<&crate::motw::Zone> {
+        self.zone
+            .as_ref()
+            .filter(|_| self.marked.as_ref().is_none_or(|marked| marked(meta)))
     }
 
     /// For callers whose own output follows each publish as it happens.
@@ -537,7 +552,7 @@ impl<'a> ExtractEngine<'a> {
                 )?;
                 self.record_staged_path(&path, meta.is_directory)?;
                 // The only way files are created on Windows, the one platform with streams.
-                if let Some(zone) = self.zone.as_ref().filter(|_| !meta.is_directory) {
+                if let Some(zone) = self.zone_for(meta).filter(|_| !meta.is_directory) {
                     crate::motw::stamp(&path, zone);
                 }
                 (Some(path.clone()), path, None, writer)
@@ -656,11 +671,6 @@ impl<'a> ExtractEngine<'a> {
             publisher.forget_walks();
         }
         let (path, made) = created?;
-        if let Some(zone) = &self.zone {
-            if matches!(made, crate::output_links::MadeLink::Copy { .. }) {
-                crate::motw::stamp(&path, zone);
-            }
-        }
         if made == crate::output_links::MadeLink::Symlink {
             self.made_links.insert(relative.to_path_buf());
         }
@@ -677,6 +687,11 @@ impl<'a> ExtractEngine<'a> {
             publisher.track_hard_links();
         }
         drop(publisher);
+        if let Some(zone) = self.zone_for(meta) {
+            if matches!(made, crate::output_links::MadeLink::Copy { .. }) {
+                crate::motw::stamp(&path, zone);
+            }
+        }
         self.record_staged_path(&path, false)?;
         self.unpublished.push_back(Unpublished {
             output: ExtractedOutput {

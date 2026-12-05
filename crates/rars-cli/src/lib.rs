@@ -1034,6 +1034,7 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
         engine.ignore_modes();
     }
     engine.symlinks(args.symlinks.into());
+    engine.mark_of_the_web(&archives[0], args.mark_of_the_web.into());
     let kept = KeptBroken::default();
     let mut options = args
         .read_options
