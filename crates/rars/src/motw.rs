@@ -4,12 +4,14 @@
 //! `Zone.Identifier` alternate data stream saying how Windows should treat it.
 //! An archive downloaded from the internet is one: extracting it should carry
 //! the stream onto each extracted file, so an executable inside it is still
-//! treated as coming from the internet, however it got to the disk. The
-//! reference has propagated the stream onto extracted files for years, and
-//! since 7.10 has carried only the security zone it names, not the download
-//! URLs a browser adds beside it, which are private. This crate's extraction
-//! API follows that: [`MarkOfTheWeb::Zone`] is the default, and
-//! [`crate::ExtractDirOptions`] can choose more or less of the stream.
+//! treated as coming from the internet, however it got to the disk. Desktop
+//! extractors do so by default, the reference's GUI among them, carrying only
+//! the security zone and not the download URLs a browser adds beside it, which
+//! are private; command-line extractors, the reference's included, leave it to
+//! a switch. This crate's extraction API is the desktop kind:
+//! [`MarkOfTheWeb::Zone`] is the default, and [`crate::ExtractDirOptions`]
+//! can choose more or less of the stream. Unblocking the archive in Windows
+//! deletes its stream, which leaves nothing to carry.
 //!
 //! Alternate data streams exist only on Windows's NTFS. Reading and writing
 //! them are compiled out elsewhere, and [`MarkOfTheWeb`] is then a no-op;
@@ -43,7 +45,7 @@ pub enum MarkOfTheWeb {
 /// archive once so every stamp carries the same content.
 pub(crate) struct Zone {
     /// Only the Windows marking reads it; elsewhere just carrying the type
-    /// past [`crate::extract_dir`] is enough.
+    /// past the engine is enough.
     #[cfg_attr(not(windows), allow(dead_code))]
     content: Vec<u8>,
 }
@@ -61,12 +63,14 @@ pub(crate) fn source_zone(archive: &crate::Archive, policy: MarkOfTheWeb) -> Opt
 
 #[cfg(windows)]
 fn read_zone(path: &Path, policy: MarkOfTheWeb) -> Option<Zone> {
-    let mut stream = path.as_os_str().to_os_string();
-    stream.push(":Zone.Identifier");
-    let content = std::fs::read(&stream).ok()?;
+    let content = std::fs::read(stream_path(path)).ok()?;
     match policy {
         MarkOfTheWeb::Everything => Some(Zone { content }),
-        MarkOfTheWeb::Zone => zone_value(&content).map(|content| Zone { content }),
+        // A stream whose zone can't be read is carried whole: dropping it
+        // would leave the extracted files unmarked.
+        MarkOfTheWeb::Zone => Some(Zone {
+            content: zone_value(&content).unwrap_or(content),
+        }),
         MarkOfTheWeb::Off => None,
     }
 }
@@ -78,47 +82,46 @@ fn read_zone(_path: &Path, _policy: MarkOfTheWeb) -> Option<Zone> {
     None
 }
 
-/// Stamps `zone` on every regular file `paths` names, as Windows expects of an
-/// extraction: files carry the archive's mark, directories and links do not.
-/// A file a filesystem cannot mark, such as one on a FAT or exFAT drive with
-/// no alternate data streams, is left as it is: the data came out right,
-/// which is what the run promised.
-///
-/// The stamp must land before the extracted files take their archive times:
-/// writing the stream is a write to the file, and would move its modification
-/// time on.
-pub(crate) fn mark<'a>(paths: impl IntoIterator<Item = &'a Path>, zone: &Zone) {
-    #[cfg(windows)]
-    for path in paths {
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
-            continue;
-        };
-        if metadata.file_type().is_file() {
-            write_stream(path, &zone.content);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = (paths, zone);
-}
-
-/// Writes `content` to the `Zone.Identifier` stream of `path`. Losing the
-/// stream is never an extraction failure: the drive the file landed on may
-/// have no alternate data streams.
 #[cfg(windows)]
-fn write_stream(path: &Path, content: &[u8]) {
+fn stream_path(path: &Path) -> std::ffi::OsString {
     let mut stream = path.as_os_str().to_os_string();
     stream.push(":Zone.Identifier");
-    let _ = std::fs::write(stream, content);
+    stream
+}
+
+/// Stamps `zone` on the regular file at `path`, as it is created and before
+/// anything is written to it: the file is never anywhere unmarked, even when
+/// the run fails later, and writing the stream, itself a write to the file,
+/// comes before its time is restored. A file a filesystem cannot mark, such
+/// as one on a FAT or exFAT drive, is left as it is: the data still comes out
+/// right, which is what the run promised.
+pub(crate) fn stamp(path: &Path, zone: &Zone) {
+    #[cfg(windows)]
+    {
+        let _ = std::fs::write(stream_path(path), &zone.content);
+    }
+    #[cfg(not(windows))]
+    let _ = (path, zone);
+}
+
+/// Carries `source`'s `Zone.Identifier` stream, if it has one, to
+/// `destination`, which a copy of its data made without it.
+pub(crate) fn carry(source: &Path, destination: &Path) {
+    #[cfg(windows)]
+    if let Ok(content) = std::fs::read(stream_path(source)) {
+        let _ = std::fs::write(stream_path(destination), content);
+    }
+    #[cfg(not(windows))]
+    let _ = (source, destination);
 }
 
 /// Of a `Zone.Identifier` stream, what carries its zone: a fresh stream
 /// holding the `[ZoneTransfer]` section and the `ZoneId` it names, in the
-/// source's own line endings. `None` when the stream names no zone to carry.
+/// source's own line endings. `None` when the stream names no zone.
 ///
-/// Windows reads and writes the stream as text, usually in the system's ANSI
-/// code page or UTF-8, and a few tools write UTF-16; the section and value
-/// are matched on bytes, which the ANSI forms and UTF-8 both give, so only a
-/// UTF-16 stream names no zone.
+/// Windows reads the stream as an INI file, so section and key match without
+/// regard to case or the spaces around them. It is written in the ANSI code
+/// page or UTF-8, which match on bytes; a UTF-16 stream names no zone here.
 #[cfg(any(windows, test))]
 fn zone_value(content: &[u8]) -> Option<Vec<u8>> {
     let zone_id = zone_id(content)?;
@@ -127,33 +130,33 @@ fn zone_value(content: &[u8]) -> Option<Vec<u8>> {
     } else {
         &b"\n"[..]
     };
-    let mut kept =
-        Vec::with_capacity(b"[ZoneTransfer]".len() + ending.len() * 2 + zone_id.len() + 7);
-    kept.extend_from_slice(b"[ZoneTransfer]");
-    kept.extend_from_slice(ending);
-    kept.extend_from_slice(b"ZoneId=");
-    kept.extend_from_slice(zone_id);
-    kept.extend_from_slice(ending);
-    Some(kept)
+    Some([b"[ZoneTransfer]", ending, b"ZoneId=", zone_id, ending].concat())
 }
 
-/// The value of the first `ZoneId=` inside the `[ZoneTransfer]` section of a
+/// The value of the first `ZoneId` inside the `[ZoneTransfer]` section of a
 /// `Zone.Identifier` stream, or `None` when the stream names no zone.
 #[cfg(any(windows, test))]
 fn zone_id(content: &[u8]) -> Option<&[u8]> {
     let mut transfer = false;
     for line in content.split(|&byte| byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line).trim_ascii();
-        if transfer {
-            if line.starts_with(b"[") && line.ends_with(b"]") {
+        let line = line.trim_ascii();
+        if let Some(section) = line.strip_prefix(b"[").and_then(|l| l.strip_suffix(b"]")) {
+            if transfer {
                 // A later section: the transfer section named no zone.
                 return None;
             }
-            if let Some(value) = line.strip_prefix(b"ZoneId=") {
-                return Some(value);
+            transfer = section.trim_ascii().eq_ignore_ascii_case(b"ZoneTransfer");
+        } else if transfer {
+            let Some(equals) = line.iter().position(|&byte| byte == b'=') else {
+                continue;
+            };
+            let (key, value) = line.split_at(equals);
+            if key.trim_ascii().eq_ignore_ascii_case(b"ZoneId") {
+                let value = value[1..].trim_ascii();
+                if !value.is_empty() {
+                    return Some(value);
+                }
             }
-        } else if line == b"[ZoneTransfer]" {
-            transfer = true;
         }
     }
     None
@@ -208,6 +211,23 @@ mod tests {
             zone_value(b"ZoneId=2\r\n[ZoneTransfer]\r\nZoneId=3\r\n").unwrap(),
             b"[ZoneTransfer]\r\nZoneId=3\r\n"
         );
+    }
+
+    #[test]
+    fn section_and_key_match_as_windows_reads_ini_files() {
+        assert_eq!(
+            zone_value(b"[zonetransfer]\r\nzoneid = 3\r\n").unwrap(),
+            b"[ZoneTransfer]\r\nZoneId=3\r\n"
+        );
+        assert_eq!(
+            zone_value(b"[ ZoneTransfer ]\nZONEID=4\n").unwrap(),
+            b"[ZoneTransfer]\nZoneId=4\n"
+        );
+    }
+
+    #[test]
+    fn an_empty_zone_id_names_no_zone() {
+        assert_eq!(zone_value(b"[ZoneTransfer]\r\nZoneId=\r\n"), None);
     }
 
     #[test]

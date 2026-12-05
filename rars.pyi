@@ -61,6 +61,7 @@ _Member: TypeAlias = RarInfo | str | bytes
 _NewName: TypeAlias = str | bytes
 _Overwrite: TypeAlias = bool | Literal["rename"]
 _Symlinks: TypeAlias = Symlinks | Literal["inside", "all", "skip"]
+_MarkOfTheWeb: TypeAlias = Literal["off", "zone", "everything"]
 _Progress: TypeAlias = Callable[[ProgressEvent], object]
 _MemberErrorHandler: TypeAlias = Callable[[Exception], object]
 
@@ -402,6 +403,7 @@ class RarFile:
         symlinks: _Symlinks = ...,
         in_place: bool = False,
         flatten: bool = False,
+        mark_of_the_web: _MarkOfTheWeb = ...,
     ) -> Path: ...
     def extractall(
         self,
@@ -421,12 +423,16 @@ class RarFile:
         flatten: bool = False,
         on_member_error: _MemberErrorHandler | None = None,
         keep_broken: bool = False,
+        mark_of_the_web: _MarkOfTheWeb = ...,
     ) -> list[Path]:
         """`on_member_error` works as in `testrar`, and no output of a failed member is kept.
         `keep_broken=True`, with `salvage=True`, keeps it under its own name, holding what
         was delivered for it, unless it failed on its password.
         `restore_modes` sets the recorded modes on Unix, and 0o444 on a DOS read-only file.
-        `symlinks` chooses which symlinks and junctions are made; see `Symlinks`."""
+        `symlinks` chooses which symlinks and junctions are made; see `Symlinks`.
+        `mark_of_the_web`, on Windows, chooses what of the archive's Mark of the Web each
+        extracted file carries: its zone alone, the whole stream, or none. It needs a
+        `RarFile` opened from a path."""
     def testrar(
         self,
         *,

@@ -3,7 +3,7 @@
 use crate::extract_engine::{DirExtraction, DirMode};
 use crate::extraction_control::ExtractionErrorAction;
 use crate::output_staging::OverwritePolicy;
-use crate::{Archive, ArchiveFamily, ArchiveMember, ArchiveReadOptions, Error, ErrorKind, Result};
+use crate::{Archive, ArchiveMember, ArchiveReadOptions, Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -176,8 +176,9 @@ impl Archive {
     /// verifies, so a member that fails leaves nothing at its destination; an
     /// existing hard link, FIFO or symbolic link there is never written
     /// through. Modes are restored as [`ExtractDirOptions::restore_modes`]
-    /// says, before which, on Windows, each extracted file is stamped with the
-    /// archive's Mark of the Web as [`ExtractDirOptions::motw`] chooses.
+    /// says. On Windows each file is stamped as it is created with the
+    /// archive's Mark of the Web, as [`ExtractDirOptions::motw`] chooses, so
+    /// even the files a failed run keeps carry it.
     ///
     /// Links are created: symbolic links and junctions as
     /// [`ExtractDirOptions::symlinks`] says, by default only when their target
@@ -194,14 +195,9 @@ impl Archive {
         dir: impl AsRef<Path>,
         options: &ExtractDirOptions<'_>,
     ) -> Result<ExtractedDir> {
-        let motw = crate::motw::source_zone(self, options.motw);
-        extract_into(
-            dir.as_ref(),
-            self.family(),
-            options,
-            motw,
-            |read, outputs| crate::extract_engine::extract_archive(self, read, None, outputs),
-        )
+        extract_into(dir.as_ref(), self, options, |read, outputs| {
+            crate::extract_engine::extract_archive(self, read, None, outputs)
+        })
     }
 }
 
@@ -227,21 +223,15 @@ pub fn extract_volumes_to_dir(
     let first = volumes
         .first()
         .ok_or(Error::InvalidHeader("volume set is empty"))?;
-    let motw = crate::motw::source_zone(first, options.motw);
-    extract_into(
-        dir.as_ref(),
-        first.family(),
-        options,
-        motw,
-        |read, outputs| crate::extract_engine::extract_volumes(volumes, read, outputs),
-    )
+    extract_into(dir.as_ref(), first, options, |read, outputs| {
+        crate::extract_engine::extract_volumes(volumes, read, outputs)
+    })
 }
 
 fn extract_into(
     dir: &Path,
-    family: ArchiveFamily,
+    source: &Archive,
     options: &ExtractDirOptions<'_>,
-    motw: Option<crate::motw::Zone>,
     extract: impl FnOnce(ArchiveReadOptions<'_>, &Mutex<DirExtraction<'_>>) -> Result<()>,
 ) -> Result<ExtractedDir> {
     options.read.check_cancelled()?;
@@ -268,8 +258,8 @@ fn extract_into(
         flatten: false,
         exists_hint: "; set ExtractDirOptions::overwrite to replace it or keep both",
     };
-    let mut extraction = DirExtraction::new(dir, family, read.legacy_name_encoding, mode);
-    extraction.mark_of_the_web(motw);
+    let mut extraction = DirExtraction::new(dir, source.family(), read.legacy_name_encoding, mode);
+    extraction.mark_of_the_web(source, options.motw);
     let outputs = Mutex::new(extraction);
     let result = extract(read, &outputs);
     outputs

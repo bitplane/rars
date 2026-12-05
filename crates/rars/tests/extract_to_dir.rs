@@ -1386,7 +1386,7 @@ fn mark_of_the_web_propagates_the_zone_to_extracted_files() {
             &ExtractDirOptions::new().with_motw(MarkOfTheWeb::Everything),
         )
         .unwrap();
-    assert_eq!(read_zone(&out.join("tool.exe")).as_deref(), Some(&urls[..]));
+    assert_eq!(read_zone(&out.join("tool.exe")).as_deref(), Some(urls));
 
     // `Off` leaves extracted files unmarked, however the archive came in.
     let out = root.join("off");
@@ -1394,6 +1394,54 @@ fn mark_of_the_web_propagates_the_zone_to_extracted_files() {
         .extract_to_dir(&out, &ExtractDirOptions::new().with_motw(MarkOfTheWeb::Off))
         .unwrap();
     assert_eq!(read_zone(&out.join("tool.exe")), None);
+}
+
+/// A run that fails partway keeps the members before the failure, and they
+/// carry the mark: nothing reaches its destination unmarked.
+#[cfg(windows)]
+#[test]
+fn mark_of_the_web_is_on_the_files_a_failed_run_keeps() {
+    let root = scratch::case("extract-to-dir-mark-of-the-web-failed");
+    if !zone_streams_supported(&root) {
+        return;
+    }
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    builder
+        .add_bytes(
+            b"tool.exe".to_vec(),
+            b"MZ\r\n".to_vec(),
+            time(FILE_TIME),
+            None,
+        )
+        .unwrap();
+    builder
+        .add_bytes(
+            b"broken.txt".to_vec(),
+            b"corrupted below".to_vec(),
+            time(FILE_TIME),
+            None,
+        )
+        .unwrap();
+    let mut bytes = builder.to_bytes().unwrap();
+    let at = bytes
+        .windows(b"corrupted below".len())
+        .position(|window| window == b"corrupted below")
+        .unwrap();
+    bytes[at] ^= 0xff;
+    let archive_path = root.join("from-internet.rar");
+    fs::write(&archive_path, bytes).unwrap();
+    write_zone(&archive_path, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+
+    let out = root.join("out");
+    ArchiveReader::read_path(&archive_path)
+        .unwrap()
+        .extract_to_dir(&out, &ExtractDirOptions::default())
+        .unwrap_err();
+    assert_eq!(
+        read_zone(&out.join("tool.exe")).as_deref(),
+        Some(&b"[ZoneTransfer]\r\nZoneId=3\r\n"[..])
+    );
+    assert!(!out.join("broken.txt").exists());
 }
 
 fn policy(skip: bool) -> SymlinkPolicy {

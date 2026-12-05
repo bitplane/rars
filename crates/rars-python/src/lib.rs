@@ -1545,9 +1545,9 @@ impl RarFile {
             .collect()
     }
 
-    /// `overwrite`, `in_place`, `flatten`, `volumes`, `restore_modes` and
-    /// `symlinks` work as in `extractall`.
-    #[pyo3(signature = (member, path = None, *, password = None, overwrite = Overwrite(OverwritePolicy::Never), options = None, progress = None, cancellation = None, volumes = None, restore_times = true, restore_modes = true, symlinks = Symlinks(rars_rs::SymlinkPolicy::Inside), in_place = false, flatten = false))]
+    /// `overwrite`, `in_place`, `flatten`, `volumes`, `restore_modes`,
+    /// `symlinks` and `mark_of_the_web` work as in `extractall`.
+    #[pyo3(signature = (member, path = None, *, password = None, overwrite = Overwrite(OverwritePolicy::Never), options = None, progress = None, cancellation = None, volumes = None, restore_times = true, restore_modes = true, symlinks = Symlinks(rars_rs::SymlinkPolicy::Inside), in_place = false, flatten = false, mark_of_the_web = MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone)))]
     #[allow(clippy::too_many_arguments)]
     fn extract(
         &self,
@@ -1565,6 +1565,7 @@ impl RarFile {
         symlinks: Symlinks,
         in_place: bool,
         flatten: bool,
+        mark_of_the_web: MarkOfTheWebArg,
     ) -> PyResult<PathBuf> {
         self.check_open()?;
         let call_options = self.call_options(options, progress, cancellation, volumes.is_some())?;
@@ -1588,6 +1589,7 @@ impl RarFile {
             restore_modes,
             symlinks: symlinks.0,
             flatten,
+            mark_of_the_web: mark_of_the_web.0,
         };
         let chosen = |index: usize| index == target;
         let extracted = if in_set {
@@ -1665,12 +1667,17 @@ impl RarFile {
     /// `"skip"` makes none, without a warning. A hard link or file copy to a link
     /// left out fails as its own member.
     ///
+    /// `mark_of_the_web`, on Windows, chooses what of a `RarFile` opened from a
+    /// path's Mark of the Web each extracted file carries: `"zone"` (the
+    /// default) its security zone alone, `"everything"` its whole
+    /// `Zone.Identifier` stream, download URLs included, or `"off"` none.
+    ///
     /// `on_member_error` carries on past members that fail, as `testrar` does,
     /// and none of their output is kept. It can't be combined with `members`.
     /// `keep_broken=True`, on a `RarFile` opened with `salvage=True`, keeps
     /// it: each member `on_member_error` is given keeps its file under its own
     /// name, holding what was delivered for it, unless it failed on its password.
-    #[pyo3(signature = (path = None, members = None, *, password = None, overwrite = Overwrite(OverwritePolicy::Never), options = None, progress = None, cancellation = None, volumes = None, restore_times = true, restore_modes = true, symlinks = Symlinks(rars_rs::SymlinkPolicy::Inside), in_place = false, flatten = false, on_member_error = None, keep_broken = false))]
+    #[pyo3(signature = (path = None, members = None, *, password = None, overwrite = Overwrite(OverwritePolicy::Never), options = None, progress = None, cancellation = None, volumes = None, restore_times = true, restore_modes = true, symlinks = Symlinks(rars_rs::SymlinkPolicy::Inside), in_place = false, flatten = false, on_member_error = None, keep_broken = false, mark_of_the_web = MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone)))]
     #[allow(clippy::too_many_arguments)]
     fn extractall(
         &self,
@@ -1690,6 +1697,7 @@ impl RarFile {
         flatten: bool,
         on_member_error: Option<&Bound<'_, PyAny>>,
         keep_broken: bool,
+        mark_of_the_web: MarkOfTheWebArg,
     ) -> PyResult<Vec<PathBuf>> {
         self.check_open()?;
         if keep_broken && !self.salvage {
@@ -1718,6 +1726,7 @@ impl RarFile {
             restore_modes,
             symlinks: symlinks.0,
             flatten,
+            mark_of_the_web: mark_of_the_web.0,
         };
         let out_dir = path.unwrap_or_else(|| PathBuf::from("."));
         let password = py_password(password)?.or_else(|| self.password.clone());
@@ -2541,7 +2550,7 @@ impl RarFile {
         self.extract_prepared_set(py, volumes, prepared, options, |volumes| {
             let outputs = Mutex::new(ExtractOutputs::new(
                 out_dir,
-                first.family(),
+                first,
                 options,
                 mode,
                 progress.cloned(),
@@ -4209,6 +4218,7 @@ struct OutputMode {
     restore_modes: bool,
     symlinks: rars_rs::SymlinkPolicy,
     flatten: bool,
+    mark_of_the_web: rars_rs::MarkOfTheWeb,
 }
 
 /// `True`, `False` or `"rename"`, as `extract` and `extractall` accept it.
@@ -4230,6 +4240,27 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Symlinks {
             ))),
             Err(_) => Err(pyo3::exceptions::PyTypeError::new_err(
                 "symlinks must be \"inside\", \"all\" or \"skip\"",
+            )),
+        }
+    }
+}
+
+/// `"off"`, `"zone"` or `"everything"`, as `extract` and `extractall` accept it.
+struct MarkOfTheWebArg(rars_rs::MarkOfTheWeb);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for MarkOfTheWebArg {
+    type Error = PyErr;
+
+    fn extract(value: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        match value.extract::<&str>() {
+            Ok("off") => Ok(Self(rars_rs::MarkOfTheWeb::Off)),
+            Ok("zone") => Ok(Self(rars_rs::MarkOfTheWeb::Zone)),
+            Ok("everything") => Ok(Self(rars_rs::MarkOfTheWeb::Everything)),
+            Ok(other) => Err(PyValueError::new_err(format!(
+                "mark_of_the_web must be \"off\", \"zone\" or \"everything\", not {other:?}"
+            ))),
+            Err(_) => Err(pyo3::exceptions::PyTypeError::new_err(
+                "mark_of_the_web must be \"off\", \"zone\" or \"everything\"",
             )),
         }
     }
@@ -4336,13 +4367,13 @@ impl Write for SharedBuffer {
 impl<'a> ExtractOutputs<'a> {
     fn new(
         out_dir: &'a Path,
-        family: rars_rs::ArchiveFamily,
+        source: &rars_rs::Archive,
         options: rars_rs::ArchiveReadOptions<'_>,
         mode: OutputMode,
         progress: Option<Arc<ReadProgress>>,
         keep_broken: bool,
     ) -> Self {
-        let mode = DirMode {
+        let dir_mode = DirMode {
             overwrite: mode.overwrite,
             in_place: mode.in_place,
             restore_times: mode.restore_times,
@@ -4351,8 +4382,15 @@ impl<'a> ExtractOutputs<'a> {
             flatten: mode.flatten,
             exists_hint: "; pass overwrite=True to replace it or overwrite=\"rename\" to keep both",
         };
+        let mut outputs = DirExtraction::new(
+            out_dir,
+            source.family(),
+            options.legacy_name_encoding,
+            dir_mode,
+        );
+        outputs.mark_of_the_web(source, mode.mark_of_the_web);
         Self {
-            outputs: DirExtraction::new(out_dir, family, options.legacy_name_encoding, mode),
+            outputs,
             progress,
             keep_broken,
         }
@@ -4424,7 +4462,7 @@ fn extract_archive<S: Selection>(
     }
     let outputs = Mutex::new(ExtractOutputs::new(
         out_dir,
-        archive.family(),
+        archive,
         options,
         mode,
         progress,
@@ -5010,6 +5048,7 @@ mod tests {
                     Symlinks(rars_rs::SymlinkPolicy::Inside),
                     false,
                     false,
+                    MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone),
                 )
                 .unwrap();
                 file.extractall(
@@ -5029,6 +5068,7 @@ mod tests {
                     false,
                     None,
                     false,
+                    MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone),
                 )
                 .unwrap();
             }
@@ -5153,6 +5193,7 @@ mod tests {
                     false,
                     None,
                     false,
+                    MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone),
                 )
                 .unwrap();
             }
@@ -5197,6 +5238,7 @@ mod tests {
                     Symlinks(rars_rs::SymlinkPolicy::Inside),
                     false,
                     false,
+                    MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone),
                 )
                 .unwrap();
             }
@@ -5534,6 +5576,7 @@ mod tests {
                     restore_modes: true,
                     symlinks: rars_rs::SymlinkPolicy::Inside,
                     flatten: false,
+                    mark_of_the_web: rars_rs::MarkOfTheWeb::Zone,
                 },
                 None,
                 false,
@@ -5554,6 +5597,7 @@ mod tests {
                     restore_modes: true,
                     symlinks: rars_rs::SymlinkPolicy::Inside,
                     flatten: false,
+                    mark_of_the_web: rars_rs::MarkOfTheWeb::Zone,
                 },
                 None,
                 false,
@@ -5574,6 +5618,7 @@ mod tests {
                     restore_modes: true,
                     symlinks: rars_rs::SymlinkPolicy::Inside,
                     flatten: false,
+                    mark_of_the_web: rars_rs::MarkOfTheWeb::Zone,
                 },
                 None,
                 false,
