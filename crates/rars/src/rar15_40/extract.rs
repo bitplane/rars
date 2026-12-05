@@ -423,7 +423,7 @@ where
 }
 
 #[cfg(feature = "encryption")]
-enum SplitCipher {
+pub(super) enum SplitCipher {
     Rar15(Rar15Cipher),
     Rar20(Boxed<Rar20Cipher>),
     Rar30(Boxed<Rar30Cipher>),
@@ -476,17 +476,31 @@ impl Read for PackedReader<'_> {
 pub(super) type DecryptingReader<R> = crate::crypto::unavailable::Reader<R>;
 
 #[cfg(feature = "encryption")]
-pub(super) struct DecryptingReader<R> {
-    inner: R,
-    cipher: SplitCipher,
-    encrypted_block: Buffer<u8>,
-    decrypted: Buffer<u8>,
-    read_buffer: Option<Buffer<u8>>,
-    decrypted_pos: usize,
-    eof: bool,
-    /// Salvaging a member whose volumes gave out: the cipher block cut at
-    /// the gap ends the stream rather than failing the read.
-    drop_cut_block: bool,
+pub(super) type DecryptingReader<R> = crate::crypto::reader::DecryptingReader<R, SplitCipher>;
+
+#[cfg(feature = "encryption")]
+impl crate::crypto::reader::PayloadCipher for SplitCipher {
+    fn block_len(&self) -> usize {
+        match self {
+            Self::Rar15(_) => 1,
+            Self::Rar20(_) | Self::Rar30(_) => 16,
+        }
+    }
+
+    fn decrypt(&mut self, data: &mut [u8]) {
+        match self {
+            Self::Rar15(cipher) => cipher.crypt_in_place(data),
+            Self::Rar20(cipher) => cipher.decrypt_in_place(data).expect("data is whole blocks"),
+            Self::Rar30(cipher) => cipher.decrypt_in_place(data).expect("data is whole blocks"),
+        }
+    }
+
+    fn cut_block(&self) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RAR encrypted payload is not block aligned",
+        )
+    }
 }
 
 #[cfg(feature = "encryption")]
@@ -500,136 +514,7 @@ impl<R: Read> DecryptingReader<R> {
         allowance: &Allowance,
     ) -> Result<Self> {
         let cipher = SplitCipher::with_allowance(unp_ver, password, salt, key_cache, allowance)?;
-        let read_buffer = matches!(cipher, SplitCipher::Rar15(_))
-            .then(|| Buffer::filled(64 * 1024, 0, allowance))
-            .transpose()?;
-        Ok(Self {
-            inner,
-            cipher,
-            encrypted_block: Buffer::new(allowance),
-            decrypted: Buffer::new(allowance),
-            read_buffer,
-            decrypted_pos: 0,
-            eof: false,
-            drop_cut_block: false,
-        })
-    }
-
-    /// Ends the stream at a final partial cipher block instead of failing.
-    /// Only for salvage, where the walk stops a member's data at a missing
-    /// volume, wherever in a block that falls. The whole blocks before it
-    /// still decrypt, and the member's own failure is still reported.
-    pub(super) fn dropping_cut_block(mut self, drop: bool) -> Self {
-        self.drop_cut_block = drop;
-        self
-    }
-
-    fn fill_decrypted(&mut self) -> std::io::Result<()> {
-        if self.decrypted_pos < self.decrypted.len() || self.eof {
-            return Ok(());
-        }
-        self.decrypted.clear();
-        self.decrypted_pos = 0;
-
-        match &mut self.cipher {
-            SplitCipher::Rar15(cipher) => {
-                let read_buffer = self
-                    .read_buffer
-                    .as_mut()
-                    .expect("RAR 1.5 decrypting reader has a reusable buffer");
-                let count = self.inner.read(read_buffer)?;
-                if count == 0 {
-                    self.eof = true;
-                    return Ok(());
-                }
-                self.decrypted
-                    .extend_from_slice(&read_buffer[..count])
-                    .map_err(Error::from)
-                    .map_err(std::io::Error::other)?;
-                cipher.crypt_in_place(&mut self.decrypted);
-            }
-            SplitCipher::Rar20(cipher) => Self::fill_block_decrypted(
-                &mut self.inner,
-                &mut self.encrypted_block,
-                &mut self.decrypted,
-                &mut self.eof,
-                self.drop_cut_block,
-                |data| cipher.decrypt_in_place(data),
-            )?,
-            SplitCipher::Rar30(cipher) => Self::fill_block_decrypted(
-                &mut self.inner,
-                &mut self.encrypted_block,
-                &mut self.decrypted,
-                &mut self.eof,
-                self.drop_cut_block,
-                |data| cipher.decrypt_in_place(data),
-            )?,
-        }
-        Ok(())
-    }
-
-    fn fill_block_decrypted<E: std::fmt::Debug>(
-        inner: &mut R,
-        encrypted_block: &mut Buffer<u8>,
-        decrypted: &mut Buffer<u8>,
-        eof: &mut bool,
-        drop_cut_block: bool,
-        mut decrypt: impl FnMut(&mut [u8]) -> std::result::Result<(), E>,
-    ) -> std::io::Result<()> {
-        // fill_decrypted returns before calling us once EOF is known. The only
-        // EOF transition below breaks the loop immediately.
-        while encrypted_block.len() < 16 {
-            let mut buf = [0u8; 64 * 1024];
-            let count = inner.read(&mut buf)?;
-            if count == 0 {
-                *eof = true;
-                break;
-            }
-            encrypted_block
-                .extend_from_slice(&buf[..count])
-                .map_err(Error::from)
-                .map_err(std::io::Error::other)?;
-        }
-
-        let full_len = (encrypted_block.len() / 16) * 16;
-        if full_len != 0 {
-            let tail = Buffer::copied(&encrypted_block[full_len..], &encrypted_block.allowance())
-                .map_err(Error::from)
-                .map_err(std::io::Error::other)?;
-            let mut data = std::mem::replace(encrypted_block, tail);
-            data.truncate(full_len);
-            decrypt(&mut data).expect("data is truncated to whole blocks");
-            *decrypted = data;
-        } else if drop_cut_block {
-            // With no full block, the loop ended at EOF: the rest of this
-            // block was in the volume that is missing.
-            encrypted_block.clear();
-        } else if !encrypted_block.is_empty() {
-            // With no full block, the loop could only have ended at EOF.
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "RAR encrypted payload is not block aligned",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[cfg(feature = "encryption")]
-impl<R: Read> Read for DecryptingReader<R> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        self.fill_decrypted()?;
-        if self.decrypted_pos == self.decrypted.len() {
-            return Ok(0);
-        }
-        let count = out.len().min(self.decrypted.len() - self.decrypted_pos);
-        out[..count]
-            .copy_from_slice(&self.decrypted[self.decrypted_pos..self.decrypted_pos + count]);
-        self.decrypted_pos += count;
-        Ok(count)
+        Ok(Self::with_cipher(inner, cipher))
     }
 }
 
@@ -1038,7 +923,7 @@ mod tests {
                     };
                     let mut reader = DecryptingReader::new(inner, version, b"pw", salt).unwrap();
                     assert_eq!(reader.read(&mut []).unwrap(), 0);
-                    assert_eq!(reader.inner.reads, 0);
+                    assert_eq!(reader.inner().reads, 0);
                     let mut out = Vec::new();
                     let result = loop {
                         let mut buf = [0; 3];
@@ -1062,10 +947,14 @@ mod tests {
                         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
                     } else {
                         result.unwrap();
-                        let reads = reader.inner.reads;
+                        let reads = reader.inner().reads;
                         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
                         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
-                        assert_eq!(reader.inner.reads, reads, "EOF must not reread the source");
+                        assert_eq!(
+                            reader.inner().reads,
+                            reads,
+                            "EOF must not reread the source"
+                        );
                     }
                 }
             }
