@@ -421,7 +421,7 @@ fn write_archive_to(
             options,
             coding,
             archive_comment,
-            encode_options: rar15_encode_options_for_level(options.compression_level),
+            encode_options: Rar15EncodeOptions::for_level(options.compression_level),
             resources,
             stream_above: u64::MAX,
             patches: false,
@@ -957,7 +957,7 @@ fn samples_say_store(
         // Packed alone at level 1, the cheapest packing there is.
         match unpack15_encode_with_options_and_progress(
             sample,
-            rar15_encode_options_for_level(Some(1)),
+            Rar15EncodeOptions::for_level(Some(1)),
             &mut |_| !work.is_cancelled(),
         ) {
             Ok(packed) => Ok(packed.len()),
@@ -1668,7 +1668,7 @@ fn split_member(
         ))? as u64;
 
     let compresses = coding.compresses();
-    let encode_options = rar15_encode_options_for_level(options.compression_level);
+    let encode_options = Rar15EncodeOptions::for_level(options.compression_level);
     let operation = if compresses {
         WriteOperation::Compression
     } else {
@@ -2003,27 +2003,6 @@ fn validate_volume_writer_inputs(member: &Member<'_>, options: WriterOptions) ->
     Ok(())
 }
 
-fn rar15_encode_options_for_level(level: Option<u8>) -> Rar15EncodeOptions {
-    // Both callers have validated 0..=5 before resolving the encoder policy.
-    let level = usize::from(level.unwrap_or(5));
-    let options = Rar15EncodeOptions::new()
-        .with_lazy_matching(level == 5)
-        .with_priced_parse(level == 5)
-        .with_stmode_literal_runs(level >= 3);
-    let max_distance = [
-        Some(0),
-        Some(4 * 1024),
-        Some(8 * 1024),
-        Some(16 * 1024),
-        Some(24 * 1024),
-        None,
-    ][level];
-    match max_distance {
-        Some(distance) => options.with_max_long_match_distance(distance),
-        None => options,
-    }
-}
-
 /// The encoder reports how far into the member it is; account only the bytes
 /// since its last report.
 fn advance_rar15_position(last: &mut usize, work: &WorkTracker<'_>, position: usize) -> bool {
@@ -2308,7 +2287,7 @@ mod tests {
                     &member,
                     options,
                     &coding,
-                    rar15_encode_options_for_level(options.compression_level),
+                    Rar15EncodeOptions::for_level(options.compression_level),
                     None,
                     &resources,
                     &work,
@@ -2884,7 +2863,7 @@ mod tests {
                 &super::Member::from_file(&entry),
                 options,
                 &crate::MemberCoding::Stored,
-                super::rar15_encode_options_for_level(options.compression_level),
+                Rar15EncodeOptions::for_level(options.compression_level),
                 None,
                 &resources,
                 &work,
@@ -3747,7 +3726,7 @@ mod tests {
     #[test]
     fn rar14_writer_uses_old_distance_tokens() {
         for level in 0..=5 {
-            let options = rar15_encode_options_for_level(Some(level));
+            let options = Rar15EncodeOptions::for_level(Some(level));
             assert!(
                 options.old_distance_tokens_enabled(),
                 "RAR 1.4 level {level} should consider old-distance tokens"
@@ -5584,7 +5563,7 @@ mod tests {
                 };
                 let packed = encode_rar15_payload_with_progress(
                     data,
-                    rar15_encode_options_for_level(level),
+                    Rar15EncodeOptions::for_level(level),
                     &mut |_| true,
                 )
                 .unwrap();

@@ -232,6 +232,21 @@ pub struct EncodeOptions {
 }
 
 impl EncodeOptions {
+    /// What compression level `level` asks of the encoder, `None` being the
+    /// default, 5, for RAR 1.3 and RAR 1.5 archives alike. Writers refuse a
+    /// level past 5 before they get here; level 0 stores, so never codes.
+    pub(crate) fn for_level(level: Option<u8>) -> Self {
+        let level = usize::from(level.unwrap_or(5).min(5));
+        let options = Self::new()
+            .with_lazy_matching(level == 5)
+            .with_priced_parse(level == 5)
+            .with_stmode_literal_runs(level >= 3);
+        match [0, 4 * 1024, 8 * 1024, 16 * 1024, 24 * 1024].get(level) {
+            Some(&distance) => options.with_max_long_match_distance(distance),
+            None => options,
+        }
+    }
+
     pub const fn new() -> Self {
         Self {
             old_distance_tokens: true,
