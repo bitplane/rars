@@ -183,6 +183,20 @@ unrars made replaces the link with a directory.
 .B \-ol\-
 Leave symbolic links out.
 .TP
+.B \-om\fR[\fB1\fR][\fB=\fIlist\fR]
+On Windows, give extracted files the archive's Mark of the Web, the
+.B Zone.Identifier
+stream a browser adds to a download: its security zone alone, or with
+.B 1
+the whole stream, download addresses included.
+.I list
+limits it to the files with those extensions, or matching those masks,
+separated by semicolons.
+.TP
+.B \-om\-
+Give extracted files no Mark of the Web.
+This is the default.
+.TP
 .B \-ai
 Ignore file attributes: set no file or directory modes.
 .TP

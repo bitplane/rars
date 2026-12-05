@@ -215,6 +215,9 @@ pub(crate) struct ExtractArgs {
     /// Which symbolic links and junctions to make, like unrar -ol, -ola and -ol-; hard links and file copies are always made
     #[arg(long, value_enum, default_value_t = SymlinksCli::Inside)]
     pub symlinks: SymlinksCli,
+    /// On Windows, what of the archive's Mark of the Web extracted files carry, like unrar -om and -om1
+    #[arg(long, value_enum, default_value_t = MarkOfTheWebCli::Off)]
+    pub mark_of_the_web: MarkOfTheWebCli,
     /// Archive (and optional sibling parts) followed by an output directory
     #[arg(value_name = "PATH", required = true, num_args = 2..)]
     pub paths: Vec<std::path::PathBuf>,
@@ -415,6 +418,26 @@ impl From<SymlinksCli> for rars::SymlinkPolicy {
             SymlinksCli::Inside => Self::Inside,
             SymlinksCli::All => Self::All,
             SymlinksCli::Skip => Self::Skip,
+        }
+    }
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+pub(crate) enum MarkOfTheWebCli {
+    /// None
+    Off,
+    /// The security zone alone, leaving out the download URLs
+    Zone,
+    /// The whole Zone.Identifier stream, download URLs included
+    Everything,
+}
+
+impl From<MarkOfTheWebCli> for rars::MarkOfTheWeb {
+    fn from(value: MarkOfTheWebCli) -> Self {
+        match value {
+            MarkOfTheWebCli::Off => Self::Off,
+            MarkOfTheWebCli::Zone => Self::Zone,
+            MarkOfTheWebCli::Everything => Self::Everything,
         }
     }
 }

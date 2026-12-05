@@ -109,6 +109,9 @@ rename\:"Write beside an existing file as name(N).ext"))' \
 '--symlinks=[Which symbolic links and junctions to make, like unrar -ol, -ola and -ol-; hard links and file copies are always made]:SYMLINKS:((inside\:"Only those whose target stays inside the output directory; the rest are skipped and reported"
 all\:"Every one as stored, wherever it leads; nothing is ever written through one"
 skip\:"None"))' \
+'--mark-of-the-web=[On Windows, what of the archive'\''s Mark of the Web extracted files carry, like unrar -om and -om1]:MARK_OF_THE_WEB:((off\:"None"
+zone\:"The security zone alone, leaving out the download URLs"
+everything\:"The whole Zone.Identifier stream, download URLs included"))' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
 '--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \
@@ -146,6 +149,9 @@ rename\:"Write beside an existing file as name(N).ext"))' \
 '--symlinks=[Which symbolic links and junctions to make, like unrar -ol, -ola and -ol-; hard links and file copies are always made]:SYMLINKS:((inside\:"Only those whose target stays inside the output directory; the rest are skipped and reported"
 all\:"Every one as stored, wherever it leads; nothing is ever written through one"
 skip\:"None"))' \
+'--mark-of-the-web=[On Windows, what of the archive'\''s Mark of the Web extracted files carry, like unrar -om and -om1]:MARK_OF_THE_WEB:((off\:"None"
+zone\:"The security zone alone, leaving out the download URLs"
+everything\:"The whole Zone.Identifier stream, download URLs included"))' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
 '--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \

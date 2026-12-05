@@ -211,6 +211,10 @@ struct Invocation {
     archive_directory: bool,
     /// `-ol`, `-ola`, `-ol-`.
     symlinks: rars::SymlinkPolicy,
+    /// `-om`, `-om1`, `-om-`: off unless asked for, as with unrar.
+    mark_of_the_web: rars::MarkOfTheWeb,
+    /// `-om=<list>`: only files these masks select are marked.
+    marked: Vec<Vec<u8>>,
     /// `-ai`: set no file or directory modes.
     ignore_attributes: bool,
     /// `-ierr`: every message on stderr.
@@ -297,6 +301,32 @@ fn switch_masks(argument: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
     }
 }
 
+/// `-om[-|1][=<list>]`, after the `om`: `-` marks nothing, `1` carries the
+/// whole stream rather than the zone alone, and the list, separated by `;`,
+/// limits marking to those extensions or, holding a wildcard, masks.
+fn mark_switch(argument: &[u8]) -> Result<(rars::MarkOfTheWeb, Vec<Vec<u8>>), ()> {
+    if argument == b"-" {
+        return Ok((rars::MarkOfTheWeb::Off, Vec::new()));
+    }
+    let (policy, list) = match argument.strip_prefix(b"1") {
+        Some(list) => (rars::MarkOfTheWeb::Everything, list),
+        None => (rars::MarkOfTheWeb::Zone, argument),
+    };
+    let masks = match list {
+        [] => Vec::new(),
+        [b'=', list @ ..] => list
+            .split(|&byte| byte == b';')
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| match has_wildcard(entry) {
+                true => entry.to_vec(),
+                false => [b"*.", entry].concat(),
+            })
+            .collect(),
+        _ => return Err(()),
+    };
+    Ok((policy, masks))
+}
+
 /// The masks in a list file, one to a line.
 fn read_mask_list(list: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
     let list =
@@ -368,6 +398,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Invocation>,
         inside: None,
         archive_directory: false,
         symlinks: rars::SymlinkPolicy::Inside,
+        mark_of_the_web: rars::MarkOfTheWeb::Off,
+        marked: Vec::new(),
         ignore_attributes: false,
         stderr_only: false,
         archive: PathBuf::from(words.next().ok_or(())?),
@@ -419,6 +451,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Invocation>,
             b"ai" => invocation.ignore_attributes = true,
             b"ierr" => invocation.stderr_only = true,
             _ if refused_switch(&lower) => return Err(Refused::Switch(raw.to_vec())),
+            _ if lower.starts_with(b"om") => {
+                (invocation.mark_of_the_web, invocation.marked) = mark_switch(&raw[2..])?;
+            }
             // Masks and paths keep their case.
             _ if lower.starts_with(b"x") => invocation.exclude.extend(switch_masks(&raw[1..])?),
             _ if lower.starts_with(b"n") => invocation.include.extend(switch_masks(&raw[1..])?),
@@ -500,6 +535,9 @@ Switches
   -ol     Make symbolic links that stay inside the output; skip the rest
   -ola    Make every symbolic link as stored; nothing is written through one
   -ol-    Leave symbolic links out
+  -om     Mark extracted files with the archive's Mark of the Web zone (Windows);
+          -om1 with the whole stream; -om=<ext;mask...> only those files;
+          -om- not at all, the default
   -ai     Ignore file attributes: set no file or directory modes
   -ierr   Send all messages to stderr
   -inul   No messages
@@ -2498,6 +2536,14 @@ where
         state.ignore_modes();
     }
     state.symlinks(invocation.symlinks);
+    state.mark_of_the_web(archive, invocation.mark_of_the_web);
+    if !invocation.marked.is_empty() {
+        let family = archive.family();
+        state.mark_only(Box::new(move |meta| {
+            let name = unrar_name(&meta.name, Backslash::of_extracted(family, meta));
+            selected(&invocation.marked, &name)
+        }));
+    }
     // As with unrar, a later member on the same path replaces an earlier one,
     // as `-ap` can make happen.
     state.allow_overwrite_repeats();
@@ -3500,6 +3546,30 @@ mod tests {
             PasswordSwitch::Given(Zeroizing::new(b"Secret".to_vec()))
         );
         assert_eq!(parsed.masks, vec![b"-odd.txt".to_vec()]);
+    }
+
+    #[test]
+    fn om_switches_choose_the_mark_and_the_files_it_goes_on() {
+        let mark = |switches: &[&str]| {
+            let parsed = invocation(&[&["x"], switches, &["a.rar"]].concat());
+            (parsed.mark_of_the_web, parsed.marked)
+        };
+        assert_eq!(mark(&[]), (rars::MarkOfTheWeb::Off, vec![]));
+        assert_eq!(mark(&["-om"]), (rars::MarkOfTheWeb::Zone, vec![]));
+        assert_eq!(mark(&["-OM1"]), (rars::MarkOfTheWeb::Everything, vec![]));
+        assert_eq!(mark(&["-om1", "-om-"]), (rars::MarkOfTheWeb::Off, vec![]));
+        assert_eq!(
+            mark(&["-om=doc;EXE;*.b?t;"]),
+            (
+                rars::MarkOfTheWeb::Zone,
+                vec![b"*.doc".to_vec(), b"*.EXE".to_vec(), b"*.b?t".to_vec()]
+            )
+        );
+        assert_eq!(
+            mark(&["-om1=exe"]),
+            (rars::MarkOfTheWeb::Everything, vec![b"*.exe".to_vec()])
+        );
+        assert!(parse(["x", "-omx", "a.rar"].map(OsString::from)).is_err());
     }
 
     #[test]
