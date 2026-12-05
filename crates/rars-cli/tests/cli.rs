@@ -1532,8 +1532,8 @@ fn info_identifies_unpacked_legacy_comments() {
 }
 
 #[test]
-fn legacy_stdout_aliases_emit_archives_and_quick_open_refuses_encrypted_headers() {
-    let root = scratch("stdout-aliases-and-header-conflict");
+fn legacy_stdout_aliases_emit_archives() {
+    let root = scratch("stdout-aliases");
     let source = root.join("payload.txt");
     fs::write(&source, b"stdout payload").unwrap();
     for destination in ["-", "/dev/stdout"] {
@@ -1550,13 +1550,19 @@ fn legacy_stdout_aliases_emit_archives_and_quick_open_refuses_encrypted_headers(
         fs::write(&saved, &output.stdout).unwrap();
         assert_archive_tests_and_extracts_file(&saved, None, "payload.txt", b"stdout payload");
     }
-    let archive = root.join("conflict.rar");
-    let conflict = rars()
+}
+
+#[test]
+fn quick_open_combines_with_encrypted_headers() {
+    let root = scratch("quick-open-encrypted-headers");
+    let source = root.join("payload.txt");
+    fs::write(&source, b"quick-open payload").unwrap();
+    let archive = root.join("combined.rar");
+    let add = rars()
         .args([
             "add",
             "--format",
             "rar50",
-            "--store",
             "--quick-open",
             "--encrypt-headers",
             "--password",
@@ -1566,9 +1572,13 @@ fn legacy_stdout_aliases_emit_archives_and_quick_open_refuses_encrypted_headers(
         .arg(&source)
         .output()
         .unwrap();
-    assert!(!conflict.status.success());
-    assert!(stderr(&conflict).contains("quick-open cannot be combined with header encryption"));
-    assert!(!archive.exists());
+    assert!(add.status.success(), "{}", stderr(&add));
+    assert_archive_tests_and_extracts_file(
+        &archive,
+        Some("pass"),
+        "payload.txt",
+        b"quick-open payload",
+    );
 }
 
 #[test]
