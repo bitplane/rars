@@ -644,6 +644,34 @@ impl ChainRule for ImprovingRuns<'_> {
 /// The most runs [`TreeMatchFinder::matches`] reports for one position.
 pub(crate) const TREE_MAX_RUNS: usize = 8;
 
+/// How far one descent of a [`TreeMatchFinder`] goes: at most `nodes` nodes,
+/// and fewer where `impatience` gives up sooner on a position whose matches
+/// stay short (see `EncodeOptions::tree_impatience`). A tree seeded for a run
+/// holds what the parse before it built only where both descend with the
+/// same cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cut {
+    pub(crate) nodes: usize,
+    impatience: u8,
+}
+
+impl Cut {
+    pub(crate) const fn new(nodes: usize, impatience: u8) -> Self {
+        Self { nodes, impatience }
+    }
+}
+
+impl From<usize> for Cut {
+    fn from(nodes: usize) -> Self {
+        Self::new(nodes, 0)
+    }
+}
+
+/// At impatience 1 and up, a node that does not lengthen the longest match
+/// while it is shorter than this counts as [`IMPATIENT_NODE`] nodes.
+const IMPATIENT_SHORT: usize = 6;
+const IMPATIENT_NODE: usize = 4;
+
 /// A match an optimal parse's collector committed to, whose interior it does
 /// not search.
 ///
@@ -817,7 +845,7 @@ impl TreeMatchFinder {
         input: &[u8],
         history: std::ops::Range<usize>,
         len_limit: impl Fn(usize) -> usize + Sync,
-        cut: usize,
+        cut: Cut,
         shares: usize,
         allowance: &Allowance,
     ) -> Result<Self> {
@@ -843,7 +871,7 @@ impl TreeMatchFinder {
         input: &[u8],
         range: std::ops::Range<usize>,
         len_limit: &(impl Fn(usize) -> usize + Sync),
-        cut: usize,
+        cut: Cut,
         shares: usize,
     ) {
         debug_assert!(shares == 1 || range.end - range.start.min(self.oldest) <= self.mask + 1);
@@ -987,7 +1015,7 @@ impl TreeMatchFinder {
         pos: usize,
         len_limit: usize,
         max_distance: usize,
-        cut: usize,
+        cut: Cut,
         out: &mut Buffer<(u32, u32)>,
     ) -> std::result::Result<(), crate::codec::Error> {
         self.matches_with_extension::<true>(input, pos, len_limit, max_distance, cut, out)
@@ -1011,7 +1039,7 @@ impl TreeMatchFinder {
         pos: usize,
         len_limit: usize,
         max_distance: usize,
-        cut: usize,
+        cut: Cut,
         out: &mut Buffer<(u32, u32)>,
         journal: &mut TreeJournal,
     ) -> std::result::Result<(), crate::codec::Error> {
@@ -1020,7 +1048,7 @@ impl TreeMatchFinder {
         };
         let writes = &mut journal.writes;
         assert!(
-            writes.capacity() - writes.len() >= cut + 3,
+            writes.capacity() - writes.len() >= cut.nodes + 3,
             "a journal with room"
         );
         let hash = self.hash(input, pos);
@@ -1088,7 +1116,7 @@ impl TreeMatchFinder {
         input: &[u8],
         range: std::ops::Range<usize>,
         len_limit: impl Fn(usize) -> usize + Sync,
-        cut: usize,
+        cut: Cut,
     ) {
         self.insert_range(input, range, &len_limit, cut, 1);
     }
@@ -1106,7 +1134,7 @@ impl TreeMatchFinder {
         pos: usize,
         len_limit: usize,
         max_distance: usize,
-        cut: usize,
+        cut: Cut,
         out: &mut Buffer<(u32, u32)>,
     ) -> std::result::Result<(), crate::codec::Error> {
         let hash = self.hash(input, pos);
@@ -1125,7 +1153,7 @@ impl TreeMatchFinder {
         hash: usize,
         len_limit: usize,
         max_distance: usize,
-        cut: usize,
+        cut: Cut,
         out: Option<&mut Buffer<(u32, u32)>>,
     ) -> std::result::Result<(), crate::codec::Error> {
         match &self.son {
@@ -1148,7 +1176,7 @@ impl TreeMatchFinder {
         hash: usize,
         len_limit: usize,
         max_distance: usize,
-        cut: usize,
+        cut: Cut,
         mut out: Option<&mut Buffer<(u32, u32)>>,
     ) -> std::result::Result<(), crate::codec::Error> {
         // The tree collector calls this only when at least four bytes remain.
@@ -1174,7 +1202,7 @@ impl TreeMatchFinder {
         let mut len0 = 0usize;
         let mut len1 = 0usize;
         let mut longest = Self::MIN_MATCH - 1;
-        let mut budget = cut;
+        let mut budget = cut.nodes;
         let mut floor = pos;
         let lowest = pos.saturating_sub(self.mask).max(self.oldest);
         let first = out.as_ref().map_or(0, |out| out.len());
@@ -1241,6 +1269,18 @@ impl TreeMatchFinder {
                     son.hang(owner1, ptr1, son.child(pos, current, pair));
                     son.hang(owner0, ptr0, son.child(pos, current, pair + 1));
                     return Ok(());
+                }
+            } else if cut.impatience > 0 {
+                // The node did not lengthen the match. An impatient descent
+                // counts it as several while the match is still short, and a
+                // hash collision, sharing fewer than four bytes, as its last.
+                // It ends as a spent budget ends it, so a seeded tree still
+                // holds what the parse built.
+                if longest < IMPATIENT_SHORT {
+                    budget = budget.saturating_sub(IMPATIENT_NODE - 1);
+                }
+                if cut.impatience > 1 && len < Self::MIN_MATCH {
+                    budget = 0;
                 }
             }
             if input[current + len] < input[pos + len] {
@@ -1687,7 +1727,7 @@ impl SeedTree {
         history: std::ops::Range<usize>,
         window: usize,
         len_limit: impl Fn(usize) -> usize + Sync,
-        cut: usize,
+        cut: Cut,
         allowance: &Allowance,
     ) -> Result<TreeMatchFinder> {
         self.insert(input, history.clone(), len_limit, cut);
@@ -1704,7 +1744,7 @@ impl SeedTree {
         history: std::ops::Range<usize>,
         window: usize,
         len_limit: impl Fn(usize) -> usize + Sync,
-        cut: usize,
+        cut: Cut,
         allowance: &Allowance,
     ) -> Result<TreeMatchFinder> {
         self.insert(input, history.clone(), len_limit, cut);
@@ -1725,7 +1765,7 @@ impl SeedTree {
         input: &[u8],
         history: std::ops::Range<usize>,
         len_limit: impl Fn(usize) -> usize + Sync,
-        cut: usize,
+        cut: Cut,
     ) {
         debug_assert!(history.start >= self.tree.oldest && history.end >= self.next);
         debug_assert!(history.len() <= self.tree.mask + 1);
@@ -1917,7 +1957,7 @@ impl WindowIndex {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve, MatchFinder, TreeMatchFinder, NO_LINK, NO_POSITION};
+    use super::{resolve, Cut, MatchFinder, TreeMatchFinder, NO_LINK, NO_POSITION};
 
     /// Four repeats of the same four bytes, so every position shares a hash and
     /// they form one chain.
@@ -2142,12 +2182,19 @@ mod tests {
                         pos,
                         limit,
                         distance,
-                        cut,
+                        cut.into(),
                         &mut expected,
                     )
                     .unwrap();
-                fast.matches_with_extension::<true>(&input, pos, limit, distance, cut, &mut actual)
-                    .unwrap();
+                fast.matches_with_extension::<true>(
+                    &input,
+                    pos,
+                    limit,
+                    distance,
+                    cut.into(),
+                    &mut actual,
+                )
+                .unwrap();
                 assert_eq!(
                     &actual[..],
                     &expected[..],
@@ -2226,7 +2273,8 @@ mod tests {
 
     /// Every improving match at each position of `input`, walked in order the
     /// way the optimal parse's collector does.
-    fn tree_matches_at_every_position(input: &[u8], cut: usize) -> Vec<Vec<(u32, u32)>> {
+    fn tree_matches_at_every_position(input: &[u8], cut: impl Into<Cut>) -> Vec<Vec<(u32, u32)>> {
+        let cut = cut.into();
         let mut finder = TreeMatchFinder::new(input.len());
         let mut all = Vec::new();
         for pos in 0..input.len() {
@@ -2354,14 +2402,52 @@ mod tests {
         assert_eq!(all[22], [(4, 11)]);
     }
 
+    /// "abcdefgh" at 0 and 24, and between them at 16 four bytes that hash
+    /// as "abcd" does. The descent at 24 meets the collision first.
+    fn collision_before_a_match() -> Vec<u8> {
+        let finder = TreeMatchFinder::new(64);
+        let bucket = finder.hash(b"abcd", 0);
+        let collision = (0u32..)
+            .map(u32::to_le_bytes)
+            .find(|bytes| bytes != b"abcd" && finder.hash(bytes, 0) == bucket)
+            .expect("a 17-bit hash collides");
+        let mut input = b"abcdefgh01234567".to_vec();
+        input.extend_from_slice(&collision);
+        input.extend_from_slice(b"ijklabcdefghmnop");
+        input
+    }
+
+    #[test]
+    fn an_impatient_descent_counts_a_node_that_leaves_the_match_short_as_four() {
+        let input = collision_before_a_match();
+        assert_eq!(tree_matches_at_every_position(&input, 4)[24], [(8, 24)]);
+        assert!(tree_matches_at_every_position(&input, Cut::new(4, 1))[24].is_empty());
+        assert_eq!(
+            tree_matches_at_every_position(&input, Cut::new(5, 1))[24],
+            [(8, 24)]
+        );
+    }
+
+    #[test]
+    fn the_most_impatient_descent_ends_at_a_hash_collision() {
+        let input = collision_before_a_match();
+        assert_eq!(
+            tree_matches_at_every_position(&input, Cut::new(12, 1))[24],
+            [(8, 24)]
+        );
+        assert!(tree_matches_at_every_position(&input, Cut::new(12, 2))[24].is_empty());
+    }
+
     #[test]
     fn the_tree_drops_candidates_outside_its_window() {
         let input = vec![b'x'; 4096];
         let mut finder = TreeMatchFinder::new(64);
         let mut matches = super::Buffer::new(&super::Allowance::default());
-        finder.matches(&input, 0, 16, 0, 8, &mut matches).unwrap();
         finder
-            .matches(&input, 2048, 16, 2048, 8, &mut matches)
+            .matches(&input, 0, 16, 0, 8usize.into(), &mut matches)
+            .unwrap();
+        finder
+            .matches(&input, 2048, 16, 2048, 8usize.into(), &mut matches)
             .unwrap();
         assert!(matches.is_empty());
     }
@@ -2371,8 +2457,12 @@ mod tests {
         let input = vec![b'x'; 64];
         let mut finder = TreeMatchFinder::new(64);
         let mut matches = super::Buffer::new(&super::Allowance::default());
-        finder.matches(&input, 0, 16, 0, 8, &mut matches).unwrap();
-        finder.matches(&input, 16, 16, 8, 8, &mut matches).unwrap();
+        finder
+            .matches(&input, 0, 16, 0, 8usize.into(), &mut matches)
+            .unwrap();
+        finder
+            .matches(&input, 16, 16, 8, 8usize.into(), &mut matches)
+            .unwrap();
         assert!(matches.is_empty());
     }
 
@@ -2495,7 +2585,7 @@ mod tests {
         let from = end - 3000;
         let limit = |pos: usize| (input.len() - pos).min(nice);
         for pos in 0..from {
-            tree.matches(&input, pos, limit(pos), pos, cut, &mut out)
+            tree.matches(&input, pos, limit(pos), pos, cut.into(), &mut out)
                 .unwrap();
         }
         let before = tree.links();
@@ -2504,8 +2594,16 @@ mod tests {
                 .unwrap();
         out.clear();
         for pos in from..end {
-            tree.matches_journaled(&input, pos, limit(pos), pos, cut, &mut out, &mut journal)
-                .unwrap();
+            tree.matches_journaled(
+                &input,
+                pos,
+                limit(pos),
+                pos,
+                cut.into(),
+                &mut out,
+                &mut journal,
+            )
+            .unwrap();
         }
         assert!(!out.is_empty(), "the journaled descents found nothing");
         assert!(tree.links() != before);
@@ -2521,11 +2619,18 @@ mod tests {
     #[test]
     #[cfg(all(feature = "write", feature = "parallel"))]
     fn a_seed_tree_hands_each_run_the_tree_it_would_have_seeded() {
+        for impatience in 0..=2 {
+            a_seed_tree_hands_each_run_its_tree_at(Cut::new(12, impatience));
+        }
+    }
+
+    #[cfg(all(feature = "write", feature = "parallel"))]
+    fn a_seed_tree_hands_each_run_its_tree_at(cut: Cut) {
         const KIB: usize = 1024;
         // A reach of two seed shares, so the histories split at 2 threads.
         let input = busy_input(2560 * KIB);
         let reach = 512 * KIB;
-        let (nice, cut) = (48, 12);
+        let nice = 48;
         let allowance = super::Allowance::default();
         let runs = [
             256 * KIB..512 * KIB,
@@ -2572,7 +2677,7 @@ mod tests {
                     .unwrap();
                     assert!(
                         split.links() == *expected,
-                        "run {run:?} seeded alone at {threads} threads differs"
+                        "run {run:?} seeded alone at {threads} threads and {cut:?} differs"
                     );
                 }
                 let mut seed = super::SeedTree::with_allowance(reach, &allowance).unwrap();
@@ -2589,7 +2694,7 @@ mod tests {
                         .unwrap();
                     assert!(
                         tree.links() == *expected,
-                        "run {run:?} at {threads} threads differs"
+                        "run {run:?} at {threads} threads and {cut:?} differs"
                     );
                 }
             });
@@ -2671,7 +2776,7 @@ mod tests {
                 &input,
                 0..input.len() - 3,
                 |pos| (input.len() - pos).min(nice),
-                cut,
+                cut.into(),
                 shares,
                 &allowance,
             )
@@ -2814,7 +2919,7 @@ mod tests {
                 &input,
                 history.clone(),
                 |pos| (len - pos).min(nice),
-                cut,
+                cut.into(),
                 shares,
                 &allowance,
             )
@@ -2850,10 +2955,10 @@ mod tests {
                 actual.clear();
                 let limit = nice.min(input.len() - pos);
                 let distance = pos.min(window - 1);
-                wide.matches(&input, pos, limit, distance, cut, &mut expected)
+                wide.matches(&input, pos, limit, distance, cut.into(), &mut expected)
                     .unwrap();
                 narrow
-                    .matches(&input, pos, limit, distance, cut, &mut actual)
+                    .matches(&input, pos, limit, distance, cut.into(), &mut actual)
                     .unwrap();
                 assert_eq!(
                     &actual[..],
@@ -2887,7 +2992,8 @@ mod tests {
             for pos in last.start - base..own.len() - 3 {
                 out.clear();
                 let limit = (own.len() - pos).min(nice);
-                tree.matches(own, pos, limit, reach, cut, &mut out).unwrap();
+                tree.matches(own, pos, limit, reach, cut.into(), &mut out)
+                    .unwrap();
                 found.push(out.to_vec());
             }
             found
@@ -2897,7 +3003,7 @@ mod tests {
             own,
             0..last.start - base,
             |pos| (own.len() - pos).min(nice),
-            cut,
+            cut.into(),
             1,
             &allowance,
         )
@@ -2913,7 +3019,7 @@ mod tests {
                         history(run),
                         window,
                         |pos| (input.len() - pos).min(nice),
-                        cut,
+                        cut.into(),
                         &allowance,
                     )
                     .unwrap();
@@ -2924,7 +3030,7 @@ mod tests {
                         history(last),
                         reach,
                         |pos| (input.len() - pos).min(nice),
-                        cut,
+                        cut.into(),
                         &allowance,
                     )
                     .unwrap();

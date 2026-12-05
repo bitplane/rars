@@ -529,6 +529,16 @@ pub struct EncodeOptions {
     /// without looking ahead. The fastest parse there is. Lazy matching and
     /// the optimal parse each take precedence over it.
     pub greedy: bool,
+    /// How soon the optimal parse's binary-tree search gives up at a position
+    /// whose matches stay short, as most positions of poorly compressible
+    /// data do. At 0 it visits as many nodes as `max_match_candidates`
+    /// allows. At 1, a node that does not lengthen the longest match while it
+    /// is shorter than six bytes counts as four of them. At 2, a node that
+    /// does not share the position's first four bytes, a hash collision, also
+    /// ends the search.
+    /// The search is quicker and finds fewer of the rarer matches. Hash
+    /// chains ignore it.
+    pub tree_impatience: u8,
 }
 
 impl EncodeOptions {
@@ -542,6 +552,7 @@ impl EncodeOptions {
             nice_match_length: NICE_MATCH_LENGTH,
             parse_passes: OPTIMAL_PARSE_PASSES,
             greedy: false,
+            tree_impatience: 0,
         }
     }
 
@@ -558,6 +569,16 @@ impl EncodeOptions {
     pub const fn with_parse_passes(mut self, passes: usize) -> Self {
         self.parse_passes = passes;
         self
+    }
+
+    pub const fn with_tree_impatience(mut self, impatience: u8) -> Self {
+        self.tree_impatience = impatience;
+        self
+    }
+
+    /// How far each descent of the binary tree goes.
+    fn tree_cut(&self) -> match_finder::Cut {
+        match_finder::Cut::new(self.max_match_candidates, self.tree_impatience)
     }
 
     pub(crate) const fn parses_greedily(&self) -> bool {
@@ -962,7 +983,7 @@ impl HandedTree {
             combined,
             from - origin..start,
             |pos| tree_len_limit(combined, pos, options),
-            options.max_match_candidates,
+            options.tree_cut(),
         );
         Some(tree)
     }
@@ -2363,7 +2384,7 @@ pub(crate) fn seed_run_tree(
         combined,
         0..history.len(),
         |pos| tree_len_limit(combined, pos, options),
-        options.max_match_candidates,
+        options.tree_cut(),
         match_finder::seed_shares(history.len()),
         allowance,
     )
@@ -2392,7 +2413,7 @@ pub(crate) fn seed_chain(
             history,
             finder_window(options, reach),
             |pos| tree_len_limit(window, pos, options),
-            options.max_match_candidates,
+            options.tree_cut(),
             allowance,
         )?);
     }
@@ -2405,7 +2426,7 @@ pub(crate) fn seed_chain(
         history,
         finder_window(options, reach),
         |pos| tree_len_limit(window, pos, options),
-        options.max_match_candidates,
+        options.tree_cut(),
         allowance,
     )?);
     Ok(trees)
@@ -2947,7 +2968,7 @@ impl OptimalCollector {
                 combined,
                 tree_history(start, options),
                 |pos| tree_len_limit(combined, pos, options),
-                options.max_match_candidates,
+                options.tree_cut(),
                 1,
                 allowance,
             )?;
@@ -3141,7 +3162,7 @@ impl OptimalCollector {
                             pos,
                             len_limit,
                             0,
-                            options.max_match_candidates,
+                            options.tree_cut(),
                             &mut matches.runs,
                         )?;
                         continue;
@@ -3153,7 +3174,7 @@ impl OptimalCollector {
                         pos,
                         len_limit,
                         max_distance,
-                        options.max_match_candidates,
+                        options.tree_cut(),
                         &mut matches.runs,
                     )?;
                     measure_past_nice(
@@ -3229,7 +3250,7 @@ fn descend(
     pos: usize,
     len_limit: usize,
     max_distance: usize,
-    cut: usize,
+    cut: match_finder::Cut,
     runs: &mut Buffer<(u32, u32)>,
 ) -> std::result::Result<(), crate::codec::Error> {
     match journal {
@@ -4995,7 +5016,9 @@ fn price_optimal_tokens<T: From<EncodeToken>, const BOUNDED: bool>(
     let mut index = span;
     while index > 0 {
         if BOUNDED && reversed.len() == reversed.capacity() {
-            reversed.grow_in_place(reversed.capacity().max(2).saturating_mul(2).min(span))?;
+            // The tokens' budget may have a ceiling, so the charge covers the
+            // old and new storage while an allocator that copies holds both.
+            reversed.grow_exact(reversed.capacity().max(2).saturating_mul(2).min(span))?;
         }
         let length = arrive_length[index] as usize;
         if length == 0 {
