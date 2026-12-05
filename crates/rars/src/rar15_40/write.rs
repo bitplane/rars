@@ -3753,7 +3753,7 @@ fn stream_member_admitted(
                 encoder.encode_member_streamed(&mut counted, len, &mut advance, &mut write)
             }
             _ if options.target == ArchiveVersion::Rar15 => Unpack15Encoder::with_options(
-                rar15_encode_options_for_level(options.compression_level)?,
+                Rar15EncodeOptions::for_level(options.compression_level),
             )
             .encode_member_streamed(&mut counted, len, &mut advance, &mut write),
             // Noise is stored without coding it first: the attempt would only
@@ -4008,7 +4008,7 @@ fn probe_packed_len(
     let packed = match target {
         ArchiveVersion::Rar15 => unpack15_encode_with_options_and_progress(
             sample,
-            rar15_encode_options_for_level(Some(1))?,
+            Rar15EncodeOptions::for_level(Some(1)),
             &mut poll,
         ),
         ArchiveVersion::Rar20 => unpack20_encode_auto_with_options_and_progress(
@@ -4618,36 +4618,6 @@ fn rar20_solid_encode_options(options: WriterOptions) -> Result<Rar20EncodeOptio
 
 /// RAR 1.5 levels. Level 5 takes the priced parse RAR 1.4's level 5 has,
 /// since the two formats share the coder.
-fn rar15_encode_options_for_level(level: Option<u8>) -> Result<Rar15EncodeOptions> {
-    let level = level.unwrap_or(5);
-    match level {
-        0 => Ok(Rar15EncodeOptions::new()
-            .with_old_distance_tokens(false)
-            .with_lazy_matching(false)
-            .with_stmode_literal_runs(false)
-            .with_max_long_match_distance(0)),
-        1 => Ok(Rar15EncodeOptions::new()
-            .with_old_distance_tokens(false)
-            .with_lazy_matching(false)
-            .with_stmode_literal_runs(false)
-            .with_max_long_match_distance(4 * 1024)),
-        2 => Ok(Rar15EncodeOptions::new()
-            .with_lazy_matching(false)
-            .with_stmode_literal_runs(false)
-            .with_max_long_match_distance(8 * 1024)),
-        3 => Ok(Rar15EncodeOptions::new()
-            .with_lazy_matching(false)
-            .with_max_long_match_distance(16 * 1024)),
-        4 => Ok(Rar15EncodeOptions::new()
-            .with_lazy_matching(false)
-            .with_max_long_match_distance(24 * 1024)),
-        5 => Ok(Rar15EncodeOptions::new().with_priced_parse(true)),
-        _ => Err(Error::InvalidArgument(
-            "RAR compression level must be in the range 0..5",
-        )),
-    }
-}
-
 /// The smallest and largest dictionary worth declaring for a target.
 ///
 /// RAR 1.5 and older ignore the field: their decoders have a fixed window, and
@@ -4769,7 +4739,7 @@ impl SolidEncoder {
     fn for_target(options: WriterOptions) -> Result<Self> {
         let encoder = match options.target {
             ArchiveVersion::Rar15 => Self::Rar15(Box::new(Unpack15Encoder::with_options(
-                rar15_encode_options_for_level(options.compression_level)?,
+                Rar15EncodeOptions::for_level(options.compression_level),
             ))),
             ArchiveVersion::Rar20 => Self::Rar20(Unpack20Encoder::with_options(
                 rar20_solid_encode_options(options)?,
@@ -5140,7 +5110,7 @@ fn encode_compressed_payload(
             .map_err(map_codec_cancel),
         (ArchiveVersion::Rar15, None) => unpack15_encode_with_options_and_progress(
             data,
-            rar15_encode_options_for_level(options.compression_level)?,
+            Rar15EncodeOptions::for_level(options.compression_level),
             &mut advance,
         )
         .map_err(map_codec_cancel),
@@ -9194,7 +9164,6 @@ mod tests {
             .unwrap_err(),
             super::rar29_encode_options_for_level(Some(6)).unwrap_err(),
             super::rar20_encode_options_for_level(Some(6)).unwrap_err(),
-            super::rar15_encode_options_for_level(Some(6)).unwrap_err(),
         ] {
             assert_eq!(error.kind(), crate::ErrorKind::InvalidArgument, "{error}");
         }
