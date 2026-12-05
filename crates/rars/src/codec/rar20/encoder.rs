@@ -1117,8 +1117,15 @@ fn collect_match_lists(
         found.clear();
         // Inserting into the tree is a search, so history positions search too.
         if max_length >= 4 && candidates != 0 {
-            tree.matches(input, pos, max_length, max_offset, candidates, &mut found)
-                .expect("unlimited match allocation");
+            tree.matches(
+                input,
+                pos,
+                max_length,
+                max_offset,
+                candidates.into(),
+                &mut found,
+            )
+            .expect("unlimited match allocation");
         }
         if pos >= start {
             let before = lists.runs.len();
