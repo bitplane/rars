@@ -1405,17 +1405,14 @@ fn decode_parallel_entry(
     } else {
         HistoryRetention::Retain
     };
-    if verification {
-        budget.run(&file.name, std::io::sink(), |writer| {
-            session.write_file_to_with_history(archive, file, writer, history)
-        })?;
-        return Ok(ParallelExtractedEntry::Opened(meta));
-    }
-    let mut data = Buffer::new(allowance);
-    budget.run(&file.name, &mut data, |writer| {
-        session.write_file_to_with_history(archive, file, writer, history)
-    })?;
-    Ok(ParallelExtractedEntry::File { meta, data })
+    ParallelExtractedEntry::decode(
+        meta,
+        &file.name,
+        verification,
+        &mut budget,
+        allowance,
+        |writer| session.write_file_to_with_history(archive, file, writer, history),
+    )
 }
 
 /// Archive comments have never had their checksum checked; member comments always have.

@@ -3,7 +3,7 @@ use crate::extraction_links::{decode_legacy_output, legacy_meta_is_link, LinkMod
 use crate::output_limit::OutputBudget;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::volume_extract::{
-    flush_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
+    check_decoded_size, settle_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
 };
 use std::ops::Range;
 
@@ -68,32 +68,16 @@ fn extract_split(
     let allowance = session.allowance.clone();
     let mut walk = SplitWalk::new(feed, volume, first, &allowance)?;
     let salvage = options.salvage;
-    match extract_split_walk(
+    let walked = extract_split_walk(
         volume, first, &mut walk, salvage, session, budget, open, links,
-    ) {
-        Ok(writer) => flush_split(
-            walk.into_last_volume()?,
-            writer,
-            &budget.control,
-            &first.name,
-        ),
-        Err(error)
-            if options.member_errors.is_none()
-                || matches!(
-                    error.kind(),
-                    crate::ErrorKind::Cancelled
-                        | crate::ErrorKind::Io
-                        | crate::ErrorKind::ResourceLimit
-                ) =>
-        {
-            // Limits on a split member stay terminal, as before.
-            Err(error.into())
-        }
-        Err(error) => Err(SplitFailure {
-            error,
-            last: walk.into_last_volume().ok().map(Box::new),
-        }),
-    }
+    );
+    settle_split(
+        walked,
+        move || walk.into_last_volume(),
+        &options,
+        &budget.control,
+        &first.name,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -196,7 +180,7 @@ fn extract_split_walk(
                     .map_err(|error| first.entry_error("extracting", error))?;
                 if lazy {
                     // Decoded to its stream's end-of-file marker.
-                    return size_matches(last, decoded.len)
+                    return check_decoded_size(last.unp_size, Some(decoded.len))
                         .and_then(|()| last.crc_result(decoded.crc, password))
                         .map_err(|error| first.entry_error("extracting", walk.explain(error)));
                 }
@@ -229,19 +213,6 @@ fn decodes_unsized(first: &FileHeader, budget: &OutputBudget, link: bool) -> boo
         } else {
             first.unp_ver >= 29
         }
-}
-
-/// Checks what an unsized split member decoded to against the size its last
-/// header gives.
-fn size_matches(last: &FileHeader, decoded: u64) -> Result<()> {
-    let declared = last.unp_size;
-    if decoded == declared {
-        Ok(())
-    } else if decoded < declared {
-        Err(Error::MemberEndedEarly { declared, decoded })
-    } else {
-        Err(Error::MemberRanPastDeclaredSize { declared })
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -331,7 +302,7 @@ fn write_unsized_stored(
     );
     let last = walk.finish()?.clone();
     let copied = copied?;
-    size_matches(&last, copied)?;
+    check_decoded_size(last.unp_size, Some(copied))?;
     last.crc_result(crc.finish(), None)
         .map_err(|error| last.entry_error("extracting", error))
 }

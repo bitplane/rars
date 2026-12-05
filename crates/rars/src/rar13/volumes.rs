@@ -2,7 +2,7 @@ use super::*;
 use crate::output_limit::OutputBudget;
 use crate::source::RangeReader;
 use crate::volume_extract::{
-    flush_split, FragmentWalk, LazyChain, SplitFailure, VolumeEnd, VolumeFeed,
+    settle_split, FragmentWalk, LazyChain, SplitFailure, VolumeEnd, VolumeFeed,
 };
 
 impl crate::volume_extract::VolumeFamily for Archive {
@@ -72,29 +72,14 @@ fn extract_split(
         options.password.ok_or(Error::NeedPassword)?;
     }
     let mut walk = SplitWalk::new(feed, first, &unpack15.allowance)?;
-    match extract_split_walk(volume, first, &mut walk, budget, unpack15, solid, open) {
-        Ok(writer) => flush_split(
-            walk.into_last_volume()?,
-            Some(writer),
-            &budget.control,
-            &first.name,
-        ),
-        Err(error)
-            if options.member_errors.is_none()
-                || matches!(
-                    error.kind(),
-                    crate::ErrorKind::Cancelled
-                        | crate::ErrorKind::Io
-                        | crate::ErrorKind::ResourceLimit
-                ) =>
-        {
-            Err(error.into())
-        }
-        Err(error) => Err(SplitFailure {
-            error,
-            last: walk.into_last_volume().ok().map(Box::new),
-        }),
-    }
+    let walked = extract_split_walk(volume, first, &mut walk, budget, unpack15, solid, open);
+    settle_split(
+        walked.map(Some),
+        move || walk.into_last_volume(),
+        &options,
+        &budget.control,
+        &first.name,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
