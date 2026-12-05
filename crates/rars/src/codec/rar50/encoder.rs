@@ -7,6 +7,7 @@ use super::*;
 use crate::codec::bit_writer;
 use crate::codec::byte_stats::byte_counts;
 use crate::codec::huffman::{level_tokens_against, CodeTable, LevelToken};
+use crate::codec::lazy_parse::{self, MatchCandidate};
 #[cfg(test)]
 use std::io::Write;
 
@@ -5503,38 +5504,10 @@ fn lazy_match_decision(
     if !options.lazy_matching {
         return (false, None);
     }
-    let lookahead = options.lazy_lookahead.max(1);
-    let mut cached_next = None;
-    for offset in 1..=lookahead {
-        if pos + offset >= end {
-            break;
-        }
-        let next = best_match_with(
-            input,
-            pos + offset,
-            end,
-            finder,
-            options,
-            state,
-            distance_size,
-            !noise.skips(input, pos + offset),
-        );
-        if offset == 1 {
-            cached_next = next;
-        }
-        let skipped_literal_score = offset as isize * 8;
-        if next.is_some_and(|next| next.score > current.score + skipped_literal_score) {
-            return (true, cached_next);
-        }
-    }
-    (false, None)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MatchCandidate {
-    length: usize,
-    distance: usize,
-    score: isize,
+    lazy_parse::defer(pos, end, options.lazy_lookahead, current, |at| {
+        let chain = !noise.skips(input, at);
+        best_match_with(input, at, end, finder, options, state, distance_size, chain)
+    })
 }
 
 #[cfg(test)]
@@ -5633,19 +5606,12 @@ fn consider_match_candidate(
     let Ok(cost) = estimated_match_cost(state, length, distance, distance_size) else {
         return;
     };
-    let candidate = MatchCandidate {
+    MatchCandidate {
         length,
         distance,
         score: (length as isize * 16) - cost as isize,
-    };
-    if best.is_none_or(|best| {
-        candidate.score > best.score
-            || (candidate.score == best.score
-                && (candidate.length > best.length
-                    || (candidate.length == best.length && candidate.distance < best.distance)))
-    }) {
-        *best = Some(candidate);
     }
+    .offer(best);
 }
 
 // Generic parsers can be instantiated in a different codegen unit. Keep the

@@ -2120,9 +2120,9 @@ fn lazy_lz_parser_uses_match_cost_not_only_match_length() {
     .unwrap();
 
     assert_eq!(current.length, 4);
-    assert_eq!(current.offset, 10);
+    assert_eq!(current.distance, 10);
     assert_eq!(next.length, 6);
-    assert!(next.offset > 0x40000);
+    assert!(next.distance > 0x40000);
     assert!(!should_lazy_emit_literal(
         &input,
         pos,
@@ -2157,7 +2157,7 @@ fn lazy_lz_parser_uses_bounded_cost_lookahead() {
     )
     .unwrap();
 
-    assert_eq!((current.length, current.offset), (8, 30));
+    assert_eq!((current.length, current.distance), (8, 30));
     assert!(!should_lazy_emit_literal(
         &input,
         pos,
@@ -2191,7 +2191,7 @@ fn lazy_lz_parser_stops_lookahead_at_member_end() {
         .with_lazy_lookahead(16);
     let current = best_match(input, 2, input.len(), &finder, options, &state).unwrap();
 
-    assert_eq!((current.length, current.offset), (4, 2));
+    assert_eq!((current.length, current.distance), (4, 2));
     assert!(!should_lazy_emit_literal(
         input, 2, &finder, options, &state, current,
     ));
@@ -2326,7 +2326,7 @@ fn match_search_respects_fresh_distance_length_adjustments() {
             assert_eq!(fresh, None);
         } else {
             let candidate = fresh.unwrap();
-            assert_eq!((candidate.length, candidate.offset), (4, distance));
+            assert_eq!((candidate.length, candidate.distance), (4, distance));
         }
 
         // A prior legal five-byte fresh match establishes this distance.
@@ -2338,10 +2338,10 @@ fn match_search_respects_fresh_distance_length_adjustments() {
         ));
         state.remember(5, distance);
         let repeated = best_match(&input, distance, input.len(), &finder, options, &state).unwrap();
-        assert_eq!((repeated.length, repeated.offset), (4, distance));
+        assert_eq!((repeated.length, repeated.distance), (4, distance));
         assert!(matches!(
             state
-                .encode_match(repeated.length, repeated.offset)
+                .encode_match(repeated.length, repeated.distance)
                 .unwrap(),
             super::EncodedMatch::RepeatOffset { index: 0, .. }
         ));
@@ -2401,8 +2401,8 @@ fn cost_aware_match_selection_prefers_repeat_offset_token() {
     )
     .unwrap();
 
-    assert_eq!((fresh.length, fresh.offset), (9, 512));
-    assert_eq!((repeat.length, repeat.offset), (8, 30));
+    assert_eq!((fresh.length, fresh.distance), (9, 512));
+    assert_eq!((repeat.length, repeat.distance), (8, 30));
 }
 
 #[test]
