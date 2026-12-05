@@ -843,6 +843,53 @@ fn runs_per_job(
     1
 }
 
+/// How many runs one job of a solid chain of `total` bytes codes back to back.
+///
+/// As for independent members ([`runs_per_job`]), a job's first run seeds a
+/// tree from the dictionary before it, which takes about as long as parsing
+/// the run, and a job of several runs parses straight on instead. A tree that
+/// has parsed up to a run holds what one seeded there would, and each run
+/// keeps its own filter search, so the archive is the same whatever this
+/// returns. Runs are joined up only as far as every thread still has a job
+/// and the jobs' windows fit the budget side by side. A chain still takes at
+/// least two waves, so its first members reach the output before its last
+/// are read, as they do one run a job. One thread keeps a run a job, since it
+/// hands each job's tree on to the next.
+fn solid_runs_per_job(
+    plan: &CompressPlan,
+    total: u64,
+    admission: u64,
+    memory_limit: u64,
+    threads: usize,
+) -> usize {
+    if threads <= 1 || !plan.encode_options.optimal_parse {
+        return 1;
+    }
+    let run = run_size(plan) as u64;
+    let runs = total.div_ceil(run).max(1);
+    let threads = threads as u64;
+    // A window this long is what the finders are known to hold.
+    let longest = (SHARED_WINDOW_LIMIT as u64 / run).max(1);
+    for waves in 2u64.. {
+        let joined = runs.div_ceil(threads.saturating_mul(waves));
+        if joined <= 1 {
+            return 1;
+        }
+        if joined > longest {
+            continue;
+        }
+        let concurrent = threads.min(runs.div_ceil(joined));
+        // Each further run is held by the coordinator while it is read and
+        // its filters are searched, and then by the job's window.
+        let further = (joined - 1).saturating_mul(run).saturating_mul(2);
+        let admitted = admission.saturating_add(further).max(1);
+        if memory_limit / admitted >= concurrent {
+            return usize::try_from(joined).unwrap_or(1);
+        }
+    }
+    1
+}
+
 /// What a job of `joined` runs is admitted for, beside `admission` for one:
 /// each further run is held by the coordinator while it is read and its
 /// filters are searched, and then by the job's window.
@@ -1631,7 +1678,15 @@ fn compress_streaming_members(
     }
     let batch_capacity = crate::parallel::threads();
     let runs_per_job = if plan.solid {
-        1
+        solid_runs_per_job(
+            plan,
+            integrity
+                .iter()
+                .fold(0u64, |total, &(size, ..)| total.saturating_add(size)),
+            admission,
+            resources.memory_limit(),
+            batch_capacity,
+        )
     } else {
         runs_per_job(
             plan,
@@ -1651,6 +1706,7 @@ fn compress_streaming_members(
             integrity,
             plan,
             run_filters,
+            runs_per_job,
             batch_capacity,
             resources,
             advance,
@@ -2780,6 +2836,7 @@ fn compress_solid_chain(
     integrity: &[Integrity],
     plan: &CompressPlan,
     filter_runs: bool,
+    runs_per_job: usize,
     batch_capacity: usize,
     resources: &WriterResources,
     advance: &dyn CompressionProgress,
@@ -2843,7 +2900,7 @@ fn compress_solid_chain(
                 break;
             }
             let dictionary = plan.encode_options.max_match_distance as u64;
-            let len = job_size_bound(plan, 1, remaining);
+            let len = job_size_bound(plan, runs_per_job, remaining);
             let admitted = loop {
                 let admitted = wave.admit(
                     plan,
@@ -2880,7 +2937,32 @@ fn compress_solid_chain(
                 carry.take().filter(|_| jobs.is_empty()),
                 allowance,
             )?;
-            while job.data().len() < run_size(plan) {
+            // Where the job's last run starts, and how many runs it holds.
+            let mut run_start = 0;
+            let mut runs = 1;
+            loop {
+                if job.data().len() - run_start >= run_size(plan) {
+                    // A whole run. The next joins the job unless the job has
+                    // its runs, or this one opens a member, where the wave
+                    // ends, or the next would walk chains, or would start off
+                    // the job's grid of noise cells: a member's short last
+                    // block moves it, and a run coded alone counts its cells
+                    // from its own start.
+                    let read = job.data().len() as u64;
+                    if runs >= runs_per_job
+                        || opens
+                        || !job.data().len().is_multiple_of(crate::codec::noise::CELL)
+                        || !next_solid_run_searches_tree(
+                            plan,
+                            placed.saturating_add(read),
+                            remaining.saturating_sub(read),
+                        )
+                    {
+                        break;
+                    }
+                    run_start = job.data().len();
+                    runs += 1;
+                }
                 while next < streams.len() && !streams[next].has_more() {
                     next += 1;
                 }
@@ -2898,7 +2980,12 @@ fn compress_solid_chain(
                 if filter_runs {
                     let block = job.data().len() - start;
                     match job.segments.last_mut() {
-                        Some((segment, _)) if stream.placed != 0 && segment.end == start => {
+                        // A run starts a segment of its own, so its filters
+                        // are searched on the grid they are when the run is a
+                        // job of its own.
+                        Some((segment, _))
+                            if stream.placed != 0 && segment.end == start && start != run_start =>
+                        {
                             segment.end += block;
                         }
                         _ => job.segments.push((start..start + block, stream.placed)),
@@ -3912,6 +3999,7 @@ mod tests {
             integrity,
             plan,
             filter_runs,
+            1,
             batch_capacity,
             resources,
             advance,
@@ -6256,11 +6344,27 @@ mod tests {
     #[test]
     fn solid_runs_code_alike_on_any_thread_count() {
         const MIB: usize = 1024 * 1024;
-        let options = EncodeOptions::new(8)
-            .with_max_match_distance(MIB)
-            .with_optimal_parse(true)
-            .with_parse_passes(2)
-            .with_nice_match_length(64);
+        for impatience in [0, 2] {
+            let options = EncodeOptions::new(8)
+                .with_max_match_distance(MIB)
+                .with_optimal_parse(true)
+                .with_parse_passes(2)
+                .with_nice_match_length(64)
+                .with_tree_impatience(impatience);
+            solid_runs_code_alike_at(options);
+        }
+    }
+
+    /// [`solid_runs_code_alike_on_any_thread_count`] at `options`. Two
+    /// threads join the six runs in pairs ([`solid_runs_per_job`]), where the
+    /// members' cuts leave the next run on the grid of noise cells, with
+    /// members and the filtered code crossing the runs' ends.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    fn solid_runs_code_alike_at(options: EncodeOptions) {
+        const MIB: usize = 1024 * 1024;
         let data = joined_runs_input(MIB, 300 * 1024);
         let mut noisy = data.clone();
         let mut state = 7u64;
@@ -6328,10 +6432,11 @@ mod tests {
                 };
                 let (one, adopted) = code(1);
                 assert_eq!(adopted, expected, "{cuts:?} {filter_policy:?}");
-                for threads in [2, 8] {
+                for threads in [2, 3, 8] {
                     assert!(
                         code(threads).0 == one,
-                        "{threads} threads changed the members, {cuts:?} {filter_policy:?}"
+                        "{threads} threads changed the members, {cuts:?} {filter_policy:?} \
+                         {options:?}"
                     );
                 }
             }
@@ -6636,6 +6741,68 @@ mod tests {
                 let budget = budget(threads as u64);
                 let admitted = budget / joined_admission(&plan, 159 * MIB, runs, budget);
                 assert!(admitted >= jobs, "{size} MiB at {threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn solid_runs_are_joined_only_while_every_thread_keeps_a_job() {
+        const MIB: u64 = 1024 * 1024;
+        let solid = |optimal_parse: bool| {
+            let options = EncodeOptions::new(8)
+                .with_max_match_distance(4 * MIB as usize)
+                .with_optimal_parse(optimal_parse);
+            CompressPlan {
+                algorithm_version: 0,
+                encode_options: options,
+                dictionary_size: 4 * MIB,
+                block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+                solid: true,
+                method: 1,
+                filter_policy: FilterPolicy::Auto,
+                candidates: vec![options],
+                blake2sp: true,
+            }
+        };
+        let plan = solid(true);
+        let budget = |threads: u64| 256 * MIB + 160 * MIB * (threads - 1);
+        let joined = |total: u64, threads: usize| {
+            solid_runs_per_job(&plan, total, 151 * MIB, budget(threads as u64), threads)
+        };
+        // One thread hands each run's tree on to the next instead.
+        assert_eq!(joined(71 * MIB, 1), 1);
+        // Eighteen runs, the last of them short, in two waves: a job of two
+        // runs a thread each wave, or of five on two threads.
+        assert_eq!(joined(71 * MIB, 6), 2);
+        assert_eq!(joined(71 * MIB, 2), 5);
+        assert_eq!(joined(71 * MIB, 9), 1);
+        assert_eq!(joined(71 * MIB, 18), 1);
+        // A chain that two waves of single runs cover keeps them.
+        assert_eq!(joined(12 * MIB, 2), 1);
+        assert_eq!(joined(20 * MIB, 2), 2);
+        assert_eq!(joined(71 * MIB, 32), 1);
+        assert_eq!(joined(4 * MIB, 6), 1);
+        // Chains are seeded with one store a byte, so a lazy parse keeps its runs.
+        assert_eq!(
+            solid_runs_per_job(&solid(false), 71 * MIB, 151 * MIB, budget(6), 6),
+            1
+        );
+        // A tight budget takes more waves of shorter jobs before fewer jobs
+        // than threads.
+        assert_eq!(
+            solid_runs_per_job(&plan, 71 * MIB, 151 * MIB, 6 * 151 * MIB, 6),
+            1
+        );
+        // However many jobs run at once, the budget holds them all.
+        for threads in 2..=32 {
+            for size in [4, 8, 12, 20, 71, 1024] {
+                let runs = joined(size * MIB, threads) as u64;
+                let jobs = (size.div_ceil(4)).div_ceil(runs).min(threads as u64);
+                let admitted = 151 * MIB + (runs - 1) * 4 * MIB * 2;
+                assert!(
+                    budget(threads as u64) / admitted >= jobs,
+                    "{size} MiB at {threads} threads"
+                );
             }
         }
     }
