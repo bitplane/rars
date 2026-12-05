@@ -359,10 +359,11 @@ fn quick_open_records(archive: &[u8], lock: Encryption) -> Vec<(usize, Vec<u8>)>
         service.block.offset, block_at,
         "the locator points at the block"
     );
-    let mut payload = archive[service.block.data_range.clone()].to_vec();
+    let payload = archive[service.block.data_range.clone()].to_vec();
     assert_eq!(service.encrypted, lock.headers);
     #[cfg(feature = "encryption")]
-    if lock.headers {
+    let payload = if lock.headers {
+        let mut payload = payload;
         let encryption = service.encryption.as_ref().unwrap();
         let keys = crate::crypto::rar50::Rar50Keys::derive(
             PASSWORD,
@@ -383,7 +384,10 @@ fn quick_open_records(archive: &[u8], lock: Encryption) -> Vec<(usize, Vec<u8>)>
             "{padding} bytes of padding"
         );
         payload.truncate(payload.len() - padding);
-    }
+        payload
+    } else {
+        payload
+    };
     let vint = |at: &mut usize| {
         let mut value = 0u64;
         for shift in (0..70).step_by(7) {
