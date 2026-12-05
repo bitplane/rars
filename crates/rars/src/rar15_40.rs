@@ -2199,19 +2199,24 @@ fn decode_parallel_entry(
     check_legacy_size(&meta, file.unp_size, links)?;
     let mut session = DecoderSession::with_allowance(false, password, allowance);
     session.read_control = budget.control.clone();
-    if verification {
-        budget.run(&file.name, std::io::sink(), |writer| {
-            decode_member_into(archive, file, password, &mut session, allowance, writer)?;
+    ParallelExtractedEntry::decode(
+        meta,
+        &file.name,
+        verification,
+        &mut budget,
+        allowance,
+        |mut writer| {
+            decode_member_into(
+                archive,
+                file,
+                password,
+                &mut session,
+                allowance,
+                &mut writer,
+            )?;
             options.check_cancelled()
-        })?;
-        return Ok(ParallelExtractedEntry::Opened(meta));
-    }
-    let mut data = Buffer::new(allowance);
-    budget.run(&file.name, &mut data, |writer| {
-        decode_member_into(archive, file, password, &mut session, allowance, writer)?;
-        options.check_cancelled()
-    })?;
-    Ok(ParallelExtractedEntry::File { meta, data })
+        },
+    )
 }
 
 /// Decodes one member's payload, stored or compressed, into `writer`.

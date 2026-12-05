@@ -432,19 +432,17 @@ impl member_batches::Family for Archive {
         budget.check(u64::from(entry.header.unp_size), &meta.name)?;
         let mut decoder = Decoder15::with_allowance(allowance);
         decoder.read_control = budget.control.clone();
-        if run.verification {
-            budget.run(&meta.name, std::io::sink(), |mut writer| {
+        member_batches::Decoded::decode(
+            meta,
+            &entry.name,
+            run.verification,
+            &mut budget,
+            allowance,
+            |mut writer| {
                 self.decode_entry(entry, options.password, &mut decoder, false, &mut writer)?;
                 options.check_cancelled()
-            })?;
-            return Ok(member_batches::Decoded::Opened(meta));
-        }
-        let mut data = Buffer::new(allowance);
-        budget.run(&meta.name, &mut data, |mut writer| {
-            self.decode_entry(entry, options.password, &mut decoder, false, &mut writer)?;
-            options.check_cancelled()
-        })?;
-        Ok(member_batches::Decoded::File { meta, data })
+            },
+        )
     }
 
     fn inline(

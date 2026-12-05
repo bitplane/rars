@@ -75,23 +75,61 @@ impl<A> From<crate::Error> for SplitFailure<A> {
     }
 }
 
-/// A flush failure leaves the final volume available so extraction can resume.
-pub(crate) fn flush_split<A>(
-    last: A,
-    writer: Option<Box<dyn Write>>,
+/// Checks what an unsized split member decoded to against the size its last
+/// header declares. `None` is a decode that went past the declared size.
+pub(crate) fn check_decoded_size(declared: u64, decoded: Option<u64>) -> crate::Result<()> {
+    match decoded {
+        Some(decoded) if decoded == declared => Ok(()),
+        Some(decoded) if decoded < declared => {
+            Err(crate::Error::MemberEndedEarly { declared, decoded })
+        }
+        _ => Err(crate::Error::MemberRanPastDeclaredSize { declared }),
+    }
+}
+
+/// Settles a split member once its walk is over, flushing its output.
+///
+/// A flush failure, or a member error the caller collects, keeps the volume
+/// holding the member's end so extraction can resume from it. Cancellation, I/O
+/// errors and resource limits stop the extraction.
+pub(crate) fn settle_split<A>(
+    walked: crate::Result<Option<Box<dyn Write>>>,
+    last: impl FnOnce() -> crate::Result<A>,
+    options: &crate::ArchiveReadOptions<'_>,
     control: &crate::read_control::ReadControl,
     name: &[u8],
 ) -> std::result::Result<A, SplitFailure<A>> {
-    let Some(mut writer) = writer else {
-        return Ok(last);
+    let error = match walked {
+        Ok(None) => return Ok(last()?),
+        Ok(Some(mut writer)) => {
+            let last = last()?;
+            match crate::extraction_control::flush_verified(control, name, &mut *writer) {
+                Ok(()) => return Ok(last),
+                Err(error) => {
+                    return Err(SplitFailure {
+                        error,
+                        last: Some(Box::new(last)),
+                    })
+                }
+            }
+        }
+        Err(error)
+            if options.member_errors.is_none()
+                || matches!(
+                    error.kind(),
+                    crate::ErrorKind::Cancelled
+                        | crate::ErrorKind::Io
+                        | crate::ErrorKind::ResourceLimit
+                ) =>
+        {
+            return Err(error.into())
+        }
+        Err(error) => error,
     };
-    if let Err(error) = crate::extraction_control::flush_verified(control, name, &mut *writer) {
-        return Err(SplitFailure {
-            error,
-            last: Some(Box::new(last)),
-        });
-    }
-    Ok(last)
+    Err(SplitFailure {
+        error,
+        last: last().ok().map(Box::new),
+    })
 }
 
 /// Where a volume's headers place it in its set.

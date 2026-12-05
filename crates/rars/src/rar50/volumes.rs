@@ -3,7 +3,7 @@ use crate::output_limit::OutputBudget;
 use crate::rar50::FHFL_UNP_SIZE_UNKNOWN;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::volume_extract::{
-    flush_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
+    check_decoded_size, settle_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
 };
 use std::ops::Range;
 
@@ -79,30 +79,14 @@ fn extract_split(
     validate_split_fragment(first, options.password)?;
     let mut walk = SplitWalk::new(feed, volume, first, &session.allowance)?;
     let salvage = options.salvage;
-    match extract_split_walk(volume, first, &mut walk, salvage, session, budget, open) {
-        Ok(writer) => flush_split(
-            walk.into_last_volume()?,
-            Some(writer),
-            &budget.control,
-            &first.name,
-        ),
-        Err(error)
-            if options.member_errors.is_none()
-                || matches!(
-                    error.kind(),
-                    crate::ErrorKind::Cancelled
-                        | crate::ErrorKind::Io
-                        | crate::ErrorKind::ResourceLimit
-                ) =>
-        {
-            // Limits on a split member stay terminal, as before.
-            Err(error.into())
-        }
-        Err(error) => Err(SplitFailure {
-            error,
-            last: walk.into_last_volume().ok().map(Box::new),
-        }),
-    }
+    let walked = extract_split_walk(volume, first, &mut walk, salvage, session, budget, open);
+    settle_split(
+        walked.map(Some),
+        move || walk.into_last_volume(),
+        &options,
+        &budget.control,
+        &first.name,
+    )
 }
 
 fn extract_split_walk(
@@ -191,17 +175,6 @@ fn extract_split_walk(
 /// its data; their volumes are all fetched before decoding.
 fn decodes_unsized(first: &FileHeader, budget: &OutputBudget, scratch: bool) -> bool {
     !budget.is_limited() && !scratch && !(first.is_stored() && first.encrypted)
-}
-
-/// Checks what an unsized split member decoded to, up to its stream's last
-/// block, against the size its last header gives.
-fn decoded_size_matches(last: &FileHeader, decoded: Option<usize>) -> Result<()> {
-    let declared = last.unpacked_size;
-    match decoded.map(|decoded| decoded as u64) {
-        Some(decoded) if decoded == declared => Ok(()),
-        Some(decoded) if decoded < declared => Err(Error::MemberEndedEarly { declared, decoded }),
-        _ => Err(Error::MemberRanPastDeclaredSize { declared }),
-    }
 }
 
 fn split_decryptor(
@@ -398,7 +371,10 @@ impl DecoderSession<'_> {
             .and_then(|()| walk.finish())
             .and_then(|last| {
                 if size_unknown {
-                    decoded_size_matches(last, decoder.ended_early())?;
+                    check_decoded_size(
+                        last.unpacked_size,
+                        decoder.ended_early().map(|decoded| decoded as u64),
+                    )?;
                 }
                 sums.verify(last, decryptor)
             })

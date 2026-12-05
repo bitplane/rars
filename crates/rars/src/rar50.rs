@@ -1900,7 +1900,7 @@ fn parse_main_header_bytes(parsed: &ParsedBlockHeader) -> Result<MainHeader> {
         volume_number,
         extras,
         encrypted_headers: false,
-        rewrite_metadata_complete: complete && reader.pos == reader.range.end,
+        rewrite_metadata_complete: complete && reader.pos == reader.end,
     })
 }
 
@@ -1917,7 +1917,7 @@ fn parse_main_extra_area(
             complete &= seen.insert(record_type);
             match record_type {
                 MHEXTRA_LOCATOR => {
-                    let mut reader = SliceReader::new(input, data.start, data.end);
+                    let mut reader = HeaderReader::new(input, data.start..data.end);
                     let flags = reader.read_vint()?;
                     let quick_open_offset = if flags & MHEXTRA_LOCATOR_QUICK_OPEN != 0 {
                         Some(reader.read_vint()?)
@@ -1941,7 +1941,7 @@ fn parse_main_extra_area(
                     Ok(())
                 }
                 MHEXTRA_ARCHIVE_METADATA => {
-                    let mut reader = SliceReader::new(input, data.start, data.end);
+                    let mut reader = HeaderReader::new(input, data.start..data.end);
                     let flags = reader.read_vint()?;
                     let name = if flags & MHEXTRA_ARCHIVE_METADATA_NAME != 0 {
                         let name_len = usize_from_u64(
@@ -2011,7 +2011,7 @@ fn parse_file_header_bytes(parsed: &ParsedBlockHeader) -> Result<FileHeader> {
         version: None,
         block: parsed.block.clone(),
         file_flags,
-        rewrite_metadata_complete: reader.pos == reader.range.end,
+        rewrite_metadata_complete: reader.pos == reader.end,
         unpacked_size,
         attributes,
         mtime,
@@ -2337,7 +2337,7 @@ fn archive_encryption_record(
     } else {
         None
     };
-    if reader.pos != reader.range.end {
+    if reader.pos != reader.end {
         return Err(Error::InvalidHeader(
             "RAR 5 archive encryption header has trailing bytes",
         ));
@@ -3306,7 +3306,7 @@ fn quick_open_members(
         if crc32(&record[4..]) != crc {
             continue;
         }
-        let mut reader = SliceReader::new(&record, 4 + size_len, record_len);
+        let mut reader = HeaderReader::new(&record, 4 + size_len..record_len);
         let cached = (|| {
             let _flags = reader.read_vint()?;
             let distance = reader.read_vint()?;
@@ -3835,7 +3835,7 @@ fn parse_block_header_image(
         checked => checked?,
     }
     let type_start = 4 + prefix.size_len;
-    let mut reader = SliceReader::new(&header, type_start, header_total);
+    let mut reader = HeaderReader::new(&header, type_start..header_total);
     let header_type = reader.read_vint()?;
     let flags = reader.read_vint()?;
     let extra_area_size = if flags & HFL_EXTRA != 0 {
@@ -3904,68 +3904,21 @@ fn validate_block_header_crc(header: &[u8], expected: u32) -> Result<()> {
     Ok(())
 }
 
+/// A cursor over one header field area, `input[pos..end]`.
 struct HeaderReader<'a> {
     input: &'a [u8],
-    range: Range<usize>,
     pos: usize,
+    end: usize,
 }
 
 impl<'a> HeaderReader<'a> {
+    /// Callers keep `range` inside `input`.
     fn new(input: &'a [u8], range: Range<usize>) -> Self {
-        // parse_block_header_image bounds this range within the header image.
         Self {
             input,
             pos: range.start,
-            range,
+            end: range.end,
         }
-    }
-
-    fn read_vint(&mut self) -> Result<u64> {
-        let (value, len) = read_vint_at(self.input, self.pos, self.range.end)?;
-        self.pos += len;
-        Ok(value)
-    }
-
-    fn read_u32(&mut self) -> Result<u32> {
-        self.read_array::<4>().map(u32::from_le_bytes)
-    }
-
-    fn read_byte(&mut self) -> Result<u8> {
-        if self.pos >= self.range.end {
-            return Err(Error::TooShort);
-        }
-        let value = self.input[self.pos];
-        self.pos += 1;
-        Ok(value)
-    }
-
-    fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        read_array_at::<N>(self.input, &mut self.pos, self.range.end)
-    }
-
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or(Error::InvalidHeader("RAR 5 field size overflows usize"))?;
-        if end > self.range.end {
-            return Err(Error::TooShort);
-        }
-        let bytes = &self.input[self.pos..end];
-        self.pos = end;
-        Ok(bytes)
-    }
-}
-
-struct SliceReader<'a> {
-    input: &'a [u8],
-    end: usize,
-    pos: usize,
-}
-
-impl<'a> SliceReader<'a> {
-    fn new(input: &'a [u8], pos: usize, end: usize) -> Self {
-        Self { input, pos, end }
     }
 
     fn read_vint(&mut self) -> Result<u64> {
@@ -3975,15 +3928,19 @@ impl<'a> SliceReader<'a> {
     }
 
     fn read_u32(&mut self) -> Result<u32> {
-        let bytes = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        self.read_array::<4>().map(u32::from_le_bytes)
     }
 
     fn read_u64(&mut self) -> Result<u64> {
-        let bytes = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
+        self.read_array::<8>().map(u64::from_le_bytes)
+    }
+
+    fn read_byte(&mut self) -> Result<u8> {
+        self.read_array::<1>().map(|[byte]| byte)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        read_array_at::<N>(self.input, &mut self.pos, self.end)
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {

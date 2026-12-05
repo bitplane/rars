@@ -80,6 +80,27 @@ pub(crate) enum Decoded<M> {
     File { meta: M, data: Buffer<u8> },
 }
 
+impl<M> Decoded<M> {
+    /// Decodes a member on a worker: to a sink when only verifying, so
+    /// nothing is kept, and otherwise into a charged buffer to publish.
+    pub(crate) fn decode(
+        meta: M,
+        name: &[u8],
+        verification: bool,
+        budget: &mut crate::output_limit::OutputBudget,
+        allowance: &crate::codec::workspace::Allowance,
+        decode: impl FnOnce(&mut dyn Write) -> Result<()>,
+    ) -> Result<Self> {
+        if verification {
+            budget.run(name, std::io::sink(), |writer| decode(writer))?;
+            return Ok(Self::Opened(meta));
+        }
+        let mut data = Buffer::new(allowance);
+        budget.run(name, &mut data, |writer| decode(writer))?;
+        Ok(Self::File { meta, data })
+    }
+}
+
 /// Publishes one worker result through `open`. `divert` can take a file's
 /// output instead, as legacy symbolic links do; it returns whether it did.
 pub(crate) fn publish<M>(
