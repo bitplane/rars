@@ -257,14 +257,24 @@ fn write_stored(
             allowance,
             salvage,
         )?;
-        crate::stored_copy::copy(
-            &mut reader.take(expected_len as u64),
-            expected_len as u64,
-            false,
-            &mut |chunk: &[u8]| crc.update(chunk),
-            writer,
-            allowance,
-        )
+        match reader {
+            PackedReader::Plain(mut chain) => crate::stored_copy::copy_crc32(
+                &mut chain,
+                expected_len as u64,
+                expected_len as u64,
+                &mut crc,
+                writer,
+                allowance,
+            ),
+            reader => crate::stored_copy::copy(
+                &mut reader.take(expected_len as u64),
+                expected_len as u64,
+                false,
+                &mut |chunk: &[u8]| crc.update(chunk),
+                writer,
+                allowance,
+            ),
+        }
     };
     let last = walk.finish()?.clone();
     if walk.state.0 != expected_packed_len {
@@ -292,11 +302,11 @@ fn write_unsized_stored(
 ) -> Result<()> {
     debug_assert!(!first.is_encrypted());
     let mut crc = Crc32::new();
-    let copied = crate::stored_copy::copy(
+    let copied = crate::stored_copy::copy_crc32(
         &mut LazyChain::new(&mut *walk, first_reader),
         UNSIZED,
-        false,
-        &mut |chunk: &[u8]| crc.update(chunk),
+        UNSIZED,
+        &mut crc,
         writer,
         allowance,
     );

@@ -571,3 +571,83 @@ fn completion_releases_prefetched_volumes_after_the_split_member() {
         );
     }
 }
+
+fn stored_split_on_disk(
+    version: ArchiveVersion,
+    root: &std::path::Path,
+) -> (Vec<u8>, Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let data = noise(66, (14 << 20) + 4321);
+    let mut builder = Builder::new(version)
+        .store(true)
+        .volume_size(Some((3 << 20) + 777));
+    builder
+        .add_bytes(b"stored".to_vec(), data.clone(), None, None)
+        .unwrap();
+    let volumes = builder.build_volumes(None).unwrap();
+    assert!(volumes.len() > 3, "{version:?}: need several volumes");
+    let write = |name: &str, volumes: &[Vec<u8>]| -> Vec<std::path::PathBuf> {
+        volumes
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                let path = root.join(format!("{name}.{index:02}"));
+                std::fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect()
+    };
+    let intact = write("intact", &volumes);
+    let mut corrupt = volumes.clone();
+    let middle = &mut corrupt[volumes.len() / 2];
+    let probe = &data[7 << 20..(7 << 20) + 64];
+    let start = middle
+        .windows(probe.len())
+        .position(|window| window == probe)
+        .expect("the middle volume holds the member's middle");
+    middle[start + 10] ^= 0x40;
+    (data, intact, write("corrupt", &corrupt))
+}
+
+fn extract_paths(paths: &[std::path::PathBuf], threads: usize) -> (Members, Option<String>) {
+    let volumes: Vec<Archive> = paths
+        .iter()
+        .map(|path| ArchiveReader::read_path(path).unwrap())
+        .collect();
+    let outputs: Outputs = Arc::default();
+    let result = volumes[0].extract_with_volumes_and_completion(
+        volumes[1..].iter().cloned().map(Ok),
+        ArchiveReadOptions::default().with_threads(threads),
+        |meta| Ok(Box::new(CollectByName(outputs.clone(), meta.name.clone())) as Box<dyn Write>),
+        |_| {},
+    );
+    let members = std::mem::take(&mut *outputs.lock().unwrap());
+    (members, result.err().map(|error| error.to_string()))
+}
+
+#[test]
+fn stored_split_members_on_disk_give_one_output_and_verdict_at_any_thread_count() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let root = crate::scratch::case(&format!("stored-split-threads-{version:?}"));
+        let (data, intact, corrupt) = stored_split_on_disk(version, &root);
+        let mut verdicts = Vec::new();
+        for threads in [1, 2, 8] {
+            let (members, error) = extract_paths(&intact, threads);
+            assert_eq!(error, None, "{version:?} threads {threads}");
+            assert!(
+                members[&b"stored".to_vec()] == data,
+                "{version:?} threads {threads}"
+            );
+            let (members, error) = extract_paths(&corrupt, threads);
+            let error = error.unwrap_or_else(|| panic!("{version:?} threads {threads}: no error"));
+            assert!(
+                error.contains("checksum mismatch"),
+                "{version:?} threads {threads}: {error}"
+            );
+            verdicts.push((members, error));
+        }
+        assert!(
+            verdicts.windows(2).all(|pair| pair[0] == pair[1]),
+            "{version:?}: outputs or verdicts differ across thread counts"
+        );
+    }
+}

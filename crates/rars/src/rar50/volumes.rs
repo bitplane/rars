@@ -262,15 +262,25 @@ pub(super) fn write_stored(
         allowance,
         salvage,
     )?;
-    // Padding after the unpacked size may hold any bytes.
-    let written = crate::stored_copy::copy(
-        &mut reader,
-        first.unpacked_size,
-        first.encrypted,
-        &mut |chunk: &[u8]| sums.update(chunk),
-        writer,
-        allowance,
-    )?;
+    let written = match (&mut reader, &sums.hash) {
+        (PackedReader::Plain(chain), None) => crate::stored_copy::copy_crc32(
+            chain,
+            first.unpacked_size,
+            u64::MAX,
+            &mut sums.crc,
+            writer,
+            allowance,
+        )?,
+        // Padding after the unpacked size may hold any bytes.
+        _ => crate::stored_copy::copy(
+            &mut reader,
+            first.unpacked_size,
+            first.encrypted,
+            &mut |chunk: &[u8]| sums.update(chunk),
+            writer,
+            allowance,
+        )?,
+    };
     drop(reader);
     let last = walk.finish()?;
     if written != last.unpacked_size {

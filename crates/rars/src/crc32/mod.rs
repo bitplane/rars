@@ -31,6 +31,38 @@ impl Crc32 {
     pub const fn finish(self) -> u32 {
         !self.value
     }
+
+    /// Continues with a run whose own CRC32 is `crc`, of the length `shift` was built for.
+    pub(crate) fn append(&mut self, shift: &Crc32Shift, crc: u32) {
+        // Feeding a run is affine in the register, so the finished CRC of
+        // both is the first's finished CRC carried past the run, plus the run's.
+        self.value = !(gf2_matrix_times(&shift.0, !self.value) ^ crc);
+    }
+}
+
+/// Carries a finished CRC32 past a run of one length; built once per length.
+pub(crate) struct Crc32Shift([u32; 32]);
+
+impl Crc32Shift {
+    pub(crate) fn new(len: u64) -> Self {
+        let mut identity = [0; 32];
+        for (bit, slot) in identity.iter_mut().enumerate() {
+            *slot = 1 << bit;
+        }
+        let mut shift = identity;
+        let mut power = zero_byte_matrix();
+        let mut count = len;
+        while count != 0 {
+            if count & 1 != 0 {
+                shift = gf2_matrix_multiply(&power, &shift);
+            }
+            count >>= 1;
+            if count != 0 {
+                power = gf2_matrix_square(&power);
+            }
+        }
+        Self(shift)
+    }
 }
 
 impl Default for Crc32 {
@@ -127,11 +159,16 @@ fn gf2_matrix_times(matrix: &[u32; 32], mut vector: u32) -> u32 {
 }
 
 fn gf2_matrix_square(matrix: &[u32; 32]) -> [u32; 32] {
-    let mut square = [0; 32];
-    for (index, slot) in square.iter_mut().enumerate() {
-        *slot = gf2_matrix_times(matrix, matrix[index]);
+    gf2_matrix_multiply(matrix, matrix)
+}
+
+/// `outer` after `inner`, as one matrix.
+fn gf2_matrix_multiply(outer: &[u32; 32], inner: &[u32; 32]) -> [u32; 32] {
+    let mut product = [0; 32];
+    for (index, slot) in product.iter_mut().enumerate() {
+        *slot = gf2_matrix_times(outer, inner[index]);
     }
-    square
+    product
 }
 
 const TABLES: [[u32; 256]; 8] = crc32_tables();
@@ -180,6 +217,26 @@ mod tests {
                 "split at {split}"
             );
         }
+    }
+
+    #[test]
+    fn appending_pieces_by_their_crcs_matches_the_crc_of_the_whole_run() {
+        let data = deterministic_bytes(10_000);
+        for piece in [1, 63, 64, 1000, 4096, 10_000] {
+            let shift = Crc32Shift::new(piece as u64);
+            let mut joined = Crc32::new();
+            for chunk in data.chunks(piece) {
+                if chunk.len() == piece {
+                    joined.append(&shift, crc32(chunk));
+                } else {
+                    joined.append(&Crc32Shift::new(chunk.len() as u64), crc32(chunk));
+                }
+            }
+            assert_eq!(joined.finish(), reference_crc32(&data), "piece {piece}");
+        }
+        let mut empty = Crc32::new();
+        empty.append(&Crc32Shift::new(0), crc32(b""));
+        assert_eq!(empty.finish(), 0);
     }
 
     #[test]
