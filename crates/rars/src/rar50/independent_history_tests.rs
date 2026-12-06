@@ -252,6 +252,7 @@ fn independent_history_worker_limited_keeps_original_attempts_callbacks_and_erro
                     crate::extraction_links::LinkMode::Skip,
                     false,
                     &actual,
+                    &Spares::default(),
                 ));
                 assert_eq!(output, expected, "filter={filter:?}, fail_at={fail_at}");
                 assert_eq!(actual.attempts(), old.attempts());
@@ -363,4 +364,66 @@ fn reference_decode_parallel_entry(
         session.write_file_to(archive, file, writer)
     })?;
     Ok(ParallelExtractedEntry::File { meta, data })
+}
+
+#[test]
+fn independent_members_extract_alike_at_any_thread_count() {
+    let text = |seed: usize, len: usize| -> Vec<u8> {
+        let words: [&[u8]; 6] = [
+            b"ring ", b"window ", b"member ", b"spare ", b"block\n", b"zz ",
+        ];
+        let mut state = seed as u64 + 1;
+        let mut data = Vec::with_capacity(len + 8);
+        while data.len() < len {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            data.extend_from_slice(words[(state >> 59) as usize % words.len()]);
+            if state >> 62 == 0 {
+                data.push((state >> 32) as u8);
+            }
+        }
+        data.truncate(len);
+        data
+    };
+    let sizes = [
+        600 * 1024,
+        3 * 1024,
+        300 * 1024,
+        90 * 1024,
+        700 * 1024,
+        40 * 1024,
+    ];
+    let members: Vec<(Vec<u8>, Vec<u8>)> = sizes
+        .iter()
+        .enumerate()
+        .map(|(index, &len)| (format!("m{index}").into_bytes(), text(index, len)))
+        .collect();
+    let bytes = Rar50Writer::new(
+        WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
+            .with_compression_level(3)
+            .with_dictionary_size(128 * 1024),
+    )
+    .entries(members.iter().map(|(name, data)| entry(name, data)))
+    .finish()
+    .unwrap();
+    let archive = Archive::parse_owned(bytes).unwrap();
+    assert!(!archive.main.is_solid());
+    assert!(archive.files().all(|file| !file.is_stored()));
+    for buffered_decode_limit in [u64::MAX, 64 * 1024] {
+        for workspace in [None, Some(64 * 1024 * 1024)] {
+            let mut options = crate::ArchiveReadOptions::new()
+                .with_rar50_buffered_decode_limit(buffered_decode_limit);
+            options.max_reader_workspace_bytes = workspace;
+            for threads in [1, 2, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let (result, files) = pool.install(|| extract(&archive, true, options));
+                assert_eq!(result, Ok(()), "{threads} threads");
+                assert_eq!(files, members, "{threads} threads");
+            }
+        }
+    }
 }

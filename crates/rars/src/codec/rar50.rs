@@ -883,15 +883,34 @@ impl ReaderState {
         // keeps allocators from retaining a freed window per member. Under a
         // limit it would carry one member's charge into the next.
         if !self.is_limited() {
-            let mut history = match self.streamed_history.take() {
-                Some(ring) => ring.bytes,
-                None => std::mem::replace(&mut self.history, Buffer::new(&decoder.allowance())),
-            };
-            history.clear();
-            self.history_window = 0;
-            decoder.history = history;
+            decoder.history = self.take_allocation();
         }
         decoder
+    }
+
+    pub(crate) fn take_allocation(&mut self) -> Buffer<u8> {
+        let empty = Buffer::new(&self.allowance());
+        let mut history = match self.streamed_history.take() {
+            Some(ring) => ring.bytes,
+            None => std::mem::replace(&mut self.history, empty),
+        };
+        history.clear();
+        self.history_window = 0;
+        history
+    }
+
+    pub(crate) fn holds_no_allocation(&self) -> bool {
+        self.history.capacity() == 0
+            && self
+                .streamed_history
+                .as_ref()
+                .is_none_or(|ring| ring.allocated() == 0)
+    }
+
+    pub(crate) fn reuse_allocation(&mut self, mut allocation: Buffer<u8>) {
+        debug_assert!(self.history.is_empty() && self.streamed_history.is_none());
+        allocation.clear();
+        self.history = allocation;
     }
 
     pub fn decode_member(
@@ -1024,8 +1043,17 @@ impl ReaderState {
         self.flatten_streamed_history(dictionary_size)?;
 
         let allowance = self.history.allowance();
-        let mut output =
-            Buffer::with_capacity(output_size.min(MAX_INITIAL_OUTPUT_CAPACITY), &allowance)?;
+        let retain_history = self.is_limited() || solid || history == HistoryRetention::Retain;
+        // Nothing reads an independent member's history, so its allocation can hold the output.
+        let mut output = if retain_history {
+            Buffer::new(&allowance)
+        } else {
+            self.take_allocation()
+        };
+        if output.capacity() == 0 {
+            output =
+                Buffer::with_capacity(output_size.min(MAX_INITIAL_OUTPUT_CAPACITY), &allowance)?;
+        }
         let mut filters = Buffer::new(&allowance);
         let mut literals = [0; LITERAL_BURST];
         let mut overrun = None;
@@ -1255,7 +1283,6 @@ impl ReaderState {
             }
             self.ended_early = Some(output.len());
         }
-        let retain_history = self.is_limited() || solid || history == HistoryRetention::Retain;
         let history_output = if retain_history && mode.applies_filters() && !filters.is_empty() {
             Some(Buffer::copied(
                 &output[output.len().saturating_sub(dictionary_size)..],
