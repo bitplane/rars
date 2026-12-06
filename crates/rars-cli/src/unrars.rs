@@ -1752,9 +1752,12 @@ fn compression(member: rars::ArchiveMemberRef<'_>, directory: bool) -> Option<St
     let (format, method, dictionary) = match member {
         rars::ArchiveMemberRef::Rar50Plus(file) => {
             let info = file.decoded_compression_info().ok()?;
-            let format = match info.algorithm_version {
+            // unrar 7.23 prints the archive format, RAR 5.0, for every
+            // member and the coding in parentheses, so a RAR5-compat file
+            // reads v50.
+            let format = match info.coding_version() {
                 0 => "RAR 5.0(v50)",
-                _ => "RAR 7.0(v70)",
+                _ => "RAR 5.0(v70)",
             };
             (format.to_string(), info.method, info.dictionary_size)
         }

@@ -3428,6 +3428,33 @@ fn rar13_members_after_a_short_main_header_and_dos_time_zero() {
     );
 }
 
+/// unrar 7.23 names a RAR 7 coded file `RAR 5.0(v70)`, and a RAR5-compat
+/// one, a version 1 header over RAR 5 coded data, `RAR 5.0(v50)`.
+#[test]
+fn lt_names_the_coding_of_rar5_compat_and_rar7_files() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures/rar50");
+    let output = unrars(&fixture, &["lt", "-idc", "rar723_rar5_compat_solid.rar"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with(" Compression: "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            " Compression: RAR 5.0(v50) -m1 -md=4224m",
+            " Compression: RAR 5.0(v50) -m1 -md=4224m",
+            " Compression: RAR 5.0(v70) -m1 -md=4224m",
+        ],
+        "{text}"
+    );
+
+    let output = unrars(&fixture, &["t", "-idc", "rar723_rar5_compat_solid.rar"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).ends_with("All OK\n"), "{}", stdout(&output));
+}
+
 /// Issue #1040: unrar 7.20 prints a `Creating` line for each directory `x`
 /// makes, outermost first and before the line of the member it makes it
 /// for: the destination, and parents no directory member names. It prints
