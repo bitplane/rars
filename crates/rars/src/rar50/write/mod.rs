@@ -2979,6 +2979,11 @@ mod tests {
             let options =
                 encode_options_for_level(Some(level), DEFAULT_RAR50_DICTIONARY_SIZE).unwrap();
             assert!(options.optimal_parse, "level {level} settled for lazy");
+            assert_eq!(
+                options.tree_impatience,
+                u8::from(level == 3),
+                "level {level}"
+            );
             // The filter search screens with these options minus the optimal
             // parse, so the lazy flag still shapes what level 3 and up write.
             assert!(options.lazy_matching, "level {level} screens greedily");
