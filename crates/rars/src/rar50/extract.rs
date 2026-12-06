@@ -43,7 +43,7 @@ use super::{blake2sp, Archive, ExtractedEntryMeta, FileHeader, FileRedirection};
 use crate::codec::rar50::{
     DecodeMode, DecodedChunk, HistoryRetention, ReaderState, StreamDecodeError, FILTER_THREAD_BYTES,
 };
-use crate::codec::workspace::{Allowance, Boxed, Buffer};
+use crate::codec::workspace::{Allowance, Boxed, Buffer, Spares};
 use crate::crc32::{crc32, Crc32};
 #[cfg(feature = "encryption")]
 use crate::crypto::rar50::Rar50Cipher;
@@ -189,12 +189,13 @@ impl FileHeader {
         key_cache: &crate::key_cache::KeyCache,
         control: &crate::read_control::ReadControl,
         allowance: &Allowance,
+        mut packed: Buffer<u8>,
     ) -> Result<(Buffer<u8>, Option<Rar50Keys>)> {
         control.check()?;
         let (reader, keys) =
             self.packed_reader_with_allowance(archive, password, key_cache, allowance)?;
         let mut reader = control.reader(reader);
-        let mut packed = Buffer::new(allowance);
+        packed.clear();
         packed.read_to_end(&mut reader)?;
         Ok((packed, keys))
     }
@@ -561,6 +562,7 @@ impl FileHeader {
             password,
             &archive.key_cache,
             HistoryRetention::Retain,
+            &mut Buffer::new(&decoder.allowance()),
         )
     }
 
@@ -571,24 +573,28 @@ impl FileHeader {
         password: Option<&[u8]>,
         key_cache: &crate::key_cache::KeyCache,
         history: HistoryRetention,
+        packed: &mut Buffer<u8>,
     ) -> Result<DecodedData> {
         // A member decoded ahead was read when it was offered.
-        let (packed, keys) = if decoder.has_claimed() {
-            let keys = self
-                .encrypted
+        let keys = if decoder.has_claimed() {
+            packed.clear();
+            self.encrypted
                 .then(|| self.encryption_keys_cached(password, key_cache))
-                .transpose()?;
-            (Buffer::new(&decoder.allowance()), keys)
+                .transpose()?
         } else {
-            self.packed_data_with_allowance(
+            let into = std::mem::replace(packed, Buffer::new(&decoder.allowance()));
+            let keys;
+            (*packed, keys) = self.packed_data_with_allowance(
                 archive,
                 password,
                 key_cache,
                 &decoder.read_control,
                 &decoder.allowance(),
-            )?
+                into,
+            )?;
+            keys
         };
-        let data = self.decode_packed_owned(&packed, decoder, history)?;
+        let data = self.decode_packed_owned(packed, decoder, history)?;
         Ok(DecodedData { data, keys })
     }
 
@@ -1140,15 +1146,7 @@ impl member_batches::Family for Archive {
         writer: Box<dyn Write + Send>,
         run: &member_batches::Run<'_>,
     ) -> Result<()> {
-        write_opened_entry(
-            self,
-            file,
-            meta,
-            writer,
-            run.capacity,
-            run.options,
-            &run.allowance,
-        )
+        write_opened_entry(self, file, meta, writer, run)
     }
 
     fn decode(
@@ -1165,6 +1163,7 @@ impl member_batches::Family for Archive {
             run.links,
             run.verification,
             allowance,
+            &run.spares,
         )
     }
 
@@ -1242,6 +1241,14 @@ impl member_batches::Sequential for Archive {
         session.decoder.read_control = control.clone();
         session.scratch = options.rar50_scratch;
         session
+    }
+
+    fn start_on<'o>(session: &mut DecoderSession<'o>, spares: &'o Spares, file: &FileHeader) {
+        session.start_on(spares, file);
+    }
+
+    fn finish_on(session: DecoderSession<'_>) {
+        session.finish_on();
     }
 
     fn passed_over(session: &mut DecoderSession<'_>) {
@@ -1330,10 +1337,9 @@ fn write_opened_entry(
     file: &FileHeader,
     meta: &ExtractedEntryMeta,
     writer: Box<dyn Write + Send>,
-    buffered_decode_limit: u64,
-    options: crate::ArchiveReadOptions<'_>,
-    allowance: &Allowance,
+    run: &member_batches::Run<'_>,
 ) -> Result<()> {
+    let (buffered_decode_limit, options, allowance) = (run.capacity, run.options, &run.allowance);
     options.check_cancelled()?;
     if meta.is_directory {
         return Ok(());
@@ -1342,6 +1348,7 @@ fn write_opened_entry(
     let mut session =
         DecoderSession::with_allowance(options.password, buffered_decode_limit, allowance);
     session.decoder.read_control = budget.control.clone();
+    session.start_on(&run.spares, file);
     // As for a buffered worker in `decode_parallel_entry`: the output is
     // written from the decoded copy, so the dictionary need not keep it.
     let history = if !allowance.is_limited()
@@ -1353,9 +1360,11 @@ fn write_opened_entry(
     } else {
         HistoryRetention::Retain
     };
-    budget.run_verified(&file.name, writer, |writer| {
+    let written = budget.run_verified(&file.name, writer, |writer| {
         session.write_file_to_with_history(archive, file, writer, history)
-    })?;
+    });
+    session.finish_on();
+    written?;
     options.check_cancelled()
 }
 
@@ -1363,6 +1372,7 @@ pub(crate) type Settling<'a> = member_batches::Settling<'a, ExtractedEntryMeta>;
 
 type ParallelExtractedEntry = member_batches::Decoded<ExtractedEntryMeta>;
 
+#[allow(clippy::too_many_arguments)]
 fn decode_parallel_entry(
     archive: &Archive,
     file: &FileHeader,
@@ -1371,6 +1381,7 @@ fn decode_parallel_entry(
     links: LinkMode,
     verification: bool,
     allowance: &Allowance,
+    spares: &Spares,
 ) -> Result<ParallelExtractedEntry> {
     options.check_cancelled()?;
     let mut budget = crate::output_limit::OutputBudget::new(options);
@@ -1390,6 +1401,7 @@ fn decode_parallel_entry(
         DecoderSession::with_allowance(options.password, buffered_decode_limit, allowance);
     session.decoder.read_control = budget.control.clone();
     session.scratch = options.rar50_scratch;
+    session.start_on(spares, file);
     // Only a disposable buffered worker can omit the final dictionary copy.
     // Compression metadata is still validated at its original decode boundary;
     // ReaderState also forces retention for solid and limited decoding.
@@ -1405,14 +1417,16 @@ fn decode_parallel_entry(
     } else {
         HistoryRetention::Retain
     };
-    ParallelExtractedEntry::decode(
+    let decoded = ParallelExtractedEntry::decode(
         meta,
         &file.name,
         verification,
         &mut budget,
         allowance,
         |writer| session.write_file_to_with_history(archive, file, writer, history),
-    )
+    );
+    session.finish_on();
+    decoded
 }
 
 /// Archive comments have never had their checksum checked; member comments always have.
@@ -1433,6 +1447,7 @@ pub(crate) struct DecoderSession<'a> {
     password: Option<&'a [u8]>,
     buffered_decode_limit: u64,
     scratch: Option<&'a crate::Rar50Scratch>,
+    spares: Option<&'a Spares>,
     // Set by a failed compressed member; a solid successor has no history.
     solid_chain_broken: bool,
     #[cfg(all(
@@ -1454,12 +1469,39 @@ impl<'a> DecoderSession<'a> {
             password,
             buffered_decode_limit,
             scratch: None,
+            spares: None,
             solid_chain_broken: false,
             #[cfg(all(
                 feature = "parallel",
                 not(all(target_arch = "wasm32", target_os = "unknown"))
             ))]
             ahead: solid_ahead::SolidAhead::Undecided,
+        }
+    }
+
+    /// For an independent member, so a run's allocations outlive its members.
+    fn start_on(&mut self, spares: &'a Spares, file: &FileHeader) {
+        self.spares = Some(spares);
+        let spare = self.take_spare(file.unpacked_size);
+        self.decoder.reuse_allocation(spare);
+    }
+
+    fn finish_on(mut self) {
+        let allocation = self.decoder.take_allocation();
+        self.give_spare(allocation);
+    }
+
+    fn take_spare(&self, wanted: u64) -> Buffer<u8> {
+        let wanted = usize::try_from(wanted).unwrap_or(usize::MAX);
+        self.spares.map_or_else(
+            || Buffer::new(&self.allowance),
+            |spares| spares.take(wanted, &self.allowance),
+        )
+    }
+
+    fn give_spare(&self, buffer: Buffer<u8>) {
+        if let Some(spares) = self.spares {
+            spares.give(buffer);
         }
     }
 
@@ -1542,6 +1584,10 @@ impl<'a> DecoderSession<'a> {
             .write_all(&data)
             .map_err(Error::from)
             .map_err(|error| file.entry_error("writing", error))?;
+        // A decoder that kept no history lent it its allocation, so `data` can go back.
+        if self.decoder.holds_no_allocation() {
+            self.give_spare(data);
+        }
         verified
     }
 
@@ -1630,13 +1676,17 @@ impl<'a> DecoderSession<'a> {
         file: &FileHeader,
         history: HistoryRetention,
     ) -> Result<DecodedData> {
-        file.decoded_data_with_decoder_and_history(
+        let mut packed = self.take_spare(file.packed_size());
+        let decoded = file.decoded_data_with_decoder_and_history(
             archive,
             &mut self.decoder,
             self.password,
             &archive.key_cache,
             history,
-        )
+            &mut packed,
+        );
+        self.give_spare(packed);
+        decoded
     }
 }
 
@@ -4182,6 +4232,7 @@ mod key_cache_tests {
                             LinkMode::Skip,
                             false,
                             &Allowance::default(),
+                            &Spares::default(),
                         )
                         .unwrap();
                         match entry {

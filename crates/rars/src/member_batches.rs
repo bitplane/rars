@@ -7,7 +7,7 @@
 //! archive, and inline members leave the worker pool idle for any parallelism
 //! inside their own decode.
 
-use crate::codec::workspace::{Buffer, Limited};
+use crate::codec::workspace::{Buffer, Limited, Spares};
 use crate::extraction_links::{LinkMode, Links};
 use crate::read_control::ReadControl;
 use crate::{Error, Result};
@@ -554,6 +554,7 @@ pub(crate) struct Run<'r> {
     pub(crate) links: LinkMode,
     /// Outputs are opened as members are admitted and written on the workers.
     pub(crate) on_workers: bool,
+    pub(crate) spares: Spares,
 }
 
 pub(crate) type OpenOn<'a, M> = dyn FnMut(&M) -> Result<Box<dyn Write>> + 'a;
@@ -704,6 +705,7 @@ where
         verification,
         links: links.mode(),
         on_workers: on_workers.is_some(),
+        spares: Default::default(),
     };
     let run = &run;
     self::run(
@@ -763,6 +765,10 @@ pub(crate) trait Sequential: Family {
         allowance: &crate::codec::workspace::Allowance,
         control: &ReadControl,
     ) -> Self::Session<'o>;
+    /// Hands an independent member's session the allocations earlier members left.
+    fn start_on<'o>(_session: &mut Self::Session<'o>, _spares: &'o Spares, _file: &Self::File) {}
+    /// Returns the allocations [`Self::start_on`] lent, for later members.
+    fn finish_on(_session: Self::Session<'_>) {}
     /// Carries on past a failed member, keeping the history it left for a solid successor.
     fn passed_over(session: &mut Self::Session<'_>);
     fn is_split(file: &Self::File) -> bool;
@@ -1178,7 +1184,8 @@ pub(crate) fn inline<F: Sequential>(
     // Custom VM program work is drawn from one budget for the whole run.
     budget.control.share_vm_work(&run.publication);
     let mut session = family.session(&run.options, &run.allowance, &budget.control);
-    extract_member(
+    F::start_on(&mut session, &run.spares, file);
+    let extracted = extract_member(
         family,
         file,
         run.options,
@@ -1187,7 +1194,9 @@ pub(crate) fn inline<F: Sequential>(
         &mut links,
         None,
         open,
-    )
+    );
+    F::finish_on(session);
+    extracted
 }
 
 #[cfg(test)]

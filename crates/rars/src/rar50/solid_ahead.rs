@@ -1,5 +1,6 @@
 use super::{Archive, DecoderSession, FileHeader};
 use crate::codec::rar50::{MembersAhead, Offered};
+use crate::codec::workspace::Buffer;
 
 #[cfg(all(test, feature = "write"))]
 thread_local! {
@@ -56,6 +57,7 @@ impl DecoderSession<'_> {
                     &archive.key_cache,
                     &self.decoder.read_control,
                     &self.allowance,
+                    Buffer::new(&self.allowance),
                 );
                 Some((info, read.ok()?.0))
             });

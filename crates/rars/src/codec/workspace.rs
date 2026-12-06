@@ -89,6 +89,34 @@ impl Limited {
     }
 }
 
+/// Allocations members hand on, as allocators may keep a freed block of each size resident.
+#[derive(Debug, Default)]
+pub(crate) struct Spares(std::sync::Mutex<Vec<Buffer<u8>>>);
+impl Spares {
+    /// The smallest spare that holds `wanted`, else the largest, so every
+    /// spare does not grow to the run's largest member. A limited buffer never
+    /// comes from here: idle, it would still hold its charge.
+    pub(crate) fn take(&self, wanted: usize, allowance: &Allowance) -> Buffer<u8> {
+        if allowance.is_limited() {
+            return Buffer::new(allowance);
+        }
+        let mut spares = self.0.lock().unwrap();
+        let capacity = |index: &usize| spares[*index].capacity();
+        let best = (0..spares.len())
+            .filter(|index| capacity(index) >= wanted)
+            .min_by_key(capacity)
+            .or_else(|| (0..spares.len()).max_by_key(capacity));
+        best.map_or_else(|| Buffer::new(allowance), |index| spares.swap_remove(index))
+    }
+    pub(crate) fn give(&self, mut buffer: Buffer<u8>) {
+        if buffer.is_limited() || buffer.capacity() == 0 {
+            return;
+        }
+        buffer.clear();
+        self.0.lock().unwrap().push(buffer);
+    }
+}
+
 /// Storage is dropped before its charge. Slice access cannot grow an allocation
 /// behind the ledger's back; growth and ownership transfer are explicit.
 #[derive(Debug)]
