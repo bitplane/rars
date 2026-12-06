@@ -438,6 +438,8 @@ impl member_batches::Family for Archive {
             run.verification,
             &mut budget,
             allowance,
+            &run.spares,
+            u64::from(entry.header.unp_size),
             |mut writer| {
                 self.decode_entry(entry, options.password, &mut decoder, false, &mut writer)?;
                 options.check_cancelled()
