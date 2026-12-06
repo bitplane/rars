@@ -299,6 +299,54 @@ impl Read for RangeReader<'_> {
     }
 }
 
+impl RangeReader<'_> {
+    /// What is left to read, where other threads can read pieces of it at once.
+    pub(crate) fn span(&self) -> Option<Span<'_>> {
+        match self {
+            Self::Memory(reader) => reader
+                .get_ref()
+                .get(usize::try_from(reader.position()).ok()?..)
+                .map(Span::Bytes),
+            Self::SharedMemory(reader) => {
+                let start = usize::try_from(reader.inner.position()).ok()?;
+                let end = start.checked_add(usize::try_from(reader.remaining).ok()?)?;
+                reader.inner.get_ref().get(start..end).map(Span::Bytes)
+            }
+            Self::File(reader) => {
+                let start = usize::try_from(reader.inner.position).ok()?;
+                let end = start.checked_add(usize::try_from(reader.remaining).ok()?)?;
+                Some(Span::Source(
+                    ArchiveSource::File(reader.inner.source.clone()),
+                    start..end,
+                ))
+            }
+            // Its reads share one cursor, so pieces would only queue behind each other.
+            Self::Reader(_) => None,
+        }
+    }
+}
+
+pub(crate) enum Span<'a> {
+    Bytes(&'a [u8]),
+    Source(ArchiveSource, Range<usize>),
+}
+
+impl Span<'_> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Source(_, range) => range.len(),
+        }
+    }
+}
+
+pub(crate) fn ended_early() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "archive volume ended before its declared length",
+    )
+}
+
 /// Like [`std::io::Take`], but a source that ends early is an error, not EOF.
 pub(crate) struct Bounded<R> {
     inner: R,
@@ -324,10 +372,7 @@ impl<R: Read> Read for Bounded<R> {
         }
         let read = self.inner.read(&mut bytes[..count])?;
         if read == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "archive volume ended before its declared length",
-            ));
+            return Err(ended_early());
         }
         self.remaining -= read as u64;
         Ok(read)
