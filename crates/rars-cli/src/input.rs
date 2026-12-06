@@ -85,6 +85,32 @@ fn archive_prefix(prefix: &Path) -> CliResult<Option<PathBuf>> {
     Ok((!out.as_os_str().is_empty()).then_some(out))
 }
 
+/// A member's name in the archive as given on the command line: its
+/// components joined with `/`, with `.` components and trailing separators
+/// dropped.
+pub(crate) fn member_name(path: &Path) -> CliResult<Vec<u8>> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(rars::filename::native_bytes(part)?),
+            Component::CurDir => {}
+            _ => {
+                return Err(CliError::usage(format!(
+                    "'{}' is not a path inside the archive",
+                    path.display()
+                )))
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(CliError::usage(format!(
+            "'{}' names no member",
+            path.display()
+        )));
+    }
+    Ok(parts.join(&b'/'))
+}
+
 /// Reads a `--files-from` list: one input per line, from stdin for `-`.
 pub(crate) fn read_files_from(path: &Path) -> CliResult<Vec<PathBuf>> {
     let bytes = if path == Path::new("-") {

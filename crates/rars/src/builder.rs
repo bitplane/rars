@@ -1372,9 +1372,40 @@ impl Builder {
                 Slot::Place(from) => Some(from),
             })
             .collect();
+        self.place(
+            &order,
+            "these replacements would retarget a hard link or file copy",
+        )
+    }
+
+    /// Drop every member in `ids`, identified by their stable IDs, in one
+    /// pass over the queue; the others keep their order. Each ID may appear
+    /// only once. Every hard link and file copy left must resolve to the
+    /// member it resolved to before, so dropping the member one resolves to
+    /// is rejected. Any error leaves the builder as it was.
+    pub fn remove_by_ids(&mut self, ids: &[usize]) -> Result<()> {
+        let mut kept = vec![true; self.entries.len()];
+        for &id in ids {
+            let at = self.index_by_id(id)?;
+            if !std::mem::replace(&mut kept[at], false) {
+                return Err(Error::InvalidArgument(
+                    "a member appears more than once among the removals",
+                ));
+            }
+        }
+        let order: Vec<usize> = (0..kept.len()).filter(|&at| kept[at]).collect();
+        self.place(
+            &order,
+            "these removals would retarget a hard link or file copy",
+        )
+    }
+
+    /// Makes the queue the members at `order`, each named once, unless that
+    /// would change the member a hard link or file copy left resolves to.
+    fn place(&mut self, order: &[usize], retargets: &'static str) -> Result<()> {
         if self.has_redirection_targets() {
             let mut placed = vec![false; self.entries.len()];
-            for &at in &order {
+            for &at in order {
                 placed[at] = true;
             }
             let before: Vec<_> = Self::redirection_targets_of(self.entries.iter().map(Box::as_ref))
@@ -1384,9 +1415,7 @@ impl Builder {
             let after =
                 Self::redirection_targets_of(order.iter().map(|&at| self.entries[at].as_ref()));
             if before != after {
-                return Err(Error::InvalidArgument(
-                    "these replacements would retarget a hard link or file copy",
-                ));
+                return Err(Error::InvalidArgument(retargets));
             }
         }
         let mut entries: Vec<_> = std::mem::take(&mut self.entries)

@@ -9,6 +9,7 @@ mod scratch;
 mod add_plan;
 mod append;
 mod cli;
+mod delete;
 mod error;
 mod input;
 mod output;
@@ -89,6 +90,7 @@ fn run() -> CliResult<()> {
         Command::Extract(args) => cmd_extract(args),
         Command::Repair(args) => cmd_repair(args),
         Command::Add(args) => cmd_add(args, CliProgress::new(cli.progress)),
+        Command::Delete(args) => delete::cmd_delete(args, CliProgress::new(cli.progress)),
     }
 }
 
@@ -1437,7 +1439,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
     let (existing, kept_builder) = if appending {
         // Turning an archive solid codes its kept members again; otherwise
         // they keep their packed data where they can.
-        let (existing, builder) = append::open(&archive_path, &mut password, !solid)?;
+        let (existing, builder) = append::open(&archive_path, &mut password, !solid, "add to")?;
         (Some(existing), Some(builder))
     } else {
         (None, None)
