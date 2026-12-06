@@ -2637,6 +2637,7 @@ mod tests {
         let entries = ["first", "second"].map(|name| {
             ArchiveEntry::new(name, EntrySource::from_bytes(Arc::<[u8]>::from(&data[..])))
         });
+        let scratch = crate::scratch::case("rar50-unfiltered-optimal-streaming");
         let limit = 96 * 1024 * 1024;
         let mut bytes = Vec::new();
         write_streaming_archive_to(
@@ -2645,7 +2646,9 @@ mod tests {
                 .with_compression_level(3)
                 .with_dictionary_size(128 * 1024),
             ArchiveExtras::default().with_filter_policy(FilterPolicy::None),
-            &WriterResources::new(limit).with_max_memory_bytes(limit),
+            &WriterResources::new(limit)
+                .with_max_memory_bytes(limit)
+                .with_temp_dir(&*scratch),
             &mut bytes,
         )
         .unwrap();
