@@ -140,7 +140,8 @@ fn a_damaged_member_stops_a_chain_ahead_where_it_stops_serially() {
         .collect();
     let mut failed = 0;
     for range in ranges.iter().skip(5).step_by(9) {
-        for at in [range.start, range.start + range.len() / 2, range.end - 1] {
+        // A block's last byte can end in padding the decoder never reads.
+        for at in [range.start, range.start + range.len() / 2, range.end - 2] {
             let mut damaged = bytes.clone();
             damaged[at] ^= 0x10;
             let archive = Archive::parse_owned(damaged).unwrap();
