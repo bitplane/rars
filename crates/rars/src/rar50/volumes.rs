@@ -432,7 +432,7 @@ impl DecoderSession<'_> {
             self.decoder
                 .decode_member_from_reader_with_dictionary(
                     &mut reader,
-                    info.algorithm_version,
+                    info.coding_version(),
                     output_size,
                     dictionary_size,
                     info.solid,

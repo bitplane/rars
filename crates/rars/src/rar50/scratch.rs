@@ -233,7 +233,7 @@ pub(super) fn decode(
     let decoded = decoder
         .decode_to_sink_with_filters(
             packed,
-            info.algorithm_version,
+            info.coding_version(),
             output_size,
             dictionary_size,
             info.solid,

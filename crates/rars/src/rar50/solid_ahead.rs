@@ -147,5 +147,5 @@ fn ahead_candidate(file: &FileHeader, buffered_decode_limit: u64) -> Option<(u8,
         return None;
     }
     let info = file.decoded_compression_info().ok()?;
-    Some((info.algorithm_version, info.solid))
+    Some((info.coding_version(), info.solid))
 }

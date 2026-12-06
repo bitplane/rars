@@ -408,6 +408,23 @@ pub struct CompressionInfo {
     pub dictionary_size: u64,
 }
 
+impl CompressionInfo {
+    /// The algorithm the member's data is coded with, as the decoder takes
+    /// it: 0 for RAR 5, 1 for RAR 7. That is `algorithm_version`, except
+    /// that a version 1 header with `rar5_compat` set holds RAR 5 coded
+    /// data, whose tables have 64 distance codes rather than RAR 7's 80.
+    /// RAR 7 writes such headers when it appends to a solid stream of RAR 5
+    /// files with a dictionary only a version 1 header can declare: the
+    /// files already there get the new dictionary and keep their data.
+    pub fn coding_version(&self) -> u8 {
+        if self.rar5_compat {
+            0
+        } else {
+            self.algorithm_version
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExtractedEntryMeta {
