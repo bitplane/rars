@@ -1201,6 +1201,7 @@ impl member_batches::Family for Archive {
                 decoded,
                 open,
                 &run.publication,
+                &run.spares,
                 |meta| &meta.name,
                 |_, _| Ok(false),
             ),
@@ -1437,6 +1438,8 @@ fn decode_parallel_entry(
         verification,
         &mut budget,
         allowance,
+        spares,
+        file.unpacked_size,
         |writer| session.write_file_to_with_history(archive, file, writer, history),
     );
     session.finish_on();

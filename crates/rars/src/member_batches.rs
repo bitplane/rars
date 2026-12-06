@@ -81,21 +81,23 @@ pub(crate) enum Decoded<M> {
 }
 
 impl<M> Decoded<M> {
-    /// Decodes a member on a worker: to a sink when only verifying, so
-    /// nothing is kept, and otherwise into a charged buffer to publish.
+    /// Decodes to a sink when only verifying, else into a spare that [`publish`] returns, so members reuse allocations.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode(
         meta: M,
         name: &[u8],
         verification: bool,
         budget: &mut crate::output_limit::OutputBudget,
         allowance: &crate::codec::workspace::Allowance,
+        spares: &Spares,
+        size: u64,
         decode: impl FnOnce(&mut dyn Write) -> Result<()>,
     ) -> Result<Self> {
         if verification {
             budget.run(name, std::io::sink(), |writer| decode(writer))?;
             return Ok(Self::Opened(meta));
         }
-        let mut data = Buffer::new(allowance);
+        let mut data = spares.take(usize::try_from(size).unwrap_or(usize::MAX), allowance);
         budget.run(name, &mut data, |writer| decode(writer))?;
         Ok(Self::File { meta, data })
     }
@@ -107,6 +109,7 @@ pub(crate) fn publish<M>(
     entry: Decoded<M>,
     open: &mut dyn FnMut(&M) -> Result<Box<dyn Write>>,
     control: &ReadControl,
+    spares: &Spares,
     name: impl Fn(&M) -> &[u8],
     divert: impl FnOnce(&M, &[u8]) -> Result<bool>,
 ) -> Result<()> {
@@ -117,18 +120,31 @@ pub(crate) fn publish<M>(
             open(&meta)?;
         }
         Decoded::File { meta, data } => {
-            if divert(&meta, &data)? {
-                return Ok(());
-            }
-            let mut writer = open(&meta)?;
-            control.check()?;
-            control
-                .write_all(&mut writer, &data)
-                .map_err(|error| Error::from(error).at_entry(name(&meta).to_vec(), "extracting"))?;
-            crate::extraction_control::flush_verified(control, name(&meta), &mut *writer)?;
+            let written = write_decoded(&meta, &data, open, control, name, divert);
+            spares.give(data);
+            written?;
         }
     }
     control.check()
+}
+
+fn write_decoded<M>(
+    meta: &M,
+    data: &[u8],
+    open: &mut dyn FnMut(&M) -> Result<Box<dyn Write>>,
+    control: &ReadControl,
+    name: impl Fn(&M) -> &[u8],
+    divert: impl FnOnce(&M, &[u8]) -> Result<bool>,
+) -> Result<()> {
+    if divert(meta, data)? {
+        return Ok(());
+    }
+    let mut writer = open(meta)?;
+    control.check()?;
+    control
+        .write_all(&mut writer, data)
+        .map_err(|error| Error::from(error).at_entry(name(meta).to_vec(), "extracting"))?;
+    crate::extraction_control::flush_verified(control, name(meta), &mut *writer)
 }
 
 /// Workspace, by the members' hints, that the members an unlimited policy has
@@ -628,9 +644,14 @@ pub(crate) trait Family: Sync {
         open: &mut OpenOn<'_, Self::Meta>,
         _: Links<'_>,
     ) -> Result<()> {
-        publish(decoded, open, &run.publication, Self::name, |_, _| {
-            Ok(false)
-        })
+        publish(
+            decoded,
+            open,
+            &run.publication,
+            &run.spares,
+            Self::name,
+            |_, _| Ok(false),
+        )
     }
     /// Decodes and writes a member on this thread, as sequential extraction does.
     fn inline(
@@ -1205,6 +1226,42 @@ mod tests {
     use crate::codec::workspace::Allowance;
     use crate::Error;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_published_member_hands_its_output_allocation_to_the_next() {
+        let options = crate::ArchiveReadOptions::default();
+        let spares = Spares::default();
+        let control = ReadControl::default();
+        let mut first_output = None;
+        for member in [b"first".as_slice(), b"second"] {
+            let mut budget = crate::output_limit::OutputBudget::new(options);
+            let decoded = Decoded::decode(
+                (),
+                b"member",
+                false,
+                &mut budget,
+                &Allowance::default(),
+                &spares,
+                member.len() as u64,
+                |writer| Ok(writer.write_all(member)?),
+            )
+            .unwrap();
+            let Decoded::File { data, .. } = &decoded else {
+                panic!("a buffered member keeps its output");
+            };
+            let output = data.as_ptr();
+            assert_eq!(*first_output.get_or_insert(output), output);
+            publish(
+                decoded,
+                &mut |_| Ok(Box::new(std::io::sink())),
+                &control,
+                &spares,
+                |_| b"member",
+                |_, _| Ok(false),
+            )
+            .unwrap();
+        }
+    }
 
     #[test]
     fn inline_members_split_runs_and_keep_archive_order() {

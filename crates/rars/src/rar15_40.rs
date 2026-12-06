@@ -2017,15 +2017,7 @@ impl member_batches::Family for Archive {
         run: &member_batches::Run<'_>,
         allowance: &Allowance,
     ) -> Result<ParallelExtractedEntry> {
-        decode_parallel_entry(
-            self,
-            file,
-            run.options,
-            &run.publication,
-            allowance,
-            run.links,
-            run.verification,
-        )
+        decode_parallel_entry(self, file, run, allowance)
     }
 
     fn publish(
@@ -2040,6 +2032,7 @@ impl member_batches::Family for Archive {
             decoded,
             open,
             &run.publication,
+            &run.spares,
             |meta| &meta.name,
             |meta, data| divert_legacy_link(meta, data, &mut links, &run.publication),
         )
@@ -2188,33 +2181,33 @@ type ParallelExtractedEntry = member_batches::Decoded<ExtractedEntryMeta>;
 fn decode_parallel_entry(
     archive: &Archive,
     file: &FileHeader,
-    options: crate::ArchiveReadOptions<'_>,
-    shared: &crate::read_control::ReadControl,
+    run: &member_batches::Run<'_>,
     allowance: &Allowance,
-    links: LinkMode,
-    verification: bool,
 ) -> Result<ParallelExtractedEntry> {
+    let options = run.options;
     options.check_cancelled()?;
     let password = options.password;
     let mut budget = crate::output_limit::OutputBudget::new(options);
     // Members on workers draw custom VM program work from one budget for
     // the whole extraction, as sequential extraction does.
-    budget.control.share_vm_work(shared);
+    budget.control.share_vm_work(&run.publication);
     // Split members are planned inline, never onto a worker.
     let meta = file.metadata();
     if meta.is_directory {
         return Ok(ParallelExtractedEntry::Opened(meta));
     }
     budget.check(file.unp_size, &file.name)?;
-    check_legacy_size(&meta, file.unp_size, links)?;
+    check_legacy_size(&meta, file.unp_size, run.links)?;
     let mut session = DecoderSession::with_allowance(false, password, allowance);
     session.read_control = budget.control.clone();
     ParallelExtractedEntry::decode(
         meta,
         &file.name,
-        verification,
+        run.verification,
         &mut budget,
         allowance,
+        &run.spares,
+        file.unp_size,
         |mut writer| {
             decode_member_into(
                 archive,
