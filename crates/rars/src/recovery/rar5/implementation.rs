@@ -756,29 +756,62 @@ fn accumulate_scaled(destination: &mut [u8], source: &[u8], coefficient: u16) {
         return;
     }
     debug_assert!(destination.len() >= source.len().next_multiple_of(2));
+    let mut nibbles = [[0u16; 16]; 4];
+    fill_scale_tables(&mut nibbles, coefficient);
+    let nibble_bytes: [[u8; 16]; 8] = std::array::from_fn(|index| {
+        std::array::from_fn(|n| nibbles[index % 4][n].to_le_bytes()[index / 4])
+    });
+    let done = crate::simd::gf16::mul_add(destination, source, &nibble_bytes);
+    let (destination, source) = (&mut destination[done..], &source[done..]);
+    // Byte tables cost more to build than a kernel's leftover bytes take.
+    if source.len() < 512 {
+        fold_words(destination, source, |low, high| {
+            let [low, high] = [low as usize, high as usize];
+            nibbles[0][low & 15]
+                ^ nibbles[1][low >> 4]
+                ^ nibbles[2][high & 15]
+                ^ nibbles[3][high >> 4]
+        });
+        return;
+    }
+    accumulate_scaled_by_bytes(destination, source, coefficient);
+}
+
+/// The fold where no kernel applies: one lookup per byte rather than per nibble.
+fn accumulate_scaled_by_bytes(destination: &mut [u8], source: &[u8], coefficient: u16) {
     let mut tables = [[0u16; 256]; 2];
     fill_scale_tables(&mut tables, coefficient);
     let [low, high] = &tables;
+    fold_words(destination, source, |byte_low, byte_high| {
+        low[byte_low as usize] ^ high[byte_high as usize]
+    });
+}
+
+/// `destination ^= product(low, high)` per little-endian word, a trailing odd byte with a zero high half.
+fn fold_words(destination: &mut [u8], source: &[u8], product: impl Fn(u8, u8) -> u16) {
     let (words, tail) = source.as_chunks::<2>();
     for (target, word) in destination.as_chunks_mut::<2>().0.iter_mut().zip(words) {
-        let product = low[word[0] as usize] ^ high[word[1] as usize];
+        let product = product(word[0], word[1]);
         target[0] ^= product as u8;
         target[1] ^= (product >> 8) as u8;
     }
     if let [tail] = tail {
-        let product = low[*tail as usize];
+        let product = product(*tail, 0);
         let offset = source.len() - 1;
         destination[offset] ^= product as u8;
         destination[offset + 1] ^= (product >> 8) as u8;
     }
 }
 
-/// Two byte-indexed tables replace a log and exp lookup per word: `c * x == lo[x & 0xff] ^ hi[x >> 8]`.
-fn fill_scale_tables(tables: &mut [[u16; 256]; 2], coefficient: u16) {
+/// Per-digit tables, two of 256 or four of 16, so `c * x` is one lookup per digit of `x`.
+fn fill_scale_tables<const RADIX: usize, const DIGITS: usize>(
+    tables: &mut [[u16; RADIX]; DIGITS],
+    coefficient: u16,
+) {
     let mut product = u32::from(coefficient);
     for table in tables.iter_mut() {
         table[0] = 0;
-        for bit in 0..8 {
+        for bit in 0..RADIX.trailing_zeros() {
             // Multiplication is linear over GF(2), so setting `bit` adds its
             // product to every entry below it.
             let (lower, upper) = table.split_at_mut(1 << bit);
@@ -3260,16 +3293,21 @@ mod tests {
         let mut source = recovery_test_bytes(1031, 7);
         source[100..140].fill(0);
         for coefficient in [0, 1, 2, 0x00ff, 0x0100, 0x8000, 0xbeef, 0xffff] {
-            for len in [0usize, 1, 2, 3, 40, 101, 1030, 1031] {
+            for len in [0usize, 1, 2, 3, 31, 32, 33, 40, 63, 64, 65, 101, 1030, 1031] {
                 let start = recovery_test_bytes(len.next_multiple_of(2), coefficient.into());
                 let mut expected = start.clone();
                 accumulate_scaled_by_log_exp(&mut expected, &source[..len], coefficient);
-                let mut actual = start;
-                accumulate_scaled(&mut actual, &source[..len], coefficient);
-                assert_eq!(
-                    actual, expected,
-                    "coefficient {coefficient:#x}, {len} bytes"
-                );
+                for (name, fold) in [
+                    ("dispatched", accumulate_scaled as fn(&mut [u8], &[u8], u16)),
+                    ("bytes", super::accumulate_scaled_by_bytes),
+                ] {
+                    let mut actual = start.clone();
+                    fold(&mut actual, &source[..len], coefficient);
+                    assert_eq!(
+                        actual, expected,
+                        "{name}, coefficient {coefficient:#x}, {len} bytes"
+                    );
+                }
             }
         }
     }
