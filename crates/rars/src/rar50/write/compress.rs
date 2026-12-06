@@ -5937,6 +5937,7 @@ mod tests {
             candidates: vec![options],
             blake2sp: true,
         };
+        let scratch = crate::scratch::case("whole-members-multiple-workers");
         let run = |threads: usize, budget, count_workers: bool| {
             let workers = Mutex::new(HashSet::new());
             let result = rayon::ThreadPoolBuilder::new()
@@ -5947,7 +5948,7 @@ mod tests {
                     compress_members_reporting(
                         &sources,
                         plan.clone(),
-                        &WriterResources::new(budget),
+                        &WriterResources::new(budget).with_temp_dir(&*scratch),
                         &|_| {
                             workers.lock().unwrap().insert(std::thread::current().id());
                             // Optimised, one thread can finish every member before another starts,
