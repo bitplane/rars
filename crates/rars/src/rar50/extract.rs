@@ -837,26 +837,40 @@ impl FileHeader {
         let check_crc = self.needs_crc32();
         let mut hash =
             streaming_hash_verifier(self).map_err(|error| self.entry_error("decoding", error))?;
-        // Past the unpacked size is the cipher block's padding, which may hold
-        // any bytes; only the unpacked bytes are written.
-        let written = crate::stored_copy::copy(
-            &mut reader,
-            self.unpacked_size,
-            self.encrypted,
-            &mut |chunk: &[u8]| {
-                if check_crc {
-                    #[cfg(all(test, feature = "write"))]
-                    streaming_checks_tests::record_crc_work(chunk.len(), false);
-                    crc.update(chunk);
-                }
-                if let Some((_, hasher)) = &mut hash {
-                    hasher.update(chunk);
-                }
-            },
-            writer,
-            allowance,
-        )
-        .map_err(|error| match error {
+        let copied = match (&mut reader, &hash) {
+            (PackedReader::Plain(chain), None) if check_crc => {
+                #[cfg(all(test, feature = "write"))]
+                streaming_checks_tests::record_crc_work(self.unpacked_size as usize, false);
+                crate::stored_copy::copy_crc32(
+                    chain,
+                    self.unpacked_size,
+                    u64::MAX,
+                    &mut crc,
+                    writer,
+                    allowance,
+                )
+            }
+            // Past the unpacked size is the cipher block's padding, which may hold
+            // any bytes; only the unpacked bytes are written.
+            _ => crate::stored_copy::copy(
+                &mut reader,
+                self.unpacked_size,
+                self.encrypted,
+                &mut |chunk: &[u8]| {
+                    if check_crc {
+                        #[cfg(all(test, feature = "write"))]
+                        streaming_checks_tests::record_crc_work(chunk.len(), false);
+                        crc.update(chunk);
+                    }
+                    if let Some((_, hasher)) = &mut hash {
+                        hasher.update(chunk);
+                    }
+                },
+                writer,
+                allowance,
+            ),
+        };
+        let written = copied.map_err(|error| match error {
             crate::stored_copy::CopyError::Read(error) => {
                 self.entry_error("decoding", Error::from(error))
             }

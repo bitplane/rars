@@ -549,6 +549,17 @@ impl<'w> LazyChain<'w> {
             current: Some(first),
         }
     }
+
+    /// The unread rest of the current fragment, or the next one; the chain moves past it.
+    pub(crate) fn take_fragment(&mut self) -> Result<Option<RangeReader<'w>>> {
+        if let Some(reader) = self.current.take() {
+            return Ok(Some(reader));
+        }
+        match &mut self.walk {
+            Some(walk) => walk.next_fragment().map_err(std::io::Error::other),
+            None => Ok(None),
+        }
+    }
 }
 
 impl Read for LazyChain<'_> {
