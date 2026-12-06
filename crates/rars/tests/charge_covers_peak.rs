@@ -51,6 +51,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+#[path = "support/scratch.rs"]
+mod scratch;
+
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 
@@ -461,6 +464,14 @@ fn write(
     members: &[(String, EntrySource)],
     resources: &WriterResources,
 ) {
+    // A writer whose member outgrows its memory budget spools to disk, in
+    // the resources' default temp directory, which is the process working
+    // directory. Tests do not run from a writable working directory, so keep
+    // the spools in a scratch directory like the rest of the suite. The clone
+    // shares its budget with the caller's, so a caller's `workspace_peak()`
+    // still sees what the writer charged.
+    let scratch = scratch::case("charge-covers-peak");
+    let resources = &resources.clone().with_temp_dir(&*scratch);
     let mut features = FeatureSet::store_only();
     features.solid = case.path == Path::Solid;
     let version = case.writer.version();
