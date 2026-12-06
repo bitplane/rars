@@ -1,0 +1,61 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH rars-delete 1 "" rars
+.SH NAME
+rars\-delete \- Delete members from an archive
+.SH SYNOPSIS
+\fBrars delete\fR [\fB\-p\fR|\fB\-\-password\fR] [\fB\-\-threads\fR] [\fB\-\-password\-file\fR] [\fB\-\-progress\fR] [\fB\-\-temp\-dir\fR] [\fB\-T\fR|\fB\-\-files\-from\fR] [\fB\-\-legacy\-name\-encoding\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIARCHIVE\fR> [\fINAME\fR] 
+.SH DESCRIPTION
+Delete members from an archive
+.PP
+A directory goes with everything inside it. The updated archive is written beside it and moved into place, so a failure leaves the original as it was; deleting every member deletes the archive. A solid archive\*(Aqs remaining members are compressed again. Volume sets, and archives whose contents rars cannot carry over unchanged, are refused.
+.SH OPTIONS
+.TP
+\fB\-p\fR, \fB\-\-password\fR \fI<PASSWORD>\fR
+Archive password (visible in process list \[u2014] prefer \-\-password\-file or the TTY prompt)
+.TP
+\fB\-\-threads\fR \fI<N>\fR
+Worker threads for parallel compression and extraction (default: all available cores)
+.TP
+\fB\-\-password\-file\fR \fI<PATH>\fR
+Read password from file ("\-" for stdin); trailing newlines are stripped
+.TP
+\fB\-\-progress\fR \fI<PROGRESS>\fR [default: auto]
+Progress reporting mode for long\-running operations
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+auto
+.IP \(bu 2
+always
+.IP \(bu 2
+never
+.RE
+.TP
+\fB\-\-temp\-dir\fR \fI<PATH>\fR
+Directory for temporary compressed payloads (RAR 5+)
+.TP
+\fB\-T\fR, \fB\-\-files\-from\fR \fI<PATH>\fR
+Read more names from this file, one per line, like NAME arguments ("\-" for stdin)
+
+Blank lines are skipped and a trailing carriage return is dropped, so lists written on Windows read the same.
+.TP
+\fB\-\-legacy\-name\-encoding\fR \fI<ENCODING>\fR
+Code page of the archive\*(Aqs legacy names without Unicode (e.g. cp437 or detect)
+
+A name then also matches a member whose name reads the same in it. Left unset, such names are compared as stored bytes.
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version
+.TP
+<\fIARCHIVE\fR>
+Archive to delete from
+.TP
+[\fINAME\fR]
+Members to delete, as named in the archive

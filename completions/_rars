@@ -274,6 +274,44 @@ _arguments "${_arguments_options[@]}" : \
 '*::files -- Files (and directories) to add to the archive:_files' \
 && ret=0
 ;;
+(delete)
+_arguments "${_arguments_options[@]}" : \
+'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
+'--temp-dir=[Directory for temporary compressed payloads (RAR 5+)]:PATH:_files' \
+'-T+[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
+'--files-from=[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
+'--legacy-name-encoding=[Code page of the archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
+'--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
+'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+':archive -- Archive to delete from:_files' \
+'*::names -- Members to delete, as named in the archive:_files' \
+&& ret=0
+;;
+(d)
+_arguments "${_arguments_options[@]}" : \
+'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
+'--temp-dir=[Directory for temporary compressed payloads (RAR 5+)]:PATH:_files' \
+'-T+[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
+'--files-from=[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
+'--legacy-name-encoding=[Code page of the archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
+'--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
+'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+':archive -- Archive to delete from:_files' \
+'*::names -- Members to delete, as named in the archive:_files' \
+&& ret=0
+;;
         esac
     ;;
 esac
@@ -289,6 +327,8 @@ _rars_commands() {
 'repair:Repair a damaged archive using its recovery record' \
 'add:Create an archive, or add to one that exists' \
 'a:Create an archive, or add to one that exists' \
+'delete:Delete members from an archive' \
+'d:Delete members from an archive' \
     )
     _describe -t commands 'rars commands' commands "$@"
 }
@@ -296,6 +336,11 @@ _rars_commands() {
 _rars__subcmd__add_commands() {
     local commands; commands=()
     _describe -t commands 'rars add commands' commands "$@"
+}
+(( $+functions[_rars__subcmd__delete_commands] )) ||
+_rars__subcmd__delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'rars delete commands' commands "$@"
 }
 (( $+functions[_rars__subcmd__extract_commands] )) ||
 _rars__subcmd__extract_commands() {

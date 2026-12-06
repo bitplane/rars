@@ -34,6 +34,8 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             [CompletionResult]::new('repair', 'repair', [CompletionResultType]::ParameterValue, 'Repair a damaged archive using its recovery record')
             [CompletionResult]::new('add', 'add', [CompletionResultType]::ParameterValue, 'Create an archive, or add to one that exists')
             [CompletionResult]::new('a', 'a', [CompletionResultType]::ParameterValue, 'Create an archive, or add to one that exists')
+            [CompletionResult]::new('delete', 'delete', [CompletionResultType]::ParameterValue, 'Delete members from an archive')
+            [CompletionResult]::new('d', 'd', [CompletionResultType]::ParameterValue, 'Delete members from an archive')
             break
         }
         'rars;info' {
@@ -246,6 +248,38 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             [CompletionResult]::new('--auto-filter', '--auto-filter', [CompletionResultType]::ParameterName, 'Auto-detect data filter (RAR 5+ does this by default)')
             [CompletionResult]::new('--no-filter', '--no-filter', [CompletionResultType]::ParameterName, 'Skip filter detection, compressing the data as it is (RAR 2.9+; the older formats never look, so the flag passes without comment there)')
             [CompletionResult]::new('--ppmd', '--ppmd', [CompletionResultType]::ParameterName, 'Use the PPMd compression algorithm (RAR 2.9/3.x/4.x only)')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('-V', '-V ', [CompletionResultType]::ParameterName, 'Print version')
+            [CompletionResult]::new('--version', '--version', [CompletionResultType]::ParameterName, 'Print version')
+            break
+        }
+        'rars;delete' {
+            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password-file', '--password-file', [CompletionResultType]::ParameterName, 'Read password from file ("-" for stdin); trailing newlines are stripped')
+            [CompletionResult]::new('--temp-dir', '--temp-dir', [CompletionResultType]::ParameterName, 'Directory for temporary compressed payloads (RAR 5+)')
+            [CompletionResult]::new('-T', '-T ', [CompletionResultType]::ParameterName, 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)')
+            [CompletionResult]::new('--files-from', '--files-from', [CompletionResultType]::ParameterName, 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)')
+            [CompletionResult]::new('--legacy-name-encoding', '--legacy-name-encoding', [CompletionResultType]::ParameterName, 'Code page of the archive''s legacy names without Unicode (e.g. cp437 or detect)')
+            [CompletionResult]::new('--threads', '--threads', [CompletionResultType]::ParameterName, 'Worker threads for parallel compression and extraction (default: all available cores)')
+            [CompletionResult]::new('--progress', '--progress', [CompletionResultType]::ParameterName, 'Progress reporting mode for long-running operations')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('-V', '-V ', [CompletionResultType]::ParameterName, 'Print version')
+            [CompletionResult]::new('--version', '--version', [CompletionResultType]::ParameterName, 'Print version')
+            break
+        }
+        'rars;d' {
+            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password-file', '--password-file', [CompletionResultType]::ParameterName, 'Read password from file ("-" for stdin); trailing newlines are stripped')
+            [CompletionResult]::new('--temp-dir', '--temp-dir', [CompletionResultType]::ParameterName, 'Directory for temporary compressed payloads (RAR 5+)')
+            [CompletionResult]::new('-T', '-T ', [CompletionResultType]::ParameterName, 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)')
+            [CompletionResult]::new('--files-from', '--files-from', [CompletionResultType]::ParameterName, 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)')
+            [CompletionResult]::new('--legacy-name-encoding', '--legacy-name-encoding', [CompletionResultType]::ParameterName, 'Code page of the archive''s legacy names without Unicode (e.g. cp437 or detect)')
+            [CompletionResult]::new('--threads', '--threads', [CompletionResultType]::ParameterName, 'Worker threads for parallel compression and extraction (default: all available cores)')
+            [CompletionResult]::new('--progress', '--progress', [CompletionResultType]::ParameterName, 'Progress reporting mode for long-running operations')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
             [CompletionResult]::new('-V', '-V ', [CompletionResultType]::ParameterName, 'Print version')
