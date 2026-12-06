@@ -274,11 +274,16 @@ struct ReaderTables {
     align_mode: bool,
 }
 impl ReaderTables {
+    /// Lengths are checked for all four tables before any changes.
     fn assign(&mut self, lengths: &OwnedLengths) -> Result<()> {
-        self.main.assign(&lengths.main)?;
-        self.distance.assign(&lengths.distance)?;
-        self.align.assign(&lengths.align)?;
-        self.length.assign(&lengths.length)?;
+        let main = huffman_counts(&lengths.main)?;
+        let distance = huffman_counts(&lengths.distance)?;
+        let align = huffman_counts(&lengths.align)?;
+        let length = huffman_counts(&lengths.length)?;
+        self.main.assign_counted(&lengths.main, main)?;
+        self.distance.assign_counted(&lengths.distance, distance)?;
+        self.align.assign_counted(&lengths.align, align)?;
+        self.length.assign_counted(&lengths.length, length)?;
         self.align_mode = lengths
             .align
             .iter()
@@ -296,6 +301,19 @@ impl ReaderTables {
         };
         tables.assign(lengths)?;
         Ok(tables)
+    }
+
+    /// In place when no one else holds them.
+    fn assign_into(
+        slot: &mut Option<Arc<Self>>,
+        lengths: &OwnedLengths,
+        allowance: &Allowance,
+    ) -> Result<()> {
+        if let Some(tables) = slot.as_mut().and_then(Arc::get_mut) {
+            return tables.assign(lengths);
+        }
+        *slot = Some(Arc::new(Self::from_lengths(lengths, allowance)?));
+        Ok(())
     }
 }
 
@@ -1047,10 +1065,11 @@ impl ReaderState {
                         algorithm_version,
                         &block.payload.allowance(),
                     )?;
-                    self.tables = Some(Arc::new(ReaderTables::from_lengths(
+                    ReaderTables::assign_into(
+                        &mut self.tables,
                         &lengths,
                         &block.payload.allowance(),
-                    )?));
+                    )?;
                     payload_bit_pos = table_bits;
                 }
                 let tables = self
@@ -1502,10 +1521,7 @@ impl ReaderState {
                     algorithm_version,
                     &block.payload.allowance(),
                 )?;
-                self.tables = Some(Arc::new(ReaderTables::from_lengths(
-                    &lengths,
-                    &block.payload.allowance(),
-                )?));
+                ReaderTables::assign_into(&mut self.tables, &lengths, &block.payload.allowance())?;
                 payload_bit_pos = table_bits;
             }
             let tables = self
@@ -3256,18 +3272,20 @@ impl HuffmanTable {
 struct HuffmanState {
     state: super::canonical::Huffman,
     literals: ByteLiterals,
+    /// [`ByteLiterals::Range`]'s code byte to literal; allocated on first use.
+    byte_map: Buffer<u8>,
 }
 
-/// Fewer 8-bit literal codes than this and a group of seven is too often
+/// Fewer 8-bit literal codes than this and a group of eight is too often
 /// broken by another code for [`BitReader::literal_burst`] to try one.
 const BATCH_LITERALS: usize = 232;
 // `ByteLiterals::Range` needs `first <= 128 <= end` for its lane arithmetic.
 const _: () = assert!(BATCH_LITERALS > 128);
 
 /// How a table's 8-bit literal codes map from the code byte to the literal,
-/// so seven of them can be taken from 56 buffered bits without seven
-/// dependent lookups. Canonical codes of one length run in symbol order, so
-/// the 8-bit literals hold one contiguous run of code bytes.
+/// so a run of them can be taken eight at a time straight from the input.
+/// Canonical codes of one length run in symbol order, so the 8-bit literals
+/// hold one contiguous run of code bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ByteLiterals {
     Scalar,
@@ -3278,7 +3296,7 @@ enum ByteLiterals {
     Gap {
         hole: u8,
     },
-    /// Code bytes `first..end` are literals, read from the quick table.
+    /// Code bytes `first..end` are literals, read from a byte map.
     Range {
         first: u8,
         end: u16,
@@ -3319,6 +3337,7 @@ impl HuffmanState {
         Self {
             state: super::canonical::Huffman::with_allowance(allowance),
             literals: ByteLiterals::Scalar,
+            byte_map: Buffer::new(allowance),
         }
     }
     fn from_lengths(lengths: &[u8], allowance: &Allowance) -> Result<Self> {
@@ -3327,26 +3346,33 @@ impl HuffmanState {
         Ok(table)
     }
     fn assign(&mut self, lengths: &[u8]) -> Result<()> {
-        let mut count = [0u16; 16];
-        for &length in lengths {
-            if length > 15 {
-                return Err(Error::InvalidData("RAR 5 Huffman length is too large"));
-            }
-            if length != 0 {
-                count[length as usize] = count[length as usize]
-                    .checked_add(1)
-                    .ok_or(Error::InvalidData("RAR 5 oversubscribed Huffman table"))?;
-            }
-        }
-        validate_huffman_counts(&count)?;
+        let count = huffman_counts(lengths)?;
+        self.assign_counted(lengths, count)
+    }
+    /// `count` is [`huffman_counts`] of `lengths`.
+    fn assign_counted(&mut self, lengths: &[u8], count: [u16; 16]) -> Result<()> {
         self.state.assign_with_lookup(lengths, count)?;
         self.literals = ByteLiterals::of(lengths, &count);
+        if let ByteLiterals::Range { first, .. } = self.literals {
+            if self.byte_map.is_empty() {
+                self.byte_map = Buffer::filled(256, 0, &self.byte_map.allowance())?;
+            }
+            let eights = lengths
+                .iter()
+                .take(256)
+                .enumerate()
+                .filter(|&(_, &length)| length == 8);
+            for (code, (literal, _)) in (usize::from(first)..).zip(eights) {
+                self.byte_map[code] = literal as u8;
+            }
+        }
         Ok(())
     }
     fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             state: self.state.try_clone()?,
             literals: self.literals,
+            byte_map: Buffer::copied(&self.byte_map, &self.byte_map.allowance())?,
         })
     }
     #[inline(always)]
@@ -3397,10 +3423,6 @@ impl BitReader<'_> {
     ) -> usize {
         const LANES: u64 = 0x0101_0101_0101_0101;
         const HIGH: u64 = 0x8080_8080_8080_8080;
-        // The low byte of the window is past the seven codes; flagging it
-        // caps a count of clean leading lanes at seven.
-        const SEVEN: u64 = 0xffff_ffff_ffff_ff00;
-        const STOP: u64 = 0x80;
         let (low, high) = match table.literals {
             ByteLiterals::Gap { hole } => (u64::from(hole & 127) * LANES, u64::from(hole)),
             ByteLiterals::Range { first, end: stop } => {
@@ -3408,72 +3430,44 @@ impl BitReader<'_> {
             }
             _ => (0, 0),
         };
+        // Lanes are biased into 128..=255 before each per-lane subtraction
+        // so none borrows from its neighbour. A lane at or past the gap's
+        // hole decodes one higher.
+        let gap = |codes: u64| {
+            let biased = (codes | HIGH) - low;
+            let past = if high < 128 {
+                biased | codes
+            } else {
+                biased & codes
+            };
+            codes + ((past & HIGH) >> 7)
+        };
+        let escapes = |codes: u64| ((codes & !HIGH) + LANES) & codes & HIGH;
+        let outside = |codes: u64| {
+            let biased = codes | HIGH;
+            let below = !((biased - low) | codes);
+            let above = (biased - high) & codes;
+            (below | above) & HIGH
+        };
+        let byte_map: &[u8; 256] = match SHAPE {
+            3 => table.byte_map[..256].try_into().expect("a byte map"),
+            _ => &[0; 256],
+        };
+        let translate = |codes: u64| {
+            u64::from_be_bytes(codes.to_be_bytes().map(|code| byte_map[usize::from(code)]))
+        };
         let mut bits = *self;
         let mut count = 0;
         while count < out.len() && bits.position() < end {
-            // Seven 8-bit codes need no more than their own 56 bits, though
-            // the quick index is wider, so a full window decides the group.
-            if SHAPE != 0 && out.len() - count >= 8 && end - bits.position() >= 56 {
-                if bits.cache_bits < 56 {
-                    bits.refill();
-                }
-                if bits.cache_bits >= 56 {
-                    let window = bits.cache;
-                    // Lanes are biased into 128..=255 before each per-lane
-                    // subtraction so none borrows from its neighbour. A lane
-                    // at or past the gap's hole decodes one higher.
-                    let gap = |codes: u64| {
-                        let biased = (codes | HIGH) - low;
-                        let past = if high < 128 {
-                            biased | codes
-                        } else {
-                            biased & codes
-                        };
-                        codes + ((past & HIGH) >> 7)
-                    };
-                    let (rejected, bytes) = match SHAPE {
-                        1 => (0, window),
-                        2 => {
-                            let codes = window & SEVEN;
-                            let escape = codes & (codes << 1) & (codes << 2) & (codes << 3);
-                            (escape & (escape << 4) & HIGH & SEVEN, codes)
-                        }
-                        _ => {
-                            let biased = window | HIGH;
-                            let below = !((biased - low) | window);
-                            let above = (biased - high) & window;
-                            let mut bytes = 0u64;
-                            for lane in 0..7 {
-                                let code = (window >> (56 - 8 * lane)) & 255;
-                                let entry = table.quick_entry((code as u32) << 7);
-                                bytes |= u64::from(entry >> 4 & 255) << (56 - 8 * lane);
-                            }
-                            ((below | above) & HIGH & SEVEN, bytes)
-                        }
-                    };
-                    // A whole group skips a constant 56 bits, so the next
-                    // group's window does not wait on this one's check.
-                    if rejected == 0 {
-                        let bytes = if SHAPE == 2 { gap(bytes) } else { bytes };
-                        out[count..count + 8].copy_from_slice(&bytes.to_be_bytes());
-                        bits.skip(56);
-                        count += 7;
-                        continue;
-                    }
-                    let taken = (rejected | STOP).leading_zeros() as usize / 8;
-                    if taken != 0 {
-                        // Clearing the rejected lanes keeps a 255 from
-                        // carrying into the lanes taken.
-                        let bytes = if SHAPE == 2 {
-                            gap(bytes & !(u64::MAX >> (taken * 8)))
-                        } else {
-                            bytes
-                        };
-                        out[count..count + 8].copy_from_slice(&bytes.to_be_bytes());
-                        bits.skip(taken * 8);
-                        count += taken;
-                        continue;
-                    }
+            if SHAPE != 0 {
+                let rest = &mut out[count..];
+                count += match SHAPE {
+                    1 => bits.byte_codes(end, rest, |_| 0, |codes| codes),
+                    2 => bits.byte_codes(end, rest, escapes, gap),
+                    _ => bits.byte_codes(end, rest, outside, translate),
+                };
+                if count == out.len() || bits.position() >= end {
+                    break;
                 }
             }
             let Some(literal) = bits.quick_literal(&table.state) else {
@@ -3489,6 +3483,38 @@ impl BitReader<'_> {
 
 fn validate_huffman_counts(count: &[u16; 16]) -> Result<()> {
     super::canonical::validate_counts(count, "RAR 5 oversubscribed Huffman table")
+}
+
+/// Per-length code counts, refusing lengths that make no table.
+fn huffman_counts(lengths: &[u8]) -> Result<[u16; 16]> {
+    if lengths.iter().any(|&length| length > 15) {
+        return Err(Error::InvalidData("RAR 5 Huffman length is too large"));
+    }
+    let mut count = [0u16; 16];
+    if lengths.len() <= usize::from(u16::MAX) {
+        // Four tallies, so runs of one length do not wait on one counter.
+        let mut tallies = [[0u16; 16]; 4];
+        let (quads, rest) = lengths.as_chunks::<4>();
+        for quad in quads {
+            for (tally, &length) in tallies.iter_mut().zip(quad) {
+                tally[usize::from(length)] += 1;
+            }
+        }
+        for &length in rest {
+            tallies[0][usize::from(length)] += 1;
+        }
+        for (length, total) in count.iter_mut().enumerate().skip(1) {
+            *total = tallies.iter().map(|tally| tally[length]).sum();
+        }
+    } else {
+        for &length in lengths.iter().filter(|&&length| length != 0) {
+            count[usize::from(length)] = count[usize::from(length)]
+                .checked_add(1)
+                .ok_or(Error::InvalidData("RAR 5 oversubscribed Huffman table"))?;
+        }
+    }
+    validate_huffman_counts(&count)?;
+    Ok(count)
 }
 
 #[cfg(test)]

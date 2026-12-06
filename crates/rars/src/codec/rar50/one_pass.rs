@@ -42,8 +42,41 @@ pub(super) fn fast_end(bits: &BitReader<'_>, payload_bits: usize) -> usize {
 // symbol handed back (a filter, a code the table lacks, an unset repeat, a
 // distance out of reach, a far slot, one that would pass `stop`) leaves the
 // reader at its first bit, and the checked loop raises its errors there.
-#[inline(never)]
 pub(super) fn decode(
+    tables: &ReaderTables,
+    bits: &mut BitReader<'_>,
+    fast_end: usize,
+    payload_bits: usize,
+    reps: &mut [usize; 4],
+    last_length: &mut usize,
+    lane: &mut Lane<'_>,
+) {
+    // Separate loops, so a table that never batches carries no burst code.
+    if tables.main.literals == ByteLiterals::Scalar {
+        decode_loop::<false>(
+            tables,
+            bits,
+            fast_end,
+            payload_bits,
+            reps,
+            last_length,
+            lane,
+        );
+    } else {
+        decode_loop::<true>(
+            tables,
+            bits,
+            fast_end,
+            payload_bits,
+            reps,
+            last_length,
+            lane,
+        );
+    }
+}
+
+#[inline(never)]
+fn decode_loop<const BATCH: bool>(
     tables: &ReaderTables,
     bits: &mut BitReader<'_>,
     fast_end: usize,
@@ -57,7 +90,6 @@ pub(super) fn decode(
     let stop = lane.stop;
     let dictionary = lane.dictionary;
     let reachable = lane.window.wrapping_sub(lane.at);
-    let batch = tables.main.literals != ByteLiterals::Scalar;
     let mut at = lane.at;
     let mut b = *bits;
     while b.byte_pos() < fast_end && at < stop {
@@ -72,7 +104,7 @@ pub(super) fn decode(
         if symbol < 256 {
             bytes[at] = symbol as u8;
             at += 1;
-            if batch {
+            if BATCH {
                 let end = (at + LITERAL_BURST).min(stop);
                 at += b.literal_burst(&tables.main, payload_bits, &mut bytes[at..end]);
             }

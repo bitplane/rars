@@ -313,3 +313,73 @@ fn eight_bit_literal_batches_match_the_generic_decoder() {
         }
     }
 }
+
+#[test]
+fn byte_literal_runs_stop_at_the_escape_the_end_and_the_room() {
+    let all = byte_table(&(0..256).collect::<Vec<_>>(), &[], &[]);
+    let gap = byte_table(
+        &(0..256).filter(|&symbol| symbol != 77).collect::<Vec<_>>(),
+        &[77, 256, 257, 258],
+        &[],
+    );
+    assert_eq!(gap.literals, ByteLiterals::Gap { hole: 77 });
+    let holes = [3, 100, 200, 250];
+    let range = byte_table(
+        &(0..256)
+            .filter(|symbol| !holes.contains(symbol))
+            .collect::<Vec<_>>(),
+        &[&holes[..], &[256, 257, 258]].concat(),
+        &[],
+    );
+    assert_eq!(range.literals, ByteLiterals::Range { first: 0, end: 252 });
+    let shifted = byte_table(
+        &(0..232).collect::<Vec<_>>(),
+        &(232..264).collect::<Vec<_>>(),
+        &[264],
+    );
+    assert_eq!(
+        shifted.literals,
+        ByteLiterals::Range {
+            first: 16,
+            end: 248
+        }
+    );
+    // Long stretches without the escape, one escape per stretch at varying
+    // lanes, and a stretch that ends in back-to-back escapes.
+    let mut input: Vec<u8> = (0..600usize)
+        .map(|index| (index as u8).wrapping_mul(29).wrapping_add(11) % 255)
+        .collect();
+    for escape in [8, 9, 23, 64, 65, 66, 200, 263, 264, 511] {
+        input[escape] = 255;
+    }
+    for (index, table) in [all, gap, range, shifted].iter().enumerate() {
+        for size in [9, 10, 17, 64, 65, 300, 600] {
+            let input = &input[..size];
+            for start in [0, 1, 4, 7, 8, 13, 63, 64, 65, 2040] {
+                if start > size * 8 {
+                    continue;
+                }
+                for end in [
+                    start + 63,
+                    start + 64,
+                    start + 65,
+                    start + 2048,
+                    size * 8,
+                    usize::MAX,
+                ] {
+                    for room in [7, 8, 9, 63, 64, 65, 255, 256] {
+                        let context = format!(
+                            "table={index}, size={size}, start={start}, end={end}, room={room}"
+                        );
+                        let (expected, position) = generic_literals(table, input, start, end, room);
+                        let mut bits = BitReader::at(input, start);
+                        let mut out = [0u8; 256];
+                        let count = bits.literal_burst(table, end, &mut out[..room]);
+                        assert_eq!(&out[..count], &expected[..], "{context}");
+                        assert_eq!(bits.position(), position, "{context}");
+                    }
+                }
+            }
+        }
+    }
+}
