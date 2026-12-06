@@ -7,6 +7,8 @@
     target_feature = "neon"
 ))]
 pub(crate) mod blake2s;
+#[cfg(feature = "recovery")]
+pub(crate) mod gf8;
 
 /// Asks the cache for the line holding `data[index]`, ahead of a load the
 /// caller expects to miss. Only a hint: an index past the end is ignored, and

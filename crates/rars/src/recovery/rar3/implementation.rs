@@ -173,7 +173,7 @@ impl RSCoder8 {
         out
     }
 
-    /// One table per call replaces a log and exp lookup for every byte.
+    /// Nibble tables let a SIMD shuffle do the bulk; a table built from them takes the tail.
     fn accumulate_scaled(&self, destination: &mut [u8], source: &[u8], coefficient: u8) {
         let destination = &mut destination[..source.len()];
         match coefficient {
@@ -184,11 +184,14 @@ impl RSCoder8 {
                 }
             }
             _ => {
-                let mut table = [0u8; 256];
-                for (byte, product) in table.iter_mut().enumerate() {
-                    *product = self.mul(coefficient, byte as u8);
+                let low: [u8; 16] = std::array::from_fn(|n| self.mul(coefficient, n as u8));
+                let high: [u8; 16] = std::array::from_fn(|n| self.mul(coefficient, (n as u8) << 4));
+                let done = crate::simd::gf8::mul_add(destination, source, &low, &high);
+                if done == source.len() {
+                    return;
                 }
-                for (target, &byte) in destination.iter_mut().zip(source) {
+                let table: [u8; 256] = std::array::from_fn(|byte| low[byte & 15] ^ high[byte >> 4]);
+                for (target, &byte) in destination[done..].iter_mut().zip(&source[done..]) {
                     *target ^= table[byte as usize];
                 }
             }
@@ -341,15 +344,18 @@ mod tests {
         let coder = RSCoder8::new(1).unwrap();
         let source: Vec<u8> = (0..=255).chain([0, 7, 255]).collect();
         let start: Vec<u8> = (0..source.len()).map(|i| (i * 37 + 11) as u8).collect();
-        for coefficient in 0..=255u8 {
-            let mut actual = start.clone();
-            coder.accumulate_scaled(&mut actual, &source, coefficient);
-            let expected: Vec<u8> = start
-                .iter()
-                .zip(&source)
-                .map(|(&base, &byte)| base ^ coder.mul(coefficient, byte))
-                .collect();
-            assert_eq!(actual, expected, "coefficient {coefficient}");
+        // Shorter than a vector, whole vectors and ragged ends.
+        for len in (0..=70).chain([source.len()]) {
+            for coefficient in 0..=255u8 {
+                let mut actual = start[..len].to_vec();
+                coder.accumulate_scaled(&mut actual, &source[..len], coefficient);
+                let expected: Vec<u8> = start
+                    .iter()
+                    .zip(&source[..len])
+                    .map(|(&base, &byte)| base ^ coder.mul(coefficient, byte))
+                    .collect();
+                assert_eq!(actual, expected, "coefficient {coefficient} len {len}");
+            }
         }
     }
 
