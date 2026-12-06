@@ -168,12 +168,13 @@ pub(super) fn should_store_compressed_payload(
 ///
 /// Each rung packs smaller than the one below. Level 1 is the greedy parse over
 /// four chain candidates, the quick rung. Level 3, the default, runs the
-/// shortest-path parse over eight candidates and judges filters by statistics,
-/// which packs about as small as rar's default. Level 4 searches four times as
-/// deep and trial-encodes its filters. Level 5 is the smallest this writer
-/// packs: past 128 candidates the time grows faster than the output shrinks,
-/// so its 16 MiB window and longer parse ([`parse_effort_for_level`]) are what
-/// it buys.
+/// shortest-path parse over eight candidates, gives up early where matches
+/// stay short ([`tree_impatience_for_level`]) and judges filters by
+/// statistics, which packs within about 3% of rar's default. Level 4 searches
+/// four times as deep and trial-encodes its filters. Level 5 is the smallest
+/// this writer packs: past 128 candidates the time grows faster than the
+/// output shrinks, so its 16 MiB window and longer parse
+/// ([`parse_effort_for_level`]) are what it buys.
 fn match_candidates_for_level(level: u8) -> Result<usize> {
     match level {
         0 => Ok(0),
@@ -245,7 +246,20 @@ pub(super) fn encode_options_for_level(
         .with_optimal_parse(level >= 3)
         .with_nice_match_length(parse_effort_for_level(level).0)
         .with_parse_passes(parse_effort_for_level(level).1)
+        .with_tree_impatience(tree_impatience_for_level(level))
         .with_max_match_distance(max_match_distance))
+}
+
+/// How soon a level's tree search gives up where matches stay short
+/// ([`EncodeOptions::tree_impatience`]).
+///
+/// Level 3 takes 1. On the release bench's 32 MiB text and binary tars that
+/// costs about 2.5% in size for a fifth less time at one thread and two
+/// fifths less at 22, and halves a 1 GiB backup tar's time at 22 threads.
+/// At 2 it packs compressed data larger than level 2 does. The levels above
+/// spend their time on size.
+fn tree_impatience_for_level(level: u8) -> u8 {
+    u8::from(level == 3)
 }
 
 /// The nice match length and parse passes for a level.
