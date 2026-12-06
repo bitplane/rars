@@ -45,6 +45,14 @@ impl Huffman {
     }
 
     fn assign(&mut self, lengths: &[u8], counts: [u16; 16]) -> Result<()> {
+        self.assign_codes(lengths, counts)?;
+        self.quick.clear();
+        self.quick_has_wide_symbols = false;
+        Ok(())
+    }
+
+    /// [`Self::assign`] leaving the quick table for [`Self::build_lookup`] to overwrite.
+    fn assign_codes(&mut self, lengths: &[u8], counts: [u16; 16]) -> Result<()> {
         let mut first_code = [0u16; 16];
         let mut code = 0u16;
         for len in 1..=15 {
@@ -61,7 +69,7 @@ impl Huffman {
         // those ranges instead of storing (code, length, symbol) and sorting.
         // Keep usize indices: the public RAR5 constructor also accepts sparse
         // alphabets whose symbol index exceeds a 16-bit value.
-        refill(&mut self.symbols, index)?;
+        resize_for_overwrite(&mut self.symbols, index)?;
         let mut next_index = first_index;
         for (symbol, &len) in lengths.iter().enumerate() {
             if len == 0 {
@@ -73,8 +81,6 @@ impl Huffman {
         self.first_code = first_code;
         self.first_index = first_index;
         self.counts = counts;
-        self.quick.clear();
-        self.quick_has_wide_symbols = false;
         Ok(())
     }
 
@@ -90,30 +96,35 @@ impl Huffman {
     }
 
     pub(super) fn assign_with_lookup(&mut self, lengths: &[u8], counts: [u16; 16]) -> Result<()> {
-        self.assign(lengths, counts)?;
+        self.assign_codes(lengths, counts)?;
         self.build_lookup()
     }
 
     fn build_lookup(&mut self) -> Result<()> {
+        self.quick_has_wide_symbols = false;
         if self.is_empty() {
+            self.quick.clear();
             return Ok(());
         }
-        refill(&mut self.quick, 1 << QUICK_BITS)?;
-        let mut has_wide_symbols = false;
+        resize_for_overwrite(&mut self.quick, 1 << QUICK_BITS)?;
+        // Canonical codes of up to QUICK_BITS fill the index space from 0 in
+        // order, so one pass writes every entry: theirs, then 0 for the rest.
+        let mut start = 0;
         for len in 1..=QUICK_BITS {
-            for i in 0..usize::from(self.counts[len]) {
-                let code = usize::from(self.first_code[len]) + i;
-                let symbol = self.symbols[self.first_index[len] + i];
-                if symbol > (u32::MAX >> 4) as usize {
-                    has_wide_symbols = true;
-                    continue;
-                }
-                let entry = (symbol as u32) << 4 | len as u32;
-                let start = code << (QUICK_BITS - len);
-                self.quick[start..start + (1 << (QUICK_BITS - len))].fill(entry);
+            let span = 1 << (QUICK_BITS - len);
+            let first = self.first_index[len];
+            for &symbol in &self.symbols[first..first + usize::from(self.counts[len])] {
+                let entry = if symbol > (u32::MAX >> 4) as usize {
+                    self.quick_has_wide_symbols = true;
+                    0
+                } else {
+                    (symbol as u32) << 4 | len as u32
+                };
+                self.quick[start..start + span].fill(entry);
+                start += span;
             }
         }
-        self.quick_has_wide_symbols = has_wide_symbols;
+        self.quick[start..].fill(0);
         Ok(())
     }
 
@@ -238,12 +249,11 @@ impl Huffman {
     }
 }
 
-/// Exact when it must allocate, so a fresh table's charge is what it always was.
-fn refill<T: Copy + Default>(buffer: &mut Buffer<T>, len: usize) -> Result<()> {
+/// For a caller that writes every element, so nothing is cleared first.
+fn resize_for_overwrite<T: Copy + Default>(buffer: &mut Buffer<T>, len: usize) -> Result<()> {
     if buffer.capacity() < len {
         *buffer = Buffer::filled(len, T::default(), &buffer.allowance())?;
     } else {
-        buffer.clear();
         buffer.resize(len, T::default())?;
     }
     Ok(())

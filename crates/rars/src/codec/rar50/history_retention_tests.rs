@@ -549,10 +549,7 @@ fn reference_decode(
                 algorithm_version,
                 &block.payload.allowance(),
             )?;
-            state.tables = Some(std::sync::Arc::new(ReaderTables::from_lengths(
-                &lengths,
-                &block.payload.allowance(),
-            )?));
+            ReaderTables::assign_into(&mut state.tables, &lengths, &block.payload.allowance())?;
             payload_bit_pos = table_bits;
         }
         let tables = state

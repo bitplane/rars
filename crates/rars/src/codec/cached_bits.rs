@@ -179,6 +179,54 @@ impl<'a> CachedBits<'a> {
         Ok(value)
     }
 
+    /// 8-bit codes read eight at a time from the input, skipping the cache
+    /// refill and check per group, until `rejected` flags a lane; `map` sees
+    /// that lane and any after it as zero. Fewer than eight codes before
+    /// `end`, the room or the input's end are left to the caller.
+    #[inline(always)]
+    pub(super) fn byte_codes(
+        &mut self,
+        end: usize,
+        out: &mut [u8],
+        rejected: impl Fn(u64) -> u64,
+        map: impl Fn(u64) -> u64,
+    ) -> usize {
+        let position = self.position();
+        let byte = position / 8;
+        let shift = (position % 8) as u32;
+        // A group reads a ninth byte for the bits its shift brings in.
+        let limit = out
+            .len()
+            .min(end.saturating_sub(position) / 8)
+            .min(self.input.len().saturating_sub(byte + 1));
+        let input = &self.input[byte.min(self.input.len())..];
+        let mut count = 0;
+        while count + 8 <= limit {
+            let head: [u8; 8] = input[count..count + 8].try_into().expect("eight bytes");
+            let codes =
+                u64::from_be_bytes(head) << shift | (u64::from(input[count + 8]) << shift) >> 8;
+            let escapes = rejected(codes);
+            if escapes == 0 {
+                out[count..count + 8].copy_from_slice(&map(codes).to_be_bytes());
+                count += 8;
+                continue;
+            }
+            let taken = escapes.leading_zeros() as usize / 8;
+            if taken != 0 {
+                let codes = codes & !(u64::MAX >> (taken * 8));
+                out[count..count + 8].copy_from_slice(&map(codes).to_be_bytes());
+            }
+            count += taken;
+            break;
+        }
+        if count * 8 <= self.cache_bits as usize {
+            self.skip(count * 8);
+        } else {
+            *self = Self::at(self.input, position + count * 8);
+        }
+        count
+    }
+
     /// Consumes nothing on `None`, leaving the code to the caller's full decoder.
     #[inline(always)]
     pub(super) fn quick_literal(&mut self, table: &Huffman) -> Option<u8> {
