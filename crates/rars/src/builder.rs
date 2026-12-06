@@ -3739,7 +3739,10 @@ fn parentless_output_path_uses_default_resources_and_publishes_readable_archives
 #[cfg(test)]
 #[test]
 fn converted_redirections_charge_targets_and_preserve_them_in_output() {
-    let resources = WriterResources::default().with_max_memory_bytes(1 << 20);
+    let scratch = crate::scratch::case("converted-redirection-charge");
+    let resources = WriterResources::default()
+        .with_max_memory_bytes(1 << 20)
+        .with_temp_dir(&*scratch);
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
     builder
         .add_unix_symlink(b"link".to_vec(), b"a".to_vec(), false, None, None)
