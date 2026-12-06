@@ -8,6 +8,10 @@ pub(crate) fn mul_add(
 ) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
+        if std::is_x86_feature_detected!("gfni") && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has just been seen to support GFNI and AVX2.
+            return unsafe { x86::mul_add_gfni(destination, source, low, high) };
+        }
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU has just been seen to support AVX2.
             return unsafe { x86::mul_add_avx2(destination, source, low, high) };
@@ -27,9 +31,54 @@ pub(crate) fn mul_add(
     }
 }
 
+/// `c`'s bit matrix for `gf2p8affineqb`, since `GF2P8MULB` reduces by 0x11b, not 0x11d.
+#[cfg(any(target_arch = "x86_64", test))]
+fn affine_matrix(low: &[u8; 16], high: &[u8; 16]) -> u64 {
+    let image = |k: usize| {
+        if k < 4 {
+            low[1 << k]
+        } else {
+            high[1 << (k - 4)]
+        }
+    };
+    (0..8).fold(0, |matrix, bit| {
+        let row = (0..8).fold(0u8, |row, column| {
+            row | (image(column) >> bit & 1) << column
+        });
+        matrix | u64::from(row) << (8 * (7 - bit))
+    })
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::*;
+
+    #[target_feature(enable = "gfni,avx2")]
+    pub(super) fn mul_add_gfni(
+        destination: &mut [u8],
+        source: &[u8],
+        low: &[u8; 16],
+        high: &[u8; 16],
+    ) -> usize {
+        let matrix = _mm256_set1_epi64x(super::affine_matrix(low, high) as i64);
+        let (targets, _) = destination.as_chunks_mut::<32>();
+        let (bytes, _) = source.as_chunks::<32>();
+        for (target, bytes) in targets.iter_mut().zip(bytes) {
+            // SAFETY: both are 32 readable bytes, and the loads are unaligned.
+            let (old, bytes) = unsafe {
+                (
+                    _mm256_loadu_si256(target.as_ptr().cast()),
+                    _mm256_loadu_si256(bytes.as_ptr().cast()),
+                )
+            };
+            let product = _mm256_gf2p8affine_epi64_epi8::<0>(bytes, matrix);
+            // SAFETY: `target` is 32 writable bytes, and the store is unaligned.
+            unsafe {
+                _mm256_storeu_si256(target.as_mut_ptr().cast(), _mm256_xor_si256(old, product))
+            };
+        }
+        targets.len().min(bytes.len()) * 32
+    }
 
     #[target_feature(enable = "avx2")]
     pub(super) fn mul_add_avx2(
@@ -165,6 +214,12 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
+    fn gfni(destination: &mut [u8], source: &[u8], low: &[u8; 16], high: &[u8; 16]) -> usize {
+        // SAFETY: only listed below once the CPU has been seen to support GFNI and AVX2.
+        unsafe { super::x86::mul_add_gfni(destination, source, low, high) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
     fn avx2(destination: &mut [u8], source: &[u8], low: &[u8; 16], high: &[u8; 16]) -> usize {
         // SAFETY: only listed below once the CPU has been seen to support AVX2.
         unsafe { super::x86::mul_add_avx2(destination, source, low, high) }
@@ -189,6 +244,9 @@ mod tests {
             vec![("dispatched", mul_add, None)];
         #[cfg(target_arch = "x86_64")]
         {
+            if std::is_x86_feature_detected!("gfni") && std::is_x86_feature_detected!("avx2") {
+                kernels.push(("gfni", gfni, Some(32)));
+            }
             if std::is_x86_feature_detected!("avx2") {
                 kernels.push(("avx2", avx2, Some(32)));
             }
@@ -199,6 +257,30 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         kernels.push(("neon", neon, Some(16)));
         kernels
+    }
+
+    // Intel's definition with a zero constant: result bit `i` is the parity of
+    // the input ANDed with the matrix's byte `7 - i`.
+    fn affine(matrix: u64, byte: u8) -> u8 {
+        (0..8).fold(0, |out, bit| {
+            let row = (matrix >> (8 * (7 - bit))) as u8;
+            out | (((row & byte).count_ones() & 1) as u8) << bit
+        })
+    }
+
+    #[test]
+    fn affine_matrix_multiplies_by_the_coefficient() {
+        for coefficient in 0..=u8::MAX {
+            let (low, high) = tables(coefficient);
+            let matrix = super::affine_matrix(&low, &high);
+            for byte in 0..=u8::MAX {
+                assert_eq!(
+                    affine(matrix, byte),
+                    product(coefficient, byte),
+                    "c {coefficient:#x} x {byte:#x}"
+                );
+            }
+        }
     }
 
     #[test]
