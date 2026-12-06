@@ -37,6 +37,8 @@ complete -c rars -n "__fish_rars_needs_command" -f -a "x" -d 'Extract archive co
 complete -c rars -n "__fish_rars_needs_command" -f -a "repair" -d 'Repair a damaged archive using its recovery record'
 complete -c rars -n "__fish_rars_needs_command" -f -a "add" -d 'Create an archive, or add to one that exists'
 complete -c rars -n "__fish_rars_needs_command" -f -a "a" -d 'Create an archive, or add to one that exists'
+complete -c rars -n "__fish_rars_needs_command" -f -a "delete" -d 'Delete members from an archive'
+complete -c rars -n "__fish_rars_needs_command" -f -a "d" -d 'Delete members from an archive'
 complete -c rars -n "__fish_rars_using_subcommand info" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-buffered-decode-limit -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-decode-workers -d 'Threads decoding RAR5/7 blocks ahead of the output; 0 decodes serially (default: up to 8)' -r
@@ -246,3 +248,25 @@ complete -c rars -n "__fish_rars_using_subcommand a" -l no-filter -d 'Skip filte
 complete -c rars -n "__fish_rars_using_subcommand a" -l ppmd -d 'Use the PPMd compression algorithm (RAR 2.9/3.x/4.x only)'
 complete -c rars -n "__fish_rars_using_subcommand a" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand a" -s V -l version -d 'Print version'
+complete -c rars -n "__fish_rars_using_subcommand delete" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand delete" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
+complete -c rars -n "__fish_rars_using_subcommand delete" -l temp-dir -d 'Directory for temporary compressed payloads (RAR 5+)' -r -F
+complete -c rars -n "__fish_rars_using_subcommand delete" -s T -l files-from -d 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)' -r -F
+complete -c rars -n "__fish_rars_using_subcommand delete" -l legacy-name-encoding -d 'Code page of the archive\'s legacy names without Unicode (e.g. cp437 or detect)' -r
+complete -c rars -n "__fish_rars_using_subcommand delete" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
+complete -c rars -n "__fish_rars_using_subcommand delete" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
+always\t''
+never\t''"
+complete -c rars -n "__fish_rars_using_subcommand delete" -s h -l help -d 'Print help (see more with \'--help\')'
+complete -c rars -n "__fish_rars_using_subcommand delete" -s V -l version -d 'Print version'
+complete -c rars -n "__fish_rars_using_subcommand d" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand d" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
+complete -c rars -n "__fish_rars_using_subcommand d" -l temp-dir -d 'Directory for temporary compressed payloads (RAR 5+)' -r -F
+complete -c rars -n "__fish_rars_using_subcommand d" -s T -l files-from -d 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)' -r -F
+complete -c rars -n "__fish_rars_using_subcommand d" -l legacy-name-encoding -d 'Code page of the archive\'s legacy names without Unicode (e.g. cp437 or detect)' -r
+complete -c rars -n "__fish_rars_using_subcommand d" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
+complete -c rars -n "__fish_rars_using_subcommand d" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
+always\t''
+never\t''"
+complete -c rars -n "__fish_rars_using_subcommand d" -s h -l help -d 'Print help (see more with \'--help\')'
+complete -c rars -n "__fish_rars_using_subcommand d" -s V -l version -d 'Print version'

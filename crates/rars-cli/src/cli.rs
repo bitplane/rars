@@ -56,6 +56,16 @@ pub(crate) enum Command {
     /// unchanged, are refused.
     #[command(visible_alias = "a")]
     Add(AddArgs),
+    /// Delete members from an archive
+    ///
+    /// A directory goes with everything inside it. The updated archive is
+    /// written beside it and moved into place, so a failure leaves the
+    /// original as it was; deleting every member deletes the archive. A solid
+    /// archive's remaining members are compressed again.
+    /// Volume sets, and archives whose contents rars cannot carry over
+    /// unchanged, are refused.
+    #[command(visible_alias = "d")]
+    Delete(DeleteArgs),
 }
 
 #[derive(Args)]
@@ -590,4 +600,31 @@ mod tests {
             crate::output::OverwritePolicy::Always
         ));
     }
+}
+
+#[derive(Args)]
+pub(crate) struct DeleteArgs {
+    #[command(flatten)]
+    pub password: PasswordArgs,
+    /// Directory for temporary compressed payloads (RAR 5+)
+    #[arg(long, value_name = "PATH")]
+    pub temp_dir: Option<std::path::PathBuf>,
+    /// Read more names from this file, one per line, like NAME arguments ("-" for stdin)
+    ///
+    /// Blank lines are skipped and a trailing carriage return is dropped, so
+    /// lists written on Windows read the same.
+    #[arg(short = 'T', long = "files-from", value_name = "PATH")]
+    pub files_from: Option<std::path::PathBuf>,
+    /// Code page of the archive's legacy names without Unicode (e.g. cp437 or detect)
+    ///
+    /// A name then also matches a member whose name reads the same in it.
+    /// Left unset, such names are compared as stored bytes.
+    #[arg(long, value_name = "ENCODING")]
+    pub legacy_name_encoding: Option<rars::filename::LegacyNameEncoding>,
+    /// Archive to delete from
+    #[arg(value_name = "ARCHIVE")]
+    pub archive: std::path::PathBuf,
+    /// Members to delete, as named in the archive
+    #[arg(value_name = "NAME", required_unless_present = "files_from")]
+    pub names: Vec<std::path::PathBuf>,
 }

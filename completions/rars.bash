@@ -22,6 +22,12 @@ _rars() {
             rars,add)
                 cmd="rars__subcmd__add"
                 ;;
+            rars,d)
+                cmd="rars__subcmd__delete"
+                ;;
+            rars,delete)
+                cmd="rars__subcmd__delete"
+                ;;
             rars,extract)
                 cmd="rars__subcmd__extract"
                 ;;
@@ -44,7 +50,7 @@ _rars() {
 
     case "${cmd}" in
         rars)
-            opts="-h -V --threads --progress --help --version info test extract x repair add a"
+            opts="-h -V --threads --progress --help --version info test extract x repair add a delete d"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -157,6 +163,56 @@ _rars() {
                     return 0
                     ;;
                 --archive-prefix)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --legacy-name-encoding)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --threads)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --progress)
+                    COMPREPLY=($(compgen -W "auto always never" -- "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        rars__subcmd__delete)
+            opts="-p -T -h -V --password --password-file --temp-dir --files-from --legacy-name-encoding --threads --progress --help --version"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --password)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -p)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --password-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --temp-dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --files-from)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -T)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

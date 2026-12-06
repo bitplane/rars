@@ -468,3 +468,42 @@ fn replacing_members_is_refused_whole_and_cannot_retarget_a_file_copy() {
         assert_eq!(archive.read_member_at(index, None).unwrap().unwrap(), data);
     }
 }
+
+#[test]
+fn removing_members_in_one_pass_is_refused_whole() {
+    let copy = file_copy_member(b"copy", b"same");
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .allow_duplicate_names(true);
+    builder
+        .add_bytes(b"same".to_vec(), b"payload".to_vec(), None, None)
+        .unwrap();
+    builder.add_archive_redirection(&copy).unwrap();
+    for name in ["other", "same", "last"] {
+        builder
+            .add_bytes(name.into(), b"another".to_vec(), None, None)
+            .unwrap();
+    }
+    let ids = [0, 1, 2, 3, 4];
+    for (removals, refusal) in [
+        (
+            vec![4, 0],
+            rars::Error::InvalidArgument("these removals would retarget a hard link or file copy"),
+        ),
+        (
+            vec![2, 2],
+            rars::Error::InvalidArgument("a member appears more than once among the removals"),
+        ),
+        (vec![2, 5], rars::Error::EntryNotFound),
+    ] {
+        let error = builder.remove_by_ids(&removals).unwrap_err();
+        assert_eq!(error.to_string(), refusal.to_string(), "{removals:?}");
+        assert_eq!(builder.member_ids().collect::<Vec<_>>(), ids);
+    }
+    // The copy goes with the member it copies, and the rest keep their order.
+    builder.remove_by_ids(&[3, 1, 0]).unwrap();
+    assert_eq!(builder.member_ids().collect::<Vec<_>>(), [2, 4]);
+    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let names: Vec<_> = archive.members().map(|member| member.meta.name).collect();
+    assert_eq!(names, [&b"other"[..], b"last"]);
+}
