@@ -2891,7 +2891,7 @@ mod tests {
             parsed
                 .extract_to(
                     crate::ArchiveReadOptions::default()
-                        .with_rar50_buffered_decode_limit(buffered_limit),
+                        .with_max_rar50_buffered_member_bytes(buffered_limit),
                     |_| Ok(Box::new(CollectWriter(Rc::clone(&output)))),
                 )
                 .unwrap();

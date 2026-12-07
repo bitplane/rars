@@ -291,7 +291,7 @@ fn compressed_checksum_failure_follows_the_decoded_prefix() {
     let (archive, inputs) = damaged_archive(false, false);
     let options = ArchiveReadOptions::new()
         .with_threads(1)
-        .with_rar50_buffered_decode_limit(0);
+        .with_max_rar50_buffered_member_bytes(0);
     let mut reader = archive.open_member(1, options).unwrap();
     let mut output = Vec::new();
     checksum_error(reader.read_to_end(&mut output).unwrap_err());
@@ -317,7 +317,7 @@ fn large_member_streams_and_can_be_dropped_mid_read() {
     assert!(!archive.members().next().unwrap().meta.is_stored);
     let options = ArchiveReadOptions::new()
         .with_threads(1)
-        .with_rar50_buffered_decode_limit(0);
+        .with_max_rar50_buffered_member_bytes(0);
     let mut reader = archive.open_member(0, options).unwrap();
     let mut buffer = vec![0; CHUNK + 3];
     let mut offset = 0;
@@ -531,7 +531,7 @@ fn bytes_match_at_one_two_and_many_threads() {
     for threads in [1, 2, 8] {
         let options = ArchiveReadOptions::new()
             .with_threads(threads)
-            .with_rar50_buffered_decode_limit(0);
+            .with_max_rar50_buffered_member_bytes(0);
         let reader = archive.open_member(2, options).unwrap();
         assert_eq!(read_in_chunks(reader, CHUNK + 3).unwrap(), inputs[2]);
         let iter = archive.read_members_iter(&[0, 1, 2], options).unwrap();

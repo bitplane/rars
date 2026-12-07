@@ -425,7 +425,7 @@ fn extract_at_thread_counts(
         args.extend([
             "--threads",
             threads,
-            "--rar50-buffered-decode-limit",
+            "--max-rar50-buffered-member-bytes",
             "4096",
         ]);
         runs.push((threads, extract_tree(archive, &destination, &args)));

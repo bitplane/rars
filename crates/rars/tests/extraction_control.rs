@@ -190,7 +190,7 @@ fn volume_api_member_handler_can_continue_after_a_dictionary_limit() {
     rars::extract_volumes_to_with_options(
         std::slice::from_ref(&archive),
         ArchiveReadOptions::new()
-            .with_rar50_dictionary_size_limit(0)
+            .with_max_rar50_dictionary_bytes(0)
             .with_member_error_handler(&handler),
         |_| {
             opened += 1;
@@ -867,7 +867,7 @@ fn skipping_a_bad_checksum_continues_but_extracting_it_stops() {
             let result = archive.extract_with_control_and_errors(
                 ArchiveReadOptions::new()
                     .with_max_total_output_bytes(limit)
-                    .with_rar50_buffered_decode_limit(0),
+                    .with_max_rar50_buffered_member_bytes(0),
                 |member| {
                     Ok(Decision::Extract(if member.meta.name == b"first" {
                         Box::new(io::sink()) as Box<dyn Write>

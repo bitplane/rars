@@ -236,7 +236,7 @@ _rars() {
             return 0
             ;;
         rars__subcmd__extract)
-            opts="-p -h -V --password --password-file --legacy-name-encoding --rar50-buffered-decode-limit --rar50-decode-workers --rar50-dictionary-size-limit --max-member-output-bytes --max-total-output-bytes --max-reader-workspace-bytes --max-header-count --max-header-bytes --rar50-scratch-dir --rar50-scratch-bytes --rar50-filter-memory-limit --allow-rar3-vm --overwrite --in-place --keep-broken --flatten --ignore-attributes --symlinks --mark-of-the-web --threads --progress --help --version"
+            opts="-p -h -V --password --password-file --legacy-name-encoding --max-rar50-buffered-member-bytes --rar50-decode-workers --max-rar50-dictionary-bytes --max-member-output-bytes --max-total-output-bytes --max-reader-workspace-bytes --max-header-count --max-header-bytes --rar50-scratch-dir --rar50-scratch-bytes --rar50-filter-memory-limit --allow-rar3-vm --overwrite --in-place --keep-broken --flatten --ignore-attributes --symlinks --mark-of-the-web --threads --progress --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -258,7 +258,7 @@ _rars() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
-                --rar50-buffered-decode-limit)
+                --max-rar50-buffered-member-bytes)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -266,7 +266,7 @@ _rars() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
-                --rar50-dictionary-size-limit)
+                --max-rar50-dictionary-bytes)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -330,7 +330,7 @@ _rars() {
             return 0
             ;;
         rars__subcmd__info)
-            opts="-p -v -h -V --legacy-name-encoding --rar50-buffered-decode-limit --rar50-decode-workers --rar50-dictionary-size-limit --max-member-output-bytes --max-total-output-bytes --max-reader-workspace-bytes --max-header-count --max-header-bytes --rar50-scratch-dir --rar50-scratch-bytes --rar50-filter-memory-limit --allow-rar3-vm --password --password-file --verbose --threads --progress --help --version"
+            opts="-p -v -h -V --legacy-name-encoding --max-rar50-buffered-member-bytes --rar50-decode-workers --max-rar50-dictionary-bytes --max-member-output-bytes --max-total-output-bytes --max-reader-workspace-bytes --max-header-count --max-header-bytes --rar50-scratch-dir --rar50-scratch-bytes --rar50-filter-memory-limit --allow-rar3-vm --password --password-file --verbose --threads --progress --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -340,7 +340,7 @@ _rars() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
-                --rar50-buffered-decode-limit)
+                --max-rar50-buffered-member-bytes)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -348,7 +348,7 @@ _rars() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
-                --rar50-dictionary-size-limit)
+                --max-rar50-dictionary-bytes)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -446,7 +446,7 @@ _rars() {
             return 0
             ;;
         rars__subcmd__test)
-            opts="-p -h -V --password --password-file --legacy-name-encoding --rar50-buffered-decode-limit --rar50-decode-workers --rar50-dictionary-size-limit --max-member-output-bytes --max-total-output-bytes --max-reader-workspace-bytes --max-header-count --max-header-bytes --rar50-scratch-dir --rar50-scratch-bytes --rar50-filter-memory-limit --allow-rar3-vm --threads --progress --help --version"
+            opts="-p -h -V --password --password-file --legacy-name-encoding --max-rar50-buffered-member-bytes --rar50-decode-workers --max-rar50-dictionary-bytes --max-member-output-bytes --max-total-output-bytes --max-reader-workspace-bytes --max-header-count --max-header-bytes --rar50-scratch-dir --rar50-scratch-bytes --rar50-filter-memory-limit --allow-rar3-vm --threads --progress --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -468,7 +468,7 @@ _rars() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
-                --rar50-buffered-decode-limit)
+                --max-rar50-buffered-member-bytes)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -476,7 +476,7 @@ _rars() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
-                --rar50-dictionary-size-limit)
+                --max-rar50-dictionary-bytes)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

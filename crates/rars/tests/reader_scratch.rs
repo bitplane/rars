@@ -57,7 +57,7 @@ fn disk_scratch_handles_all_filters_encryption_and_parallel_entry_points() {
                 }
                 let archive = archive(kind, encrypted, version);
                 let mut options = ArchiveReadOptions::new()
-                    .with_rar50_buffered_decode_limit(1024)
+                    .with_max_rar50_buffered_member_bytes(1024)
                     .with_rar50_scratch(&policy);
                 options.password = encrypted.then_some(b"secret");
                 let output = Rc::new(RefCell::new(Vec::new()));
@@ -87,7 +87,7 @@ fn scratch_and_filter_limits_refuse_before_publication_and_clean_up() {
         let error = archive
             .extract_to_with_options(
                 ArchiveReadOptions::new()
-                    .with_rar50_buffered_decode_limit(1024)
+                    .with_max_rar50_buffered_member_bytes(1024)
                     .with_rar50_scratch(&policy),
                 |_| Ok(Box::new(Capture(output.clone()))),
             )
@@ -116,7 +116,7 @@ fn integrity_and_sink_failures_release_scratch() {
         ArchiveVersion::Rar50,
     );
     let options = ArchiveReadOptions::new()
-        .with_rar50_buffered_decode_limit(1024)
+        .with_max_rar50_buffered_member_bytes(1024)
         .with_rar50_scratch(&policy);
     struct Broken;
     impl Write for Broken {
@@ -178,7 +178,7 @@ fn split_filtered_members_use_scratch_and_keep_limit_errors() {
         for disk in [1_000_000, 100] {
             let policy = Rar50Scratch::new(&*dir, disk);
             let mut options = ArchiveReadOptions::new()
-                .with_rar50_buffered_decode_limit(1024)
+                .with_max_rar50_buffered_member_bytes(1024)
                 .with_rar50_scratch(&policy);
             options.password = encrypted.then_some(b"secret");
             let output = Rc::new(RefCell::new(Vec::new()));
@@ -220,7 +220,7 @@ fn publication_cancellation_cleans_up_scratch() {
         .extract_to_with_options(
             ArchiveReadOptions::new()
                 .with_cancellation(&token)
-                .with_rar50_buffered_decode_limit(1024)
+                .with_max_rar50_buffered_member_bytes(1024)
                 .with_rar50_scratch(&policy),
             |_| Ok(Box::new(Cancel(token.clone()))),
         )
@@ -260,7 +260,7 @@ fn filtered_checksums_cannot_validate_raw_output_with_or_without_scratch() {
         let mut options = ArchiveReadOptions::new();
         if scratch {
             options = options
-                .with_rar50_buffered_decode_limit(1024)
+                .with_max_rar50_buffered_member_bytes(1024)
                 .with_rar50_scratch(&policy);
         }
         let output = Rc::new(RefCell::new(Vec::new()));
@@ -290,7 +290,7 @@ fn unfiltered_zero_matches_stream_with_and_without_scratch() {
     )
     .unwrap();
     for scratch in [false, true] {
-        let mut options = ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0);
+        let mut options = ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0);
         if scratch {
             options = options.with_rar50_scratch(&policy);
         }
@@ -329,7 +329,7 @@ fn scratch_decoder_failure_discards_output_and_removes_temporary_files() {
     let error = archive
         .extract_to_with_options(
             ArchiveReadOptions::new()
-                .with_rar50_buffered_decode_limit(0)
+                .with_max_rar50_buffered_member_bytes(0)
                 .with_rar50_scratch(&policy),
             |_| Ok(Box::new(Capture(output.clone()))),
         )

@@ -118,7 +118,7 @@ fn retry_hint(error: &rars::Error) -> String {
             "\nhint: retry with --allow-rar3-vm if you trust this archive".to_string()
         }
         rars::Error::Rar50BufferedDecodeLimitExceeded { required, .. } => format!(
-            "\nhint: retry with --rar50-buffered-decode-limit {required} if you trust this archive and have enough memory"
+            "\nhint: retry with --max-rar50-buffered-member-bytes {required} if you trust this archive and have enough memory"
         ),
         _ => String::new(),
     }
@@ -2405,7 +2405,7 @@ mod tests {
 
         assert_eq!(
             retry_hint(&error),
-            "\nhint: retry with --rar50-buffered-decode-limit 943718400 if you trust this archive and have enough memory"
+            "\nhint: retry with --max-rar50-buffered-member-bytes 943718400 if you trust this archive and have enough memory"
         );
         let offset_context = Error::AtArchiveOffset {
             offset: 123,

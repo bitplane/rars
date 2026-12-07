@@ -4,7 +4,7 @@
 .SH NAME
 rars\-info \- Display archive metadata
 .SH SYNOPSIS
-\fBrars info\fR [\fB\-\-legacy\-name\-encoding\fR] [\fB\-\-threads\fR] [\fB\-\-progress\fR] [\fB\-\-rar50\-buffered\-decode\-limit\fR] [\fB\-\-rar50\-decode\-workers\fR] [\fB\-\-rar50\-dictionary\-size\-limit\fR] [\fB\-\-max\-member\-output\-bytes\fR] [\fB\-\-max\-total\-output\-bytes\fR] [\fB\-\-max\-reader\-workspace\-bytes\fR] [\fB\-\-max\-header\-count\fR] [\fB\-\-max\-header\-bytes\fR] [\fB\-\-rar50\-scratch\-dir\fR] [\fB\-\-rar50\-scratch\-bytes\fR] [\fB\-\-rar50\-filter\-memory\-limit\fR] [\fB\-\-allow\-rar3\-vm\fR] [\fB\-p\fR|\fB\-\-password\fR] [\fB\-\-password\-file\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIARCHIVE\fR> 
+\fBrars info\fR [\fB\-\-legacy\-name\-encoding\fR] [\fB\-\-threads\fR] [\fB\-\-max\-rar50\-buffered\-member\-bytes\fR] [\fB\-\-progress\fR] [\fB\-\-rar50\-decode\-workers\fR] [\fB\-\-max\-rar50\-dictionary\-bytes\fR] [\fB\-\-max\-member\-output\-bytes\fR] [\fB\-\-max\-total\-output\-bytes\fR] [\fB\-\-max\-reader\-workspace\-bytes\fR] [\fB\-\-max\-header\-count\fR] [\fB\-\-max\-header\-bytes\fR] [\fB\-\-rar50\-scratch\-dir\fR] [\fB\-\-rar50\-scratch\-bytes\fR] [\fB\-\-rar50\-filter\-memory\-limit\fR] [\fB\-\-allow\-rar3\-vm\fR] [\fB\-p\fR|\fB\-\-password\fR] [\fB\-\-password\-file\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIARCHIVE\fR> 
 .SH DESCRIPTION
 Display archive metadata
 .SH OPTIONS
@@ -14,6 +14,9 @@ Source encoding for legacy names without Unicode (e.g. cp850 or detect)
 .TP
 \fB\-\-threads\fR \fI<N>\fR
 Worker threads for parallel compression and extraction (default: all available cores)
+.TP
+\fB\-\-max\-rar50\-buffered\-member\-bytes\fR \fI<SIZE>\fR
+Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)
 .TP
 \fB\-\-progress\fR \fI<PROGRESS>\fR [default: auto]
 Progress reporting mode for long\-running operations
@@ -30,13 +33,10 @@ always
 never
 .RE
 .TP
-\fB\-\-rar50\-buffered\-decode\-limit\fR \fI<SIZE>\fR
-Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)
-.TP
 \fB\-\-rar50\-decode\-workers\fR \fI<N>\fR
 Threads decoding RAR5/7 blocks ahead of the output; 0 decodes serially (default: up to 8)
 .TP
-\fB\-\-rar50\-dictionary\-size\-limit\fR \fI<SIZE>\fR
+\fB\-\-max\-rar50\-dictionary\-bytes\fR \fI<SIZE>\fR
 Maximum declared RAR5/7 dictionary size (not total memory)
 .TP
 \fB\-\-max\-member\-output\-bytes\fR \fI<SIZE>\fR

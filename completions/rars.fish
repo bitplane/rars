@@ -40,9 +40,9 @@ complete -c rars -n "__fish_rars_needs_command" -f -a "a" -d 'Create an archive,
 complete -c rars -n "__fish_rars_needs_command" -f -a "delete" -d 'Delete members from an archive'
 complete -c rars -n "__fish_rars_needs_command" -f -a "d" -d 'Delete members from an archive'
 complete -c rars -n "__fish_rars_using_subcommand info" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
-complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-buffered-decode-limit -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
+complete -c rars -n "__fish_rars_using_subcommand info" -l max-rar50-buffered-member-bytes -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-decode-workers -d 'Threads decoding RAR5/7 blocks ahead of the output; 0 decodes serially (default: up to 8)' -r
-complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-dictionary-size-limit -d 'Maximum declared RAR5/7 dictionary size (not total memory)' -r
+complete -c rars -n "__fish_rars_using_subcommand info" -l max-rar50-dictionary-bytes -d 'Maximum declared RAR5/7 dictionary size (not total memory)' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l max-member-output-bytes -d 'Maximum decoded output per logical member or archive comment' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l max-total-output-bytes -d 'Maximum decoded output per extraction/test call, or per archive comment' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l max-reader-workspace-bytes -d 'Maximum aggregate reader workspace per call (not process RAM)' -r
@@ -64,9 +64,9 @@ complete -c rars -n "__fish_rars_using_subcommand info" -s V -l version -d 'Prin
 complete -c rars -n "__fish_rars_using_subcommand test" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand test" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand test" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
-complete -c rars -n "__fish_rars_using_subcommand test" -l rar50-buffered-decode-limit -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
+complete -c rars -n "__fish_rars_using_subcommand test" -l max-rar50-buffered-member-bytes -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
 complete -c rars -n "__fish_rars_using_subcommand test" -l rar50-decode-workers -d 'Threads decoding RAR5/7 blocks ahead of the output; 0 decodes serially (default: up to 8)' -r
-complete -c rars -n "__fish_rars_using_subcommand test" -l rar50-dictionary-size-limit -d 'Maximum declared RAR5/7 dictionary size (not total memory)' -r
+complete -c rars -n "__fish_rars_using_subcommand test" -l max-rar50-dictionary-bytes -d 'Maximum declared RAR5/7 dictionary size (not total memory)' -r
 complete -c rars -n "__fish_rars_using_subcommand test" -l max-member-output-bytes -d 'Maximum decoded output per logical member or archive comment' -r
 complete -c rars -n "__fish_rars_using_subcommand test" -l max-total-output-bytes -d 'Maximum decoded output per extraction/test call, or per archive comment' -r
 complete -c rars -n "__fish_rars_using_subcommand test" -l max-reader-workspace-bytes -d 'Maximum aggregate reader workspace per call (not process RAM)' -r
@@ -85,9 +85,9 @@ complete -c rars -n "__fish_rars_using_subcommand test" -s V -l version -d 'Prin
 complete -c rars -n "__fish_rars_using_subcommand extract" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand extract" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand extract" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
-complete -c rars -n "__fish_rars_using_subcommand extract" -l rar50-buffered-decode-limit -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
+complete -c rars -n "__fish_rars_using_subcommand extract" -l max-rar50-buffered-member-bytes -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
 complete -c rars -n "__fish_rars_using_subcommand extract" -l rar50-decode-workers -d 'Threads decoding RAR5/7 blocks ahead of the output; 0 decodes serially (default: up to 8)' -r
-complete -c rars -n "__fish_rars_using_subcommand extract" -l rar50-dictionary-size-limit -d 'Maximum declared RAR5/7 dictionary size (not total memory)' -r
+complete -c rars -n "__fish_rars_using_subcommand extract" -l max-rar50-dictionary-bytes -d 'Maximum declared RAR5/7 dictionary size (not total memory)' -r
 complete -c rars -n "__fish_rars_using_subcommand extract" -l max-member-output-bytes -d 'Maximum decoded output per logical member or archive comment' -r
 complete -c rars -n "__fish_rars_using_subcommand extract" -l max-total-output-bytes -d 'Maximum decoded output per extraction/test call, or per archive comment' -r
 complete -c rars -n "__fish_rars_using_subcommand extract" -l max-reader-workspace-bytes -d 'Maximum aggregate reader workspace per call (not process RAM)' -r
@@ -119,9 +119,9 @@ complete -c rars -n "__fish_rars_using_subcommand extract" -s V -l version -d 'P
 complete -c rars -n "__fish_rars_using_subcommand x" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand x" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand x" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
-complete -c rars -n "__fish_rars_using_subcommand x" -l rar50-buffered-decode-limit -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
+complete -c rars -n "__fish_rars_using_subcommand x" -l max-rar50-buffered-member-bytes -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
 complete -c rars -n "__fish_rars_using_subcommand x" -l rar50-decode-workers -d 'Threads decoding RAR5/7 blocks ahead of the output; 0 decodes serially (default: up to 8)' -r
-complete -c rars -n "__fish_rars_using_subcommand x" -l rar50-dictionary-size-limit -d 'Maximum declared RAR5/7 dictionary size (not total memory)' -r
+complete -c rars -n "__fish_rars_using_subcommand x" -l max-rar50-dictionary-bytes -d 'Maximum declared RAR5/7 dictionary size (not total memory)' -r
 complete -c rars -n "__fish_rars_using_subcommand x" -l max-member-output-bytes -d 'Maximum decoded output per logical member or archive comment' -r
 complete -c rars -n "__fish_rars_using_subcommand x" -l max-total-output-bytes -d 'Maximum decoded output per extraction/test call, or per archive comment' -r
 complete -c rars -n "__fish_rars_using_subcommand x" -l max-reader-workspace-bytes -d 'Maximum aggregate reader workspace per call (not process RAM)' -r

@@ -78,7 +78,7 @@ fn disk_scratch_preserves_filtered_contents_without_writer_resources() {
         "rar50/filter_arm.rar",
     ] {
         let options = rars::ArchiveReadOptions::default()
-            .with_rar50_buffered_decode_limit(0)
+            .with_max_rar50_buffered_member_bytes(0)
             .with_rar50_scratch(&policy);
         assert_eq!(decode_with_options(name, options), decode(name), "{name}");
         assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);

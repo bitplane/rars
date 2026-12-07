@@ -12,7 +12,7 @@ use std::path::PathBuf;
 /// let scratch = rars::Rar50Scratch::new("/path/to/private/scratch", 4 * 1024 * 1024 * 1024)
 ///     .with_filter_memory_limit(8 * 1024 * 1024);
 /// let options = rars::ArchiveReadOptions::new()
-///     .with_rar50_buffered_decode_limit(1024 * 1024)
+///     .with_max_rar50_buffered_member_bytes(1024 * 1024)
 ///     .with_rar50_scratch(&scratch);
 /// archive.extract_to_with_options(options, |_| Ok(Box::new(std::io::sink())))?;
 /// # Ok(())

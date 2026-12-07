@@ -4680,12 +4680,12 @@ fn rar50_reads_rar5_coded_files_under_rar7_compat_headers() {
     for options in [
         ArchiveReadOptions::default(),
         ArchiveReadOptions::default().with_rar50_decode_workers(0),
-        ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0),
+        ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(0),
         ArchiveReadOptions::default()
-            .with_rar50_buffered_decode_limit(0)
+            .with_max_rar50_buffered_member_bytes(0)
             .with_rar50_decode_workers(0),
         ArchiveReadOptions::default()
-            .with_rar50_buffered_decode_limit(0)
+            .with_max_rar50_buffered_member_bytes(0)
             .with_rar50_scratch(&scratch),
     ] {
         check(sinks::collect(|open| archive.extract_to(options, open)).unwrap());
@@ -4861,7 +4861,7 @@ fn extracts_rar50_compressed_split_streams_and_preserves_failure_kinds() {
             .unwrap()
         })
         .collect();
-    let options = ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0);
+    let options = ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(0);
     let data = Rc::new(RefCell::new(Vec::new()));
     extract_volumes_to(&volumes, options, |meta| {
         assert_eq!(meta.name, b"random_4k.bin");
@@ -6801,7 +6801,7 @@ fn extracts_rar50_match_that_reaches_past_the_start_of_the_window() {
 fn streams_rar50_match_that_reaches_past_the_start_of_the_window() {
     let bytes = std::fs::read(fixture("rar50/zero_fill_out_of_window.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
-    let options = || ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0);
+    let options = || ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(0);
     for entries in [
         sinks::collect(|open| archive.extract_to(options(), open)).unwrap(),
         sinks::collect(|open| extract_volumes_to(std::slice::from_ref(&archive), options(), open))
@@ -6866,7 +6866,7 @@ fn final_match_past_the_declared_size_truncates_and_feeds_the_solid_member() {
 
     let streamed: Vec<_> = sinks::collect(|open| {
         archive.extract_to(
-            ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0),
+            ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(0),
             open,
         )
     })

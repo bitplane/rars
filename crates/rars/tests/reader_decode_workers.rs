@@ -40,7 +40,7 @@ fn solid_archive(members: &[Vec<u8>]) -> Vec<u8> {
 fn extract(archive: &[u8], workers: usize) -> (Vec<u8>, Option<String>) {
     let output = Rc::new(RefCell::new(Vec::new()));
     let options = ArchiveReadOptions::new()
-        .with_rar50_buffered_decode_limit(0)
+        .with_max_rar50_buffered_member_bytes(0)
         .with_rar50_decode_workers(workers);
     let result = ArchiveReader::read_owned(archive.to_vec())
         .and_then(|archive| {

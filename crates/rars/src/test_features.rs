@@ -246,7 +246,7 @@ fn small_explicit_delta_decodes_without_crypto_or_recovery() {
     assert_eq!(archive.read_member_at(0, None).unwrap().unwrap(), data);
     // The streaming route applies the filter too.
     archive
-        .test_with_options(ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0))
+        .test_with_options(ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0))
         .unwrap();
     let plain_bytes = Rar50Writer::new(
         WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
@@ -269,7 +269,7 @@ fn small_explicit_delta_decodes_without_crypto_or_recovery() {
         .unwrap()
         .is_stored());
     plain
-        .test_with_options(ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0))
+        .test_with_options(ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0))
         .unwrap();
     assert_eq!(plain.read_member_at(0, None).unwrap().unwrap(), data);
     // The same bytes without the filter policy pack differently, so the

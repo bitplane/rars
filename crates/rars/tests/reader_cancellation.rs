@@ -99,7 +99,7 @@ fn compressed_encrypted_splits_keep_cancellation_ahead_of_checksum_diagnostics()
                     &volumes,
                     ArchiveReadOptions::with_password(b"secret")
                         .with_cancellation(&token)
-                        .with_rar50_buffered_decode_limit(buffered),
+                        .with_max_rar50_buffered_member_bytes(buffered),
                     |_| {
                         Ok(Box::new(Sink {
                             bytes: bytes.clone(),
@@ -195,8 +195,8 @@ fn extraction_observes_callbacks_without_retaining_parse_policy() {
                         if mode == 2 {
                             token.cancel();
                         }
-                        let mut options =
-                            ArchiveReadOptions::new().with_rar50_buffered_decode_limit(buffered);
+                        let mut options = ArchiveReadOptions::new()
+                            .with_max_rar50_buffered_member_bytes(buffered);
                         if mode != 0 {
                             options = options.with_cancellation(&token);
                         }
@@ -260,7 +260,7 @@ fn extraction_observes_callbacks_without_retaining_parse_policy() {
                                             as Box<dyn Write>)
                                     };
                                     let options = ArchiveReadOptions::new()
-                                        .with_rar50_buffered_decode_limit(buffered);
+                                        .with_max_rar50_buffered_member_bytes(buffered);
                                     let baseline = if parallel {
                                         archive.extract_to_parallel_buffered_with_options(
                                             options, open,
