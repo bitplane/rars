@@ -118,11 +118,53 @@ fn copy_span(
     writer: &mut dyn Write,
 ) -> Result<u64, CopyError> {
     let len = usize::try_from(wanted).map_or(span.len(), |wanted| wanted.min(span.len()));
-    let pieces: Vec<usize> = (0..len.div_ceil(PIECE)).collect();
     let piece_shift = Crc32Shift::new(PIECE as u64);
-    let spares = Mutex::new(Vec::new());
-    let in_flight = Cell::new(0usize);
     let mut written = 0u64;
+    run_pieces(
+        len.div_ceil(PIECE),
+        pieces_held,
+        |index, spares| {
+            let range = index * PIECE..len.min((index + 1) * PIECE);
+            read_piece(span, range, spares)
+        },
+        |piece: Piece, spares| {
+            let bytes = match &piece.bytes {
+                Some(bytes) => &bytes[..piece.range.len()],
+                None => match span {
+                    Span::Bytes(bytes) => &bytes[piece.range.clone()],
+                    Span::Source(..) => unreachable!("a source's pieces are read into buffers"),
+                },
+            };
+            writer.write_all(bytes).map_err(CopyError::Write)?;
+            written += bytes.len() as u64;
+            if let Some(error) = piece.error {
+                return Err(CopyError::Read(error));
+            }
+            if bytes.len() == PIECE {
+                crc.append(&piece_shift, piece.crc);
+            } else {
+                crc.append(&Crc32Shift::new(bytes.len() as u64), piece.crc);
+            }
+            if let Some(buffer) = piece.bytes {
+                spares.give(buffer);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(written)
+}
+
+/// Reads `count` pieces on the pool, at most `pieces_held` at once, and
+/// hands each to `write` in order.
+fn run_pieces<P: Send>(
+    count: usize,
+    pieces_held: usize,
+    read: impl Fn(usize, &Spares) -> P + Sync,
+    mut write: impl FnMut(P, &Spares) -> Result<(), CopyError>,
+) -> Result<(), CopyError> {
+    let pieces: Vec<usize> = (0..count).collect();
+    let spares = Spares::default();
+    let in_flight = Cell::new(0usize);
     for batch in pieces.chunks(BATCH) {
         crate::parallel::map_ordered(
             batch,
@@ -134,42 +176,38 @@ fn copy_span(
             },
             |_| {},
             |_| in_flight.set(in_flight.get() - 1),
-            |index| {
-                let range = index * PIECE..len.min((index + 1) * PIECE);
-                Ok(read_piece(span, range, &spares))
-            },
-            |piece: Piece| {
-                let bytes = match &piece.bytes {
-                    Some(bytes) => &bytes[..piece.range.len()],
-                    None => match span {
-                        Span::Bytes(bytes) => &bytes[piece.range.clone()],
-                        Span::Source(..) => unreachable!("a source's pieces are read into buffers"),
-                    },
-                };
-                writer.write_all(bytes).map_err(CopyError::Write)?;
-                written += bytes.len() as u64;
-                if let Some(error) = piece.error {
-                    return Err(CopyError::Read(error));
-                }
-                if bytes.len() == PIECE {
-                    crc.append(&piece_shift, piece.crc);
-                } else {
-                    crc.append(&Crc32Shift::new(bytes.len() as u64), piece.crc);
-                }
-                if let Some(buffer) = piece.bytes {
-                    spares
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(buffer);
-                }
-                Ok(())
-            },
+            |index| Ok(read(index, &spares)),
+            |piece| write(piece, &spares),
         )?;
     }
-    Ok(written)
+    Ok(())
 }
 
-fn read_piece(span: &Span<'_>, range: Range<usize>, spares: &Mutex<Vec<Vec<u8>>>) -> Piece {
+/// Piece buffers written out and ready for another read.
+#[derive(Default)]
+struct Spares(Mutex<Vec<Vec<u8>>>);
+
+impl Spares {
+    fn take(&self, len: usize) -> Vec<u8> {
+        let mut buffer = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_default();
+        buffer.resize(len, 0);
+        buffer
+    }
+
+    fn give(&self, buffer: Vec<u8>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(buffer);
+    }
+}
+
+fn read_piece(span: &Span<'_>, range: Range<usize>, spares: &Spares) -> Piece {
     let source = match span {
         Span::Bytes(bytes) => {
             return Piece {
@@ -182,12 +220,7 @@ fn read_piece(span: &Span<'_>, range: Range<usize>, spares: &Mutex<Vec<Vec<u8>>>
         Span::Source(source, whole) => (source, whole.start + range.start),
     };
     let (source, start) = source;
-    let mut buffer = spares
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .pop()
-        .unwrap_or_default();
-    buffer.resize(PIECE, 0);
+    let mut buffer = spares.take(PIECE);
     let wanted = range.len();
     let (filled, error) = match source.owned_range_reader(start..start + wanted) {
         Ok(mut reader) => fill(&mut reader, &mut buffer[..wanted]),
@@ -261,6 +294,296 @@ fn inline<R: Read, C: FnMut(&[u8])>(
             check(chunk);
             writer.write_all(chunk).map_err(CopyError::Write)?;
         }
+    }
+}
+
+/// A CBC cipher that can start at any block, given the ciphertext block before it.
+#[cfg(feature = "encryption")]
+pub(crate) trait CbcDecrypt: Sync {
+    fn decrypt_from(&self, iv: [u8; BLOCK], blocks: &mut [u8]);
+}
+
+#[cfg(feature = "encryption")]
+const BLOCK: usize = 16;
+
+/// As [`copy_crc32`] for a member encrypted with a CBC block cipher, keeping
+/// the first `limit` plaintext bytes and dropping the cipher padding after
+/// them. Each piece is read, decrypted and checksummed on the pool, chained
+/// from the ciphertext block in front of it. Ciphertext that ends short of a
+/// block fails with `cut_block`, or without one is dropped, as salvage stops
+/// a member wherever its volumes give out.
+#[cfg(feature = "encryption")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_cbc_crc32(
+    chain: &mut LazyChain<'_>,
+    cipher: &dyn CbcDecrypt,
+    iv: [u8; BLOCK],
+    limit: u64,
+    crc: &mut Crc32,
+    writer: &mut dyn Write,
+    allowance: &Allowance,
+    cut_block: Option<impl FnOnce() -> std::io::Error>,
+) -> Result<u64, CopyError> {
+    let pieces_held = crate::parallel::default_window().saturating_mul(PIECES_PER_THREAD);
+    let charge = output_pipeline::admit_with(limit, |_| {
+        let mut charge = allowance.charge();
+        Allowance::resize(
+            &mut charge,
+            pieces_held.saturating_mul(PIECE + BLOCK) as u64,
+        )
+        .ok()?;
+        Some(charge)
+    });
+    let mut out = CbcOutput {
+        cipher,
+        iv,
+        carry: [0; BLOCK],
+        carried: 0,
+        written: 0,
+        limit,
+        crc,
+        writer,
+    };
+    let mut buffer = vec![0u8; if charge.is_some() { PIECE } else { 64 * 1024 }];
+    while let Some(mut fragment) = chain.take_fragment().map_err(CopyError::Read)? {
+        if charge.is_some() {
+            if let Some(span) = fragment.span() {
+                out.feed_span(&span, pieces_held, &mut buffer)?;
+                continue;
+            }
+        }
+        out.feed_reader(&mut fragment, &mut buffer)?;
+    }
+    match cut_block {
+        Some(cut_block) if out.carried != 0 => Err(CopyError::Read(cut_block())),
+        _ => Ok(out.written),
+    }
+}
+
+/// The chain and any ciphertext short of a whole block, carried across fragments.
+#[cfg(feature = "encryption")]
+struct CbcOutput<'a> {
+    cipher: &'a dyn CbcDecrypt,
+    iv: [u8; BLOCK],
+    carry: [u8; BLOCK],
+    carried: usize,
+    written: u64,
+    limit: u64,
+    crc: &'a mut Crc32,
+    writer: &'a mut dyn Write,
+}
+
+#[cfg(feature = "encryption")]
+impl CbcOutput<'_> {
+    fn feed_reader(&mut self, reader: &mut impl Read, buffer: &mut [u8]) -> Result<(), CopyError> {
+        loop {
+            let count = match reader.read(buffer) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                count => count.map_err(CopyError::Read)?,
+            };
+            if count == 0 {
+                return Ok(());
+            }
+            self.feed(&mut buffer[..count])?;
+        }
+    }
+
+    fn feed(&mut self, mut data: &mut [u8]) -> Result<(), CopyError> {
+        if self.carried > 0 {
+            let take = (BLOCK - self.carried).min(data.len());
+            self.carry[self.carried..self.carried + take].copy_from_slice(&data[..take]);
+            self.carried += take;
+            data = &mut data[take..];
+            if self.carried < BLOCK {
+                return Ok(());
+            }
+            let mut block = self.carry;
+            self.carried = 0;
+            self.decrypt_and_emit(&mut block)?;
+        }
+        let whole = data.len() / BLOCK * BLOCK;
+        let (blocks, rest) = data.split_at_mut(whole);
+        if !blocks.is_empty() {
+            self.decrypt_and_emit(blocks)?;
+        }
+        self.carry[..rest.len()].copy_from_slice(rest);
+        self.carried = rest.len();
+        Ok(())
+    }
+
+    fn decrypt_and_emit(&mut self, blocks: &mut [u8]) -> Result<(), CopyError> {
+        let next = last_block(blocks);
+        self.cipher.decrypt_from(self.iv, blocks);
+        self.iv = next;
+        let keep = kept_len(self.written, blocks.len(), self.limit);
+        self.crc.update(&blocks[..keep]);
+        self.emit(&blocks[..keep])
+    }
+
+    fn emit(&mut self, plain: &[u8]) -> Result<(), CopyError> {
+        self.writer.write_all(plain).map_err(CopyError::Write)?;
+        self.written += plain.len() as u64;
+        Ok(())
+    }
+
+    /// Feeds the head that completes a carried block and the tail past the
+    /// last whole block on this thread, and the whole blocks between on the pool.
+    fn feed_span(
+        &mut self,
+        span: &Span<'_>,
+        pieces_held: usize,
+        buffer: &mut [u8],
+    ) -> Result<(), CopyError> {
+        let len = span.len();
+        let head = if self.carried > 0 {
+            (BLOCK - self.carried).min(len)
+        } else {
+            0
+        };
+        if head > 0 {
+            read_exact_range(span, 0..head, &mut buffer[..head])?;
+            self.feed(&mut buffer[..head])?;
+        }
+        let body = head..head + (len - head) / BLOCK * BLOCK;
+        if !body.is_empty() {
+            self.feed_pieces(span, body.clone(), pieces_held)?;
+        }
+        let tail = body.end..len;
+        if !tail.is_empty() {
+            let tail_len = tail.len();
+            read_exact_range(span, tail, &mut buffer[..tail_len])?;
+            self.feed(&mut buffer[..tail_len])?;
+        }
+        Ok(())
+    }
+
+    fn feed_pieces(
+        &mut self,
+        span: &Span<'_>,
+        body: Range<usize>,
+        pieces_held: usize,
+    ) -> Result<(), CopyError> {
+        debug_assert_eq!(self.carried, 0);
+        let start = CbcStart {
+            cipher: self.cipher,
+            iv: self.iv,
+            body: body.clone(),
+            written: self.written,
+            limit: self.limit,
+        };
+        let piece_shift = Crc32Shift::new(PIECE as u64);
+        run_pieces(
+            body.len().div_ceil(PIECE),
+            pieces_held,
+            |index, spares| start.decrypt_piece(span, index, spares),
+            |piece: CbcPiece, spares| {
+                let plain = &piece.buffer[BLOCK..BLOCK + piece.kept];
+                self.emit(plain)?;
+                if piece.kept == PIECE {
+                    self.crc.append(&piece_shift, piece.crc);
+                } else {
+                    self.crc
+                        .append(&Crc32Shift::new(piece.kept as u64), piece.crc);
+                }
+                self.iv = piece.last;
+                if let Some(error) = piece.error {
+                    return Err(CopyError::Read(error));
+                }
+                spares.give(piece.buffer);
+                Ok(())
+            },
+        )
+    }
+}
+
+/// What every piece of one span's whole blocks needs to decrypt on its own.
+#[cfg(feature = "encryption")]
+struct CbcStart<'a> {
+    cipher: &'a dyn CbcDecrypt,
+    iv: [u8; BLOCK],
+    body: Range<usize>,
+    written: u64,
+    limit: u64,
+}
+
+#[cfg(feature = "encryption")]
+struct CbcPiece {
+    /// The block before the piece's ciphertext, then its plaintext.
+    buffer: Vec<u8>,
+    kept: usize,
+    crc: u32,
+    last: [u8; BLOCK],
+    error: Option<std::io::Error>,
+}
+
+#[cfg(feature = "encryption")]
+impl CbcStart<'_> {
+    fn decrypt_piece(&self, span: &Span<'_>, index: usize, spares: &Spares) -> CbcPiece {
+        let offset = index * PIECE;
+        let range = self.body.start + offset..self.body.end.min(self.body.start + offset + PIECE);
+        let len = range.len();
+        let mut buffer = spares.take(BLOCK + PIECE);
+        let prefix = if index == 0 { 0 } else { BLOCK };
+        if index == 0 {
+            buffer[..BLOCK].copy_from_slice(&self.iv);
+        }
+        let (filled, error) = read_range(
+            span,
+            range.start - prefix..range.end,
+            &mut buffer[BLOCK - prefix..BLOCK + len],
+        );
+        // A failed read still yields the whole blocks before it, as a serial read would.
+        let len = (filled.saturating_sub(prefix)) / BLOCK * BLOCK;
+        let (iv, blocks) = buffer[..BLOCK + len].split_at_mut(BLOCK);
+        let iv: [u8; BLOCK] = (&*iv).try_into().expect("one block");
+        let last = if len == 0 { iv } else { last_block(blocks) };
+        self.cipher.decrypt_from(iv, blocks);
+        let kept = kept_len(self.written + offset as u64, len, self.limit);
+        let crc = crate::crc32::crc32(&blocks[..kept]);
+        CbcPiece {
+            buffer,
+            kept,
+            crc,
+            last,
+            error,
+        }
+    }
+}
+
+#[cfg(feature = "encryption")]
+fn last_block(blocks: &[u8]) -> [u8; BLOCK] {
+    blocks[blocks.len() - BLOCK..]
+        .try_into()
+        .expect("whole blocks")
+}
+
+/// Bytes of `range` read into `out` before any failure, and the failure.
+#[cfg(feature = "encryption")]
+fn read_range(
+    span: &Span<'_>,
+    range: Range<usize>,
+    out: &mut [u8],
+) -> (usize, Option<std::io::Error>) {
+    match span {
+        Span::Bytes(bytes) => {
+            out.copy_from_slice(&bytes[range]);
+            (out.len(), None)
+        }
+        Span::Source(source, whole) => {
+            let start = whole.start + range.start;
+            match source.owned_range_reader(start..start + range.len()) {
+                Ok(mut reader) => fill(&mut reader, out),
+                Err(error) => (0, Some(std::io::Error::other(error))),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "encryption")]
+fn read_exact_range(span: &Span<'_>, range: Range<usize>, out: &mut [u8]) -> Result<(), CopyError> {
+    match read_range(span, range, out) {
+        (_, Some(error)) => Err(CopyError::Read(error)),
+        _ => Ok(()),
     }
 }
 
@@ -680,5 +1003,159 @@ mod piece_tests {
         )
         .unwrap_err();
         assert!(matches!(error, CopyError::Write(error) if error.to_string() == "disk full"));
+    }
+
+    #[cfg(feature = "encryption")]
+    fn run_cbc(
+        scratch: &crate::scratch::Scratch,
+        parts: &[(Kind, Vec<u8>, usize)],
+        limit: u64,
+        threads: Option<usize>,
+        salvage: bool,
+    ) -> (Vec<u8>, Result<u64, String>, u32) {
+        let _cap = crate::parallel::ThreadCap::set(threads);
+        let mut walk = Fragments(fragments(scratch, parts));
+        let first = walk.0.pop_front().unwrap();
+        let mut chain = LazyChain::new(&mut walk, first);
+        let cipher = crate::crypto::rar50::Rar50Cipher::new([7; 32], [9; 16]);
+        let mut crc = Crc32::new();
+        let mut out = Vec::new();
+        let written = copy_cbc_crc32(
+            &mut chain,
+            &cipher,
+            cipher.iv(),
+            limit,
+            &mut crc,
+            &mut out,
+            &Allowance::default(),
+            (!salvage).then_some(|| std::io::Error::other("cut block")),
+        )
+        .map_err(|error| match error {
+            CopyError::Read(error) => format!("read: {error}"),
+            CopyError::Write(error) => format!("write: {error}"),
+        });
+        (out, written, crc.finish())
+    }
+
+    #[cfg(feature = "encryption")]
+    fn encrypted(plain: &[u8]) -> Vec<u8> {
+        let mut data = plain.to_vec();
+        crate::crypto::rar50::Rar50Cipher::new([7; 32], [9; 16])
+            .encrypt_in_place(&mut data)
+            .unwrap();
+        data
+    }
+
+    /// Cuts `data` into parts of the given lengths, the last taking the rest.
+    #[cfg(feature = "encryption")]
+    fn cut(data: &[u8], kinds: Vec<Kind>, lens: &[usize]) -> Vec<(Kind, Vec<u8>, usize)> {
+        let mut start = 0;
+        kinds
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                let end = lens.get(index).map_or(data.len(), |len| start + len);
+                let part = data[start..end].to_vec();
+                start = end;
+                (kind, part, 0)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn cbc_pieces_decrypt_in_order_across_unaligned_fragments_at_any_thread_count() {
+        let scratch = crate::scratch::case("cbc-copy-in-order");
+        let plain = pattern((9 << 20) + 4096, 1);
+        let cipher = encrypted(&plain);
+        let parts = cut(
+            &cipher,
+            vec![
+                Kind::File,
+                Kind::File,
+                Kind::Memory,
+                Kind::File,
+                Kind::Reader,
+                Kind::File,
+            ],
+            &[(3 << 20) + 5, 7, (2 << 20) + 9, 0, (1 << 20) + 3],
+        );
+        let limit = plain.len() - 11;
+        for threads in [Some(1), Some(2), None] {
+            let (out, written, crc) = run_cbc(&scratch, &parts, limit as u64, threads, false);
+            assert_eq!(written, Ok(limit as u64), "threads {threads:?}");
+            assert!(out == plain[..limit], "threads {threads:?}");
+            assert_eq!(crc, crc32(&plain[..limit]), "threads {threads:?}");
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn cbc_copy_refuses_a_partial_last_block() {
+        let scratch = crate::scratch::case("cbc-copy-cut");
+        let cipher = encrypted(&pattern(3 << 20, 2));
+        let parts = cut(
+            &cipher[..cipher.len() - 5],
+            vec![Kind::File, Kind::File],
+            &[(2 << 20) + 1],
+        );
+        for threads in [Some(1), Some(2), None] {
+            let (_, written, _) = run_cbc(&scratch, &parts, u64::MAX, threads, false);
+            assert_eq!(
+                written,
+                Err("read: cut block".into()),
+                "threads {threads:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn cbc_salvage_drops_a_partial_last_block_at_any_thread_count() {
+        let scratch = crate::scratch::case("cbc-copy-salvage-cut");
+        let plain = pattern(3 << 20, 4);
+        let cipher = encrypted(&plain);
+        let parts = cut(
+            &cipher[..cipher.len() - 5],
+            vec![Kind::File, Kind::File],
+            &[(2 << 20) + 1],
+        );
+        let whole = plain.len() - 16;
+        for threads in [Some(1), Some(2), None] {
+            let (out, written, crc) = run_cbc(&scratch, &parts, u64::MAX, threads, true);
+            assert_eq!(written, Ok(whole as u64), "threads {threads:?}");
+            assert!(out == plain[..whole], "threads {threads:?}");
+            assert_eq!(crc, crc32(&plain[..whole]), "threads {threads:?}");
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn cbc_short_fragment_writes_its_whole_blocks_then_fails_alike_at_any_thread_count() {
+        let scratch = crate::scratch::case("cbc-copy-short");
+        let plain = pattern(7 << 20, 3);
+        let cipher = encrypted(&plain);
+        let mut parts = cut(
+            &cipher,
+            vec![Kind::File, Kind::File, Kind::File],
+            &[3 << 20, (3 << 20) + 99],
+        );
+        parts[1].2 = 1 << 20;
+        let held = (6 << 20) + 96;
+        let mut results = Vec::new();
+        for threads in [Some(1), Some(2), None] {
+            let (out, written, _) = run_cbc(&scratch, &parts, u64::MAX, threads, false);
+            assert!(
+                out == plain[..held],
+                "threads {threads:?}: {} bytes",
+                out.len()
+            );
+            assert!(
+                matches!(&written, Err(error) if error.starts_with("read: archive volume ended")),
+                "threads {threads:?}: {written:?}"
+            );
+            results.push(written);
+        }
+        assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
     }
 }

@@ -247,17 +247,35 @@ fn write_stored(
         expected_len
     };
     let mut crc = Crc32::new();
-    let copied = {
-        let salvage = walk.options.salvage;
-        let reader = packed_reader(
+    let salvage = walk.options.salvage;
+    let copied = match password {
+        #[cfg(feature = "encryption")]
+        Some(password) if padded && first.unp_ver >= 29 => {
+            let cipher = key_cache.rar30(password, first.salt)?;
+            crate::stored_copy::copy_cbc_crc32(
+                &mut LazyChain::new(&mut *walk, first_reader),
+                &cipher,
+                cipher.iv(),
+                expected_len as u64,
+                &mut crc,
+                writer,
+                allowance,
+                (!salvage).then_some(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "RAR encrypted payload is not block aligned",
+                    )
+                }),
+            )
+        }
+        _ => match packed_reader(
             LazyChain::new(&mut *walk, first_reader),
             first,
             password,
             key_cache,
             allowance,
             salvage,
-        )?;
-        match reader {
+        )? {
             PackedReader::Plain(mut chain) => crate::stored_copy::copy_crc32(
                 &mut chain,
                 expected_len as u64,
@@ -274,7 +292,7 @@ fn write_stored(
                 writer,
                 allowance,
             ),
-        }
+        },
     };
     let last = walk.finish()?.clone();
     if walk.state.0 != expected_packed_len {

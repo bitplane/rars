@@ -47,6 +47,17 @@ impl Rar30Cipher {
     pub(crate) fn decrypt_block(&mut self, block: &mut [u8; 16]) {
         crate::crypto::cbc_decrypt(&self.cipher, &mut self.iv, std::slice::from_mut(block));
     }
+
+    /// The IV the next decryption chains from.
+    pub(crate) fn iv(&self) -> [u8; 16] {
+        self.iv
+    }
+}
+
+impl crate::stored_copy::CbcDecrypt for Rar30Cipher {
+    fn decrypt_from(&self, mut iv: [u8; 16], blocks: &mut [u8]) {
+        crate::crypto::cbc_decrypt(&self.cipher, &mut iv, blocks.as_chunks_mut().0);
+    }
 }
 
 fn derive_key_iv(password: &[u8], salt: Option<[u8; 8]>) -> Result<([u8; 16], [u8; 16])> {

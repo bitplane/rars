@@ -188,6 +188,17 @@ impl Rar50Cipher {
     pub(crate) fn decrypt_block(&mut self, block: &mut [u8; 16]) {
         crate::crypto::cbc_decrypt(&self.cipher, &mut self.iv, std::slice::from_mut(block));
     }
+
+    /// The IV the next decryption chains from.
+    pub(crate) fn iv(&self) -> [u8; 16] {
+        self.iv
+    }
+}
+
+impl crate::stored_copy::CbcDecrypt for Rar50Cipher {
+    fn decrypt_from(&self, mut iv: [u8; 16], blocks: &mut [u8]) {
+        crate::crypto::cbc_decrypt(&self.cipher, &mut iv, blocks.as_chunks_mut().0);
+    }
 }
 
 const SHA256_IV: [u32; 8] = [
