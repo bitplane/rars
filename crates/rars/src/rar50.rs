@@ -625,10 +625,18 @@ impl Archive {
         }
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse(input: &[u8]) -> Result<Self> {
         Self::parse_with_options(input, crate::ArchiveReadOptions::default())
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_owned(input: Vec<u8>) -> Result<Self> {
         Self::parse_owned_with_options(input, crate::ArchiveReadOptions::default())
     }
@@ -658,6 +666,10 @@ impl Archive {
         Self::parse_shared(Arc::from(input.into_boxed_slice()), options, key_cache)
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_with_password(input: &[u8], password: Option<&[u8]>) -> Result<Self> {
         Self::parse_with_options(
             input,
@@ -665,6 +677,10 @@ impl Archive {
         )
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_owned_with_password(input: Vec<u8>, password: Option<&[u8]>) -> Result<Self> {
         Self::parse_owned_with_options(
             input,
@@ -672,10 +688,18 @@ impl Archive {
         )
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_path(path: impl AsRef<Path>) -> Result<Self> {
         Self::parse_path_with_options(path, crate::ArchiveReadOptions::default())
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_path_with_password(
         path: impl AsRef<Path>,
         password: Option<&[u8]>,
@@ -715,18 +739,27 @@ impl Archive {
         )
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_path_with_signature_and_password(
         path: impl AsRef<Path>,
         signature: ArchiveSignature,
         password: Option<&[u8]>,
     ) -> Result<Self> {
-        Self::parse_path_with_signature(
+        Self::parse_path_with_signature_cached(
             path,
             signature,
             crate::ArchiveReadOptions::with_optional_password(password),
+            Arc::default(),
         )
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_path_with_signature(
         path: impl AsRef<Path>,
         signature: ArchiveSignature,

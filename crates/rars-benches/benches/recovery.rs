@@ -59,7 +59,7 @@ fn bench_recovery_record(c: &mut Criterion) {
     builder
         .write_to(&mut archive, &resources, None)
         .expect("benchmark archive writing should succeed");
-    let header = Archive::parse(&archive)
+    let header = Archive::parse_with_options(&archive, rars::ArchiveReadOptions::default())
         .expect("benchmark archive should parse")
         .files()
         .next()

@@ -1898,7 +1898,9 @@ mod tests {
         append_rar50_test_header(&mut bytes, b"\x03\0\0\0\0\0\0\x05OTHER");
         append_rar50_test_header(&mut bytes, b"\x03\0\0\0\0\0\0\x03CMT");
         append_rar50_test_header(&mut bytes, &[5, 0, 0]);
-        let archive = rars::rar50::Archive::parse(&bytes).unwrap();
+        let archive =
+            rars::rar50::Archive::parse_with_options(&bytes, rars::ArchiveReadOptions::default())
+                .unwrap();
         assert_eq!(archive.services().count(), 2);
         assert_eq!(archive.archive_comment().unwrap(), Some(Vec::new()));
         super::info_rar50_verbose("services.rar", &archive, super::ArchiveReadOptions::new())
@@ -1917,8 +1919,11 @@ mod tests {
         let fixtures =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures");
         let root = crate::scratch::case("collection-extract-redirections");
-        let archive =
-            rars::rar50::Archive::parse_path(fixtures.join("rar50/wild/symlink.rar")).unwrap();
+        let archive = rars::rar50::Archive::parse_path_with_options(
+            fixtures.join("rar50/wild/symlink.rar"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
         let mut engine = super::ExtractEngine::new(
             &root,
             super::OverwritePolicy::Never,
@@ -1946,8 +1951,11 @@ mod tests {
 
         let root = crate::scratch::case("collection-redirection-refusal");
         std::fs::write(root.join("symlink.txt"), b"existing destination").unwrap();
-        let archive =
-            rars::rar50::Archive::parse_path(fixtures.join("rar50/wild/symlink.rar")).unwrap();
+        let archive = rars::rar50::Archive::parse_path_with_options(
+            fixtures.join("rar50/wild/symlink.rar"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
         let mut engine = super::ExtractEngine::new(
             &root,
             super::OverwritePolicy::Never,
@@ -1968,8 +1976,9 @@ mod tests {
         );
 
         let root = crate::scratch::case("collection-extract-unicode");
-        let archive = rars::rar15_40::Archive::parse_path(
+        let archive = rars::rar15_40::Archive::parse_path_with_options(
             fixtures.join("rar15_40/encrypted/rar4_unicode_name_encrypted.rar"),
+            rars::ArchiveReadOptions::default(),
         )
         .unwrap();
         let mut engine = super::ExtractEngine::new(
@@ -2049,7 +2058,11 @@ mod tests {
             let mut bytes = b"Rar!\x1a\x07\x01\x00".to_vec();
             append_rar50_test_header(&mut bytes, &main);
             append_rar50_test_header(&mut bytes, &[5, 0, 0]); // end header with no flags
-            let archive = rars::rar50::Archive::parse(&bytes).unwrap();
+            let archive = rars::rar50::Archive::parse_with_options(
+                &bytes,
+                rars::ArchiveReadOptions::default(),
+            )
+            .unwrap();
             let metadata = archive.main.archive_metadata().unwrap();
             assert_eq!(
                 metadata.name.as_deref(),
@@ -2070,7 +2083,11 @@ mod tests {
     #[test]
     fn verbose_info_reports_lazy_comment_and_compression_errors() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures");
-        let mut legacy = rars::rar13::Archive::parse_path(root.join("rar13/FCOMM.RAR")).unwrap();
+        let mut legacy = rars::rar13::Archive::parse_path_with_options(
+            root.join("rar13/FCOMM.RAR"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
         let entry = legacy
             .entries
             .iter_mut()
@@ -2084,9 +2101,11 @@ mod tests {
         assert!(error.contains("failed to decode file comment"));
         assert!(error.contains("broken13.rar"));
 
-        let mut authenticity =
-            rars::rar13::Archive::parse_path(root.join("rar13/rar140_av/rar140_av_patched.rar"))
-                .unwrap();
+        let mut authenticity = rars::rar13::Archive::parse_path_with_options(
+            root.join("rar13/rar140_av/rar140_av_patched.rar"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
         authenticity.main.extra.clear();
         let error = super::info_rar13_verbose(
             "broken-av.rar",
@@ -2098,9 +2117,11 @@ mod tests {
         assert!(error.contains("failed to parse authenticity verification"));
         assert!(error.contains("broken-av.rar"));
 
-        let mut legacy15 =
-            rars::rar15_40::Archive::parse_path(root.join("rar15_40/rars_generated/comments.rar"))
-                .unwrap();
+        let mut legacy15 = rars::rar15_40::Archive::parse_path_with_options(
+            root.join("rar15_40/rars_generated/comments.rar"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
         let file = legacy15
             .blocks
             .iter_mut()
@@ -2120,8 +2141,11 @@ mod tests {
         assert!(error.contains("failed to decode file comment"));
         assert!(error.contains("broken15.rar"));
 
-        let mut modern =
-            rars::rar50::Archive::parse_path(root.join("rar50/with_all_services.rar")).unwrap();
+        let mut modern = rars::rar50::Archive::parse_path_with_options(
+            root.join("rar50/with_all_services.rar"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
         let file = modern
             .blocks
             .iter_mut()

@@ -11,7 +11,7 @@ const MAX_RECOVERY_VOLUMES: usize = 8;
 
 fuzz_target!(|data: &[u8]| {
     let raw = &data[..data.len().min(MAX_ARCHIVE_SIZE)];
-    if let Ok(archive) = Archive::parse(raw) {
+    if let Ok(archive) = Archive::parse_with_options(raw, rars::ArchiveReadOptions::default()) {
         let _ = archive.protect_records().count();
         let _ = archive
             .new_subs()

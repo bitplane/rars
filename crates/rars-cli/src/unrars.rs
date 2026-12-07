@@ -3416,7 +3416,7 @@ fn rar13_unpacked_comment(stored: &[u8]) -> Option<Vec<u8>> {
     bytes.push(RAR13_COMMENT | RAR13_PACKED_COMMENT);
     bytes.extend_from_slice(&length.to_le_bytes());
     bytes.extend_from_slice(&stored);
-    rars::rar13::Archive::parse(&bytes)
+    rars::rar13::Archive::parse_with_options(&bytes, rars::ArchiveReadOptions::default())
         .ok()?
         .archive_comment()
         .ok()?
