@@ -59,27 +59,106 @@ pub fn rar30_key_derivations() -> usize {
     rar30::DERIVATIONS.with(std::cell::Cell::get)
 }
 
-/// Blocks handed to the cipher per call, enough to fill every `aes` backend's parallel width.
+/// The most blocks decrypted between two saves of the chain, which stays on the stack.
 #[cfg(feature = "encryption")]
-const CBC_BATCH_BLOCKS: usize = 64;
+const CBC_MAX_GROUP: usize = 64;
 
-/// CBC-decrypts whole blocks, many per cipher call so its backend can pipeline them.
+/// CBC-decrypts whole blocks.
 #[cfg(feature = "encryption")]
 pub(crate) fn cbc_decrypt<C>(cipher: &C, iv: &mut [u8; 16], blocks: &mut [[u8; 16]])
 where
     C: aes::cipher::BlockCipherDecrypt<BlockSize = aes::cipher::consts::U16>,
 {
-    let mut chain = [[0u8; 16]; CBC_BATCH_BLOCKS];
-    for chunk in blocks.chunks_mut(CBC_BATCH_BLOCKS) {
+    // x86 is faster XORing each parallel group while it is hot. On aarch64 that
+    // leaves AES-256 short of registers for its round keys, so it XORs afterwards.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    cbc_decrypt_in_backend(cipher, iv, blocks);
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    cbc_decrypt_batched(cipher, iv, blocks);
+}
+
+#[cfg(all(
+    feature = "encryption",
+    any(test, target_arch = "x86", target_arch = "x86_64")
+))]
+fn cbc_decrypt_in_backend<C>(cipher: &C, iv: &mut [u8; 16], blocks: &mut [[u8; 16]])
+where
+    C: aes::cipher::BlockCipherDecrypt<BlockSize = aes::cipher::consts::U16>,
+{
+    use aes::cipher::{
+        consts::U16, typenum::Unsigned, Array, BlockCipherDecBackend, BlockCipherDecClosure,
+        BlockSizeUser, ParBlocks,
+    };
+
+    struct CbcDecryption<'a> {
+        iv: &'a mut [u8; 16],
+        blocks: &'a mut [[u8; 16]],
+    }
+
+    impl BlockSizeUser for CbcDecryption<'_> {
+        type BlockSize = U16;
+    }
+
+    impl BlockCipherDecClosure for CbcDecryption<'_> {
+        #[inline(always)]
+        fn call<B: BlockCipherDecBackend<BlockSize = U16>>(self, backend: &B) {
+            let par = B::ParBlocksSize::USIZE;
+            let group = par.min(CBC_MAX_GROUP);
+            let mut chain = [[0u8; 16]; CBC_MAX_GROUP];
+            for chunk in self.blocks.chunks_mut(group) {
+                let (last, earlier) = chunk.split_last().expect("chunks are never empty");
+                chain[0] = *self.iv;
+                chain[1..chunk.len()].copy_from_slice(earlier);
+                *self.iv = *last;
+                let arrays = Array::cast_slice_from_core_mut(chunk);
+                if arrays.len() == par {
+                    let par_blocks: &mut ParBlocks<B> =
+                        arrays.try_into().expect("a group of the backend's width");
+                    backend.decrypt_par_blocks_inplace(par_blocks);
+                } else {
+                    backend.decrypt_tail_blocks_inplace(arrays);
+                }
+                // Written out: called from inside the backend closure, `xor_chain` costs x86 a third more CPU.
+                for (block, mask) in chunk.iter_mut().zip(&chain) {
+                    for (byte, mask_byte) in block.iter_mut().zip(mask) {
+                        *byte ^= mask_byte;
+                    }
+                }
+            }
+        }
+    }
+
+    cipher.decrypt_with_backend(CbcDecryption { iv, blocks });
+}
+
+#[cfg(all(
+    feature = "encryption",
+    any(test, not(any(target_arch = "x86", target_arch = "x86_64")))
+))]
+fn cbc_decrypt_batched<C>(cipher: &C, iv: &mut [u8; 16], blocks: &mut [[u8; 16]])
+where
+    C: aes::cipher::BlockCipherDecrypt<BlockSize = aes::cipher::consts::U16>,
+{
+    let mut chain = [[0u8; 16]; CBC_MAX_GROUP];
+    for chunk in blocks.chunks_mut(CBC_MAX_GROUP) {
         let (last, earlier) = chunk.split_last().expect("chunks are never empty");
         chain[0] = *iv;
         chain[1..chunk.len()].copy_from_slice(earlier);
         *iv = *last;
         cipher.decrypt_blocks(aes::cipher::Array::cast_slice_from_core_mut(chunk));
-        for (block, mask) in chunk.iter_mut().zip(&chain) {
-            for (byte, mask_byte) in block.iter_mut().zip(mask) {
-                *byte ^= mask_byte;
-            }
+        xor_chain(chunk, &chain);
+    }
+}
+
+#[cfg(all(
+    feature = "encryption",
+    any(test, not(any(target_arch = "x86", target_arch = "x86_64")))
+))]
+#[inline(always)]
+fn xor_chain(blocks: &mut [[u8; 16]], chain: &[[u8; 16]]) {
+    for (block, mask) in blocks.iter_mut().zip(chain) {
+        for (byte, mask_byte) in block.iter_mut().zip(mask) {
+            *byte ^= mask_byte;
         }
     }
 }
@@ -206,6 +285,34 @@ mod tests {
 
         assert_encrypts_in_two_calls(&aes128, iv, &plain, &expected128);
         assert_encrypts_in_two_calls(&aes256, iv, &plain, &expected256);
+    }
+
+    #[test]
+    #[cfg(feature = "encryption")]
+    fn both_cbc_decrypt_paths_invert_cbc_encrypt_however_the_blocks_are_split() {
+        use aes::cipher::KeyInit;
+
+        let aes256 = aes::Aes256::new(&[7u8; 32].into());
+        let iv = [9u8; 16];
+        let plain: Vec<[u8; 16]> = (0..150u8).map(|at| [at.wrapping_mul(37); 16]).collect();
+        let mut cipher_blocks = plain.clone();
+        super::cbc_encrypt(&aes256, &mut iv.clone(), &mut cipher_blocks);
+        type Decrypt = fn(&aes::Aes256, &mut [u8; 16], &mut [[u8; 16]]);
+        let paths: [(&str, Decrypt); 2] = [
+            ("in backend", super::cbc_decrypt_in_backend),
+            ("batched", super::cbc_decrypt_batched),
+        ];
+        for (name, decrypt) in paths {
+            for split in [0, 1, 7, 8, 9, 63, 64, 65, 100, 150] {
+                let mut chain = iv;
+                let mut blocks = cipher_blocks.clone();
+                let (first, second) = blocks.split_at_mut(split);
+                decrypt(&aes256, &mut chain, first);
+                decrypt(&aes256, &mut chain, second);
+                assert_eq!(blocks, plain, "{name}, split at {split}");
+                assert_eq!(&chain, cipher_blocks.last().unwrap(), "{name}");
+            }
+        }
     }
 
     #[cfg(feature = "encryption")]
