@@ -378,12 +378,10 @@ fn quick_open_records(archive: &[u8], lock: Encryption) -> Vec<(usize, Vec<u8>)>
         crate::crypto::rar50::Rar50Cipher::new(keys.key, encryption.iv)
             .decrypt_in_place(&mut payload)
             .unwrap();
-        let padding = payload.iter().rev().take_while(|&&byte| byte == 0).count();
-        assert!(
-            padding < 16 || payload.is_empty(),
-            "{padding} bytes of padding"
-        );
-        payload.truncate(payload.len() - padding);
+        // The records end where the padding to the cipher's block size
+        // starts; the parse below stops there. Stripping trailing zero
+        // bytes instead would also strip a record's own last byte when it
+        // happens to be zero.
         payload
     } else {
         payload
@@ -403,6 +401,11 @@ fn quick_open_records(archive: &[u8], lock: Encryption) -> Vec<(usize, Vec<u8>)>
     let mut records = Vec::new();
     let mut at = 0;
     while at < payload.len() {
+        // Encrypted data is padded with fewer than 16 zero bytes.
+        let rest = &payload[at..];
+        if lock.headers && rest.len() < 16 && rest.iter().all(|&byte| byte == 0) {
+            break;
+        }
         let crc = u32::from_le_bytes(payload[at..at + 4].try_into().unwrap());
         let start = at + 4;
         at = start;
