@@ -4628,6 +4628,76 @@ fn rar50_refuses_an_unknown_algorithm_version_only_when_it_must_decompress() {
     assert_eq!(extracted[0].data, b"Hello, RAR 5.0 fixture world.\n");
 }
 
+/// RAR 7 appending to a solid stream of RAR 5 files with a dictionary over
+/// 4 GiB gives the files already there RAR 7 headers with the new dictionary
+/// and the RAR5-compat flag, and keeps their RAR 5 data, whose tables have
+/// 64 distance codes, not RAR 7's 80. The file appended after them is RAR 7
+/// coded and continues their window. See
+/// `fixtures/rar50/README-rar5-compat.md` for how RAR 7.23 made the archive.
+#[test]
+fn rar50_reads_rar5_coded_files_under_rar7_compat_headers() {
+    let archive = Archive::parse_path(fixture("rar50/rar723_rar5_compat_solid.rar")).unwrap();
+    let infos: Vec<_> = archive
+        .files()
+        .map(|file| file.decoded_compression_info().unwrap())
+        .collect();
+    assert_eq!(
+        infos
+            .iter()
+            .map(|info| (
+                info.algorithm_version,
+                info.rar5_compat,
+                info.coding_version(),
+                info.solid,
+                info.dictionary_size
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, true, 0, false, 4224 << 20),
+            (1, true, 0, true, 4224 << 20),
+            (1, false, 1, true, 4224 << 20),
+        ]
+    );
+
+    let expected: [(&[u8], usize, u32); 3] = [
+        (b"first.txt", 20_000, 0xbd2a_a6c3),
+        (b"second.txt", 30_000, 0x3f36_cb99),
+        (b"third.txt", 25_000, 0xd536_f5a7),
+    ];
+    let check = |entries: Vec<(ExtractedEntryMeta, Vec<u8>)>| {
+        assert_eq!(
+            entries
+                .iter()
+                .map(|(meta, data)| (meta.name.as_slice(), data.len(), crc32(data)))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    };
+    let dir = crate::scratch::case("rar50-rar5-compat");
+    let scratch = rars::Rar50Scratch::new(&*dir, 1_000_000);
+    // Buffered and streamed, with and without decoding ahead, from a disk
+    // scratch, and through the volume reader.
+    for options in [
+        ArchiveReadOptions::default(),
+        ArchiveReadOptions::default().with_rar50_decode_workers(0),
+        ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0),
+        ArchiveReadOptions::default()
+            .with_rar50_buffered_decode_limit(0)
+            .with_rar50_decode_workers(0),
+        ArchiveReadOptions::default()
+            .with_rar50_buffered_decode_limit(0)
+            .with_rar50_scratch(&scratch),
+    ] {
+        check(sinks::collect(|open| archive.extract_to(options, open)).unwrap());
+        check(
+            sinks::collect(|open| {
+                extract_volumes_to(std::slice::from_ref(&archive), options, open)
+            })
+            .unwrap(),
+        );
+    }
+}
+
 /// A non-solid stream starts with no Huffman tables loaded, so a first block
 /// that clears `table_present` has nothing to reuse.
 ///
