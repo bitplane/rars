@@ -18,6 +18,9 @@
 //! permits it. Buffered extraction falls back to sequential execution without
 //! `parallel`, and on bare WebAssembly.
 
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![cfg_attr(test, allow(deprecated))]
+
 /// Where the unit tests write their files. Shared with the integration tests
 /// by path rather than by API.
 #[cfg(test)]

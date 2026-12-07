@@ -34,6 +34,7 @@ pub(crate) mod write;
 pub use extract::{extract_volumes_to, extract_volumes_to_with_redirections};
 pub(crate) use extract::{packed_bytes, CommentChecksum};
 #[cfg(feature = "write")]
+#[allow(deprecated)]
 pub use write::{
     write_readable_archive_to, write_readable_archive_with_progress, write_seekable_archive_to,
     write_seekable_archive_with_progress, write_streaming_archive_to,

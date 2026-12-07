@@ -1,3 +1,6 @@
+// The public writers here are deprecated, and still call each other.
+#![allow(deprecated)]
+
 use super::*;
 use crate::codec::byte_stats::counts_entropy;
 use crate::codec::rar13::{
@@ -262,6 +265,10 @@ const RAR29_MAX_DICTIONARY_SIZE: usize = 4 * 1024 * 1024;
 #[cfg(feature = "encryption")]
 const RAR15_ALIGN_OVERFLOW: &str = "RAR 1.5 block size overflows usize";
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_archive(
     entries: &[StoredEntry<'_>],
     options: WriterOptions,
@@ -269,6 +276,10 @@ pub fn write_stored_archive(
     write_stored_archive_with_comment(entries, options, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_archive_with_comment(
     entries: &[StoredEntry<'_>],
     options: WriterOptions,
@@ -452,6 +463,10 @@ pub(crate) fn write_archive_with_retained_metadata(
     )
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -459,6 +474,10 @@ pub fn write_compressed_archive(
     write_compressed_archive_with_comment(entries, options, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive_with_comment(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -467,6 +486,10 @@ pub fn write_compressed_archive_with_comment(
     write_compressed_archive_with_comment_and_progress(entries, options, archive_comment, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive_with_comment_and_progress(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -483,6 +506,10 @@ pub fn write_compressed_archive_with_comment_and_progress(
     )
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_rar29_compressed_archive_with_filter_policy(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -491,6 +518,10 @@ pub fn write_rar29_compressed_archive_with_filter_policy(
     write_rar29_compressed_archive_with_filter_policy_and_progress(entries, options, policy, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_rar29_compressed_archive_with_filter_policy_and_progress(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -517,6 +548,10 @@ pub fn write_rar29_compressed_archive_with_filter_policy_and_progress(
 /// header carrying its sizes. Smaller members are compressed whole; one larger
 /// than the budget is compressed on its own rather than refused. A stored
 /// member's source is read twice, once for its checksum and once to copy it.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_streaming_archive_to(
     entries: &[StreamingEntry],
     options: WriterOptions,
@@ -542,6 +577,10 @@ pub fn write_streaming_archive_to(
 
 /// Like [`write_streaming_archive_to`], but a large member need not fit in memory.
 #[doc(hidden)]
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_seekable_archive_to<W: Write + Seek>(
     entries: &[StreamingEntry],
     options: WriterOptions,
@@ -4359,6 +4398,10 @@ fn copy_in_place(
 /// Splits one member across a volume set. No volume is longer than
 /// `volume_size` bytes, headers and end-of-archive block included, as RAR's
 /// own `-v` switch counts them.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_volumes(
     entry: StoredEntry<'_>,
     options: WriterOptions,
@@ -4381,6 +4424,10 @@ pub fn write_stored_volumes(
 /// Splits one member across a volume set. No volume is longer than
 /// `volume_size` bytes, headers and end-of-archive block included, as RAR's
 /// own `-v` switch counts them.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_volumes(
     entry: FileEntry<'_>,
     options: WriterOptions,
@@ -4389,6 +4436,10 @@ pub fn write_compressed_volumes(
     write_compressed_volumes_with_progress(entry, options, volume_size, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_volumes_with_progress(
     entry: FileEntry<'_>,
     options: WriterOptions,
@@ -4410,6 +4461,10 @@ pub fn write_compressed_volumes_with_progress(
 }
 
 /// Writes each volume to `sink` as it fills; a large RAR 2.9-4.x member's packed form is not held.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_volumes_to(
     entry: FileEntry<'_>,
     options: WriterOptions,

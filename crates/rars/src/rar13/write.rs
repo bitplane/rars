@@ -1,5 +1,7 @@
 //! RAR 1.3/1.4 archive encoding and assembly.
 
+// The public writers here are deprecated, and still call each other.
+#![allow(deprecated)]
 use super::*;
 use crate::codec::rar13::{
     unpack15_encode, unpack15_encode_with_options_and_progress,
@@ -122,6 +124,10 @@ impl StreamingEntry {
     }
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_archive(
     entries: &[StoredEntry<'_>],
     options: WriterOptions,
@@ -129,6 +135,10 @@ pub fn write_stored_archive(
     write_stored_archive_with_comment(entries, options, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_archive_with_comment(
     entries: &[StoredEntry<'_>],
     options: WriterOptions,
@@ -144,6 +154,10 @@ pub fn write_stored_archive_with_comment(
     )
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -228,6 +242,10 @@ pub(crate) fn write_archive_with_sources(
     )
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive_with_comment(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -236,6 +254,10 @@ pub fn write_compressed_archive_with_comment(
     write_compressed_archive_with_comment_and_progress(entries, options, archive_comment, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive_with_comment_and_progress(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -259,6 +281,10 @@ pub fn write_compressed_archive_with_comment_and_progress(
 /// packed into a spool in `resources`' temp directory, holding one window of
 /// it; a smaller one is held while it is coded, and one larger than the budget
 /// is coded on its own rather than refused.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_streaming_archive_to(
     entries: &[StreamingEntry],
     options: WriterOptions,
@@ -285,6 +311,10 @@ pub fn write_streaming_archive_to(
 /// read once and a compressed one over 64 MiB be coded straight into `output`.
 /// One that would wait behind it is packed into a spool beside it instead.
 #[doc(hidden)]
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_seekable_archive_to<W: Write + Seek>(
     entries: &[StreamingEntry],
     options: WriterOptions,
@@ -1461,6 +1491,10 @@ impl Write for Rar13EncryptingWriter<'_> {
 /// Splits one member across a volume set. No volume is longer than
 /// `volume_size` bytes, headers and end-of-archive block included, as RAR's
 /// own `-v` switch counts them.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_volumes(
     entry: StoredEntry<'_>,
     options: WriterOptions,
@@ -1482,6 +1516,10 @@ pub fn write_stored_volumes(
 /// Splits one member across a volume set. No volume is longer than
 /// `volume_size` bytes, headers and end-of-archive block included, as RAR's
 /// own `-v` switch counts them.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_volumes(
     entry: FileEntry<'_>,
     options: WriterOptions,
@@ -1490,6 +1528,10 @@ pub fn write_compressed_volumes(
     write_compressed_volumes_with_progress(entry, options, volume_size, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_volumes_with_progress(
     entry: FileEntry<'_>,
     options: WriterOptions,
@@ -1518,6 +1560,10 @@ pub fn write_compressed_volumes_with_progress(
 /// back to other settings or to storing, which cannot be taken back once a
 /// volume has gone out, and the packed size gives the number of volumes
 /// before the first one is written.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_volumes_to(
     entry: &StreamingEntry,
     options: WriterOptions,

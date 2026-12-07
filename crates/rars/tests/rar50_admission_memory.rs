@@ -1,3 +1,5 @@
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![allow(deprecated)]
 #![cfg(all(feature = "write", feature = "parallel", target_os = "linux"))]
 
 //! Block jobs are admitted for what they hold rather than their planning

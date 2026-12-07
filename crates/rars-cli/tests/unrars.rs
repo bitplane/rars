@@ -1,5 +1,8 @@
 //! `unrars` as callers run it: the commands, output lines and exit codes they rely on.
 
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![allow(deprecated)]
+
 #[path = "support/scratch.rs"]
 mod scratch;
 use rars::{ArchiveVersion, Builder};

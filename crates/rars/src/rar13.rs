@@ -12,6 +12,7 @@ pub(crate) use write::{
     write_archive_with_sources, write_volumes_with_source_to, BorrowedFileEntry, CopiedMember,
 };
 #[cfg(feature = "write")]
+#[allow(deprecated)]
 pub use write::{
     write_compressed_archive, write_compressed_archive_with_comment,
     write_compressed_archive_with_comment_and_progress, write_compressed_volumes,

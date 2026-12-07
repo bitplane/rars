@@ -1,3 +1,5 @@
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![allow(deprecated)]
 #![cfg(all(feature = "write", feature = "parallel", target_os = "linux"))]
 
 //! Testing an archive of small RAR 3 PPMd members must not hold the whole

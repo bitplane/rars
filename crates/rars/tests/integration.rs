@@ -1,6 +1,9 @@
 //! Every integration test that can share a process, in one binary, so the
 //! library is linked once rather than once per file.
 
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![allow(deprecated)]
+
 #[path = "support/data.rs"]
 mod data;
 #[path = "support/fixtures.rs"]
