@@ -1,3 +1,5 @@
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![allow(deprecated)]
 #![cfg(feature = "write")]
 // A counting global allocator has to implement `GlobalAlloc`, an unsafe
 // trait. Every method it implements forwards to `System` unchanged.

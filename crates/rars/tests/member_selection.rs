@@ -509,7 +509,7 @@ fn option_bearing_helpers_keep_rar5_dictionary_admission() {
         .add_bytes(b"file".to_vec(), b"repeated".repeat(1000), None, None)
         .unwrap();
     let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let options = ArchiveReadOptions::new().with_rar50_dictionary_size_limit(0);
+    let options = ArchiveReadOptions::new().with_max_rar50_dictionary_bytes(0);
     assert_eq!(
         archive
             .read_member_with_options(b"file", options)

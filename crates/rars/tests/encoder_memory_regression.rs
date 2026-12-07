@@ -1,3 +1,5 @@
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![allow(deprecated)]
 #![cfg(feature = "write")]
 
 //! Managed-allocation correctness checks, deliberately independent of RSS and timing.

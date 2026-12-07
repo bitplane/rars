@@ -377,7 +377,7 @@ fn read_options_keep_one_flush_after_all_writes() {
         ("four threads", ArchiveReadOptions::new().with_threads(4)),
         (
             "streamed",
-            ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0),
+            ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
         ),
         (
             "workspace limit",

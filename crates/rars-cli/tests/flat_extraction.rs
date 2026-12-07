@@ -1,3 +1,6 @@
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![allow(deprecated)]
+
 #[path = "support/scratch.rs"]
 mod scratch;
 use rars::{ArchiveVersion, Builder};

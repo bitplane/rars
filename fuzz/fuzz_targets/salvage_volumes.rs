@@ -27,8 +27,8 @@ fn options() -> ArchiveReadOptions<'static> {
         .with_max_header_count(64)
         .with_max_header_bytes(256 * 1024)
         .with_max_member_output_bytes(1024 * 1024)
-        .with_rar50_dictionary_size_limit(8 * 1024 * 1024)
-        .with_rar50_buffered_decode_limit(1024 * 1024)
+        .with_max_rar50_dictionary_bytes(8 * 1024 * 1024)
+        .with_max_rar50_buffered_member_bytes(1024 * 1024)
         .with_rar3_vm_programs(true)
         .with_member_error_handler(&carry_on)
 }

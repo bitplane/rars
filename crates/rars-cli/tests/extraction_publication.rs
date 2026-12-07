@@ -125,7 +125,9 @@ fn later_integrity_failure_keeps_verified_redirection_over_empty_directory() {
         .add_bytes(b"later.txt".to_vec(), payload.to_vec(), None, None)
         .unwrap();
     let mut bytes = builder.to_bytes().unwrap();
-    let parsed = rars::rar50::Archive::parse(&bytes).unwrap();
+    let parsed =
+        rars::rar50::Archive::parse_with_options(&bytes, rars::ArchiveReadOptions::default())
+            .unwrap();
     assert_eq!(
         parsed
             .files()
@@ -423,7 +425,7 @@ fn extract_at_thread_counts(
         args.extend([
             "--threads",
             threads,
-            "--rar50-buffered-decode-limit",
+            "--max-rar50-buffered-member-bytes",
             "4096",
         ]);
         runs.push((threads, extract_tree(archive, &destination, &args)));
@@ -443,7 +445,9 @@ fn a_failing_member_among_concurrent_large_members_is_never_published() {
     let root = scratch::case("extraction-concurrent-checksum");
     let archive = root.join("archive.rar");
     let (mut bytes, sources) = large_members();
-    let parsed = rars::rar50::Archive::parse(&bytes).unwrap();
+    let parsed =
+        rars::rar50::Archive::parse_with_options(&bytes, rars::ArchiveReadOptions::default())
+            .unwrap();
     let failing = parsed
         .files()
         .find(|file| file.name == b"dir1/member4.bin")

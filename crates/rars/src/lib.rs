@@ -18,6 +18,9 @@
 //! permits it. Buffered extraction falls back to sequential execution without
 //! `parallel`, and on bare WebAssembly.
 
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![cfg_attr(test, allow(deprecated))]
+
 /// Where the unit tests write their files. Shared with the integration tests
 /// by path rather than by API.
 #[cfg(test)]
@@ -459,9 +462,14 @@ impl<'a> ArchiveReadOptions<'a> {
     }
 
     /// Sets the RAR5/7 declared dictionary-size ceiling for member extraction.
-    pub fn with_rar50_dictionary_size_limit(mut self, limit: u64) -> Self {
+    pub fn with_max_rar50_dictionary_bytes(mut self, limit: u64) -> Self {
         self.rar50_dictionary_size_limit = Some(limit);
         self
+    }
+
+    #[deprecated(since = "0.13.3", note = "renamed with_max_rar50_dictionary_bytes")]
+    pub fn with_rar50_dictionary_size_limit(self, limit: u64) -> Self {
+        self.with_max_rar50_dictionary_bytes(limit)
     }
 
     /// Caps the threads decoding one RAR5/7 member's blocks; zero is serial.
@@ -477,9 +485,17 @@ impl<'a> ArchiveReadOptions<'a> {
     }
 
     /// Sets the RAR 5 whole-member buffered decode limit.
-    pub fn with_rar50_buffered_decode_limit(mut self, limit: u64) -> Self {
+    pub fn with_max_rar50_buffered_member_bytes(mut self, limit: u64) -> Self {
         self.rar50_buffered_decode_limit = Some(limit);
         self
+    }
+
+    #[deprecated(
+        since = "0.13.3",
+        note = "renamed with_max_rar50_buffered_member_bytes"
+    )]
+    pub fn with_rar50_buffered_decode_limit(self, limit: u64) -> Self {
+        self.with_max_rar50_buffered_member_bytes(limit)
     }
 
     /// Enables caller-configured disk scratch for large RAR5/7 members.
@@ -1707,7 +1723,7 @@ impl Archive {
     /// # fn example(archive: &rars::Archive) -> rars::Result<()> {
     /// let options = rars::ArchiveReadOptions::new()
     ///     .with_max_member_output_bytes(64 * 1024)
-    ///     .with_rar50_dictionary_size_limit(8 * 1024 * 1024);
+    ///     .with_max_rar50_dictionary_bytes(8 * 1024 * 1024);
     /// let comment = archive.comment_with_options(options)?;
     /// # Ok(())
     /// # }

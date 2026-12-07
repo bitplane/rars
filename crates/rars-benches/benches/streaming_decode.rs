@@ -51,7 +51,7 @@ fn fixture(name: &str, data: Vec<u8>) -> Archive {
         archive
             .read_member_at_with_options(
                 0,
-                ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0),
+                ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
             )
             .expect("benchmark archive should stream and verify its checksum")
             .unwrap(),
@@ -77,7 +77,7 @@ fn decode(c: &mut Criterion, streaming: bool) {
         "rar50_buffered_decode"
     });
     let options = if streaming {
-        ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0)
+        ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0)
     } else {
         ArchiveReadOptions::new()
     };

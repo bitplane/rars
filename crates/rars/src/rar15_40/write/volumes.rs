@@ -1,3 +1,6 @@
+// The public writers here are deprecated, and still call each other.
+#![allow(deprecated)]
+
 use super::*;
 use crate::crc32::crc32_combine;
 use crate::volume_sink::VolumeSink;
@@ -7,6 +10,10 @@ use std::io::{Read, Seek, SeekFrom};
 const STREAM_CHUNK: usize = 64 * 1024;
 
 /// Splits a stored member across volumes as it reads, so neither it nor the set is held.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_volumes_to(
     entry: &StreamingEntry,
     options: WriterOptions,
@@ -31,6 +38,10 @@ pub fn write_stored_volumes_to(
 }
 
 /// Packs members into one set in order, so one can end mid-volume and the next start there.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_volumes_to(
     entries: &[StreamingEntry],
     options: WriterOptions,
@@ -54,6 +65,10 @@ pub fn write_volumes_to(
 
 /// The comment goes in the first volume only, as RAR writes it.
 #[allow(clippy::too_many_arguments)]
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_volumes_with_comment_to(
     entries: &[StreamingEntry],
     options: WriterOptions,

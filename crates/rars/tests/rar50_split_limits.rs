@@ -18,7 +18,7 @@ fn options(limit: u64, password: Option<&[u8]>) -> ArchiveReadOptions<'_> {
             ArchiveReadOptions::default,
             ArchiveReadOptions::with_password,
         )
-        .with_rar50_buffered_decode_limit(limit)
+        .with_max_rar50_buffered_member_bytes(limit)
 }
 
 fn fixtures(prefix: &str, count: usize, padded: bool, password: Option<&[u8]>) -> Vec<Archive> {

@@ -82,7 +82,7 @@ fn integrity_failure_can_leave_the_entire_unverified_member_written() {
             let mut opened = Vec::new();
             let error = archive
                 .extract_to_with_options(
-                    ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0),
+                    ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
                     |meta| {
                         opened.push(meta.name.clone());
                         Ok(Box::new(Capture {
@@ -111,7 +111,7 @@ fn sink_failure_keeps_the_accepted_prefix_and_stops_later_members() {
             let mut opened = Vec::new();
             let error = archive
                 .extract_to_with_options(
-                    ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0),
+                    ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
                     |meta| {
                         opened.push(meta.name.clone());
                         Ok(Box::new(Capture {

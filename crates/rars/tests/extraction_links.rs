@@ -604,7 +604,7 @@ fn run_with_links(archive: &Archive, options: ArchiveReadOptions<'_>, handler: b
         failed.lock().unwrap().push(member.meta.name.clone());
         Ok(rars::ExtractionErrorAction::Continue)
     };
-    let options = options.with_rar50_buffered_decode_limit(4096);
+    let options = options.with_max_rar50_buffered_member_bytes(4096);
     let options = if handler {
         options.with_member_error_handler(&on_error)
     } else {
@@ -774,7 +774,7 @@ fn run_settled(
         events.lock().unwrap().push(event);
         Ok(rars::ExtractionErrorAction::Continue)
     };
-    let options = options.with_rar50_buffered_decode_limit(4096);
+    let options = options.with_max_rar50_buffered_member_bytes(4096);
     let options = if handler {
         options.with_member_error_handler(&on_error)
     } else {

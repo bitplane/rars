@@ -175,7 +175,9 @@ fn bench_parallel_extraction(c: &mut Criterion) {
             |b, _| {
                 let archive = archive.get_or_init(|| {
                     let bytes = archive_bytes.get_or_init(|| write_rar50_archive(&fixture));
-                    let archive = Archive::parse(bytes).expect("benchmark archive should parse");
+                    let archive =
+                        Archive::parse_with_options(bytes, rars::ArchiveReadOptions::default())
+                            .expect("benchmark archive should parse");
                     extract_rar50_archive(&archive);
                     archive
                 });
@@ -215,7 +217,8 @@ fn bench_parallel_encrypted_open(c: &mut Criterion) {
             builder.to_bytes().unwrap()
         };
         let span = |bytes: &[u8]| {
-            let archive = Archive::parse(bytes).unwrap();
+            let archive =
+                Archive::parse_with_options(bytes, rars::ArchiveReadOptions::default()).unwrap();
             let file = archive.files().next().unwrap();
             file.block.offset..file.block.data_range.end
         };

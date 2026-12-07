@@ -343,7 +343,7 @@ fn ordinary_streaming_admission_and_source_open_precede_malformed_hash() {
             crate::ArchiveReadOptions::new().with_max_total_output_bytes(limit),
         ] {
             let error = archive
-                .extract_to(options.with_rar50_buffered_decode_limit(0), |_| {
+                .extract_to(options.with_max_rar50_buffered_member_bytes(0), |_| {
                     opened += 1;
                     Ok(Box::new(std::io::sink()) as Box<dyn Write>)
                 })
@@ -356,8 +356,8 @@ fn ordinary_streaming_admission_and_source_open_precede_malformed_hash() {
             let error = archive
                 .extract_to(
                     crate::ArchiveReadOptions::new()
-                        .with_rar50_buffered_decode_limit(0)
-                        .with_rar50_dictionary_size_limit(0),
+                        .with_max_rar50_buffered_member_bytes(0)
+                        .with_max_rar50_dictionary_bytes(0),
                     |_| {
                         opened += 1;
                         Ok(Box::new(std::io::sink()) as Box<dyn Write>)

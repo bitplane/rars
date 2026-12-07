@@ -64,7 +64,7 @@ fn default_test_avoids_a_second_output_buffer_and_preserves_decode_routing() {
         &[
             "--max-reader-workspace-bytes",
             "1m",
-            "--rar50-buffered-decode-limit",
+            "--max-rar50-buffered-member-bytes",
             "0",
         ],
     );
@@ -81,7 +81,7 @@ fn default_test_avoids_a_second_output_buffer_and_preserves_decode_routing() {
         &[
             "--max-reader-workspace-bytes",
             "1m",
-            "--rar50-buffered-decode-limit",
+            "--max-rar50-buffered-member-bytes",
             "8m",
         ],
     );
@@ -128,7 +128,7 @@ fn filtered_test_preserves_limits_and_publishes_success_only_after_verification(
     assert_eq!(result.stdout, b"OK payload\n");
     let result = test(
         std::slice::from_ref(&path),
-        &["--rar50-buffered-decode-limit", "0"],
+        &["--max-rar50-buffered-member-bytes", "0"],
     );
     success(&result);
     assert_eq!(result.stdout, b"OK payload\n");

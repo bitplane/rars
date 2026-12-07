@@ -2338,7 +2338,7 @@ mod tests {
         let mut opened = Vec::new();
         let error = archive
             .extract_to_parallel_buffered(
-                crate::ArchiveReadOptions::default().with_rar50_buffered_decode_limit(64),
+                crate::ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(64),
                 |meta| {
                     opened.push(meta.name.clone());
                     Ok(Box::new(std::io::sink()))
@@ -2364,7 +2364,8 @@ mod tests {
             let mut opened = Vec::new();
             archive
                 .extract_to_parallel_buffered(
-                    crate::ArchiveReadOptions::default().with_rar50_buffered_decode_limit(limit),
+                    crate::ArchiveReadOptions::default()
+                        .with_max_rar50_buffered_member_bytes(limit),
                     |meta| {
                         opened.push(meta.name.clone());
                         Ok(Box::new(std::io::sink()))
@@ -2472,7 +2473,7 @@ mod tests {
         let output = Rc::new(RefCell::new(Vec::new()));
         archive
             .extract_to(
-                crate::ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0),
+                crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
                 |_| Ok(Box::new(Capture(output.clone()))),
             )
             .unwrap();
@@ -2903,7 +2904,7 @@ mod tests {
             archive
                 .extract_to(
                     crate::ArchiveReadOptions::new()
-                        .with_rar50_buffered_decode_limit(data.len() as u64),
+                        .with_max_rar50_buffered_member_bytes(data.len() as u64),
                     |_| Ok(Box::new(Capture(captured.clone()))),
                 )
                 .unwrap();
@@ -3646,7 +3647,7 @@ mod tests {
         for parallel in [false, true] {
             let mut opened = vec![];
             let options = crate::ArchiveReadOptions::new()
-                .with_rar50_dictionary_size_limit(0)
+                .with_max_rar50_dictionary_bytes(0)
                 .with_max_member_output_bytes(0);
             let mut open = |meta: &ExtractedEntryMeta| {
                 opened.push(meta.name.clone());
@@ -3766,7 +3767,7 @@ mod tests {
             for limit in [0, 1024] {
                 let error = extract_volumes_to(
                     &volumes,
-                    crate::ArchiveReadOptions::new().with_rar50_buffered_decode_limit(limit),
+                    crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(limit),
                     |_| Ok(Box::new(std::io::sink())),
                 )
                 .unwrap_err();
@@ -3856,7 +3857,7 @@ mod tests {
             let archives = std::slice::from_ref(&archive);
             if !reported {
                 let options =
-                    crate::ArchiveReadOptions::default().with_rar50_dictionary_size_limit(0);
+                    crate::ArchiveReadOptions::default().with_max_rar50_dictionary_bytes(0);
                 if volumes {
                     extract_volumes_to(archives, options, never_open).unwrap();
                 } else {
@@ -4151,7 +4152,7 @@ mod tests {
         let archive = archive_with_blocks(vec![Block::File(file)], Vec::new());
         for limit in [0, 1024] {
             let options =
-                crate::ArchiveReadOptions::default().with_rar50_buffered_decode_limit(limit);
+                crate::ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(limit);
             for parallel in [false, true] {
                 let open = |_: &ExtractedEntryMeta| Ok(Box::new(std::io::sink()) as Box<dyn Write>);
                 let result = if parallel {

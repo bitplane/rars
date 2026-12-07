@@ -64,7 +64,7 @@ fn builder(members: &[(Vec<u8>, Vec<u8>)]) -> crate::Builder {
 fn options(workers: usize) -> crate::ArchiveReadOptions<'static> {
     crate::ArchiveReadOptions::new()
         .with_rar50_decode_workers(workers)
-        .with_rar50_buffered_decode_limit(MEMBER_AHEAD_LIMIT)
+        .with_max_rar50_buffered_member_bytes(MEMBER_AHEAD_LIMIT)
 }
 
 const MEMBER_AHEAD_LIMIT: u64 = 1 << 20;

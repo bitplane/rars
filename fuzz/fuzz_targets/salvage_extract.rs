@@ -35,8 +35,8 @@ fn options(salvage: bool) -> ArchiveReadOptions<'static> {
         .with_max_header_count(64)
         .with_max_header_bytes(256 * 1024)
         .with_max_member_output_bytes(1024 * 1024)
-        .with_rar50_dictionary_size_limit(8 * 1024 * 1024)
-        .with_rar50_buffered_decode_limit(1024 * 1024)
+        .with_max_rar50_dictionary_bytes(8 * 1024 * 1024)
+        .with_max_rar50_buffered_member_bytes(1024 * 1024)
         .with_rar3_vm_programs(true)
         .with_member_error_handler(&carry_on)
         .with_salvage(salvage)
@@ -127,7 +127,7 @@ fn extract(archive: &rars::Archive, len: usize, salvage: bool) {
         let mut streamed = options(salvage)
             .with_threads(1)
             .with_max_total_output_bytes(4 * 1024 * 1024)
-            .with_rar50_buffered_decode_limit(4096);
+            .with_max_rar50_buffered_member_bytes(4096);
         if len % 2 == 0 {
             streamed = streamed.with_rar50_scratch(scratch());
         }

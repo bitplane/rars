@@ -242,7 +242,7 @@ fn solid_rar5_streaming_and_selected_reads_share_the_operation_quota() {
     for limit in [1, 64 << 20] {
         let options = ArchiveReadOptions::new()
             .with_max_reader_workspace_bytes(limit)
-            .with_rar50_buffered_decode_limit(0);
+            .with_max_rar50_buffered_member_bytes(0);
         let result = archive.read_member_with_options(b"second", options);
         if limit == 1 {
             assert_eq!(result.unwrap_err().kind(), ErrorKind::ResourceLimit);
@@ -283,7 +283,7 @@ fn scratch_filter_allocations_obey_the_shared_quota_and_clean_up() {
         let output = Rc::new(RefCell::new(Vec::new()));
         let options = ArchiveReadOptions::new()
             .with_max_reader_workspace_bytes(limit)
-            .with_rar50_buffered_decode_limit(1)
+            .with_max_rar50_buffered_member_bytes(1)
             .with_rar50_scratch(&policy);
         let result = archive.extract_to_parallel_buffered_with_options(options, |_| {
             Ok(Box::new(Capture(output.clone())))
@@ -333,7 +333,7 @@ fn solid_rar5_mixed_decode_paths_preserve_bounded_workspace() {
         // but not a third dictionary.
         let options = ArchiveReadOptions::new()
             .with_max_reader_workspace_bytes(2_200_000)
-            .with_rar50_buffered_decode_limit(dictionary as u64);
+            .with_max_rar50_buffered_member_bytes(dictionary as u64);
         archive
             .extract_to_with_options(options, |_| {
                 Ok(Box::new(Capture(output.clone())) as Box<dyn Write>)

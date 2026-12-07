@@ -59,7 +59,7 @@ fn compressed_declarations_exceeding_32_bit_usize_fail_before_decode() {
             continue;
         }
 
-        let options = ArchiveReadOptions::new().with_rar50_buffered_decode_limit(u64::MAX);
+        let options = ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
         assert_invalid_header(
             archive
                 .extract_to_with_options(options, |_| Ok(Box::new(io::sink())))

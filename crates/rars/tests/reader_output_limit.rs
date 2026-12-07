@@ -50,8 +50,8 @@ fn rar5_output_admission_covers_modes_and_preserves_content() {
             for buffered in [0, 1024] {
                 for parallel in [false, true] {
                     for limit in [None, Some(256), Some(255), Some(0)] {
-                        let mut options =
-                            ArchiveReadOptions::new().with_rar50_buffered_decode_limit(buffered);
+                        let mut options = ArchiveReadOptions::new()
+                            .with_max_rar50_buffered_member_bytes(buffered);
                         options.max_member_output_bytes = limit;
                         let data = Rc::new(RefCell::new(Vec::new()));
                         let mut opened = 0;
@@ -477,7 +477,7 @@ fn filtered_output_is_counted_once_and_limits_remain_distinct() {
         let streamed = Rc::new(RefCell::new(Vec::new()));
         a.extract_to_with_options(
             output_options(ArchiveReadOptions::new(), size, total)
-                .with_rar50_buffered_decode_limit(0),
+                .with_max_rar50_buffered_member_bytes(0),
             |_| Ok(Box::new(Capture(streamed.clone()))),
         )
         .unwrap();
@@ -543,7 +543,7 @@ fn total_quota_counts_members_in_order_across_all_families_and_modes() {
                     for total in [None, Some(0), Some(63), Some(64), Some(u64::MAX)] {
                         let mut options = ArchiveReadOptions::new()
                             .with_max_member_output_bytes(32)
-                            .with_rar50_buffered_decode_limit(buffered);
+                            .with_max_rar50_buffered_member_bytes(buffered);
                         options.max_total_output_bytes = total;
                         // Reusing options must never retain a previous call's consumption.
                         for _ in 0..2 {
@@ -788,7 +788,7 @@ fn total_admission_precedes_compressed_payload_decryption_including_split_stream
                     } else {
                         b"secret"
                     })
-                    .with_rar50_buffered_decode_limit(buffered)
+                    .with_max_rar50_buffered_member_bytes(buffered)
                     .with_max_total_output_bytes(payload.len() as u64 - u64::from(reject));
                     let data = Rc::new(RefCell::new(Vec::new()));
                     let mut opened = 0;

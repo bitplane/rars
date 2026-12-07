@@ -263,7 +263,7 @@ fn salvage_with(
         .with_salvage(true)
         .with_member_error_handler(&handler);
     if let Some(limit) = buffered_limit {
-        options = options.with_rar50_buffered_decode_limit(limit);
+        options = options.with_max_rar50_buffered_member_bytes(limit);
     }
     if let Some(scratch) = scratch {
         options = options.with_rar50_scratch(scratch);

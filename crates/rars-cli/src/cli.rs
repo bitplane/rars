@@ -84,14 +84,24 @@ pub(crate) struct ReadOptionsArgs {
     #[arg(long, value_name = "ENCODING")]
     pub legacy_name_encoding: Option<rars::filename::LegacyNameEncoding>,
     /// Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)
-    #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
-    pub rar50_buffered_decode_limit: Option<usize>,
+    #[arg(
+        long,
+        alias = "rar50-buffered-decode-limit",
+        value_name = "SIZE",
+        value_parser = crate::parse_size_string
+    )]
+    pub max_rar50_buffered_member_bytes: Option<usize>,
     /// Threads decoding RAR5/7 blocks ahead of the output; 0 decodes serially (default: up to 8)
     #[arg(long, value_name = "N")]
     pub rar50_decode_workers: Option<usize>,
     /// Maximum declared RAR5/7 dictionary size (not total memory)
-    #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
-    pub rar50_dictionary_size_limit: Option<usize>,
+    #[arg(
+        long,
+        alias = "rar50-dictionary-size-limit",
+        value_name = "SIZE",
+        value_parser = crate::parse_size_string
+    )]
+    pub max_rar50_dictionary_bytes: Option<usize>,
     /// Maximum decoded output per logical member or archive comment
     #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
     pub max_member_output_bytes: Option<usize>,
@@ -153,9 +163,10 @@ impl ReadOptionsArgs {
         options.max_reader_workspace_bytes =
             self.max_reader_workspace_bytes.map(|value| value as u64);
         options.rar50_dictionary_size_limit =
-            self.rar50_dictionary_size_limit.map(|value| value as u64);
-        options.rar50_buffered_decode_limit =
-            self.rar50_buffered_decode_limit.map(|value| value as u64);
+            self.max_rar50_dictionary_bytes.map(|value| value as u64);
+        options.rar50_buffered_decode_limit = self
+            .max_rar50_buffered_member_bytes
+            .map(|value| value as u64);
         options.rar50_decode_workers = self.rar50_decode_workers;
         options.rar50_scratch = scratch;
         options.allow_rar3_vm_programs = self.allow_rar3_vm;
@@ -528,9 +539,9 @@ mod tests {
     #[test]
     fn reader_policy_forwards_all_limits_and_optional_password_without_loss() {
         let args = ReadOptionsArgs {
-            rar50_buffered_decode_limit: Some(0),
+            max_rar50_buffered_member_bytes: Some(0),
             rar50_decode_workers: Some(3),
-            rar50_dictionary_size_limit: Some(11),
+            max_rar50_dictionary_bytes: Some(11),
             max_member_output_bytes: Some(12),
             max_total_output_bytes: Some(13),
             max_reader_workspace_bytes: Some(14),

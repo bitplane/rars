@@ -1,3 +1,5 @@
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![allow(deprecated)]
 #![cfg(unix)]
 
 #[path = "support/scratch.rs"]

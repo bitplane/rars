@@ -122,7 +122,7 @@ fn run(archive: &Archive, threads: usize, setup: Setup<'_>) -> Run {
     };
     let options = crate::ArchiveReadOptions::new()
         .with_threads(threads)
-        .with_rar50_buffered_decode_limit(1 << 20)
+        .with_max_rar50_buffered_member_bytes(1 << 20)
         .with_cancellation(&cancellation)
         .with_member_error_handler(&handler);
     let result = crate::output_links::extract_rar50_settled_with_links(

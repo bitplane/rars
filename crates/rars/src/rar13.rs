@@ -12,6 +12,7 @@ pub(crate) use write::{
     write_archive_with_sources, write_volumes_with_source_to, BorrowedFileEntry, CopiedMember,
 };
 #[cfg(feature = "write")]
+#[allow(deprecated)]
 pub use write::{
     write_compressed_archive, write_compressed_archive_with_comment,
     write_compressed_archive_with_comment_and_progress, write_compressed_volumes,
@@ -593,6 +594,10 @@ impl Archive {
         }
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse(input: &[u8]) -> Result<Self> {
         Self::parse_with_options(input, crate::ArchiveReadOptions::default())
     }
@@ -606,6 +611,10 @@ impl Archive {
         Self::parse_shared(data, options)
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_owned(input: Vec<u8>) -> Result<Self> {
         Self::parse_owned_with_options(input, crate::ArchiveReadOptions::default())
     }
@@ -618,6 +627,10 @@ impl Archive {
         Self::parse_shared(Arc::from(input.into_boxed_slice()), options)
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_path(path: impl AsRef<Path>) -> Result<Self> {
         Self::parse_path_with_options(path, crate::ArchiveReadOptions::default())
     }
@@ -641,18 +654,30 @@ impl Archive {
         Self::parse_seekable(file, len, sig.offset, ArchiveSource::file(path), options)
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_path_with_signature(
         path: impl AsRef<Path>,
         signature: ArchiveSignature,
     ) -> Result<Self> {
-        Self::parse_path_with_signature_and_options(
-            path,
-            signature,
-            crate::ArchiveReadOptions::default(),
-        )
+        Self::parse_path_at_signature(path, signature, crate::ArchiveReadOptions::default())
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_path_with_signature_and_options(
+        path: impl AsRef<Path>,
+        signature: ArchiveSignature,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> Result<Self> {
+        Self::parse_path_at_signature(path, signature, options)
+    }
+
+    pub(crate) fn parse_path_at_signature(
         path: impl AsRef<Path>,
         signature: ArchiveSignature,
         options: crate::ArchiveReadOptions<'_>,
@@ -687,9 +712,7 @@ impl Archive {
                 len,
                 source,
             } => Self::parse_seekable(cursor, len as u64, signature.offset, source, options),
-            ParseSource::Path(path) => {
-                Self::parse_path_with_signature_and_options(path, signature, options)
-            }
+            ParseSource::Path(path) => Self::parse_path_at_signature(path, signature, options),
         }
     }
 

@@ -78,7 +78,7 @@ fn disk_scratch_preserves_filtered_contents_without_writer_resources() {
         "rar50/filter_arm.rar",
     ] {
         let options = rars::ArchiveReadOptions::default()
-            .with_rar50_buffered_decode_limit(0)
+            .with_max_rar50_buffered_member_bytes(0)
             .with_rar50_scratch(&policy);
         assert_eq!(decode_with_options(name, options), decode(name), "{name}");
         assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
@@ -548,7 +548,9 @@ fn independent_recovery_writer_repairs_damaged_plaintext() {
         .add_bytes(b"file".to_vec(), contents, None, None)
         .unwrap();
     let bytes = builder.to_bytes().unwrap();
-    let archive = rars::rar50::Archive::parse(&bytes).unwrap();
+    let archive =
+        rars::rar50::Archive::parse_with_options(&bytes, rars::ArchiveReadOptions::default())
+            .unwrap();
     let range = archive.files().next().unwrap().block.data_range.clone();
     let mut damaged = bytes.clone();
     damaged[range.start..range.start + 32].fill(0xa5);

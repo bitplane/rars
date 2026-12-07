@@ -383,7 +383,7 @@ def main():
     cmp.add_argument("--unrar", required=True, help="unrar command, the reference")
     cmp.add_argument("--rars", required=True, help="rars command")
     cmp.add_argument("--rars-options", default="",
-                     help="extract options for rars, e.g. '--rar50-buffered-decode-limit 64k' "
+                     help="extract options for rars, e.g. '--max-rar50-buffered-member-bytes 64k' "
                      "to stream filtered members as it does those above the default limit")
     cmp.add_argument("--match", help="only archives whose name matches this regex")
     cmp.add_argument("--results", help="write every case's result to this JSON file")

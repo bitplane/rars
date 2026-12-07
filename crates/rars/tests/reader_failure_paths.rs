@@ -129,7 +129,7 @@ fn source_failures_abort_member_publication_and_the_archive_can_be_retried() {
                 encrypted.then_some(b"secret".as_slice()),
             );
             if streaming {
-                options = options.with_rar50_buffered_decode_limit(0);
+                options = options.with_max_rar50_buffered_member_bytes(0);
             }
             let fault = Arc::new(Mutex::new(Fault::default()));
             let archive = parse(&bytes, &fault, options).unwrap();
@@ -192,7 +192,7 @@ fn sink_failures_preserve_io_identity_and_member_context() {
                 encrypted.then_some(b"secret".as_slice()),
             );
             if streaming {
-                options = options.with_rar50_buffered_decode_limit(0);
+                options = options.with_max_rar50_buffered_member_bytes(0);
             }
             let fault = Arc::new(Mutex::new(Fault::default()));
             let archive = parse(&bytes, &fault, options).unwrap();
@@ -374,7 +374,7 @@ fn removed_file_sources_report_io_with_member_context() {
                 encrypted.then_some(b"secret".as_slice()),
             );
             if streaming {
-                options = options.with_rar50_buffered_decode_limit(0);
+                options = options.with_max_rar50_buffered_member_bytes(0);
             }
             let archive = ArchiveReader::read_path_with_options(&path, options).unwrap();
             std::fs::remove_file(&path).unwrap();

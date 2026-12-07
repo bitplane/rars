@@ -73,18 +73,18 @@ fn verification_avoids_a_second_output_buffer_and_preserves_decode_routing() {
         .extract_to_parallel_buffered_with_options(buffered_budget, |_| Ok(Box::new(io::sink())))
         .unwrap();
     archive
-        .test_with_options(budget.with_rar50_buffered_decode_limit(0))
+        .test_with_options(budget.with_max_rar50_buffered_member_bytes(0))
         .unwrap();
     assert_eq!(
         archive
-            .test_with_options(budget.with_rar50_buffered_decode_limit(u64::MAX))
+            .test_with_options(budget.with_max_rar50_buffered_member_bytes(u64::MAX))
             .unwrap_err()
             .kind(),
         ErrorKind::ResourceLimit
     );
     assert_eq!(
         archive
-            .test_with_options(budget.with_rar50_dictionary_size_limit(DICTIONARY - 1))
+            .test_with_options(budget.with_max_rar50_dictionary_bytes(DICTIONARY - 1))
             .unwrap_err()
             .kind(),
         ErrorKind::ResourceLimit
@@ -144,10 +144,10 @@ fn filtered_verification_charges_total_output_once_and_preserves_explicit_routin
         Error::TotalOutputLimitExceeded { .. }
     ));
     archive
-        .test_with_options(exact.with_rar50_buffered_decode_limit(0))
+        .test_with_options(exact.with_max_rar50_buffered_member_bytes(0))
         .unwrap();
     archive
-        .test_with_options(exact.with_rar50_buffered_decode_limit(data.len() as u64))
+        .test_with_options(exact.with_max_rar50_buffered_member_bytes(data.len() as u64))
         .unwrap();
 }
 
@@ -454,7 +454,7 @@ fn solid_and_encrypted_verification_preserves_history_and_exact_output_budgets()
             .unwrap();
         assert_eq!(seen, [b"first".to_vec(), b"second".to_vec()]);
         archive
-            .test_with_options(options.with_rar50_buffered_decode_limit(0))
+            .test_with_options(options.with_max_rar50_buffered_member_bytes(0))
             .unwrap();
         if encrypted {
             assert!(archive
@@ -494,7 +494,7 @@ fn split_filtered_encrypted_and_solid_members_use_verification_without_duplicate
         rars::extract_volumes_to_with_options(
             &volumes,
             ArchiveReadOptions::with_optional_password(password)
-                .with_rar50_buffered_decode_limit(u64::MAX),
+                .with_max_rar50_buffered_member_bytes(u64::MAX),
             |meta| {
                 expected.push(meta.name.clone());
                 Ok(Box::new(io::sink()))
@@ -553,13 +553,13 @@ fn fragmented_filtered_verification_charges_once_and_preserves_scratch_limits() 
     })
     .unwrap();
     assert_eq!(seen, [b"payload".to_vec()]);
-    test_volumes_with_options(&volumes, exact.with_rar50_buffered_decode_limit(0)).unwrap();
+    test_volumes_with_options(&volumes, exact.with_max_rar50_buffered_member_bytes(0)).unwrap();
     let scratch =
         rars::Rar50Scratch::new(&*root, 2 * 1024 * 1024).with_filter_memory_limit(128 * 1024);
     test_volumes_with_options(
         &volumes,
         exact
-            .with_rar50_buffered_decode_limit(0)
+            .with_max_rar50_buffered_member_bytes(0)
             .with_rar50_scratch(&scratch),
     )
     .unwrap();
@@ -568,7 +568,7 @@ fn fragmented_filtered_verification_charges_once_and_preserves_scratch_limits() 
         test_volumes_with_options(
             &volumes,
             exact
-                .with_rar50_buffered_decode_limit(0)
+                .with_max_rar50_buffered_member_bytes(0)
                 .with_rar50_scratch(&small)
         )
         .unwrap_err()
