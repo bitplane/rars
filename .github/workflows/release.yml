@@ -525,7 +525,7 @@ jobs:
 
       # pyproject.toml builds Linux wheels with build[uv], and cibuildwheel
       # then repairs them in a uv virtualenv on the host.
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
         if: runner.os == 'Linux'
 
       - uses: pypa/cibuildwheel@v4.3.5
