@@ -256,32 +256,54 @@ pub(super) fn write_stored(
 ) -> Result<()> {
     let mut sums = SplitChecksums::new(first);
     let salvage = walk.options.salvage;
-    let mut reader = packed_reader(
-        LazyChain::new(&mut *walk, first_reader),
-        decryptor,
-        allowance,
-        salvage,
-    )?;
-    let written = match (&mut reader, &sums.hash) {
-        (PackedReader::Plain(chain), None) => crate::stored_copy::copy_crc32(
-            chain,
-            first.unpacked_size,
-            u64::MAX,
-            &mut sums.crc,
-            writer,
-            allowance,
-        )?,
-        // Padding after the unpacked size may hold any bytes.
-        _ => crate::stored_copy::copy(
-            &mut reader,
-            first.unpacked_size,
-            first.encrypted,
-            &mut |chunk: &[u8]| sums.update(chunk),
-            writer,
-            allowance,
-        )?,
+    let written = match decryptor {
+        #[cfg(feature = "encryption")]
+        Some(decryptor) if sums.hash.is_none() => {
+            let cipher = crate::crypto::rar50::Rar50Cipher::new(decryptor.keys.key, decryptor.iv);
+            crate::stored_copy::copy_cbc_crc32(
+                &mut LazyChain::new(&mut *walk, first_reader),
+                &cipher,
+                cipher.iv(),
+                first.unpacked_size,
+                &mut sums.crc,
+                writer,
+                allowance,
+                (!salvage).then_some(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated RAR 5 encrypted stream",
+                    )
+                }),
+            )?
+        }
+        _ => {
+            let mut reader = packed_reader(
+                LazyChain::new(&mut *walk, first_reader),
+                decryptor,
+                allowance,
+                salvage,
+            )?;
+            match (&mut reader, &sums.hash) {
+                (PackedReader::Plain(chain), None) => crate::stored_copy::copy_crc32(
+                    chain,
+                    first.unpacked_size,
+                    u64::MAX,
+                    &mut sums.crc,
+                    writer,
+                    allowance,
+                )?,
+                // Padding after the unpacked size may hold any bytes.
+                _ => crate::stored_copy::copy(
+                    &mut reader,
+                    first.unpacked_size,
+                    first.encrypted,
+                    &mut |chunk: &[u8]| sums.update(chunk),
+                    writer,
+                    allowance,
+                )?,
+            }
+        }
     };
-    drop(reader);
     let last = walk.finish()?;
     if written != last.unpacked_size {
         return Err(Error::InvalidHeader(
