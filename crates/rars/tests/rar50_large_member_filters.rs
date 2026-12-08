@@ -114,8 +114,10 @@ fn an_explicit_filter_too_large_to_apply_whole_is_applied_run_by_run() {
         assert_eq!(archive.read_member(b"code", None).unwrap().unwrap(), data);
         let covered = range.as_ref().map_or(MEMBER, |range| range.len());
         let saved = plain.len() - filtered.len();
+        // Do the size math in 64 bits: plain.len() * covered is ~1.6e12 and
+        // overflows the 32-bit usize that 32-bit targets (armhf) use.
         assert!(
-            saved * 4 > plain.len() * covered / MEMBER,
+            saved as u64 * 4 > plain.len() as u64 * covered as u64 / MEMBER as u64,
             "{range:?} took {} down only to {}",
             plain.len(),
             filtered.len()
