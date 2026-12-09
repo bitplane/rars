@@ -284,7 +284,11 @@ fn a_set_from_stdin_is_decoded_as_its_volumes_arrive() {
                 (version, true, Some(password)),
             ]
         })
+        // The encrypted cases need the `encryption` feature; leave them out
+        // of a build that only enables `write`, so the unencrypted runs below
+        // still test that a member is decoded as its volumes arrive.
         .chain(rar20)
+        .filter(|&(_, _, with_password)| with_password.is_none() || cfg!(feature = "encryption"))
     {
         let case = format!(
             "{version:?} stored={stored} encrypted={}",
