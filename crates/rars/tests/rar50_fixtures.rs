@@ -5332,7 +5332,7 @@ fn rar50_rev5_repair_preserves_reconstruction_and_sink_errors() {
     assert_eq!(written, vec![0]);
 }
 
-#[cfg(target_pointer_width = "32")]
+#[cfg(all(target_pointer_width = "32", feature = "recovery"))]
 #[test]
 fn rar50_rev5_repair_rejects_data_size_above_native_range() {
     let data: Vec<_> = (1..=5)
