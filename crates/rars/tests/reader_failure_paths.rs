@@ -1,6 +1,7 @@
 #![cfg(feature = "write")]
 
 use crate::data;
+use crate::scratch;
 use crate::sinks;
 use crate::volume_size;
 use data::xorshift;
@@ -357,9 +358,10 @@ fn parallel_stored_source_failure_retains_member_context() {
 
 #[test]
 fn removed_file_sources_report_io_with_member_context() {
-    let directory =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/reader-failure-tests");
-    std::fs::create_dir_all(&directory).unwrap();
+    // The published crate installs into the read-only system registry, so the
+    // scratch files go to a suite scratch directory instead of a path reached
+    // from the manifest.
+    let directory = scratch::case("removed-file-sources");
     for (version, encrypted, bytes) in images()
         .into_iter()
         .filter(|(version, _, _)| matches!(version, ArchiveVersion::Rar30 | ArchiveVersion::Rar50))
@@ -473,9 +475,7 @@ fn invalid_stored_hash_records_keep_decode_context() {
 
 #[test]
 fn historical_aes_compressed_member_keeps_source_open_errors() {
-    let directory =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/reader-failure-tests");
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = scratch::case("historical-aes-source-open");
     let path = directory.join(format!("winrar-aes-{}.rar", std::process::id()));
     std::fs::write(
         &path,

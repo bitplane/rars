@@ -5,6 +5,7 @@
 //! written under one is the archive written without one, at any thread count.
 
 use crate::data;
+use crate::scratch;
 
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
 use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
@@ -46,7 +47,11 @@ fn write(
     threads: usize,
     ceiling: Option<u64>,
 ) -> Vec<u8> {
-    let mut resources = WriterResources::default();
+    let root = scratch::case("memory-ceiling");
+    // Streaming writes spool to disk, so give the resources a scratch
+    // directory like the rest of the suite instead of the current
+    // directory, which is read-only on the buildds.
+    let mut resources = WriterResources::default().with_temp_dir(&*root);
     if let Some(ceiling) = ceiling {
         resources = resources.with_max_memory_bytes(ceiling);
     }

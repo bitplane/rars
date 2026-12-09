@@ -5,6 +5,8 @@
 //! grown that history into a window, so many threads run fewer jobs at once
 //! rather than fail, and write what fewer threads do.
 
+use crate::scratch;
+
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
 use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
 
@@ -26,7 +28,10 @@ fn literals(size: usize, seed: u64) -> Vec<u8> {
 /// Two independent 10 MiB members at level 3 with a 4 MiB dictionary, coded
 /// in runs that each search for filters, under a 1 GiB ledger.
 fn write(entries: &[ArchiveEntry], threads: usize) -> Vec<u8> {
-    let resources = WriterResources::default().with_max_memory_bytes(1 << 30);
+    let root = scratch::case("ledger-auto-threads");
+    let resources = WriterResources::default()
+        .with_max_memory_bytes(1 << 30)
+        .with_temp_dir(&*root);
     let mut bytes = Vec::new();
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)

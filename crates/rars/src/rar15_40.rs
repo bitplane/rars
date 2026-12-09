@@ -4053,7 +4053,7 @@ mod tests {
         assert!(matches!(archive.archive_comment(), Err(Error::TooShort)));
     }
 
-    #[cfg(target_pointer_width = "32")]
+    #[cfg(all(target_pointer_width = "32", feature = "encryption"))]
     #[test]
     fn seekable_offsets_above_native_address_size_are_refused() {
         use std::io::{self, Read, Seek, SeekFrom};

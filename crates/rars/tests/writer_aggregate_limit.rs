@@ -77,9 +77,12 @@ fn failed_writes_release_the_group_and_preserve_published_files() {
 
 #[test]
 fn retained_volumes_count_until_copy_and_handoff() {
+    let root = scratch::case("aggregate-retained");
     let builder = builder(ArchiveVersion::Rar50).volume_size(Some(2048));
     let expected = builder.build_volumes(None).unwrap();
-    let resources = WriterResources::default().with_max_memory_bytes(16 << 20);
+    let resources = WriterResources::default()
+        .with_max_memory_bytes(16 << 20)
+        .with_temp_dir(&*root);
     let output = builder.to_volume_output(&resources, None).unwrap();
     let retained = resources.managed_memory_in_use();
     let payload: u64 = output
@@ -151,7 +154,10 @@ fn managed_builder_handles_encrypted_file_comment_and_releases_its_charge() {
         .set_entry_encryption(b"file", None, Some(b"password".to_vec()))
         .unwrap();
 
-    let resources = WriterResources::default().with_max_memory_bytes(16 << 20);
+    let root = scratch::case("aggregate-managed-builder");
+    let resources = WriterResources::default()
+        .with_max_memory_bytes(16 << 20)
+        .with_temp_dir(&*root);
     let output = builder.to_output(&resources, None).unwrap();
     assert!(resources.managed_memory_in_use() >= output.as_bytes().len() as u64);
     let archive = ArchiveReader::read(output.as_bytes()).unwrap();

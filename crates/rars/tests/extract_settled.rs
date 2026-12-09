@@ -924,6 +924,7 @@ fn settling_in_order_opens_each_member_once_the_one_before_has_settled() {
     }
 }
 
+#[cfg(feature = "encryption")]
 #[test]
 fn a_selected_legacy_link_is_made_when_the_next_member_fails_before_it_opens() {
     for version in [ArchiveVersion::Rar20, ArchiveVersion::Rar29] {
