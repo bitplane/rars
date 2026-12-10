@@ -6,6 +6,8 @@ mod volumes;
 use crate::output_links::{create_link_output, link_source_path};
 use crate::output_staging::{refused_output, ExtractionStaging, FileIdentity, OverwritePolicy};
 use crate::output_tree::{OutputTree, TreeEntry};
+#[cfg(any(unix, windows))]
+pub(crate) use dir::extract_volume_runs;
 pub use dir::{
     extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
     Stopped,

@@ -165,6 +165,12 @@ pub enum StopReason {
         volume: VolumeId,
         offset: u64,
     },
+    /// The volume's headers run to `headers` bytes, not the `size` it was given.
+    VolumeSize {
+        volume: VolumeId,
+        size: u64,
+        headers: u64,
+    },
 }
 
 /// Where each byte of a RAR 1.5 to 4 or RAR 5 volume set of stored members
@@ -208,6 +214,7 @@ struct Volume {
     recorded: Option<u64>,
     position: Option<u64>,
     last: bool,
+    size: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -262,6 +269,18 @@ impl VolumeMap {
             ..Volume::default()
         });
         VolumeId(self.volumes.len() - 1)
+    }
+
+    /// Says how long the volume is, so headers that run past it, or end short of it, stop the map.
+    pub fn set_size(&mut self, volume: VolumeId, size: u64) {
+        self.volumes[volume.0].size = Some(size);
+        self.check_size(volume);
+    }
+
+    /// None until the end block fixes it, since RAR records no volume length up front.
+    pub fn len(&self, volume: VolumeId) -> Option<u64> {
+        let volume = &self.volumes[volume.0];
+        volume.ended.then_some(volume.cursor)
     }
 
     pub fn name_hint(&self, volume: VolumeId) -> Option<&str> {
@@ -396,6 +415,7 @@ impl VolumeMap {
             }
         }
         self.advance(volume);
+        self.check_size(volume);
         self.reorder();
         self.resolve();
         if self.stopped.is_some() {
@@ -887,6 +907,20 @@ impl VolumeMap {
         }
         for (volume, starts) in self.volumes.iter_mut().zip(starts) {
             volume.starts = starts;
+        }
+    }
+
+    fn check_size(&mut self, id: VolumeId) {
+        let volume = &self.volumes[id.0];
+        let Some(size) = volume.size else {
+            return;
+        };
+        if volume.cursor > size {
+            self.stop_with(StopReason::VolumeSize {
+                volume: id,
+                size,
+                headers: volume.cursor,
+            });
         }
     }
 
