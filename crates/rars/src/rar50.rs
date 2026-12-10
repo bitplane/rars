@@ -32,6 +32,35 @@ pub(crate) mod producer;
 pub(crate) mod write;
 
 pub use extract::{extract_volumes_to, extract_volumes_to_with_redirections};
+
+/// BLAKE2sp, the hash RAR 5 records for a member, fed the contents in order.
+pub struct Blake2sp(blake2sp::Hasher);
+
+impl Blake2sp {
+    pub fn new() -> Self {
+        Self(blake2sp::Hasher::new())
+    }
+
+    pub fn update(&mut self, contents: &[u8]) {
+        self.0.update(contents);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        self.0.finalize()
+    }
+}
+
+impl Default for Blake2sp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for Blake2sp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Blake2sp").finish_non_exhaustive()
+    }
+}
 pub(crate) use extract::{packed_bytes, CommentChecksum};
 #[cfg(feature = "write")]
 #[allow(deprecated)]
@@ -598,6 +627,19 @@ impl FileHeader {
 }
 
 impl Archive {
+    /// Holds no data, so reading a member from it fails.
+    pub(crate) fn from_mapped_headers(main: MainHeader, blocks: Vec<Block>) -> Self {
+        Self {
+            sfx_offset: 0,
+            main,
+            blocks,
+            source: ArchiveSource::Memory(Arc::from(Vec::new())),
+            key_cache: Arc::default(),
+            truncation: None,
+            damage: Vec::new(),
+        }
+    }
+
     /// A copy holding only the member at `index`, which a non-solid archive needs alone to decode.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn with_only_member(&self, index: usize) -> Self {
@@ -3017,21 +3059,7 @@ where
                 }
                 HEAD_END => {
                     main.rewrite_metadata_complete &= next == archive_len;
-                    // A block with no room for the vint reads as no flags rather
-                    // than as a broken archive. Hand-built and truncated archives
-                    // do turn up with an empty end block, and the field only says
-                    // whether to look for another volume.
-                    let flags = read_vint_at(
-                        &parsed.header,
-                        parsed.type_specific_range.start,
-                        parsed.type_specific_range.end,
-                    )
-                    .map(|(flags, _)| flags)
-                    .unwrap_or(0);
-                    blocks.push(Block::End(EndHeader {
-                        block: parsed.block,
-                        flags,
-                    }));
+                    blocks.push(Block::End(end_header(parsed)));
                     break;
                 }
                 _ => blocks.push(Block::Unknown(parsed.block)),
@@ -4031,6 +4059,82 @@ fn read_vint_at(input: &[u8], offset: usize, end: usize) -> Result<(u64, usize)>
         shift += 7;
     }
     Err(Error::InvalidHeader("RAR 5 vint is too long"))
+}
+
+/// A header block whose every byte the volume map holds, read as the archive walk reads it.
+pub(crate) enum MappedBlock {
+    Main(MainHeader),
+    HeaderEncryption,
+    Block(Box<Block>),
+}
+
+/// None until `prefix` holds the size field, which RAR 5 caps at three bytes.
+pub(crate) fn mapped_header_len(prefix: &[u8]) -> Option<Result<usize>> {
+    const MAX_SIZE_LEN: usize = 3;
+    match read_vint_at(prefix, 4, prefix.len()) {
+        Ok((size, len)) if len <= MAX_SIZE_LEN => Some(
+            usize_from_u64(size, "RAR 5 header size overflows usize").map(|size| 4 + len + size),
+        ),
+        Ok(_) => Some(Err(Error::InvalidHeader("RAR 5 header size is too long"))),
+        Err(Error::TooShort) if prefix.len() < 4 + MAX_SIZE_LEN => None,
+        Err(Error::TooShort) => Some(Err(Error::InvalidHeader("RAR 5 header size is too long"))),
+        Err(error) => Some(Err(error)),
+    }
+}
+
+/// Returns the block and where the next one starts, as the archive walk reads it.
+pub(crate) fn parse_mapped_block(
+    header: Vec<u8>,
+    offset: usize,
+    expect_main: bool,
+) -> Result<(MappedBlock, usize)> {
+    let (size, size_len) = read_vint_at(&header, 4, header.len())?;
+    let prefix = HeaderPrefix {
+        crc: u32::from_le_bytes([header[0], header[1], header[2], header[3]]),
+        size,
+        size_len,
+        plaintext: true,
+    };
+    let len = header.len();
+    let control = crate::read_control::ReadControl::new(None);
+    let parsed = parse_block_header_image(header, offset, usize::MAX, 0, prefix, len, &control)?;
+    let next = parsed.next_offset;
+    let block = match parsed.block.header_type {
+        HEAD_CRYPT if expect_main => MappedBlock::HeaderEncryption,
+        HEAD_MAIN if expect_main => MappedBlock::Main(parse_main_header_bytes(&parsed)?),
+        _ if expect_main => return Err(Error::InvalidHeader("RAR 5 main header is missing")),
+        HEAD_FILE => MappedBlock::Block(Box::new(Block::File(parse_file_header_bytes(&parsed)?))),
+        HEAD_SERVICE => {
+            MappedBlock::Block(Box::new(Block::Service(parse_file_header_bytes(&parsed)?)))
+        }
+        HEAD_CRYPT => {
+            return Err(Error::UnsupportedFeature {
+                version: crate::version::ArchiveVersion::Rar50,
+                feature: "RAR 5 encrypted headers",
+            })
+        }
+        HEAD_END => MappedBlock::Block(Box::new(Block::End(end_header(parsed)))),
+        _ => MappedBlock::Block(Box::new(Block::Unknown(parsed.block))),
+    };
+    Ok((block, next))
+}
+
+fn end_header(parsed: ParsedBlockHeader) -> EndHeader {
+    // A block with no room for the vint reads as no flags rather
+    // than as a broken archive. Hand-built and truncated archives
+    // do turn up with an empty end block, and the field only says
+    // whether to look for another volume.
+    let flags = read_vint_at(
+        &parsed.header,
+        parsed.type_specific_range.start,
+        parsed.type_specific_range.end,
+    )
+    .map(|(flags, _)| flags)
+    .unwrap_or(0);
+    EndHeader {
+        block: parsed.block,
+        flags,
+    }
 }
 
 fn usize_from_u64(value: u64, message: &'static str) -> Result<usize> {

@@ -1,0 +1,558 @@
+use super::*;
+use crate::builder::Builder;
+use crate::version::ArchiveVersion;
+use std::collections::HashMap;
+
+fn stored_set(members: &[(&[u8], Vec<u8>)], volume_size: usize) -> Vec<Vec<u8>> {
+    build_set(members, volume_size, |builder| builder.store(true))
+}
+
+fn build_set(
+    members: &[(&[u8], Vec<u8>)],
+    volume_size: usize,
+    configure: impl FnOnce(Builder) -> Builder,
+) -> Vec<Vec<u8>> {
+    let mut builder = configure(Builder::new(ArchiveVersion::Rar50)).volume_size(Some(volume_size));
+    for (name, data) in members {
+        builder
+            .add_bytes(name.to_vec(), data.clone(), None, None)
+            .unwrap();
+    }
+    builder.build_volumes(None).unwrap()
+}
+
+fn three_members() -> Vec<(&'static [u8], Vec<u8>)> {
+    vec![
+        (b"one.bin", contents(3000, 1)),
+        (b"two.bin", contents(20, 2)),
+        (b"three.bin", contents(5000, 3)),
+    ]
+}
+
+fn contents(len: usize, seed: u32) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect()
+}
+
+fn shuffled<T>(mut items: Vec<T>, seed: u64) -> Vec<T> {
+    let mut state = seed | 1;
+    for index in (1..items.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        items.swap(index, (state % (index as u64 + 1)) as usize);
+    }
+    items
+}
+
+fn pieces(volumes: &[Vec<u8>], piece: usize) -> Vec<(usize, u64, usize)> {
+    volumes
+        .iter()
+        .enumerate()
+        .flat_map(|(volume, bytes)| {
+            (0..bytes.len())
+                .step_by(piece)
+                .map(move |start| (volume, start as u64, piece.min(bytes.len() - start)))
+        })
+        .collect()
+}
+
+fn needs_offer(map: &VolumeMap, volume: VolumeId, offset: u64, len: usize) -> bool {
+    map.place(volume, offset, len as u64)
+        .iter()
+        .any(|segment| matches!(segment.place, Place::Header | Place::Unknown))
+}
+
+fn slice(bytes: &[u8], range: &std::ops::Range<u64>) -> Vec<u8> {
+    let end = (range.end as usize).min(bytes.len());
+    let start = (range.start as usize).min(end);
+    bytes[start..end].to_vec()
+}
+
+// Offers what the map says it needs from `volumes` until it needs nothing they hold.
+fn settle(map: &mut VolumeMap, ids: &[VolumeId], volumes: &[Vec<u8>]) {
+    settle_except(map, ids, volumes, &[]);
+}
+
+// `settle`, with the `missing` ranges never received.
+fn settle_except(
+    map: &mut VolumeMap,
+    ids: &[VolumeId],
+    volumes: &[Vec<u8>],
+    missing: &[(usize, std::ops::Range<u64>)],
+) {
+    loop {
+        let mut offered = false;
+        for (volume, range) in map.needed() {
+            let index = ids.iter().position(|&id| id == volume).unwrap();
+            let mut end = range.end;
+            for (_, gap) in missing
+                .iter()
+                .filter(|(gap_volume, _)| *gap_volume == index)
+            {
+                if gap.start <= range.start && range.start < gap.end {
+                    end = range.start;
+                } else if range.start < gap.start {
+                    end = end.min(gap.start);
+                }
+            }
+            let bytes = slice(&volumes[index], &(range.start..end));
+            if !bytes.is_empty() {
+                map.offer(volume, range.start, &bytes);
+                offered = true;
+            }
+        }
+        if !offered {
+            return;
+        }
+    }
+}
+
+// Registers every volume, offers each piece whose placement needs it, in the given order, then settles.
+fn map_pieces(volumes: &[Vec<u8>], order: &[(usize, u64, usize)]) -> (VolumeMap, Vec<VolumeId>) {
+    let mut map = VolumeMap::new();
+    let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
+    for &(volume, start, len) in order {
+        if needs_offer(&map, ids[volume], start, len) {
+            let bytes = &volumes[volume][start as usize..start as usize + len];
+            map.offer(ids[volume], start, bytes);
+        }
+    }
+    settle(&mut map, &ids, volumes);
+    (map, ids)
+}
+
+// Rebuilds each member's contents from the map's placements, by name.
+fn rebuild(map: &VolumeMap, ids: &[VolumeId], volumes: &[Vec<u8>]) -> HashMap<Vec<u8>, Vec<u8>> {
+    let names: HashMap<MemberId, MappedMember> = map
+        .members()
+        .into_iter()
+        .map(|member| (member.id, member))
+        .collect();
+    let mut outputs: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for (index, bytes) in volumes.iter().enumerate() {
+        for segment in map.place(ids[index], 0, bytes.len() as u64) {
+            let data = &bytes[segment.start as usize..(segment.start + segment.len) as usize];
+            match segment.place {
+                Place::Member { member, offset } => {
+                    let member = &names[&member];
+                    let output = outputs
+                        .entry(member.name.clone())
+                        .or_insert_with(|| vec![0; member.size as usize]);
+                    output[offset as usize..offset as usize + data.len()].copy_from_slice(data);
+                }
+                Place::Header | Place::Service { .. } => {}
+                Place::Unknown => panic!("volume {index} has unknown bytes at {}", segment.start),
+            }
+        }
+    }
+    outputs
+}
+
+#[test]
+fn shuffled_pieces_place_every_member_byte() {
+    let members = three_members();
+    let volumes = stored_set(&members, 1500);
+    assert!(volumes.len() > 4);
+    let order = shuffled(pieces(&volumes, 37), 7);
+    let (map, ids) = map_pieces(&volumes, &order);
+
+    let outputs = rebuild(&map, &ids, &volumes);
+    for (name, data) in &members {
+        assert_eq!(
+            outputs.get(*name),
+            Some(data),
+            "{}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    assert_eq!(outputs.len(), members.len());
+    assert!(map.stop().is_none());
+}
+
+fn placements(map: &VolumeMap, ids: &[VolumeId], volumes: &[Vec<u8>]) -> Vec<Vec<Segment>> {
+    ids.iter()
+        .zip(volumes)
+        .map(|(&id, bytes)| map.place(id, 0, bytes.len() as u64))
+        .collect()
+}
+
+#[cfg(feature = "recovery")]
+#[test]
+fn recovery_record_is_service_data_and_never_held() {
+    let members = three_members();
+    let volumes = build_set(&members, 1500, |builder| {
+        builder.store(true).recovery_percent(Some(20))
+    });
+    let mut map = VolumeMap::new();
+    let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
+    let mut most_held = 0;
+    for (volume, start, len) in shuffled(pieces(&volumes, 64), 3) {
+        if needs_offer(&map, ids[volume], start, len) {
+            map.offer(
+                ids[volume],
+                start,
+                &volumes[volume][start as usize..start as usize + len],
+            );
+            most_held = most_held.max(map.held_bytes());
+        }
+    }
+    settle(&mut map, &ids, &volumes);
+
+    let mut recovery = 0;
+    for segments in placements(&map, &ids, &volumes) {
+        for segment in segments {
+            if let Place::Service { service, .. } = segment.place {
+                if map.service_name(service) == Some(&b"RR"[..]) {
+                    recovery += segment.len;
+                }
+            }
+        }
+    }
+    assert!(recovery > 1000, "only {recovery} recovery bytes");
+    assert!(most_held <= volumes.len() * 4096, "held {most_held} bytes");
+    assert_eq!(map.held_bytes(), 0);
+    let outputs = rebuild(&map, &ids, &volumes);
+    for (name, data) in &members {
+        assert_eq!(outputs.get(*name), Some(data));
+    }
+}
+
+#[test]
+fn a_map_fed_only_what_it_needs_answers_like_the_original() {
+    let volumes = build_set(&three_members(), 1500, |builder| {
+        builder
+            .store(true)
+            .recovery_percent(cfg!(feature = "recovery").then_some(10))
+    });
+    let (original, ids) = map_pieces(&volumes, &shuffled(pieces(&volumes, 50), 11));
+
+    let mut fresh = VolumeMap::new();
+    let fresh_ids: Vec<_> = volumes.iter().map(|_| fresh.add_volume(None)).collect();
+    settle(&mut fresh, &fresh_ids, &volumes);
+
+    assert_eq!(fresh.needed(), Vec::new());
+    assert_eq!(
+        placements(&fresh, &fresh_ids, &volumes),
+        placements(&original, &ids, &volumes)
+    );
+    assert_eq!(fresh.members(), original.members());
+    for (&a, &b) in ids.iter().zip(&fresh_ids) {
+        assert_eq!(original.position(a), fresh.position(b));
+    }
+}
+
+#[test]
+fn a_withheld_first_piece_holds_back_its_volume_and_the_split_member_after_it() {
+    let members: Vec<(&[u8], Vec<u8>)> = vec![(b"big.bin", contents(12_000, 4))];
+    let volumes = stored_set(&members, 2000);
+    assert!(volumes.len() >= 5);
+    let middle = volumes.len() / 2;
+    let withheld = 0..40u64;
+    let mut map = VolumeMap::new();
+    let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
+    for (volume, start, len) in shuffled(pieces(&volumes, 40), 5) {
+        if !(volume == middle && start == withheld.start)
+            && needs_offer(&map, ids[volume], start, len)
+        {
+            map.offer(
+                ids[volume],
+                start,
+                &volumes[volume][start as usize..][..len],
+            );
+        }
+    }
+    settle_except(&mut map, &ids, &volumes, &[(middle, withheld.clone())]);
+
+    let unknown = |map: &VolumeMap, volume: usize| {
+        map.place(ids[volume], 0, volumes[volume].len() as u64)
+            .iter()
+            .filter(|segment| segment.place == Place::Unknown)
+            .map(|segment| segment.len)
+            .sum::<u64>()
+    };
+    assert_eq!(unknown(&map, middle), volumes[middle].len() as u64);
+    assert!(unknown(&map, middle + 1) > 0);
+    assert_eq!(unknown(&map, middle - 1), 0);
+    assert!(map
+        .needed()
+        .iter()
+        .any(|(volume, range)| *volume == ids[middle] && range.start < withheld.end));
+
+    let placeable = map.offer(ids[middle], 0, &volumes[middle][..withheld.end as usize]);
+    settle(&mut map, &ids, &volumes);
+    assert!(placeable.iter().any(|(volume, _)| *volume == ids[middle]));
+    assert_eq!(unknown(&map, middle), 0);
+    assert_eq!(unknown(&map, middle + 1), 0);
+    assert_eq!(rebuild(&map, &ids, &volumes)[&b"big.bin"[..]], members[0].1);
+}
+
+#[test]
+fn offering_a_withheld_piece_reports_the_ranges_it_frees() {
+    let members: Vec<(&[u8], Vec<u8>)> = vec![(b"big.bin", contents(6000, 8))];
+    let volumes = stored_set(&members, 2000);
+    let mut map = VolumeMap::new();
+    let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
+    let first = 0..volumes[0].len() as u64;
+    settle_except(&mut map, &ids, &volumes, &[(0, first)]);
+    let second = map.place(ids[1], 0, volumes[1].len() as u64);
+    let held_back: Vec<_> = second
+        .iter()
+        .filter(|segment| segment.place == Place::Unknown)
+        .map(|segment| segment.start..segment.start + segment.len)
+        .collect();
+    assert_eq!(held_back.len(), 1);
+
+    let mut freed = Vec::new();
+    while let Some((_, range)) = map
+        .needed()
+        .into_iter()
+        .find(|(volume, _)| *volume == ids[0])
+    {
+        freed.extend(map.offer(ids[0], range.start, &slice(&volumes[0], &range)));
+    }
+    assert!(freed.contains(&(ids[1], held_back[0].clone())), "{freed:?}");
+}
+
+#[test]
+fn volumes_are_ordered_from_their_headers_not_their_names() {
+    let volumes = stored_set(&three_members(), 1500);
+    let order = shuffled((0..volumes.len()).collect(), 13);
+    let mut map = VolumeMap::new();
+    let mut ids = vec![None; volumes.len()];
+    for &index in &order {
+        ids[index] = Some(map.add_volume(Some(&format!("{:08x}.bin", index * 7919 + 17))));
+    }
+    let ids: Vec<VolumeId> = ids.into_iter().map(Option::unwrap).collect();
+    assert_eq!(map.name_hint(ids[0]), Some("00000011.bin"));
+    settle(&mut map, &ids, &volumes);
+
+    for (index, &id) in ids.iter().enumerate() {
+        assert_eq!(map.position(id), Some(index as u64));
+    }
+    assert_eq!(map.first_volume(), Some(ids[0]));
+    assert_eq!(map.last_volume(), Some(*ids.last().unwrap()));
+}
+
+#[test]
+fn a_member_split_across_three_volumes_lands_at_its_offsets() {
+    let members: Vec<(&[u8], Vec<u8>)> = vec![
+        (b"lead.bin", contents(100, 9)),
+        (b"split.bin", contents(2500, 10)),
+    ];
+    let volumes = stored_set(&members, 1200);
+    let (map, ids) = map_pieces(&volumes, &shuffled(pieces(&volumes, 29), 17));
+    let split = map
+        .members()
+        .into_iter()
+        .find(|member| member.name == b"split.bin")
+        .unwrap();
+
+    let mut parts = Vec::new();
+    for (index, segments) in placements(&map, &ids, &volumes).into_iter().enumerate() {
+        for segment in segments {
+            if let Place::Member { member, offset } = segment.place {
+                if member == split.id {
+                    let read = &volumes[index][segment.start as usize..][..segment.len as usize];
+                    assert_eq!(
+                        read,
+                        &members[1].1[offset as usize..][..segment.len as usize]
+                    );
+                    parts.push((index, offset, segment.len));
+                }
+            }
+        }
+    }
+    assert!(parts.len() >= 3, "{parts:?}");
+    let mut next = 0;
+    for &(_, offset, len) in &parts {
+        assert_eq!(offset, next);
+        next += len;
+    }
+    assert_eq!(next, 2500);
+}
+
+#[test]
+fn members_report_the_checksums_of_their_contents() {
+    let members = three_members();
+    for blake2sp in [false, true] {
+        let volumes = build_set(&members, 1500, |builder| {
+            builder.store(true).blake2sp(blake2sp)
+        });
+        let (map, _) = map_pieces(&volumes, &shuffled(pieces(&volumes, 100), 19));
+        let mapped = map.members();
+        assert_eq!(mapped.len(), members.len());
+        for (member, (name, data)) in mapped.iter().zip(&members) {
+            assert_eq!(&member.name[..], *name);
+            assert_eq!(member.size, data.len() as u64);
+            let expected = if blake2sp {
+                let mut hasher = crate::rar50::Blake2sp::new();
+                for chunk in data.chunks(77) {
+                    hasher.update(chunk);
+                }
+                MemberChecksum::Blake2sp(hasher.finalize())
+            } else {
+                MemberChecksum::Crc32(crate::crc32::crc32(data))
+            };
+            assert_eq!(member.checksum, Some(expected));
+        }
+    }
+}
+
+#[test]
+fn a_compressed_member_stops_the_map_for_good() {
+    let members: Vec<(&[u8], Vec<u8>)> = vec![
+        (b"stored.bin", contents(2000, 21)),
+        (b"packed.txt", vec![b'a'; 4000]),
+    ];
+    let volumes = build_set(&members, 100_000, |builder| builder);
+    assert_eq!(volumes.len(), 1);
+    let (mut map, ids) = map_pieces(&volumes, &pieces(&volumes, 500));
+
+    let Some(StopReason::NotStored { volume, name, .. }) = map.stop() else {
+        panic!("{:?}", map.stop());
+    };
+    assert_eq!((volume, &name[..]), (ids[0], &b"packed.txt"[..]));
+    let outputs = rebuild_known(&map, &ids, &volumes);
+    assert_eq!(outputs[&b"stored.bin"[..]], members[0].1);
+    assert!(!outputs.contains_key(&b"packed.txt"[..]));
+
+    let before = placements(&map, &ids, &volumes);
+    assert_eq!(map.offer(ids[0], 0, &volumes[0]), Vec::new());
+    assert_eq!(map.needed(), Vec::new());
+    assert_eq!(placements(&map, &ids, &volumes), before);
+    assert!(matches!(map.stop(), Some(StopReason::NotStored { .. })));
+}
+
+// `rebuild` for a map that may leave some bytes unknown.
+fn rebuild_known(
+    map: &VolumeMap,
+    ids: &[VolumeId],
+    volumes: &[Vec<u8>],
+) -> HashMap<Vec<u8>, Vec<u8>> {
+    let names: HashMap<MemberId, MappedMember> = map
+        .members()
+        .into_iter()
+        .map(|member| (member.id, member))
+        .collect();
+    let mut outputs: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for (index, segments) in placements(map, ids, volumes).into_iter().enumerate() {
+        for segment in segments {
+            if let Place::Member { member, offset } = segment.place {
+                let member = &names[&member];
+                let output = outputs
+                    .entry(member.name.clone())
+                    .or_insert_with(|| vec![0; member.size as usize]);
+                output[offset as usize..][..segment.len as usize].copy_from_slice(
+                    &volumes[index][segment.start as usize..][..segment.len as usize],
+                );
+            }
+        }
+    }
+    outputs
+}
+
+// The volume and offset of the second file header, and its length.
+fn second_file_header(volumes: &[Vec<u8>]) -> (usize, usize, usize) {
+    for (index, volume) in volumes.iter().enumerate() {
+        let archive = crate::ArchiveReader::read(volume).unwrap();
+        let files: Vec<_> = archive.as_rar50().unwrap().files().cloned().collect();
+        if let Some(file) = files
+            .iter()
+            .find(|file| !file.is_split_before() && file.name == b"three.bin")
+        {
+            let start = file.block.offset;
+            return (index, start, file.block.data_range.start - start);
+        }
+    }
+    panic!("no header for three.bin");
+}
+
+#[test]
+fn a_damaged_header_stops_the_map_until_its_bytes_pass() {
+    let volumes = stored_set(&three_members(), 1500);
+    let (index, start, len) = second_file_header(&volumes);
+    let mut damaged = volumes.clone();
+    damaged[index][start + len - 2] ^= 0x40;
+    let (mut map, ids) = map_pieces(&damaged, &shuffled(pieces(&damaged, 31), 23));
+
+    assert_eq!(
+        map.stop(),
+        Some(StopReason::HeaderChecksum {
+            volume: ids[index],
+            offset: start as u64
+        })
+    );
+    let after = map.place(ids[index], (start + len) as u64, 1);
+    assert_eq!(after[0].place, Place::Unknown);
+
+    let mut other = volumes[index][start..start + len].to_vec();
+    other[1] ^= 0x01;
+    assert_eq!(map.offer(ids[index], start as u64, &other), Vec::new());
+    assert!(matches!(
+        map.stop(),
+        Some(StopReason::HeaderChecksum { .. })
+    ));
+
+    let placeable = map.offer(
+        ids[index],
+        start as u64,
+        &volumes[index][start..start + len],
+    );
+    assert!(placeable
+        .iter()
+        .any(|(volume, range)| *volume == ids[index] && range.start == start as u64));
+    settle(&mut map, &ids, &volumes);
+    assert_eq!(map.stop(), None);
+
+    let (clean, clean_ids) = map_pieces(&volumes, &pieces(&volumes, 31));
+    assert_eq!(
+        placements(&map, &ids, &volumes),
+        placements(&clean, &clean_ids, &volumes)
+    );
+}
+
+#[test]
+fn a_volume_from_the_map_matches_reading_it_whole() {
+    let volumes = build_set(&three_members(), 1500, |builder| {
+        builder
+            .store(true)
+            .recovery_percent(cfg!(feature = "recovery").then_some(10))
+    });
+    let (map, ids) = map_pieces(&volumes, &shuffled(pieces(&volumes, 45), 29));
+    for (&id, bytes) in ids.iter().zip(&volumes) {
+        let mapped = map.archive(id).unwrap();
+        let read = crate::ArchiveReader::read(bytes).unwrap();
+        let (mapped, read) = (mapped.as_rar50().unwrap(), read.as_rar50().unwrap());
+        assert_eq!(mapped.main, read.main);
+        assert_eq!(mapped.blocks, read.blocks);
+    }
+}
+
+#[test]
+fn headers_split_across_pieces_parse_without_being_offered_again() {
+    let volumes = stored_set(&three_members(), 1500);
+    let mut map = VolumeMap::new();
+    let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
+    let mut order = pieces(&volumes, 5);
+    order.reverse();
+    for (volume, start, len) in order {
+        if needs_offer(&map, ids[volume], start, len) {
+            map.offer(
+                ids[volume],
+                start,
+                &volumes[volume][start as usize..][..len],
+            );
+        }
+    }
+    assert_eq!(map.needed(), Vec::new());
+    assert_eq!(map.held_bytes(), 0);
+    assert_eq!(rebuild(&map, &ids, &volumes).len(), 3);
+}
