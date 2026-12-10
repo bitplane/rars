@@ -16,11 +16,34 @@ const LOOKAHEAD: u64 = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VolumeId(usize);
 
+#[cfg(any(unix, windows))]
+impl VolumeId {
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+
+    pub(crate) fn from_index(index: usize) -> Self {
+        Self(index)
+    }
+}
+
 /// A member of the set: the volume its first part is in and where that part's header starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MemberId {
     volume: VolumeId,
     header: u64,
+}
+
+impl MemberId {
+    /// The volume its first part is in.
+    pub fn volume(&self) -> VolumeId {
+        self.volume
+    }
+
+    /// Where the header of its first part starts in that part's volume.
+    pub fn header_offset(&self) -> u64 {
+        self.header
+    }
 }
 
 /// A service block, such as a recovery record, by its volume and header offset.
@@ -72,8 +95,14 @@ pub struct MappedMember {
     /// None until the header of its last part is known, or when none is recorded.
     pub checksum: Option<MemberChecksum>,
     pub is_directory: bool,
+    /// A symbolic link, junction, hard link or file copy rather than a plain file.
+    pub is_link: bool,
+    /// Its name, time and attributes, as its first part's header records them.
+    pub meta: crate::ExtractedEntryMeta,
     /// Its known parts, in order.
     pub parts: Vec<MemberPart>,
+    /// Whether the part that ends it is known, so `parts` is all of them.
+    pub ends: bool,
 }
 
 /// The run of a member's contents one volume holds.
@@ -209,6 +238,8 @@ struct FilePart {
     split_before: bool,
     split_after: bool,
     is_directory: bool,
+    is_link: bool,
+    meta: crate::ExtractedEntryMeta,
     checksum: Option<MemberChecksum>,
     part_crc32: Option<u32>,
 }
@@ -240,6 +271,16 @@ impl VolumeMap {
     /// The volume's place in its set, counting the first as 0, once its headers or name hint say.
     pub fn position(&self, volume: VolumeId) -> Option<u64> {
         self.volumes[volume.0].position
+    }
+
+    pub fn family(&self) -> Option<crate::ArchiveFamily> {
+        self.volumes
+            .iter()
+            .find_map(|volume| volume.family)
+            .map(|family| match family {
+                Family::Rar15 => crate::ArchiveFamily::Rar15To40,
+                Family::Rar50 => crate::ArchiveFamily::Rar50Plus,
+            })
     }
 
     pub fn first_volume(&self) -> Option<VolumeId> {
@@ -412,7 +453,10 @@ impl VolumeMap {
                         size: 0,
                         checksum: None,
                         is_directory: part.is_directory,
+                        is_link: part.is_link,
+                        meta: part.meta.clone(),
                         parts: Vec::new(),
+                        ends: false,
                     });
                     members.len() - 1
                 });
@@ -422,6 +466,7 @@ impl VolumeMap {
                 }
                 if !part.split_after {
                     mapped.checksum = part.checksum;
+                    mapped.ends = true;
                 }
                 mapped.parts.push(MemberPart {
                     volume: id,
@@ -651,6 +696,8 @@ impl VolumeMap {
                     split_before: file.is_split_before(),
                     split_after: file.is_split_after(),
                     is_directory: file.is_directory(),
+                    is_link: file.redirection.is_some(),
+                    meta: crate::rar50_meta(&file.metadata()),
                     checksum: rar50_checksum(file),
                     part_crc32: file.data_crc32.filter(|_| file.is_split_after()),
                 })
@@ -719,6 +766,12 @@ impl VolumeMap {
                     split_before: file.is_split_before(),
                     split_after: file.is_split_after(),
                     is_directory: file.is_directory(),
+                    is_link: crate::extraction_links::is_legacy_symlink(
+                        u64::from(file.host_os),
+                        u64::from(file.attr),
+                        file.is_directory(),
+                    ),
+                    meta: crate::rar15_40_meta(&file.metadata()),
                     checksum: (last_part && !file.is_directory())
                         .then_some(MemberChecksum::Crc32(file.file_crc)),
                     part_crc32: (!last_part).then_some(file.file_crc),
