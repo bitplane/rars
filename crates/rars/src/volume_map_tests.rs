@@ -565,3 +565,30 @@ fn headers_split_across_pieces_parse_without_being_offered_again() {
 
 #[path = "volume_map_rar15_40_tests.rs"]
 mod rar15_40;
+
+#[test]
+fn a_volume_runs_to_its_end_block_and_a_size_that_disagrees_stops_the_map() {
+    let volumes = stored_set(&three_members(), 4000);
+    let len = volumes[0].len() as u64;
+    let mut map = VolumeMap::new();
+    let first = map.add_volume(None);
+    map.offer(first, 0, &volumes[0][..100]);
+    assert_eq!(map.len(first), None);
+
+    map.offer(first, 0, &volumes[0]);
+    assert_eq!(map.len(first), Some(len));
+    map.set_size(first, len);
+    assert_eq!(map.stop(), None);
+
+    let second = map.add_volume(None);
+    map.set_size(second, 50);
+    map.offer(second, 0, &volumes[1]);
+    assert_eq!(
+        map.stop(),
+        Some(StopReason::VolumeSize {
+            volume: second,
+            size: 50,
+            headers: volumes[1].len() as u64,
+        })
+    );
+}
