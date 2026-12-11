@@ -377,6 +377,12 @@ fn a_member_split_across_three_volumes_lands_at_its_offsets() {
         next += len;
     }
     assert_eq!(next, 2500);
+    let (last, rest) = split.parts.split_last().unwrap();
+    for part in rest {
+        let slice = &members[1].1[part.offset as usize..][..part.len as usize];
+        assert_eq!(part.crc32, Some(crate::crc32::crc32(slice)));
+    }
+    assert_eq!(last.crc32, None);
 }
 
 #[test]
@@ -556,3 +562,6 @@ fn headers_split_across_pieces_parse_without_being_offered_again() {
     assert_eq!(map.held_bytes(), 0);
     assert_eq!(rebuild(&map, &ids, &volumes).len(), 3);
 }
+
+#[path = "volume_map_rar15_40_tests.rs"]
+mod rar15_40;

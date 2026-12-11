@@ -834,6 +834,20 @@ impl CommentHeader {
 }
 
 impl Archive {
+    /// Holds no data, so reading a member from it fails.
+    pub(crate) fn from_mapped_headers(main: MainHeader, blocks: Vec<Block>) -> Self {
+        Self {
+            sfx_offset: 0,
+            main,
+            blocks,
+            source: ArchiveSource::Memory(Arc::from(Vec::new())),
+            key_cache: Arc::default(),
+            truncation: None,
+            skipped: Vec::new(),
+            damage: Vec::new(),
+        }
+    }
+
     /// A copy holding only the member at `index`, which a non-solid archive needs alone to decode.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn with_only_member(&self, index: usize) -> Self {
@@ -3669,6 +3683,102 @@ fn checked_file_block_next(
         return Err(Error::TooShort);
     }
     Ok(next)
+}
+
+/// A header block whose every byte the volume map holds, read as the archive walk reads it.
+pub(crate) enum MappedBlock {
+    /// With the archive comment RAR 1.5 to 2.9 could nest inside it.
+    Main(MainHeader, Option<CommentHeader>),
+    Block(Block),
+}
+
+/// A header's length, or how much of its start is needed to tell.
+pub(crate) enum MappedHeaderLen {
+    Len(usize),
+    Need(usize),
+}
+
+pub(crate) fn mapped_header_len(prefix: &[u8]) -> Result<MappedHeaderLen> {
+    const OWNER_FIELDS: usize = 18;
+    let Some(&[low, high]) = prefix.get(5..7) else {
+        return Ok(MappedHeaderLen::Need(7));
+    };
+    let head_size = usize::from(u16::from_le_bytes([low, high]));
+    if head_size < 7 {
+        return Err(Error::InvalidHeader("RAR 1.5 block header is too short"));
+    }
+    let flags = u16::from_le_bytes([prefix[3], prefix[4]]);
+    if prefix[2] == SUB_HEAD && flags & LONG_BLOCK != 0 && head_size >= OWNER_FIELDS {
+        if prefix.len() < OWNER_FIELDS {
+            return Ok(MappedHeaderLen::Need(OWNER_FIELDS));
+        }
+        return Ok(MappedHeaderLen::Len(
+            head_size + unix_owner_names_size(prefix),
+        ));
+    }
+    Ok(MappedHeaderLen::Len(head_size))
+}
+
+/// Returns the block at `offset` from the start of the volume, and where the next one starts.
+pub(crate) fn parse_mapped_block(
+    header: &[u8],
+    offset: usize,
+    expect_main: bool,
+) -> Result<(MappedBlock, usize)> {
+    let mut block = parse_block_header(header, 0)?;
+    let at = |offset: usize, total: usize| {
+        offset
+            .checked_add(total)
+            .ok_or(Error::InvalidHeader("RAR 1.5 block size overflows usize"))
+    };
+    if expect_main {
+        if block.head_type != MAIN_HEAD {
+            return Err(Error::InvalidHeader("RAR 1.5 main header is missing"));
+        }
+        let main = parse_main_header(header, &block)?;
+        block.offset = offset;
+        let comment = nested_main_comment(header, &block, offset)?;
+        let next = at(offset, usize::from(block.head_size))?;
+        return Ok((MappedBlock::Main(main, comment), next));
+    }
+    let total = block_total_size(&block)?;
+    let relative = block.clone();
+    block.offset = offset;
+    let (mapped, next) = match block.head_type {
+        FILE_HEAD | NEWSUB_HEAD => {
+            let mut file = parse_file_like_header(header, relative, 0)?;
+            let next = at(
+                offset,
+                file_block_total_size(&block, total, file.pack_size)?,
+            )?;
+            file.block.offset = offset;
+            file.packed_range = packed_range(0, next, file.pack_size);
+            let mapped = if block.head_type == FILE_HEAD {
+                Block::File(file)
+            } else {
+                let kind = classify_new_sub(&file.name);
+                Block::NewSub(NewSubHeader { file, kind })
+            };
+            (mapped, next)
+        }
+        COMM_HEAD => {
+            let mut comment = parse_comment_header(header, relative)?;
+            let next = at(offset, total)?;
+            comment.block.offset = offset;
+            comment.packed_range = offset + COMMENT_HEADER_SIZE..next;
+            (Block::Comment(comment), next)
+        }
+        PROTECT_HEAD => (
+            protect_block(header, block, 0, total, offset, &mut Vec::new())?,
+            at(offset, total)?,
+        ),
+        ENDARC_HEAD => (
+            Block::End(parse_end_header(header, block)),
+            at(offset, total)?,
+        ),
+        _ => (Block::Unknown(block), at(offset, total)?),
+    };
+    Ok((MappedBlock::Block(mapped), next))
 }
 
 /// Called only after full packed-size conversion and the next block extent have
