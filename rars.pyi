@@ -144,6 +144,8 @@ class Symlinks(str, Enum):
 class Error(Exception):
     member: str | None
     """The member the error is about, when known; set on every error `on_member_error` is given."""
+    written: list[Path] | None
+    """Raised by `extract` or `extractall`, what it left on disk; see `extractall`. None elsewhere."""
 
 class BadRarFile(Error):
     """The archive is damaged or malformed. In a volume set, `volume_index` names
@@ -197,6 +199,8 @@ class UnsafeLinkWarning(UserWarning): ...
 
 class Cancelled(Exception):
     """A CancellationToken or progress callback stopped the call. Not a rars.Error."""
+    written: list[Path] | None
+    """Raised by `extract` or `extractall`, what it left on disk; see `extractall`. None elsewhere."""
 
 @final
 class ProgressEvent:
@@ -428,7 +432,11 @@ class RarFile:
         keep_broken: bool = False,
         mark_of_the_web: _MarkOfTheWeb = ...,
     ) -> list[Path]:
-        """`on_member_error` works as in `testrar`, and no output of a failed member is kept.
+        """Any exception it raises, a callback's own included, carries `written`: the paths
+        left on disk, listed as the return value lists them, followed with `in_place=True`
+        by any file opened in place that never verified, such as one cut off by cancelling.
+        Removing them removes everything the call wrote.
+        `on_member_error` works as in `testrar`, and no output of a failed member is kept.
         `keep_broken=True`, with `salvage=True`, keeps it under its own name, holding what
         was delivered for it, unless it failed on its password.
         `restore_modes` sets the recorded modes on Unix, and 0o444 on a DOS read-only file.
