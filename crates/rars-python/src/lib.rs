@@ -4,7 +4,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyByteArray, PyBytes, PyList, PyModule, PyString, PyTuple, PyType};
 use pyo3::{create_exception, PyErr};
 use rars_rs::extract_engine::{Arriving, VolumeSelection, VolumeSet};
-use rars_rs::extract_engine::{DirExtraction, DirMode, Outputs};
+use rars_rs::extract_engine::{DirExtraction, DirMode, Outputs, Stopped};
 use rars_rs::filename::LegacyNameEncoding;
 use rars_rs::output_links::Settled;
 use rars_rs::output_staging::OverwritePolicy;
@@ -1619,10 +1619,12 @@ impl RarFile {
                     false,
                 )
             })
-            .map_err(map_error)
+            .map_err(PyStopped::from)
         };
-        finished(&progress, extracted)?
-            .warn(py)?
+        let (extracted, written) = left_on_disk(extracted);
+        finished(&progress, extracted)
+            .and_then(|extracted| extracted.warn(py))
+            .map_err(|error| with_written(py, error, written))?
             .into_iter()
             .next()
             .ok_or_else(|| PyKeyError::new_err("member has no extractable payload"))
@@ -1672,6 +1674,11 @@ impl RarFile {
     /// security zone alone, `"everything"` its whole `Zone.Identifier` stream,
     /// download URLs included, or `"off"` none. On macOS either of the first
     /// two carries the archive's quarantine; elsewhere it does nothing.
+    ///
+    /// Any exception it raises, a callback's own included, carries `written`:
+    /// the paths left on disk, listed as the return value lists them, followed
+    /// with `in_place=True` by any file opened in place that never verified,
+    /// such as one cut off by cancelling.
     ///
     /// `on_member_error` carries on past members that fail, as `testrar` does,
     /// and none of their output is kept. It can't be combined with `members`.
@@ -1795,9 +1802,12 @@ impl RarFile {
                     keep_broken,
                 )
             })
-            .map_err(map_error)
+            .map_err(PyStopped::from)
         };
-        finished(&progress, MemberErrors::finish(&member_errors, extracted))?.warn(py)
+        let (extracted, written) = left_on_disk(extracted);
+        finished(&progress, MemberErrors::finish(&member_errors, extracted))
+            .and_then(|extracted| extracted.warn(py))
+            .map_err(|error| with_written(py, error, written))
     }
 
     /// `volumes` works as in `extractall`.
@@ -2546,13 +2556,15 @@ impl RarFile {
         mode: OutputMode,
         progress: Option<&Arc<ReadProgress>>,
         keep_broken: bool,
-    ) -> PyResult<Extracted> {
+    ) -> Result<Extracted, PyStopped> {
         let first = &self.archive;
         let chosen = |index: usize| selected.is_none_or(|selected| selected.contains(&index));
         if let Some(progress) = progress {
             self.begin_set(py, volumes, options, progress, &chosen);
         }
-        self.extract_prepared_set(py, volumes, prepared, options, |volumes| {
+        // Set however the call ends: a `volumes` iterator's own exception replaces the result.
+        let kept = Mutex::new(None);
+        let extracted = self.extract_prepared_set(py, volumes, prepared, options, |volumes| {
             let outputs = Mutex::new(ExtractOutputs::new(
                 out_dir,
                 first,
@@ -2585,11 +2597,28 @@ impl RarFile {
                 ),
                 None => rars_rs::extract_engine::extract_volumes(set, options, &outputs),
             };
-            outputs
+            let finished = outputs
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .finish(result)
-        })
+                .finish(result);
+            // Returned as an error too, so the set's own context is added to it.
+            let error = finished.as_ref().err().map(|stopped| stopped.error.clone());
+            *lock(&kept) = Some(finished);
+            error.map_or(Ok(()), Err)
+        });
+        let kept = kept.into_inner().unwrap_or_else(|e| e.into_inner());
+        match (extracted, kept) {
+            (Ok(()), Some(Ok(extracted))) => Ok(extracted),
+            (Ok(()), _) => unreachable!("the set's extraction ended in an error it returned"),
+            (Err(error), kept) => Err(PyStopped {
+                error,
+                written: match kept {
+                    Some(Ok(extracted)) => extracted.paths,
+                    Some(Err(stopped)) => stopped.written,
+                    None => Vec::new(),
+                },
+            }),
+        }
     }
 
     /// One pass over the set, so solid history and split members decode once.
@@ -3862,6 +3891,8 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let error = py.get_type::<Error>();
     // Set on the errors `on_member_error` is given; None elsewhere unless a subclass says.
     error.setattr("member", py.None())?;
+    // Set on what `extract` and `extractall` raise.
+    error.setattr("written", py.None())?;
     m.add("Error", error)?;
     let bad_rar_file = py.get_type::<BadRarFile>();
     bad_rar_file.setattr("volume_index", py.None())?;
@@ -3896,7 +3927,9 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("UnsafeArchivePath", py.get_type::<UnsafeArchivePath>())?;
     m.add("LimitExceeded", py.get_type::<LimitExceeded>())?;
     m.add("UnsafeLinkWarning", py.get_type::<UnsafeLinkWarning>())?;
-    m.add("Cancelled", py.get_type::<Cancelled>())?;
+    let cancelled = py.get_type::<Cancelled>();
+    cancelled.setattr("written", py.None())?;
+    m.add("Cancelled", cancelled)?;
     let enums = PyModule::from_code(py, ENUMS, c"rars/_enums.py", c"rars._enums")?;
     for name in [
         "ArchiveVersion",
@@ -4403,7 +4436,7 @@ impl<'a> ExtractOutputs<'a> {
         }
     }
 
-    fn finish(self, result: rars_rs::Result<()>) -> rars_rs::Result<Extracted> {
+    fn finish(self, result: rars_rs::Result<()>) -> Result<Extracted, Stopped> {
         self.outputs.finish(result)
     }
 }
@@ -4460,12 +4493,15 @@ fn extract_archive<S: Selection>(
     mode: OutputMode,
     progress: Option<Arc<ReadProgress>>,
     keep_broken: bool,
-) -> rars_rs::Result<Extracted> {
+) -> Result<Extracted, Stopped> {
     if options
         .cancellation
         .is_some_and(rars_rs::ReadCancellation::is_cancelled)
     {
-        return Err(rars_rs::Error::Cancelled);
+        return Err(Stopped {
+            error: rars_rs::Error::Cancelled,
+            written: Vec::new(),
+        });
     }
     let outputs = Mutex::new(ExtractOutputs::new(
         out_dir,
@@ -4502,6 +4538,38 @@ fn watched<'a>(
         Some(progress) => progress.watch(options),
         None => options,
     }
+}
+
+/// An extraction's exception, and the paths it left on disk.
+struct PyStopped {
+    error: PyErr,
+    written: Vec<PathBuf>,
+}
+
+impl From<Stopped> for PyStopped {
+    fn from(stopped: Stopped) -> Self {
+        Self {
+            error: map_error(stopped.error),
+            written: stopped.written,
+        }
+    }
+}
+
+/// What an extraction left on disk, whether or not it failed: an error after it still needs it.
+fn left_on_disk(extracted: Result<Extracted, PyStopped>) -> (PyResult<Extracted>, Vec<PathBuf>) {
+    match extracted {
+        Ok(extracted) => {
+            let written = extracted.paths.clone();
+            (Ok(extracted), written)
+        }
+        Err(stopped) => (Err(stopped.error), stopped.written),
+    }
+}
+
+/// Any exception can carry it, a callback's own included; one that refuses an attribute goes without.
+fn with_written(py: Python<'_>, error: PyErr, written: Vec<PathBuf>) -> PyErr {
+    let _ = error.value(py).setattr("written", written);
+    error
 }
 
 fn finished<T>(progress: &Option<Arc<ReadProgress>>, result: PyResult<T>) -> PyResult<T> {
@@ -5671,7 +5739,8 @@ mod tests {
                 false,
             )
             .map(|extracted| extracted.paths)
-            .unwrap_err();
+            .unwrap_err()
+            .error;
             assert_eq!(error.kind(), rars_rs::ErrorKind::PasswordRequired);
             assert!(!directory.join("last").exists());
             let paths = extract_archive(

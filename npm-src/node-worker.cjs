@@ -288,12 +288,14 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
       }
       return { written, skipped };
     },
+    written,
   };
 }
 
 // The next volume of a set, waited for while the main thread pulls it from the caller's
 // iterator: the engine runs synchronously, so this blocks the worker until it arrives.
-function nextVolume(feed) {
+// `stopped` is polled while it waits, and the call ends with `cancelledError()` once it says so.
+function nextVolume(feed, stopped = () => false, cancelledError) {
   if (feed === undefined) return undefined;
   const { receiveMessageOnPort } = require("node:worker_threads");
   const fsSync = require("node:fs");
@@ -301,7 +303,9 @@ function nextVolume(feed) {
     Atomics.store(feed.flag, 0, 0);
     feed.port.postMessage("next");
     for (;;) {
-      Atomics.wait(feed.flag, 0, 0);
+      while (Atomics.wait(feed.flag, 0, 0, 50) === "timed-out") {
+        if (stopped()) throw cancelledError();
+      }
       const received = receiveMessageOnPort(feed.port);
       if (received !== undefined) {
         const reply = received.message;

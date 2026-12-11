@@ -232,7 +232,12 @@ export function createApi(runtime) {
           ...payload, sources: this._sources.slice(0, 1), volumeFeed: feed.channel,
         }, { ...options, transfer: feed.transfer });
       } catch (error) {
-        throw feed.failure ?? error;
+        if (feed.failure === undefined) throw error;
+        // What an extraction that stopped left on disk; client.js attaches it the same way.
+        if (error?.written !== undefined && typeof feed.failure === "object" && feed.failure !== null) {
+          try { feed.failure.written = error.written; } catch {}
+        }
+        throw feed.failure;
       } finally {
         feed.close();
       }
@@ -301,6 +306,7 @@ export function createApi(runtime) {
      * or "skip", as unrar's -ol, -ola and -ol-.
      * `onMemberError` carries on past members that fail, writing none of their output, unless
      * `keepBroken`, which needs `salvage`, keeps what was delivered for each.
+     * What it throws carries `written`, the files left on disk, as it would have returned them.
      */
     async extractAll(directory, options) {
       assertOpen(this);
@@ -350,7 +356,7 @@ export function createApi(runtime) {
         keepBroken,
         readOptions: this._readOptions(operation),
         password: operation.password ?? this._password,
-      }, operation);
+      }, { ...operation, stoppable: true });
       // A link that could lead out of the directory is skipped, as Python warns with UnsafeLinkWarning.
       for (const link of skipped) {
         globalThis.process?.emitWarning?.(
@@ -744,6 +750,7 @@ export function createApi(runtime) {
     const rarError = new RarError(error?.code ?? "INTERNAL", error?.message ?? String(error), error?.details);
     // Set on the errors onMemberError is given: the name of the member that failed.
     if (error?.member !== undefined) rarError.member = error.member;
+    if (error?.written !== undefined) rarError.written = error.written;
     return rarError;
   });
 

@@ -266,4 +266,5 @@ fn extract_into(
         .into_inner()
         .expect("outputs lock poisoned")
         .finish(result)
+        .map_err(|stopped| stopped.error)
 }

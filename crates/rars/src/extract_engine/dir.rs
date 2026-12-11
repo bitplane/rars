@@ -91,22 +91,43 @@ impl<'a> DirExtraction<'a> {
         self.engine.publish_waiter()
     }
 
-    /// Members verified before a failure stay published, with their times and modes; the rest
-    /// never reach their destinations.
-    pub fn finish(mut self, result: crate::Result<()>) -> crate::Result<ExtractedDir> {
-        if let Err(error) = result.and_then(|()| self.engine.queued_failure()) {
-            // The extraction error wins over one publishing or restoring what verified.
-            let _ = restore_output_metadata(&self.engine.abandon());
-            return Err(error);
-        }
-        let outputs = self.engine.publish()?;
-        restore_output_metadata(&outputs)?;
-        let mut paths: Vec<_> = outputs.into_iter().map(|output| output.path).collect();
+    /// Members verified before a failure stay published, with their times and modes, and are
+    /// reported with the error; the rest never reach their destinations.
+    pub fn finish(mut self, result: crate::Result<()>) -> Result<ExtractedDir, Stopped> {
+        let (ended, result) = match result.and_then(|()| self.engine.queued_failure()) {
+            Err(error) => {
+                let ended = self.engine.abandon();
+                // The extraction error wins over one restoring what verified.
+                let _ = restore_output_metadata(&ended.published);
+                (ended, Err(error))
+            }
+            Ok(()) => {
+                let (ended, published) = self.engine.publish_reporting();
+                let restored = restore_output_metadata(&ended.published).map_err(Into::into);
+                (ended, published.and(restored))
+            }
+        };
+        let mut paths: Vec<_> = ended
+            .published
+            .into_iter()
+            .map(|output| output.path)
+            .collect();
         if self.listed_once {
             let mut seen = HashSet::new();
             paths.reverse();
             paths.retain(|path| seen.insert(path.clone()));
             paths.reverse();
+        }
+        if let Err(error) = result {
+            for path in ended.left_in_place {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+            return Err(Stopped {
+                error,
+                written: paths,
+            });
         }
         let skipped_links = std::mem::take(
             &mut *self
@@ -119,6 +140,14 @@ impl<'a> DirExtraction<'a> {
             skipped_links,
         })
     }
+}
+
+/// An extraction that failed or was cancelled, and what it left on disk.
+#[derive(Debug)]
+pub struct Stopped {
+    pub error: crate::Error,
+    /// Listed as [`ExtractedDir::paths`] is, then the in-place outputs that never verified.
+    pub written: Vec<std::path::PathBuf>,
 }
 
 /// Where [`extract_archive`] writes: [`DirExtraction`], or a wrapper around an engine.

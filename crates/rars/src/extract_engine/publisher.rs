@@ -507,6 +507,42 @@ pub(crate) struct Publisher {
     notes_created: bool,
     /// A failure was handed on, and the run has not ended: its handler let it go on.
     failure_given: bool,
+    /// Where each output queued in place is: one a failure holds back stays there unpublished.
+    queued_in_place: Option<Vec<PathBuf>>,
+}
+
+/// What a run left on disk.
+pub(crate) struct Ended {
+    pub(crate) published: Vec<ExtractedOutput>,
+    /// Outputs written in place that never published.
+    pub(crate) left_in_place: Vec<PathBuf>,
+}
+
+impl Ended {
+    fn new(published: Vec<ExtractedOutput>, queued_in_place: Option<Vec<PathBuf>>) -> Self {
+        let mut ended = Self {
+            published,
+            left_in_place: Vec::new(),
+        };
+        if let Some(queued) = queued_in_place {
+            let published: HashSet<&Path> =
+                ended.published.iter().map(|o| o.path.as_path()).collect();
+            let left: Vec<PathBuf> = queued
+                .into_iter()
+                .filter(|path| !published.contains(path.as_path()))
+                .collect();
+            ended.left_in_place = left;
+        }
+        ended
+    }
+
+    /// Adds outputs left in place elsewhere, and keeps those still on disk.
+    pub(crate) fn left_in_place(mut self, more: Vec<PathBuf>) -> Self {
+        self.left_in_place.extend(more);
+        self.left_in_place
+            .retain(|path| std::fs::symlink_metadata(path).is_ok());
+        self
+    }
 }
 
 impl Publisher {
@@ -520,6 +556,7 @@ impl Publisher {
             retired: 0,
             notes_created: false,
             failure_given: false,
+            queued_in_place: in_place.then(Vec::new),
         }
     }
 
@@ -598,6 +635,9 @@ impl Publisher {
             _ => None,
         };
         self.in_flight.push_back(path);
+        if let Some(queued) = &mut self.queued_in_place {
+            queued.push(output.path.clone());
+        }
         self.queued += 1;
         self.queue.submit(verified);
     }
@@ -625,25 +665,30 @@ impl Publisher {
         }
     }
 
-    pub(crate) fn finish(mut self) -> crate::Result<Vec<ExtractedOutput>> {
+    /// What was published, and the first failure if any.
+    pub(crate) fn finish(mut self) -> (Ended, crate::Result<()>) {
         self.go_on();
         let (mut state, failures) = self.queue.finish();
+        let outputs = Ended::new(std::mem::take(&mut state.outputs), self.queued_in_place);
         if let Some(failure) = failures.into_iter().next() {
-            return Err(failure);
+            return (outputs, Err(failure));
         }
-        for (path, modified) in &state.directory_times {
-            crate::output_times::set_modified_time(path, *modified)?;
-        }
-        Ok(std::mem::take(&mut state.outputs))
+        let times = state
+            .directory_times
+            .iter()
+            .try_for_each(|(path, modified)| {
+                crate::output_times::set_modified_time(path, *modified).map_err(Into::into)
+            });
+        (outputs, times)
     }
 
     /// What was published before a failure; what is held behind it stays unpublished.
-    pub(crate) fn abandon(self) -> Vec<ExtractedOutput> {
+    pub(crate) fn abandon(self) -> Ended {
         let (mut state, _) = self.queue.finish();
         for (path, modified) in &state.directory_times {
             let _ = crate::output_times::set_modified_time(path, *modified);
         }
-        std::mem::take(&mut state.outputs)
+        Ended::new(std::mem::take(&mut state.outputs), self.queued_in_place)
     }
 }
 
@@ -663,5 +708,40 @@ fn directory_time(
         Ok(_) => Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn published(path: &Path) -> ExtractedOutput {
+        ExtractedOutput {
+            name: Vec::new(),
+            stored: PathBuf::new(),
+            path: path.to_path_buf(),
+            meta: crate::ExtractedEntryMeta::new(Vec::new(), None, 0o100600, false),
+            restore_metadata: false,
+            restore_mode: false,
+            restore_time: false,
+        }
+    }
+
+    #[test]
+    fn outputs_held_in_place_behind_a_failure_are_left_if_still_there() {
+        let root = crate::scratch::case("publisher-left-in-place");
+        for name in ["kept", "failed", "held", "dropped"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let queued = ["kept", "failed", "held", "gone"].map(|name| root.join(name));
+
+        let ended = Ended::new(vec![published(&queued[0])], Some(queued.to_vec()))
+            .left_in_place(vec![root.join("dropped"), root.join("missing")]);
+
+        assert_eq!(ended.published.len(), 1);
+        assert_eq!(
+            ended.left_in_place,
+            ["failed", "held", "dropped"].map(|name| root.join(name))
+        );
     }
 }

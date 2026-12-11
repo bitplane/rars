@@ -71,6 +71,12 @@ export class RarArchive {
    * can't be combined with `members`. `keepBroken`, on an archive opened with `salvage` and
    * with `onMemberError`, keeps each failed member's file under its own name, holding what
    * was delivered for it, unless it failed on its password.
+   *
+   * When it stops early, on an error, its `signal` aborting, or a callback throwing, what it
+   * throws, the `AbortError` or the callback's own exception included, carries `written`: the
+   * files and links left on disk, listed as they would have been returned. Removing them
+   * removes everything it wrote. An abort takes effect at the next mebibyte decoded, member
+   * written or volume waited for.
    */
   extractAll(directory: NodePath, options?: ReadOptions & MemberErrorOptions & {
     keepBroken?: boolean;

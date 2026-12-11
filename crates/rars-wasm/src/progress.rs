@@ -11,10 +11,12 @@ use wasm_bindgen::prelude::*;
 
 thread_local! {
     static CALLBACK: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
+    static THROWN: RefCell<Option<JsValue>> = const { RefCell::new(None) };
 }
 
 /// Runs `run` with `callback` receiving `(phase, completed, total)`, `total` undefined while unknown.
 pub(crate) fn watching<T>(callback: Option<js_sys::Function>, run: impl FnOnce() -> T) -> T {
+    THROWN.with(|thrown| *thrown.borrow_mut() = None);
     CALLBACK.with(|slot| *slot.borrow_mut() = callback);
     let result = run();
     CALLBACK.with(|slot| *slot.borrow_mut() = None);
@@ -25,20 +27,33 @@ pub(crate) fn active() -> bool {
     CALLBACK.with(|slot| slot.borrow().is_some())
 }
 
-/// A callback that throws can't stop the engine from here, so its exception is dropped;
-/// the worker owns cancellation.
+/// A throwing callback stops a read at its next count, as [`thrown`] says; the worker stops writes.
 pub(crate) fn report(phase: &str, completed: u64, total: Option<u64>) {
     CALLBACK.with(|slot| {
         if let Some(callback) = slot.borrow().as_ref() {
             let total = total.map_or(JsValue::UNDEFINED, |total| (total as f64).into());
-            let _ = callback.call3(
+            let called = callback.call3(
                 &JsValue::NULL,
                 &phase.into(),
                 &(completed as f64).into(),
                 &total,
             );
+            if let Err(error) = called {
+                THROWN.with(|thrown| {
+                    thrown.borrow_mut().get_or_insert(error);
+                });
+            }
         }
     })
+}
+
+/// What the callback threw to stop the read [`watching`] ran.
+pub(crate) fn thrown() -> Option<JsValue> {
+    THROWN.with(|thrown| thrown.borrow_mut().take())
+}
+
+fn stopping() -> bool {
+    THROWN.with(|thrown| thrown.borrow().is_some())
 }
 
 /// The core's write progress, named with Python's phases.
@@ -139,6 +154,9 @@ impl Write for Counted {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let written = self.writer.write(bytes)?;
         self.count.add(written as u64);
+        if stopping() {
+            return Err(io::Error::other("the progress callback stopped the read"));
+        }
         Ok(written)
     }
 

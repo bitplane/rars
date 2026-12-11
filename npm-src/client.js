@@ -1,3 +1,11 @@
+// What an extraction that stopped left on disk, on whatever it threw that can carry it.
+function withWritten(error, written) {
+  if (written !== undefined && typeof error === "object" && error !== null) {
+    try { error.written = written; } catch {}
+  }
+  return error;
+}
+
 export function createClient(spawnWorker) {
   let worker;
   let sequence = 0;
@@ -50,30 +58,44 @@ export function createClient(spawnWorker) {
     }
   }
 
+  // Ends the active task with `error`. One that can stop where it can say what it wrote
+  // is asked to, and the error carries that; any other is stopped wherever it has got to.
+  function stopTask(task, error) {
+    if (task.stop === undefined) {
+      stopWorker();
+      finish(task, () => task.reject(error));
+      return;
+    }
+    if (task.stopping !== undefined) return;
+    task.stopping = error;
+    detach(task);
+    Atomics.store(task.stop, 0, 1);
+  }
+
   function handleMessage(message) {
     if (!active || message.id !== active.id) return;
     const task = active;
+    if (task.stopping !== undefined) {
+      if (message.progress || message.memberError) return;
+      const written = message.error ? message.error.written : message.result?.written;
+      finish(task, () => task.reject(withWritten(task.stopping, written)));
+      return;
+    }
     if (message.progress) {
       try {
         task.onProgress?.(message.progress);
       } catch (error) {
-        if (active === task) {
-          stopWorker();
-          finish(task, () => task.reject(error));
-        }
+        if (active === task) stopTask(task, error);
       }
       return;
     }
     // A failed member the engine went past. What the callback throws ends the call; the
-    // engine doesn't wait for the callback, so it is stopped wherever it has got to.
+    // engine doesn't wait for the callback, so it stops wherever it has got to.
     if (message.memberError) {
       try {
         task.onMemberError?.(errorFactory(message.memberError));
       } catch (error) {
-        if (active === task) {
-          stopWorker();
-          finish(task, () => task.reject(error));
-        }
+        if (active === task) stopTask(task, error);
       }
       return;
     }
@@ -87,14 +109,13 @@ export function createClient(spawnWorker) {
   function abortTask(task) {
     const abortError = new DOMException("The operation was aborted", "AbortError");
     if (active === task) {
-      stopWorker();
-      finish(task, () => task.reject(abortError));
+      stopTask(task, abortError);
       return;
     }
     const index = queue.indexOf(task);
     if (index >= 0) queue.splice(index, 1);
     detach(task);
-    task.reject(abortError);
+    task.reject(withWritten(abortError, task.stop === undefined ? undefined : []));
   }
 
   function runNext() {
@@ -123,10 +144,14 @@ export function createClient(spawnWorker) {
     setErrorFactory(factory) { errorFactory = factory; },
     request(operation, payload, options = {}) {
       return new Promise((resolve, reject) => {
+        const stop = options.stoppable && typeof SharedArrayBuffer === "function"
+          ? new Int32Array(new SharedArrayBuffer(4))
+          : undefined;
         const task = {
           id: ++sequence,
           operation,
-          payload,
+          payload: stop === undefined ? payload : { ...payload, stop },
+          stop,
           resolve,
           reject,
           signal: options.signal,
@@ -135,7 +160,7 @@ export function createClient(spawnWorker) {
           transfer: options.transfer,
         };
         if (task.signal?.aborted) {
-          reject(new DOMException("The operation was aborted", "AbortError"));
+          reject(withWritten(new DOMException("The operation was aborted", "AbortError"), stop && []));
           return;
         }
         task.abort = () => abortTask(task);
