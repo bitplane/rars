@@ -1215,9 +1215,10 @@ impl RarFile {
             if matches!(result, Ok(Ok(()))) {
                 count.finish();
             }
-            result
+            (result, progress::thrown())
         });
-        if let Some(error) = raised.into_inner() {
+        let (result, thrown) = result;
+        if let Some(error) = raised.into_inner().or(thrown) {
             return Err(error);
         }
         if let Some(report) = report {

@@ -198,6 +198,8 @@ export class RarError extends Error {
   readonly details?: unknown;
   /** The member that failed, on the errors `onMemberError` is given. */
   readonly member?: string;
+  /** On an error `extractAll()` or `extract()` throws, the files left on disk; see `extractAll()`. */
+  readonly written?: readonly string[];
 }
 
 export class RarEntry {

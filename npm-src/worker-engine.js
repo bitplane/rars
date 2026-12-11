@@ -3,6 +3,13 @@ function codedError(code, message) {
 }
 
 function errorRecord(error) {
+  const record = errorFields(error);
+  // What an extraction that stopped left on disk.
+  if (Array.isArray(error?.written)) record.written = error.written;
+  return record;
+}
+
+function errorFields(error) {
   const message = error?.message ?? String(error);
   // Native Node filesystem errors carry errno/syscall. Keep the public category
   // consistent with WASM I/O errors and retain the platform-specific cause.
@@ -224,9 +231,17 @@ function producedBytes(result) {
 export function startWorker(port, wasm, platform) {
   port.onMessage(async (message) => {
     const { id, operation, payload } = message;
-    // The engine calls this while it works, a mebibyte or a stage at a time.
-    const report = message.progress
-      ? (phase, completed, total) => port.post({ id, progress: { operation, phase, completed, total } })
+    // Set by the client to stop the call where it can report what it wrote.
+    const stop = payload?.stop;
+    const stopped = () => stop !== undefined && Atomics.load(stop, 0) !== 0;
+    const cancelledError = () => Object.assign(new Error("operation cancelled"), { code: "CANCELLED" });
+    // The engine calls this while it works, a mebibyte or a stage at a time. What it
+    // throws stops a read at the bytes it counts next.
+    const report = message.progress || stop !== undefined
+      ? (phase, completed, total) => {
+        if (message.progress) port.post({ id, progress: { operation, phase, completed, total } });
+        if (stopped()) throw cancelledError();
+      }
       : undefined;
     // A member that fails is posted as it happens, and the engine carries on past it;
     // the client gives it to the caller's onMemberError. A callback can't cross the
@@ -236,7 +251,7 @@ export function startWorker(port, wasm, platform) {
       : undefined;
     // Volumes as they arrive come from the caller, not from where the set was opened.
     let notFound = payload?.volumeFeed === undefined ? payload?.volumeNotFound : undefined;
-    const nextVolume = platform.nextVolume?.(payload?.volumeFeed);
+    const nextVolume = platform.nextVolume?.(payload?.volumeFeed, stopped, cancelledError);
     // The file each volume was read from, by index, where there was one.
     const files = () => [...(payload?.sources ?? []).map((source) => source?.kind === "path" ? source.path : undefined),
       ...(nextVolume?.paths ?? [])];
@@ -273,9 +288,21 @@ export function startWorker(port, wasm, platform) {
             case "readLink": result = archive.readLink(payload.index, payload.password, payload.readOptions); break;
             case "extract": {
               const output = platform.extractor(payload.directory, payload);
-              archive.extractEach(payload.indices, payload.password, payload.readOptions,
-                payload.flatten, platform.posix, payload.symlinks ?? "inside", output.deliver, output.readLink,
-                nextVolume, report, memberError, payload.keepBroken ?? false);
+              const deliver = (entry, bytes) => {
+                if (stopped()) throw cancelledError();
+                output.deliver(entry, bytes);
+              };
+              try {
+                archive.extractEach(payload.indices, payload.password, payload.readOptions,
+                  payload.flatten, platform.posix, payload.symlinks ?? "inside", deliver, output.readLink,
+                  nextVolume, report, memberError,
+                  payload.keepBroken ?? false);
+              } catch (error) {
+                // What verified stays, its times and modes set; the caller is told what it is.
+                try { output.finish(); } catch {}
+                throw Object.assign(typeof error === "object" && error !== null ? error : new Error(String(error)),
+                  { written: output.written });
+              }
               result = output.finish();
               break;
             }
