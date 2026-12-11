@@ -572,7 +572,16 @@ impl Error {
     /// Names the volume a member failed in, counting the first as 0, unless
     /// the error names a volume already or no member.
     pub(crate) fn in_member_volume(self, index: usize) -> Self {
-        if self.volume_index().is_some() || self.entry_context().is_none() {
+        if self.entry_context().is_none() {
+            return self;
+        }
+        self.in_volume(index)
+    }
+
+    /// Names the volume the error came from, counting the first as 0, unless
+    /// it names one already.
+    pub(crate) fn in_volume(self, index: usize) -> Self {
+        if self.volume_index().is_some() || matches!(self, Self::Cancelled) {
             return self;
         }
         Self::InVolume {

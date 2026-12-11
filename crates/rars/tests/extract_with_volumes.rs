@@ -446,6 +446,34 @@ fn a_missing_volume_is_reported_the_same_inside_and_between_members() {
 }
 
 #[test]
+fn a_later_volume_whose_headers_cannot_be_read_is_named() {
+    for version in VERSIONS {
+        let (_, volumes) = build_set(version, true);
+        let mut damages = vec![volumes[2][..10].to_vec()];
+        // Past the marker, in the first header's checksum, where 1.3 records none.
+        if version != ArchiveVersion::Rar13 {
+            let mut flipped = volumes[2].clone();
+            flipped[8] ^= 0xff;
+            damages.push(flipped);
+        }
+        for damaged in damages {
+            let unreadable = ArchiveReader::read_owned(damaged.clone()).unwrap_err();
+            let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
+            let later = volumes[1..].iter().enumerate().map(|(index, volume)| {
+                ArchiveReader::read_owned(if index == 1 { &damaged } else { volume }.clone())
+            });
+            let (_, open) = collector();
+            let error = first
+                .extract_with_volumes(later, ArchiveReadOptions::new(), open)
+                .unwrap_err();
+            assert_eq!(error.volume_index(), Some(2), "{version:?}: {error}");
+            assert_eq!(error.root_cause(), unreadable.root_cause(), "{version:?}");
+            assert!(error.to_string().starts_with("in volume 3: "), "{error}");
+        }
+    }
+}
+
+#[test]
 #[cfg(feature = "encryption")]
 fn rar3_volumes_rars_writes_record_their_numbers() {
     // Each volume's number, after checking its end block's data CRC covers

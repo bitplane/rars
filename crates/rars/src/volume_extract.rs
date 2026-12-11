@@ -276,7 +276,7 @@ impl<'p, 'o, A: PlacedVolume> VolumeFeed<'p, 'o, A> {
         }
         let volume = self.volumes.next().transpose();
         self.ended = !matches!(volume, Ok(Some(_)));
-        let volume = volume?;
+        let volume = volume.map_err(|error| error.in_volume(self.index))?;
         self.index += 1;
         if let Some(volume) = &volume {
             let number = volume.volume_number();
