@@ -113,15 +113,19 @@ async function discoverVolumes(wasm, source, password, platform, options) {
   }
 }
 
-// The path a set opened by path looked for and didn't find, added to the missing-volume
-// error for that volume, as Python's MissingVolume has it.
-function nameMissingVolume(error, notFound) {
-  if (error?.code !== "MISSING_VOLUME" || notFound === undefined
-      || error.details?.volumeIndex !== notFound.index) {
-    return error;
+// The file of the volume an error names, as Python's errors carry it. A set opened by
+// path names the volume it looked for and didn't find in the message too, as Python's
+// MissingVolume has it.
+function nameVolume(error, notFound, files) {
+  const index = error?.details?.volumeIndex;
+  if (index === undefined) return error;
+  if (error.code === "MISSING_VOLUME") {
+    if (notFound === undefined || index !== notFound.index) return error;
+    error.message += `: ${notFound.path}`;
+    error.details.path = notFound.path;
+  } else if (files[index] !== undefined) {
+    error.details.path = files[index];
   }
-  error.message += `: ${notFound.path}`;
-  error.details.path = notFound.path;
   return error;
 }
 
@@ -232,6 +236,10 @@ export function startWorker(port, wasm, platform) {
       : undefined;
     // Volumes as they arrive come from the caller, not from where the set was opened.
     let notFound = payload?.volumeFeed === undefined ? payload?.volumeNotFound : undefined;
+    const nextVolume = platform.nextVolume?.(payload?.volumeFeed);
+    // The file each volume was read from, by index, where there was one.
+    const files = () => [...(payload?.sources ?? []).map((source) => source?.kind === "path" ? source.path : undefined),
+      ...(nextVolume?.paths ?? [])];
     try {
       const phase = PHASES[operation];
       // The engine reports nothing while it runs, so the total is unknown until it ends.
@@ -258,8 +266,7 @@ export function startWorker(port, wasm, platform) {
               result = archive.readMany(payload.indices, payload.password, payload.readOptions, report, memberError);
               break;
             case "test":
-              archive.test(payload.password, payload.readOptions, report,
-                platform.nextVolume?.(payload.volumeFeed), memberError);
+              archive.test(payload.password, payload.readOptions, report, nextVolume, memberError);
               break;
             case "readComment": result = archive.readComment(payload.password, payload.readOptions); break;
             case "readMemberComment": result = archive.readMemberComment(payload.index, payload.password, payload.readOptions); break;
@@ -268,7 +275,7 @@ export function startWorker(port, wasm, platform) {
               const output = platform.extractor(payload.directory, payload);
               archive.extractEach(payload.indices, payload.password, payload.readOptions,
                 payload.flatten, platform.posix, payload.symlinks ?? "inside", output.deliver, output.readLink,
-                platform.nextVolume?.(payload.volumeFeed), report, memberError, payload.keepBroken ?? false);
+                nextVolume, report, memberError, payload.keepBroken ?? false);
               result = output.finish();
               break;
             }
@@ -348,7 +355,7 @@ export function startWorker(port, wasm, platform) {
       }
       port.post({ id, result }, transfers);
     } catch (error) {
-      port.post({ id, error: errorRecord(nameMissingVolume(error, notFound)) });
+      port.post({ id, error: errorRecord(nameVolume(error, notFound, files())) });
     }
   });
 }

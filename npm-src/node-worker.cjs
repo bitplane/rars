@@ -297,7 +297,7 @@ function nextVolume(feed) {
   if (feed === undefined) return undefined;
   const { receiveMessageOnPort } = require("node:worker_threads");
   const fsSync = require("node:fs");
-  return () => {
+  const pull = () => {
     Atomics.store(feed.flag, 0, 0);
     feed.port.postMessage("next");
     for (;;) {
@@ -307,12 +307,16 @@ function nextVolume(feed) {
         const reply = received.message;
         if (reply.error) throw new Error("volumes raised an exception");
         if (reply.done) return undefined;
+        pull.paths.push(reply.path);
         return reply.path !== undefined ? new Uint8Array(fsSync.readFileSync(reply.path)) : reply.bytes;
       }
       // The reply is posted before the flag is set, but may not be readable yet.
       Atomics.wait(feed.flag, 0, 1, 5);
     }
   };
+  // The file each volume pulled was read from, or undefined for bytes.
+  pull.paths = [];
+  return pull;
 }
 
 startWorker({

@@ -192,7 +192,9 @@ export class RarError extends Error {
    * A `RESOURCE_LIMIT` error names its limit in `limitKind` (such as
    * "total_output") with `limitBytes` and `requiredBytes`, or `limitHeaders`
    * and `requiredHeaders` for "header_count", plus `usedBytes` and
-   * `dictionaryBytes` where the limit tracks them. */
+   * `dictionaryBytes` where the limit tracks them. An error traced to one
+   * volume of a set carries its `volumeIndex`, counting the first as 0, and
+   * the `path` it was read from where it was read from one. */
   readonly details?: unknown;
   /** The member that failed, on the errors `onMemberError` is given. */
   readonly member?: string;
