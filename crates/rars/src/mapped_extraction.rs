@@ -73,12 +73,15 @@ pub struct MemberStatus {
     pub state: MemberState,
     /// Where its output is until it verifies.
     pub temporary: Option<PathBuf>,
+    /// Where the volume its first part is in stands in the set, once known.
+    pub volume_position: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct MappedStatus {
     pub members: Vec<MemberStatus>,
+    pub family: Option<crate::ArchiveFamily>,
     /// The volume ranges the map waits on before it can place more.
     pub needed: Vec<(VolumeId, Range<u64>)>,
     pub stop: Option<StopReason>,
@@ -1362,6 +1365,7 @@ impl State {
                     temporary: output
                         .filter(|output| !matches!(output.state, OutputState::Done(_)))
                         .and_then(|output| output.path.clone()),
+                    volume_position: self.map.position(member.id.volume()),
                     state,
                 }
             })
@@ -1379,6 +1383,7 @@ impl State {
                         .any(|member| !matches!(member.state, MemberState::Verified(_)))));
         MappedStatus {
             members,
+            family: self.map.family(),
             needed,
             stop,
             needs_repair,

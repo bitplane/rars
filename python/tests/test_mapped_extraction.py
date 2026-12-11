@@ -1,0 +1,405 @@
+from pathlib import Path
+import random
+
+import pytest
+import rars
+
+
+def contents(length, seed):
+    return random.Random(seed).randbytes(length)
+
+
+MEMBERS = [
+    ("one.bin", contents(3000, 1)),
+    ("dir/two.bin", contents(20, 2)),
+    ("three.bin", contents(9000, 3)),
+    ("empty.bin", b""),
+]
+
+
+def build(tmp_path, members=MEMBERS, level=0, volume_size=4000, version="rar50", **options):
+    builder = rars.RarBuilder(version=version, level=level, volume_size=volume_size, **options)
+    for index, (name, data) in enumerate(members):
+        builder.add_bytes(data, name, mtime=1_600_000_000 + index * 3600, mode=0o640)
+    made = tmp_path / "made"
+    made.mkdir()
+    paths = builder.write(made / "set.part01.rar")
+    assert len(paths) > 2
+    return [Path(path).read_bytes() for path in paths], [Path(path).name for path in paths]
+
+
+def pieces(volumes, size, seed):
+    out = [
+        (index, offset, volume[offset : offset + size])
+        for index, volume in enumerate(volumes)
+        for offset in range(0, len(volume), size)
+    ]
+    random.Random(seed).shuffle(out)
+    return out
+
+
+def tree(root):
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and ".rars-mapped" not in path.parts
+    }
+
+
+def expected(tmp_path, names):
+    out = tmp_path / "expected"
+    with rars.RarFile(tmp_path / "made" / names[0]) as archive:
+        archive.extractall(out)
+    return tree(out)
+
+
+def test_shuffled_pieces_extract_as_extractall_does(tmp_path):
+    volumes, names = build(tmp_path)
+    (tmp_path / "incoming").mkdir()
+    out = tmp_path / "out"
+    with rars.MappedExtraction(out) as extraction:
+        mapped = [extraction.volume(tmp_path / "incoming" / name) for name in names]
+        for index, offset, data in pieces(volumes, 400, 7):
+            mapped[index].write(data, offset)
+        status = extraction.status()
+        assert status.complete
+        assert not status.needs_repair
+        assert [member.state for member in status.members] == ["verified"] * 4
+    assert tree(out) == expected(tmp_path, names)
+    assert list((tmp_path / "incoming").iterdir()) == []
+
+
+def open_set(tmp_path, names, out="out", incoming="incoming", **volume):
+    (tmp_path / incoming).mkdir(exist_ok=True)
+    extraction = rars.MappedExtraction(tmp_path / out)
+    mapped = [extraction.volume(tmp_path / incoming / name, **volume) for name in names]
+    return extraction, mapped
+
+
+def write_all(mapped, items):
+    for index, offset, data in items:
+        mapped[index].write(data, offset)
+
+
+@pytest.mark.parametrize("version", ["rar50", "rar29"])
+def test_both_families_report_members_as_rarinfo(tmp_path, version):
+    volumes, names = build(tmp_path, version=version)
+    extraction, mapped = open_set(tmp_path, names)
+    write_all(mapped, pieces(volumes, 500, 3))
+    with rars.RarFile(tmp_path / "made" / names[0]) as archive:
+        listed = {info.filename: info for info in archive.infolist()}
+    infos = extraction.infolist()
+    assert [info.filename for info in infos] == [name for name, _ in MEMBERS]
+    for info in infos:
+        assert isinstance(info, rars.RarInfo)
+        assert info.file_size == listed[info.filename].file_size
+        assert info.CRC == listed[info.filename].CRC
+        assert info.mtime_ns == listed[info.filename].mtime_ns
+    assert infos == extraction.infolist()
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+    extraction.close()
+
+
+def test_writes_from_many_threads_give_the_same_outputs(tmp_path):
+    import concurrent.futures
+
+    volumes, names = build(tmp_path)
+    want = expected(tmp_path, names)
+    for threads in (1, 2, 8):
+        extraction, mapped = open_set(tmp_path, names, out=f"out{threads}", incoming=f"in{threads}")
+        with concurrent.futures.ThreadPoolExecutor(threads) as pool:
+            list(pool.map(lambda item: mapped[item[0]].write(item[2], item[1]), pieces(volumes, 300, threads)))
+        assert extraction.status().complete
+        assert tree(tmp_path / f"out{threads}") == want
+        extraction.close()
+
+
+def test_a_middle_volume_written_last_parks_the_later_parts(tmp_path):
+    volumes, names = build(tmp_path)
+    extraction, mapped = open_set(tmp_path, names)
+    for index in [0, *range(2, len(volumes))]:
+        mapped[index].write(volumes[index], 0)
+    assert not extraction.status().complete
+    needed = extraction.status().needed
+    assert needed and all(volume is mapped[1] for volume, _, _ in needed)
+    mapped[1].write(volumes[1], 0)
+    assert extraction.status().complete
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+
+
+def test_a_restart_carries_on_to_the_same_outputs(tmp_path):
+    volumes, names = build(tmp_path)
+    items = pieces(volumes, 400, 11)
+    half = len(items) // 2
+    extraction, mapped = open_set(tmp_path, names)
+    write_all(mapped, items[:half])
+    extraction.close()
+    with pytest.raises(ValueError):
+        mapped[0].write(b"x", 0)
+
+    extraction, mapped = open_set(tmp_path, names)
+    write_all(mapped, items[half:])
+    assert extraction.finish().complete
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+
+
+def test_a_corrupt_member_fails_and_verifies_once_rewritten(tmp_path):
+    volumes, names = build(tmp_path)
+    with rars.RarFile(volumes[0]) as archive:
+        first = archive.infolist()[0]
+    # The first member's data starts right after its header; damage a byte well inside it.
+    at = volumes[0].index(MEMBERS[0][1][:64]) + 100
+    damaged = bytearray(volumes[0])
+    damaged[at] ^= 0xFF
+    extraction, mapped = open_set(tmp_path, names)
+    mapped[0].write(bytes(damaged), 0)
+    for index in range(1, len(volumes)):
+        mapped[index].write(volumes[index], 0)
+
+    failed = [event for event in extraction.events() if event.kind == "member_failed"]
+    assert [(event.member.filename, event.failure) for event in failed] == [(first.filename, "checksum")]
+    status = extraction.status()
+    assert status.needs_repair
+    broken = status.members[0]
+    assert broken.state == rars.MappedMemberState.FAILED
+    assert broken.temporary is not None and broken.temporary.exists()
+
+    mapped[0].write(volumes[0][at : at + 1], at)
+    verified = [event for event in extraction.events() if event.kind == "member_verified"]
+    assert [event.member.filename for event in verified] == [first.filename]
+    assert verified[0].path == tmp_path / "out" / first.filename
+    assert extraction.status().complete
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+
+
+def test_a_corrupt_header_stops_until_it_is_written_again(tmp_path):
+    volumes, names = build(tmp_path)
+    # The second volume's first file header sits right after its main header.
+    at = 40
+    damaged = bytearray(volumes[1])
+    damaged[at] ^= 0xFF
+    extraction, mapped = open_set(tmp_path, names)
+    for index in range(len(volumes)):
+        mapped[index].write(bytes(damaged) if index == 1 else volumes[index], 0)
+    stopped = [event for event in extraction.events() if event.kind == "stopped"]
+    assert stopped and stopped[0].stop.kind == rars.MappedStopKind.HEADER_CHECKSUM
+    assert stopped[0].stop.volume is mapped[1]
+    assert extraction.status().needs_repair
+
+    mapped[1].write(volumes[1][at : at + 1], at)
+    assert "resumed" in [event.kind for event in extraction.events()]
+    assert extraction.status().complete
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+
+
+MIXED = [
+    ("first.bin", contents(5000, 30)),
+    ("text.txt", b"compressible " * 800),
+    ("last.bin", contents(2500, 31)),
+]
+
+
+@pytest.mark.parametrize("version", ["rar50", "rar29"])
+def test_members_from_a_stop_on_are_extracted_by_extract_rest(tmp_path, version):
+    volumes, names = build(tmp_path, MIXED, level=3, volume_size=3000, version=version)
+    extraction, mapped = open_set(tmp_path, names)
+    write_all(mapped, sorted(pieces(volumes, 400, 5)))
+    status = extraction.status()
+    assert status.stop.kind == "not_stored"
+    assert status.stop.name == "text.txt"
+    assert status.members[0].state == "verified"
+
+    written = extraction.extract_rest()
+
+    assert {path.name for path in written} == {"text.txt", "last.bin"}
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+    assert extraction.status().complete
+
+
+def test_a_compressed_set_stops_with_everything_in_the_volume_files(tmp_path):
+    words = random.Random(1).choices([b"alpha ", b"beta ", b"gamma ", b"delta "], k=20_000)
+    volumes, names = build(tmp_path, [("text.txt", b"".join(words))], level=3, volume_size=1000)
+    extraction, mapped = open_set(tmp_path, names)
+    write_all(mapped, pieces(volumes, 300, 2))
+    assert extraction.status().stop.kind == "not_stored"
+    assert tree(tmp_path / "out") == {}
+    extraction.close()
+    for name, volume in zip(names, volumes):
+        assert (tmp_path / "incoming" / name).read_bytes() == volume
+
+
+def test_an_adopted_file_carries_on_through_the_mapped_volume(tmp_path):
+    volumes, names = build(tmp_path)
+    (tmp_path / "incoming").mkdir()
+    present = []
+    for name, volume in zip(names, volumes):
+        half = len(volume) // 2
+        (tmp_path / "incoming" / name).write_bytes(volume[:half])
+        present.append((0, half))
+    extraction = rars.MappedExtraction(tmp_path / "out")
+    mapped = [
+        extraction.volume(tmp_path / "incoming" / name, present=(ranges for ranges in [half]))
+        for name, half in zip(names, present)
+    ]
+    for volume, data in zip(mapped, volumes):
+        half = len(data) // 2
+        volume.write(data[half:], half)
+    assert extraction.status().complete
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+
+
+def test_a_volume_reports_its_furthest_byte_until_its_size_is_set_once(tmp_path):
+    volumes, names = build(tmp_path)
+    extraction, mapped = open_set(tmp_path, names)
+    volume = mapped[0]
+    volume.write(volumes[0][:10], 100)
+    assert volume.size == 110
+    volume.set_size(len(volumes[0]))
+    assert volume.size == len(volumes[0])
+    with pytest.raises(ValueError):
+        volume.set_size(len(volumes[0]))
+    extraction.close(remove=True)
+
+
+def test_closing_with_remove_leaves_nothing(tmp_path):
+    volumes, names = build(tmp_path)
+    extraction, mapped = open_set(tmp_path, names)
+    write_all(mapped, pieces(volumes, 400, 1)[:20])
+    assert extraction.status().members[1].state == "verified"
+    extraction.close(remove=True)
+    assert list((tmp_path / "incoming").iterdir()) == []
+    assert not (tmp_path / "out" / ".rars-mapped").exists()
+    with pytest.raises(ValueError):
+        extraction.status()
+
+
+def test_rename_moves_the_volume_file(tmp_path):
+    volumes, names = build(tmp_path)
+    extraction, mapped = open_set(tmp_path, names)
+    mapped[0].write(volumes[0][:100], 0)
+    moved = tmp_path / "incoming" / "renamed.bin"
+    mapped[0].rename(moved)
+    assert mapped[0].path == str(moved)
+    assert moved.exists()
+    mapped[0].close()
+    for index, volume in enumerate(volumes):
+        mapped[index].write(volume, 0)
+    assert extraction.status().complete
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+
+
+
+@pytest.mark.parametrize("version", ["rar50", "rar29"])
+def test_reading_back_gives_each_volume_as_received(tmp_path, version):
+    volumes, names = build(tmp_path, volume_size=150_000, members=[("big.bin", contents(400_000, 9))], version=version)
+    extraction, mapped = open_set(tmp_path, names)
+    items = pieces(volumes, 1000, 4)
+    # The last volume's last byte is in its end block, so the set stays open to read back.
+    last = len(volumes) - 1
+    end = len(volumes[last]) - 1
+    held = [(index, offset, data) for index, offset, data in items if (index, offset + len(data)) == (last, end + 1)]
+    rest = [item for item in items if item not in held]
+    assert len(held) == 1
+    index, offset, data = held[0]
+    rest.append((index, offset, data[:-1]))
+
+    half = len(rest) // 2
+    write_all(mapped, rest[:half])
+    for number, volume in enumerate(volumes):
+        want = bytearray(len(volume))
+        for index, offset, data in rest[:half]:
+            if index == number:
+                want[offset : offset + len(data)] = data
+        assert read_back_reverse(mapped[number], len(volume)) == want
+
+    write_all(mapped, rest[half:])
+    assert [member.state for member in extraction.status().members] == ["verified"]
+    for volume, data in zip(mapped, volumes):
+        got = read_back_reverse(volume, len(data))
+        assert got == (data[:-1] + b"\0" if volume is mapped[last] else data)
+
+
+def read_back_reverse(volume, length, chunk=64 * 1024):
+    offsets = list(range(0, length, chunk))
+    parts = {offset: volume.read(offset, min(chunk, length - offset)) for offset in reversed(offsets)}
+    return b"".join(parts[offset] for offset in offsets)
+
+
+def open_but_the_end(volumes):
+    # Every piece but the last volume's last byte, in its end block, so the set stays open.
+    last = len(volumes) - 1
+    items = []
+    for index, offset, data in pieces(volumes, 700, 6):
+        if (index, offset + len(data)) == (last, len(volumes[last])):
+            data = data[:-1]
+        items.append((index, offset, data))
+    want = [*volumes[:last], volumes[last][:-1] + b"\0"]
+    return items, want
+
+
+def test_a_recovery_record_reads_back_and_stays_out_of_every_output(tmp_path):
+    volumes, names = build(tmp_path, volume_size=20_000, members=[("big.bin", contents(50_000, 12))], recovery_percent=5)
+    extraction, mapped = open_set(tmp_path, names)
+    items, want = open_but_the_end(volumes)
+    write_all(mapped, items)
+    assert extraction.status().members[0].state == "verified"
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+    for volume, data in zip(mapped, want):
+        assert read_back_reverse(volume, len(data)) == data
+
+
+def test_reading_back_after_a_restart_gives_the_same_bytes(tmp_path):
+    volumes, names = build(tmp_path)
+    items, want = open_but_the_end(volumes)
+    extraction, mapped = open_set(tmp_path, names)
+    write_all(mapped, items)
+    extraction.close()
+    extraction, mapped = open_set(tmp_path, names)
+    for volume, data in zip(mapped, want):
+        assert read_back_reverse(volume, len(data)) == data
+
+
+def test_a_wholly_missing_volume_is_created_and_written_later(tmp_path):
+    volumes, names = build(tmp_path)
+    missing = 1
+    (tmp_path / "incoming").mkdir()
+    extraction = rars.MappedExtraction(tmp_path / "out")
+    mapped = {
+        index: extraction.volume(tmp_path / "incoming" / name, size=len(volumes[index]))
+        for index, name in enumerate(names)
+        if index != missing
+    }
+    write_all(mapped, [item for item in pieces(volumes, 500, 2) if item[0] != missing])
+    assert not extraction.finish().complete
+    # As a PAR2 repair's Create would: a new volume, then its blocks written.
+    mapped[missing] = extraction.volume(tmp_path / "incoming" / names[missing], size=len(volumes[missing]))
+    mapped[missing].write(volumes[missing], 0)
+    assert extraction.status().complete
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+
+
+def test_reads_racing_writes_return_only_what_was_written(tmp_path):
+    import threading
+
+    volumes, names = build(tmp_path, volume_size=60_000, members=[("big.bin", contents(200_000, 13))])
+    items, want = open_but_the_end(volumes)
+    extraction, mapped = open_set(tmp_path, names)
+    done = threading.Event()
+    seen = []
+
+    def reader():
+        while not done.is_set():
+            for volume, data in zip(mapped, want):
+                got = volume.read(0, len(data))
+                seen.append(all(byte in (0, original) for byte, original in zip(got, data)))
+
+    threads = [threading.Thread(target=reader) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    write_all(mapped, items)
+    done.set()
+    for thread in threads:
+        thread.join()
+    assert seen and all(seen)
+    for volume, data in zip(mapped, want):
+        assert read_back_reverse(volume, len(data)) == data
