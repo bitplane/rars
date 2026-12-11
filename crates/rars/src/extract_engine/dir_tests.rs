@@ -126,7 +126,7 @@ fn a_directory_over_a_file_a_member_wrote_is_refused() {
                 let finished = outputs.finish(Ok(()));
                 let error = settled
                     .err()
-                    .or(finished.err())
+                    .or(finished.err().map(|stopped| stopped.error))
                     .expect("the directory is refused");
                 assert_eq!(
                     error.kind(),
@@ -204,7 +204,7 @@ fn a_file_where_a_member_made_a_directory_is_refused_as_a_repeat() {
                 };
                 let finished = outputs.finish(Ok(()));
                 let error = settled_second
-                    .or(finished.err())
+                    .or(finished.err().map(|stopped| stopped.error))
                     .expect("the file is refused")
                     .to_string();
                 assert!(
@@ -236,7 +236,7 @@ fn a_member_under_a_file_a_member_wrote_is_not_a_directory() {
             };
             let finished = outputs.finish(Ok(()));
             let error = failed
-                .or(finished.err())
+                .or(finished.err().map(|stopped| stopped.error))
                 .expect("the member under a file is refused");
             assert_eq!(error.kind(), crate::ErrorKind::Io, "{error}");
             assert_eq!(fs::read(root.join("a")).unwrap(), b"outer");
@@ -374,7 +374,7 @@ fn an_empty_member_whose_staged_file_cant_be_created_fails_to_publish_saying_so(
             let finished = outputs.finish(Ok(()));
             let error = settled
                 .err()
-                .or(finished.err())
+                .or(finished.err().map(|stopped| stopped.error))
                 .expect("the empty member is refused")
                 .to_string();
             assert!(
@@ -482,6 +482,61 @@ fn writing_in_place_or_flattened_settles_each_member_before_the_next_opens() {
             }
         });
     }
+}
+
+#[test]
+fn a_stopped_run_reports_what_it_left_on_disk() {
+    for threads in THREADS {
+        capped(threads, || {
+            for in_place in [false, true] {
+                let case = format!("threads={threads} in_place={in_place}");
+                let root = crate::scratch::case("dir-extraction-stopped");
+                let mut written = mode(OverwritePolicy::Never);
+                written.in_place = in_place;
+                let mut outputs = outputs(&root, written);
+                drop(outputs.open(&dir("d")).unwrap());
+                outputs.settle(Settled::Verified).unwrap();
+                open_and_write(&mut outputs, &file("d/kept"), b"kept");
+                write(&mut outputs, &file("d/broken"), b"broken");
+                outputs.settle(Settled::Failed).unwrap();
+                write(&mut outputs, &file("d/cut"), b"cu");
+
+                let stopped = outputs.finish(Err(crate::Error::Cancelled)).unwrap_err();
+
+                assert_eq!(stopped.error, crate::Error::Cancelled, "{case}");
+                let mut expected = vec![root.join("d"), root.join("d/kept")];
+                if in_place {
+                    expected.extend([root.join("d/broken"), root.join("d/cut")]);
+                }
+                assert_eq!(stopped.written, expected, "{case}");
+                let mut on_disk = vec![root.join("d")];
+                on_disk.extend(
+                    listing(&root.join("d"))
+                        .iter()
+                        .map(|name| root.join("d").join(name)),
+                );
+                on_disk.sort();
+                expected.sort();
+                assert_eq!(on_disk, expected, "{case}");
+            }
+        });
+    }
+}
+
+#[test]
+fn a_run_failing_as_it_publishes_reports_what_it_published() {
+    let root = crate::scratch::case("dir-extraction-stopped-publishing");
+    let mut outputs = outputs(&root, mode(OverwritePolicy::Never));
+    open_and_write(&mut outputs, &file("first"), b"1");
+    write(&mut outputs, &file("second"), b"2");
+    fs::write(root.join("second"), b"theirs").unwrap();
+    // Published here at one thread, or on the publish thread, which `finish` waits for.
+    let settled = outputs.settle(Settled::Verified);
+
+    let stopped = outputs.finish(settled).unwrap_err();
+
+    assert_eq!(stopped.written, [root.join("first")]);
+    assert_eq!(fs::read(root.join("second")).unwrap(), b"theirs");
 }
 
 #[test]

@@ -8,9 +8,10 @@ use crate::output_staging::{refused_output, ExtractionStaging, FileIdentity, Ove
 use crate::output_tree::{OutputTree, TreeEntry};
 pub use dir::{
     extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
+    Stopped,
 };
 pub use publisher::PublishReport;
-use publisher::{InPlace, Pending, Publisher, Staged, Unpublished};
+use publisher::{Ended, InPlace, Pending, Publisher, Staged, Unpublished};
 use staged::open_output_writer;
 pub use staged::{restore_output_metadata, ExtractedOutput};
 use std::borrow::Cow;
@@ -127,6 +128,8 @@ pub struct ExtractEngine<'a> {
     /// Symlinks and junctions this run made, by output path: see [`Self::replace_made_links`].
     made_links: HashSet<PathBuf>,
     staged_directories: HashSet<FileIdentity>,
+    /// Outputs written in place and dropped unverified: nothing removes them.
+    dropped_in_place: Vec<PathBuf>,
     skipped_links: usize,
     /// Members whose header gives no name: decoded and checked, never written.
     skipped_unnamed: usize,
@@ -196,6 +199,7 @@ impl<'a> ExtractEngine<'a> {
             look_tree: LookTree::default(),
             staged_count: 0,
             created_modes: Default::default(),
+            dropped_in_place: Vec::new(),
             restore_modes: true,
             restore_times: true,
             skipped_symlinks: None,
@@ -447,7 +451,9 @@ impl<'a> ExtractEngine<'a> {
             .link_state()
             .forget_created(&self.unpublished, &staged);
         self.unpublished.remove(index);
-        if !self.in_place {
+        if self.in_place {
+            self.dropped_in_place.push(staged);
+        } else {
             let _ = fs::remove_file(&staged);
         }
     }
@@ -1173,16 +1179,32 @@ impl<'a> ExtractEngine<'a> {
         self.publisher.publish_failure()
     }
 
-    /// After a failed run, what verified is published and what was published is returned.
-    pub fn abandon(mut self) -> Vec<ExtractedOutput> {
+    /// After a failed run, what verified is published and returned, with what it left in place.
+    pub(crate) fn abandon(mut self) -> Ended {
         let _ = self.publish_verified_and_wait();
-        self.publisher.abandon()
+        if self.in_place {
+            let unsettled = self.unpublished.drain(..).map(|left| left.output.path);
+            self.dropped_in_place.extend(unsettled);
+        }
+        self.publisher
+            .abandon()
+            .left_in_place(self.dropped_in_place)
     }
 
     /// Publish the final member once the whole extraction call has succeeded.
-    pub fn publish(mut self) -> crate::Result<Vec<ExtractedOutput>> {
-        self.publish_verified()?;
-        self.publisher.finish()
+    pub fn publish(self) -> crate::Result<Vec<ExtractedOutput>> {
+        let (ended, published) = self.publish_reporting();
+        published.map(|()| ended.published)
+    }
+
+    /// As [`Self::publish`], keeping what it left on disk if publishing fails.
+    pub(crate) fn publish_reporting(mut self) -> (Ended, crate::Result<()>) {
+        let queued = self.publish_verified();
+        let (ended, finished) = self.publisher.finish();
+        (
+            ended.left_in_place(self.dropped_in_place),
+            queued.and(finished),
+        )
     }
 }
 

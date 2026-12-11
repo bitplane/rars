@@ -470,7 +470,7 @@ fn extract_dir(
         .into_inner()
         .unwrap()
         .finish(result)
-        .map_err(|error| (error.kind(), left(&root)))?;
+        .map_err(|stopped| (stopped.error.kind(), left(&root)))?;
     Ok(dir
         .paths
         .iter()

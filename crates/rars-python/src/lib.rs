@@ -4404,7 +4404,7 @@ impl<'a> ExtractOutputs<'a> {
     }
 
     fn finish(self, result: rars_rs::Result<()>) -> rars_rs::Result<Extracted> {
-        self.outputs.finish(result)
+        self.outputs.finish(result).map_err(|stopped| stopped.error)
     }
 }
 
