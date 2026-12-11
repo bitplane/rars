@@ -46,6 +46,15 @@ impl<'a> ReadSession<'a> {
     }
 }
 
+/// Closes the volume file a binding's archive keeps open between reads; a later read opens it again.
+pub fn close_file(archive: &Archive) {
+    match archive {
+        Archive::Rar13(archive) => archive.source.release_file(),
+        Archive::Rar15To40(archive) => archive.source.release_file(),
+        Archive::Rar50Plus(archive) => archive.source.release_file(),
+    }
+}
+
 impl std::fmt::Debug for ReadSession<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReadSession")

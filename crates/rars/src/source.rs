@@ -400,6 +400,17 @@ impl ArchiveSource {
         }
     }
 
+    /// A binding's archive outlives its close, and Windows can't replace or remove a file held open.
+    pub(crate) fn release_file(&self) {
+        if let Self::File(source) = self {
+            OPEN_FILES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|open| !std::ptr::eq(open.as_ptr(), Arc::as_ptr(source)));
+            *source.handle.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+
     /// Keep file read-ahead inside each range while controlled extraction is active.
     pub(crate) fn bound_file_read_ahead(&self, enabled: bool) -> Option<FileReadAheadLimit<'_>> {
         match self {
@@ -547,6 +558,19 @@ mod tests {
         let open = sources.iter().filter(|source| source.is_open()).count();
         assert!(open <= OPEN_FILE_LIMIT, "{open} handles open");
         assert_eq!(sources[0].read_range(2..3).unwrap(), [0]);
+    }
+
+    #[test]
+    fn a_released_volume_can_be_replaced_and_read_again() {
+        let (scratch, path) = volume("source-release", b"0123456789");
+        let source = ArchiveSource::file(&path);
+        assert_eq!(source.read_range(0..2).unwrap(), b"01");
+        source.release_file();
+        assert!(!source.is_open());
+        let replacement = scratch.join("replacement.rar");
+        std::fs::write(&replacement, b"0123456789").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(source.read_range(6..9).unwrap(), b"678");
     }
 
     #[test]
