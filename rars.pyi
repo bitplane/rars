@@ -146,7 +146,11 @@ class Error(Exception):
     """The member the error is about, when known; set on every error `on_member_error` is given."""
 
 class BadRarFile(Error):
-    """The archive is damaged or malformed."""
+    """The archive is damaged or malformed. In a volume set, `volume_index` names
+    the volume the damage was traced to, counting the one opened as 0, and `path`
+    the file it was read from; None when the error doesn't say or there was no file."""
+    volume_index: int | None
+    path: Path | None
 
 class BadPassword(Error): ...
 class PasswordRequired(Error): ...
@@ -161,7 +165,6 @@ class VolumeOrderError(Error):
 
 class ChecksumError(BadRarFile):
     member: str | None
-    volume_index: int | None
 
 class MemberCutShort(BadRarFile):
     """The file ends `present` bytes into the member's `packed` bytes of data.

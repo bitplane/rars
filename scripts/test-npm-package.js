@@ -676,6 +676,39 @@ await check("a missing volume rejects with MISSING_VOLUME, its index and, by pat
   }
 });
 
+await check("a later volume with a damaged header is named by index and, read from a file, path", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "rars-damaged-"));
+  try {
+    for (const version of ["rar29", "rar50"]) {
+      const writer = new RarWriter({ version, level: 0, volumeSize: 4096 })
+        .add("large.bin", new Uint8Array(30000).map((_, at) => (at * 31) & 255));
+      const name = version === "rar50" ? `${version}.part1.rar` : `${version}.rar`;
+      const paths = await writer.writeTo(path.join(directory, name));
+      assert.ok(paths.length > 3);
+      const parts = await Promise.all(paths.map(async (file) => new Uint8Array(await readFile(file))));
+      parts[2][8] ^= 0xff;
+      await writeFile(paths[2], parts[2]);
+      const named = (label, file) => (error) => {
+        assert.ok(error instanceof RarError, label);
+        assert.equal(error.details.volumeIndex, 2, `${label}: ${error.message}`);
+        assert.equal(error.details.path, file, label);
+        assert.ok(error.message.startsWith("in volume 3: "), `${label}: ${error.message}`);
+        return true;
+      };
+      await assert.rejects(RarArchive.open(paths[0]), named(`${version} by path`, paths[2]));
+      await assert.rejects(RarArchive.open(parts), named(`${version} as bytes`, undefined));
+      const first = await RarArchive.open(parts[0]);
+      await assert.rejects(first.test({ volumes: paths.slice(1) }), named(`${version} test`, paths[2]));
+      await assert.rejects(first.extractAll(path.join(directory, `${version}-out`), { volumes: paths.slice(1) }),
+        named(`${version} extractAll`, paths[2]));
+      await assert.rejects(first.test({ volumes: parts.slice(1) }), named(`${version} arriving bytes`, undefined));
+      first.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 await check("volumes out of order reject with VOLUME_ORDER and the volume's index", async () => {
   const payload = new Uint8Array(180000).fill(5);
   const outOfOrder = (error) => error instanceof RarError && error.code === "VOLUME_ORDER"

@@ -259,13 +259,11 @@ fn js_error(error: rars_rs::Error) -> JsValue {
             set_error_field(&details, name, &value.into());
         }
     }
+    // Python's errors carry it as `volume_index`.
+    if let Some(index) = error.volume_index() {
+        set_error_field(&details, "volumeIndex", &(index as f64).into());
+    }
     match error.root_cause() {
-        // Python's MissingVolume and VolumeOrderError carry it as `volume_index`.
-        rars_rs::Error::MissingVolume | rars_rs::Error::VolumeOutOfOrder => {
-            if let Some(index) = error.volume_index() {
-                set_error_field(&details, "volumeIndex", &(index as f64).into());
-            }
-        }
         rars_rs::Error::MemberCutShort { packed, present } => {
             set_error_field(&details, "packedBytes", &packed.to_string().into());
             set_error_field(&details, "presentBytes", &present.to_string().into());
@@ -543,7 +541,7 @@ impl RarFile {
         let password = password_bytes(password)?;
         let options = read_options(password.as_deref(), &settings)?;
         let mut archives = Vec::with_capacity(volumes.length() as usize);
-        for value in volumes.iter() {
+        for (index, value) in volumes.iter().enumerate() {
             if !value.is_instance_of::<js_sys::Uint8Array>() {
                 return Err(binding_error(
                     "INVALID_OPTION",
@@ -551,9 +549,14 @@ impl RarFile {
                 ));
             }
             let data = js_sys::Uint8Array::unchecked_from_js(value).to_vec();
-            archives.push(
-                rars_rs::ArchiveReader::read_owned_with_options(data, options).map_err(js_error)?,
-            );
+            let volume = rars_rs::ArchiveReader::read_owned_with_options(data, options);
+            archives.push(volume.map_err(|error| match index {
+                0 => js_error(error),
+                _ => js_error(rars_rs::Error::InVolume {
+                    index,
+                    source: Box::new(error),
+                }),
+            })?);
         }
         let detect_encoding = options.legacy_name_encoding == Some(LegacyNameEncoding::Detect);
         let encoding = if detect_encoding {

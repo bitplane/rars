@@ -95,6 +95,57 @@ def test_a_corrupt_rar5_volume_is_a_checksum_error_naming_member_and_volume(tmp_
     assert isinstance(raised.value, rars.BadRarFile)
     assert raised.value.member == "large.bin"
     assert raised.value.volume_index == 1
+    assert raised.value.path == paths[1]
+
+
+CALLS = {
+    "testrar": lambda archive, paths: archive.testrar(),
+    "extractall": lambda archive, paths: archive.extractall(paths[0].parent.parent / "out"),
+    "volumes": lambda archive, paths: archive.testrar(volumes=paths[1:]),
+}
+
+
+@pytest.mark.parametrize("format", ["rar29", "rar50"])
+@pytest.mark.parametrize("call", CALLS)
+def test_a_later_volume_with_a_damaged_header_is_named(tmp_path, format, call):
+    paths = write_set(tmp_path, format)
+    flip_byte(paths[2], 8)
+    with rars.RarFile(paths[0]) as archive:
+        with pytest.raises(rars.BadRarFile) as raised:
+            CALLS[call](archive, paths)
+    assert raised.value.volume_index == 2
+    assert raised.value.path == paths[2]
+    assert str(raised.value).startswith("in volume 3: ")
+
+
+def test_a_set_opened_with_its_volumes_names_the_damaged_one(tmp_path):
+    paths = write_set(tmp_path, "rar50")
+    flip_byte(paths[2], 8)
+    with rars.RarFile(paths[0], volumes=paths[1:]) as archive:
+        with pytest.raises(rars.BadRarFile) as raised:
+            archive.testrar()
+    assert raised.value.volume_index == 2
+    assert raised.value.path == paths[2]
+
+
+def test_a_damaged_volume_given_as_bytes_has_an_index_but_no_path(tmp_path):
+    paths = write_set(tmp_path, "rar50")
+    flip_byte(paths[2], 8)
+    with rars.RarFile(paths[0], first_volume_only=True) as archive:
+        with pytest.raises(rars.BadRarFile) as raised:
+            archive.testrar(volumes=[path.read_bytes() for path in paths[1:]])
+    assert raised.value.volume_index == 2
+    assert raised.value.path is None
+
+
+def test_damage_in_a_lone_archive_names_no_volume(tmp_path):
+    path = tmp_path / "single.rar"
+    path.write_bytes(rar_bytes())
+    flip_byte(path, 8)
+    with pytest.raises(rars.BadRarFile) as raised:
+        rars.RarFile(path)
+    assert raised.value.volume_index is None
+    assert raised.value.path is None
 
 
 @pytest.mark.parametrize("format", ["rar29", "rar50"])
