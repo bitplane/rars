@@ -1,0 +1,129 @@
+import concurrent.futures
+import ctypes
+import random
+
+import pytest
+import rars
+
+from test_mapped_extraction import build, expected, open_set, pieces, tree
+
+
+class Error(ctypes.Structure):
+    _fields_ = [("kind", ctypes.c_int32), ("code", ctypes.c_int32), ("message", ctypes.c_char * 256)]
+
+
+# CFUNCTYPE, not PYFUNCTYPE: ctypes releases the GIL around each call.
+SIZE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(Error))
+READ_AT = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(Error)
+)
+WRITE_AT = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(Error)
+)
+
+
+class Table(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint32),
+        ("struct_size", ctypes.c_uint32),
+        ("self", ctypes.c_void_p),
+        ("size", SIZE),
+        ("read_at", READ_AT),
+        ("write_at", WRITE_AT),
+    ]
+
+
+NAME = b"positional_file.v1"
+get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+get_pointer.restype = ctypes.c_void_p
+get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+is_valid = ctypes.pythonapi.PyCapsule_IsValid
+is_valid.restype = ctypes.c_int
+is_valid.argtypes = [ctypes.py_object, ctypes.c_char_p]
+
+
+def table_of(capsule):
+    assert is_valid(capsule, NAME)
+    # Copied out, as a consumer does, so the capsule itself may go.
+    copied = Table()
+    ctypes.memmove(ctypes.addressof(copied), get_pointer(capsule, NAME), ctypes.sizeof(Table))
+    return copied
+
+
+def write_at(entry, offset, data):
+    error = Error()
+    buffer = ctypes.create_string_buffer(data, len(data))
+    result = entry.write_at(entry.self, offset, buffer, len(data), ctypes.byref(error))
+    return result, error
+
+
+def read_at(entry, offset, length):
+    error = Error()
+    buffer = ctypes.create_string_buffer(length)
+    result = entry.read_at(entry.self, offset, buffer, length, ctypes.byref(error))
+    return result, buffer.raw, error
+
+
+def test_the_table_is_version_one_and_complete(tmp_path):
+    volumes, names = build(tmp_path)
+    extraction, mapped = open_set(tmp_path, names)
+    entry = table_of(mapped[0].__positional_file__())
+    assert entry.version == 1
+    assert entry.struct_size >= ctypes.sizeof(Table)
+    assert entry.size and entry.read_at and entry.write_at
+    extraction.close(remove=True)
+
+
+def test_an_unknown_version_is_refused(tmp_path):
+    volumes, names = build(tmp_path)
+    extraction, mapped = open_set(tmp_path, names)
+    with pytest.raises(ValueError):
+        mapped[0].__positional_file__(2)
+    extraction.close(remove=True)
+
+
+def test_writes_and_reads_from_threads_without_the_gil(tmp_path):
+    volumes, names = build(tmp_path, volume_size=60_000, members=[("big.bin", random.Random(5).randbytes(200_000))])
+    extraction, mapped = open_set(tmp_path, names)
+    entries = [table_of(volume.__positional_file__()) for volume in mapped]
+    # Hold back the end of the last volume so the set stays open to read back.
+    last = len(volumes) - 1
+    items = [
+        (index, offset, data[:-1] if (index, offset + len(data)) == (last, len(volumes[last])) else data)
+        for index, offset, data in pieces(volumes, 700, 8)
+    ]
+
+    def write(item):
+        index, offset, data = item
+        result, error = write_at(entries[index], offset, data)
+        assert result == 0, error.message
+        result, back, error = read_at(entries[index], offset, len(data))
+        assert result == 0, error.message
+        assert back == data
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        list(pool.map(write, items))
+
+    assert [member.state for member in extraction.status().members] == ["verified"]
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+    for index, (entry, data) in enumerate(zip(entries, volumes)):
+        size = ctypes.c_uint64()
+        error = Error()
+        assert entry.size(entry.self, ctypes.byref(size), ctypes.byref(error)) == 0
+        # Without its last byte, the last volume's end block can't fix its size.
+        assert size.value == len(data) - (index == last)
+        result, back, error = read_at(entry, 0, len(data))
+        assert result == 0, error.message
+        assert back == (data[:-1] + b"\0" if index == last else data)
+    extraction.close(remove=True)
+
+
+def test_calls_after_the_extraction_closes_fail_as_closed(tmp_path):
+    volumes, names = build(tmp_path)
+    extraction, mapped = open_set(tmp_path, names)
+    entry = table_of(mapped[0].__positional_file__())
+    extraction.close(remove=True)
+    result, error = write_at(entry, 0, b"data")
+    assert (result, error.kind) == (-1, 2)
+    result, _, error = read_at(entry, 0, 4)
+    assert (result, error.kind) == (-1, 2)

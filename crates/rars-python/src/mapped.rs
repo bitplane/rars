@@ -1,0 +1,595 @@
+use crate::positional_file::{self, Fault, PositionalFile};
+use crate::{enum_member, lock, map_error, RarInfo};
+use pyo3::exceptions::{PyOSError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBytes, PyCapsule, PyType};
+use rars_rs::mapped_extraction as core;
+use rars_rs::volume_map::{MemberId, StopReason, VolumeId};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+static EVENT_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FAILURE_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static MEMBER_STATE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static STOP_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
+/// Extracts a volume set of stored members while its volumes arrive.
+#[pyclass(frozen, module = "rars")]
+pub(crate) struct MappedExtraction {
+    extraction: RwLock<Option<core::MappedExtraction>>,
+    closed: Arc<RwLock<bool>>,
+    volumes: Mutex<HashMap<VolumeId, Py<MappedVolume>>>,
+    // Makes the `RarInfo`s of one extraction compare equal across calls.
+    identity: Arc<()>,
+    indexes: Mutex<HashMap<MemberId, usize>>,
+}
+
+/// One volume of a `MappedExtraction`, written through by offset.
+#[pyclass(frozen, module = "rars")]
+pub(crate) struct MappedVolume {
+    target: Arc<Target>,
+}
+
+struct Target {
+    volume: core::MappedVolume,
+    closed: Arc<RwLock<bool>>,
+}
+
+#[pyclass(frozen, module = "rars")]
+pub(crate) struct MappedStop {
+    #[pyo3(get)]
+    kind: Py<PyAny>,
+    #[pyo3(get)]
+    volume: Option<Py<MappedVolume>>,
+    #[pyo3(get)]
+    offset: Option<u64>,
+    #[pyo3(get)]
+    name: Option<String>,
+    #[pyo3(get)]
+    position: Option<u64>,
+    #[pyo3(get)]
+    size: Option<u64>,
+    #[pyo3(get)]
+    headers: Option<u64>,
+}
+
+#[pyclass(frozen, module = "rars")]
+pub(crate) struct MappedEvent {
+    #[pyo3(get)]
+    kind: Py<PyAny>,
+    #[pyo3(get)]
+    member: Option<Py<RarInfo>>,
+    #[pyo3(get)]
+    path: Option<PathBuf>,
+    #[pyo3(get)]
+    failure: Option<Py<PyAny>>,
+    #[pyo3(get)]
+    volume: Option<Py<MappedVolume>>,
+    #[pyo3(get)]
+    message: Option<String>,
+    #[pyo3(get)]
+    stop: Option<Py<MappedStop>>,
+}
+
+#[pyclass(frozen, module = "rars")]
+pub(crate) struct MappedMemberStatus {
+    #[pyo3(get)]
+    info: Py<RarInfo>,
+    #[pyo3(get)]
+    written: u64,
+    #[pyo3(get)]
+    state: Py<PyAny>,
+    #[pyo3(get)]
+    path: Option<PathBuf>,
+    #[pyo3(get)]
+    temporary: Option<PathBuf>,
+}
+
+#[pyclass(frozen, module = "rars")]
+pub(crate) struct MappedStatus {
+    #[pyo3(get)]
+    members: Vec<Py<MappedMemberStatus>>,
+    #[pyo3(get)]
+    needed: Vec<(Py<MappedVolume>, u64, u64)>,
+    #[pyo3(get)]
+    stop: Option<Py<MappedStop>>,
+    #[pyo3(get)]
+    needs_repair: bool,
+    #[pyo3(get)]
+    complete: bool,
+}
+
+fn closed_error() -> PyErr {
+    PyValueError::new_err("the mapped extraction is closed")
+}
+
+#[pymethods]
+impl MappedExtraction {
+    #[new]
+    fn new(py: Python<'_>, directory: PathBuf) -> PyResult<Self> {
+        let extraction = py
+            .detach(|| core::MappedExtraction::new(&directory))
+            .map_err(map_error)?;
+        Ok(Self {
+            extraction: RwLock::new(Some(extraction)),
+            closed: Arc::new(RwLock::new(false)),
+            volumes: Mutex::new(HashMap::new()),
+            identity: Arc::new(()),
+            indexes: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[pyo3(signature = (path, name_hint = None, size = None, present = None))]
+    fn volume(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        name_hint: Option<String>,
+        size: Option<u64>,
+        present: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<MappedVolume>> {
+        let present = present
+            .map(|ranges| {
+                ranges
+                    .try_iter()?
+                    .map(|range| {
+                        let (offset, length): (u64, u64) = range?.extract()?;
+                        offset
+                            .checked_add(length)
+                            .map(|end| offset..end)
+                            .ok_or_else(|| PyValueError::new_err("present range overflows"))
+                    })
+                    .collect::<PyResult<Vec<Range<u64>>>>()
+            })
+            .transpose()?;
+        let volume = self.with(py, |extraction| {
+            extraction.volume(&path, name_hint.as_deref(), size, present.as_deref())
+        })?;
+        let id = volume.id();
+        let volume = Py::new(
+            py,
+            MappedVolume {
+                target: Arc::new(Target {
+                    volume,
+                    closed: Arc::clone(&self.closed),
+                }),
+            },
+        )?;
+        lock(&self.volumes).insert(id, volume.clone_ref(py));
+        Ok(volume)
+    }
+
+    fn events(&self, py: Python<'_>) -> PyResult<Vec<MappedEvent>> {
+        let (events, status) = self.with(py, |extraction| {
+            Ok((extraction.events(), extraction.status()))
+        })?;
+        events
+            .into_iter()
+            .filter_map(|event| self.event(py, event, &status).transpose())
+            .collect()
+    }
+
+    fn status(&self, py: Python<'_>) -> PyResult<MappedStatus> {
+        let status = self.with(py, |extraction| Ok(extraction.status()))?;
+        self.py_status(py, &status)
+    }
+
+    fn finish(&self, py: Python<'_>) -> PyResult<MappedStatus> {
+        let status = self.with(py, core::MappedExtraction::finish)?;
+        self.py_status(py, &status)
+    }
+
+    fn extract_rest(&self, py: Python<'_>) -> PyResult<Vec<PathBuf>> {
+        Ok(self.with(py, core::MappedExtraction::extract_rest)?.paths)
+    }
+
+    fn infolist(&self, py: Python<'_>) -> PyResult<Vec<RarInfo>> {
+        let status = self.with(py, |extraction| Ok(extraction.status()))?;
+        Ok(status
+            .members
+            .iter()
+            .map(|member| self.info(member, &status))
+            .collect())
+    }
+
+    #[pyo3(signature = (remove = false))]
+    fn close(&self, py: Python<'_>, remove: bool) -> PyResult<()> {
+        py.detach(|| {
+            // Waits for volume calls in flight, so none recreates a file removed here.
+            *self.closed.write().unwrap_or_else(PoisonError::into_inner) = true;
+            let extraction = self
+                .extraction
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            match extraction {
+                Some(extraction) => extraction.close(remove).map_err(map_error),
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc: Option<&Bound<'_, PyAny>>,
+        _traceback: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.close(py, false)?;
+        Ok(false)
+    }
+}
+
+impl MappedExtraction {
+    fn with<T: Send>(
+        &self,
+        py: Python<'_>,
+        call: impl FnOnce(&core::MappedExtraction) -> rars_rs::Result<T> + Send,
+    ) -> PyResult<T> {
+        py.detach(|| {
+            let extraction = self
+                .extraction
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            extraction
+                .as_ref()
+                .map(|extraction| call(extraction).map_err(map_error))
+        })
+        .unwrap_or_else(|| Err(closed_error()))
+    }
+
+    fn volume_object(&self, py: Python<'_>, id: VolumeId) -> Option<Py<MappedVolume>> {
+        lock(&self.volumes)
+            .get(&id)
+            .map(|volume| volume.clone_ref(py))
+    }
+
+    fn info(&self, status: &core::MemberStatus, set: &core::MappedStatus) -> RarInfo {
+        let member = &status.member;
+        let member_index = {
+            let mut indexes = lock(&self.indexes);
+            let next = indexes.len();
+            *indexes.entry(member.id).or_insert(next)
+        };
+        let nanoseconds = member
+            .meta
+            .modified
+            .map(rars_rs::Timestamp::unix_nanoseconds);
+        let stored_time = member
+            .meta
+            .modified
+            .and_then(|time| u32::try_from(time.unix_seconds()).ok())
+            .map(rars_rs::StoredTimestamp::UnixSeconds);
+        let crc = match member.checksum {
+            Some(rars_rs::volume_map::MemberChecksum::Crc32(crc)) => Some(crc),
+            _ => None,
+        };
+        RarInfo {
+            member_index,
+            archive_identity: Some(Arc::clone(&self.identity)),
+            filename: String::from_utf8_lossy(&member.name).into_owned(),
+            orig_filename_bytes: member.name.as_slice().into(),
+            file_size: member.size,
+            compress_size: member.parts.iter().map(|part| part.len).sum(),
+            stored_time,
+            mtime_ns: nanoseconds,
+            atime_ns: None,
+            birthtime_ns: None,
+            crc,
+            host_os: None,
+            attr_source: member.meta.attr_source,
+            is_encrypted: false,
+            is_solid: false,
+            is_split_before: false,
+            is_split_after: member.parts.len() > 1 || !member.ends,
+            family: set.family.unwrap_or(rars_rs::ArchiveFamily::Rar50Plus),
+            file_attr: member.meta.file_attr,
+            is_directory: member.is_directory,
+            is_redirection: member.is_link,
+            has_payload: !member.is_directory && !member.is_link,
+            volume: status
+                .volume_position
+                .and_then(|position| usize::try_from(position).ok())
+                .unwrap_or(0),
+        }
+    }
+
+    fn member_info(
+        &self,
+        py: Python<'_>,
+        id: MemberId,
+        set: &core::MappedStatus,
+    ) -> PyResult<Option<Py<RarInfo>>> {
+        set.members
+            .iter()
+            .find(|status| status.member.id == id)
+            .map(|status| Py::new(py, self.info(status, set)))
+            .transpose()
+    }
+
+    fn event(
+        &self,
+        py: Python<'_>,
+        event: core::MappedEvent,
+        set: &core::MappedStatus,
+    ) -> PyResult<Option<MappedEvent>> {
+        let mut out = MappedEvent {
+            kind: py.None(),
+            member: None,
+            path: None,
+            failure: None,
+            volume: None,
+            message: None,
+            stop: None,
+        };
+        let kind = match event {
+            core::MappedEvent::MemberVerified { member, path } => {
+                out.member = self.member_info(py, member, set)?;
+                out.path = Some(path);
+                "member_verified"
+            }
+            core::MappedEvent::MemberFailed { member, reason } => {
+                out.member = self.member_info(py, member, set)?;
+                let failure = match reason {
+                    core::MemberFailure::Checksum => "checksum",
+                    core::MemberFailure::PartChecksum { volume } => {
+                        out.volume = self.volume_object(py, volume);
+                        "part_checksum"
+                    }
+                    core::MemberFailure::Output(error) => {
+                        out.message = Some(error.to_string());
+                        "output"
+                    }
+                    _ => "unknown",
+                };
+                out.failure =
+                    Some(enum_member(py, &FAILURE_KIND, "MemberFailureKind", failure)?.unbind());
+                "member_failed"
+            }
+            core::MappedEvent::Stopped(reason) => {
+                out.stop = Some(Py::new(py, self.stop(py, &reason)?)?);
+                "stopped"
+            }
+            core::MappedEvent::Resumed => "resumed",
+            // A kind this build does not know says nothing a caller can act on.
+            _ => return Ok(None),
+        };
+        out.kind = enum_member(py, &EVENT_KIND, "MappedEventKind", kind)?.unbind();
+        Ok(Some(out))
+    }
+
+    fn stop(&self, py: Python<'_>, reason: &StopReason) -> PyResult<MappedStop> {
+        let mut stop = MappedStop {
+            kind: py.None(),
+            volume: None,
+            offset: None,
+            name: None,
+            position: None,
+            size: None,
+            headers: None,
+        };
+        let name = |name: &[u8]| Some(String::from_utf8_lossy(name).into_owned());
+        let (kind, volume) = match reason {
+            StopReason::HeaderChecksum { volume, offset } => {
+                stop.offset = Some(*offset);
+                ("header_checksum", Some(*volume))
+            }
+            StopReason::NotStored {
+                volume,
+                offset,
+                name: member,
+            } => {
+                stop.offset = Some(*offset);
+                stop.name = name(member);
+                ("not_stored", Some(*volume))
+            }
+            StopReason::Solid { volume } => ("solid", Some(*volume)),
+            StopReason::FileEncryption {
+                volume,
+                offset,
+                name: member,
+            } => {
+                stop.offset = Some(*offset);
+                stop.name = name(member);
+                ("file_encryption", Some(*volume))
+            }
+            StopReason::HeaderEncryption { volume } => ("header_encryption", Some(*volume)),
+            StopReason::NoSignature { volume } => ("no_signature", Some(*volume)),
+            StopReason::Rar13 { volume } => ("rar13", Some(*volume)),
+            StopReason::MixedFormats { volume } => ("mixed_formats", Some(*volume)),
+            StopReason::DuplicateVolume { volume, position } => {
+                stop.position = Some(*position);
+                ("duplicate_volume", Some(*volume))
+            }
+            StopReason::InvalidHeader { volume, offset } => {
+                stop.offset = Some(*offset);
+                ("invalid_header", Some(*volume))
+            }
+            StopReason::VolumeSize {
+                volume,
+                size,
+                headers,
+            } => {
+                stop.size = Some(*size);
+                stop.headers = Some(*headers);
+                ("volume_size", Some(*volume))
+            }
+            _ => ("unknown", None),
+        };
+        stop.kind = enum_member(py, &STOP_KIND, "MappedStopKind", kind)?.unbind();
+        stop.volume = volume.and_then(|volume| self.volume_object(py, volume));
+        Ok(stop)
+    }
+
+    fn py_status(&self, py: Python<'_>, status: &core::MappedStatus) -> PyResult<MappedStatus> {
+        let members = status
+            .members
+            .iter()
+            .map(|member| {
+                let (state, path) = match &member.state {
+                    core::MemberState::Verified(path) => (
+                        "verified",
+                        Some(path.clone()).filter(|path| !path.as_os_str().is_empty()),
+                    ),
+                    core::MemberState::Failed => ("failed", None),
+                    _ => ("writing", None),
+                };
+                Py::new(
+                    py,
+                    MappedMemberStatus {
+                        info: Py::new(py, self.info(member, status))?,
+                        written: member.written,
+                        state: enum_member(py, &MEMBER_STATE, "MappedMemberState", state)?.unbind(),
+                        path,
+                        temporary: member.temporary.clone(),
+                    },
+                )
+            })
+            .collect::<PyResult<_>>()?;
+        let needed = status
+            .needed
+            .iter()
+            .filter_map(|(volume, range)| {
+                self.volume_object(py, *volume)
+                    .map(|volume| (volume, range.start, range.end - range.start))
+            })
+            .collect();
+        let stop = status
+            .stop
+            .as_ref()
+            .map(|reason| Py::new(py, self.stop(py, reason)?))
+            .transpose()?;
+        Ok(MappedStatus {
+            members,
+            needed,
+            stop,
+            needs_repair: status.needs_repair,
+            complete: status.complete,
+        })
+    }
+}
+
+#[pymethods]
+impl MappedVolume {
+    /// A `str`, as `FileWriter.path` is.
+    #[getter]
+    fn path(&self) -> PyResult<OsString> {
+        self.open(|volume| volume.path().into_os_string())
+    }
+
+    #[getter]
+    fn size(&self) -> PyResult<u64> {
+        self.open(core::MappedVolume::size)
+    }
+
+    fn set_size(&self, py: Python<'_>, size: u64) -> PyResult<()> {
+        py.detach(|| self.open(|volume| volume.set_size(size)))?
+            .map_err(map_error)
+    }
+
+    fn write(&self, py: Python<'_>, data: &Bound<'_, PyAny>, offset: u64) -> PyResult<usize> {
+        let write = |bytes: &[u8]| {
+            py.detach(|| self.open(|volume| volume.write_at(offset, bytes)))?
+                .map(|()| bytes.len())
+                .map_err(|error| os_error(&error.error, &error.to_string()))
+        };
+        // Bytes can't change while the GIL is released; anything else is copied first.
+        if let Ok(bytes) = data.cast::<PyBytes>() {
+            return write(bytes.as_bytes());
+        }
+        match crate::py_bytes_like(data)? {
+            Some(bytes) => write(&bytes),
+            None => Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "data must be bytes-like, not {}",
+                crate::type_name(data)
+            ))),
+        }
+    }
+
+    fn read<'py>(
+        &self,
+        py: Python<'py>,
+        offset: u64,
+        length: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let mut buffer = vec![0; length];
+        py.detach(|| self.open(|volume| volume.read_at(offset, &mut buffer)))?
+            .map_err(|error| os_error(&error, &error.to_string()))?;
+        Ok(PyBytes::new(py, &buffer))
+    }
+
+    fn rename(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
+        py.detach(|| self.open(|volume| volume.rename(&path)))?
+            .map_err(map_error)
+    }
+
+    /// The object stays open, as libpar2 may write through it later.
+    fn close(&self) {
+        self.target.volume.close();
+    }
+
+    #[pyo3(signature = (version = 1))]
+    fn __positional_file__<'py>(
+        &self,
+        py: Python<'py>,
+        version: u32,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        if version != positional_file::VERSION {
+            return Err(PyValueError::new_err(format!(
+                "positional file version {version} is not supported; this build has version {}",
+                positional_file::VERSION
+            )));
+        }
+        positional_file::capsule(py, &self.target)
+    }
+}
+
+impl MappedVolume {
+    fn open<R>(&self, call: impl FnOnce(&core::MappedVolume) -> R) -> PyResult<R> {
+        self.target.open(call).ok_or_else(closed_error)
+    }
+}
+
+impl PositionalFile for Target {
+    fn size(&self) -> Result<u64, Fault> {
+        self.open(core::MappedVolume::size).ok_or(Fault::Closed)
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Fault> {
+        self.open(|volume| volume.read_at(offset, buffer))
+            .ok_or(Fault::Closed)?
+            .map_err(|error| Fault::io(&error, error.to_string()))
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), Fault> {
+        self.open(|volume| volume.write_at(offset, data))
+            .ok_or(Fault::Closed)?
+            .map_err(|error| Fault::io(&error.error, error.to_string()))
+    }
+}
+
+impl Target {
+    // Holds the extraction open for the call, so closing it waits for calls in flight.
+    fn open<R>(&self, call: impl FnOnce(&core::MappedVolume) -> R) -> Option<R> {
+        let closed = self.closed.read().unwrap_or_else(PoisonError::into_inner);
+        (!*closed).then(|| call(&self.volume))
+    }
+}
+
+/// An `OSError` subclass chosen by errno, as Python raises for its own I/O.
+fn os_error(error: &io::Error, message: &str) -> PyErr {
+    match error.raw_os_error() {
+        Some(code) => PyOSError::new_err((code, message.to_owned())),
+        None => PyOSError::new_err(message.to_owned()),
+    }
+}
