@@ -2018,6 +2018,7 @@ impl RarFile {
         let readable = with_volume_sources(
             py,
             &self.archive,
+            Some(first_path),
             options,
             || {
                 index += 1;
@@ -2034,7 +2035,7 @@ impl RarFile {
                     .count())
             },
         )?
-        .map_err(map_error)?;
+        .map_err(|error| error.raise(py, map_error))?;
         paths.truncate(readable);
         Ok(paths)
     }
@@ -2210,6 +2211,7 @@ impl RarFile {
             return with_volume_sources(
                 py,
                 &self.archive,
+                self.path.as_deref(),
                 options,
                 || {
                     Python::attach(|py| {
@@ -2221,13 +2223,14 @@ impl RarFile {
                 },
                 run,
             )?
-            .map_err(map_error);
+            .map_err(|error| error.raise(py, map_error));
         }
         let Some(first_path) = &self.path else {
             let mut asked = false;
             let result = with_volume_sources(
                 py,
                 &self.archive,
+                None,
                 options,
                 || {
                     asked = true;
@@ -2235,7 +2238,7 @@ impl RarFile {
                 },
                 run,
             )?;
-            return result.map_err(|error| {
+            return result.map_err(|SetError { error, .. }| {
                 if asked {
                     map_error_with(
                         error,
@@ -2251,6 +2254,7 @@ impl RarFile {
         let result = with_volume_sources(
             py,
             &self.archive,
+            Some(first_path),
             options,
             || {
                 index += 1;
@@ -2264,13 +2268,13 @@ impl RarFile {
             run,
         )?;
         result.map_err(|error| match &missing {
-            Some(path) if set_fault(&error, is_missing_volume).is_some() => with_attribute(
+            Some(path) if set_fault(&error.error, is_missing_volume).is_some() => with_attribute(
                 py,
-                map_error_with(error, &format!(": {}", path.display())),
+                map_error_with(error.error, &format!(": {}", path.display())),
                 "path",
                 path,
             ),
-            _ => map_error(error),
+            _ => error.raise(py, map_error),
         })
     }
 
@@ -3859,7 +3863,10 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Set on the errors `on_member_error` is given; None elsewhere unless a subclass says.
     error.setattr("member", py.None())?;
     m.add("Error", error)?;
-    m.add("BadRarFile", py.get_type::<BadRarFile>())?;
+    let bad_rar_file = py.get_type::<BadRarFile>();
+    bad_rar_file.setattr("volume_index", py.None())?;
+    bad_rar_file.setattr("path", py.None())?;
+    m.add("BadRarFile", bad_rar_file)?;
     m.add("BadPassword", py.get_type::<BadPassword>())?;
     m.add("PasswordRequired", py.get_type::<PasswordRequired>())?;
     let missing_volume = py.get_type::<MissingVolume>();
@@ -3871,7 +3878,6 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("VolumeOrderError", volume_order)?;
     let checksum_error = py.get_type::<ChecksumError>();
     checksum_error.setattr("member", py.None())?;
-    checksum_error.setattr("volume_index", py.None())?;
     m.add("ChecksumError", checksum_error)?;
     let cut_short = py.get_type::<MemberCutShort>();
     cut_short.setattr("member", py.None())?;
@@ -4528,26 +4534,59 @@ fn test_counted(
     })
 }
 
-/// Runs `run` without the GIL over the volumes `next` gives; an exception `next` raises wins over `run`'s error.
+/// A set's error, and the file the volume it names was read from, where there was one.
+struct SetError {
+    error: rars_rs::Error,
+    path: Option<PathBuf>,
+}
+
+impl SetError {
+    /// `map`'s exception, which as a `BadRarFile` also carries the volume's `path`.
+    fn raise(self, py: Python<'_>, map: impl FnOnce(rars_rs::Error) -> PyErr) -> PyErr {
+        let error = map(self.error);
+        match self.path {
+            Some(path) if error.is_instance_of::<BadRarFile>(py) => {
+                with_attribute(py, error, "path", path)
+            }
+            _ => error,
+        }
+    }
+}
+
+/// Runs `run` without the GIL over the volumes `next` gives after `first`, read from `opened`;
+/// an exception `next` raises wins over `run`'s error.
 fn with_volume_sources<T: Send>(
     py: Python<'_>,
     first: &rars_rs::Archive,
+    opened: Option<&Path>,
     options: rars_rs::ArchiveReadOptions<'_>,
     mut next: impl FnMut() -> PyResult<Option<ArchiveInput>> + Send,
     run: impl FnOnce(
             &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
         ) -> rars_rs::Result<T>
         + Send,
-) -> PyResult<rars_rs::Result<T>> {
+) -> PyResult<Result<T, SetError>> {
     let raised: Mutex<Option<PyErr>> = Mutex::new(None);
+    let mut paths = vec![opened.map(Path::to_path_buf)];
     let result = py.detach(|| {
         // Reuses the keys `first` derived, so the set derives each RAR 5 key once.
         let mut session = rars_rs::read_session::ReadSession::continuing(first, options);
+        let mut index = 0;
         let mut pulled = std::iter::from_fn(|| match next() {
             Ok(None) => None,
-            Ok(Some(ArchiveInput::Bytes(bytes))) => Some(session.read_owned(bytes)),
-            Ok(Some(ArchiveInput::Path(path))) => Some(session.read_path(path)),
-            Ok(Some(ArchiveInput::Reader(reader))) => Some(session.read_reader(reader)),
+            Ok(Some(input)) => {
+                index += 1;
+                paths.push(match &input {
+                    ArchiveInput::Path(path) => Some(path.clone()),
+                    _ => None,
+                });
+                let volume = match input {
+                    ArchiveInput::Bytes(bytes) => session.read_owned(bytes),
+                    ArchiveInput::Path(path) => session.read_path(path),
+                    ArchiveInput::Reader(reader) => session.read_reader(reader),
+                };
+                Some(volume.map_err(|error| in_volume(index, error)))
+            }
             Err(error) => {
                 *raised.lock().expect("raised lock poisoned") = Some(error);
                 Some(Err(rars_rs::Error::InvalidArgument(
@@ -4559,7 +4598,12 @@ fn with_volume_sources<T: Send>(
     });
     match raised.into_inner().expect("raised lock poisoned") {
         Some(error) => Err(error),
-        None => Ok(result),
+        None => Ok(result.map_err(|error| SetError {
+            path: error
+                .volume_index()
+                .and_then(|index| paths.get_mut(index)?.take()),
+            error,
+        })),
     }
 }
 
@@ -4691,11 +4735,19 @@ fn volumes_to_last<'a>(
         next = volume
             .as_ref()
             .map_or(Some(false), rars_rs::Archive::has_next_volume);
-        Some(volume.map_err(|error| rars_rs::Error::InVolume {
-            index,
-            source: Box::new(error),
-        }))
+        Some(volume.map_err(|error| in_volume(index, error)))
     })
+}
+
+/// Unless `error` names its volume already, such as one `with_volume_sources` pulled.
+fn in_volume(index: usize, error: rars_rs::Error) -> rars_rs::Error {
+    if error.volume_index().is_some() {
+        return error;
+    }
+    rars_rs::Error::InVolume {
+        index,
+        source: Box::new(error),
+    }
 }
 
 /// Reads only headers, so a listing never waits on or decrypts member data.
@@ -4893,7 +4945,23 @@ fn map_error(error: rars_rs::Error) -> PyErr {
     typed_error(error, message)
 }
 
+/// A `BadRarFile` names the volume its damage was traced to.
 fn typed_error(error: rars_rs::Error, message: String) -> PyErr {
+    let volume_index = error.volume_index();
+    let raised = typed_error_unnamed(error, message);
+    match volume_index {
+        Some(index) => Python::attach(|py| {
+            if raised.is_instance_of::<BadRarFile>(py) {
+                with_attribute(py, raised, "volume_index", index)
+            } else {
+                raised
+            }
+        }),
+        None => raised,
+    }
+}
+
+fn typed_error_unnamed(error: rars_rs::Error, message: String) -> PyErr {
     if let Some(raised) = raised_by_file(&error) {
         return raised;
     }
@@ -4928,8 +4996,7 @@ fn typed_error(error: rars_rs::Error, message: String) -> PyErr {
         set_fault(&error, is_checksum_mismatch).filter(|fault| fault.member.is_some())
     {
         return Python::attach(|py| {
-            let error = with_attribute(py, ChecksumError::new_err(message), "member", fault.member);
-            with_attribute(py, error, "volume_index", fault.volume_index)
+            with_attribute(py, ChecksumError::new_err(message), "member", fault.member)
         });
     }
     // Only salvage reports these, after the member's bytes were delivered.
