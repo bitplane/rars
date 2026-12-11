@@ -98,3 +98,27 @@ def test_a_closed_archive_refuses_reads_like_a_closed_file(tmp_path):
             call()
     archive.close()
     assert archive.family == rars.ArchiveFamily.RAR50_PLUS
+
+
+def open_descriptors():
+    return len(os.listdir("/dev/fd"))
+
+
+@pytest.mark.parametrize("volume_size", [None, 40000])
+def test_a_closed_archive_lets_its_volumes_be_replaced(tmp_path, volume_size):
+    builder = rars.RarBuilder(level=0, volume_size=volume_size)
+    builder.add_bytes(os.urandom(100000), "file")
+    volumes = builder.write(tmp_path / ("archive.part1.rar" if volume_size else "archive.rar"))
+    counted = os.path.isdir("/dev/fd")
+    before = open_descriptors() if counted else 0
+    archive = rars.RarFile(volumes[0])
+    archive.testrar()
+    archive.read("file")
+    archive.close()
+    if counted:
+        assert open_descriptors() == before
+    for volume in volumes:
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"replaced")
+        os.replace(replacement, volume)
+    assert archive.closed

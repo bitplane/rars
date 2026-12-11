@@ -2099,9 +2099,14 @@ impl RarFile {
         false
     }
 
-    /// Later reads raise `ValueError`, as a closed file's do. Closing again does nothing.
+    /// Releases the files it holds open, and later reads raise `ValueError`, as a closed file's do.
+    /// Closing again does nothing.
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        rars_rs::read_session::close_file(&self.archive);
+        for volume in self.salvaged.iter().flatten() {
+            rars_rs::read_session::close_file(volume);
+        }
     }
 
     /// Whether the archive was opened with `first_volume_only=True`.
