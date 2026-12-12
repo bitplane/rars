@@ -586,42 +586,33 @@ fn public_decoder_clone_keeps_independent_solid_history_and_tables() {
 
 #[test]
 fn reader15_workspace_refusals_release_window_input_output_and_checkpoint() {
-    use crate::codec::workspace::Allowance;
+    use crate::codec::workspace::{assert_each_refusal, Allowance};
     let data = b"legacy reader owned capacity\n".repeat(32);
     let packed = unpack15_encode(&data).unwrap();
     for streaming in [false, true] {
-        let run = |budget: &Allowance| -> super::Result<()> {
-            let mut decoder = super::Reader15State::with_allowance(budget)?;
-            if streaming {
-                let mut output = super::Buffer::new(budget);
-                decoder.decode_member_from_reader(
-                    &mut packed.as_slice(),
-                    data.len(),
-                    false,
-                    &mut output,
-                )?;
-                assert_eq!(&*output, &data);
-            } else {
-                let output = decoder.decode_member(&packed, data.len(), false)?;
-                assert_eq!(&*output, &data);
-            }
-            let checkpoint = decoder.try_clone()?;
-            assert_eq!(checkpoint.window, decoder.window);
-            Ok(())
-        };
-        let baseline = Allowance::refusing(usize::MAX);
-        run(&baseline).unwrap();
-        let attempts = baseline.attempts();
-        assert!(attempts >= 5);
-        assert_eq!(baseline.used(), 0);
-        for index in 0..attempts {
-            let budget = Allowance::refusing(index);
-            assert!(
-                matches!(run(&budget), Err(Error::Cancelled)),
-                "allocation {index}, streaming={streaming}"
-            );
-            assert_eq!(budget.used(), 0);
-        }
+        assert_each_refusal(
+            format_args!("streaming={streaming}"),
+            5,
+            |budget| -> super::Result<()> {
+                let mut decoder = super::Reader15State::with_allowance(budget)?;
+                if streaming {
+                    let mut output = super::Buffer::new(budget);
+                    decoder.decode_member_from_reader(
+                        &mut packed.as_slice(),
+                        data.len(),
+                        false,
+                        &mut output,
+                    )?;
+                    assert_eq!(&*output, &data);
+                } else {
+                    let output = decoder.decode_member(&packed, data.len(), false)?;
+                    assert_eq!(&*output, &data);
+                }
+                let checkpoint = decoder.try_clone()?;
+                assert_eq!(checkpoint.window, decoder.window);
+                Ok(())
+            },
+        );
     }
     let limit = Allowance::limited(0xffff);
     assert!(matches!(

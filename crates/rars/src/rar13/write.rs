@@ -2988,7 +2988,7 @@ mod tests {
 
     #[test]
     fn reader_workspace_rar13_refusals_release_dictionary_input_and_stream_buffers() {
-        use crate::codec::workspace::Allowance;
+        use crate::codec::workspace::{assert_each_refusal, Allowance};
         let data = b"abcabcabc".repeat(64);
         for encrypted in crate::test_features::encryption_cases() {
             let password = encrypted.then_some(b"pw".as_slice());
@@ -3004,26 +3004,21 @@ mod tests {
             let archive = Archive::parse(&bytes).unwrap();
             let entry = &archive.entries[0];
             assert!(!entry.is_stored());
-            let run = |quota: &Allowance| -> Result<()> {
-                let mut decoder = Decoder15::with_allowance(quota);
-                let mut out = Buffer::new(quota);
-                entry.write_compressed_to(&archive, password, &mut decoder, false, &mut out)?;
-                assert_eq!(&out[..], &data);
-                Ok(())
-            };
-            let baseline = Allowance::refusing(usize::MAX);
-            run(&baseline).unwrap();
-            assert_eq!(baseline.used(), 0);
-            for index in 0..baseline.attempts() {
-                let quota = Allowance::refusing(index);
-                let error = run(&quota).unwrap_err();
-                assert_eq!(
-                    entry.entry_error("extracting", error).kind(),
-                    crate::ErrorKind::Cancelled,
-                    "allocation {index}"
-                );
-                assert_eq!(quota.used(), 0);
-            }
+            assert_each_refusal(
+                format_args!("encrypted {encrypted}"),
+                1,
+                |quota| -> Result<()> {
+                    let mut decoder = Decoder15::with_allowance(quota);
+                    let mut out = Buffer::new(quota);
+                    entry
+                        .write_compressed_to(&archive, password, &mut decoder, false, &mut out)
+                        .map_err(|error| {
+                            entry.entry_error("extracting", error).root_cause().clone()
+                        })?;
+                    assert_eq!(&out[..], &data);
+                    Ok(())
+                },
+            );
             let quota = Allowance::limited(1);
             let error = archive
                 .extract_with_allowance(

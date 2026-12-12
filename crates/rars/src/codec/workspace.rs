@@ -3,6 +3,10 @@
 use super::{Error, Result};
 mod ledger;
 pub(crate) use ledger::{Charge, Limited};
+#[cfg(test)]
+mod refusals;
+#[cfg(test)]
+pub(crate) use refusals::assert_each_refusal;
 
 /// Whether `error` is a codec workspace refusal.
 pub(crate) fn is_refusal(error: &crate::Error) -> bool {

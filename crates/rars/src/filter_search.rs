@@ -2813,32 +2813,20 @@ mod tests {
 
     #[test]
     fn x86_region_scan_releases_all_storage_on_each_admission_failure() {
-        use crate::codec::workspace::Allowance;
+        use crate::codec::workspace::assert_each_refusal;
 
         let data = calls_to_fixed_addresses(256 * 1024);
-        let baseline = Allowance::refusing(usize::MAX);
-        let regions = super::x86_code_regions(&data, &baseline).unwrap();
-        assert!(!regions.is_empty());
-        drop(regions);
-        assert_eq!(baseline.used(), 0);
-        assert!(baseline.attempts() > 0);
-
-        for index in 0..baseline.attempts() {
-            let budget = Allowance::refusing(index);
-            assert_eq!(
-                super::x86_code_regions(&data, &budget).unwrap_err(),
-                crate::Error::Cancelled,
-                "admission {index}"
-            );
-            assert_eq!(budget.used(), 0, "admission {index}");
-        }
+        assert_each_refusal("region scan", 1, |budget| -> Result<()> {
+            assert!(!super::x86_code_regions(&data, budget)?.is_empty());
+            Ok(())
+        });
     }
 
     #[test]
     fn x86_candidate_construction_releases_storage_on_each_admission_failure() {
-        use crate::codec::workspace::Allowance;
+        use crate::codec::workspace::assert_each_refusal;
 
-        let run = |budget: &Allowance| -> Result<()> {
+        assert_each_refusal("candidate construction", 1, |budget| -> Result<()> {
             let screen = X86Screen {
                 rejected_a_region: true,
                 kept: Buffer::collect(std::iter::once(0..3), budget)?,
@@ -2849,26 +2837,14 @@ mod tests {
             assert_eq!(finalists.len(), 2);
             assert!(finalists.iter().all(|specs| specs.len() == 1));
             Ok(())
-        };
-        let baseline = Allowance::refusing(usize::MAX);
-        run(&baseline).unwrap();
-        assert_eq!(baseline.used(), 0);
-        for index in 0..baseline.attempts() {
-            let budget = Allowance::refusing(index);
-            assert_eq!(
-                run(&budget),
-                Err(crate::Error::Cancelled),
-                "admission {index}"
-            );
-            assert_eq!(budget.used(), 0, "admission {index}");
-        }
+        });
     }
 
     #[test]
     fn table_grafting_releases_storage_on_each_admission_failure() {
-        use crate::codec::workspace::Allowance;
+        use crate::codec::workspace::assert_each_refusal;
 
-        let run = |budget: &Allowance| -> Result<()> {
+        assert_each_refusal("table grafting", 1, |budget| -> Result<()> {
             let specs = Buffer::collect([FilterSpec::whole(FilterKind::E8E9)], budget)?;
             let grafted = super::graft_owned(specs, &[(20..40, 2)], 100)?;
             assert_eq!(grafted.len(), 3);
@@ -2876,19 +2852,7 @@ mod tests {
             assert_eq!(grafted[1].range, Some(20..40));
             assert_eq!(grafted[2].range, Some(40..100));
             Ok(())
-        };
-        let baseline = Allowance::refusing(usize::MAX);
-        run(&baseline).unwrap();
-        assert_eq!(baseline.used(), 0);
-        for index in 0..baseline.attempts() {
-            let budget = Allowance::refusing(index);
-            assert_eq!(
-                run(&budget),
-                Err(crate::Error::Cancelled),
-                "admission {index}"
-            );
-            assert_eq!(budget.used(), 0, "admission {index}");
-        }
+        });
     }
 
     #[test]
@@ -2952,7 +2916,7 @@ mod tests {
 
     #[test]
     fn bounded_delta_finalists_release_storage_on_each_admission_failure() {
-        use crate::codec::workspace::Allowance;
+        use crate::codec::workspace::{assert_each_refusal, Allowance};
 
         struct DeltaSearch(Allowance);
         impl OwnedSearch for DeltaSearch {
@@ -3001,30 +2965,18 @@ mod tests {
             }
         }
 
-        let run = |budget: &Allowance| -> Result<()> {
+        assert_each_refusal("delta finalists", 1, |budget| -> Result<()> {
             let finalists = super::finalists(&DeltaSearch(budget.clone()), &[0; 512], ())?;
             assert_eq!(finalists.len(), 7);
             assert!(finalists[1].0[0].range.is_none());
             assert!(finalists[2].0[0].range.is_some());
             Ok(())
-        };
-        let baseline = Allowance::refusing(usize::MAX);
-        run(&baseline).unwrap();
-        assert_eq!(baseline.used(), 0);
-        for index in 0..baseline.attempts() {
-            let budget = Allowance::refusing(index);
-            assert_eq!(
-                run(&budget),
-                Err(crate::Error::Cancelled),
-                "admission {index}"
-            );
-            assert_eq!(budget.used(), 0, "admission {index}");
-        }
+        });
     }
 
     #[test]
     fn x86_screen_releases_storage_on_each_admission_failure() {
-        use crate::codec::workspace::Allowance;
+        use crate::codec::workspace::{assert_each_refusal, Allowance};
         use std::cell::Cell;
 
         struct ScreenSearch {
@@ -3077,7 +3029,7 @@ mod tests {
             }
         }
 
-        let run = |budget: &Allowance| -> Result<()> {
+        assert_each_refusal("x86 screen", 1, |budget| -> Result<()> {
             let search = ScreenSearch {
                 budget: budget.clone(),
                 encodes: Cell::new(0),
@@ -3088,24 +3040,12 @@ mod tests {
             assert_eq!(result.kept.len(), 1);
             assert!(!result.jumps_cost_more);
             Ok(())
-        };
-        let baseline = Allowance::refusing(usize::MAX);
-        run(&baseline).unwrap();
-        assert_eq!(baseline.used(), 0);
-        for index in 0..baseline.attempts() {
-            let budget = Allowance::refusing(index);
-            assert_eq!(
-                run(&budget),
-                Err(crate::Error::Cancelled),
-                "admission {index}"
-            );
-            assert_eq!(budget.used(), 0, "admission {index}");
-        }
+        });
     }
 
     #[test]
     fn table_only_candidate_releases_storage_on_each_admission_failure() {
-        use crate::codec::workspace::Allowance;
+        use crate::codec::workspace::{assert_each_refusal, Allowance};
 
         struct TableSearch(Allowance);
         impl OwnedSearch for TableSearch {
@@ -3153,7 +3093,7 @@ mod tests {
         }
 
         let data = reloc_table(2048);
-        let run = |budget: &Allowance| -> Result<()> {
+        assert_each_refusal("table-only finalists", 1, |budget| -> Result<()> {
             let finalists = super::finalists(&TableSearch(budget.clone()), &data, ())?;
             assert_eq!(finalists.len(), 2);
             assert!(matches!(
@@ -3164,19 +3104,7 @@ mod tests {
                 }]
             ));
             Ok(())
-        };
-        let baseline = Allowance::refusing(usize::MAX);
-        run(&baseline).unwrap();
-        assert_eq!(baseline.used(), 0);
-        for index in 0..baseline.attempts() {
-            let budget = Allowance::refusing(index);
-            assert_eq!(
-                run(&budget),
-                Err(crate::Error::Cancelled),
-                "admission {index}"
-            );
-            assert_eq!(budget.used(), 0, "admission {index}");
-        }
+        });
     }
 
     /// The E8-only filter costs a whole-member encode to ask whether leaving

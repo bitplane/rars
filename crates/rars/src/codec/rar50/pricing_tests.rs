@@ -294,10 +294,10 @@ fn ring_state_preserves_full_backtrace_endpoint_and_three_pricing_passes() {
 
 #[test]
 fn ring_state_allocation_refusal_and_cancellation_release_every_owner() {
-    use crate::codec::workspace::Allowance;
+    use crate::codec::workspace::{assert_each_refusal, Allowance};
     let data = vec![0; 2 * OPTIMAL_STATE_RING_SIZE + 128];
     let options = EncodeOptions::new(16).with_optimal_parse(true);
-    let run = |budget: &Allowance| {
+    assert_each_refusal("ring state", 1, |budget| {
         encode_tokens_with_allowance(
             &data,
             0..data.len(),
@@ -308,20 +308,7 @@ fn ring_state_allocation_refusal_and_cancellation_release_every_owner() {
             None,
             budget,
         )
-    };
-    let baseline = Allowance::refusing(usize::MAX);
-    drop(run(&baseline).unwrap());
-    let attempts = baseline.attempts();
-    assert!(attempts > 0);
-    assert_eq!(baseline.used(), 0);
-    for fail_at in 0..attempts {
-        let budget = Allowance::refusing(fail_at);
-        assert!(
-            matches!(run(&budget), Err(Error::Cancelled)),
-            "allocation{fail_at}"
-        );
-        assert_eq!(budget.used(), 0, "allocation{fail_at}");
-    }
+    });
     let allowance = Allowance::limited(16 * 1024 * 1024);
     assert!(matches!(
         encode_tokens_with_allowance(

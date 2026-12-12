@@ -1939,7 +1939,7 @@ mod tests {
         ]
         .map(|bytes| Archive::parse(bytes).unwrap());
         assert!(!volumes[2].files().next().unwrap().is_stored());
-        refuse_each_reader_session_allocation(|budget| {
+        assert_each_refusal("split member", 1, |budget| -> Result<()> {
             volumes::with_walk(
                 &volumes,
                 crate::ArchiveReadOptions::new(),
@@ -1973,7 +1973,7 @@ mod tests {
             keys: first.encryption_keys(Some(b"password")).unwrap(),
             iv: first.encryption_iv().unwrap(),
         };
-        refuse_each_reader_session_allocation(|budget| {
+        assert_each_refusal("encrypted split reader", 1, |budget| -> Result<()> {
             volumes::with_walk(
                 &volumes,
                 crate::ArchiveReadOptions::new(),
@@ -2011,7 +2011,7 @@ mod tests {
         .unwrap();
         let archive = Archive::parse(&bytes).unwrap();
         let file = archive.files().next().unwrap();
-        refuse_each_reader_session_allocation(|budget| {
+        assert_each_refusal("filtered member in scratch", 1, |budget| -> Result<()> {
             let result = (|| {
                 let mut session = DecoderSession::with_allowance(None, 1, budget);
                 session.scratch = Some(&policy);
@@ -2021,7 +2021,7 @@ mod tests {
                 Ok(())
             })();
             assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
-            result
+            result.map_err(|error: Error| error.root_cause().clone())
         });
         let budget = Allowance::limited(1);
         let mut session = DecoderSession::with_allowance(None, 1, &budget);
@@ -2034,29 +2034,10 @@ mod tests {
         assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
     }
 
-    fn refuse_each_reader_session_allocation(
-        mut run: impl FnMut(&crate::codec::workspace::Allowance) -> Result<()>,
-    ) {
-        use crate::codec::workspace::Allowance;
-        let baseline = Allowance::refusing(usize::MAX);
-        run(&baseline).unwrap();
-        assert_eq!(baseline.used(), 0);
-        assert!(baseline.attempts() > 0);
-        for index in 0..baseline.attempts() {
-            let budget = Allowance::refusing(index);
-            let error = run(&budget).unwrap_err();
-            assert_eq!(
-                error.kind(),
-                crate::ErrorKind::Cancelled,
-                "allocation {index}: {error}"
-            );
-            assert_eq!(budget.used(), 0, "allocation {index}");
-        }
-    }
-
     #[test]
     fn reader_session_workspace_refusals_release_rar5_packed_output_cipher_and_checkpoints() {
         let data = b"RAR5 charged member payload!\n".repeat(3);
+        let root_cause = |error: Error| error.root_cause().clone();
         for encrypted in crate::test_features::encryption_cases() {
             for filtered in [false, true] {
                 let input = if encrypted {
@@ -2083,17 +2064,25 @@ mod tests {
                 } else {
                     vec![u64::MAX, 1]
                 } {
-                    refuse_each_reader_session_allocation(|budget| {
-                        let mut session =
-                            DecoderSession::with_allowance(Some(b"password"), limit, budget);
-                        let mut out = Buffer::new(budget);
-                        session.write_file_to(&archive, file, &mut out)?;
-                        assert_eq!(&out[..], &data);
-                        let mut second = Buffer::new(budget);
-                        session.write_file_to(&archive, file, &mut second)?;
-                        assert_eq!(&second[..], &data);
-                        Ok(())
-                    });
+                    assert_each_refusal(
+                        format_args!("encrypted {encrypted}, filtered {filtered}, limit {limit}"),
+                        1,
+                        |budget| -> Result<()> {
+                            let mut session =
+                                DecoderSession::with_allowance(Some(b"password"), limit, budget);
+                            let mut out = Buffer::new(budget);
+                            session
+                                .write_file_to(&archive, file, &mut out)
+                                .map_err(root_cause)?;
+                            assert_eq!(&out[..], &data);
+                            let mut second = Buffer::new(budget);
+                            session
+                                .write_file_to(&archive, file, &mut second)
+                                .map_err(root_cause)?;
+                            assert_eq!(&second[..], &data);
+                            Ok(())
+                        },
+                    );
                 }
             }
         }
@@ -2105,6 +2094,7 @@ mod tests {
         HFL_SPLIT_BEFORE,
     };
     use super::*;
+    use crate::codec::workspace::assert_each_refusal;
     use crate::sinks::Capture;
     use crate::{ArchiveVersion, FeatureSet};
     use std::cell::RefCell;
