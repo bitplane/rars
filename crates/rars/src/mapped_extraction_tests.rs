@@ -1182,3 +1182,25 @@ fn a_member_finalised_before_a_restart_stays_in_place() {
     assert!(status.complete, "{status:?}");
     assert_eq!(tree(&set.out()), set.expected());
 }
+
+#[test]
+fn a_restart_reads_back_legacy_headers_that_end_in_zeros() {
+    // A RAR 1.5 to 4 main header ends in reserved zero bytes.
+    let volumes = build(ArchiveVersion::Rar29, &members(), 4000, |builder| builder);
+    let set = Set::new("mapped-restart-zero-tail", volumes.clone(), old_names(&volumes));
+    let (first, second): (Vec<_>, Vec<_>) = pieces(&volumes, 601)
+        .into_iter()
+        .partition(|&(_, start, _)| start == 0);
+    {
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, &first);
+        extraction.close(false).unwrap();
+    }
+
+    let (extraction, mapped) = set.open();
+    set.write(&mapped, &second);
+
+    let status = extraction.finish().unwrap();
+    assert!(status.complete, "{:?}", status.needed);
+    assert_eq!(tree(&set.out()), set.expected());
+}

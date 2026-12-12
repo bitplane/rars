@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 // Under the output directory, so a verified output is renamed into place without crossing a filesystem.
 const TEMPORARY_DIR: &str = ".rars-mapped";
 const COPY_CHUNK: u64 = 1 << 20;
+// How far past a needed run of zeros a restart looks for the rest of the header they end.
+const ZERO_TAIL: u64 = 64;
 
 /// Extracts stored members while their volumes arrive, so no volume is ever written whole.
 pub struct MappedExtraction {
@@ -973,14 +975,19 @@ impl State {
                 let Ok(file) = volume.open() else {
                     continue;
                 };
-                let mut bytes = vec![0; (held.end - held.start) as usize];
-                if read_at(&file, &mut bytes, held.start).is_err()
-                    || (volume.guessed.overlaps(&held) && bytes.iter().all(|&b| b == 0))
+                let seen = volume
+                    .received
+                    .run_from(held.start, held.end + ZERO_TAIL)
+                    .unwrap_or(held.clone());
+                let mut bytes = vec![0; (seen.end - seen.start) as usize];
+                if read_at(&file, &mut bytes, seen.start).is_err()
+                    || (volume.guessed.overlaps(&seen) && bytes.iter().all(|&b| b == 0))
                 {
-                    // A hole a restart took for data: no header is all zeros, though
-                    // the tail of one may be.
+                    // A hole a restart took for data. No header is all zeros, though
+                    // the tail of one may be, so the bytes just past it decide.
                     continue;
                 }
+                bytes.truncate((held.end - held.start) as usize);
                 let changed = self.map.offer(id, held.start, &bytes);
                 self.learn(shared, changed, copies, verify);
                 offered = true;
