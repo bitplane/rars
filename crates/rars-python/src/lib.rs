@@ -1648,8 +1648,9 @@ impl RarFile {
     /// Each file is written to a private directory inside `path` and moved into
     /// place once verified. `in_place=True` writes the destination itself
     /// instead: an existing file keeps its identity and metadata, and the
-    /// directory needn't be writable, but a member that fails verification
-    /// leaves a partly written file. An existing link or special file at a
+    /// directory needn't be writable. A file a failed or cut-off member was
+    /// writing is removed, as a staged one is, even where it replaced an
+    /// existing file. An existing link or special file at a
     /// destination is still refused.
     ///
     /// `overwrite` is `False` to refuse an existing file, `True` to replace it,
@@ -1677,8 +1678,8 @@ impl RarFile {
     ///
     /// Any exception it raises, a callback's own included, carries `written`:
     /// the paths left on disk, listed as the return value lists them, followed
-    /// with `in_place=True` by any file opened in place that never verified,
-    /// such as one cut off by cancelling.
+    /// with `in_place=True` by any file opened in place that never verified
+    /// and could not be removed.
     ///
     /// `on_member_error` carries on past members that fail, as `testrar` does,
     /// and none of their output is kept. It can't be combined with `members`.

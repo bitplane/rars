@@ -434,7 +434,7 @@ class RarFile:
     ) -> list[Path]:
         """Any exception it raises, a callback's own included, carries `written`: the paths
         left on disk, listed as the return value lists them, followed with `in_place=True`
-        by any file opened in place that never verified, such as one cut off by cancelling.
+        by any file opened in place that never verified and could not be removed.
         Removing them removes everything the call wrote.
         `on_member_error` works as in `testrar`, and no output of a failed member is kept.
         `keep_broken=True`, with `salvage=True`, keeps it under its own name, holding what

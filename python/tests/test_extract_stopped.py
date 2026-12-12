@@ -52,7 +52,7 @@ def test_cancelling_partway_through_a_set_lists_what_it_kept(tmp_path, threads, 
 
 
 @pytest.mark.parametrize("threads", THREADS)
-def test_a_member_cut_off_in_place_is_listed_and_a_staged_one_is_not(tmp_path, threads):
+def test_a_member_cut_off_in_place_is_removed_as_a_staged_one_is(tmp_path, threads):
     staged = cancelled_at_second_volume(
         tmp_path / "a", tmp_path / "staged", options=rars.ReadOptions(threads=threads))
     in_place = cancelled_at_second_volume(
@@ -60,10 +60,21 @@ def test_a_member_cut_off_in_place_is_listed_and_a_staged_one_is_not(tmp_path, t
         options=rars.ReadOptions(threads=threads),
     )
     assert "big.bin" not in {path.name for path in staged}
-    partial = [path for path in in_place if path.name == "big.bin"]
-    assert len(partial) == 1
-    assert 0 < partial[0].stat().st_size < 20_000
+    assert "big.bin" not in {path.name for path in in_place}
     assert sorted(in_place) == on_disk(tmp_path / "in_place")
+
+
+@pytest.mark.parametrize("threads", THREADS)
+@pytest.mark.parametrize("in_place", [False, True])
+def test_a_member_cut_off_by_a_missing_volume_is_removed(tmp_path, threads, in_place):
+    paths = volume_set(tmp_path)
+    paths[-1].unlink()
+    out = tmp_path / "out"
+    with rars.RarFile(paths[0]) as archive, pytest.raises(rars.MissingVolume) as raised:
+        archive.extractall(out, in_place=in_place, options=rars.ReadOptions(threads=threads))
+    written = raised.value.written
+    assert "big.bin" not in {path.name for path in on_disk(out)}
+    assert sorted(written) == on_disk(out)
 
 
 def corrupted():

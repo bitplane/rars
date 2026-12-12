@@ -146,7 +146,7 @@ impl<'a> DirExtraction<'a> {
 #[derive(Debug)]
 pub struct Stopped {
     pub error: crate::Error,
-    /// Listed as [`ExtractedDir::paths`] is, then the in-place outputs that never verified.
+    /// Listed as [`ExtractedDir::paths`] is, then the in-place outputs that never verified and were kept.
     pub written: Vec<std::path::PathBuf>,
 }
 

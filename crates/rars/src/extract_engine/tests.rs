@@ -74,6 +74,34 @@ fn write_verified(state: &mut ExtractEngine<'_>, meta: &ExtractedEntryMeta, data
     assert!(!state.settle(true).unwrap());
 }
 
+#[test]
+fn kept_unverified_outputs_stay_in_place_when_a_run_stops() {
+    let root = scratch("keep-unverified-in-place");
+    let mut state = ExtractEngine::new(
+        &root,
+        OverwritePolicy::Never,
+        true,
+        false,
+        ArchiveFamily::Rar50Plus,
+    );
+    state.keep_unverified_in_place();
+    let meta = |name: &str| ExtractedEntryMeta::new(name.as_bytes().to_vec(), None, 0, false);
+    write_verified(&mut state, &meta("kept"), b"kept");
+    let mut broken = state.open_settled(&meta("broken")).unwrap();
+    std::io::Write::write_all(&mut broken, b"broken").unwrap();
+    drop(broken);
+    assert!(!state.settle(false).unwrap());
+    let mut cut = state.open_settled(&meta("cut")).unwrap();
+    std::io::Write::write_all(&mut cut, b"cu").unwrap();
+    drop(cut);
+
+    let ended = state.abandon();
+
+    assert_eq!(ended.left_in_place, [root.join("broken"), root.join("cut")]);
+    assert_eq!(fs::read(root.join("broken")).unwrap(), b"broken");
+    assert_eq!(fs::read(root.join("cut")).unwrap(), b"cu");
+}
+
 /// Staged files are created with their member's permission bits. Each
 /// ends with exactly those bits, whether the umask kept them, so that
 /// nothing changes them after, or cleared some, so that they are set.
