@@ -3157,7 +3157,7 @@ pub(super) fn write_volumes<'a>(
                 }
                 Handed::Closed(closed) => {
                     let member = in_place.take().expect("a member closes after it opens");
-                    return member
+                    member
                         .close(
                             entry,
                             &closed,
@@ -3166,7 +3166,9 @@ pub(super) fn write_volumes<'a>(
                             &mut write_keys,
                             &mut writer,
                         )
-                        .map_err(writing);
+                        .map_err(writing)?;
+                    entry.source.release();
+                    return Ok(());
                 }
             };
             let size = member.input_size;
@@ -3188,6 +3190,8 @@ pub(super) fn write_volumes<'a>(
             writer
                 .write_member(&mut member)
                 .map_err(|error| member_error(error, member.name, "writing volume member"))?;
+            // What the writer holds back for the next volume is its own copy.
+            entry.source.release();
             if let Some(work) = reported {
                 work.entry_finished(index, entries.len(), &entry.name, size);
             }

@@ -298,6 +298,7 @@ pub(super) fn split_members(
                 })?;
                 // A streamed member is never empty, so only storing it ends the run.
                 solid_run_has_member = method != 0x30;
+                member.bytes.release();
                 return Ok(());
             }
             VolumePrepared::Coded {
@@ -401,6 +402,7 @@ pub(super) fn split_members(
             .as_mut()
             .expect("opened above")
             .write_member(volume_member, reserve)?;
+        member.bytes.release();
         Ok(())
     };
     if solid_encoder.is_none() && codes {
@@ -414,7 +416,7 @@ pub(super) fn split_members(
         let indices: Vec<usize> = (0..members.len()).collect();
         crate::parallel::map_slice_windowed(
             &indices,
-            crate::parallel::sliding_window(),
+            crate::legacy_write::preparation_window(members.iter().map(|member| &member.bytes)),
             // A member that streams is coded as it is written.
             true,
             |&index, opens| {
