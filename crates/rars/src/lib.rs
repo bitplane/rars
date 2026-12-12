@@ -2650,6 +2650,38 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
+    /// A plain file. Tests name it, fill it and change only what they are about.
+    const RAR15_40_ENTRY: rar15_40::FileEntry<'static> = rar15_40::FileEntry {
+        name: b"",
+        data: b"",
+        file_time: 0,
+        file_attr: 0x20,
+        host_os: 3,
+        password: None,
+        file_comment: None,
+    };
+
+    /// [`RAR15_40_ENTRY`] for the stored writers.
+    const RAR15_40_STORED_ENTRY: rar15_40::StoredEntry<'static> = rar15_40::StoredEntry {
+        name: b"",
+        data: b"",
+        file_time: 0,
+        file_attr: 0x20,
+        host_os: 3,
+        password: None,
+        file_comment: None,
+    };
+
+    /// A plain file for the RAR 1.3 stored writers.
+    const RAR13_STORED_ENTRY: rar13::StoredEntry<'static> = rar13::StoredEntry {
+        name: b"",
+        data: b"",
+        file_time: 0,
+        file_attr: 0x20,
+        password: None,
+        file_comment: None,
+    };
+
     #[test]
     fn facade_buffer_flush_preserves_written_bytes() {
         let bytes = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -3078,11 +3110,7 @@ mod tests {
             &[rar15_40::StoredEntry {
                 name: b"hello.txt",
                 data: b"hello via facade\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_STORED_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar15),
         )
@@ -3101,10 +3129,8 @@ mod tests {
             &[rar13::StoredEntry {
                 name: b"old.txt",
                 data: b"owned rar13\n",
-                file_time: 0,
                 file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..RAR13_STORED_ENTRY
             }],
             rar13_options(ArchiveVersion::Rar14),
         )
@@ -3120,11 +3146,9 @@ mod tests {
             &[rar15_40::StoredEntry {
                 name: b"mid.txt",
                 data: b"owned rar15\n",
-                file_time: 0,
                 file_attr: 0x20,
                 host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_STORED_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar15),
         )
@@ -3173,10 +3197,7 @@ mod tests {
                 &[rar13::StoredEntry {
                     name: b"old.txt",
                     data: b"rar13\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    password: None,
-                    file_comment: None,
+                    ..RAR13_STORED_ENTRY
                 }],
                 rar13_options(ArchiveVersion::Rar14),
             )
@@ -3188,11 +3209,7 @@ mod tests {
                 &[rar15_40::StoredEntry {
                     name: b"mid.txt",
                     data: b"rar15\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_STORED_ENTRY
                 }],
                 rar15_options(ArchiveVersion::Rar15),
             )
@@ -3261,8 +3278,8 @@ mod tests {
                 data: b"old rar member",
                 file_time: 0x1234_5678,
                 file_attr: 0x20,
-                password: None,
                 file_comment: Some(b"note"),
+                ..RAR13_STORED_ENTRY
             }],
             rar13_options(ArchiveVersion::Rar14),
         )
@@ -3311,8 +3328,8 @@ mod tests {
                 file_time: 0x0102_0304,
                 file_attr: 0x20,
                 host_os: 2,
-                password: None,
                 file_comment: Some(b"rar29 note"),
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar29, features),
         )
@@ -3410,11 +3427,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"text.txt",
                 data: b"facade compressed facade compressed facade compressed\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar15),
         )
@@ -3437,11 +3450,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29-default-auto.txt",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar29),
         )
@@ -3496,11 +3505,7 @@ mod tests {
                 &[rar15_40::FileEntry {
                     name: self.name.as_bytes(),
                     data: &payload,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 }],
                 rar15_options(ArchiveVersion::Rar29),
                 policy,
@@ -3626,11 +3631,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29-ppmd.txt",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar29).with_method(rar15_40::Rar29Method::Ppmd),
             rar15_40::FilterPolicy::None,
@@ -3658,20 +3659,12 @@ mod tests {
                 rar15_40::FileEntry {
                     name: b"rar29-solid-e8-first.bin",
                     data: &first,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
                 rar15_40::FileEntry {
                     name: b"rar29-solid-e8-second.bin",
                     data: &second,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
             ],
             rar15_40::FilterKind::E8,
@@ -3699,11 +3692,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29-encrypted-e8.bin",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
                 password: Some(b"password"),
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_40::FilterKind::E8,
         )
@@ -3733,11 +3723,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar30-header-encrypted-e8.bin",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
                 password: Some(b"password"),
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_40::FilterKind::E8,
         )
@@ -3765,11 +3752,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar20.txt",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar20),
         )
@@ -3791,11 +3774,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29.txt",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar29),
         )
@@ -3819,20 +3798,12 @@ mod tests {
                 rar15_40::FileEntry {
                     name: b"one.txt",
                     data: b"facade rar29 solid one alpha beta\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
                 rar15_40::FileEntry {
                     name: b"two.txt",
                     data: b"facade rar29 solid two alpha beta\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
             ],
             rar15_options_with_features(ArchiveVersion::Rar29, features),
@@ -3861,20 +3832,12 @@ mod tests {
                 rar15_40::FileEntry {
                     name: b"one.txt",
                     data: &first,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
                 rar15_40::FileEntry {
                     name: b"two.txt",
                     data: &second,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
             ],
             rar15_options_with_features(ArchiveVersion::Rar20, features),
@@ -3901,11 +3864,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"commented.txt",
                 data: b"facade commented payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar15, features),
             Some(b"facade note\n"),
@@ -3931,11 +3890,8 @@ mod tests {
             &[rar15_40::StoredEntry {
                 name: b"file-comment.txt",
                 data: b"facade file comment payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
                 file_comment: Some(b"facade file note"),
+                ..RAR15_40_STORED_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar15, features),
         )
@@ -3961,11 +3917,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar20-commented.txt",
                 data: b"facade rar20 archive comment payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
                 file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar20, archive_features),
             Some(b"facade rar20 archive note"),
@@ -3984,11 +3937,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar20-file-commented.txt",
                 data: b"facade rar20 file comment payload payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
                 file_comment: Some(b"facade rar20 file note"),
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar20, file_features),
         )
@@ -4010,11 +3960,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29-commented.txt",
                 data: b"facade rar29 archive comment payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
                 file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar29, archive_features),
             Some(b"facade rar29 archive note"),
@@ -4033,11 +3980,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29-file-commented.txt",
                 data: b"facade rar29 file comment payload payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
                 file_comment: Some(b"facade rar29 file note"),
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar29, file_features),
         )
@@ -4059,11 +4003,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar30-commented.txt",
                 data: b"facade rar30 NEWSUB archive comment payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar30, features),
             Some(b"facade rar30 NEWSUB note"),
@@ -4091,20 +4031,12 @@ mod tests {
                 rar15_40::FileEntry {
                     name: b"one.txt",
                     data: b"shared facade prefix one\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
                 rar15_40::FileEntry {
                     name: b"two.txt",
                     data: b"shared facade prefix two\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
             ],
             rar15_options_with_features(ArchiveVersion::Rar15, features),
@@ -4136,11 +4068,8 @@ mod tests {
                 &[rar15_40::FileEntry {
                     name: self.name.as_bytes(),
                     data: self.data,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
                     password: Some(b"password"),
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 }],
                 rar15_options(self.version),
             )
@@ -4205,11 +4134,7 @@ mod tests {
                 rar15_40::StoredEntry {
                     name: b"split.bin",
                     data: b"abcdefghijklmnopqrstuvwxyz0123456789",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_STORED_ENTRY
                 },
                 rar15_options(ArchiveVersion::Rar15),
                 volume_size,
@@ -4245,11 +4170,8 @@ mod tests {
                     rar15_40::FileEntry {
                         name: self.name.as_bytes(),
                         data: &self.data,
-                        file_time: 0,
-                        file_attr: 0x20,
-                        host_os: 3,
                         password: self.password,
-                        file_comment: None,
+                        ..RAR15_40_ENTRY
                     },
                     rar15_options(self.version),
                     volume_size,
@@ -4330,11 +4252,8 @@ mod tests {
         let entry = rar15_40::FileEntry {
             name: b"split-rar30-header-secret.txt",
             data: b"facade rar30 header encrypted split facade rar30 header encrypted split\n",
-            file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
             password: Some(b"password"),
-            file_comment: None,
+            ..RAR15_40_ENTRY
         };
         let options = rar15_options_with_features(ArchiveVersion::Rar30, features);
         let parts = crate::volume_test_support::sized_for_payload_probed(
@@ -4375,11 +4294,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar30-header-secret.txt",
                 data: b"facade rar30 header encrypted payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
                 password: Some(b"password"),
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar30, features),
         )
@@ -4415,20 +4331,14 @@ mod tests {
                 rar15_40::FileEntry {
                     name: b"solid-header-one.txt",
                     data: b"facade solid header encrypted one one one\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
                     password: Some(b"password"),
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
                 rar15_40::FileEntry {
                     name: b"solid-header-two.txt",
                     data: b"facade solid header encrypted two two two\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
                     password: Some(b"password"),
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
             ],
             rar15_options_with_features(ArchiveVersion::Rar30, features),
@@ -4980,10 +4890,7 @@ mod tests {
             &[rar13::StoredEntry {
                 name: b"old.txt",
                 data: b"old rar payload",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..RAR13_STORED_ENTRY
             }],
             rar13_options(ArchiveVersion::Rar13),
         )
@@ -6179,10 +6086,8 @@ mod tests {
             &[rar13::StoredEntry {
                 name: b"old.txt",
                 data: b"r13 downcast",
-                file_time: 0,
                 file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..RAR13_STORED_ENTRY
             }],
             rar13_options(ArchiveVersion::Rar14),
         )
@@ -6198,11 +6103,9 @@ mod tests {
             &[rar15_40::StoredEntry {
                 name: b"mid.txt",
                 data: b"r15 downcast",
-                file_time: 0,
                 file_attr: 0x20,
                 host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_STORED_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar15),
         )
@@ -6243,10 +6146,7 @@ mod tests {
             &[rar13::StoredEntry {
                 name: b"old.txt",
                 data: b"old data",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..RAR13_STORED_ENTRY
             }],
             rar13_options(ArchiveVersion::Rar14),
         )
