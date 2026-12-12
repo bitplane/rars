@@ -1037,15 +1037,7 @@ fn near_long_lz_requires_the_eleven_byte_wire_minimum() {
 
 #[test]
 fn distance_257_remains_a_far_long_lz_match() {
-    let mut state = 0x1234_5678u32;
-    let mut input: Vec<_> = (0..257)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let mut input = crate::test_data::xorshift(257, 0x1234_5678);
     let repeated = input[..32].to_vec();
     input.extend_from_slice(&repeated);
 
@@ -1061,15 +1053,7 @@ fn distance_257_remains_a_far_long_lz_match() {
 #[test]
 fn near_candidates_do_not_spend_the_far_match_budget() {
     let pos = 2048;
-    let mut state = 0x9e37_79b9u32;
-    let mut input: Vec<_> = (0..pos + 32)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let mut input = crate::test_data::xorshift(pos + 32, 0x9e37_79b9);
     let pattern = b"ABCDEFGHIJKLMNOPQRST";
     input[128..128 + pattern.len()].copy_from_slice(pattern);
     input[pos..pos + pattern.len()].copy_from_slice(pattern);
@@ -1332,12 +1316,7 @@ fn encoder_options_bound_long_lz_search_distance() {
 
 #[test]
 fn long_lz_search_rejects_unencodable_32k_distance() {
-    let mut input = Vec::with_capacity(0x8000 + 64);
-    let mut state = 0x1234_5678u32;
-    for _ in 0..0x8000 + 64 {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        input.push((state >> 24) as u8);
-    }
+    let mut input = crate::test_data::lcg(0x8000 + 64, 0x1234_5678);
     let repeated = input[..64].to_vec();
     input[0x8000..0x8000 + 64].copy_from_slice(&repeated);
 
@@ -1428,14 +1407,7 @@ fn cost_aware_selection_prefers_better_bits_per_byte_token() {
 
 #[test]
 fn planner_uses_simulated_max_dist3_for_old_distance_candidates() {
-    let mut state = 0x1234_5678u32;
-    let mut input = Vec::with_capacity(9004);
-    for _ in 0..9004 {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        input.push(state as u8);
-    }
+    let mut input = crate::test_data::xorshift(9004, 0x1234_5678);
     let pos = 9000;
     let prefix = [input[0], input[1], input[2]];
     input[pos..pos + 3].copy_from_slice(&prefix);

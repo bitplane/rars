@@ -2645,13 +2645,7 @@ mod tests {
 
     #[test]
     fn unfiltered_optimal_streaming_fits_a_ceiling_sized_for_its_members() {
-        let mut state = 0x1234_5678u32;
-        let data: Vec<u8> = (0..160 * 1024)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8
-            })
-            .collect();
+        let data = crate::test_data::lcg(160 * 1024, 0x1234_5678);
         let entries = ["first", "second"].map(|name| {
             ArchiveEntry::new(name, EntrySource::from_bytes(Arc::<[u8]>::from(&data[..])))
         });

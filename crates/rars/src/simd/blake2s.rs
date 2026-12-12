@@ -384,13 +384,7 @@ mod tests {
     #[test]
     fn half_kernel_runs_carry_four_lanes_through_whole_stripes() {
         const STRIPE: usize = LANES * BLOCK_BYTES;
-        let mut random = 0x2545_F491u32;
-        let data: Vec<u8> = (0..4 * STRIPE)
-            .map(|_| {
-                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (random >> 24) as u8
-            })
-            .collect();
+        let data = crate::test_data::lcg(4 * STRIPE, 0x2545_F491);
         let (stripes, _) = data[..3 * STRIPE].as_chunks::<STRIPE>();
         let [mut low, mut high] = split_halves(&initial());
         compress_half(&mut low, &stripes[..1], 0, 0);
@@ -427,13 +421,7 @@ mod tests {
 
     #[test]
     fn lanes_hash_independent_messages_with_their_own_counters_and_flags() {
-        let mut random = 0x9E37_79B9u32;
-        let data: Vec<u8> = (0..2 * LANES * BLOCK_BYTES)
-            .map(|_| {
-                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (random >> 24) as u8
-            })
-            .collect();
+        let data = crate::test_data::lcg(2 * LANES * BLOCK_BYTES, 0x9E37_79B9);
         let last_node = [false, true, false, true, true, false, false, true];
         // One final block per lane.
         let one_block = [0, 1, 33, 64, 2, 63, 31, 16];

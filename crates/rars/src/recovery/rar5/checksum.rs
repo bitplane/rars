@@ -87,13 +87,7 @@ mod tests {
     }
 
     fn generated(len: usize) -> Vec<u8> {
-        let mut state = 0x2545_f491_u32;
-        (0..len)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8
-            })
-            .collect()
+        crate::test_data::lcg(len, 0x2545_f491)
     }
 
     #[test]

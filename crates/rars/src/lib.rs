@@ -32,6 +32,10 @@ mod scratch;
 mod sinks;
 
 #[cfg(test)]
+#[path = "../tests/support/data.rs"]
+mod test_data;
+
+#[cfg(test)]
 mod test_features;
 
 #[cfg(all(test, feature = "write"))]
@@ -2810,13 +2814,7 @@ mod tests {
     }
 
     fn deterministic_noise(len: usize) -> Vec<u8> {
-        let mut state = 0x1234_5678u32;
-        (0..len)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8
-            })
-            .collect()
+        crate::test_data::lcg(len, 0x1234_5678)
     }
 
     fn rar15_40_fixture(name: &str) -> PathBuf {

@@ -5921,17 +5921,7 @@ mod tests {
         fn write(&self) -> Vec<Vec<u8>> {
             let names = [b"a", b"b", b"c", b"d", b"e", b"f"];
             let data = (0..names.len())
-                .map(|index| {
-                    let mut state = 0x9e37_79b9u32 + index as u32;
-                    (0..1500)
-                        .map(|_| {
-                            state ^= state << 13;
-                            state ^= state >> 17;
-                            state ^= state << 5;
-                            state as u8
-                        })
-                        .collect::<Vec<_>>()
-                })
+                .map(|index| crate::test_data::xorshift(1500, 0x9e37_79b9 + index as u32))
                 .collect::<Vec<_>>();
             let Some(volume_size) = self.volume_size else {
                 let mut builder = crate::Builder::new(self.target)
@@ -10185,15 +10175,7 @@ mod tests {
     /// random often enough to notice, nowhere near often enough to pass.
     #[test]
     fn the_text_screen_still_rejects_high_entropy_binary() {
-        let mut state = 0x1234_5678u32;
-        let data: Vec<_> = (0..64_000)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect();
+        let data = crate::test_data::xorshift(64_000, 0x1234_5678);
 
         assert!(!super::is_text_ppmd_candidate(&data));
     }
@@ -10375,15 +10357,7 @@ mod tests {
 
     #[test]
     fn audio_filter_candidate_rejects_high_entropy_binary_payloads() {
-        let mut state = 0xfeed_faceu32;
-        let data: Vec<_> = (0..16_384)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect();
+        let data = crate::test_data::xorshift(16_384, 0xfeed_face);
 
         for channels in 1..=4 {
             assert!(!is_audio_filter_candidate(&data, channels));

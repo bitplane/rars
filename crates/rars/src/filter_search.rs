@@ -2257,13 +2257,7 @@ mod tests {
     #[test]
     fn a_member_is_judged_text_by_what_it_holds_not_how_it_opens() {
         let text = b"Lorem ipsum dolor sit amet, consectetur adipiscing elit.\n".repeat(1200);
-        let mut state = 0x9e37_79b9u32;
-        let noise: Vec<u8> = (0..1 << 20)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8
-            })
-            .collect();
+        let noise = crate::test_data::lcg(1 << 20, 0x9e37_79b9);
         // Text in front of a megabyte of binary.
         let opens_with_text = [&text[..], &noise[..]].concat();
         assert!(!search_applies(&opens_with_text));

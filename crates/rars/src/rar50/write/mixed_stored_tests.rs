@@ -1,5 +1,6 @@
 use super::{write_archive_reporting, ArchiveEntry, ArchiveExtras, WriterOptions};
 use crate::atomic64::AtomicU64;
+use crate::test_data::xorshift;
 use crate::write_stream::CallerOutput;
 use crate::{ArchiveReadOptions, ArchiveReader, EntrySource, FeatureSet, WriterResources};
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -10,18 +11,6 @@ const NOISE: usize = 4 * 1024 * 1024;
 
 fn text(len: usize) -> Vec<u8> {
     (0..len).map(|at| b'a' + (at % 23) as u8).collect()
-}
-
-fn noise(len: usize, seed: u32) -> Vec<u8> {
-    let mut state = seed;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect()
 }
 
 #[derive(Default)]
@@ -114,8 +103,8 @@ fn read_back(archive: &[u8], members: &[(&[u8], &[u8])], password: Option<&[u8]>
 #[test]
 fn stored_members_beside_compressed_ones_are_read_once_on_a_seekable_output() {
     let quiet = text(256 * 1024);
-    let loud = noise(NOISE, 7);
-    let louder = noise(NOISE, 9);
+    let loud = xorshift(NOISE, 7);
+    let louder = xorshift(NOISE, 9);
     let features = FeatureSet {
         blake2sp: true,
         ..FeatureSet::store_only()
@@ -203,7 +192,7 @@ fn identity_cases() -> Vec<Case> {
 #[test]
 fn seekable_and_stream_outputs_write_the_same_mixed_archive() {
     let quiet = text(32 * 1024);
-    let loud = noise(1536 * 1024, 11);
+    let loud = xorshift(1536 * 1024, 11);
     let after = text(64 * 1024);
     let members: [(&[u8], &[u8]); 3] = [(b"quiet", &quiet), (b"loud", &loud), (b"after", &after)];
     for case in identity_cases() {
@@ -251,7 +240,7 @@ fn seekable_and_stream_outputs_write_the_same_mixed_archive() {
 
 #[test]
 fn a_stored_member_that_shrinks_before_its_copy_is_reported_against_it() {
-    let loud = noise(1536 * 1024, 13);
+    let loud = xorshift(1536 * 1024, 13);
     let opens = Arc::new(AtomicUsize::new(0));
     let source = EntrySource::from_opener(loud.len() as u64, {
         let opens = opens.clone();

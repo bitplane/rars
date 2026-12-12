@@ -504,15 +504,7 @@ fn optional_crc_keeps_limited_growth_and_refusals_identical_to_legacy_streaming(
 
 #[test]
 fn failed_independent_stream_breaks_the_solid_chain() {
-    let mut random = 0x1234_5678u32;
-    let seed: Vec<_> = (0..32749)
-        .map(|_| {
-            random ^= random << 13;
-            random ^= random >> 17;
-            random ^= random << 5;
-            random as u8
-        })
-        .collect();
+    let seed = crate::test_data::xorshift(32749, 0x1234_5678);
     let first = seed.repeat(4);
     let next = first[127..4224].to_vec();
     let mut builder = crate::Builder::new(ArchiveVersion::Rar50)

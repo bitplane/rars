@@ -7909,15 +7909,7 @@ fn local_reference_test_volumes(
 #[cfg(all(feature = "write", feature = "encryption"))]
 fn reference_tool_accepts_rar29_header_encrypted_archives_and_volumes() {
     let text = b"rar29 header encrypted text that compresses well\n".repeat(200);
-    let mut state = 0x9e37_79b9u32;
-    let noise: Vec<u8> = (0..6000)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let noise = data::xorshift(6000, 0x9e37_79b9);
     let members: Vec<(&[u8], Vec<u8>)> = vec![(b"text.txt", text), (b"noise.bin", noise)];
     let entries: Vec<_> = file_entries(&members)
         .into_iter()
@@ -7995,15 +7987,7 @@ fn reference_tool_accepts_rar29_header_encrypted_archives_and_volumes() {
 #[cfg(all(feature = "write", feature = "encryption"))]
 fn reference_tool_accepts_rar29_header_encrypted_comments() {
     let comment = b"rar29 encrypted archive note\r\n";
-    let mut state = 0x9e37_79b9u32;
-    let data: Vec<u8> = (0..6000)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let data = data::xorshift(6000, 0x9e37_79b9);
     let mut features = FeatureSet::store_only();
     features.header_encryption = true;
     let options = WriterOptions::new(ArchiveVersion::Rar29, features);

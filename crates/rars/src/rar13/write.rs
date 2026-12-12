@@ -2529,15 +2529,7 @@ mod tests {
     }
 
     fn spooled_members() -> Vec<(&'static str, Vec<u8>)> {
-        let mut state = 0x2545_f491_u32;
-        let noise = (0..150_000)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect();
+        let noise = crate::test_data::xorshift(150_000, 0x2545_f491);
         vec![
             ("small.txt", b"small and below the threshold\n".to_vec()),
             ("log.txt", synthetic_log_payload(1500)),
@@ -2652,15 +2644,10 @@ mod tests {
     /// threshold, to an output that can seek and to one that cannot.
     #[test]
     fn independent_members_code_alike_on_any_thread_count() {
-        let mut state = 0x9e37_79b9_u32;
-        let noise: Vec<u8> = (0..crate::incompressible::MIN_MEMBER as usize + 4096)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect();
+        let noise = crate::test_data::xorshift(
+            crate::incompressible::MIN_MEMBER as usize + 4096,
+            0x9e37_79b9,
+        );
         let entries: Vec<_> = [
             ("a.log", synthetic_log_payload(800)),
             ("noise.bin", noise),
@@ -3820,15 +3807,7 @@ mod tests {
 
     #[test]
     fn compressed_writer_stores_incompressible_member_when_smaller() {
-        let mut state = 0x8765_4321u32;
-        let data: Vec<_> = (0..8192)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect();
+        let data = crate::test_data::xorshift(8192, 0x8765_4321);
         let input = [FileEntry {
             name: b"randomish.bin",
             data: &data,
@@ -5526,18 +5505,6 @@ mod tests {
         );
     }
 
-    fn volume_noise(len: usize, seed: u32) -> Vec<u8> {
-        let mut state = seed.wrapping_mul(2_654_435_761) | 1;
-        (0..len)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect()
-    }
-
     fn volume_text(len: usize) -> Vec<u8> {
         let mut text = Vec::with_capacity(len + 64);
         let mut line = 0u32;
@@ -5554,7 +5521,7 @@ mod tests {
     #[test]
     fn streamed_volume_sets_are_the_sets_the_in_memory_writer_built() {
         let text = volume_text(96 * 1024);
-        let noise = volume_noise(40 * 1024, 11);
+        let noise = crate::test_data::noise(11, 40 * 1024);
         for data in [&text[..], &noise[..]] {
             for (solid, level) in [(false, None), (true, Some(2))] {
                 let mut features = FeatureSet::store_only();
@@ -5684,7 +5651,7 @@ mod tests {
     fn a_set_too_long_to_name_is_refused_before_a_volume_is_written() {
         let entry = StreamingEntry::new(
             b"LONG.BIN".to_vec(),
-            EntrySource::from_bytes(volume_noise(64 * 1024, 5)),
+            EntrySource::from_bytes(crate::test_data::noise(5, 64 * 1024)),
         )
         .with_file_attr(0x20);
         // Noise is stored whichever way it is asked for, so both need over

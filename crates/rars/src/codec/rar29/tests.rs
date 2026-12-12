@@ -1722,15 +1722,7 @@ fn matched_member_streams_across_flush_and_history_boundaries() {
 
 #[test]
 fn solid_follower_can_match_the_oldest_retained_history() {
-    let mut state = 0x6d2b_79f5u32;
-    let marker: Vec<u8> = (0..MAX_ENCODER_MATCH_LENGTH)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let marker = crate::test_data::xorshift(MAX_ENCODER_MATCH_LENGTH, 0x6d2b_79f5);
     for prefix in [17, MAX_HISTORY / 4] {
         let mut first = vec![b'X'; prefix];
         first.extend_from_slice(&marker);
@@ -5101,13 +5093,7 @@ fn long_key_parses_code_the_same_at_every_thread_count_and_cut() {
     let mut input = mixed_member(700 * 1024);
     input.extend(phrase_member(300 * 1024));
     // Noise, for the blocks that look random.
-    let mut state = 0x1234_5678_u32;
-    input.extend((0..100 * 1024).map(|_| {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        state as u8
-    }));
+    input.extend(crate::test_data::xorshift(100 * 1024, 0x1234_5678));
     let pool = crate::parallel::private_pool(8);
     for options in [
         EncodeOptions::new(8).with_skip_literal_runs(Some(16)),

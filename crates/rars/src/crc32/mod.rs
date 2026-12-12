@@ -288,13 +288,7 @@ mod tests {
     }
 
     fn deterministic_bytes(len: usize) -> Vec<u8> {
-        let mut state = 0x1234_5678u32;
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            out.push((state >> 24) as u8);
-        }
-        out
+        crate::test_data::lcg(len, 0x1234_5678)
     }
 
     #[test]

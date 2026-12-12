@@ -2200,15 +2200,7 @@ mod tests {
 
     #[test]
     fn failed_member_breaks_the_solid_chain_until_an_independent_member() {
-        let mut word = 0x1234_5678u32;
-        let seed: Vec<_> = (0..32749)
-            .map(|_| {
-                word ^= word << 13;
-                word ^= word >> 17;
-                word ^= word << 5;
-                word as u8
-            })
-            .collect();
+        let seed = crate::test_data::xorshift(32749, 0x1234_5678);
         let first_data = seed.repeat(4);
         let next_data = first_data[127..4224].to_vec();
         let mut builder = crate::Builder::new(ArchiveVersion::Rar50)

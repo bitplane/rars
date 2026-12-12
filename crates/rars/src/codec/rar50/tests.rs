@@ -6535,23 +6535,12 @@ fn pipelined_optimal_parse_matches_the_sequential_walk() {
     assert!(decoded == data);
 }
 
-fn xorshift(len: usize, mut state: u32) -> Vec<u8> {
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect()
-}
-
 // Noise, call opcodes the x86 filters rewrite, and noise whose deltas are
 // noisier still, at sizes on both sides of a block.
 fn worst_inputs() -> Vec<Vec<u8>> {
     let mut inputs = Vec::new();
     for len in [0, 1, 2, 3, 17, 4096, LZ_BLOCK_SIZE + 1] {
-        let noise = xorshift(len, 0x9e37_79b9 ^ len as u32);
+        let noise = crate::test_data::xorshift(len, 0x9e37_79b9 ^ len as u32);
         let calls = noise
             .iter()
             .enumerate()
