@@ -73,12 +73,15 @@ pub struct MemberStatus {
     pub state: MemberState,
     /// Where its output is until it verifies.
     pub temporary: Option<PathBuf>,
+    /// Where the volume its first part is in stands in the set, once known.
+    pub volume_position: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct MappedStatus {
     pub members: Vec<MemberStatus>,
+    pub family: Option<crate::ArchiveFamily>,
     /// The volume ranges the map waits on before it can place more.
     pub needed: Vec<(VolumeId, Range<u64>)>,
     pub stop: Option<StopReason>,
@@ -1023,15 +1026,40 @@ impl State {
             .filter(|member| !self.looked.contains(member))
             .collect();
         for member in unseen {
-            self.looked.insert(member);
-            let path = shared.temporary_path(&self.known[self.by_id[&member]]);
-            if !self.outputs.contains_key(&member) && path.exists() {
+            let mapped = &self.known[self.by_id[&member]];
+            if !self.outputs.contains_key(&member) && shared.temporary_path(mapped).exists() {
                 // A failure here shows again when a write opens it.
                 if let Ok(Some(_)) = self.output_file(shared, member) {
                     if let Some(output) = self.outputs.get_mut(&member) {
                         output.writers -= 1;
                     }
                 }
+            }
+            // Looked at again once its last part, and so its checksum, is known.
+            let mapped = &self.known[self.by_id[&member]];
+            if !mapped.ends {
+                continue;
+            }
+            // Adopting volume files may have opened an output from the holes its data left.
+            let unsure = match self.outputs.get(&member) {
+                None => true,
+                Some(output) if output.writers > 0 => continue,
+                Some(output) => output.restarted && output.state == OutputState::Writing,
+            };
+            self.looked.insert(member);
+            if !unsure {
+                continue;
+            }
+            let size = mapped.size;
+            if let Some(path) = self.finalised_before(shared, mapped) {
+                let output = self.outputs.entry(member).or_default();
+                output.file = None;
+                if let Some(temporary) = output.path.take() {
+                    let _ = remove_if_present(&temporary);
+                }
+                output.written = RangeSet::default();
+                output.written.insert(0..size);
+                output.state = OutputState::Done(Some(path));
             }
         }
         let complete: Vec<MemberId> = self
@@ -1191,25 +1219,12 @@ impl State {
                 "mapped extraction does not make links",
             ));
         }
-        let family = self
-            .map
-            .family()
-            .expect("a member is known only once a volume's family is");
-        let Some((name, relative)) = crate::extract_engine::member_output_path(
-            &member.meta,
-            family,
-            None,
-            crate::filename::NameRules::host(),
-        )
-        .map_err(|error| crate::output_staging::refused_output(error, &member.meta.name))?
-        else {
+        let Some((name, relative, destination)) = self.destination(shared, member)? else {
             remove_if_present(&temporary)?;
             return Ok(None);
         };
-        let destination = crate::filename::checked_output_path(&shared.out_dir, &relative)
-            .map_err(|error| crate::output_staging::refused_output(error, &member.meta.name))?;
         let output = ExtractedOutput {
-            name: name.into_owned(),
+            name,
             stored: relative.clone(),
             path: destination.clone(),
             meta: member.meta.clone(),
@@ -1243,6 +1258,46 @@ impl State {
             ..output
         }])?;
         Ok(Some(path))
+    }
+
+    // Where `member` is put once verified: its name, its stored path and its path on disk.
+    fn destination(
+        &self,
+        shared: &Shared,
+        member: &MappedMember,
+    ) -> crate::Result<Option<(Vec<u8>, PathBuf, PathBuf)>> {
+        let family = self
+            .map
+            .family()
+            .expect("a member is known only once a volume's family is");
+        let Some((name, relative)) = crate::extract_engine::member_output_path(
+            &member.meta,
+            family,
+            None,
+            crate::filename::NameRules::host(),
+        )
+        .map_err(|error| crate::output_staging::refused_output(error, &member.meta.name))?
+        else {
+            return Ok(None);
+        };
+        let destination = crate::filename::checked_output_path(&shared.out_dir, &relative)
+            .map_err(|error| crate::output_staging::refused_output(error, &member.meta.name))?;
+        Ok(Some((name.into_owned(), relative, destination)))
+    }
+
+    // A file a run before a restart already verified and put in place, which no write brings again.
+    fn finalised_before(&self, shared: &Shared, member: &MappedMember) -> Option<PathBuf> {
+        let checksum = member.checksum?;
+        if member.is_directory || member.is_link {
+            return None;
+        }
+        let (_, _, destination) = self.destination(shared, member).ok()??;
+        let file = File::open(&destination).ok()?;
+        let metadata = file.metadata().ok()?;
+        (metadata.is_file()
+            && metadata.len() == member.size
+            && read_back(&file, member.size, checksum).ok()?)
+        .then_some(destination)
     }
 
     // Once every member is in place and the set is known to end, or `finished`
@@ -1310,6 +1365,7 @@ impl State {
                     temporary: output
                         .filter(|output| !matches!(output.state, OutputState::Done(_)))
                         .and_then(|output| output.path.clone()),
+                    volume_position: self.map.position(member.id.volume()),
                     state,
                 }
             })
@@ -1327,6 +1383,7 @@ impl State {
                         .any(|member| !matches!(member.state, MemberState::Verified(_)))));
         MappedStatus {
             members,
+            family: self.map.family(),
             needed,
             stop,
             needs_repair,

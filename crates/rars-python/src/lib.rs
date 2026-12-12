@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[path = "../../rars/tests/support/scratch.rs"]
 mod scratch;
 
+mod mapped;
+mod positional_file;
 mod unrars;
 
 create_exception!(rars, Error, pyo3::exceptions::PyException);
@@ -116,6 +118,41 @@ class Symlinks(str, enum.Enum):
     SKIP = 'skip'
 
 
+class MappedEventKind(str, enum.Enum):
+    MEMBER_VERIFIED = 'member_verified'
+    MEMBER_FAILED = 'member_failed'
+    STOPPED = 'stopped'
+    RESUMED = 'resumed'
+
+
+class MemberFailureKind(str, enum.Enum):
+    CHECKSUM = 'checksum'
+    PART_CHECKSUM = 'part_checksum'
+    OUTPUT = 'output'
+    UNKNOWN = 'unknown'
+
+
+class MappedMemberState(str, enum.Enum):
+    WRITING = 'writing'
+    VERIFIED = 'verified'
+    FAILED = 'failed'
+
+
+class MappedStopKind(str, enum.Enum):
+    HEADER_CHECKSUM = 'header_checksum'
+    NOT_STORED = 'not_stored'
+    SOLID = 'solid'
+    FILE_ENCRYPTION = 'file_encryption'
+    HEADER_ENCRYPTION = 'header_encryption'
+    NO_SIGNATURE = 'no_signature'
+    RAR13 = 'rar13'
+    MIXED_FORMATS = 'mixed_formats'
+    DUPLICATE_VOLUME = 'duplicate_volume'
+    INVALID_HEADER = 'invalid_header'
+    VOLUME_SIZE = 'volume_size'
+    UNKNOWN = 'unknown'
+
+
 ENUMS = (
     ArchiveVersion,
     ArchiveFamily,
@@ -126,6 +163,10 @@ ENUMS = (
     MissingPart,
     HeaderDamageKind,
     Symlinks,
+    MappedEventKind,
+    MemberFailureKind,
+    MappedMemberState,
+    MappedStopKind,
 )
 for cls in ENUMS:
     cls.__str__ = str.__str__
@@ -3871,6 +3912,12 @@ fn repair_core(
 fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RarFile>()?;
     m.add_class::<RarInfo>()?;
+    m.add_class::<mapped::MappedExtraction>()?;
+    m.add_class::<mapped::MappedVolume>()?;
+    m.add_class::<mapped::MappedEvent>()?;
+    m.add_class::<mapped::MappedStop>()?;
+    m.add_class::<mapped::MappedStatus>()?;
+    m.add_class::<mapped::MappedMemberStatus>()?;
     m.add_class::<RarBuilder>()?;
     m.add_class::<ProgressEvent>()?;
     m.add_class::<CancellationToken>()?;
@@ -3941,6 +3988,10 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "MissingPart",
         "HeaderDamageKind",
         "Symlinks",
+        "MappedEventKind",
+        "MemberFailureKind",
+        "MappedMemberState",
+        "MappedStopKind",
     ] {
         m.add(name, enums.getattr(name)?)?;
     }

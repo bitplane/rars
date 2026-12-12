@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 /// Files allowed to lift the `unsafe_code` lint, relative to the repository.
 const ALLOWED: &[&str] = &[
     "crates/rars/src/simd.rs",
+    // The `positional_file.v1` C table a native caller writes through without the GIL.
+    "crates/rars-python/src/positional_file.rs",
     // A counting `#[global_allocator]` forwarding to `System`.
     "crates/rars/tests/charge_covers_peak.rs",
 ];
