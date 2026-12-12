@@ -5,6 +5,7 @@ use crate::volume_map::{
     MappedMember, MemberChecksum, MemberId, Place, Segment, StopReason, VolumeId, VolumeMap,
 };
 use crate::Error;
+use cipher::{CipherIo, Kept, MemberCipher};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -54,6 +55,9 @@ pub enum MemberFailure {
     Checksum,
     /// The part in `volume` does not match the CRC32 its header records.
     PartChecksum { volume: VolumeId },
+    /// It is encrypted and the extraction has no password for it, or the wrong one.
+    /// Its data is kept in the volume files, for a restart with the password.
+    Password,
     /// Its output could not be put in place.
     Output(Error),
 }
@@ -120,6 +124,11 @@ impl std::error::Error for MappedWriteError {
 struct Shared {
     out_dir: PathBuf,
     temporary: PathBuf,
+    password: Option<Password>,
+    #[cfg(feature = "encryption")]
+    keys: crate::key_cache::KeyCache,
+    // Taken before `state`, never while holding it.
+    ciphers: Mutex<HashMap<MemberId, Arc<Mutex<MemberCipher>>>>,
     state: Mutex<State>,
 }
 
@@ -183,9 +192,10 @@ enum OutputState {
     Done(Option<PathBuf>),
 }
 
-// Where a run of volume bytes is read back from: a file at an offset, or nowhere yet.
+// Where a run of volume bytes is read back from: a file at an offset, an encrypted member's ciphertext, or nowhere yet.
 enum Source {
     File(Arc<File>, u64),
+    Cipher(MemberId, u64),
     Zeros,
 }
 
@@ -208,7 +218,16 @@ struct Copy {
 impl MappedExtraction {
     /// A mapped extraction whose outputs go into `out_dir`, created if missing.
     pub fn new(out_dir: impl AsRef<Path>) -> crate::Result<Self> {
-        let out_dir = out_dir.as_ref().to_path_buf();
+        Self::open(out_dir.as_ref(), None)
+    }
+
+    /// As [`new`](Self::new), decrypting encrypted members with `password`.
+    pub fn with_password(out_dir: impl AsRef<Path>, password: &[u8]) -> crate::Result<Self> {
+        Self::open(out_dir.as_ref(), Some(password))
+    }
+
+    fn open(out_dir: &Path, password: Option<&[u8]>) -> crate::Result<Self> {
+        let out_dir = out_dir.to_path_buf();
         fs::create_dir_all(&out_dir)?;
         let temporary = crate::filename::checked_output_path(&out_dir, Path::new(TEMPORARY_DIR))?;
         match fs::create_dir(&temporary) {
@@ -220,6 +239,10 @@ impl MappedExtraction {
             shared: Arc::new(Shared {
                 out_dir,
                 temporary,
+                password: password.map(Password::new),
+                #[cfg(feature = "encryption")]
+                keys: crate::key_cache::KeyCache::default(),
+                ciphers: Mutex::default(),
                 state: Mutex::new(State::default()),
             }),
         })
@@ -322,10 +345,16 @@ impl MappedExtraction {
     /// Extracts from the volume files what a permanent stop left unmapped, never reading what was mapped.
     pub fn extract_rest(&self) -> crate::Result<crate::ExtractedDir> {
         let rest = self.shared.unmapped()?;
+        let mut options = crate::ExtractDirOptions::default();
+        options.read.password = self
+            .shared
+            .password
+            .as_ref()
+            .map(|password| password.bytes());
         let extracted = crate::extract_dir::extract_volume_runs_to_dir(
             &rest.archives,
             &self.shared.out_dir,
-            &crate::ExtractDirOptions::default(),
+            &options,
             &rest.runs,
         )?;
         let mut state = self.shared.lock();
@@ -462,7 +491,7 @@ impl MappedVolume {
             let range = segment.start..segment.start + segment.len;
             match segment.place {
                 Place::Member { member, offset: at } => shared
-                    .write_member(member, at, bytes, false, &mut verify)
+                    .write_member(member, at, bytes, Kept::No, &mut verify)
                     .map_err(failed(range))?,
                 _ => write_all_at(&file, bytes, segment.start).map_err(failed(range))?,
             }
@@ -523,6 +552,7 @@ impl Shared {
             let bytes = &mut buffer[(range.start - offset) as usize..(range.end - offset) as usize];
             match source {
                 Source::File(file, at) => read_at(&file, bytes, at)?,
+                Source::Cipher(member, at) => self.read_encrypted(member, at, bytes)?,
                 Source::Zeros => bytes.fill(0),
             }
         }
@@ -675,16 +705,20 @@ impl Shared {
         Ok(())
     }
 
-    // Writes contents of `member` at `at`. With `merge`, bytes the output
-    // already holds stay, since a restart cannot tell which were written.
+    // Writes packed data of `member` at `at`. Bytes a restart guessed were
+    // written leave bytes the output already holds, since it cannot tell which were.
     fn write_member(
         &self,
         member: MemberId,
         at: u64,
         bytes: &[u8],
-        merge: bool,
+        kept: Kept,
         verify: &mut Vec<MemberId>,
     ) -> io::Result<()> {
+        if let Some(cipher) = self.cipher(member) {
+            return self.write_encrypted(member, &cipher, at, bytes, kept, verify);
+        }
+        let merge = kept == Kept::Guessed;
         let Some(file) = self.lock().output_file(self, member)? else {
             return Ok(());
         };
@@ -732,6 +766,223 @@ impl Shared {
         Ok(())
     }
 
+    // The cipher state of an encrypted member, made when its first data is written.
+    fn cipher(&self, member: MemberId) -> Option<Arc<Mutex<MemberCipher>>> {
+        let mut ciphers = self
+            .ciphers
+            .lock()
+            .expect("mapped extraction lock poisoned");
+        if let Some(cipher) = ciphers.get(&member) {
+            return Some(Arc::clone(cipher));
+        }
+        let (mapped, decrypted) = {
+            let state = self.lock();
+            let mapped = state.member(member)?.clone();
+            mapped.encryption?;
+            let decrypted = state
+                .outputs
+                .get(&member)
+                .map(|output| output.written.ranges())
+                .unwrap_or_default();
+            (mapped, decrypted)
+        };
+        let (keys, iv) = match self.member_keys(&mapped) {
+            Ok((keys, iv)) => (Some(keys), iv),
+            Err(reason) => {
+                let mut state = self.lock();
+                let output = state.outputs.entry(member).or_default();
+                if !matches!(output.state, OutputState::Done(_)) {
+                    output.state = OutputState::Failed;
+                    state
+                        .events
+                        .push(MappedEvent::MemberFailed { member, reason });
+                }
+                (None, [0; 16])
+            }
+        };
+        let cipher = Arc::new(Mutex::new(MemberCipher::new(
+            keys,
+            iv,
+            mapped.size,
+            &decrypted,
+        )));
+        ciphers.insert(member, Arc::clone(&cipher));
+        Some(cipher)
+    }
+
+    fn member_keys(
+        &self,
+        member: &MappedMember,
+    ) -> Result<(cipher::Keys, [u8; 16]), MemberFailure> {
+        let Some(password) = &self.password else {
+            return Err(MemberFailure::Password);
+        };
+        #[cfg(feature = "encryption")]
+        {
+            use crate::volume_map::MemberEncryption;
+            let password = password.bytes();
+            let failed = |error: Error| match error {
+                Error::WrongPasswordOrCorruptData | Error::NeedPassword => MemberFailure::Password,
+                error => MemberFailure::Output(error),
+            };
+            match member.encryption.expect("only encrypted members have keys") {
+                MemberEncryption::Rar50 {
+                    salt,
+                    kdf_count,
+                    iv,
+                    check,
+                } => {
+                    let keys = self.keys.rar50(password, salt, kdf_count).map_err(failed)?;
+                    if let Some(check) = check {
+                        keys.check_password(&check)
+                            .map_err(|_| MemberFailure::Password)?;
+                    }
+                    let cipher = crate::crypto::rar50::Rar50Cipher::new(keys.key, iv);
+                    Ok((cipher::Keys::Rar50(cipher), iv))
+                }
+                MemberEncryption::Rar30 { salt } => {
+                    let cipher = self.keys.rar30(password, salt).map_err(failed)?;
+                    let iv = cipher.iv();
+                    Ok((cipher::Keys::Rar30(cipher), iv))
+                }
+            }
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            let _ = (password, member);
+            Err(MemberFailure::Output(Error::FeatureDisabled {
+                feature: "encryption",
+            }))
+        }
+    }
+
+    fn write_encrypted(
+        &self,
+        member: MemberId,
+        cipher: &Mutex<MemberCipher>,
+        at: u64,
+        bytes: &[u8],
+        kept: Kept,
+        verify: &mut Vec<MemberId>,
+    ) -> io::Result<()> {
+        let mut cipher = cipher.lock().expect("mapped extraction lock poisoned");
+        let (parts, output) = {
+            let mut state = self.lock();
+            let parts = state.member(member).map(|mapped| mapped.parts.clone());
+            let output = if cipher.has_keys() {
+                state.output_file(self, member)?
+            } else {
+                None
+            };
+            (parts.unwrap_or_default(), output)
+        };
+        let decrypting = output.is_some();
+        let io = MemberIo {
+            shared: self,
+            member,
+            parts,
+            output,
+        };
+        let wrote = cipher.write(&io, at, bytes, kept);
+        let mut state = self.lock();
+        if decrypting {
+            if let Some(output) = state.outputs.get_mut(&member) {
+                output.writers -= 1;
+            }
+        }
+        let decrypted = wrote?;
+        let crc = (kept != Kept::Guessed).then(|| crc32(bytes));
+        state.record_encrypted(member, at..at + bytes.len() as u64, crc, &decrypted, verify);
+        Ok(())
+    }
+
+    fn read_encrypted(&self, member: MemberId, at: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let Some(cipher) = self.cipher(member) else {
+            buffer.fill(0);
+            return Ok(());
+        };
+        let cipher = cipher.lock().expect("mapped extraction lock poisoned");
+        let parts = self
+            .lock()
+            .member(member)
+            .map(|mapped| mapped.parts.clone())
+            .unwrap_or_default();
+        let io = MemberIo {
+            shared: self,
+            member,
+            parts,
+            output: None,
+        };
+        cipher.read(&io, at, buffer)
+    }
+
+    // Whether the output's contents match the checksum its header records, MAC'd as RAR 5 encryption may store it.
+    fn checksum_matches(&self, file: Option<&File>, member: &MappedMember) -> io::Result<bool> {
+        let Some(checksum) = member.checksum else {
+            return Ok(true);
+        };
+        let len = contents_len(member);
+        let mut crc = crate::crc32::Crc32::new();
+        let mut blake = crate::rar50::Blake2sp::new();
+        if let Some(file) = file {
+            let mut pos = 0;
+            let mut buffer = vec![0; COPY_CHUNK.min(len) as usize];
+            while pos < len {
+                let take = (len - pos).min(COPY_CHUNK) as usize;
+                read_at(file, &mut buffer[..take], pos)?;
+                match checksum {
+                    MemberChecksum::Crc32(_) => crc.update(&buffer[..take]),
+                    MemberChecksum::Blake2sp(_) => blake.update(&buffer[..take]),
+                }
+                pos += take as u64;
+            }
+        }
+        let mac = self.checksum_keys(member).map_err(io::Error::other)?;
+        Ok(match checksum {
+            MemberChecksum::Crc32(expected) => {
+                let actual = match &mac {
+                    Some(keys) => keys
+                        .checked_crc_mac(crc.finish())
+                        .map_err(io::Error::other)?,
+                    None => crc.finish(),
+                };
+                actual == expected
+            }
+            MemberChecksum::Blake2sp(expected) => {
+                let actual = match &mac {
+                    Some(keys) => keys
+                        .checked_hash_mac(blake.finalize())
+                        .map_err(io::Error::other)?,
+                    None => blake.finalize(),
+                };
+                actual == expected
+            }
+        })
+    }
+
+    fn checksum_keys(
+        &self,
+        member: &MappedMember,
+    ) -> crate::Result<Option<crate::crypto::rar50::Rar50Keys>> {
+        let Some(mac) = member.checksum_mac else {
+            return Ok(None);
+        };
+        let password = self.password.as_ref().ok_or(Error::NeedPassword)?;
+        #[cfg(feature = "encryption")]
+        {
+            self.keys
+                .rar50(password.bytes(), mac.salt, mac.kdf_count)
+                .map(Some)
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            let _ = (password, mac);
+            Err(Error::FeatureDisabled {
+                feature: "encryption",
+            })
+        }
+    }
+
     fn copy_all(
         &self,
         copies: Vec<Copy>,
@@ -762,7 +1013,7 @@ impl Shared {
                             member,
                             offset,
                             slice_of(&bytes, pos, segment),
-                            copy.merge,
+                            if copy.merge { Kept::Guessed } else { Kept::Yes },
                             verify,
                         )
                         .map_err(|error| MappedWriteError {
@@ -802,11 +1053,13 @@ impl Shared {
         let passed = match (mapped.checksum, crcs, &file) {
             (_, _, _) if mapped.is_directory => Ok(true),
             (None, _, _) => Ok(true),
-            (Some(MemberChecksum::Crc32(expected)), Some(crcs), _) => {
+            // An encrypted member's CRCs are of its ciphertext.
+            (Some(MemberChecksum::Crc32(expected)), Some(crcs), _)
+                if mapped.encryption.is_none() =>
+            {
                 Ok(combined(&crcs, total_len(&mapped)) == Some(expected))
             }
-            (Some(checksum), _, Some(file)) => read_back(file, total_len(&mapped), checksum),
-            (Some(checksum), _, None) => Ok(empty_matches(checksum)),
+            (Some(_), _, file) => self.checksum_matches(file.as_deref(), &mapped),
         };
         let mut state = self.lock();
         let finished = state.finished;
@@ -898,6 +1151,13 @@ impl State {
                 reads.push((range.clone(), self.volume_source(id, range.start)?));
                 continue;
             };
+            if self
+                .member(member)
+                .is_some_and(|mapped| mapped.encryption.is_some())
+            {
+                reads.push((range, Source::Cipher(member, at)));
+                continue;
+            }
             let written = self
                 .outputs
                 .get(&member)
@@ -1214,6 +1474,58 @@ impl State {
         }
     }
 
+    // Notes ciphertext `range` of an encrypted member arriving, with its CRC32
+    // unless a restart guessed it, and the blocks it let decrypt.
+    fn record_encrypted(
+        &mut self,
+        member: MemberId,
+        range: Range<u64>,
+        crc: Option<u32>,
+        decrypted: &[Range<u64>],
+        verify: &mut Vec<MemberId>,
+    ) {
+        let output = self.outputs.entry(member).or_default();
+        match (&mut output.crcs, crc) {
+            (Some(crcs), Some(crc))
+                if !crcs
+                    .range(..range.end)
+                    .next_back()
+                    .is_some_and(|(&start, &(len, _))| start + len > range.start) =>
+            {
+                crcs.insert(range.start, (range.end - range.start, crc));
+            }
+            _ => output.crcs = None,
+        }
+        for blocks in decrypted {
+            output.written.insert(blocks.clone());
+        }
+        let Some(&index) = self.by_id.get(&member) else {
+            return;
+        };
+        let mapped = &self.known[index];
+        let output = self.outputs.get_mut(&member).expect("inserted above");
+        if let Some(volume) = failed_part(mapped, output) {
+            if output.state == OutputState::Writing {
+                output.state = OutputState::Failed;
+                self.events.push(MappedEvent::MemberFailed {
+                    member,
+                    reason: MemberFailure::PartChecksum { volume },
+                });
+            }
+        }
+        let output = self.outputs.get_mut(&member).expect("inserted above");
+        match output.state {
+            OutputState::Verifying if !decrypted.is_empty() => output.dirty = true,
+            OutputState::Writing | OutputState::Failed
+                if !decrypted.is_empty() && is_complete(mapped, Some(output)) =>
+            {
+                output.state = OutputState::Verifying;
+                verify.push(member);
+            }
+            _ => {}
+        }
+    }
+
     // Moves a verified member's output to where extraction puts it; `None` when its name leaves nowhere to.
     fn finalise(
         &mut self,
@@ -1294,7 +1606,7 @@ impl State {
 
     // A file a run before a restart already verified and put in place, which no write brings again.
     fn finalised_before(&self, shared: &Shared, member: &MappedMember) -> Option<PathBuf> {
-        let checksum = member.checksum?;
+        member.checksum?;
         if member.is_directory || member.is_link {
             return None;
         }
@@ -1303,7 +1615,7 @@ impl State {
         let metadata = file.metadata().ok()?;
         (metadata.is_file()
             && metadata.len() == member.size
-            && read_back(&file, member.size, checksum).ok()?)
+            && shared.checksum_matches(Some(&file), member).ok()?)
         .then_some(destination)
     }
 
@@ -1426,8 +1738,17 @@ fn slice_of<'d>(data: &'d [u8], offset: u64, segment: &Segment) -> &'d [u8] {
     &data[start..start + segment.len as usize]
 }
 
+// The length of its packed data.
 fn total_len(member: &MappedMember) -> u64 {
     member.parts.iter().map(|part| part.len).sum()
+}
+
+fn contents_len(member: &MappedMember) -> u64 {
+    if member.encryption.is_some() {
+        member.size
+    } else {
+        total_len(member)
+    }
 }
 
 fn is_complete(member: &MappedMember, output: Option<&Output>) -> bool {
@@ -1476,33 +1797,6 @@ fn combined(crcs: &BTreeMap<u64, (u64, u32)>, len: u64) -> Option<u32> {
         pos += run;
     }
     (pos == len).then_some(crc)
-}
-
-fn read_back(file: &File, len: u64, checksum: MemberChecksum) -> io::Result<bool> {
-    let mut crc = crate::crc32::Crc32::new();
-    let mut blake = crate::rar50::Blake2sp::new();
-    let mut pos = 0;
-    let mut buffer = vec![0; COPY_CHUNK as usize];
-    while pos < len {
-        let take = (len - pos).min(COPY_CHUNK) as usize;
-        read_at(file, &mut buffer[..take], pos)?;
-        match checksum {
-            MemberChecksum::Crc32(_) => crc.update(&buffer[..take]),
-            MemberChecksum::Blake2sp(_) => blake.update(&buffer[..take]),
-        }
-        pos += take as u64;
-    }
-    Ok(match checksum {
-        MemberChecksum::Crc32(expected) => crc.finish() == expected,
-        MemberChecksum::Blake2sp(expected) => blake.finalize() == expected,
-    })
-}
-
-fn empty_matches(checksum: MemberChecksum) -> bool {
-    match checksum {
-        MemberChecksum::Crc32(expected) => expected == 0,
-        MemberChecksum::Blake2sp(expected) => crate::rar50::Blake2sp::new().finalize() == expected,
-    }
 }
 
 fn nonzero_runs(bytes: &[u8]) -> Vec<Range<usize>> {
@@ -1640,6 +1934,113 @@ fn data_regions(file: &File) -> io::Result<Vec<Range<u64>>> {
     Ok(if len == 0 { Vec::new() } else { vec![0..len] })
 }
 
+struct Password(Vec<u8>);
+
+impl Password {
+    fn new(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec())
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        #[cfg(feature = "encryption")]
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+// An encrypted member's ciphertext in the volume files, by the volume runs its parts take.
+struct MemberIo<'s> {
+    shared: &'s Shared,
+    member: MemberId,
+    parts: Vec<crate::volume_map::MemberPart>,
+    output: Option<Arc<File>>,
+}
+
+impl MemberIo<'_> {
+    // The volume runs holding packed data `at..at + len`, each with where it starts in that range.
+    fn pieces(&self, at: u64, len: u64) -> io::Result<Vec<(VolumeId, u64, Range<usize>)>> {
+        let end = at + len;
+        let mut pieces = Vec::new();
+        let mut covered = 0;
+        for part in &self.parts {
+            let from = at.max(part.offset);
+            let to = end.min(part.offset + part.len);
+            if from < to {
+                pieces.push((
+                    part.volume,
+                    part.volume_offset + (from - part.offset),
+                    (from - at) as usize..(to - at) as usize,
+                ));
+                covered += to - from;
+            }
+        }
+        if covered != len {
+            return Err(io::Error::other(
+                "an encrypted member's data is placed before its parts are known",
+            ));
+        }
+        Ok(pieces)
+    }
+
+    fn volume_file(&self, volume: VolumeId) -> io::Result<Arc<File>> {
+        let mut state = self.shared.lock();
+        if state.complete {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the set is complete and its volume files are removed",
+            ));
+        }
+        state.volumes[volume.index()].open()
+    }
+}
+
+impl CipherIo for MemberIo<'_> {
+    fn keep(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        for (volume, offset, within) in self.pieces(at, bytes.len() as u64)? {
+            let file = self.volume_file(volume)?;
+            write_all_at(&file, &bytes[within.clone()], offset)?;
+            self.shared.lock().volumes[volume.index()]
+                .received
+                .insert(offset..offset + within.len() as u64);
+        }
+        Ok(())
+    }
+
+    fn read_kept(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
+        for (volume, offset, within) in self.pieces(at, buffer.len() as u64)? {
+            let file = self.volume_file(volume)?;
+            read_at(&file, &mut buffer[within], offset)?;
+        }
+        Ok(())
+    }
+
+    fn read_plain(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let file = match &self.output {
+            Some(file) => Some(Arc::clone(file)),
+            None => self.shared.lock().output_reader(self.member)?,
+        };
+        match file {
+            Some(file) => read_at(&file, buffer, at),
+            None => {
+                buffer.fill(0);
+                Ok(())
+            }
+        }
+    }
+
+    fn write_plain(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        match &self.output {
+            Some(file) => write_all_at(file, bytes, at),
+            None => Ok(()),
+        }
+    }
+}
+
 // Disjoint, non-touching ranges.
 #[derive(Debug, Default, Clone)]
 struct RangeSet(BTreeMap<u64, u64>);
@@ -1742,6 +2143,9 @@ impl RangeSet {
         self.0.iter().map(|(from, stop)| stop - from).sum()
     }
 }
+
+#[path = "mapped_cipher.rs"]
+mod cipher;
 
 #[cfg(all(test, feature = "write"))]
 #[path = "mapped_extraction_tests.rs"]
