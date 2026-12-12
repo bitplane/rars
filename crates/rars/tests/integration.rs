@@ -12,6 +12,7 @@ mod fixtures;
 mod scratch;
 #[path = "support/sinks.rs"]
 mod sinks;
+#[cfg(feature = "write")]
 #[path = "support/sources.rs"]
 mod sources;
 #[path = "support/vint.rs"]
