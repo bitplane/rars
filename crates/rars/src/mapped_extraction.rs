@@ -55,7 +55,8 @@ pub enum MemberFailure {
     Checksum,
     /// The part in `volume` does not match the CRC32 its header records.
     PartChecksum { volume: VolumeId },
-    /// It is encrypted and the extraction has no password for it, or the wrong one.
+    /// It is encrypted and the extraction has no password for it, or one its check
+    /// value refuses; RAR 2.9-4 has none, so a wrong password there fails as [`Self::Checksum`].
     /// Its data is kept in the volume files, for a restart with the password.
     Password,
     /// Its output could not be put in place.
@@ -581,7 +582,11 @@ impl Shared {
         };
         let mut order = Vec::new();
         for (id, path) in paths {
-            let archive = crate::ArchiveReader::read_path(&path)?;
+            let options = crate::ArchiveReadOptions {
+                password: self.password.as_ref().map(Password::bytes),
+                ..Default::default()
+            };
+            let archive = crate::ArchiveReader::read_path_with_options(&path, options)?;
             let position = self.lock().map.position(id).or(archive.volume_index());
             let position = position.ok_or(Error::InvalidArgument(
                 "a volume's place in the set is unknown",
@@ -960,6 +965,22 @@ impl Shared {
         })
     }
 
+    fn header_key(
+        &self,
+        need: &crate::volume_map::HeaderKeyNeed,
+    ) -> Option<crate::volume_map::HeaderKey> {
+        #[cfg(feature = "encryption")]
+        {
+            need.derive_with(self.password.as_ref()?.bytes(), &self.keys)
+                .ok()
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            let _ = need;
+            None
+        }
+    }
+
     fn checksum_keys(
         &self,
         member: &MappedMember,
@@ -1124,6 +1145,13 @@ impl Shared {
                     reason: MemberFailure::Checksum,
                 });
             }
+            Err(_) if mapped.checksum_mac.is_some() && self.password.is_none() => {
+                output.state = OutputState::Failed;
+                state.events.push(MappedEvent::MemberFailed {
+                    member,
+                    reason: MemberFailure::Password,
+                });
+            }
             Err(error) => {
                 output.state = OutputState::Failed;
                 state.events.push(MappedEvent::MemberFailed {
@@ -1266,6 +1294,16 @@ impl State {
         copies: &mut Vec<Copy>,
         verify: &mut Vec<MemberId>,
     ) {
+        let mut changed = changed;
+        // A key whose password fails its check value is not given, so this ends.
+        while let Some(key) = self
+            .map
+            .header_keys_needed()
+            .iter()
+            .find_map(|need| shared.header_key(need))
+        {
+            changed.extend(self.map.add_header_key(key));
+        }
         for (id, range) in changed {
             for parked in self.volumes[id.index()].parked.overlapping(&range) {
                 self.claim_placeable(id, parked, copies);
@@ -1743,6 +1781,7 @@ fn total_len(member: &MappedMember) -> u64 {
     member.parts.iter().map(|part| part.len).sum()
 }
 
+// Its output's length: ciphertext is padded to a whole block past it.
 fn contents_len(member: &MappedMember) -> u64 {
     if member.encryption.is_some() {
         member.size
