@@ -166,7 +166,7 @@ fn xor_chain(blocks: &mut [[u8; 16]], chain: &[[u8; 16]]) {
 /// CBC-encrypts whole blocks inside the cipher's backend, so the chain loop inlines around the AES instructions.
 #[cfg(all(
     feature = "encryption",
-    any(test, feature = "write", feature = "recovery")
+    any(test, feature = "write", feature = "recovery", unix, windows)
 ))]
 pub(crate) fn cbc_encrypt<C>(cipher: &C, iv: &mut [u8; 16], blocks: &mut [[u8; 16]])
 where

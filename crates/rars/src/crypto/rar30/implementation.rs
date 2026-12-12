@@ -54,6 +54,14 @@ impl Rar30Cipher {
     }
 }
 
+// Mapped extraction rebuilds received ciphertext from its plaintext.
+#[cfg(any(unix, windows))]
+impl Rar30Cipher {
+    pub(crate) fn encrypt_from(&self, mut iv: [u8; 16], blocks: &mut [u8]) {
+        crate::crypto::cbc_encrypt(&self.cipher, &mut iv, blocks.as_chunks_mut().0);
+    }
+}
+
 impl crate::stored_copy::CbcDecrypt for Rar30Cipher {
     fn decrypt_from(&self, mut iv: [u8; 16], blocks: &mut [u8]) {
         crate::crypto::cbc_decrypt(&self.cipher, &mut iv, blocks.as_chunks_mut().0);

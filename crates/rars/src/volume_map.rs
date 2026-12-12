@@ -57,7 +57,7 @@ pub struct ServiceId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Place {
-    /// Contents of `member`, starting `offset` bytes into it.
+    /// Packed data of `member`, starting `offset` bytes into it: its contents, or their ciphertext.
     Member { member: MemberId, offset: u64 },
     /// Data of `service`, starting `offset` bytes into it.
     Service { service: ServiceId, offset: u64 },
@@ -85,6 +85,30 @@ pub enum MemberChecksum {
     Blake2sp([u8; 32]),
 }
 
+/// How a member's packed data is encrypted. Its contents are the decrypted
+/// data cut to its size; the cipher pads the last block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MemberEncryption {
+    /// AES-256 CBC from `iv`, keyed from the password by `salt` and `kdf_count`.
+    Rar50 {
+        salt: [u8; 16],
+        kdf_count: u8,
+        iv: [u8; 16],
+        check: Option<[u8; 12]>,
+    },
+    /// AES-128 CBC, whose key and IV both come from the password and `salt`.
+    Rar30 { salt: Option<[u8; 8]> },
+}
+
+/// A RAR 5 checksum stored as an HMAC of the plain one, keyed from the password by these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChecksumMac {
+    pub salt: [u8; 16],
+    pub kdf_count: u8,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MappedMember {
@@ -94,6 +118,10 @@ pub struct MappedMember {
     pub size: u64,
     /// None until the header of its last part is known, or when none is recorded.
     pub checksum: Option<MemberChecksum>,
+    /// Set when `checksum` is keyed, as the header of its last part records.
+    pub checksum_mac: Option<ChecksumMac>,
+    /// Its packed data is ciphertext, whose plaintext `parts` and placements also count in.
+    pub encryption: Option<MemberEncryption>,
     pub is_directory: bool,
     /// A symbolic link, junction, hard link or file copy rather than a plain file.
     pub is_link: bool,
@@ -110,10 +138,12 @@ pub struct MappedMember {
 #[non_exhaustive]
 pub struct MemberPart {
     pub volume: VolumeId,
-    /// Where the part starts in the member's contents.
+    /// Where the part's data starts in its volume.
+    pub volume_offset: u64,
+    /// Where the part starts in the member's packed data.
     pub offset: u64,
     pub len: u64,
-    /// The CRC32 of this part alone, which a split member records on every part but its last.
+    /// The CRC32 of this part's packed data alone, which a split member records on every part but its last.
     pub crc32: Option<u32>,
 }
 
@@ -136,6 +166,8 @@ pub enum StopReason {
     Solid {
         volume: VolumeId,
     },
+    /// The member whose header is at `offset` is encrypted with a RAR 1.5 or 2.0
+    /// cipher, which can't be decrypted from partway through.
     FileEncryption {
         volume: VolumeId,
         offset: u64,
@@ -248,6 +280,8 @@ struct FilePart {
     is_link: bool,
     meta: crate::ExtractedEntryMeta,
     checksum: Option<MemberChecksum>,
+    checksum_mac: Option<ChecksumMac>,
+    encryption: Option<MemberEncryption>,
     part_crc32: Option<u32>,
 }
 
@@ -472,6 +506,8 @@ impl VolumeMap {
                         name: part.name.clone(),
                         size: 0,
                         checksum: None,
+                        checksum_mac: None,
+                        encryption: part.encryption,
                         is_directory: part.is_directory,
                         is_link: part.is_link,
                         meta: part.meta.clone(),
@@ -486,10 +522,12 @@ impl VolumeMap {
                 }
                 if !part.split_after {
                     mapped.checksum = part.checksum;
+                    mapped.checksum_mac = part.checksum_mac;
                     mapped.ends = true;
                 }
                 mapped.parts.push(MemberPart {
                     volume: id,
+                    volume_offset: entry.data.start,
                     offset: *offset,
                     len: entry.data.end - entry.data.start,
                     crc32: part.part_crc32,
@@ -702,11 +740,12 @@ impl VolumeMap {
         };
         let kind = match &block {
             rar50::Block::File(file) => {
+                let encryption = rar50_encryption(file);
                 refuse(
                     id,
                     at,
                     &file.name,
-                    file.encrypted,
+                    file.encrypted && encryption.is_none(),
                     file.is_solid(),
                     file.is_stored(),
                 )?;
@@ -719,7 +758,18 @@ impl VolumeMap {
                     is_link: file.redirection.is_some(),
                     meta: crate::rar50_meta(&file.metadata()),
                     checksum: rar50_checksum(file),
-                    part_crc32: file.data_crc32.filter(|_| file.is_split_after()),
+                    checksum_mac: file
+                        .encryption
+                        .as_ref()
+                        .filter(|_| file.uses_hash_mac())
+                        .map(|encryption| ChecksumMac {
+                            salt: encryption.salt,
+                            kdf_count: encryption.kdf_count,
+                        }),
+                    encryption,
+                    part_crc32: file
+                        .data_crc32
+                        .filter(|_| file.is_split_after() && !file.uses_hash_mac()),
                 })
             }
             rar50::Block::Service(service) => Kind::Service(Some(service.name.clone())),
@@ -771,11 +821,14 @@ impl VolumeMap {
         };
         let (data, kind) = match &block {
             rar15_40::Block::File(file) => {
+                // RAR 1.5 and 2.0 ciphers can't start partway through, so only AES is mapped.
+                let encryption = (file.is_encrypted() && file.unp_ver >= 29)
+                    .then_some(MemberEncryption::Rar30 { salt: file.salt });
                 refuse(
                     id,
                     at,
                     &file.name,
-                    file.is_encrypted(),
+                    file.is_encrypted() && encryption.is_none(),
                     file.is_solid(),
                     file.is_stored(),
                 )?;
@@ -794,6 +847,8 @@ impl VolumeMap {
                     meta: crate::rar15_40_meta(&file.metadata()),
                     checksum: (last_part && !file.is_directory())
                         .then_some(MemberChecksum::Crc32(file.file_crc)),
+                    checksum_mac: None,
+                    encryption,
                     part_crc32: (!last_part).then_some(file.file_crc),
                 };
                 (u64_range(&file.packed_range), Kind::File(part))
@@ -1045,11 +1100,11 @@ fn refuse(
     volume: VolumeId,
     offset: u64,
     name: &[u8],
-    encrypted: bool,
+    unmapped_cipher: bool,
     solid: bool,
     stored: bool,
 ) -> Result<(), StopReason> {
-    if encrypted {
+    if unmapped_cipher {
         return Err(StopReason::FileEncryption {
             volume,
             offset,
@@ -1067,6 +1122,16 @@ fn refuse(
         });
     }
     Ok(())
+}
+
+fn rar50_encryption(file: &rar50::FileHeader) -> Option<MemberEncryption> {
+    let encryption = file.encryption.as_ref().filter(|_| file.encrypted)?;
+    (encryption.version == 0).then_some(MemberEncryption::Rar50 {
+        salt: encryption.salt,
+        kdf_count: encryption.kdf_count,
+        iv: encryption.iv,
+        check: encryption.check_value,
+    })
 }
 
 fn rar50_checksum(file: &rar50::FileHeader) -> Option<MemberChecksum> {
