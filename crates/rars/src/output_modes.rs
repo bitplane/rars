@@ -332,7 +332,8 @@ mod tests {
             .mode(0o777)
             .create(&reference)
             .unwrap();
-        let kept = mode(&reference);
+        // A parent's setgid bit passes to a new directory.
+        let kept = mode(&reference) & 0o777;
         let mut modes = PathModes::default();
         for (name, attr, directory) in [
             ("d777", 0o777, true),

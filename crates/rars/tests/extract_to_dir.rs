@@ -888,6 +888,8 @@ fn unix_modes_rar5() -> Vec<u8> {
 fn unix_modes_are_restored_at_any_thread_count() {
     let root = scratch::case("extract-to-dir-unix-modes");
     let (_, dir_default) = default_modes(&root);
+    // A parent's setgid bit passes to a new directory.
+    let dir_default = dir_default & 0o777;
     let archive = read(unix_modes_rar5());
     for threads in [1, 2, 8] {
         let out = root.join(threads.to_string());
