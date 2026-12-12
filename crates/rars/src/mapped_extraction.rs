@@ -131,6 +131,8 @@ struct State {
     stop: Option<StopReason>,
     finished: bool,
     complete: bool,
+    // A stop no longer keeps the set open once `extract_rest` has extracted past it.
+    extracted_rest: bool,
     renames: RenameCounters,
     directories: Vec<ExtractedOutput>,
 }
@@ -174,6 +176,21 @@ enum OutputState {
     Verifying,
     Failed,
     Done(Option<PathBuf>),
+}
+
+// Where a run of volume bytes is read back from: a file at an offset, or nowhere yet.
+enum Source {
+    File(Arc<File>, u64),
+    Zeros,
+}
+
+struct Unmapped {
+    // The volumes in set order, read from their files.
+    archives: Vec<crate::Archive>,
+    // The runs of members the map did not place: those it does not know, and those it knows only part of.
+    runs: Vec<crate::volume_extract::VolumeSelection>,
+    // The members it knows only part of, whose outputs are dropped once extracted.
+    partial: Vec<MemberId>,
 }
 
 // A volume range to copy into outputs; `merge` keeps output bytes already written.
@@ -237,6 +254,9 @@ impl MappedExtraction {
         let id = {
             let mut state = self.shared.lock();
             let id = state.map.add_volume(hint.as_deref());
+            if let Some(size) = size {
+                state.map.set_size(id, size);
+            }
             state.volumes.push(VolumeFile {
                 path,
                 file: Some(Arc::new(file)),
@@ -294,6 +314,30 @@ impl MappedExtraction {
         Ok(state.status())
     }
 
+    /// Extracts from the volume files what a permanent stop left unmapped, never reading what was mapped.
+    pub fn extract_rest(&self) -> crate::Result<crate::ExtractedDir> {
+        let rest = self.shared.unmapped()?;
+        let extracted = crate::extract_dir::extract_volume_runs_to_dir(
+            &rest.archives,
+            &self.shared.out_dir,
+            &crate::ExtractDirOptions::default(),
+            &rest.runs,
+        )?;
+        let mut state = self.shared.lock();
+        for member in rest.partial {
+            // Done, so a late write into its range no longer opens an output.
+            let output = state.outputs.entry(member).or_default();
+            output.state = OutputState::Done(None);
+            output.file = None;
+            if let Some(path) = output.path.take() {
+                remove_if_present(&path)?;
+            }
+        }
+        state.extracted_rest = true;
+        state.complete_if_done(&self.shared, true)?;
+        Ok(extracted)
+    }
+
     /// With `remove`, deletes temporary outputs and volume files, for a download that is deleted.
     pub fn close(self, remove: bool) -> crate::Result<()> {
         if !remove {
@@ -326,15 +370,19 @@ impl MappedVolume {
         self.shared.lock().volumes[self.id.index()].path.clone()
     }
 
-    /// The size set for it, or else the furthest byte written.
+    /// The size it was given, or else the size its headers fix, or else the furthest byte written.
     pub fn size(&self) -> u64 {
         let state = self.shared.lock();
         let volume = &state.volumes[self.id.index()];
-        volume.size.unwrap_or(volume.furthest)
+        volume
+            .size
+            .or_else(|| state.map.len(self.id))
+            .unwrap_or(volume.furthest)
     }
 
     /// Sets the volume's size, once; the file stays sparse.
     pub fn set_size(&self, size: u64) -> crate::Result<()> {
+        let (mut copies, mut verify) = (Vec::new(), Vec::new());
         let file = {
             let mut state = self.shared.lock();
             let volume = &mut state.volumes[self.id.index()];
@@ -342,11 +390,19 @@ impl MappedVolume {
                 return Err(Error::InvalidArgument("the volume's size is already set"));
             }
             volume.size = Some(size);
-            volume.open()?
+            let file = volume.open()?;
+            // Headers already known may disagree, which stops the map now.
+            state.map.set_size(self.id, size);
+            state.learn(&self.shared, Vec::new(), &mut copies, &mut verify);
+            file
         };
         if file.metadata()?.len() < size {
             file.set_len(size)?;
         }
+        self.shared
+            .copy_all(copies, &mut verify)
+            .map_err(|error| Error::from(error.error))?;
+        self.shared.verify_all(verify);
         Ok(())
     }
 
@@ -362,6 +418,11 @@ impl MappedVolume {
     /// Closes the volume file; a later write opens it again.
     pub fn close(&self) {
         self.shared.lock().volumes[self.id.index()].file = None;
+    }
+
+    /// The volume as received, for PAR2 to verify; zeros where nothing landed, and an error off member data once the set is complete.
+    pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        self.shared.read_volume(self.id, offset, buffer)
     }
 
     /// Returns once every byte is in an output or the volume file, so a caller marks it done as for a plain file.
@@ -449,6 +510,136 @@ impl Shared {
             crc32(&member.name),
             member.id.header_offset()
         ))
+    }
+
+    fn read_volume(&self, id: VolumeId, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let reads = self.lock().sources(id, offset, buffer.len() as u64)?;
+        for (range, source) in reads {
+            let bytes = &mut buffer[(range.start - offset) as usize..(range.end - offset) as usize];
+            match source {
+                Source::File(file, at) => read_at(&file, bytes, at)?,
+                Source::Zeros => bytes.fill(0),
+            }
+        }
+        Ok(())
+    }
+
+    // A member mapped only in part has its output bytes put back into the volume files, since the reader reads it whole.
+    fn unmapped(&self) -> crate::Result<Unmapped> {
+        let paths: Vec<(VolumeId, PathBuf)> = {
+            let state = self.lock();
+            // A size the caller got wrong says nothing about what the volume files hold.
+            if matches!(
+                state.map.stop(),
+                None | Some(StopReason::HeaderChecksum { .. } | StopReason::VolumeSize { .. })
+            ) {
+                return Err(Error::InvalidArgument(
+                    "the volume map has not stopped for good",
+                ));
+            }
+            state
+                .volumes
+                .iter()
+                .enumerate()
+                .map(|(index, volume)| (VolumeId::from_index(index), volume.path.clone()))
+                .collect()
+        };
+        let mut order = Vec::new();
+        for (id, path) in paths {
+            let archive = crate::ArchiveReader::read_path(&path)?;
+            let position = self.lock().map.position(id).or(archive.volume_index());
+            let position = position.ok_or(Error::InvalidArgument(
+                "a volume's place in the set is unknown",
+            ))?;
+            order.push((position, id, archive));
+        }
+        order.sort_by_key(|(position, ..)| *position);
+        let (runs, partial, restore) = {
+            let state = self.lock();
+            let mut by_volume: HashMap<VolumeId, Vec<&MappedMember>> = HashMap::new();
+            for member in &state.known {
+                by_volume
+                    .entry(member.id.volume())
+                    .or_default()
+                    .push(member);
+            }
+            for members in by_volume.values_mut() {
+                members.sort_by_key(|member| member.id.header_offset());
+            }
+            let mut runs: Vec<crate::volume_extract::VolumeSelection> = Vec::new();
+            let mut partial = Vec::new();
+            let mut open = false;
+            for (volume, (_, id, archive)) in order.iter().enumerate() {
+                let mapped = by_volume.get(id).map_or(&[][..], Vec::as_slice);
+                let mut ordinal = 0;
+                for (file, member) in archive.members().enumerate() {
+                    if member.meta.is_split_before {
+                        continue;
+                    }
+                    // The map parses a volume's headers in order, so it knows the first of its members.
+                    let chosen = match mapped.get(ordinal) {
+                        Some(known) if known.ends => false,
+                        Some(known) => {
+                            partial.push(known.id);
+                            true
+                        }
+                        None => true,
+                    };
+                    ordinal += 1;
+                    match (chosen, open) {
+                        (true, true) => runs.last_mut().expect("a run is open").members += 1,
+                        (true, false) => runs.push(crate::volume_extract::VolumeSelection {
+                            volume,
+                            first_file: file,
+                            members: 1,
+                        }),
+                        (false, _) => {}
+                    }
+                    open = chosen;
+                }
+            }
+            let mut restore = Vec::new();
+            for member in &partial {
+                let Some(known) = state.member(*member) else {
+                    continue;
+                };
+                let mut volumes: Vec<VolumeId> =
+                    known.parts.iter().map(|part| part.volume).collect();
+                volumes.dedup();
+                for id in volumes {
+                    for segment in state.map.place(id, 0, u64::MAX) {
+                        if matches!(segment.place, Place::Member { member: at, .. } if at == *member)
+                        {
+                            restore.push((id, segment.start..segment.start + segment.len));
+                        }
+                    }
+                }
+            }
+            (runs, partial, restore)
+        };
+        for (id, range) in restore {
+            self.restore(id, range)?;
+        }
+        Ok(Unmapped {
+            archives: order.into_iter().map(|(_, _, archive)| archive).collect(),
+            runs,
+            partial,
+        })
+    }
+
+    // Puts what the volume holds at `range`, member data included, into its volume file.
+    fn restore(&self, id: VolumeId, range: Range<u64>) -> io::Result<()> {
+        let mut pos = range.start;
+        while pos < range.end {
+            let end = range.end.min(pos + COPY_CHUNK);
+            let mut bytes = vec![0; (end - pos) as usize];
+            self.read_volume(id, pos, &mut bytes)?;
+            let file = self.lock().volumes[id.index()].open()?;
+            write_all_at(&file, &bytes, pos)?;
+            self.lock().volumes[id.index()].received.insert(pos..end);
+            pos = end;
+        }
+        Ok(())
     }
 
     // Takes `ranges` of a volume file as received: offers the headers in
@@ -688,6 +879,71 @@ impl Shared {
 }
 
 impl State {
+    // Output bytes win over the volume file, whose data regions after a restart may be holes.
+    fn sources(
+        &mut self,
+        id: VolumeId,
+        offset: u64,
+        len: u64,
+    ) -> io::Result<Vec<(Range<u64>, Source)>> {
+        let mut reads = Vec::new();
+        for segment in self.map.place(id, offset, len) {
+            let range = segment.start..segment.start + segment.len;
+            let Place::Member { member, offset: at } = segment.place else {
+                reads.push((range.clone(), self.volume_source(id, range.start)?));
+                continue;
+            };
+            let written = self
+                .outputs
+                .get(&member)
+                .map(|output| output.written.split(at..at + segment.len))
+                .unwrap_or_else(|| vec![(at..at + segment.len, false)]);
+            for (part, in_output) in written {
+                let volume_range = range.start + (part.start - at)..range.start + (part.end - at);
+                if in_output {
+                    if let Some(file) = self.output_reader(member)? {
+                        reads.push((volume_range, Source::File(file, part.start)));
+                        continue;
+                    }
+                }
+                for (piece, received) in self.volumes[id.index()].received.split(volume_range) {
+                    let source = if received {
+                        self.volume_source(id, piece.start)?
+                    } else {
+                        Source::Zeros
+                    };
+                    reads.push((piece, source));
+                }
+            }
+        }
+        Ok(reads)
+    }
+
+    fn volume_source(&mut self, id: VolumeId, at: u64) -> io::Result<Source> {
+        if self.complete {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the set is complete and its volume files are removed",
+            ));
+        }
+        Ok(Source::File(self.volumes[id.index()].open()?, at))
+    }
+
+    // The member's output to read, wherever it is now.
+    fn output_reader(&self, member: MemberId) -> io::Result<Option<Arc<File>>> {
+        let Some(output) = self.outputs.get(&member) else {
+            return Ok(None);
+        };
+        if let Some(file) = &output.file {
+            return Ok(Some(Arc::clone(file)));
+        }
+        let path = match &output.state {
+            OutputState::Done(path) => path.as_ref(),
+            _ => output.path.as_ref(),
+        };
+        path.map(|path| File::open(path).map(Arc::new)).transpose()
+    }
+
     // Offers `bytes` to the map and queues what that makes placeable.
     fn offer(
         &mut self,
@@ -993,7 +1249,9 @@ impl State {
     // says nothing more is coming, deletes the volume files and gives
     // directories their times.
     fn complete_if_done(&mut self, shared: &Shared, finished: bool) -> crate::Result<()> {
-        if self.complete || self.map.stop().is_some() || self.known.is_empty() {
+        if self.complete
+            || (!self.extracted_rest && (self.map.stop().is_some() || self.known.is_empty()))
+        {
             return Ok(());
         }
         let all_done = self.known.iter().all(|member| {
@@ -1383,6 +1641,23 @@ impl RangeSet {
                 .range(..=range.start)
                 .next_back()
                 .is_some_and(|(_, &stop)| stop >= range.end)
+    }
+
+    // `range` cut where the set starts or stops covering it, each piece with whether it is covered.
+    fn split(&self, range: Range<u64>) -> Vec<(Range<u64>, bool)> {
+        let mut pieces = Vec::new();
+        let mut pos = range.start;
+        for held in self.overlapping(&range) {
+            if pos < held.start {
+                pieces.push((pos..held.start, false));
+            }
+            pos = held.end;
+            pieces.push((held, true));
+        }
+        if pos < range.end {
+            pieces.push((pos..range.end, false));
+        }
+        pieces
     }
 
     // The run held from `start`, cut at `end`.

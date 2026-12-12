@@ -259,6 +259,42 @@ pub fn extract_selected_volumes(
     })
 }
 
+/// Members outside every run are never read, so their data may be missing.
+#[cfg(any(unix, windows))]
+pub(crate) fn extract_volume_runs(
+    volumes: &[crate::Archive],
+    runs: &[crate::volume_extract::VolumeSelection],
+    read: crate::ArchiveReadOptions<'_>,
+    outputs: &Mutex<impl Outputs + Send>,
+) -> crate::Result<()> {
+    let outputs = &Mutex::new(PublishInline(outputs));
+    for &run in runs {
+        extract_run(volumes, run, read, outputs)?;
+    }
+    Ok(())
+}
+
+fn extract_run(
+    volumes: &[crate::Archive],
+    run: crate::volume_extract::VolumeSelection,
+    read: crate::ArchiveReadOptions<'_>,
+    outputs: &Mutex<impl Outputs + Send>,
+) -> crate::Result<()> {
+    settle_volumes(read, outputs, |read, open, link| {
+        let (first, later) = volumes[run.volume..]
+            .split_first()
+            .ok_or(crate::Error::InvalidHeader("volume set is empty"))?;
+        first.extract_volume_feed(
+            later.iter().cloned().map(Ok),
+            read,
+            open,
+            crate::extraction_links::Links::Emit(link),
+            None,
+            crate::volume_extract::VolumeInput::Selected(run),
+        )
+    })
+}
+
 fn extract_segments(
     volumes: &[crate::Archive],
     segments: Vec<Segment>,
@@ -269,27 +305,16 @@ fn extract_segments(
     for segment in segments {
         match segment {
             Segment::Whole(archive) => extract_archive(&archive, read, None, outputs)?,
-            Segment::Split { volume, file } => {
-                settle_volumes(read, outputs, |read, open, link| {
-                    let (first, later) = volumes[volume..]
-                        .split_first()
-                        .expect("a split member's volume is in the set");
-                    first.extract_volume_feed(
-                        later.iter().cloned().map(Ok),
-                        read,
-                        open,
-                        crate::extraction_links::Links::Emit(link),
-                        None,
-                        crate::volume_extract::VolumeInput::Selected(
-                            crate::volume_extract::VolumeSelection {
-                                volume,
-                                first_file: file,
-                                members: 1,
-                            },
-                        ),
-                    )
-                })?
-            }
+            Segment::Split { volume, file } => extract_run(
+                volumes,
+                crate::volume_extract::VolumeSelection {
+                    volume,
+                    first_file: file,
+                    members: 1,
+                },
+                read,
+                outputs,
+            )?,
         }
     }
     Ok(())
