@@ -110,7 +110,7 @@ complete -c rars -n "__fish_rars_using_subcommand extract" -l progress -d 'Progr
 always\t''
 never\t''"
 complete -c rars -n "__fish_rars_using_subcommand extract" -l allow-rar3-vm -d 'Run RAR 3 VM filter programs other than the six standard ones. Off by default: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust'
-complete -c rars -n "__fish_rars_using_subcommand extract" -l in-place -d 'Write each file at its destination instead of staging it; a failed member leaves a partial file'
+complete -c rars -n "__fish_rars_using_subcommand extract" -l in-place -d 'Write each file at its destination instead of staging it; a failed or cut-off member\'s file is removed'
 complete -c rars -n "__fish_rars_using_subcommand extract" -l keep-broken -d 'Keep a damaged member\'s file with what could be read of it, like unrar -kb; implies --in-place'
 complete -c rars -n "__fish_rars_using_subcommand extract" -l flatten -d 'Write every file straight into the output directory under its base name, creating no directories'
 complete -c rars -n "__fish_rars_using_subcommand extract" -l ignore-attributes -d 'Set no file or directory modes, like unrar -ai: files are created 0666 and directories 0777, less the umask; times are still restored'
@@ -144,7 +144,7 @@ complete -c rars -n "__fish_rars_using_subcommand x" -l progress -d 'Progress re
 always\t''
 never\t''"
 complete -c rars -n "__fish_rars_using_subcommand x" -l allow-rar3-vm -d 'Run RAR 3 VM filter programs other than the six standard ones. Off by default: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust'
-complete -c rars -n "__fish_rars_using_subcommand x" -l in-place -d 'Write each file at its destination instead of staging it; a failed member leaves a partial file'
+complete -c rars -n "__fish_rars_using_subcommand x" -l in-place -d 'Write each file at its destination instead of staging it; a failed or cut-off member\'s file is removed'
 complete -c rars -n "__fish_rars_using_subcommand x" -l keep-broken -d 'Keep a damaged member\'s file with what could be read of it, like unrar -kb; implies --in-place'
 complete -c rars -n "__fish_rars_using_subcommand x" -l flatten -d 'Write every file straight into the output directory under its base name, creating no directories'
 complete -c rars -n "__fish_rars_using_subcommand x" -l ignore-attributes -d 'Set no file or directory modes, like unrar -ai: files are created 0666 and directories 0777, less the umask; times are still restored'

@@ -221,7 +221,7 @@ pub(crate) struct ExtractArgs {
     /// Behaviour when an extracted file already exists on disk
     #[arg(long, value_enum, default_value_t = OverwriteCli::Never)]
     pub overwrite: OverwriteCli,
-    /// Write each file at its destination instead of staging it; a failed member leaves a partial file
+    /// Write each file at its destination instead of staging it; a failed or cut-off member's file is removed
     #[arg(long)]
     pub in_place: bool,
     /// Keep a damaged member's file with what could be read of it, like unrar -kb; implies --in-place

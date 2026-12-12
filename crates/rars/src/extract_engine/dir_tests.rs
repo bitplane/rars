@@ -505,9 +505,6 @@ fn a_stopped_run_reports_what_it_left_on_disk() {
 
                 assert_eq!(stopped.error, crate::Error::Cancelled, "{case}");
                 let mut expected = vec![root.join("d"), root.join("d/kept")];
-                if in_place {
-                    expected.extend([root.join("d/broken"), root.join("d/cut")]);
-                }
                 assert_eq!(stopped.written, expected, "{case}");
                 let mut on_disk = vec![root.join("d")];
                 on_disk.extend(

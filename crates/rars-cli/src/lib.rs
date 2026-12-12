@@ -1035,6 +1035,9 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
     if args.ignore_attributes {
         engine.ignore_modes();
     }
+    if args.keep_broken {
+        engine.keep_unverified_in_place();
+    }
     engine.symlinks(args.symlinks.into());
     engine.mark_of_the_web(&archives[0], args.mark_of_the_web.into());
     let kept = KeptBroken::default();

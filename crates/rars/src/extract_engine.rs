@@ -130,6 +130,8 @@ pub struct ExtractEngine<'a> {
     staged_directories: HashSet<FileIdentity>,
     /// Outputs written in place and dropped unverified: nothing removes them.
     dropped_in_place: Vec<PathBuf>,
+    /// Outputs written in place and never verified are kept, not removed.
+    keep_unverified: bool,
     skipped_links: usize,
     /// Members whose header gives no name: decoded and checked, never written.
     skipped_unnamed: usize,
@@ -200,6 +202,7 @@ impl<'a> ExtractEngine<'a> {
             staged_count: 0,
             created_modes: Default::default(),
             dropped_in_place: Vec::new(),
+            keep_unverified: false,
             restore_modes: true,
             restore_times: true,
             skipped_symlinks: None,
@@ -452,9 +455,16 @@ impl<'a> ExtractEngine<'a> {
             .forget_created(&self.unpublished, &staged);
         self.unpublished.remove(index);
         if self.in_place {
-            self.dropped_in_place.push(staged);
+            self.drop_in_place(staged);
         } else {
             let _ = fs::remove_file(&staged);
+        }
+    }
+
+    /// Removes an output written in place that never verified, unless kept.
+    fn drop_in_place(&mut self, path: PathBuf) {
+        if self.keep_unverified || fs::remove_file(&path).is_err() {
+            self.dropped_in_place.push(path);
         }
     }
 
@@ -1179,12 +1189,24 @@ impl<'a> ExtractEngine<'a> {
         self.publisher.publish_failure()
     }
 
+    /// Keeps an output written in place that fails or is cut off, holding what
+    /// was delivered of it; otherwise it is removed, as a staged one is.
+    pub fn keep_unverified_in_place(&mut self) {
+        self.keep_unverified = true;
+    }
+
     /// After a failed run, what verified is published and returned, with what it left in place.
     pub(crate) fn abandon(mut self) -> Ended {
         let _ = self.publish_verified_and_wait();
         if self.in_place {
-            let unsettled = self.unpublished.drain(..).map(|left| left.output.path);
-            self.dropped_in_place.extend(unsettled);
+            let unsettled: Vec<_> = self
+                .unpublished
+                .drain(..)
+                .map(|left| left.output.path)
+                .collect();
+            for path in unsettled {
+                self.drop_in_place(path);
+            }
         }
         self.publisher
             .abandon()

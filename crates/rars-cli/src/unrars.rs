@@ -2533,6 +2533,9 @@ where
         archive.family(),
     );
     crate::output::print_engine_warnings(&mut state);
+    if invocation.keep_broken {
+        state.keep_unverified_in_place();
+    }
     if policy == OverwritePolicy::Never {
         state.skip_existing();
     }

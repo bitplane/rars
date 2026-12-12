@@ -115,7 +115,7 @@ everything\:"The whole Zone.Identifier stream, download URLs included"))' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
 '--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \
-'--in-place[Write each file at its destination instead of staging it; a failed member leaves a partial file]' \
+'--in-place[Write each file at its destination instead of staging it; a failed or cut-off member'\''s file is removed]' \
 '--keep-broken[Keep a damaged member'\''s file with what could be read of it, like unrar -kb; implies --in-place]' \
 '--flatten[Write every file straight into the output directory under its base name, creating no directories]' \
 '--ignore-attributes[Set no file or directory modes, like unrar -ai\: files are created 0666 and directories 0777, less the umask; times are still restored]' \
@@ -155,7 +155,7 @@ everything\:"The whole Zone.Identifier stream, download URLs included"))' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
 '--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \
-'--in-place[Write each file at its destination instead of staging it; a failed member leaves a partial file]' \
+'--in-place[Write each file at its destination instead of staging it; a failed or cut-off member'\''s file is removed]' \
 '--keep-broken[Keep a damaged member'\''s file with what could be read of it, like unrar -kb; implies --in-place]' \
 '--flatten[Write every file straight into the output directory under its base name, creating no directories]' \
 '--ignore-attributes[Set no file or directory modes, like unrar -ai\: files are created 0666 and directories 0777, less the umask; times are still restored]' \
