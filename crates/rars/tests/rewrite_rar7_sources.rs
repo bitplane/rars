@@ -42,6 +42,7 @@ fn rar7_unix_archives_pass_the_preservation_preflight() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar7_unix_archive_rewrites_with_its_services_regenerated() {
     let root = scratch::case("rar7-unix-rewrite");
     let source = read(SERVICES);

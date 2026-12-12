@@ -1035,6 +1035,7 @@ fn copying_source(
 }
 
 #[test]
+#[cfg(all(feature = "encryption", feature = "recovery"))]
 fn copying_rewrites_keep_packed_data_and_add_members() {
     let password = Some(&b"secret"[..]);
     type Settings = fn(Builder) -> Builder;
@@ -1126,6 +1127,7 @@ fn copying_rewrites_keep_packed_data_and_add_members() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn copying_rewrites_code_what_cannot_be_copied() {
     let root = scratch::case("rewrite-copying-fallbacks");
     // A solid archive's members continue each other's dictionary.
@@ -1276,6 +1278,7 @@ fn add_copying(
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn copying_rewrites_keep_legacy_packed_data_and_add_members() {
     let secret = Some(&b"secret"[..]);
     type Settings = fn(Builder) -> Builder;
@@ -1363,6 +1366,7 @@ fn copying_rewrites_keep_legacy_packed_data_and_add_members() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn copying_legacy_rewrites_code_what_cannot_be_copied() {
     let root = scratch::case("rewrite-copying-legacy-fallbacks");
     // A solid archive's members continue each other's dictionary.
