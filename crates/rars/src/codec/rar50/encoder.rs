@@ -1332,10 +1332,12 @@ pub(crate) fn encode_filtered_run(
     progress: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
-    filtered_lz_blocks_on(
-        data,
+    let history = &history[history.len().saturating_sub(options.max_match_distance)..];
+    let mut window = Buffer::from_slices(&[history, data], allowance)?;
+    encode_filtered_run_on(
+        &mut window,
+        history.len(),
         filters,
-        history,
         file_offset,
         None,
         is_last,
@@ -1350,6 +1352,15 @@ pub(crate) fn encode_filtered_run(
 /// than a dictionary of it, and then the run from `start`, which is filtered
 /// where it lies. Parses on `handed`, the tree the member's run before it
 /// handed on, where that can stand for the one it would seed.
+///
+/// The transform runs first and over the whole run, because the search has
+/// to read final bytes: a block reaches back into the ones before it, and a
+/// match must point at what the decoder will really have. Each block still
+/// gets its own records covering only its own bytes.
+///
+/// The blocks share one search state. Compressing each against a fresh copy
+/// of its history would re-copy and re-insert 126 MiB for a 4 MiB member at
+/// 64 KiB a block.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_filtered_run_on(
     window: &mut [u8],
@@ -1360,22 +1371,73 @@ pub(crate) fn encode_filtered_run_on(
     is_last: bool,
     algorithm_version: u8,
     options: EncodeOptions,
-    progress: Option<&mut dyn FnMut(usize) -> bool>,
+    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
     debug_assert!(start <= options.max_match_distance);
-    filtered_window_blocks_on(
-        window,
-        start,
-        filters,
-        file_offset,
-        handed,
-        is_last,
-        algorithm_version,
-        options,
-        progress,
-        allowance,
-    )
+    let blocks = filter_blocks_in_place(&mut window[start..], filters, file_offset, allowance)?;
+    let combined = &*window;
+    let data_len = combined.len() - start;
+    let tree = handed
+        .filter(|_| options.optimal_parse)
+        .zip(file_offset.checked_sub(start))
+        .and_then(|(handed, origin)| handed.adopt(combined, start, origin, options));
+    let collector = |tree: Option<Rar50TreeMatchFinder>| match tree {
+        Some(tree) => OptimalCollector::with_tree(combined, start, tree, options, allowance),
+        None => OptimalCollector::with_allowance(combined, start, options, allowance),
+    };
+    if pipelines(options) {
+        let mut out = Buffer::new(allowance);
+        let end = combined.len();
+        pipelined_optimal_blocks(
+            combined,
+            blocks.into_iter().map(|(block, records)| {
+                let block = start + block.start..start + block.end;
+                let last = is_last && block.end == end;
+                (block, records, last)
+            }),
+            &mut collector(tree)?,
+            algorithm_version,
+            options,
+            &mut |block, packed| {
+                out.extend_from_slice(&packed)?;
+                report_through(&mut progress, block.end - start)
+            },
+            allowance,
+        )?;
+        return Ok(out);
+    }
+
+    // One search state for the whole member, as the unfiltered path has.
+    let mut search = if options.optimal_parse {
+        SharedMemberSearch::Optimal(collector(tree)?)
+    } else {
+        SharedMemberSearch::Lazy(member_finder_with_allowance(
+            combined, start, options, allowance,
+        )?)
+    };
+
+    let mut out = Buffer::new(allowance);
+    for (block, records) in blocks {
+        let mut chunk_progress = |position: usize| {
+            progress
+                .as_deref_mut()
+                .is_none_or(|report| report(block.start.saturating_add(position)))
+        };
+        let packed = encode_lz_block_with_allowance(
+            combined,
+            start + block.start..start + block.end,
+            search.borrow(),
+            algorithm_version,
+            &records,
+            options,
+            is_last && block.end == data_len,
+            Some(&mut chunk_progress),
+            allowance,
+        )?;
+        out.extend_from_slice(&packed)?;
+    }
+    Ok(out)
 }
 
 fn filtered_member_with_allowance(
@@ -1440,154 +1502,6 @@ fn encode_filter_data(
             Ok((FilterType::Arm, 0))
         }
     }
-}
-
-/// Transforms the member and cuts it into the blocks a filter record can
-/// describe, then compresses those blocks against one search state.
-///
-/// The transform runs first and over the whole member, because the search has
-/// to read final bytes: a block reaches back into the ones before it, and a
-/// match must point at what the decoder will really have. Each block still
-/// gets its own records covering only its own bytes, so a filtered range
-/// spanning several blocks converts exactly as it did when each block was
-/// transformed alone: the transform reads an absolute file offset, which the
-/// cut does not change.
-///
-/// Compressing each block against a fresh copy of its history would re-copy
-/// and re-insert 126 MiB for a 4 MiB member at 64 KiB a block.
-#[allow(clippy::too_many_arguments)]
-fn filtered_lz_blocks(
-    data: &[u8],
-    filters: &[crate::FilterSpec],
-    history: &[u8],
-    file_offset: usize,
-    is_last: bool,
-    algorithm_version: u8,
-    options: EncodeOptions,
-    progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
-) -> Result<Buffer<u8>> {
-    filtered_lz_blocks_on(
-        data,
-        filters,
-        history,
-        file_offset,
-        None,
-        is_last,
-        algorithm_version,
-        options,
-        progress,
-        allowance,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn filtered_lz_blocks_on(
-    data: &[u8],
-    filters: &[crate::FilterSpec],
-    history: &[u8],
-    file_offset: usize,
-    handed: Option<HandedTree>,
-    is_last: bool,
-    algorithm_version: u8,
-    options: EncodeOptions,
-    progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
-) -> Result<Buffer<u8>> {
-    let history = &history[history.len().saturating_sub(options.max_match_distance)..];
-    let mut combined = Buffer::from_slices(&[history, data], allowance)?;
-    filtered_window_blocks_on(
-        &mut combined,
-        history.len(),
-        filters,
-        file_offset,
-        handed,
-        is_last,
-        algorithm_version,
-        options,
-        progress,
-        allowance,
-    )
-}
-
-/// [`filtered_lz_blocks_on`] over a window already holding the history and
-/// then the run from `start`.
-#[allow(clippy::too_many_arguments)]
-fn filtered_window_blocks_on(
-    combined: &mut [u8],
-    start: usize,
-    filters: &[crate::FilterSpec],
-    file_offset: usize,
-    handed: Option<HandedTree>,
-    is_last: bool,
-    algorithm_version: u8,
-    options: EncodeOptions,
-    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
-) -> Result<Buffer<u8>> {
-    let blocks = filter_blocks_in_place(&mut combined[start..], filters, file_offset, allowance)?;
-    let combined = &*combined;
-    let data_len = combined.len() - start;
-    let tree = handed
-        .filter(|_| options.optimal_parse)
-        .zip(file_offset.checked_sub(start))
-        .and_then(|(handed, origin)| handed.adopt(combined, start, origin, options));
-    let collector = |tree: Option<Rar50TreeMatchFinder>| match tree {
-        Some(tree) => OptimalCollector::with_tree(combined, start, tree, options, allowance),
-        None => OptimalCollector::with_allowance(combined, start, options, allowance),
-    };
-    if pipelines(options) {
-        let mut out = Buffer::new(allowance);
-        let end = combined.len();
-        pipelined_optimal_blocks(
-            combined,
-            blocks.into_iter().map(|(block, records)| {
-                let block = start + block.start..start + block.end;
-                let last = is_last && block.end == end;
-                (block, records, last)
-            }),
-            &mut collector(tree)?,
-            algorithm_version,
-            options,
-            &mut |block, packed| {
-                out.extend_from_slice(&packed)?;
-                report_through(&mut progress, block.end - start)
-            },
-            allowance,
-        )?;
-        return Ok(out);
-    }
-
-    // One search state for the whole member, as the unfiltered path has.
-    let mut search = if options.optimal_parse {
-        SharedMemberSearch::Optimal(collector(tree)?)
-    } else {
-        SharedMemberSearch::Lazy(member_finder_with_allowance(
-            combined, start, options, allowance,
-        )?)
-    };
-
-    let mut out = Buffer::new(allowance);
-    for (block, records) in blocks {
-        let mut chunk_progress = |position: usize| {
-            progress
-                .as_deref_mut()
-                .is_none_or(|report| report(block.start.saturating_add(position)))
-        };
-        let packed = encode_lz_block_with_allowance(
-            combined,
-            start + block.start..start + block.end,
-            search.borrow(),
-            algorithm_version,
-            &records,
-            options,
-            is_last && block.end == data_len,
-            Some(&mut chunk_progress),
-            allowance,
-        )?;
-        out.extend_from_slice(&packed)?;
-    }
-    Ok(out)
 }
 
 type FilteredBlocks = Buffer<(Range<usize>, Buffer<EncodeFilter>)>;
@@ -3601,9 +3515,7 @@ fn encode_token_payload(
             EncodeToken::Filter(filter) => {
                 let (code, len) = main_table.code_for_present_symbol(256);
                 writer.write_bits(code, len);
-                // stream_lengths_and_bits validated this same record before
-                // its exact payload allocation was admitted.
-                write_valid_filter(&mut writer, filter);
+                try_write_filter(&mut writer, filter)?;
             }
             EncodeToken::Literal(byte) => {
                 let (code, len) = main_table.code_for_present_symbol(byte as usize);
@@ -3694,7 +3606,7 @@ impl EncoderState {
                 progress,
                 &allowance,
             )?,
-            Some(filters) if input.len() > LZ_BLOCK_SIZE => filtered_lz_blocks(
+            Some(filters) if input.len() > LZ_BLOCK_SIZE => encode_filtered_run(
                 input,
                 filters,
                 &self.history,
@@ -5753,42 +5665,13 @@ fn try_write_filter(writer: &mut BitWriter, filter: EncodeFilter) -> Result<()> 
     Ok(())
 }
 
-fn write_valid_filter(writer: &mut BitWriter, filter: EncodeFilter) {
-    debug_assert!(u32::try_from(filter.offset).is_ok());
-    debug_assert!(u32::try_from(filter.length).is_ok());
-    write_filter_data_admitted(writer, filter.offset as u32);
-    write_filter_data_admitted(writer, filter.length as u32);
-    match filter.filter_type {
-        FilterType::Delta => {
-            debug_assert!((1..=MAX_DELTA_CHANNELS).contains(&filter.channels));
-            writer.write_bits(0, 3);
-            writer.write_bits(filter.channels - 1, 5);
-        }
-        FilterType::E8 => writer.write_bits(1, 3),
-        FilterType::E8E9 => writer.write_bits(2, 3),
-        FilterType::Arm => writer.write_bits(3, 3),
-    }
-}
-
 fn try_write_filter_data(writer: &mut BitWriter, value: u32) -> Result<()> {
-    let byte_count = filter_data_byte_count(value);
+    let byte_count = ((u32::BITS - value.leading_zeros()).div_ceil(8) as usize).max(1);
     writer.try_write_bits(byte_count - 1, 2)?;
     for index in 0..byte_count {
         writer.try_write_bits(((value >> (index * 8)) & 0xff) as usize, 8)?;
     }
     Ok(())
-}
-
-fn write_filter_data_admitted(writer: &mut BitWriter, value: u32) {
-    let byte_count = filter_data_byte_count(value);
-    writer.write_bits(byte_count - 1, 2);
-    for index in 0..byte_count {
-        writer.write_bits(((value >> (index * 8)) & 0xff) as usize, 8);
-    }
-}
-
-fn filter_data_byte_count(value: u32) -> usize {
-    ((u32::BITS - value.leading_zeros()).div_ceil(8) as usize).max(1)
 }
 
 fn e8e9_encode(data: &mut [u8], file_offset: u32, include_e9: bool) {
