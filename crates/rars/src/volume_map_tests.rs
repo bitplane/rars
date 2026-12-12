@@ -672,3 +672,85 @@ fn encrypted_members_are_placed_as_ciphertext_with_how_to_decrypt_it() {
         );
     }
 }
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_header_encrypted_set_waits_for_its_keys_then_places_every_member() {
+    let password = b"secret".to_vec();
+    let members = three_members();
+    for (version, volume_size) in [(ArchiveVersion::Rar50, 1500), (ArchiveVersion::Rar29, 1500)] {
+        let mut builder = Builder::new(version)
+            .store(true)
+            .password(Some(password.clone()))
+            .header_encryption(true)
+            .volume_size(Some(volume_size));
+        for (name, data) in &members {
+            builder
+                .add_bytes(name.to_vec(), data.clone(), None, None)
+                .unwrap();
+        }
+        let volumes = builder.build_volumes(None).unwrap();
+        let mut map = VolumeMap::new();
+        let ids: Vec<_> = (0..volumes.len())
+            .map(|index| {
+                let name =
+                    crate::volume_name::old_style(std::path::Path::new("set.rar"), index).unwrap();
+                map.add_volume(Some(&name.display().to_string()))
+            })
+            .collect();
+        for &(volume, start, len) in &shuffled(pieces(&volumes, 100), 31) {
+            if needs_offer(&map, ids[volume], start, len) {
+                map.offer(
+                    ids[volume],
+                    start,
+                    &volumes[volume][start as usize..][..len],
+                );
+            }
+        }
+        settle(&mut map, &ids, &volumes);
+        assert!(
+            matches!(map.stop(), Some(StopReason::HeaderEncryption { .. })),
+            "{version:?}: {:?}",
+            map.stop()
+        );
+        assert!(map.members().is_empty(), "{version:?}");
+
+        let wrong = map.header_keys_needed()[0];
+        if version == ArchiveVersion::Rar50 {
+            assert!(wrong.derive(b"wrong").is_err(), "{version:?}");
+        }
+        while let Some(need) = map.header_keys_needed().first().copied() {
+            map.add_header_key(need.derive(&password).unwrap());
+            settle(&mut map, &ids, &volumes);
+        }
+
+        assert_eq!(map.stop(), None, "{version:?}");
+        let packed = packed_data(&map, &ids, &volumes);
+        let mapped = map.members();
+        assert_eq!(mapped.len(), members.len(), "{version:?}");
+        for (member, (_, data)) in mapped.iter().zip(&members) {
+            let mut plain = packed[&member.name].clone();
+            match member.encryption.unwrap() {
+                MemberEncryption::Rar50 {
+                    salt,
+                    kdf_count,
+                    iv,
+                    ..
+                } => {
+                    let keys = crate::crypto::rar50::Rar50Keys::derive(&password, salt, kdf_count)
+                        .unwrap();
+                    crate::crypto::rar50::Rar50Cipher::new(keys.key, iv)
+                        .decrypt_in_place(&mut plain)
+                        .unwrap();
+                }
+                MemberEncryption::Rar30 { salt } => {
+                    crate::crypto::rar30::Rar30Cipher::new(&password, salt)
+                        .unwrap()
+                        .decrypt_in_place(&mut plain)
+                        .unwrap();
+                }
+            }
+            assert_eq!(&plain[..data.len()], &data[..], "{version:?}");
+        }
+    }
+}

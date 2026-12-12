@@ -164,7 +164,11 @@ impl Set {
             .zip(&self.names)
             .map(|(bytes, name)| {
                 fs::write(plain.join(name), bytes).unwrap();
-                crate::ArchiveReader::read_path(plain.join(name)).unwrap()
+                let options = crate::ArchiveReadOptions {
+                    password: self.password.as_deref(),
+                    ..Default::default()
+                };
+                crate::ArchiveReader::read_path_with_options(plain.join(name), options).unwrap()
             })
             .collect();
         let expected = self.root.join("expected");
@@ -702,6 +706,11 @@ fn end_block(volume: &[u8]) -> Range<u64> {
     let mut map = VolumeMap::new();
     let id = map.add_volume(None);
     map.offer(id, 0, volume);
+    #[cfg(feature = "encryption")]
+    while let Some(need) = map.header_keys_needed().first().copied() {
+        map.add_header_key(need.derive(PASSWORD).unwrap());
+        map.offer(id, 0, volume);
+    }
     let segments = map.place(id, 0, volume.len() as u64);
     let last = segments.last().unwrap();
     assert_eq!(last.place, Place::Header);
@@ -1261,6 +1270,42 @@ fn shuffled_pieces_of_encrypted_sets_extract_as_extractall_does() {
     }
 }
 
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_members_from_a_stop_on_are_extracted_with_the_password_by_extract_rest() {
+    for (version, names) in [
+        (
+            ArchiveVersion::Rar50,
+            names as fn(&[Vec<u8>]) -> Vec<String>,
+        ),
+        (ArchiveVersion::Rar29, old_names),
+    ] {
+        for encrypt_headers in [false, true] {
+            let volumes = build(version, &mixed_members(), 3000, |builder| {
+                builder
+                    .store(false)
+                    .password(Some(PASSWORD.to_vec()))
+                    .header_encryption(encrypt_headers)
+            });
+            let set = Set::new("mapped-encrypted-rest", volumes.clone(), names(&volumes))
+                .with_password(PASSWORD);
+            let (extraction, mapped) = set.open();
+            set.write(&mapped, &pieces(&volumes, 400));
+            let case = format!("{version:?} headers {encrypt_headers}");
+            assert!(
+                matches!(extraction.status().stop, Some(StopReason::NotStored { .. })),
+                "{case}"
+            );
+
+            extraction.extract_rest().unwrap();
+
+            assert_eq!(tree(&set.out()), set.expected(), "{case}");
+            assert!(extraction.status().complete, "{case}");
+            assert_eq!(set.volume_files_left(), 0, "{case}");
+        }
+    }
+}
+
 #[cfg(all(feature = "encryption", unix))]
 #[test]
 fn encrypted_volumes_read_back_as_received_and_stay_sparse() {
@@ -1412,14 +1457,18 @@ fn without_the_password_encrypted_data_stays_in_the_volume_files_for_a_restart_w
         let (extraction, mapped) = set.open();
         set.write(&mapped, &shuffled(all_but_the_end(&volumes, 700), 4));
         let events = extraction.events();
+        let failures: Vec<&MemberFailure> = events
+            .iter()
+            .filter_map(|event| match event {
+                MappedEvent::MemberFailed { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert!(!failures.is_empty(), "{events:?}");
         assert!(
-            events.iter().any(|event| matches!(
-                event,
-                MappedEvent::MemberFailed {
-                    reason: MemberFailure::Password,
-                    ..
-                }
-            )),
+            failures
+                .iter()
+                .all(|reason| matches!(reason, MemberFailure::Password)),
             "{events:?}"
         );
         assert_reads_back_all_but_the_end(&volumes, &mapped, "no password");
@@ -1463,4 +1512,79 @@ fn a_restart_reads_back_legacy_headers_that_end_in_zeros() {
     let status = extraction.finish().unwrap();
     assert!(status.complete, "{:?}", status.needed);
     assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn header_encrypted_sets_extract_read_back_and_restart_as_extractall_does() {
+    for (version, names) in [
+        (
+            ArchiveVersion::Rar50,
+            names as fn(&[Vec<u8>]) -> Vec<String>,
+        ),
+        (ArchiveVersion::Rar29, old_names),
+    ] {
+        let mut members = members();
+        members.push(("aligned.bin", contents(4096, 4)));
+        let volumes = build(version, &members, 4000, |builder| {
+            builder
+                .password(Some(PASSWORD.to_vec()))
+                .header_encryption(true)
+        });
+        let set = Set::new("mapped-header-encrypted", volumes.clone(), names(&volumes))
+            .with_password(PASSWORD);
+        let order = shuffled(all_but_the_end(&volumes, 333), 21);
+        let (first, second) = order.split_at(order.len() / 2);
+        {
+            let (extraction, mapped) = set.open();
+            set.write(&mapped, first);
+            extraction.close(false).unwrap();
+        }
+
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, second);
+        assert_reads_back_all_but_the_end(&volumes, &mapped, &format!("{version:?}"));
+        let last = volumes.len() - 1;
+        let end = end_block(&volumes[last]);
+        mapped[last]
+            .write_at(end.start, &volumes[last][end.start as usize..])
+            .unwrap();
+        let status = extraction.finish().unwrap();
+
+        assert!(status.complete, "{version:?}: {status:?}");
+        assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
+        assert_eq!(set.volume_files_left(), 0, "{version:?}");
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_header_encrypted_set_without_its_password_waits_with_everything_in_the_volume_files() {
+    let volumes = build(ArchiveVersion::Rar50, &members(), 4000, |builder| {
+        builder
+            .password(Some(PASSWORD.to_vec()))
+            .header_encryption(true)
+    });
+    let set = Set::new(
+        "mapped-header-encrypted-locked",
+        volumes.clone(),
+        names(&volumes),
+    )
+    .with_password(b"wrong");
+    let (extraction, mapped) = set.open();
+
+    set.write(&mapped, &shuffled(pieces(&volumes, 500), 5));
+
+    let status = extraction.status();
+    assert!(
+        matches!(status.stop, Some(StopReason::HeaderEncryption { .. })),
+        "{status:?}"
+    );
+    assert!(status.members.is_empty());
+    for (index, bytes) in volumes.iter().enumerate() {
+        assert!(
+            fs::read(set.path(index)).unwrap() == *bytes,
+            "volume {index}"
+        );
+    }
 }

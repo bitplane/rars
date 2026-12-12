@@ -4064,7 +4064,12 @@ fn read_vint_at(input: &[u8], offset: usize, end: usize) -> Result<(u64, usize)>
 /// A header block whose every byte the volume map holds, read as the archive walk reads it.
 pub(crate) enum MappedBlock {
     Main(MainHeader),
-    HeaderEncryption,
+    /// Every header after it is encrypted with the key these derive from the password.
+    HeaderEncryption {
+        salt: [u8; 16],
+        kdf_count: u8,
+        check: Option<[u8; 12]>,
+    },
     Block(Box<Block>),
 }
 
@@ -4098,9 +4103,79 @@ pub(crate) fn parse_mapped_block(
     let len = header.len();
     let control = crate::read_control::ReadControl::new(None);
     let parsed = parse_block_header_image(header, offset, usize::MAX, 0, prefix, len, &control)?;
+    mapped_block(parsed, expect_main)
+}
+
+/// An encrypted header's IV and padded ciphertext length, once `prefix` holds its first block.
+#[cfg(feature = "encryption")]
+pub(crate) fn mapped_encrypted_header_len(prefix: &[u8], key: [u8; 32]) -> Option<Result<usize>> {
+    let first = prefix.get(..32)?;
+    let mut block: [u8; 16] = first[16..].try_into().expect("one block");
+    Rar50Cipher::new(key, first[..16].try_into().expect("an IV")).decrypt_block(&mut block);
+    Some(encrypted_header_total(&block).map(|(total, ..)| 16 + total.next_multiple_of(16)))
+}
+
+#[cfg(feature = "encryption")]
+fn encrypted_header_total(first: &[u8; 16]) -> Result<(usize, u32, u64, usize)> {
+    let crc = u32::from_le_bytes([first[0], first[1], first[2], first[3]]);
+    let (size, size_len) = read_vint_at(first, 4, first.len())?;
+    let body = usize_from_u64(size, "RAR 5 header size overflows usize")?;
+    let total = (4 + size_len)
+        .checked_add(body)
+        .ok_or(Error::InvalidHeader("RAR 5 header size overflows usize"))?;
+    Ok((total, crc, size, size_len))
+}
+
+/// As [`parse_mapped_block`] for a header stored as its IV and ciphertext.
+#[cfg(feature = "encryption")]
+pub(crate) fn parse_mapped_encrypted_block(
+    disk: &[u8],
+    offset: usize,
+    key: [u8; 32],
+    expect_main: bool,
+) -> Result<(MappedBlock, usize)> {
+    let iv: [u8; 16] = disk
+        .get(..16)
+        .ok_or(Error::TooShort)?
+        .try_into()
+        .expect("an IV");
+    let mut header = disk[16..].to_vec();
+    Rar50Cipher::new(key, iv)
+        .decrypt_in_place(&mut header)
+        .map_err(map_rar50_crypto_error)?;
+    let first: [u8; 16] = header
+        .get(..16)
+        .ok_or(Error::TooShort)?
+        .try_into()
+        .expect("one block");
+    let (total, crc, size, size_len) = encrypted_header_total(&first)?;
+    if total > header.len() {
+        return Err(Error::TooShort);
+    }
+    header.truncate(total);
+    let prefix = HeaderPrefix {
+        crc,
+        size,
+        size_len,
+        plaintext: false,
+    };
+    let control = crate::read_control::ReadControl::new(None);
+    let parsed =
+        parse_block_header_image(header, offset, usize::MAX, 0, prefix, disk.len(), &control)?;
+    mapped_block(parsed, expect_main)
+}
+
+fn mapped_block(parsed: ParsedBlockHeader, expect_main: bool) -> Result<(MappedBlock, usize)> {
     let next = parsed.next_offset;
     let block = match parsed.block.header_type {
-        HEAD_CRYPT if expect_main => MappedBlock::HeaderEncryption,
+        HEAD_CRYPT if expect_main => {
+            let (record, _) = archive_encryption_record(&parsed, true)?;
+            MappedBlock::HeaderEncryption {
+                salt: record.salt,
+                kdf_count: record.kdf_count,
+                check: record.check_value,
+            }
+        }
         HEAD_MAIN if expect_main => MappedBlock::Main(parse_main_header_bytes(&parsed)?),
         _ if expect_main => return Err(Error::InvalidHeader("RAR 5 main header is missing")),
         HEAD_FILE => MappedBlock::Block(Box::new(Block::File(parse_file_header_bytes(&parsed)?))),

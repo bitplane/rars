@@ -362,24 +362,13 @@ fn compressed_and_solid_volume_sets_are_refused() {
 
 #[cfg(feature = "encryption")]
 #[test]
-fn rar_2_0_encryption_and_header_encryption_are_refused() {
-    let password = Some(b"secret".to_vec());
+fn rar_2_0_encryption_is_refused() {
     let files = legacy_stop(ArchiveVersion::Rar20, |builder| {
-        builder.store(true).password(password.clone())
+        builder.store(true).password(Some(b"secret".to_vec()))
     });
     assert!(
         matches!(files, StopReason::FileEncryption { .. }),
         "{files:?}"
-    );
-    let headers = legacy_stop(ArchiveVersion::Rar29, |builder| {
-        builder
-            .store(true)
-            .password(password.clone())
-            .header_encryption(true)
-    });
-    assert!(
-        matches!(headers, StopReason::HeaderEncryption { .. }),
-        "{headers:?}"
     );
 }
 

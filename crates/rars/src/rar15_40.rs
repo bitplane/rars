@@ -3781,6 +3781,57 @@ pub(crate) fn parse_mapped_block(
     Ok((MappedBlock::Block(mapped), next))
 }
 
+/// An encrypted header's salt and padded ciphertext length, once `prefix` holds its first block.
+#[cfg(feature = "encryption")]
+pub(crate) fn mapped_encrypted_header_len(
+    prefix: &[u8],
+    cipher: &crate::crypto::rar30::Rar30Cipher,
+) -> Result<MappedHeaderLen> {
+    let Some(first) = prefix.get(8..24) else {
+        return Ok(MappedHeaderLen::Need(24));
+    };
+    let mut block: [u8; 16] = first.try_into().expect("one block");
+    cipher.clone().decrypt_block(&mut block);
+    let head_size = usize::from(u16::from_le_bytes([block[5], block[6]]));
+    if head_size < 7 {
+        return Err(Error::InvalidHeader("RAR 1.5 block header is too short"));
+    }
+    Ok(MappedHeaderLen::Len(8 + head_size.next_multiple_of(16)))
+}
+
+/// As [`parse_mapped_block`] for a header stored as its salt and ciphertext,
+/// decrypted with the cipher that salt keys.
+#[cfg(feature = "encryption")]
+pub(crate) fn parse_mapped_encrypted_block(
+    disk: &[u8],
+    offset: usize,
+    cipher: &crate::crypto::rar30::Rar30Cipher,
+) -> Result<(MappedBlock, usize)> {
+    let mut header = disk.get(8..).ok_or(Error::TooShort)?.to_vec();
+    cipher.clone().decrypt_in_place(&mut header)?;
+    let head_size = usize::from(u16::from_le_bytes([
+        *header.get(5).ok_or(Error::TooShort)?,
+        *header.get(6).ok_or(Error::TooShort)?,
+    ]));
+    if head_size > header.len() {
+        return Err(Error::TooShort);
+    }
+    header.truncate(head_size);
+    let (mut mapped, next) = parse_mapped_block(&header, offset, false)?;
+    // The salt and the cipher padding come before the block's data.
+    let shift = disk.len() - head_size;
+    let moved = |range: &mut Range<usize>| *range = range.start + shift..range.end + shift;
+    if let MappedBlock::Block(block) = &mut mapped {
+        match block {
+            Block::File(file) => moved(&mut file.packed_range),
+            Block::NewSub(sub) => moved(&mut sub.file.packed_range),
+            Block::Comment(comment) => moved(&mut comment.packed_range),
+            _ => {}
+        }
+    }
+    Ok((mapped, next + shift))
+}
+
 /// Called only after full packed-size conversion and the next block extent have
 /// been admitted. The checked total includes the payload, so subtraction fits.
 fn packed_range(archive_offset: usize, next: usize, pack_size: u64) -> Range<usize> {
