@@ -692,6 +692,86 @@ fn incremental_rar5_sources_fit_one_staged_payload() {
 }
 
 #[test]
+fn incremental_sources_for_a_volume_set_fit_one_staged_payload() {
+    let root = scratch::case("rewrite-volume-set-sources");
+    let data: Vec<Vec<u8>> = [512, 2048, 2048, 1024]
+        .into_iter()
+        .zip(1..)
+        .map(|(size, seed)| xorshift(size, seed))
+        .collect();
+    let mut original = Builder::new(ArchiveVersion::Rar50).store(true);
+    for (index, bytes) in data.iter().enumerate() {
+        original
+            .add_bytes(format!("f{index}").into_bytes(), bytes.clone(), None, None)
+            .unwrap();
+    }
+    let archive = ArchiveReader::read_owned(original.to_bytes().unwrap()).unwrap();
+    let run = || {
+        for format in [
+            ArchiveVersion::Rar15,
+            ArchiveVersion::Rar20,
+            ArchiveVersion::Rar29,
+            ArchiveVersion::Rar30,
+            ArchiveVersion::Rar40,
+            ArchiveVersion::Rar50,
+        ] {
+            for (store, solid) in [(true, false), (false, false), (false, true)] {
+                for max_staged_bytes in [2048, 4096] {
+                    let case =
+                        format!("{format:?} store={store} solid={solid} quota={max_staged_bytes}");
+                    let staging = RewriteStaging {
+                        directory: root.to_path_buf(),
+                        max_staged_bytes,
+                    };
+                    let parts = archive
+                        .with_rewrite_sources(
+                            &[0, 1, 2, 3],
+                            ArchiveReadOptions::default(),
+                            &staging,
+                            None,
+                            |sources| {
+                                let mut output = Builder::new(format)
+                                    .store(store)
+                                    .solid(solid)
+                                    .volume_size(Some(1500));
+                                for (index, source) in sources.into_iter().enumerate() {
+                                    let name = format!("f{index}").into_bytes();
+                                    output.add_source(name, source, None, None)?;
+                                }
+                                output.build_volumes(None)
+                            },
+                        )
+                        .unwrap_or_else(|error| panic!("{case}: {error}"));
+                    assert!(parts.len() > 2, "{case}");
+                    let volumes: Vec<_> = parts
+                        .into_iter()
+                        .map(|part| ArchiveReader::read_owned(part).unwrap())
+                        .collect();
+                    let written =
+                        sinks::collect(|open| rars::extract_volumes_to(&volumes, None, open))
+                            .unwrap();
+                    for (index, (entry, bytes)) in written.iter().zip(&data).enumerate() {
+                        assert_eq!(&entry.1, bytes, "{case} f{index}");
+                    }
+                    assert_eq!(written.len(), data.len(), "{case}");
+                    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{case}");
+                }
+            }
+        }
+    };
+    #[cfg(feature = "parallel")]
+    for threads in [1, 2, 8] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(run);
+    }
+    #[cfg(not(feature = "parallel"))]
+    run();
+}
+
+#[test]
 fn incremental_sources_decode_once_and_join_on_early_failure_or_panic() {
     let root = scratch::case("rewrite-incremental-once");
     let mut builder = Builder::new(ArchiveVersion::Rar50).solid(true);

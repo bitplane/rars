@@ -198,6 +198,17 @@ enum Prepared<C> {
     Copied(Option<MemoryPermit>),
 }
 
+/// How many members of `bytes` to prepare side by side. A rewrite's sources
+/// are staged a window at a time, in order, so they may allow fewer.
+pub(crate) fn preparation_window<'a, 'b: 'a>(
+    bytes: impl Iterator<Item = &'a MemberBytes<'b>>,
+) -> usize {
+    bytes
+        .filter_map(MemberBytes::source)
+        .map(EntrySource::max_preparation_window)
+        .fold(crate::parallel::sliding_window(), usize::min)
+}
+
 /// Codes `members` a window at a time on the pool and writes them in order as
 /// each one lands.
 ///
@@ -215,12 +226,7 @@ fn write_windowed<'a, W: LegacyWriter<'a>>(
     work: &WorkTracker<'_>,
     output: &mut CancellableOutput<'_, '_>,
 ) -> Result<()> {
-    // A rewrite's sources are staged a window at a time, in order.
-    let window = members
-        .iter()
-        .filter_map(|member| W::bytes(member).source())
-        .map(EntrySource::max_preparation_window)
-        .fold(crate::parallel::sliding_window(), usize::min);
+    let window = preparation_window(members.iter().map(W::bytes));
     // Members let in to stream and not yet written.
     let streaming = std::cell::Cell::new(0usize);
     let (mut admitted, mut written) = (0, 0);

@@ -505,4 +505,66 @@ mod tests {
         assert_eq!(result.unwrap_err(), Error::Cancelled);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
+
+    /// Members long enough to be coded as they are read, one of which packs
+    /// and one of which is stored over its attempt.
+    #[test]
+    fn streamed_members_of_a_volume_set_fit_one_staged_payload() {
+        use crate::{ArchiveReader, ArchiveVersion, Builder};
+        const SIZE: usize = 200_000;
+        let _above = crate::write_stream::StreamAbove::set(64 * 1024);
+        let root = crate::scratch::case("rewrite-streamed-volume-sources");
+        let noise = crate::test_data::xorshift(SIZE, 1);
+        let text = b"a phrase the volumes repeat\n".repeat(SIZE / 28);
+        let data = [noise.clone(), text.clone(), noise, text];
+        let mut original = Builder::new(ArchiveVersion::Rar50).store(true);
+        for (index, bytes) in data.iter().enumerate() {
+            let name = format!("f{index}").into_bytes();
+            original.add_bytes(name, bytes.clone(), None, None).unwrap();
+        }
+        let archive = ArchiveReader::read_owned(original.to_bytes().unwrap()).unwrap();
+        let staging = RewriteStaging {
+            directory: root.to_path_buf(),
+            max_staged_bytes: SIZE as u64,
+        };
+        for format in [
+            ArchiveVersion::Rar15,
+            ArchiveVersion::Rar20,
+            ArchiveVersion::Rar29,
+            ArchiveVersion::Rar50,
+        ] {
+            for solid in [false, true] {
+                let case = format!("{format:?} solid={solid}");
+                let parts = archive
+                    .with_rewrite_sources(
+                        &[0, 1, 2, 3],
+                        ArchiveReadOptions::default(),
+                        &staging,
+                        None,
+                        |sources| {
+                            let mut output = Builder::new(format)
+                                .compression_level(Some(1))
+                                .solid(solid)
+                                .volume_size(Some(150_000));
+                            for (index, source) in sources.into_iter().enumerate() {
+                                let name = format!("f{index}").into_bytes();
+                                output.add_source(name, source, None, None)?;
+                            }
+                            output.build_volumes(None)
+                        },
+                    )
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+                let volumes: Vec<_> = parts
+                    .into_iter()
+                    .map(|part| ArchiveReader::read_owned(part).unwrap())
+                    .collect();
+                let out = crate::scratch::case("rewrite-streamed-volume-output");
+                crate::extract_volumes_to_dir(&volumes, &*out, &Default::default()).unwrap();
+                for (index, bytes) in data.iter().enumerate() {
+                    let read = std::fs::read(out.join(format!("f{index}"))).unwrap();
+                    assert!(read == *bytes, "{case} f{index}");
+                }
+            }
+        }
+    }
 }
