@@ -128,6 +128,7 @@ class MappedEventKind(str, enum.Enum):
 class MemberFailureKind(str, enum.Enum):
     CHECKSUM = 'checksum'
     PART_CHECKSUM = 'part_checksum'
+    PASSWORD = 'password'
     OUTPUT = 'output'
     UNKNOWN = 'unknown'
 
@@ -4217,7 +4218,7 @@ fn type_name(value: &Bound<'_, PyAny>) -> String {
         .map_or_else(|_| "?".into(), |name| name.to_string())
 }
 
-fn py_password(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<u8>>> {
+pub(crate) fn py_password(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<u8>>> {
     match value {
         None => Ok(None),
         Some(value) => {

@@ -166,6 +166,9 @@ class MemberFailureKind(str, Enum):
     CHECKSUM = "checksum"
     PART_CHECKSUM = "part_checksum"
     """The part in the event's `volume` fails the CRC32 its header records."""
+    PASSWORD = "password"
+    """It is encrypted and the extraction has no password for it, or one its check value
+    refuses. Its data stays in the volume files, for a restart with the password."""
     OUTPUT = "output"
     """Its output could not be put in place; `message` says why."""
     UNKNOWN = "unknown"
@@ -185,7 +188,10 @@ class MappedStopKind(str, Enum):
     """A compressed member; `extract_rest()` extracts it and those after it."""
     SOLID = "solid"
     FILE_ENCRYPTION = "file_encryption"
+    """A member encrypted with a RAR 1.5 or 2.0 cipher, which can't be decrypted partway."""
     HEADER_ENCRYPTION = "header_encryption"
+    """The headers are encrypted and the extraction has no password for them, or the wrong
+    one. A restart with the password carries on."""
     NO_SIGNATURE = "no_signature"
     """The volume does not start with a RAR signature: an SFX volume, or not RAR."""
     RAR13 = "rar13"
@@ -750,8 +756,13 @@ class MappedExtraction:
     the volume file at its own offset, a sparse file. Outputs keep temporary names under
     `directory/.rars-mapped` until their checksum passes. Creating one again over the same
     directory and volume paths carries on after a restart. Every method may be called
-    from any thread; none relies on the GIL."""
-    def __new__(cls, directory: _StrPath) -> Self: ...
+    from any thread; none relies on the GIL.
+
+    `password` decrypts AES-encrypted members and headers. Without it, or with one a RAR 5
+    check value refuses, a header-encrypted set stops with `MappedStopKind.HEADER_ENCRYPTION`
+    and an encrypted member fails with `MemberFailureKind.PASSWORD`. RAR 2.9-4 records no
+    check value, so there a wrong password shows as checksum failures."""
+    def __new__(cls, directory: _StrPath, *, password: _Password | None = None) -> Self: ...
     def volume(
         self,
         path: _StrPath,

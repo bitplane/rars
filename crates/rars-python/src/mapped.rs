@@ -111,9 +111,18 @@ fn closed_error() -> PyErr {
 #[pymethods]
 impl MappedExtraction {
     #[new]
-    fn new(py: Python<'_>, directory: PathBuf) -> PyResult<Self> {
+    #[pyo3(signature = (directory, *, password = None))]
+    fn new(
+        py: Python<'_>,
+        directory: PathBuf,
+        password: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let password = crate::py_password(password)?;
         let extraction = py
-            .detach(|| core::MappedExtraction::new(&directory))
+            .detach(|| match &password {
+                Some(password) => core::MappedExtraction::with_password(&directory, password),
+                None => core::MappedExtraction::new(&directory),
+            })
             .map_err(map_error)?;
         Ok(Self {
             extraction: RwLock::new(Some(extraction)),
@@ -346,6 +355,7 @@ impl MappedExtraction {
                         out.volume = self.volume_object(py, volume);
                         "part_checksum"
                     }
+                    core::MemberFailure::Password => "password",
                     core::MemberFailure::Output(error) => {
                         out.message = Some(error.to_string());
                         "output"

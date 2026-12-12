@@ -403,3 +403,40 @@ def test_reads_racing_writes_return_only_what_was_written(tmp_path):
     assert seen and all(seen)
     for volume, data in zip(mapped, want):
         assert read_back_reverse(volume, len(data)) == data
+
+
+@pytest.mark.parametrize("version", ["rar50", "rar29"])
+@pytest.mark.parametrize("header_encryption", [False, True])
+def test_an_encrypted_set_extracts_with_its_password(tmp_path, version, header_encryption):
+    volumes, names = build(
+        tmp_path, version=version, password="secret", encrypt_headers=header_encryption
+    )
+    (tmp_path / "incoming").mkdir()
+    out = tmp_path / "out"
+    with rars.MappedExtraction(out, password="secret") as extraction:
+        mapped = [
+            extraction.volume(tmp_path / "incoming" / name, name_hint=name) for name in names
+        ]
+        for index, offset, data in pieces(volumes, 333, 9):
+            mapped[index].write(data, offset)
+        status = extraction.finish()
+        assert status.complete
+    with rars.RarFile(tmp_path / "made" / names[0], password="secret") as archive:
+        archive.extractall(tmp_path / "expected")
+    assert tree(out) == tree(tmp_path / "expected")
+
+
+def test_an_encrypted_member_without_the_password_fails_and_stays_in_the_volume_files(tmp_path):
+    volumes, names = build(tmp_path, password="secret")
+    extraction, mapped = open_set(tmp_path, names)
+    with extraction:
+        for index, offset, data in pieces(volumes, 500, 3):
+            mapped[index].write(data, offset)
+        failures = [
+            event.failure
+            for event in extraction.events()
+            if event.kind == rars.MappedEventKind.MEMBER_FAILED
+        ]
+        assert failures and set(failures) == {rars.MemberFailureKind.PASSWORD}
+        for index, volume in enumerate(volumes):
+            assert mapped[index].read(0, len(volume)) == volume
