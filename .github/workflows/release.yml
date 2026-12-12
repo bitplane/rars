@@ -440,7 +440,7 @@ jobs:
             -output target/universal2-apple-darwin/release/${{ env.BIN_NAME }}
           file target/universal2-apple-darwin/release/${{ env.BIN_NAME }}
 
-      # ---- Stage the binary into a release dir alongside LICENSE etc. ----
+      # ---- Stage the binary into a release dir alongside COPYING etc. ----
       - name: Stage release files (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -448,7 +448,7 @@ jobs:
           STAGE="${{ env.BIN_NAME }}-${{ needs.verify-tag.outputs.version }}-${{ matrix.label }}"
           mkdir -p "dist/$STAGE"
           cp "target/${{ matrix.target }}/release/${{ env.BIN_NAME }}" "dist/$STAGE/"
-          if [ -f LICENSE ]; then cp LICENSE "dist/$STAGE/"; fi
+          cp COPYING "dist/$STAGE/"
           if [ -f README.md ]; then cp README.md "dist/$STAGE/"; fi
           tar -C dist -czf "dist/$STAGE.tar.gz" "$STAGE"
           ls -la dist/
@@ -460,7 +460,7 @@ jobs:
           $stage = "$env:BIN_NAME-${{ needs.verify-tag.outputs.version }}-${{ matrix.label }}"
           New-Item -ItemType Directory -Path "dist\$stage" | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\$env:BIN_NAME.exe" "dist\$stage\"
-          if (Test-Path LICENSE)   { Copy-Item LICENSE   "dist\$stage\" }
+          Copy-Item COPYING "dist\$stage\"
           if (Test-Path README.md) { Copy-Item README.md "dist\$stage\" }
           Compress-Archive -Path "dist\$stage" -DestinationPath "dist\$stage.zip"
           Get-ChildItem dist
