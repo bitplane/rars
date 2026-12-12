@@ -1,6 +1,9 @@
+#[path = "support/process.rs"]
+mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
 
+use process::succeeded;
 use rars::{ArchiveVersion, Builder};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,13 +22,11 @@ fn write_archive(path: &Path, version: ArchiveVersion, entries: &[(&[u8], &[u8])
 }
 
 fn extract(archive: &Path, destination: &Path, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rars"))
-        .args(["x", "--overwrite=always"])
-        .args(extra)
-        .arg(archive)
-        .arg(destination)
-        .output()
-        .unwrap()
+    process::extract(
+        archive,
+        destination,
+        &[&["--overwrite=always"], extra].concat(),
+    )
 }
 
 #[cfg(unix)]
@@ -44,12 +45,7 @@ fn overwriting_an_output_hard_link_preserves_its_outside_target() {
         let outside = root.join("outside.txt");
         fs::write(&outside, b"original outside contents").unwrap();
         fs::hard_link(&outside, destination.join("file.txt")).unwrap();
-        let result = extract(&archive, &destination, &[]);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        succeeded(extract(&archive, &destination, &[]));
         assert_eq!(fs::read(&outside).unwrap(), b"original outside contents");
         assert_eq!(
             fs::read(destination.join("file.txt")).unwrap(),
@@ -149,12 +145,7 @@ fn later_integrity_failure_keeps_verified_redirection_over_empty_directory() {
     // only the later member fail. Its redirection precedes that member.
     let control = root.join("control");
     fs::create_dir_all(control.join("hardlink.txt")).unwrap();
-    let result = extract(&archive_path, &control, &[]);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    succeeded(extract(&archive_path, &control, &[]));
     assert_eq!(fs::read(control.join("hardlink.txt")).unwrap(), b"test\n");
     assert_eq!(fs::read(control.join("later.txt")).unwrap(), payload);
 
@@ -261,13 +252,7 @@ fn in_place_overwrites_the_existing_file_itself() {
     fs::write(destination.join("file.txt"), b"a longer old file").unwrap();
     let inode = fs::metadata(destination.join("file.txt")).unwrap().ino();
 
-    let result = extract(&archive, &destination, &["--in-place"]);
-
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    succeeded(extract(&archive, &destination, &["--in-place"]));
     assert_eq!(fs::read(destination.join("file.txt")).unwrap(), b"new");
     assert_eq!(
         fs::metadata(destination.join("file.txt")).unwrap().ino(),

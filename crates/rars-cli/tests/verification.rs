@@ -4,8 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "support/process.rs"]
+mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
+
+use process::succeeded;
 
 fn archive(path: &Path, data: Vec<u8>, policy: FilterPolicy) {
     let options = WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
@@ -31,14 +35,6 @@ fn test(paths: &[PathBuf], options: &[&str]) -> Output {
         .unwrap()
 }
 
-fn success(result: &Output) {
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-}
-
 #[test]
 fn default_test_avoids_a_second_output_buffer_and_preserves_decode_routing() {
     let root = scratch::case("verification-workspace");
@@ -53,13 +49,12 @@ fn default_test_avoids_a_second_output_buffer_and_preserves_decode_routing() {
             .collect(),
         FilterPolicy::None,
     );
-    let result = test(
+    let result = succeeded(test(
         std::slice::from_ref(&path),
         &["--max-reader-workspace-bytes", "7m"],
-    );
-    success(&result);
+    ));
     assert_eq!(result.stdout, b"OK payload\n");
-    let streamed = test(
+    let streamed = succeeded(test(
         std::slice::from_ref(&path),
         &[
             "--max-reader-workspace-bytes",
@@ -67,8 +62,7 @@ fn default_test_avoids_a_second_output_buffer_and_preserves_decode_routing() {
             "--max-rar50-buffered-member-bytes",
             "0",
         ],
-    );
-    success(&streamed);
+    ));
     assert_eq!(streamed.stdout, b"OK payload\n");
     let default_small = test(
         std::slice::from_ref(&path),
@@ -101,8 +95,7 @@ fn default_test_does_not_retain_stored_member_output() {
             .unwrap();
     }
     fs::write(&path, builder.to_bytes().unwrap()).unwrap();
-    let result = test(&[path], &["--max-reader-workspace-bytes", "256k"]);
-    success(&result);
+    let result = succeeded(test(&[path], &["--max-reader-workspace-bytes", "256k"]));
     assert_eq!(result.stdout, b"OK first\nOK other\n");
 }
 
@@ -120,17 +113,15 @@ fn filtered_test_preserves_limits_and_publishes_success_only_after_verification(
     let count = data.len().to_string();
     let policy = FilterPolicy::Explicit(FilterSpec::range(FilterKind::E8, 300 * 1024..data.len()));
     archive(&path, data, policy);
-    let result = test(
+    let result = succeeded(test(
         std::slice::from_ref(&path),
         &["--max-total-output-bytes", &count],
-    );
-    success(&result);
+    ));
     assert_eq!(result.stdout, b"OK payload\n");
-    let result = test(
+    let result = succeeded(test(
         std::slice::from_ref(&path),
         &["--max-rar50-buffered-member-bytes", "0"],
-    );
-    success(&result);
+    ));
     assert_eq!(result.stdout, b"OK payload\n");
     let limit = (count.parse::<usize>().unwrap() - 1).to_string();
     let result = test(&[path], &["--max-total-output-bytes", &limit]);
@@ -156,8 +147,7 @@ fn encrypted_and_solid_split_verification_prints_each_logical_member_once() {
             })
             .collect::<Vec<_>>();
         let options = password.map_or_else(Vec::new, |password| vec!["--password", password]);
-        let result = test(&paths, &options);
-        success(&result);
+        let result = succeeded(test(&paths, &options));
         let archives = paths
             .iter()
             .map(|path| {
