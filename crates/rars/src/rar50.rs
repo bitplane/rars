@@ -598,7 +598,7 @@ impl FileHeader {
         self.verify_integrity_with_keys(data, None)
     }
 
-    fn uses_hash_mac(&self) -> bool {
+    pub(crate) fn uses_hash_mac(&self) -> bool {
         self.encryption
             .as_ref()
             .is_some_and(|encryption| encryption.flags & 0x0002 != 0)
