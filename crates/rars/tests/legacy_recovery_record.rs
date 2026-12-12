@@ -6,20 +6,13 @@
 use rars::rar15_40::{self, NewSubKind};
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, RewriteStaging};
 
+use crate::data;
 use crate::fixtures;
 use crate::scratch;
 use fixtures::fixture;
 
 fn noise(len: usize, seed: u32) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(0x9e37_79b9) | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect()
+    data::xorshift(len, seed.wrapping_mul(0x9e37_79b9) | 1)
 }
 
 fn text(lines: usize) -> Vec<u8> {

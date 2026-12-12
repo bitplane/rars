@@ -2,8 +2,12 @@
 #![allow(deprecated)]
 #![cfg(unix)]
 
+#[path = "support/process.rs"]
+mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
+
+use process::{extract, succeeded};
 use rars::{Archive, ArchiveReader, ArchiveVersion, Builder};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -109,30 +113,12 @@ fn write_entries(path: &Path, entries: &[rars::rar50::ArchiveEntry]) {
     fs::write(path, out).unwrap();
 }
 
-fn rars_extract(archive: &Path, out: &Path, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rars"))
-        .arg("extract")
-        .args(extra)
-        .arg(archive)
-        .arg(out)
-        .output()
-        .unwrap()
-}
-
 fn unrars(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_unrars"))
         .current_dir(dir)
         .args(args)
         .output()
         .unwrap()
-}
-
-fn succeeded(output: &Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn mode(path: &Path) -> u32 {
@@ -159,12 +145,12 @@ fn ignore_attributes_leaves_files_and_directories_at_the_umask_defaults() {
     let (file, dir) = umask_defaults(&root);
     for staging in [&[][..], &["--in-place"]] {
         let kept = root.join(format!("kept{}", staging.len()));
-        succeeded(&rars_extract(&rar, &kept, staging));
+        succeeded(extract(&rar, &kept, staging));
         assert_eq!(modes(&kept), [0o700, 0o604, 0o750, 0o400, 0o750]);
 
         let ignored = root.join(format!("ignored{}", staging.len()));
         let args = [staging, &["--ignore-attributes"]].concat();
-        succeeded(&rars_extract(&rar, &ignored, &args));
+        succeeded(extract(&rar, &ignored, &args));
         assert_eq!(modes(&ignored), [dir, file, file, file, file], "{args:?}");
         assert_eq!(fs::read(ignored.join("ro")).unwrap(), b"payload");
         let modified = fs::metadata(ignored.join("x")).unwrap().modified().unwrap();
@@ -180,12 +166,12 @@ fn unrars_ai_leaves_files_and_directories_at_the_umask_defaults() {
     let root = scratch::case("unrars-ai-modes");
     archive(&root.join("modes.rar"));
     let (file, dir) = umask_defaults(&root);
-    succeeded(&unrars(&root, &["x", "-idq", "modes.rar", "kept/"]));
+    succeeded(unrars(&root, &["x", "-idq", "modes.rar", "kept/"]));
     assert_eq!(
         modes(&root.join("kept")),
         [0o700, 0o604, 0o750, 0o400, 0o750]
     );
-    succeeded(&unrars(
+    succeeded(unrars(
         &root,
         &["x", "-idq", "-ai", "modes.rar", "ignored/"],
     ));
@@ -202,11 +188,11 @@ fn skipping_symlinks_keeps_hard_links() {
             .ok()
             .map(|meta| meta.file_type().is_symlink())
     };
-    succeeded(&rars_extract(&rar, &root.join("all"), &[]));
+    succeeded(extract(&rar, &root.join("all"), &[]));
     assert_eq!(is_symlink(&root.join("all/sl")), Some(true));
 
-    succeeded(&rars_extract(&rar, &root.join("cli"), &["--symlinks=skip"]));
-    succeeded(&unrars(
+    succeeded(extract(&rar, &root.join("cli"), &["--symlinks=skip"]));
+    succeeded(unrars(
         &root,
         &["x", "-idq", "-ol-", "modes.rar", "unrars/"],
     ));
@@ -223,7 +209,7 @@ fn a_hard_link_to_a_symlink_left_out_fails() {
     let root = scratch::case("cli-skip-symlinks-hard-link");
     let rar = root.join("links.rar");
     write_rar5(&rar, "sl");
-    let cli = rars_extract(&rar, &root.join("cli"), &["--symlinks=skip"]);
+    let cli = extract(&rar, &root.join("cli"), &["--symlinks=skip"]);
     let unrars = unrars(&root, &["x", "-idq", "-ol-", "links.rar", "unrars/"]);
     for (output, out) in [(cli, "cli"), (unrars, "unrars")] {
         let out = root.join(out);
@@ -254,7 +240,7 @@ fn links_inside_are_made_and_give_way_to_a_member_stored_under_them() {
     fs::create_dir(&victim).unwrap();
     let rar = root.join("links.rar");
     write_links(&rar, &victim);
-    let cli = rars_extract(&rar, &root.join("cli/out"), &[]);
+    let cli = extract(&rar, &root.join("cli/out"), &[]);
     fs::create_dir(root.join("unrars")).unwrap();
     let unrars = unrars(&root.join("unrars"), &["x", "-idq", "../links.rar", "out/"]);
     for (output, out) in [(cli, "cli"), (unrars, "unrars")] {
@@ -284,14 +270,14 @@ fn every_link_is_made_as_stored_and_never_written_through() {
     fs::create_dir(&victim).unwrap();
     let rar = root.join("links.rar");
     write_links(&rar, &victim);
-    let cli = rars_extract(&rar, &root.join("cli/out"), &["--symlinks=all"]);
+    let cli = extract(&rar, &root.join("cli/out"), &["--symlinks=all"]);
     fs::create_dir(root.join("unrars")).unwrap();
     let unrars = unrars(
         &root.join("unrars"),
         &["x", "-idq", "-ola", "../links.rar", "out/"],
     );
     for (output, out) in [(cli, "cli"), (unrars, "unrars")] {
-        succeeded(&output);
+        succeeded(output);
         let out = root.join(out).join("out");
         assert_eq!(
             read_link(&out.join("lone")),
@@ -391,12 +377,9 @@ fn unix_modes_apply_without_type_bits_but_never_set_id_bits() {
     for archive in ["rar5", "rar29"] {
         let rar = root.join(format!("{archive}.rar"));
         let cli = root.join(format!("{archive}-cli"));
-        succeeded(&rars_extract(&rar, &cli, &[]));
+        succeeded(extract(&rar, &cli, &[]));
         let x = format!("{archive}-unrars/");
-        succeeded(&unrars(
-            &root,
-            &["x", "-idq", &format!("{archive}.rar"), &x],
-        ));
+        succeeded(unrars(&root, &["x", "-idq", &format!("{archive}.rar"), &x]));
         for out in [cli, root.join(x)] {
             for (name, stored, directory, expected) in CRAFTED_MODES {
                 let path = out.join(name);
@@ -443,13 +426,13 @@ fn directory_modes_lose_what_the_umask_clears_and_file_modes_do_not() {
         .current_dir(&root)
         .output()
         .unwrap();
-    succeeded(&cli);
+    succeeded(cli);
     let x = under_umask("027", env!("CARGO_BIN_EXE_unrars"))
         .args(["x", "-idq", "modes.rar", "unrars/"])
         .current_dir(&root)
         .output()
         .unwrap();
-    succeeded(&x);
+    succeeded(x);
     for out in ["cli", "unrars"] {
         for (name, expected) in [
             ("d777", 0o750),

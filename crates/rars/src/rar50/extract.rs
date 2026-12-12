@@ -1939,7 +1939,7 @@ mod tests {
         ]
         .map(|bytes| Archive::parse(bytes).unwrap());
         assert!(!volumes[2].files().next().unwrap().is_stored());
-        refuse_each_reader_session_allocation(|budget| {
+        assert_each_refusal("split member", 1, |budget| -> Result<()> {
             volumes::with_walk(
                 &volumes,
                 crate::ArchiveReadOptions::new(),
@@ -1973,7 +1973,7 @@ mod tests {
             keys: first.encryption_keys(Some(b"password")).unwrap(),
             iv: first.encryption_iv().unwrap(),
         };
-        refuse_each_reader_session_allocation(|budget| {
+        assert_each_refusal("encrypted split reader", 1, |budget| -> Result<()> {
             volumes::with_walk(
                 &volumes,
                 crate::ArchiveReadOptions::new(),
@@ -2011,7 +2011,7 @@ mod tests {
         .unwrap();
         let archive = Archive::parse(&bytes).unwrap();
         let file = archive.files().next().unwrap();
-        refuse_each_reader_session_allocation(|budget| {
+        assert_each_refusal("filtered member in scratch", 1, |budget| -> Result<()> {
             let result = (|| {
                 let mut session = DecoderSession::with_allowance(None, 1, budget);
                 session.scratch = Some(&policy);
@@ -2021,7 +2021,7 @@ mod tests {
                 Ok(())
             })();
             assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
-            result
+            result.map_err(|error: Error| error.root_cause().clone())
         });
         let budget = Allowance::limited(1);
         let mut session = DecoderSession::with_allowance(None, 1, &budget);
@@ -2034,29 +2034,10 @@ mod tests {
         assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
     }
 
-    fn refuse_each_reader_session_allocation(
-        mut run: impl FnMut(&crate::codec::workspace::Allowance) -> Result<()>,
-    ) {
-        use crate::codec::workspace::Allowance;
-        let baseline = Allowance::refusing(usize::MAX);
-        run(&baseline).unwrap();
-        assert_eq!(baseline.used(), 0);
-        assert!(baseline.attempts() > 0);
-        for index in 0..baseline.attempts() {
-            let budget = Allowance::refusing(index);
-            let error = run(&budget).unwrap_err();
-            assert_eq!(
-                error.kind(),
-                crate::ErrorKind::Cancelled,
-                "allocation {index}: {error}"
-            );
-            assert_eq!(budget.used(), 0, "allocation {index}");
-        }
-    }
-
     #[test]
     fn reader_session_workspace_refusals_release_rar5_packed_output_cipher_and_checkpoints() {
         let data = b"RAR5 charged member payload!\n".repeat(3);
+        let root_cause = |error: Error| error.root_cause().clone();
         for encrypted in crate::test_features::encryption_cases() {
             for filtered in [false, true] {
                 let input = if encrypted {
@@ -2083,17 +2064,25 @@ mod tests {
                 } else {
                     vec![u64::MAX, 1]
                 } {
-                    refuse_each_reader_session_allocation(|budget| {
-                        let mut session =
-                            DecoderSession::with_allowance(Some(b"password"), limit, budget);
-                        let mut out = Buffer::new(budget);
-                        session.write_file_to(&archive, file, &mut out)?;
-                        assert_eq!(&out[..], &data);
-                        let mut second = Buffer::new(budget);
-                        session.write_file_to(&archive, file, &mut second)?;
-                        assert_eq!(&second[..], &data);
-                        Ok(())
-                    });
+                    assert_each_refusal(
+                        format_args!("encrypted {encrypted}, filtered {filtered}, limit {limit}"),
+                        1,
+                        |budget| -> Result<()> {
+                            let mut session =
+                                DecoderSession::with_allowance(Some(b"password"), limit, budget);
+                            let mut out = Buffer::new(budget);
+                            session
+                                .write_file_to(&archive, file, &mut out)
+                                .map_err(root_cause)?;
+                            assert_eq!(&out[..], &data);
+                            let mut second = Buffer::new(budget);
+                            session
+                                .write_file_to(&archive, file, &mut second)
+                                .map_err(root_cause)?;
+                            assert_eq!(&second[..], &data);
+                            Ok(())
+                        },
+                    );
                 }
             }
         }
@@ -2105,6 +2094,8 @@ mod tests {
         HFL_SPLIT_BEFORE,
     };
     use super::*;
+    use crate::codec::workspace::assert_each_refusal;
+    use crate::sinks::Capture;
     use crate::{ArchiveVersion, FeatureSet};
     use std::cell::RefCell;
     #[cfg(feature = "encryption")]
@@ -2199,15 +2190,7 @@ mod tests {
 
     #[test]
     fn failed_member_breaks_the_solid_chain_until_an_independent_member() {
-        let mut word = 0x1234_5678u32;
-        let seed: Vec<_> = (0..32749)
-            .map(|_| {
-                word ^= word << 13;
-                word ^= word >> 17;
-                word ^= word << 5;
-                word as u8
-            })
-            .collect();
+        let seed = crate::test_data::xorshift(32749, 0x1234_5678);
         let first_data = seed.repeat(4);
         let next_data = first_data[127..4224].to_vec();
         let mut builder = crate::Builder::new(ArchiveVersion::Rar50)
@@ -2405,18 +2388,6 @@ mod tests {
 
     #[test]
     fn limited_parallel_extraction_accounts_for_directory_link_and_stored_file() {
-        struct Capture(Rc<RefCell<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.borrow_mut().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         let mut directory = plain_file(b"dir", b"", None);
         directory.file_flags |= super::super::FHFL_DIRECTORY;
         let mut link = plain_file(b"link", b"", None);
@@ -2448,18 +2419,6 @@ mod tests {
 
     #[test]
     fn direct_streaming_extracts_compressed_zero_run() {
-        struct Capture(Rc<RefCell<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.borrow_mut().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         let data = vec![0; 16 * 1024];
         let bytes = Rar50Writer::new(WriterOptions::new(
             ArchiveVersion::Rar50,
@@ -2706,19 +2665,6 @@ mod tests {
 
     #[test]
     fn stored_split_entries_stream_fragments_to_writer() {
-        struct SharedWriter(Rc<RefCell<Vec<u8>>>);
-
-        impl Write for SharedWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.borrow_mut().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         let first = b"stored ";
         let second = b"split payload";
         let full = [first.as_slice(), second.as_slice()].concat();
@@ -2733,7 +2679,7 @@ mod tests {
         extract_volumes_to(
             &volumes,
             crate::ArchiveReadOptions::default(),
-            move |_meta| Ok(Box::new(SharedWriter(sink.clone()))),
+            move |_meta| Ok(Box::new(Capture(sink.clone()))),
         )
         .unwrap();
 
@@ -2804,16 +2750,6 @@ mod tests {
         bytes[start..start + 4].copy_from_slice(&header_crc.to_le_bytes());
         let archive = Archive::parse(&bytes).unwrap();
         let captured = Rc::new(RefCell::new(Vec::new()));
-        struct Capture(Rc<RefCell<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.borrow_mut().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let error = archive
             .extract_to(crate::ArchiveReadOptions::new(), |_| {
                 Ok(Box::new(Capture(captured.clone())))
@@ -2891,16 +2827,6 @@ mod tests {
 
             // The member is valid and extracts in full when buffering is allowed.
             let captured = Rc::new(RefCell::new(Vec::new()));
-            struct Capture(Rc<RefCell<Vec<u8>>>);
-            impl Write for Capture {
-                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                    self.0.borrow_mut().extend_from_slice(bytes);
-                    Ok(bytes.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
             archive
                 .extract_to(
                     crate::ArchiveReadOptions::new()
@@ -3266,16 +3192,6 @@ mod tests {
         std::fs::write(&path, &data[..data.len() - 3]).unwrap();
 
         let captured = Rc::new(RefCell::new(Vec::new()));
-        struct Capture(Rc<RefCell<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.borrow_mut().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let error = archive
             .extract_to(crate::ArchiveReadOptions::default(), |_| {
                 Ok(Box::new(Capture(captured.clone())))
@@ -3721,16 +3637,6 @@ mod tests {
         let mut volume2 = archive;
         volume2.blocks = vec![Block::File(last)];
         let captured = Rc::new(RefCell::new(Vec::new()));
-        struct Capture(Rc<RefCell<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.borrow_mut().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let mut volumes = [volume1, volume2];
         let options = crate::ArchiveReadOptions::with_password(b"password");
         extract_volumes_to(&volumes, options, |_| {

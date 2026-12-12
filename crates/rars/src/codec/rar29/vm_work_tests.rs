@@ -11,19 +11,8 @@ use super::{
     RAR3_RGB_FILTER_BYTECODE,
 };
 use crate::read_control::ReadControl;
+use crate::test_data::xorshift;
 use crate::ArchiveReadOptions;
-
-fn noise(len: usize, seed: u32) -> Vec<u8> {
-    let mut state = seed;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect()
-}
 
 fn instructions(code: &[u8], input: &[u8], regs: [u32; 7]) -> usize {
     Program::parse(code)
@@ -79,7 +68,7 @@ type Case<'a> = (&'a str, &'a [u8], Vec<u8>, [u32; 7]);
 #[test]
 fn standard_programs_fit_the_budget_four_times_over() {
     const LEN: usize = 60_000;
-    let random = noise(LEN, 7);
+    let random = xorshift(LEN, 7);
     let e8 = vec![0xe8; LEN];
     let e8e9: Vec<u8> = (0..LEN).map(|i| [0xe8, 0xe9][i % 2]).collect();
     let mut itanium = vec![0u8; LEN];
@@ -157,7 +146,7 @@ fn custom_decoder(options: ArchiveReadOptions<'_>) -> Unpack29 {
 /// A member of `len` bytes with a countdown filter over each of its first
 /// `filters` bytes, each run `steps` steps long.
 fn countdown_member(len: usize, filters: usize, steps: u32) -> (Vec<u8>, Vec<u8>) {
-    let data = noise(len, 11);
+    let data = xorshift(len, 11);
     let ranges: Vec<_> = (0..filters).map(|i| (i..i + 1, steps)).collect();
     let packed = encode_member_with_custom_filters(&data, COUNTDOWN_VM_PROGRAM, &ranges).unwrap();
     (data, packed)
@@ -194,7 +183,7 @@ fn many_filters_over_single_bytes_are_refused_within_the_budget() {
 fn programs_within_the_budget_still_run() {
     // Ten instructions a byte over 64 KiB, then a hundred over one byte.
     let len = 64 * 1024;
-    let data = noise(len, 3);
+    let data = xorshift(len, 3);
     let packed = encode_member_with_custom_filters(
         &data,
         COUNTDOWN_VM_PROGRAM,
@@ -210,7 +199,7 @@ fn programs_within_the_budget_still_run() {
     let len = 128 * 1024;
     assert!(VM_WORK_PER_BYTE * len as u64 >= MAX_INSTRUCTIONS as u64);
     let packed =
-        encode_member_with_custom_filters(&noise(len, 5), COUNTDOWN_VM_PROGRAM, &[(0..len, 0)])
+        encode_member_with_custom_filters(&xorshift(len, 5), COUNTDOWN_VM_PROGRAM, &[(0..len, 0)])
             .unwrap();
     let mut decoder = custom_decoder(ArchiveReadOptions::new());
     assert_eq!(

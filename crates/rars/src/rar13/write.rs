@@ -2302,10 +2302,8 @@ mod tests {
                 let entry = FileEntry {
                     name: b"member.bin",
                     data: &data,
-                    file_time: 0,
-                    file_attr: 0x20,
                     password,
-                    file_comment: None,
+                    ..ENTRY
                 };
                 let member = Member::from_file(&entry);
                 let options = WriterOptions::default();
@@ -2529,15 +2527,7 @@ mod tests {
     }
 
     fn spooled_members() -> Vec<(&'static str, Vec<u8>)> {
-        let mut state = 0x2545_f491_u32;
-        let noise = (0..150_000)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect();
+        let noise = crate::test_data::xorshift(150_000, 0x2545_f491);
         vec![
             ("small.txt", b"small and below the threshold\n".to_vec()),
             ("log.txt", synthetic_log_payload(1500)),
@@ -2652,15 +2642,10 @@ mod tests {
     /// threshold, to an output that can seek and to one that cannot.
     #[test]
     fn independent_members_code_alike_on_any_thread_count() {
-        let mut state = 0x9e37_79b9_u32;
-        let noise: Vec<u8> = (0..crate::incompressible::MIN_MEMBER as usize + 4096)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect();
+        let noise = crate::test_data::xorshift(
+            crate::incompressible::MIN_MEMBER as usize + 4096,
+            0x9e37_79b9,
+        );
         let entries: Vec<_> = [
             ("a.log", synthetic_log_payload(800)),
             ("noise.bin", noise),
@@ -2873,10 +2858,7 @@ mod tests {
         let entry = super::FileEntry {
             name: b"file",
             data: b"payload",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
         let callback = CancelOnSecondPoll(AtomicUsize::new(0));
         let work = super::WorkTracker::new(
@@ -2925,10 +2907,8 @@ mod tests {
         let input = [FileEntry {
             name: b"encrypted.bin",
             data: &data,
-            file_time: 0,
-            file_attr: 0x20,
             password: Some(b"pw"),
-            file_comment: None,
+            ..ENTRY
         }];
         let bytes = write_compressed_archive(&input, WriterOptions::default()).unwrap();
         let archive = Archive::parse(&bytes).unwrap();
@@ -2950,10 +2930,7 @@ mod tests {
                 StoredEntry {
                     name: &name,
                     data: payload,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    password: None,
-                    file_comment: None,
+                    ..STORED_ENTRY
                 },
                 WriterOptions::default(),
                 volume_size,
@@ -2978,10 +2955,8 @@ mod tests {
             let input = [StoredEntry {
                 name: b"stored.bin",
                 data: b"stored payload",
-                file_time: 0,
-                file_attr: 0x20,
                 password,
-                file_comment: None,
+                ..STORED_ENTRY
             }];
             let bytes = write_stored_archive(&input, WriterOptions::default()).unwrap();
             let archive = Archive::parse(&bytes).unwrap();
@@ -3001,42 +2976,35 @@ mod tests {
 
     #[test]
     fn reader_workspace_rar13_refusals_release_dictionary_input_and_stream_buffers() {
-        use crate::codec::workspace::Allowance;
+        use crate::codec::workspace::{assert_each_refusal, Allowance};
         let data = b"abcabcabc".repeat(64);
         for encrypted in crate::test_features::encryption_cases() {
             let password = encrypted.then_some(b"pw".as_slice());
             let input = [FileEntry {
                 name: b"compressed.bin",
                 data: &data,
-                file_time: 0,
-                file_attr: 0x20,
                 password,
-                file_comment: None,
+                ..ENTRY
             }];
             let bytes = write_compressed_archive(&input, WriterOptions::default()).unwrap();
             let archive = Archive::parse(&bytes).unwrap();
             let entry = &archive.entries[0];
             assert!(!entry.is_stored());
-            let run = |quota: &Allowance| -> Result<()> {
-                let mut decoder = Decoder15::with_allowance(quota);
-                let mut out = Buffer::new(quota);
-                entry.write_compressed_to(&archive, password, &mut decoder, false, &mut out)?;
-                assert_eq!(&out[..], &data);
-                Ok(())
-            };
-            let baseline = Allowance::refusing(usize::MAX);
-            run(&baseline).unwrap();
-            assert_eq!(baseline.used(), 0);
-            for index in 0..baseline.attempts() {
-                let quota = Allowance::refusing(index);
-                let error = run(&quota).unwrap_err();
-                assert_eq!(
-                    entry.entry_error("extracting", error).kind(),
-                    crate::ErrorKind::Cancelled,
-                    "allocation {index}"
-                );
-                assert_eq!(quota.used(), 0);
-            }
+            assert_each_refusal(
+                format_args!("encrypted {encrypted}"),
+                1,
+                |quota| -> Result<()> {
+                    let mut decoder = Decoder15::with_allowance(quota);
+                    let mut out = Buffer::new(quota);
+                    entry
+                        .write_compressed_to(&archive, password, &mut decoder, false, &mut out)
+                        .map_err(|error| {
+                            entry.entry_error("extracting", error).root_cause().clone()
+                        })?;
+                    assert_eq!(&out[..], &data);
+                    Ok(())
+                },
+            );
             let quota = Allowance::limited(1);
             let error = archive
                 .extract_with_allowance(
@@ -3133,11 +3101,30 @@ mod tests {
     use super::*;
     use crate::atomic64::AtomicU64;
     use crate::codec::rar13::{find_long_lz, LongLz};
+    use crate::sinks::Capture;
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    struct CollectWriter(Rc<RefCell<Vec<u8>>>);
+    /// A plain file. Tests name it, fill it and change only what they are about.
+    const ENTRY: FileEntry<'static> = FileEntry {
+        name: b"",
+        data: b"",
+        file_time: 0,
+        file_attr: 0x20,
+        password: None,
+        file_comment: None,
+    };
+
+    /// [`ENTRY`] for the stored writers.
+    const STORED_ENTRY: StoredEntry<'static> = StoredEntry {
+        name: b"",
+        data: b"",
+        file_time: 0,
+        file_attr: 0x20,
+        password: None,
+        file_comment: None,
+    };
 
     #[test]
     fn compressed_writer_reports_balanced_progress_events() {
@@ -3145,18 +3132,12 @@ mod tests {
             FileEntry {
                 name: b"one.txt",
                 data: b"one one one one",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
             FileEntry {
                 name: b"two.txt",
                 data: b"two two two two",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
         ];
         let operation_starts = AtomicUsize::new(0);
@@ -3219,31 +3200,13 @@ mod tests {
         file_attr: u8,
         is_directory: bool,
     }
-
-    impl Write for CollectWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.borrow_mut().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     fn collect_extract(archive: &Archive, password: Option<&[u8]>) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        archive.extract_to(password, |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter(data)))
-        })?;
+        let entries = crate::sinks::collect(|open| archive.extract_to(password, open))?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 file_time: meta.file_time,
                 file_attr: meta.file_attr,
                 is_directory: meta.is_directory,
@@ -3255,18 +3218,12 @@ mod tests {
         volumes: &[Archive],
         password: Option<&[u8]>,
     ) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        extract_volumes_to(volumes, password, |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter(data)))
-        })?;
+        let entries = crate::sinks::collect(|open| extract_volumes_to(volumes, password, open))?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 file_time: meta.file_time,
                 file_attr: meta.file_attr,
                 is_directory: meta.is_directory,
@@ -3304,18 +3261,14 @@ mod tests {
             StoredEntry {
                 name: b"README.md",
                 data: b"hello rar 1.3",
-                file_time: 0,
                 file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..STORED_ENTRY
             },
             StoredEntry {
                 name: b"docs",
                 data: b"",
-                file_time: 0,
                 file_attr: 0x10,
-                password: None,
-                file_comment: None,
+                ..STORED_ENTRY
             },
         ];
 
@@ -3385,10 +3338,7 @@ mod tests {
         let input = [StoredEntry {
             name: b"hello.txt",
             data: b"hello",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
         let mut bytes = write_stored_archive(&input, WriterOptions::default()).unwrap();
         bytes.pop();
@@ -3401,10 +3351,7 @@ mod tests {
         let input = [StoredEntry {
             name: b"hello.txt",
             data: b"hello",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
         let bytes = write_stored_archive(&input, WriterOptions::default()).unwrap();
         let main = usize::from(crate::io_util::read_u16(&bytes, 4).unwrap());
@@ -3448,10 +3395,7 @@ mod tests {
         let entry = StoredEntry {
             name: b"split.bin",
             data: b"abcdefghijklmnopqrstuvwxyz",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         };
         let volumes = crate::volume_test_support::sized_for_payload(8, |volume_size| {
             write_stored_volumes(entry, WriterOptions::default(), volume_size)
@@ -3478,10 +3422,7 @@ mod tests {
         let entry = StoredEntry {
             name: b"split.bin",
             data: b"abcdefghijklmnopqrstuvwxyz",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         };
         let volumes = crate::volume_test_support::sized_for_payload(8, |volume_size| {
             write_stored_volumes(entry, WriterOptions::default(), volume_size)
@@ -3591,10 +3532,8 @@ mod tests {
         let input = [StoredEntry {
             name: b"secret.txt",
             data: b"secret bytes",
-            file_time: 0,
-            file_attr: 0x20,
             password: Some(b"pass"),
-            file_comment: None,
+            ..STORED_ENTRY
         }];
 
         let bytes = write_stored_archive(&input, WriterOptions::default()).unwrap();
@@ -3615,10 +3554,7 @@ mod tests {
         let input = [StoredEntry {
             name: b"README.md",
             data: b"hello rar 1.3",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
 
         let bytes = write_stored_archive_with_comment(
@@ -3645,10 +3581,8 @@ mod tests {
         let input = [StoredEntry {
             name: b"README.md",
             data: b"hello rar 1.3",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
             file_comment: Some(b"file comment\r\n"),
+            ..STORED_ENTRY
         }];
 
         let bytes = write_stored_archive(&input, WriterOptions::default()).unwrap();
@@ -3677,10 +3611,7 @@ mod tests {
         let input = [FileEntry {
             name: b"tiny.txt",
             data: b"literal bytes over sixteen",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
 
         let bytes = write_compressed_archive(&input, WriterOptions::default()).unwrap();
@@ -3706,10 +3637,7 @@ mod tests {
         let input = [FileEntry {
             name: b"long.txt",
             data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
 
         let bytes = write_compressed_archive(&input, WriterOptions::default()).unwrap();
@@ -3727,10 +3655,7 @@ mod tests {
         let input = [FileEntry {
             name: b"level-policy.bin",
             data: &data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
 
         let level_one =
@@ -3768,10 +3693,7 @@ mod tests {
         let input = [FileEntry {
             name: b"synthetic.log",
             data: &data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
 
         let bytes =
@@ -3789,10 +3711,7 @@ mod tests {
         let input = [FileEntry {
             name: b"repeat.txt",
             data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
 
         let bytes = write_compressed_archive(&input, WriterOptions::default()).unwrap();
@@ -3821,10 +3740,7 @@ mod tests {
         let input = [FileEntry {
             name: b"far.txt",
             data: &data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
 
         let literal_only = Unpack15Encoder::new()
@@ -3845,22 +3761,11 @@ mod tests {
 
     #[test]
     fn compressed_writer_stores_incompressible_member_when_smaller() {
-        let mut state = 0x8765_4321u32;
-        let data: Vec<_> = (0..8192)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect();
+        let data = crate::test_data::xorshift(8192, 0x8765_4321);
         let input = [FileEntry {
             name: b"randomish.bin",
             data: &data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
 
         let bytes = write_compressed_archive(&input, WriterOptions::default()).unwrap();
@@ -3877,10 +3782,7 @@ mod tests {
         let input = [FileEntry {
             name: b"tiny.bin",
             data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
 
         let bytes = write_compressed_archive(&input, WriterOptions::default()).unwrap();
@@ -3897,18 +3799,12 @@ mod tests {
             FileEntry {
                 name: b"first.txt",
                 data: b"first member primes the adaptive unpack15 state",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
             FileEntry {
                 name: b"second.txt",
                 data: b"second member is encoded without resetting that state",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
         ];
         let mut features = FeatureSet::store_only();
@@ -3940,10 +3836,8 @@ mod tests {
         let entry = |name, data, file_attr| FileEntry {
             name,
             data,
-            file_time: 0,
             file_attr,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
         let input = [
             entry(&b"empty.txt"[..], &b""[..], 0x20),
@@ -3980,10 +3874,8 @@ mod tests {
         let input = [FileEntry {
             name: b"secret.txt",
             data: b"secret compressed bytes over sixteen",
-            file_time: 0,
-            file_attr: 0x20,
             password: Some(b"pass"),
-            file_comment: None,
+            ..ENTRY
         }];
 
         let bytes = write_compressed_archive(&input, WriterOptions::default()).unwrap();
@@ -4004,10 +3896,8 @@ mod tests {
         let input = [FileEntry {
             name: b"commented.txt",
             data: b"compressed member with file comment",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
             file_comment: Some(b"compressed file comment"),
+            ..ENTRY
         }];
 
         let bytes = write_compressed_archive(&input, WriterOptions::default()).unwrap();
@@ -4026,10 +3916,7 @@ mod tests {
         let entry = StoredEntry {
             name: b"random.bin",
             data: b"abcdefghijklmnopqrstuvwxyz0123456789",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         };
 
         let bytes = crate::volume_test_support::sized_for_payload(10, |volume_size| {
@@ -4062,10 +3949,7 @@ mod tests {
         let entry = FileEntry {
             name: b"repeat.txt",
             data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
 
         let bytes = crate::volume_test_support::sized_for_payload(8, |volume_size| {
@@ -4113,10 +3997,7 @@ mod tests {
         let input = [FileEntry {
             name: b"empty.bin",
             data: b"",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
 
         let bytes = write_compressed_archive(&input, WriterOptions::default()).unwrap();
@@ -4222,10 +4103,7 @@ mod tests {
         let input = [StoredEntry {
             name: b"slice.bin",
             data: payload,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
 
         let bytes = write_stored_archive(&input, WriterOptions::default()).unwrap();
@@ -4243,10 +4121,7 @@ mod tests {
         let input = [StoredEntry {
             name: b"plain.bin",
             data: payload,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
 
         let mut bytes = write_stored_archive(&input, WriterOptions::default()).unwrap();
@@ -4276,10 +4151,7 @@ mod tests {
         let entry = StoredEntry {
             name: b"split.bin",
             data: b"abcdefghijklmnopqrstuvwxyz0123456789",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         };
 
         let mut volume_bytes = crate::volume_test_support::sized_for_payload(10, |volume_size| {
@@ -4326,10 +4198,7 @@ mod tests {
         let input = [StoredEntry {
             name: b"file.bin",
             data: payload,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
         let bytes = write_stored_archive(&input, WriterOptions::default()).unwrap();
 
@@ -4357,10 +4226,7 @@ mod tests {
                 StoredEntry {
                     name,
                     data,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    password: None,
-                    file_comment: None,
+                    ..STORED_ENTRY
                 },
                 WriterOptions::default(),
                 volume_size,
@@ -4471,10 +4337,8 @@ mod tests {
         let input = [StoredEntry {
             name: b"docs",
             data: b"",
-            file_time: 0,
             file_attr: 0x10,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
         let bytes = write_stored_archive(&input, WriterOptions::default()).unwrap();
         let archive = Archive::parse(&bytes).unwrap();
@@ -4509,10 +4373,7 @@ mod tests {
         let input = [FileEntry {
             name: b"payload.txt",
             data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
 
         let bytes =
@@ -4545,18 +4406,12 @@ mod tests {
             FileEntry {
                 name: b"a.txt",
                 data: data1,
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
             FileEntry {
                 name: b"b.txt",
                 data: data2,
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
         ];
 
@@ -4588,18 +4443,12 @@ mod tests {
             StoredEntry {
                 name: b"first.txt",
                 data: b"first payload",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..STORED_ENTRY
             },
             StoredEntry {
                 name: b"second.txt",
                 data: b"second payload",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..STORED_ENTRY
             },
         ];
         let bytes = write_stored_archive_with_comment(
@@ -4639,18 +4488,14 @@ mod tests {
             StoredEntry {
                 name: b"docs",
                 data: b"",
-                file_time: 0,
                 file_attr: 0x10,
-                password: None,
-                file_comment: None,
+                ..STORED_ENTRY
             },
             StoredEntry {
                 name: b"docs/readme.txt",
                 data: b"old archive data",
-                file_time: 0,
                 file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..STORED_ENTRY
             },
         ];
         let bytes = write_stored_archive(&entries, WriterOptions::default()).unwrap();
@@ -4660,7 +4505,7 @@ mod tests {
         let outcome = archive
             .extract_with_control(crate::ArchiveReadOptions::new(), |member| {
                 seen.push(member.meta.name.clone());
-                Ok(crate::ExtractionDecision::Extract(Box::new(CollectWriter(
+                Ok(crate::ExtractionDecision::Extract(Box::new(Capture(
                     Rc::clone(&output),
                 ))))
             })
@@ -4676,10 +4521,8 @@ mod tests {
         let entries = [StoredEntry {
             name: b"DIR",
             data: b"",
-            file_time: 0,
             file_attr: 0x10,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
         let bytes = write_stored_archive(&entries, WriterOptions::default()).unwrap();
         let mut archive = Archive::parse(&bytes).unwrap();
@@ -4739,16 +4582,14 @@ mod tests {
             data: b"",
             file_time: 0,
             file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         };
         let compressed = FileEntry {
             name: stored.name,
             data: stored.data,
             file_time: stored.file_time,
             file_attr: stored.file_attr,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
         for error in [
             write_stored_volumes(stored, WriterOptions::default(), 1024).unwrap_err(),
@@ -4815,10 +4656,7 @@ mod tests {
         let entries = [StoredEntry {
             name: b"member",
             data: b"payload",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
         let bytes = write_stored_archive(&entries, WriterOptions::default()).unwrap();
         let signature = crate::detect_archive_family(&bytes).unwrap();
@@ -4886,10 +4724,8 @@ mod tests {
         let input = [StoredEntry {
             name: b"secret.bin",
             data: b"file-backed secret payload",
-            file_time: 0,
-            file_attr: 0x20,
             password: Some(b"pw"),
-            file_comment: None,
+            ..STORED_ENTRY
         }];
         let bytes = write_stored_archive(&input, WriterOptions::default()).unwrap();
 
@@ -4907,10 +4743,8 @@ mod tests {
         let entry = StoredEntry {
             name: b"locked.bin",
             data: b"data",
-            file_time: 0,
-            file_attr: 0x20,
             password: Some(b"pw"),
-            file_comment: None,
+            ..STORED_ENTRY
         };
         let err = write_stored_volumes(entry, WriterOptions::default(), 16).unwrap_err();
         assert_eq!(
@@ -4932,10 +4766,8 @@ mod tests {
         let entry = FileEntry {
             name: b"with-comment.bin",
             data: b"data",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
             file_comment: Some(b"note"),
+            ..ENTRY
         };
         let err = write_compressed_volumes(entry, WriterOptions::default(), 16).unwrap_err();
         assert_eq!(
@@ -4953,10 +4785,7 @@ mod tests {
         let entry = FileEntry {
             name: b"x.bin",
             data: b"data",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
         let err = write_compressed_volumes(entry, options, 16).unwrap_err();
         assert_eq!(err, Error::UnsupportedVersion(ArchiveVersion::Rar20));
@@ -4992,10 +4821,7 @@ mod tests {
         let input = [StoredEntry {
             name: b"file.bin",
             data: b"data",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
         let bytes =
             write_stored_archive_with_comment(&input, WriterOptions::default(), Some(b"hi"))
@@ -5019,10 +4845,7 @@ mod tests {
         let input = [StoredEntry {
             name: b"file.bin",
             data: b"data",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
         let bytes =
             write_stored_archive_with_comment(&input, WriterOptions::default(), Some(b"hi"))
@@ -5077,10 +4900,8 @@ mod tests {
         let entry = StoredEntry {
             name: b"f",
             data: b"payload",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
             file_comment: Some(&comment[..max_comment_len]),
+            ..STORED_ENTRY
         };
         let valid = write_stored_archive(&[entry], WriterOptions::default()).unwrap();
         let archive = Archive::parse(&valid).unwrap();
@@ -5204,10 +5025,7 @@ mod tests {
         let entry = FileEntry {
             name: b"ZERO.TXT",
             data: b"zero-level compression leaves these bytes stored",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
         let bytes =
             write_compressed_archive(&[entry], WriterOptions::default().with_compression_level(0))
@@ -5223,10 +5041,7 @@ mod tests {
         let entry = FileEntry {
             name: b"LEVEL4.TXT",
             data: &data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
         let bytes =
             write_compressed_archive(&[entry], WriterOptions::default().with_compression_level(4))
@@ -5240,10 +5055,7 @@ mod tests {
         let entry = StoredEntry {
             name: b"WRONG.TXT",
             data: b"contents",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         };
         let options = WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only());
         assert_eq!(
@@ -5258,10 +5070,7 @@ mod tests {
         let entry = FileEntry {
             name: b"SOLID.TXT",
             data: &data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
         let mut features = FeatureSet::store_only();
         features.solid = true;
@@ -5341,10 +5150,7 @@ mod tests {
         let entry = FileEntry {
             name: b"FINAL.TXT",
             data: b"final progress cancellation final progress cancellation",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
         // Size the volumes first: probing with the reporter would cancel it.
         let volume_size = crate::volume_test_support::smallest_volume_size(|volume_size| {
@@ -5366,10 +5172,8 @@ mod tests {
         let entry = StoredEntry {
             name: b"DIR",
             data: b"",
-            file_time: 0,
             file_attr: 0x10,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         };
         let bytes = write_stored_archive(&[entry], WriterOptions::default()).unwrap();
         let base = Archive::parse(&bytes).unwrap();
@@ -5395,18 +5199,12 @@ mod tests {
             FileEntry {
                 name: b"FIRST.TXT",
                 data: b"first member establishes solid history first member",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
             FileEntry {
                 name: b"SECOND.TXT",
                 data: b"first member establishes solid history plus a tail",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
         ];
         let mut features = FeatureSet::store_only();
@@ -5457,10 +5255,7 @@ mod tests {
         let entry = FileEntry {
             name: b"VOL.TXT",
             data: &data,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
         let volume_count = AtomicUsize::new(0);
         let reporter = |event: WriteProgressEvent<'_>| {
@@ -5517,10 +5312,9 @@ mod tests {
             &[StoredEntry {
                 name: b"secret.bin",
                 data: &data,
-                file_time: 0,
                 file_attr: 0x20,
                 password: Some(b"password"),
-                file_comment: None,
+                ..STORED_ENTRY
             }],
             options,
         )
@@ -5551,18 +5345,6 @@ mod tests {
         );
     }
 
-    fn volume_noise(len: usize, seed: u32) -> Vec<u8> {
-        let mut state = seed.wrapping_mul(2_654_435_761) | 1;
-        (0..len)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect()
-    }
-
     fn volume_text(len: usize) -> Vec<u8> {
         let mut text = Vec::with_capacity(len + 64);
         let mut line = 0u32;
@@ -5579,7 +5361,7 @@ mod tests {
     #[test]
     fn streamed_volume_sets_are_the_sets_the_in_memory_writer_built() {
         let text = volume_text(96 * 1024);
-        let noise = volume_noise(40 * 1024, 11);
+        let noise = crate::test_data::noise(11, 40 * 1024);
         for data in [&text[..], &noise[..]] {
             for (solid, level) in [(false, None), (true, Some(2))] {
                 let mut features = FeatureSet::store_only();
@@ -5620,10 +5402,8 @@ mod tests {
                     let file = FileEntry {
                         name: b"SET.BIN",
                         data,
-                        file_time: 0,
                         file_attr: 0x20,
-                        password: None,
-                        file_comment: None,
+                        ..ENTRY
                     };
                     assert!(
                         write_compressed_volumes(file, options, volume_size).unwrap() == compressed,
@@ -5654,10 +5434,8 @@ mod tests {
                     let file = StoredEntry {
                         name: b"SET.BIN",
                         data,
-                        file_time: 0,
                         file_attr: 0x20,
-                        password: None,
-                        file_comment: None,
+                        ..STORED_ENTRY
                     };
                     assert!(
                         write_stored_volumes(file, options, volume_size).unwrap() == stored,
@@ -5709,7 +5487,7 @@ mod tests {
     fn a_set_too_long_to_name_is_refused_before_a_volume_is_written() {
         let entry = StreamingEntry::new(
             b"LONG.BIN".to_vec(),
-            EntrySource::from_bytes(volume_noise(64 * 1024, 5)),
+            EntrySource::from_bytes(crate::test_data::noise(5, 64 * 1024)),
         )
         .with_file_attr(0x20);
         // Noise is stored whichever way it is asked for, so both need over
@@ -6020,10 +5798,7 @@ mod tests {
         let rar13_entry = |name: &'static [u8]| FileEntry {
             name,
             data: &text,
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
         let rar29_entry = |name: &'static [u8]| crate::rar15_40::FileEntry {
             name,

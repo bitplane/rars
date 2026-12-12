@@ -347,15 +347,10 @@ mod tests {
                 .flat_map(|line| format!("line {line} of a member that packs\n").into_bytes())
                 .collect::<Vec<u8>>()
         };
-        let mut state = 0x9e37_79b9_u32;
-        let noise = (0..crate::incompressible::MIN_MEMBER as usize + 4096)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect();
+        let noise = crate::test_data::xorshift(
+            crate::incompressible::MIN_MEMBER as usize + 4096,
+            0x9e37_79b9,
+        );
         vec![
             ("a.txt", text(225), false),
             ("noise.bin", noise, false),

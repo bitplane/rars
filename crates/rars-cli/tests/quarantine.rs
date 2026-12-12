@@ -3,12 +3,16 @@
 //! system's own extractors do, and the command-line tools when asked.
 #![cfg(target_os = "macos")]
 
+#[path = "support/process.rs"]
+mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
+
+use process::run;
 use rars::{ArchiveReader, ArchiveVersion, Builder, ExtractDirOptions, MarkOfTheWeb};
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
 
 const QUARANTINE: &str = "0083;65a1b2c3;Safari;11111111-2222-3333-4444-555555555555";
 
@@ -63,14 +67,6 @@ fn downloaded(root: &Path, corrupt: bool) -> std::path::PathBuf {
     path
 }
 
-fn succeeded(output: Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[test]
 fn the_library_quarantines_files_and_directories_by_default() {
     let root = scratch::case("quarantine-library");
@@ -122,24 +118,16 @@ fn the_command_line_tools_quarantine_only_when_asked() {
     let root = scratch::case("quarantine-cli");
     downloaded(&root, false);
     let rars_x = |out: &str, extra: &[&str]| {
-        succeeded(
-            Command::new(env!("CARGO_BIN_EXE_rars"))
-                .current_dir(&root)
-                .arg("x")
-                .args(extra)
-                .args(["downloaded.rar", out])
-                .output()
-                .unwrap(),
-        )
+        run(Command::new(env!("CARGO_BIN_EXE_rars"))
+            .current_dir(&root)
+            .arg("x")
+            .args(extra)
+            .args(["downloaded.rar", out]));
     };
     let unrars = |args: &[&str]| {
-        succeeded(
-            Command::new(env!("CARGO_BIN_EXE_unrars"))
-                .current_dir(&root)
-                .args(args)
-                .output()
-                .unwrap(),
-        )
+        run(Command::new(env!("CARGO_BIN_EXE_unrars"))
+            .current_dir(&root)
+            .args(args));
     };
     rars_x("plain", &[]);
     rars_x("asked", &["--mark-of-the-web=zone"]);

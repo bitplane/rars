@@ -1,5 +1,5 @@
 use crate::codec::noise::NoiseScan;
-use crate::codec::workspace::Allowance;
+use crate::codec::workspace::{assert_each_refusal, Allowance};
 
 fn repeated_byte_runs_ladder(algorithm_version: u8) {
     let mut state = 1u32;
@@ -61,29 +61,16 @@ fn resumed_writer(bytes: Vec<u8>, bit_len: usize) -> BitWriter {
     writer
 }
 
+#[track_caller]
 fn assert_each_allocation_refusal<T>(
-    mut work: impl FnMut(&Allowance) -> crate::codec::Result<T>,
+    work: impl FnMut(&Allowance) -> crate::codec::Result<T>,
 ) -> usize {
     // One thread, so every run takes the same walk: whether a member's parse
     // is pipelined otherwise turns on windows other tests open, and the
     // pipelined walk allocates a parse scratch per block where the
     // sequential one reuses its collector's.
     let _one = crate::parallel::ThreadCap::set(Some(1));
-    let baseline = Allowance::refusing(usize::MAX);
-    drop(work(&baseline).unwrap());
-    let attempts = baseline.attempts();
-    assert!(attempts > 0);
-    assert_eq!(baseline.used(), 0);
-
-    for fail_at in 0..attempts {
-        let budget = Allowance::refusing(fail_at);
-        assert!(
-            matches!(work(&budget), Err(Error::Cancelled)),
-            "failure at allocation {fail_at}"
-        );
-        assert_eq!(budget.used(), 0, "failure at allocation {fail_at}");
-    }
-    attempts
+    assert_each_refusal("one thread", 1, work)
 }
 
 #[test]
@@ -758,36 +745,21 @@ fn token_block_budget_refusals_release_all_encoder_owners() {
         );
         assert!(refusals > 1);
 
-        let baseline_budget = Allowance::refusing(usize::MAX);
-        let baseline = encode_token_block_with_allowance(
-            &tokens,
-            0,
-            DISTANCE_TABLE_SIZE_50,
-            true,
-            &baseline_budget,
-        )
-        .unwrap();
-        assert_eq!(&*baseline, expected);
-        let attempts = baseline_budget.attempts();
-        drop(baseline);
-        assert_eq!(baseline_budget.used(), 0);
-        assert!(attempts > 1);
-
-        for fail_at in 0..attempts {
-            let budget = Allowance::refusing(fail_at);
-            assert_eq!(
-                encode_token_block_with_allowance(
+        assert_each_refusal(
+            format_args!("filtered={filtered}"),
+            2,
+            |budget| -> crate::codec::Result<()> {
+                let packed = encode_token_block_with_allowance(
                     &tokens,
                     0,
                     DISTANCE_TABLE_SIZE_50,
                     true,
-                    &budget,
-                ),
-                Err(Error::Cancelled),
-                "filtered={filtered}, failure at allocation {fail_at}"
-            );
-            assert_eq!(budget.used(), 0);
-        }
+                    budget,
+                )?;
+                assert_eq!(&*packed, expected);
+                Ok(())
+            },
+        );
     }
 }
 
@@ -927,21 +899,10 @@ fn member_history_and_large_output_refusals_release_storage() {
         });
         #[cfg(feature = "parallel")]
         crate::parallel::private_pool(4).install(|| {
-            let pipelined = |budget: &Allowance| {
+            assert_each_refusal("pipelined", 1, |budget| {
                 assert!(crate::parallel::may_nest());
                 streaming_blocks_with_allowance(&data, &history, &blocks, 0, options, None, budget)
-            };
-            let baseline = Allowance::refusing(usize::MAX);
-            drop(pipelined(&baseline).unwrap());
-            assert_eq!(baseline.used(), 0);
-            for fail_at in 0..baseline.attempts() {
-                let budget = Allowance::refusing(fail_at);
-                assert!(
-                    matches!(pipelined(&budget), Err(Error::Cancelled)),
-                    "failure at allocation {fail_at}"
-                );
-                assert_eq!(budget.used(), 0, "failure at allocation {fail_at}");
-            }
+            });
         });
     }
 
@@ -1159,18 +1120,12 @@ fn filter_writer_allocation_refusals_cover_filter_type_bits() {
             try_write_filter(&mut expected, filter).unwrap();
             let expected = expected.finish();
 
-            let baseline = Allowance::refusing(usize::MAX);
-            let mut writer = BitWriter::with_allowance(&baseline);
-            writer.try_write_bits(0, prefix_bits).unwrap();
-            try_write_filter(&mut writer, filter).unwrap();
-            assert_eq!(&*writer.try_finish().unwrap(), &*expected);
-            assert_eq!(baseline.used(), 0);
-
             assert_each_allocation_refusal(|budget| {
                 let mut writer = BitWriter::with_allowance(budget);
                 writer.try_write_bits(0, prefix_bits)?;
                 try_write_filter(&mut writer, filter)?;
-                writer.try_finish()
+                assert_eq!(&*writer.try_finish()?, &*expected);
+                Ok(())
             });
         }
     }
@@ -1198,18 +1153,12 @@ fn table_level_writer_refusals_release_bit_storage() {
             try_write_level_lengths(&mut expected, &lengths).unwrap();
             let expected = expected.finish();
 
-            let baseline = Allowance::refusing(usize::MAX);
-            let mut writer = BitWriter::with_allowance(&baseline);
-            writer.try_write_bits(0, prefix_bits).unwrap();
-            try_write_level_lengths(&mut writer, &lengths).unwrap();
-            assert_eq!(&*writer.try_finish().unwrap(), &*expected);
-            assert_eq!(baseline.used(), 0);
-
             assert_each_allocation_refusal(|budget| {
                 let mut writer = BitWriter::with_allowance(budget);
                 writer.try_write_bits(0, prefix_bits)?;
                 try_write_level_lengths(&mut writer, &lengths)?;
-                writer.try_finish()
+                assert_eq!(&*writer.try_finish()?, &*expected);
+                Ok(())
             });
         }
     }
@@ -4743,33 +4692,19 @@ fn optimal_match_collection_grows_beyond_one_run_per_position() {
         })
         .collect();
     let options = EncodeOptions::new(64).with_optimal_parse(true);
-    let baseline = Allowance::refusing(usize::MAX);
-    let mut collector = OptimalCollector::with_allowance(&data, 0, options, &baseline).unwrap();
-    let matches = collector.collect(&data, 0..data.len(), options).unwrap();
-    assert!(matches.runs.len() > data.len());
-    drop(matches);
-    drop(collector);
-    assert_eq!(baseline.used(), 0);
-
     assert_each_allocation_refusal(|budget| {
         let mut collector = OptimalCollector::with_allowance(&data, 0, options, budget)?;
-        collector.collect(&data, 0..data.len(), options)
+        let matches = collector.collect(&data, 0..data.len(), options)?;
+        assert!(matches.runs.len() > data.len());
+        Ok(())
     });
 
     let start = data.len() / 2;
-    let baseline = Allowance::refusing(usize::MAX);
-    let mut collector = OptimalCollector::with_allowance(&data, start, options, &baseline).unwrap();
-    let matches = collector
-        .collect(&data, start..data.len(), options)
-        .unwrap();
-    assert!(matches.runs.len() > data.len() - start);
-    drop(matches);
-    drop(collector);
-    assert_eq!(baseline.used(), 0);
-
     assert_each_allocation_refusal(|budget| {
         let mut collector = OptimalCollector::with_allowance(&data, start, options, budget)?;
-        collector.collect(&data, start..data.len(), options)
+        let matches = collector.collect(&data, start..data.len(), options)?;
+        assert!(matches.runs.len() > data.len() - start);
+        Ok(())
     });
 }
 
@@ -6535,23 +6470,12 @@ fn pipelined_optimal_parse_matches_the_sequential_walk() {
     assert!(decoded == data);
 }
 
-fn xorshift(len: usize, mut state: u32) -> Vec<u8> {
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect()
-}
-
 // Noise, call opcodes the x86 filters rewrite, and noise whose deltas are
 // noisier still, at sizes on both sides of a block.
 fn worst_inputs() -> Vec<Vec<u8>> {
     let mut inputs = Vec::new();
     for len in [0, 1, 2, 3, 17, 4096, LZ_BLOCK_SIZE + 1] {
-        let noise = xorshift(len, 0x9e37_79b9 ^ len as u32);
+        let noise = crate::test_data::xorshift(len, 0x9e37_79b9 ^ len as u32);
         let calls = noise
             .iter()
             .enumerate()

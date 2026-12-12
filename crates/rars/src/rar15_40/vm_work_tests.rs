@@ -5,6 +5,7 @@ use crate::codec::rar29::{encode_member_with_custom_filters, COUNTDOWN_VM_PROGRA
 use crate::codec::rarvm::{VM_WORK_ARCHIVE_FLOOR, VM_WORK_MEMBER_FLOOR, VM_WORK_PER_BYTE};
 use crate::crc32::crc32;
 use crate::detect::RAR15_SIGNATURE;
+use crate::sinks::Capture;
 use crate::{ArchiveMember, ArchiveReadOptions, Error, ExtractionErrorAction};
 use std::cell::RefCell;
 use std::io::Write;
@@ -50,19 +51,6 @@ fn archive() -> (Vec<u8>, Vec<u8>) {
     }
     (bytes, data)
 }
-
-struct Collect(Rc<RefCell<Vec<u8>>>);
-
-impl Write for Collect {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 type Outputs = Vec<(Vec<u8>, Rc<RefCell<Vec<u8>>>)>;
 
 /// Extracts every member, carrying on past failures, and returns what each
@@ -86,7 +74,7 @@ fn extract(archive: &Archive, parallel: bool, salvage: bool) -> (Outputs, Vec<(V
         outputs
             .borrow_mut()
             .push((meta.name.clone(), Rc::clone(&data)));
-        Ok(Box::new(Collect(data)))
+        Ok(Box::new(Capture(data)))
     };
     if parallel {
         archive.extract_to_parallel_buffered(options, open).unwrap();

@@ -1,5 +1,5 @@
 use super::*;
-use crate::codec::workspace::Allowance;
+use crate::codec::workspace::{assert_each_refusal, Allowance};
 
 const CHUNK: usize = 64 * 1024;
 
@@ -237,7 +237,7 @@ fn reused_chunks_preserve_minimum_workspace_and_release_before_resizing() {
 fn reused_chunks_release_on_each_allocation_refusal_and_sink_failure() {
     let data: Vec<_> = (0..2 * CHUNK + 7).map(|i| (i * 73) as u8).collect();
     let packed = Unpack15Encoder::new().encode_literals_only(&data).unwrap();
-    let run = |budget: &Allowance| -> Result<()> {
+    assert_each_refusal("streamed member", 1, |budget| -> Result<()> {
         let mut decoder = Reader15State::with_allowance(budget)?;
         decoder.decode_member_from_reader(
             &mut packed.as_slice(),
@@ -245,18 +245,7 @@ fn reused_chunks_release_on_each_allocation_refusal_and_sink_failure() {
             false,
             &mut std::io::sink(),
         )
-    };
-    let baseline = Allowance::refusing(usize::MAX);
-    run(&baseline).unwrap();
-    assert_eq!(baseline.used(), 0);
-    for failure in 0..baseline.attempts() {
-        let budget = Allowance::refusing(failure);
-        assert!(
-            matches!(run(&budget), Err(Error::Cancelled)),
-            "allocation {failure}"
-        );
-        assert_eq!(budget.used(), 0);
-    }
+    });
     for cancel in [false, true] {
         let budget = Allowance::limited(1024 * 1024);
         let mut decoder = Reader15State::with_allowance(&budget).unwrap();

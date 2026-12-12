@@ -1,3 +1,5 @@
+#[cfg(feature = "write")]
+use crate::data;
 use crate::fixtures;
 #[cfg(feature = "write")]
 use crate::scratch;
@@ -258,13 +260,7 @@ fn read_options(password: Option<&[u8]>) -> ArchiveReadOptions<'_> {
 
 #[cfg(feature = "write")]
 fn deterministic_noise(len: usize) -> Vec<u8> {
-    let mut state = 0x1234_5678u32;
-    (0..len)
-        .map(|_| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 24) as u8
-        })
-        .collect()
+    data::lcg(len, 0x1234_5678)
 }
 
 /// Fills the cipher-block padding after the unpacked data with non-zero
@@ -2296,13 +2292,7 @@ fn repairs_sfx_prefixed_rar50_data_with_a_missing_recovery_row() {
 #[test]
 #[cfg(all(feature = "write", feature = "recovery"))]
 fn repairs_rar50_inline_recovery_with_one_and_several_damaged_shards() {
-    let mut state = 0x2545_f491_u32;
-    let payload: Vec<u8> = (0..1024 * 1024 + 1)
-        .map(|_| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 24) as u8
-        })
-        .collect();
+    let payload = data::lcg(1024 * 1024 + 1, 0x2545_f491);
     let bytes = write_stored_archive_with_recovery(
         &[entry(b"several.bin", &payload)],
         rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only()),

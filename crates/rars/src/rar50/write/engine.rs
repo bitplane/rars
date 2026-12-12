@@ -6328,15 +6328,54 @@ mod emission_ledger_tests {
         drop(Vec::<u8>::with_capacity(512));
     }
 
+    /// Runs `run` once with no preparation refused, then again with each of the
+    /// `last` growths it asked for refused. Every refusal must come back as the
+    /// root cause with nothing left charged, and there must be at least
+    /// `min_attempts` growths.
+    #[track_caller]
+    fn assert_preparation_refusals(
+        label: impl std::fmt::Display,
+        min_attempts: usize,
+        last: usize,
+        run: impl Fn(&WriterResources) -> Result<()>,
+    ) {
+        let (resources, attempts) =
+            WriterResources::default().refuse_preparation_growth_at(usize::MAX);
+        if let Err(error) = run(&resources) {
+            panic!("{label}: failed with nothing refused: {error:?}");
+        }
+        let count = attempts.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            (min_attempts..200).contains(&count),
+            "{label}: {count} preparation admissions"
+        );
+        assert_eq!(resources.preparation_in_use(), 0, "{label}");
+
+        for index in count.saturating_sub(last)..count {
+            let (resources, _) = WriterResources::default().refuse_preparation_growth_at(index);
+            let Err(error) = run(&resources) else {
+                panic!("{label}: admission {index} refused, yet the run succeeded");
+            };
+            assert_eq!(
+                error.root_cause(),
+                &Error::WriterFailure("injected preparation admission failure"),
+                "{label}: admission {index}"
+            );
+            assert_eq!(
+                resources.preparation_in_use(),
+                0,
+                "{label}: admission {index}"
+            );
+        }
+    }
+
     #[test]
     fn archive_releases_preparation_for_each_injected_admission_failure() {
-        use std::sync::atomic::Ordering;
-
         let entries = [ArchiveEntry::new(
             b"payload".to_vec(),
             crate::EntrySource::from_bytes(b"contents".to_vec()),
         )];
-        let run = |resources: &WriterResources| -> Result<Vec<u8>> {
+        assert_preparation_refusals("archive", 11, usize::MAX, |resources| {
             let mut settings = plan(false);
             settings.compress.method = 0;
             settings.recovery_percent = None;
@@ -6348,74 +6387,36 @@ mod emission_ledger_tests {
                 resources,
                 CallerOutput::stream(&mut output),
             )?;
-            Ok(output)
-        };
-        let (resources, attempts) =
-            WriterResources::default().refuse_preparation_growth_at(usize::MAX);
-        assert!(!run(&resources).unwrap().is_empty());
-        let count = attempts.load(Ordering::Relaxed);
-        assert!(count > 10);
-        assert!(count < 200, "unexpectedly many preparation admissions");
-        assert_eq!(resources.preparation_in_use(), 0);
-
-        for index in 0..count {
-            let (resources, _) = WriterResources::default().refuse_preparation_growth_at(index);
-            let error = run(&resources).unwrap_err();
-            assert_eq!(
-                error.root_cause(),
-                &Error::WriterFailure("injected preparation admission failure"),
-                "admission {index}"
-            );
-            assert_eq!(resources.preparation_in_use(), 0, "admission {index}");
-        }
+            assert!(!output.is_empty());
+            Ok(())
+        });
     }
 
     #[test]
     fn volumes_release_preparation_for_each_injected_admission_failure() {
-        use std::sync::atomic::Ordering;
-
         let entries = [ArchiveEntry::new(
             b"payload".to_vec(),
             crate::EntrySource::from_bytes(b"contents".to_vec()),
         )];
-        let run = |resources: &WriterResources| -> Result<usize> {
+        assert_preparation_refusals("volumes", 11, usize::MAX, |resources| {
             let mut settings = plan(false);
             settings.compress.method = 0;
             settings.recovery_percent = None;
             let mut volumes = super::super::CollectedVolumes::new();
             write_volumes(&entries, settings, 4096, &mut volumes, resources)?;
-            Ok(volumes.take().len())
-        };
-        let (resources, attempts) =
-            WriterResources::default().refuse_preparation_growth_at(usize::MAX);
-        assert_eq!(run(&resources).unwrap(), 1);
-        let count = attempts.load(Ordering::Relaxed);
-        assert!(count > 10);
-        assert!(count < 200, "unexpectedly many preparation admissions");
-        assert_eq!(resources.preparation_in_use(), 0);
-
-        for index in 0..count {
-            let (resources, _) = WriterResources::default().refuse_preparation_growth_at(index);
-            let error = run(&resources).unwrap_err();
-            assert_eq!(
-                error.root_cause(),
-                &Error::WriterFailure("injected preparation admission failure"),
-                "admission {index}"
-            );
-            assert_eq!(resources.preparation_in_use(), 0, "admission {index}");
-        }
+            assert_eq!(volumes.take().len(), 1);
+            Ok(())
+        });
     }
 
     #[test]
     #[cfg(feature = "recovery")]
     fn recovery_releases_preparation_for_each_injected_admission_failure() {
-        use std::sync::atomic::Ordering;
-
         let entries = [ArchiveEntry::new(
             b"payload".to_vec(),
             crate::EntrySource::from_bytes(b"contents".to_vec()),
         )];
-        let run = |resources: &WriterResources| -> Result<Vec<u8>> {
+        assert_preparation_refusals("recovery", 11, usize::MAX, |resources| {
             let mut settings = plan(false);
             settings.compress.method = 0;
             let mut output = Vec::new();
@@ -6425,79 +6426,38 @@ mod emission_ledger_tests {
                 resources,
                 CallerOutput::stream(&mut output),
             )?;
-            Ok(output)
-        };
-        let (resources, attempts) =
-            WriterResources::default().refuse_preparation_growth_at(usize::MAX);
-        assert!(!run(&resources).unwrap().is_empty());
-        let count = attempts.load(Ordering::Relaxed);
-        assert!(count > 10);
-        assert!(count < 200, "unexpectedly many preparation admissions");
-        assert_eq!(resources.preparation_in_use(), 0);
-
-        for index in 0..count {
-            let (resources, _) = WriterResources::default().refuse_preparation_growth_at(index);
-            let error = run(&resources).unwrap_err();
-            assert_eq!(
-                error.root_cause(),
-                &Error::WriterFailure("injected preparation admission failure"),
-                "admission {index}"
-            );
-            assert_eq!(resources.preparation_in_use(), 0, "admission {index}");
-        }
+            assert!(!output.is_empty());
+            Ok(())
+        });
     }
 
     #[test]
     #[cfg(feature = "recovery")]
     fn volume_recovery_releases_preparation_for_each_injected_admission_failure() {
-        use std::sync::atomic::Ordering;
-
         let entries = [ArchiveEntry::new(
             b"payload".to_vec(),
             crate::EntrySource::from_bytes(b"contents".to_vec()),
         )];
-        let run = |resources: &WriterResources| -> Result<usize> {
+        assert_preparation_refusals("volume recovery", 11, usize::MAX, |resources| {
             let mut settings = plan(false);
             settings.compress.method = 0;
             let mut volumes = super::super::CollectedVolumes::new();
             write_volumes(&entries, settings, 4096, &mut volumes, resources)?;
-            Ok(volumes.take().len())
-        };
-        let (resources, attempts) =
-            WriterResources::default().refuse_preparation_growth_at(usize::MAX);
-        assert!(run(&resources).unwrap() > 0);
-        let count = attempts.load(Ordering::Relaxed);
-        assert!(count > 10);
-        assert!(
-            count < 200,
-            "unexpectedly many preparation admissions: {count}"
-        );
-        assert_eq!(resources.preparation_in_use(), 0);
-
-        for index in 0..count {
-            let (resources, _) = WriterResources::default().refuse_preparation_growth_at(index);
-            let error = run(&resources).unwrap_err();
-            assert_eq!(
-                error.root_cause(),
-                &Error::WriterFailure("injected preparation admission failure"),
-                "admission {index}"
-            );
-            assert_eq!(resources.preparation_in_use(), 0, "admission {index}");
-        }
+            assert!(!volumes.take().is_empty());
+            Ok(())
+        });
     }
 
     #[test]
     #[cfg(feature = "encryption")]
     fn encrypted_outputs_release_late_preparation_refusals() {
-        use std::sync::atomic::Ordering;
-
         let entries = [ArchiveEntry::new(
             b"payload".to_vec(),
             crate::EntrySource::from_bytes(b"contents".to_vec()),
         )
         .with_password(b"secret")];
         for volumes in [false, true] {
-            let run = |resources: &WriterResources| -> Result<()> {
+            assert_preparation_refusals(format_args!("volumes {volumes}"), 4, 3, |resources| {
                 let mut settings = plan(true);
                 settings.compress.method = 0;
                 settings.recovery_percent = None;
@@ -6518,25 +6478,7 @@ mod emission_ledger_tests {
                         CallerOutput::stream(&mut Vec::new()),
                     )
                 }
-            };
-            let (resources, attempts) =
-                WriterResources::default().refuse_preparation_growth_at(usize::MAX);
-            run(&resources).unwrap();
-            let count = attempts.load(Ordering::Relaxed);
-            assert!(count > 3);
-            assert!(count < 200);
-            assert_eq!(resources.preparation_in_use(), 0);
-
-            for index in count - 3..count {
-                let (resources, _) = WriterResources::default().refuse_preparation_growth_at(index);
-                let error = run(&resources).unwrap_err();
-                assert_eq!(
-                    error.root_cause(),
-                    &Error::WriterFailure("injected preparation admission failure"),
-                    "volume mode {volumes}, admission {index}"
-                );
-                assert_eq!(resources.preparation_in_use(), 0, "admission {index}");
-            }
+            });
         }
     }
 
@@ -6544,14 +6486,12 @@ mod emission_ledger_tests {
     #[cfg(feature = "encryption")]
     #[cfg(feature = "recovery")]
     fn encrypted_recovery_releases_late_preparation_refusals() {
-        use std::sync::atomic::Ordering;
-
         let entries = [ArchiveEntry::new(
             b"payload".to_vec(),
             crate::EntrySource::from_bytes(b"contents".to_vec()),
         )
         .with_password(b"secret")];
-        let run = |resources: &WriterResources| -> Result<()> {
+        assert_preparation_refusals("encrypted recovery", 6, 5, |resources| {
             let mut settings = plan(true);
             settings.compress.method = 0;
             settings.archive_comment = None;
@@ -6561,24 +6501,7 @@ mod emission_ledger_tests {
                 resources,
                 CallerOutput::stream(&mut Vec::new()),
             )
-        };
-        let (resources, attempts) =
-            WriterResources::default().refuse_preparation_growth_at(usize::MAX);
-        run(&resources).unwrap();
-        let count = attempts.load(Ordering::Relaxed);
-        assert!(count > 5);
-        assert_eq!(resources.preparation_in_use(), 0);
-
-        for index in count - 5..count {
-            let (resources, _) = WriterResources::default().refuse_preparation_growth_at(index);
-            let error = run(&resources).unwrap_err();
-            assert_eq!(
-                error.root_cause(),
-                &Error::WriterFailure("injected preparation admission failure"),
-                "admission {index}"
-            );
-            assert_eq!(resources.preparation_in_use(), 0, "admission {index}");
-        }
+        });
     }
 
     #[test]

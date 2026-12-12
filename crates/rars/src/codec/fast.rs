@@ -106,12 +106,7 @@ mod tests {
 
     #[test]
     fn opcode_scan_visits_every_opcode_in_sparse_and_dense_data() {
-        let mut state = 0x9e37_79b9u32;
-        let mut sparse = vec![0u8; 1 << 16];
-        for byte in &mut sparse {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *byte = (state >> 24) as u8;
-        }
+        let sparse = crate::test_data::lcg(1 << 16, 0x9e37_79b9);
         // Calls and jumps every few bytes, as in compiled code.
         let dense: Vec<u8> = (0..1 << 16)
             .map(|index| match index % 7 {

@@ -1,3 +1,5 @@
+use crate::codec::workspace::assert_each_refusal;
+
 #[test]
 fn public_decoder_clone_keeps_independent_lz_and_ppmd_solid_state() {
     let first = b"RAR29 model and window history ".repeat(32);
@@ -34,40 +36,25 @@ fn unpack29_decode_with_vm(input: &[u8], output_size: usize) -> Result<Vec<u8>> 
     decoder.decode_non_solid_member(input, output_size)
 }
 
-fn refuse_each_rar29_allocation(
-    mut run: impl FnMut(&crate::codec::workspace::Allowance) -> Result<()>,
-) {
-    use crate::codec::workspace::Allowance;
-    let baseline = Allowance::refusing(usize::MAX);
-    run(&baseline).unwrap();
-    let attempts = baseline.attempts();
-    assert!(attempts > 0);
-    assert_eq!(baseline.used(), 0);
-    for index in 0..attempts {
-        let budget = Allowance::refusing(index);
-        assert!(
-            matches!(run(&budget), Err(Error::Cancelled)),
-            "allocation {index}"
-        );
-        assert_eq!(budget.used(), 0, "allocation {index}");
-    }
-}
-
 #[test]
 fn reader_rar29_refusals_release_input_huffman_history_results_and_checkpoints() {
-    refuse_each_rar29_allocation(|budget| {
-        let mut state = super::Reader29State::with_allowance(budget);
-        let decoded = state.decode_member_owned(COMPRESSED_TEXT, 2400)?;
-        assert_eq!(&decoded[..], expected_text());
-        let checkpoint = state.try_clone()?;
-        assert_eq!(checkpoint.output, state.output);
-        assert_eq!(checkpoint.main.state.len(), state.main.state.len());
-        let mut follower = COMPRESSED_TEXT;
-        let mut out = super::Buffer::new(budget);
-        state.decode_non_solid_member_from_reader(&mut follower, 2400, &mut out)?;
-        assert_eq!(&out[..], expected_text());
-        Ok(())
-    });
+    assert_each_refusal(
+        "member, checkpoint and follower",
+        1,
+        |budget| -> Result<()> {
+            let mut state = super::Reader29State::with_allowance(budget);
+            let decoded = state.decode_member_owned(COMPRESSED_TEXT, 2400)?;
+            assert_eq!(&decoded[..], expected_text());
+            let checkpoint = state.try_clone()?;
+            assert_eq!(checkpoint.output, state.output);
+            assert_eq!(checkpoint.main.state.len(), state.main.state.len());
+            let mut follower = COMPRESSED_TEXT;
+            let mut out = super::Buffer::new(budget);
+            state.decode_non_solid_member_from_reader(&mut follower, 2400, &mut out)?;
+            assert_eq!(&out[..], expected_text());
+            Ok(())
+        },
+    );
 }
 
 #[test]
@@ -104,17 +91,21 @@ fn reader_rar29_refusals_release_vm_code_records_globals_execution_and_filters()
         None,
     )
     .unwrap();
-    refuse_each_rar29_allocation(|budget| {
-        let mut state = super::Reader29State::with_allowance(budget);
-        state
-            .read_control
-            .set_rar3_vm_programs(crate::read_control::Rar3VmPrograms::Run);
-        let decoded = state.decode_member_owned(&packed, 2)?;
-        assert_eq!(&decoded[..], b"AB");
-        let checkpoint = state.try_clone()?;
-        assert_eq!(checkpoint.programs[0].globals, state.programs[0].globals);
-        Ok(())
-    });
+    assert_each_refusal(
+        "program, globals and checkpoint",
+        1,
+        |budget| -> Result<()> {
+            let mut state = super::Reader29State::with_allowance(budget);
+            state
+                .read_control
+                .set_rar3_vm_programs(crate::read_control::Rar3VmPrograms::Run);
+            let decoded = state.decode_member_owned(&packed, 2)?;
+            assert_eq!(&decoded[..], b"AB");
+            let checkpoint = state.try_clone()?;
+            assert_eq!(checkpoint.programs[0].globals, state.programs[0].globals);
+            Ok(())
+        },
+    );
 }
 
 #[test]
@@ -124,7 +115,7 @@ fn reader_rar29_refusals_release_standard_filter_scratch_and_output() {
         (StandardFilter::Rgb, [9, 0, 0, 0, 0, 0, 0]),
         (StandardFilter::Audio, [2, 0, 0, 0, 0, 0, 0]),
     ] {
-        refuse_each_rar29_allocation(|budget| {
+        assert_each_refusal(format_args!("{filter:?}"), 1, |budget| -> Result<()> {
             let mut state = super::Reader29State::with_allowance(budget);
             state.output = super::Buffer::copied(&[0; 96], budget)?;
             state.programs.try_push(VmProgram {
@@ -1722,15 +1713,7 @@ fn matched_member_streams_across_flush_and_history_boundaries() {
 
 #[test]
 fn solid_follower_can_match_the_oldest_retained_history() {
-    let mut state = 0x6d2b_79f5u32;
-    let marker: Vec<u8> = (0..MAX_ENCODER_MATCH_LENGTH)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let marker = crate::test_data::xorshift(MAX_ENCODER_MATCH_LENGTH, 0x6d2b_79f5);
     for prefix in [17, MAX_HISTORY / 4] {
         let mut first = vec![b'X'; prefix];
         first.extend_from_slice(&marker);
@@ -5101,13 +5084,7 @@ fn long_key_parses_code_the_same_at_every_thread_count_and_cut() {
     let mut input = mixed_member(700 * 1024);
     input.extend(phrase_member(300 * 1024));
     // Noise, for the blocks that look random.
-    let mut state = 0x1234_5678_u32;
-    input.extend((0..100 * 1024).map(|_| {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        state as u8
-    }));
+    input.extend(crate::test_data::xorshift(100 * 1024, 0x1234_5678));
     let pool = crate::parallel::private_pool(8);
     for options in [
         EncodeOptions::new(8).with_skip_literal_runs(Some(16)),

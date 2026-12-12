@@ -534,15 +534,7 @@ mod tests {
     }
 
     fn rev3_test_bytes(len: usize, seed: u32) -> Vec<u8> {
-        let mut state = seed.wrapping_mul(0x9e37_79b9) | 1;
-        (0..len)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect()
+        crate::test_data::xorshift(len, seed.wrapping_mul(0x9e37_79b9) | 1)
     }
 
     fn encode_rev3<T: AsRef<[u8]>>(

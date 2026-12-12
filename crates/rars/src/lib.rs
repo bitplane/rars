@@ -28,6 +28,14 @@
 mod scratch;
 
 #[cfg(test)]
+#[path = "../tests/support/sinks.rs"]
+mod sinks;
+
+#[cfg(test)]
+#[path = "../tests/support/data.rs"]
+mod test_data;
+
+#[cfg(test)]
 mod test_features;
 
 #[cfg(all(test, feature = "write"))]
@@ -2640,9 +2648,39 @@ pub fn rar50_meta(meta: &rar50::ExtractedEntryMeta) -> ExtractedEntryMeta {
 #[cfg(all(test, feature = "write"))]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
     use std::path::{Path, PathBuf};
-    use std::rc::Rc;
+
+    /// A plain file. Tests name it, fill it and change only what they are about.
+    const RAR15_40_ENTRY: rar15_40::FileEntry<'static> = rar15_40::FileEntry {
+        name: b"",
+        data: b"",
+        file_time: 0,
+        file_attr: 0x20,
+        host_os: 3,
+        password: None,
+        file_comment: None,
+    };
+
+    /// [`RAR15_40_ENTRY`] for the stored writers.
+    const RAR15_40_STORED_ENTRY: rar15_40::StoredEntry<'static> = rar15_40::StoredEntry {
+        name: b"",
+        data: b"",
+        file_time: 0,
+        file_attr: 0x20,
+        host_os: 3,
+        password: None,
+        file_comment: None,
+    };
+
+    /// A plain file for the RAR 1.3 stored writers.
+    const RAR13_STORED_ENTRY: rar13::StoredEntry<'static> = rar13::StoredEntry {
+        name: b"",
+        data: b"",
+        file_time: 0,
+        file_attr: 0x20,
+        password: None,
+        file_comment: None,
+    };
 
     #[test]
     fn facade_buffer_flush_preserves_written_bytes() {
@@ -2797,10 +2835,6 @@ mod tests {
         }
     }
 
-    struct CollectWriter {
-        data: Rc<RefCell<Vec<u8>>>,
-    }
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     // Historical numeric snapshots; timestamp presence has dedicated regression tests.
     struct CollectedEntry {
@@ -2811,14 +2845,19 @@ mod tests {
         is_directory: bool,
     }
 
+    /// Names the row a panic came from, whichever assertion raised it.
+    struct RowGuard(&'static str);
+
+    impl Drop for RowGuard {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!("failed row: {}", self.0);
+            }
+        }
+    }
+
     fn deterministic_noise(len: usize) -> Vec<u8> {
-        let mut state = 0x1234_5678u32;
-        (0..len)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8
-            })
-            .collect()
+        crate::test_data::lcg(len, 0x1234_5678)
     }
 
     fn rar15_40_fixture(name: &str) -> PathBuf {
@@ -2875,30 +2914,13 @@ mod tests {
         assert_eq!(meta.name_lossy(), "\u{fffd}.txt");
     }
 
-    impl Write for CollectWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.data.borrow_mut().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     fn collect_extract(archive: &Archive, password: Option<&[u8]>) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        archive.extract_to(password, |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter { data }))
-        })?;
+        let entries = sinks::collect(|open| archive.extract_to(password, open))?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 modified: meta.modified,
                 file_attr: meta.file_attr,
                 is_directory: meta.is_directory,
@@ -2907,18 +2929,13 @@ mod tests {
     }
 
     fn collect_rar15_40(archive: &rar15_40::Archive) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        archive.extract_to(ArchiveReadOptions::default(), |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter { data }))
-        })?;
+        let entries =
+            sinks::collect(|open| archive.extract_to(ArchiveReadOptions::default(), open))?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 modified: timestamp::stored_to_unix(
                     ArchiveFamily::Rar15To40,
                     Some(meta.file_time),
@@ -2934,18 +2951,14 @@ mod tests {
         archives: &[rar15_40::Archive],
         password: Option<&[u8]>,
     ) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        rar15_40::extract_volumes_to(archives, read_options(password), |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter { data }))
+        let entries = sinks::collect(|open| {
+            rar15_40::extract_volumes_to(archives, read_options(password), open)
         })?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 modified: timestamp::stored_to_unix(
                     ArchiveFamily::Rar15To40,
                     Some(meta.file_time),
@@ -2961,18 +2974,14 @@ mod tests {
         archives: &[rar50::Archive],
         password: Option<&[u8]>,
     ) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        rar50::extract_volumes_to(archives, read_options(password), |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter { data }))
+        let entries = sinks::collect(|open| {
+            rar50::extract_volumes_to(archives, read_options(password), open)
         })?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 modified: timestamp::stored_to_unix(
                     ArchiveFamily::Rar50Plus,
                     meta.file_time,
@@ -2989,15 +2998,8 @@ mod tests {
         file: &rar50::FileHeader,
     ) -> Result<CollectedEntry> {
         let meta = file.metadata();
-        let data = Rc::new(RefCell::new(Vec::new()));
-        file.write_to(
-            archive,
-            None,
-            &mut CollectWriter {
-                data: Rc::clone(&data),
-            },
-        )?;
-        let data = data.borrow().clone();
+        let mut data = Vec::new();
+        file.write_to(archive, None, &mut data)?;
         Ok(CollectedEntry {
             name: meta.name,
             data,
@@ -3080,19 +3082,6 @@ mod tests {
         )
     }
 
-    fn write_rar29_filter_range(
-        options: rar15_40::WriterOptions,
-        entries: &[rar15_40::FileEntry<'_>],
-        kind: rar15_40::FilterKind,
-        range: std::ops::Range<usize>,
-    ) -> Result<Vec<u8>> {
-        rar15_40::write_rar29_compressed_archive_with_filter_policy(
-            entries,
-            options,
-            rar15_40::FilterPolicy::Explicit(rar15_40::FilterSpec::range(kind, range)),
-        )
-    }
-
     #[cfg(feature = "recovery")]
     fn assert_rar50_volume_recovery_records(archives: &[rar50::Archive], percent: u64) {
         assert!(archives.iter().all(|archive| archive.main.is_volume()));
@@ -3121,11 +3110,7 @@ mod tests {
             &[rar15_40::StoredEntry {
                 name: b"hello.txt",
                 data: b"hello via facade\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_STORED_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar15),
         )
@@ -3144,10 +3129,8 @@ mod tests {
             &[rar13::StoredEntry {
                 name: b"old.txt",
                 data: b"owned rar13\n",
-                file_time: 0,
                 file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..RAR13_STORED_ENTRY
             }],
             rar13_options(ArchiveVersion::Rar14),
         )
@@ -3163,11 +3146,9 @@ mod tests {
             &[rar15_40::StoredEntry {
                 name: b"mid.txt",
                 data: b"owned rar15\n",
-                file_time: 0,
                 file_attr: 0x20,
                 host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_STORED_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar15),
         )
@@ -3216,10 +3197,7 @@ mod tests {
                 &[rar13::StoredEntry {
                     name: b"old.txt",
                     data: b"rar13\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    password: None,
-                    file_comment: None,
+                    ..RAR13_STORED_ENTRY
                 }],
                 rar13_options(ArchiveVersion::Rar14),
             )
@@ -3231,11 +3209,7 @@ mod tests {
                 &[rar15_40::StoredEntry {
                     name: b"mid.txt",
                     data: b"rar15\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_STORED_ENTRY
                 }],
                 rar15_options(ArchiveVersion::Rar15),
             )
@@ -3304,8 +3278,8 @@ mod tests {
                 data: b"old rar member",
                 file_time: 0x1234_5678,
                 file_attr: 0x20,
-                password: None,
                 file_comment: Some(b"note"),
+                ..RAR13_STORED_ENTRY
             }],
             rar13_options(ArchiveVersion::Rar14),
         )
@@ -3354,8 +3328,8 @@ mod tests {
                 file_time: 0x0102_0304,
                 file_attr: 0x20,
                 host_os: 2,
-                password: None,
                 file_comment: Some(b"rar29 note"),
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar29, features),
         )
@@ -3453,11 +3427,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"text.txt",
                 data: b"facade compressed facade compressed facade compressed\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar15),
         )
@@ -3480,11 +3450,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29-default-auto.txt",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar29),
         )
@@ -3501,50 +3467,161 @@ mod tests {
         assert_eq!(extracted[0].data, payload);
     }
 
-    #[test]
-    fn direct_writer_creates_rar29_e8_filtered_compressed_archive() {
-        let payload = b"\xe8\0\0\0\0facade rar29 e8 filter payload\n".repeat(12);
-        let bytes = write_rar29_filter(
-            rar15_options(ArchiveVersion::Rar29),
-            &[rar15_40::FileEntry {
-                name: b"rar29-e8.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_40::FilterKind::E8,
-        )
-        .unwrap();
+    /// A member coded with RAR 2.9 filters. The filter covers `filtered`, and the
+    /// bytes either side of it are left alone.
+    struct Rar29FilterCase {
+        /// The member's name.
+        name: &'static str,
+        before: &'static [u8],
+        filtered: Vec<u8>,
+        after: &'static [u8],
+        /// `None` lets the writer choose.
+        kind: Option<rar15_40::FilterKind>,
+    }
 
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
+    impl Rar29FilterCase {
+        const ROW: Self = Self {
+            name: "",
+            before: b"",
+            filtered: Vec::new(),
+            after: b"",
+            kind: None,
+        };
+
+        fn check(&self) {
+            let _row = RowGuard(self.name);
+            let payload = [self.before, &self.filtered, self.after].concat();
+            let range = self.before.len()..self.before.len() + self.filtered.len();
+            let policy = match self.kind {
+                None => rar15_40::FilterPolicy::Auto,
+                Some(kind) if range == (0..payload.len()) => {
+                    rar15_40::FilterPolicy::Explicit(rar15_40::FilterSpec::whole(kind))
+                }
+                Some(kind) => {
+                    rar15_40::FilterPolicy::Explicit(rar15_40::FilterSpec::range(kind, range))
+                }
+            };
+            let bytes = rar15_40::write_rar29_compressed_archive_with_filter_policy(
+                &[rar15_40::FileEntry {
+                    name: self.name.as_bytes(),
+                    data: &payload,
+                    ..RAR15_40_ENTRY
+                }],
+                rar15_options(ArchiveVersion::Rar29),
+                policy,
+            )
+            .unwrap();
+
+            let archive = ArchiveReader::read(&bytes).unwrap();
+            let extracted = collect_extract(&archive, None).unwrap();
+            assert_eq!(extracted[0].data, payload);
+        }
     }
 
     #[test]
-    fn direct_writer_creates_rar29_auto_filtered_compressed_archive() {
-        let payload = b"\xe8\0\0\0\0facade rar29 auto filter payload\n".repeat(12);
-        let bytes = rar15_40::write_rar29_compressed_archive_with_filter_policy(
-            &[rar15_40::FileEntry {
-                name: b"rar29-auto.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_options(ArchiveVersion::Rar29),
-            rar15_40::FilterPolicy::Auto,
-        )
-        .unwrap();
+    fn direct_writer_creates_rar29_filtered_archives() {
+        use rar15_40::FilterKind;
+        const ROW: Rar29FilterCase = Rar29FilterCase::ROW;
 
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
+        let delta = || (0..384).map(|index| (index * 19 + 5) as u8).collect();
+        let rgb = || (0..96).map(|index| (index * 37 + 17) as u8).collect();
+        let audio = || {
+            (0..160)
+                .map(|index| (index * 11 + index / 7) as u8)
+                .collect()
+        };
+        let itanium = |text: &[u8]| {
+            let mut bundles = [0u8; 48];
+            bundles[16] = 22;
+            bundles[21] = 20;
+            [&bundles, text].concat()
+        };
+        for case in [
+            Rar29FilterCase {
+                name: "rar29-auto.bin",
+                filtered: b"\xe8\0\0\0\0facade rar29 auto filter payload\n".repeat(12),
+                ..ROW
+            },
+            Rar29FilterCase {
+                name: "rar29-e8.bin",
+                filtered: b"\xe8\0\0\0\0facade rar29 e8 filter payload\n".repeat(12),
+                kind: Some(FilterKind::E8),
+                ..ROW
+            },
+            Rar29FilterCase {
+                name: "rar29-segmented-e8.bin",
+                before: b"facade unfiltered prefix before x86 segment ",
+                filtered: b"\xe8\0\0\0\0facade segmented e8 filter payload\n".to_vec(),
+                after: b"facade unfiltered suffix after x86 segment\n",
+                kind: Some(FilterKind::E8),
+            },
+            Rar29FilterCase {
+                name: "rar29-e8e9.bin",
+                filtered: b"\xe9\0\0\0\0facade rar29 e8e9 filter payload\n".repeat(12),
+                kind: Some(FilterKind::E8E9),
+                ..ROW
+            },
+            Rar29FilterCase {
+                name: "rar29-delta.bin",
+                filtered: delta(),
+                kind: Some(FilterKind::Delta { channels: 3 }),
+                ..ROW
+            },
+            Rar29FilterCase {
+                name: "rar29-segmented-delta.bin",
+                before: b"facade unfiltered prefix before delta segment ",
+                filtered: delta(),
+                after: b"facade unfiltered suffix after delta segment\n",
+                kind: Some(FilterKind::Delta { channels: 3 }),
+            },
+            Rar29FilterCase {
+                name: "rar29-itanium.bin",
+                filtered: itanium(b"facade rar29 itanium filter payload\n"),
+                kind: Some(FilterKind::Itanium),
+                ..ROW
+            },
+            Rar29FilterCase {
+                name: "rar29-segmented-itanium.bin",
+                before: b"facade unfiltered prefix before itanium segment ",
+                filtered: itanium(b"facade segmented itanium filter payload\n"),
+                after: b"facade unfiltered suffix after itanium segment\n",
+                kind: Some(FilterKind::Itanium),
+            },
+            Rar29FilterCase {
+                name: "rar29-rgb.bin",
+                filtered: rgb(),
+                kind: Some(FilterKind::Rgb {
+                    width: 12,
+                    pos_r: 0,
+                }),
+                ..ROW
+            },
+            Rar29FilterCase {
+                name: "rar29-segmented-rgb.bin",
+                before: b"facade unfiltered prefix before rgb segment ",
+                filtered: rgb(),
+                after: b"facade unfiltered suffix after rgb segment\n",
+                kind: Some(FilterKind::Rgb {
+                    width: 12,
+                    pos_r: 0,
+                }),
+            },
+            Rar29FilterCase {
+                name: "rar29-audio.bin",
+                filtered: audio(),
+                kind: Some(FilterKind::Audio { channels: 2 }),
+                ..ROW
+            },
+            Rar29FilterCase {
+                name: "rar29-segmented-audio.bin",
+                before: b"facade unfiltered prefix before audio segment ",
+                filtered: audio(),
+                after: b"facade unfiltered suffix after audio segment\n",
+                kind: Some(FilterKind::Audio { channels: 2 }),
+            },
+        ] {
+            case.check();
+        }
     }
 
     #[test]
@@ -3554,11 +3631,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29-ppmd.txt",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar29).with_method(rar15_40::Rar29Method::Ppmd),
             rar15_40::FilterPolicy::None,
@@ -3575,34 +3648,6 @@ mod tests {
     }
 
     #[test]
-    fn direct_writer_creates_rar29_segmented_e8_filtered_compressed_archive() {
-        let mut payload = b"facade unfiltered prefix before x86 segment ".to_vec();
-        let filter_start = payload.len();
-        payload.extend_from_slice(b"\xe8\0\0\0\0facade segmented e8 filter payload\n");
-        let filter_end = payload.len();
-        payload.extend_from_slice(b"facade unfiltered suffix after x86 segment\n");
-        let bytes = write_rar29_filter_range(
-            rar15_options(ArchiveVersion::Rar29),
-            &[rar15_40::FileEntry {
-                name: b"rar29-segmented-e8.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_40::FilterKind::E8,
-            filter_start..filter_end,
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
     fn direct_writer_creates_rar29_solid_e8_filtered_compressed_archive() {
         let first = b"\xe8\0\0\0\0facade rar29 solid e8 first payload\n".repeat(12);
         let second = b"\xe8\0\0\0\0facade rar29 solid e8 second payload\n".repeat(12);
@@ -3614,20 +3659,12 @@ mod tests {
                 rar15_40::FileEntry {
                     name: b"rar29-solid-e8-first.bin",
                     data: &first,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
                 rar15_40::FileEntry {
                     name: b"rar29-solid-e8-second.bin",
                     data: &second,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
             ],
             rar15_40::FilterKind::E8,
@@ -3655,11 +3692,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29-encrypted-e8.bin",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
                 password: Some(b"password"),
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_40::FilterKind::E8,
         )
@@ -3689,11 +3723,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar30-header-encrypted-e8.bin",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
                 password: Some(b"password"),
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_40::FilterKind::E8,
         )
@@ -3715,254 +3746,13 @@ mod tests {
     }
 
     #[test]
-    fn direct_writer_creates_rar29_e8e9_filtered_compressed_archive() {
-        let payload = b"\xe9\0\0\0\0facade rar29 e8e9 filter payload\n".repeat(12);
-        let bytes = write_rar29_filter(
-            rar15_options(ArchiveVersion::Rar29),
-            &[rar15_40::FileEntry {
-                name: b"rar29-e8e9.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_40::FilterKind::E8E9,
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar29_delta_filtered_compressed_archive() {
-        let payload: Vec<u8> = (0..384).map(|index| (index * 19 + 5) as u8).collect();
-        let bytes = write_rar29_filter(
-            rar15_options(ArchiveVersion::Rar29),
-            &[rar15_40::FileEntry {
-                name: b"rar29-delta.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_40::FilterKind::Delta { channels: 3 },
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar29_segmented_delta_filtered_compressed_archive() {
-        let mut payload = b"facade unfiltered prefix before delta segment ".to_vec();
-        let filter_start = payload.len();
-        payload.extend((0..384).map(|index| (index * 19 + 5) as u8));
-        let filter_end = payload.len();
-        payload.extend_from_slice(b"facade unfiltered suffix after delta segment\n");
-        let bytes = write_rar29_filter_range(
-            rar15_options(ArchiveVersion::Rar29),
-            &[rar15_40::FileEntry {
-                name: b"rar29-segmented-delta.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_40::FilterKind::Delta { channels: 3 },
-            filter_start..filter_end,
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar29_itanium_filtered_compressed_archive() {
-        let mut payload = vec![0u8; 48];
-        payload[16] = 22;
-        payload[21] = 20;
-        payload.extend_from_slice(b"facade rar29 itanium filter payload\n");
-        let bytes = write_rar29_filter(
-            rar15_options(ArchiveVersion::Rar29),
-            &[rar15_40::FileEntry {
-                name: b"rar29-itanium.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_40::FilterKind::Itanium,
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar29_segmented_itanium_filtered_compressed_archive() {
-        let mut payload = b"facade unfiltered prefix before itanium segment ".to_vec();
-        let filter_start = payload.len();
-        payload.extend_from_slice(&[0; 48]);
-        payload[filter_start + 16] = 22;
-        payload[filter_start + 21] = 20;
-        payload.extend_from_slice(b"facade segmented itanium filter payload\n");
-        let filter_end = payload.len();
-        payload.extend_from_slice(b"facade unfiltered suffix after itanium segment\n");
-        let bytes = write_rar29_filter_range(
-            rar15_options(ArchiveVersion::Rar29),
-            &[rar15_40::FileEntry {
-                name: b"rar29-segmented-itanium.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_40::FilterKind::Itanium,
-            filter_start..filter_end,
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar29_rgb_filtered_compressed_archive() {
-        let width = 12;
-        let payload: Vec<u8> = (0..96).map(|index| (index * 37 + 17) as u8).collect();
-        let bytes = write_rar29_filter(
-            rar15_options(ArchiveVersion::Rar29),
-            &[rar15_40::FileEntry {
-                name: b"rar29-rgb.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_40::FilterKind::Rgb { width, pos_r: 0 },
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar29_segmented_rgb_filtered_compressed_archive() {
-        let width = 12;
-        let mut payload = b"facade unfiltered prefix before rgb segment ".to_vec();
-        let filter_start = payload.len();
-        payload.extend((0..96).map(|index| (index * 37 + 17) as u8));
-        let filter_end = payload.len();
-        payload.extend_from_slice(b"facade unfiltered suffix after rgb segment\n");
-        let bytes = write_rar29_filter_range(
-            rar15_options(ArchiveVersion::Rar29),
-            &[rar15_40::FileEntry {
-                name: b"rar29-segmented-rgb.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_40::FilterKind::Rgb { width, pos_r: 0 },
-            filter_start..filter_end,
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar29_audio_filtered_compressed_archive() {
-        let payload: Vec<u8> = (0..160)
-            .map(|index| (index * 11 + index / 7) as u8)
-            .collect();
-        let bytes = write_rar29_filter(
-            rar15_options(ArchiveVersion::Rar29),
-            &[rar15_40::FileEntry {
-                name: b"rar29-audio.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_40::FilterKind::Audio { channels: 2 },
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar29_segmented_audio_filtered_compressed_archive() {
-        let mut payload = b"facade unfiltered prefix before audio segment ".to_vec();
-        let filter_start = payload.len();
-        payload.extend((0..160).map(|index| (index * 11 + index / 7) as u8));
-        let filter_end = payload.len();
-        payload.extend_from_slice(b"facade unfiltered suffix after audio segment\n");
-        let bytes = write_rar29_filter_range(
-            rar15_options(ArchiveVersion::Rar29),
-            &[rar15_40::FileEntry {
-                name: b"rar29-segmented-audio.bin",
-                data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            }],
-            rar15_40::FilterKind::Audio { channels: 2 },
-            filter_start..filter_end,
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
     fn direct_writer_creates_rar20_compressed_archive() {
         let payload = b"facade rar20 literal compressed payload\n".repeat(32);
         let bytes = rar15_40::write_compressed_archive(
             &[rar15_40::FileEntry {
                 name: b"rar20.txt",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar20),
         )
@@ -3984,11 +3774,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29.txt",
                 data: &payload,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar29),
         )
@@ -4012,20 +3798,12 @@ mod tests {
                 rar15_40::FileEntry {
                     name: b"one.txt",
                     data: b"facade rar29 solid one alpha beta\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
                 rar15_40::FileEntry {
                     name: b"two.txt",
                     data: b"facade rar29 solid two alpha beta\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
             ],
             rar15_options_with_features(ArchiveVersion::Rar29, features),
@@ -4054,20 +3832,12 @@ mod tests {
                 rar15_40::FileEntry {
                     name: b"one.txt",
                     data: &first,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
                 rar15_40::FileEntry {
                     name: b"two.txt",
                     data: &second,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
             ],
             rar15_options_with_features(ArchiveVersion::Rar20, features),
@@ -4094,11 +3864,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"commented.txt",
                 data: b"facade commented payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar15, features),
             Some(b"facade note\n"),
@@ -4124,11 +3890,8 @@ mod tests {
             &[rar15_40::StoredEntry {
                 name: b"file-comment.txt",
                 data: b"facade file comment payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
                 file_comment: Some(b"facade file note"),
+                ..RAR15_40_STORED_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar15, features),
         )
@@ -4154,11 +3917,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar20-commented.txt",
                 data: b"facade rar20 archive comment payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
                 file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar20, archive_features),
             Some(b"facade rar20 archive note"),
@@ -4177,11 +3937,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar20-file-commented.txt",
                 data: b"facade rar20 file comment payload payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
                 file_comment: Some(b"facade rar20 file note"),
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar20, file_features),
         )
@@ -4203,11 +3960,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29-commented.txt",
                 data: b"facade rar29 archive comment payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
                 file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar29, archive_features),
             Some(b"facade rar29 archive note"),
@@ -4226,11 +3980,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar29-file-commented.txt",
                 data: b"facade rar29 file comment payload payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
                 file_comment: Some(b"facade rar29 file note"),
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar29, file_features),
         )
@@ -4252,11 +4003,7 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar30-commented.txt",
                 data: b"facade rar30 NEWSUB archive comment payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar30, features),
             Some(b"facade rar30 NEWSUB note"),
@@ -4284,20 +4031,12 @@ mod tests {
                 rar15_40::FileEntry {
                     name: b"one.txt",
                     data: b"shared facade prefix one\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
                 rar15_40::FileEntry {
                     name: b"two.txt",
                     data: b"shared facade prefix two\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
             ],
             rar15_options_with_features(ArchiveVersion::Rar15, features),
@@ -4310,31 +4049,82 @@ mod tests {
         assert_eq!(extracted[1].data, b"shared facade prefix two\n");
     }
 
+    /// One compressed member whose data is encrypted and whose headers are not.
+    #[cfg(feature = "encryption")]
+    struct LegacyEncryptedCase {
+        /// The member's name.
+        name: &'static str,
+        version: ArchiveVersion,
+        unp_ver: u8,
+        salted: bool,
+        data: &'static [u8],
+    }
+
+    #[cfg(feature = "encryption")]
+    impl LegacyEncryptedCase {
+        fn check(&self) {
+            let _row = RowGuard(self.name);
+            let bytes = rar15_40::write_compressed_archive(
+                &[rar15_40::FileEntry {
+                    name: self.name.as_bytes(),
+                    data: self.data,
+                    password: Some(b"password"),
+                    ..RAR15_40_ENTRY
+                }],
+                rar15_options(self.version),
+            )
+            .unwrap();
+
+            let archive = ArchiveReader::read(&bytes).unwrap();
+            let raw = archive.as_rar15_40().unwrap();
+            let file = raw.files().next().unwrap();
+            assert_eq!(file.unp_ver, self.unp_ver);
+            assert!(file.is_encrypted());
+            assert_eq!(file.salt.is_some(), self.salted);
+            assert!(matches!(
+                collect_extract(&archive, None),
+                Err(Error::NeedPassword)
+            ));
+            let extracted = collect_extract(&archive, Some(b"password")).unwrap();
+            assert_eq!(extracted[0].data, self.data);
+        }
+    }
+
     #[test]
     #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar15_encrypted_compressed_archive() {
-        let features = FeatureSet::store_only();
-        let bytes = rar15_40::write_compressed_archive(
-            &[rar15_40::FileEntry {
-                name: b"secret.txt",
+    fn direct_writer_creates_legacy_encrypted_archives() {
+        for case in [
+            LegacyEncryptedCase {
+                name: "secret.txt",
+                version: ArchiveVersion::Rar15,
+                unp_ver: 15,
+                salted: false,
                 data: b"facade encrypted payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: Some(b"password"),
-                file_comment: None,
-            }],
-            rar15_options_with_features(ArchiveVersion::Rar15, features),
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        assert!(matches!(
-            collect_extract(&archive, None),
-            Err(Error::NeedPassword)
-        ));
-        let extracted = collect_extract(&archive, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].data, b"facade encrypted payload\n");
+            },
+            LegacyEncryptedCase {
+                name: "rar20-secret.txt",
+                version: ArchiveVersion::Rar20,
+                unp_ver: 20,
+                salted: false,
+                data: b"facade rar20 encrypted payload payload\n",
+            },
+            LegacyEncryptedCase {
+                name: "rar29-secret.txt",
+                version: ArchiveVersion::Rar29,
+                unp_ver: 29,
+                salted: true,
+                data: b"facade rar29 aes encrypted payload\n",
+            },
+            LegacyEncryptedCase {
+                name: "rar30-secret.txt",
+                version: ArchiveVersion::Rar30,
+                unp_ver: 29,
+                salted: true,
+                data: b"facade rar30 aes encrypted payload\n",
+            },
+        ] {
+            case.check();
+        }
     }
 
     #[test]
@@ -4344,11 +4134,7 @@ mod tests {
                 rar15_40::StoredEntry {
                     name: b"split.bin",
                     data: b"abcdefghijklmnopqrstuvwxyz0123456789",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
+                    ..RAR15_40_STORED_ENTRY
                 },
                 rar15_options(ArchiveVersion::Rar15),
                 volume_size,
@@ -4365,179 +4151,97 @@ mod tests {
         assert_eq!(extracted[0].data, b"abcdefghijklmnopqrstuvwxyz0123456789");
     }
 
-    #[test]
-    fn direct_writer_creates_rar20_compressed_volumes() {
-        let data = b"facade rar20 split phrase alpha beta gamma\n".repeat(32);
-        let parts = crate::volume_test_support::sized_for_payload(8, |volume_size| {
-            rar15_40::write_compressed_volumes(
-                rar15_40::FileEntry {
-                    name: b"split-rar20.txt",
-                    data: &data,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
-                },
-                rar15_options(ArchiveVersion::Rar20),
-                volume_size,
-            )
-        })
-        .unwrap();
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar15_40::Archive::parse(part).unwrap())
-            .collect();
-        let first_file = archives[0].files().next().unwrap();
-        assert_eq!(first_file.unp_ver, 20);
-        assert!(first_file.is_split_after());
+    /// One compressed member split over a legacy volume set whose headers are in
+    /// the clear, so every volume parses without the password.
+    struct LegacyVolumeCase {
+        /// The member's name.
+        name: &'static str,
+        version: ArchiveVersion,
+        unp_ver: u8,
+        data: Vec<u8>,
+        password: Option<&'static [u8]>,
+    }
 
-        let extracted = collect_rar15_40_volumes(&archives, None).unwrap();
-        assert_eq!(extracted[0].name, b"split-rar20.txt");
-        assert_eq!(extracted[0].data, data);
+    impl LegacyVolumeCase {
+        fn check(&self) {
+            let _row = RowGuard(self.name);
+            let parts = crate::volume_test_support::sized_for_payload(8, |volume_size| {
+                rar15_40::write_compressed_volumes(
+                    rar15_40::FileEntry {
+                        name: self.name.as_bytes(),
+                        data: &self.data,
+                        password: self.password,
+                        ..RAR15_40_ENTRY
+                    },
+                    rar15_options(self.version),
+                    volume_size,
+                )
+            })
+            .unwrap();
+            let archives: Vec<_> = parts
+                .iter()
+                .map(|part| rar15_40::Archive::parse(part).unwrap())
+                .collect();
+            let first_file = archives[0].files().next().unwrap();
+            assert_eq!(first_file.unp_ver, self.unp_ver);
+            assert!(first_file.is_split_after());
+
+            if self.password.is_some() {
+                assert!(matches!(
+                    collect_rar15_40_volumes(&archives, None),
+                    Err(Error::NeedPassword)
+                ));
+            }
+            let extracted = collect_rar15_40_volumes(&archives, self.password).unwrap();
+            assert_eq!(extracted[0].name, self.name.as_bytes());
+            assert_eq!(extracted[0].data, self.data);
+        }
     }
 
     #[test]
-    fn direct_writer_creates_rar29_compressed_volumes() {
-        let data = b"facade rar29 split phrase alpha beta gamma\n".repeat(32);
-        let parts = crate::volume_test_support::sized_for_payload(8, |volume_size| {
-            rar15_40::write_compressed_volumes(
-                rar15_40::FileEntry {
-                    name: b"split-rar29.txt",
-                    data: &data,
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: None,
-                    file_comment: None,
-                },
-                rar15_options(ArchiveVersion::Rar29),
-                volume_size,
-            )
-        })
-        .unwrap();
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar15_40::Archive::parse(part).unwrap())
-            .collect();
-        let first_file = archives[0].files().next().unwrap();
-        assert_eq!(first_file.unp_ver, 29);
-        assert!(first_file.is_split_after());
-
-        let extracted = collect_rar15_40_volumes(&archives, None).unwrap();
-        assert_eq!(extracted[0].name, b"split-rar29.txt");
-        assert_eq!(extracted[0].data, data);
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar29_encrypted_compressed_volumes() {
-        let features = FeatureSet::store_only();
-        let parts = crate::volume_test_support::sized_for_payload(8, |volume_size| {
-            rar15_40::write_compressed_volumes(
-                rar15_40::FileEntry {
-                    name: b"split-rar29-secret.txt",
-                    data: b"facade rar29 encrypted split facade rar29 encrypted split\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: Some(b"password"),
-                    file_comment: None,
-                },
-                rar15_options_with_features(ArchiveVersion::Rar29, features),
-                volume_size,
-            )
-        })
-        .unwrap();
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar15_40::Archive::parse(part).unwrap())
-            .collect();
-
-        assert!(matches!(
-            collect_rar15_40_volumes(&archives, None),
-            Err(Error::NeedPassword)
-        ));
-        let extracted = collect_rar15_40_volumes(&archives, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].name, b"split-rar29-secret.txt");
-        assert_eq!(
-            extracted[0].data,
-            b"facade rar29 encrypted split facade rar29 encrypted split\n"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar15_encrypted_compressed_volumes() {
-        let features = FeatureSet::store_only();
-        let parts = crate::volume_test_support::sized_for_payload(8, |volume_size| {
-            rar15_40::write_compressed_volumes(
-                rar15_40::FileEntry {
-                    name: b"split-secret.txt",
-                    data: b"facade encrypted split facade encrypted split\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: Some(b"password"),
-                    file_comment: None,
-                },
-                rar15_options_with_features(ArchiveVersion::Rar15, features),
-                volume_size,
-            )
-        })
-        .unwrap();
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar15_40::Archive::parse(part).unwrap())
-            .collect();
-
-        assert!(matches!(
-            collect_rar15_40_volumes(&archives, None),
-            Err(Error::NeedPassword)
-        ));
-        let extracted = collect_rar15_40_volumes(&archives, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].name, b"split-secret.txt");
-        assert_eq!(
-            extracted[0].data,
-            b"facade encrypted split facade encrypted split\n"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar30_encrypted_compressed_volumes() {
-        let features = FeatureSet::store_only();
-        let parts = crate::volume_test_support::sized_for_payload(8, |volume_size| {
-            rar15_40::write_compressed_volumes(
-                rar15_40::FileEntry {
-                    name: b"split-rar30-secret.txt",
-                    data: b"facade rar30 encrypted split facade rar30 encrypted split\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
-                    password: Some(b"password"),
-                    file_comment: None,
-                },
-                rar15_options_with_features(ArchiveVersion::Rar30, features),
-                volume_size,
-            )
-        })
-        .unwrap();
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar15_40::Archive::parse(part).unwrap())
-            .collect();
-
-        assert!(matches!(
-            collect_rar15_40_volumes(&archives, None),
-            Err(Error::NeedPassword)
-        ));
-        let extracted = collect_rar15_40_volumes(&archives, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].name, b"split-rar30-secret.txt");
-        assert_eq!(
-            extracted[0].data,
-            b"facade rar30 encrypted split facade rar30 encrypted split\n"
-        );
+    fn direct_writer_creates_legacy_compressed_volumes() {
+        for case in [
+            LegacyVolumeCase {
+                name: "split-rar20.txt",
+                version: ArchiveVersion::Rar20,
+                unp_ver: 20,
+                data: b"facade rar20 split phrase alpha beta gamma\n".repeat(32),
+                password: None,
+            },
+            LegacyVolumeCase {
+                name: "split-rar29.txt",
+                version: ArchiveVersion::Rar29,
+                unp_ver: 29,
+                data: b"facade rar29 split phrase alpha beta gamma\n".repeat(32),
+                password: None,
+            },
+            #[cfg(feature = "encryption")]
+            LegacyVolumeCase {
+                name: "split-secret.txt",
+                version: ArchiveVersion::Rar15,
+                unp_ver: 15,
+                data: b"facade encrypted split facade encrypted split\n".to_vec(),
+                password: Some(b"password"),
+            },
+            #[cfg(feature = "encryption")]
+            LegacyVolumeCase {
+                name: "split-rar29-secret.txt",
+                version: ArchiveVersion::Rar29,
+                unp_ver: 29,
+                data: b"facade rar29 encrypted split facade rar29 encrypted split\n".to_vec(),
+                password: Some(b"password"),
+            },
+            #[cfg(feature = "encryption")]
+            LegacyVolumeCase {
+                name: "split-rar30-secret.txt",
+                version: ArchiveVersion::Rar30,
+                unp_ver: 29,
+                data: b"facade rar30 encrypted split facade rar30 encrypted split\n".to_vec(),
+                password: Some(b"password"),
+            },
+        ] {
+            case.check();
+        }
     }
 
     #[test]
@@ -4548,11 +4252,8 @@ mod tests {
         let entry = rar15_40::FileEntry {
             name: b"split-rar30-header-secret.txt",
             data: b"facade rar30 header encrypted split facade rar30 header encrypted split\n",
-            file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
             password: Some(b"password"),
-            file_comment: None,
+            ..RAR15_40_ENTRY
         };
         let options = rar15_options_with_features(ArchiveVersion::Rar30, features);
         let parts = crate::volume_test_support::sized_for_payload_probed(
@@ -4586,99 +4287,6 @@ mod tests {
 
     #[test]
     #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar30_aes_encrypted_compressed_archive() {
-        let features = FeatureSet::store_only();
-        let bytes = rar15_40::write_compressed_archive(
-            &[rar15_40::FileEntry {
-                name: b"rar30-secret.txt",
-                data: b"facade rar30 aes encrypted payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: Some(b"password"),
-                file_comment: None,
-            }],
-            rar15_options_with_features(ArchiveVersion::Rar30, features),
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        assert!(matches!(
-            collect_extract(&archive, None),
-            Err(Error::NeedPassword)
-        ));
-        let extracted = collect_extract(&archive, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].data, b"facade rar30 aes encrypted payload\n");
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar29_aes_encrypted_compressed_archive() {
-        let features = FeatureSet::store_only();
-        let bytes = rar15_40::write_compressed_archive(
-            &[rar15_40::FileEntry {
-                name: b"rar29-secret.txt",
-                data: b"facade rar29 aes encrypted payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: Some(b"password"),
-                file_comment: None,
-            }],
-            rar15_options_with_features(ArchiveVersion::Rar29, features),
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let raw = archive.as_rar15_40().unwrap();
-        let file = raw.files().next().unwrap();
-        assert_eq!(file.unp_ver, 29);
-        assert!(file.is_encrypted());
-        assert!(file.salt.is_some());
-        assert!(matches!(
-            collect_extract(&archive, None),
-            Err(Error::NeedPassword)
-        ));
-        let extracted = collect_extract(&archive, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].data, b"facade rar29 aes encrypted payload\n");
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar20_encrypted_compressed_archive() {
-        let features = FeatureSet::store_only();
-        let bytes = rar15_40::write_compressed_archive(
-            &[rar15_40::FileEntry {
-                name: b"rar20-secret.txt",
-                data: b"facade rar20 encrypted payload payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: Some(b"password"),
-                file_comment: None,
-            }],
-            rar15_options_with_features(ArchiveVersion::Rar20, features),
-        )
-        .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let raw = archive.as_rar15_40().unwrap();
-        let file = raw.files().next().unwrap();
-        assert_eq!(file.unp_ver, 20);
-        assert!(file.is_encrypted());
-        assert!(matches!(
-            collect_extract(&archive, None),
-            Err(Error::NeedPassword)
-        ));
-        let extracted = collect_extract(&archive, Some(b"password")).unwrap();
-        assert_eq!(
-            extracted[0].data,
-            b"facade rar20 encrypted payload payload\n"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
     fn direct_writer_creates_rar30_header_encrypted_compressed_archive() {
         let mut features = FeatureSet::store_only();
         features.header_encryption = true;
@@ -4686,11 +4294,8 @@ mod tests {
             &[rar15_40::FileEntry {
                 name: b"rar30-header-secret.txt",
                 data: b"facade rar30 header encrypted payload\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
                 password: Some(b"password"),
-                file_comment: None,
+                ..RAR15_40_ENTRY
             }],
             rar15_options_with_features(ArchiveVersion::Rar30, features),
         )
@@ -4726,20 +4331,14 @@ mod tests {
                 rar15_40::FileEntry {
                     name: b"solid-header-one.txt",
                     data: b"facade solid header encrypted one one one\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
                     password: Some(b"password"),
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
                 rar15_40::FileEntry {
                     name: b"solid-header-two.txt",
                     data: b"facade solid header encrypted two two two\n",
-                    file_time: 0,
-                    file_attr: 0x20,
-                    host_os: 3,
                     password: Some(b"password"),
-                    file_comment: None,
+                    ..RAR15_40_ENTRY
                 },
             ],
             rar15_options_with_features(ArchiveVersion::Rar30, features),
@@ -4851,87 +4450,48 @@ mod tests {
     }
 
     #[test]
-    fn direct_writer_creates_rar50_delta_filtered_compressed_archive() {
-        let payload: Vec<u8> = (0..180)
+    fn direct_writer_creates_rar50_filtered_archives() {
+        use rar50::{FilterKind, FilterPolicy};
+
+        let delta = (0..180)
             .map(|index| (index * 11 + index / 5) as u8)
             .collect();
-        let bytes = rar50::Rar50Writer::new(rar50_options(ArchiveVersion::Rar50))
-            .entries(
-                [rar50_entry(b"rar5-delta-filtered.bin", &payload)
+        for (name, payload, policy) in [
+            (
+                "rar5-delta-filtered.bin",
+                delta,
+                FilterPolicy::explicit(FilterKind::Delta { channels: 3 }),
+            ),
+            (
+                "rar5-e8-filtered.bin",
+                b"\xe8\0\0\0\0facade rar5 e8 filter payload".to_vec(),
+                FilterPolicy::explicit(FilterKind::E8),
+            ),
+            (
+                "rar5-arm-filtered.bin",
+                b"\x04\x00\x00\xebARM!".to_vec(),
+                FilterPolicy::explicit(FilterKind::Arm),
+            ),
+            (
+                "rar5-auto-filtered.bin",
+                b"\xe8\0\0\0\0facade rar5 auto filter payload\n".repeat(16),
+                FilterPolicy::Auto,
+            ),
+        ] {
+            let _row = RowGuard(name);
+            let bytes = rar50::Rar50Writer::new(rar50_options(ArchiveVersion::Rar50))
+                .entries(vec![rar50_entry(name.as_bytes(), &payload)
                     .with_mtime(Some(0))
                     .with_attributes(0x20)
-                    .with_host_os(3)]
-                .to_vec(),
-            )
-            .filter_policy(rar50::FilterPolicy::explicit(rar50::FilterKind::Delta {
-                channels: 3,
-            }))
-            .finish()
-            .unwrap();
+                    .with_host_os(3)])
+                .filter_policy(policy)
+                .finish()
+                .unwrap();
 
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar50_e8_filtered_compressed_archive() {
-        let payload = b"\xe8\0\0\0\0facade rar5 e8 filter payload".to_vec();
-        let bytes = rar50::Rar50Writer::new(rar50_options(ArchiveVersion::Rar50))
-            .entries(
-                [rar50_entry(b"rar5-e8-filtered.bin", &payload)
-                    .with_mtime(Some(0))
-                    .with_attributes(0x20)
-                    .with_host_os(3)]
-                .to_vec(),
-            )
-            .filter_policy(rar50::FilterPolicy::explicit(rar50::FilterKind::E8))
-            .finish()
-            .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar50_arm_filtered_compressed_archive() {
-        let payload = [0x04, 0x00, 0x00, 0xeb, b'A', b'R', b'M', b'!'];
-        let bytes = rar50::Rar50Writer::new(rar50_options(ArchiveVersion::Rar50))
-            .entries(
-                [rar50_entry(b"rar5-arm-filtered.bin", &payload)
-                    .with_mtime(Some(0))
-                    .with_attributes(0x20)
-                    .with_host_os(3)]
-                .to_vec(),
-            )
-            .filter_policy(rar50::FilterPolicy::explicit(rar50::FilterKind::Arm))
-            .finish()
-            .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar50_auto_filtered_compressed_archive() {
-        let payload = b"\xe8\0\0\0\0facade rar5 auto filter payload\n".repeat(16);
-        let bytes = rar50::Rar50Writer::new(rar50_options(ArchiveVersion::Rar50))
-            .entries(
-                [rar50_entry(b"rar5-auto-filtered.bin", &payload)
-                    .with_mtime(Some(0))
-                    .with_attributes(0x20)
-                    .with_host_os(3)]
-                .to_vec(),
-            )
-            .filter_policy(rar50::FilterPolicy::Auto)
-            .finish()
-            .unwrap();
-
-        let archive = ArchiveReader::read(&bytes).unwrap();
-        let extracted = collect_extract(&archive, None).unwrap();
-        assert_eq!(extracted[0].data, payload);
+            let archive = ArchiveReader::read(&bytes).unwrap();
+            let extracted = collect_extract(&archive, None).unwrap();
+            assert_eq!(extracted[0].data, payload);
+        }
     }
 
     #[test]
@@ -5330,10 +4890,7 @@ mod tests {
             &[rar13::StoredEntry {
                 name: b"old.txt",
                 data: b"old rar payload",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..RAR13_STORED_ENTRY
             }],
             rar13_options(ArchiveVersion::Rar13),
         )
@@ -6240,413 +5797,248 @@ mod tests {
         assert_eq!(extracted[0].data, payload);
     }
 
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar50_encrypted_stored_volumes() {
-        let features = FeatureSet::store_only();
-        let payload = b"facade rar5 encrypted split payload\n".repeat(12);
-        let parts = write_rar50_volume_set(
-            &[rar50_entry(b"split-secret50.txt", &payload)
+    /// One member split over a RAR 5 volume set.
+    struct Rar50VolumeCase {
+        /// The member's name.
+        name: &'static str,
+        stored: bool,
+        solid: bool,
+        header_encryption: bool,
+        payload: Vec<u8>,
+        /// About how many bytes of member data each volume carries.
+        volume_payload: usize,
+        recovery_percent: Option<u64>,
+        /// The password the member is written with.
+        password: Option<&'static [u8]>,
+        /// What parsing the volumes is given: encrypted headers need it, and
+        /// headers in the clear do not.
+        parse_password: Option<&'static [u8]>,
+        /// What extraction is given: volumes parsed with the password already
+        /// hold it.
+        extract_password: Option<&'static [u8]>,
+    }
+
+    impl Rar50VolumeCase {
+        const ROW: Self = Self {
+            name: "",
+            stored: false,
+            solid: false,
+            header_encryption: false,
+            payload: Vec::new(),
+            volume_payload: 0,
+            recovery_percent: None,
+            password: None,
+            parse_password: None,
+            extract_password: None,
+        };
+
+        fn check(&self) {
+            let _row = RowGuard(self.name);
+            let mut features = FeatureSet::store_only();
+            features.solid = self.solid;
+            features.header_encryption = self.header_encryption;
+            let mut options = rar50_options_with_features(ArchiveVersion::Rar50, features);
+            if self.stored {
+                options = options.with_compression_level(0);
+            }
+            let mut entry = rar50_entry(self.name.as_bytes(), &self.payload)
                 .with_attributes(0x20)
-                .with_host_os(3)
-                .with_password(b"password".to_vec())],
-            rar50_options_with_features(ArchiveVersion::Rar50, features).with_compression_level(0),
-            16,
-            None,
-        );
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse_with_password(part, Some(b"password")).unwrap())
-            .collect();
+                .with_host_os(3);
+            if let Some(password) = self.password {
+                entry = entry.with_password(password);
+            }
+            let parts = write_rar50_volume_set(
+                &[entry],
+                options,
+                self.volume_payload,
+                self.recovery_percent,
+            );
 
-        let extracted = collect_rar50_volumes(&archives, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].name, b"split-secret50.txt");
-        assert_eq!(extracted[0].data, payload);
+            if self.header_encryption {
+                assert!(matches!(
+                    rar50::Archive::parse(&parts[0]),
+                    Err(Error::NeedPassword)
+                ));
+            }
+            let archives: Vec<_> = parts
+                .iter()
+                .map(|part| rar50::Archive::parse_with_password(part, self.parse_password).unwrap())
+                .collect();
+            if self.solid {
+                assert!(archives.iter().all(|archive| archive.main.is_solid()));
+            }
+            #[cfg(feature = "recovery")]
+            if let Some(percent) = self.recovery_percent {
+                assert_rar50_volume_recovery_records(&archives, percent);
+            }
+
+            let extracted = collect_rar50_volumes(&archives, self.extract_password).unwrap();
+            assert_eq!(extracted[0].name, self.name.as_bytes());
+            assert_eq!(extracted[0].data, self.payload);
+        }
     }
 
     #[test]
-    #[cfg(feature = "encryption")]
-    #[cfg(feature = "recovery")]
-    fn direct_writer_creates_rar50_encrypted_stored_volumes_with_recovery() {
-        let features = FeatureSet::store_only();
-        let payload = b"facade rar5 encrypted recovery split payload\n".repeat(12);
-        let parts = write_rar50_volume_set(
-            &[rar50_entry(b"split-secret50-rr.txt", &payload)
-                .with_attributes(0x20)
-                .with_host_os(3)
-                .with_password(b"password".to_vec())],
-            rar50_options_with_features(ArchiveVersion::Rar50, features).with_compression_level(0),
-            16,
-            Some(8),
-        );
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse_with_password(part, Some(b"password")).unwrap())
-            .collect();
-        assert_rar50_volume_recovery_records(&archives, 8);
+    fn direct_writer_creates_rar50_volumes() {
+        const ROW: Rar50VolumeCase = Rar50VolumeCase::ROW;
 
-        let extracted = collect_rar50_volumes(&archives, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].name, b"split-secret50-rr.txt");
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    #[cfg(feature = "recovery")]
-    fn direct_writer_creates_rar50_header_encrypted_stored_volumes_with_recovery() {
-        let mut features = FeatureSet::store_only();
-        features.header_encryption = true;
-        let payload = b"facade rar5 header encrypted recovery split payload\n".repeat(4);
-        let parts = write_rar50_volume_set(
-            &[rar50_entry(b"split-header-secret50-rr.txt", &payload)
-                .with_attributes(0x20)
-                .with_host_os(3)
-                .with_password(b"password".to_vec())],
-            rar50_options_with_features(ArchiveVersion::Rar50, features).with_compression_level(0),
-            16,
-            Some(8),
-        );
-        assert!(matches!(
-            rar50::Archive::parse(&parts[0]),
-            Err(Error::NeedPassword)
-        ));
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse_with_password(part, Some(b"password")).unwrap())
-            .collect();
-        assert_rar50_volume_recovery_records(&archives, 8);
-
-        let extracted = collect_rar50_volumes(&archives, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].name, b"split-header-secret50-rr.txt");
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar50_header_encrypted_stored_volumes() {
-        let mut features = FeatureSet::store_only();
-        features.header_encryption = true;
-        let payload = b"facade rar5 header encrypted split payload\n".repeat(12);
-        let parts = write_rar50_volume_set(
-            &[rar50_entry(b"split-header-secret50.txt", &payload)
-                .with_attributes(0x20)
-                .with_host_os(3)
-                .with_password(b"password".to_vec())],
-            rar50_options_with_features(ArchiveVersion::Rar50, features).with_compression_level(0),
-            16,
-            None,
-        );
-        assert!(matches!(
-            rar50::Archive::parse(&parts[0]),
-            Err(Error::NeedPassword)
-        ));
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse_with_password(part, Some(b"password")).unwrap())
-            .collect();
-
-        let extracted = collect_rar50_volumes(&archives, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].name, b"split-header-secret50.txt");
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar50_encrypted_compressed_volumes() {
-        let features = FeatureSet::store_only();
-        let payload = b"facade rar5 encrypted compressed split payload\n".repeat(12);
-        let parts = write_rar50_volume_set(
-            &[rar50_entry(b"split-secret-compressed50.txt", &payload)
-                .with_attributes(0x20)
-                .with_host_os(3)
-                .with_password(b"password".to_vec())],
-            rar50_options_with_features(ArchiveVersion::Rar50, features),
-            32,
-            None,
-        );
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse(part).unwrap())
-            .collect();
-
-        let extracted = collect_rar50_volumes(&archives, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].name, b"split-secret-compressed50.txt");
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    #[cfg(feature = "recovery")]
-    fn direct_writer_creates_rar50_encrypted_compressed_volumes_with_recovery() {
-        let features = FeatureSet::store_only();
-        let payload = b"facade rar5 encrypted compressed recovery split payload\n".repeat(12);
-        let entries = [rar50_entry(b"split-secret-compressed50-rr.txt", &payload)
-            .with_attributes(0x20)
-            .with_host_os(3)
-            .with_password(b"password".to_vec())];
-        let parts = write_rar50_volume_set(
-            &entries,
-            rar50_options_with_features(ArchiveVersion::Rar50, features),
-            32,
-            Some(8),
-        );
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse_with_password(part, Some(b"password")).unwrap())
-            .collect();
-        assert_rar50_volume_recovery_records(&archives, 8);
-
-        let extracted = collect_rar50_volumes(&archives, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].name, b"split-secret-compressed50-rr.txt");
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    #[cfg(feature = "recovery")]
-    fn direct_writer_creates_rar50_header_encrypted_compressed_volumes_with_recovery() {
-        let mut features = FeatureSet::store_only();
-        features.header_encryption = true;
-        let payload =
-            b"facade rar5 header encrypted compressed recovery split payload\n".repeat(12);
-        let entries = [
-            rar50_entry(b"split-header-secret-compressed50-rr.txt", &payload)
-                .with_attributes(0x20)
-                .with_host_os(3)
-                .with_password(b"password".to_vec()),
-        ];
-        let parts = write_rar50_volume_set(
-            &entries,
-            rar50_options_with_features(ArchiveVersion::Rar50, features),
-            32,
-            Some(8),
-        );
-        assert!(matches!(
-            rar50::Archive::parse(&parts[0]),
-            Err(Error::NeedPassword)
-        ));
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse_with_password(part, Some(b"password")).unwrap())
-            .collect();
-        assert_rar50_volume_recovery_records(&archives, 8);
-
-        let extracted = collect_rar50_volumes(&archives, Some(b"password")).unwrap();
-        assert_eq!(
-            extracted[0].name,
-            b"split-header-secret-compressed50-rr.txt"
-        );
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar50_encrypted_solid_compressed_volumes() {
-        let mut features = FeatureSet::store_only();
-        features.solid = true;
-        let payload = b"facade rar5 encrypted solid compressed split payload\n".repeat(12);
-        let parts = write_rar50_volume_set(
-            &[
-                rar50_entry(b"split-solid-secret-compressed50.txt", &payload)
-                    .with_attributes(0x20)
-                    .with_host_os(3)
-                    .with_password(b"password".to_vec()),
-            ],
-            rar50_options_with_features(ArchiveVersion::Rar50, features),
-            32,
-            None,
-        );
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse(part).unwrap())
-            .collect();
-        assert!(archives.iter().all(|archive| archive.main.is_solid()));
-
-        let extracted = collect_rar50_volumes(&archives, Some(b"password")).unwrap();
-        assert_eq!(extracted[0].name, b"split-solid-secret-compressed50.txt");
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar50_header_encrypted_compressed_volumes() {
-        let mut features = FeatureSet::store_only();
-        features.header_encryption = true;
-        let payload: Vec<u8> = (0..512).map(|index| (index * 37 + 11) as u8).collect();
-        let parts = write_rar50_volume_set(
-            &[
-                rar50_entry(b"split-header-secret-compressed50.txt", &payload)
-                    .with_attributes(0x20)
-                    .with_host_os(3)
-                    .with_password(b"password".to_vec()),
-            ],
-            rar50_options_with_features(ArchiveVersion::Rar50, features),
-            64,
-            None,
-        );
-        assert!(matches!(
-            rar50::Archive::parse(&parts[0]),
-            Err(Error::NeedPassword)
-        ));
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse_with_password(part, Some(b"password")).unwrap())
-            .collect();
-
-        let extracted = collect_rar50_volumes(&archives, None).unwrap();
-        assert_eq!(extracted[0].name, b"split-header-secret-compressed50.txt");
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn direct_writer_creates_rar50_header_encrypted_solid_compressed_volumes() {
-        let mut features = FeatureSet::store_only();
-        features.header_encryption = true;
-        features.solid = true;
-        let payload = b"facade rar5 header encrypted solid compressed split payload\n".repeat(12);
-        let parts = write_rar50_volume_set(
-            &[
-                rar50_entry(b"split-header-solid-secret-compressed50.txt", &payload)
-                    .with_attributes(0x20)
-                    .with_host_os(3)
-                    .with_password(b"password".to_vec()),
-            ],
-            rar50_options_with_features(ArchiveVersion::Rar50, features),
-            32,
-            None,
-        );
-        assert!(matches!(
-            rar50::Archive::parse(&parts[0]),
-            Err(Error::NeedPassword)
-        ));
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse_with_password(part, Some(b"password")).unwrap())
-            .collect();
-        assert!(archives.iter().all(|archive| archive.main.is_solid()));
-
-        let extracted = collect_rar50_volumes(&archives, None).unwrap();
-        assert_eq!(
-            extracted[0].name,
-            b"split-header-solid-secret-compressed50.txt"
-        );
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar50_stored_volumes() {
-        let payload = b"facade rar5 stored split payload\n".repeat(20);
-        let parts = write_rar50_volume_set(
-            &[rar50_entry(b"split50.txt", &payload)
-                .with_attributes(0x20)
-                .with_host_os(3)],
-            rar50_options(ArchiveVersion::Rar50).with_compression_level(0),
-            80,
-            None,
-        );
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse(part).unwrap())
-            .collect();
-        let extracted = collect_rar50_volumes(&archives, None).unwrap();
-
-        assert_eq!(extracted[0].name, b"split50.txt");
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    #[cfg(feature = "recovery")]
-    fn direct_writer_creates_rar50_stored_volumes_with_recovery() {
-        let features = FeatureSet::store_only();
-        let payload = b"facade rar5 stored recovery split payload\n".repeat(20);
-        let parts = write_rar50_volume_set(
-            &[rar50_entry(b"split50-rr.txt", &payload)
-                .with_attributes(0x20)
-                .with_host_os(3)],
-            rar50_options_with_features(ArchiveVersion::Rar50, features).with_compression_level(0),
-            80,
-            Some(8),
-        );
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse(part).unwrap())
-            .collect();
-        assert_rar50_volume_recovery_records(&archives, 8);
-        let extracted = collect_rar50_volumes(&archives, None).unwrap();
-
-        assert_eq!(extracted[0].name, b"split50-rr.txt");
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar50_compressed_volumes() {
-        let payload: Vec<u8> = (0..512).map(|index| (index * 53 + 17) as u8).collect();
-        let parts = write_rar50_volume_set(
-            &[rar50_entry(b"split-compressed50.txt", &payload)
-                .with_attributes(0x20)
-                .with_host_os(3)],
-            rar50_options(ArchiveVersion::Rar50),
-            64,
-            None,
-        );
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse(part).unwrap())
-            .collect();
-        let extracted = collect_rar50_volumes(&archives, None).unwrap();
-
-        assert_eq!(extracted[0].name, b"split-compressed50.txt");
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    #[cfg(feature = "recovery")]
-    fn direct_writer_creates_rar50_compressed_volumes_with_recovery() {
-        let features = FeatureSet::store_only();
-        let payload: Vec<u8> = (0..512).map(|index| (index * 53 + 17) as u8).collect();
-        let entries = [rar50_entry(b"split-compressed50-rr.txt", &payload)
-            .with_attributes(0x20)
-            .with_host_os(3)];
-        let parts = write_rar50_volume_set(
-            &entries,
-            rar50_options_with_features(ArchiveVersion::Rar50, features),
-            64,
-            Some(8),
-        );
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse(part).unwrap())
-            .collect();
-        assert_rar50_volume_recovery_records(&archives, 8);
-        let extracted = collect_rar50_volumes(&archives, None).unwrap();
-
-        assert_eq!(extracted[0].name, b"split-compressed50-rr.txt");
-        assert_eq!(extracted[0].data, payload);
-    }
-
-    #[test]
-    fn direct_writer_creates_rar50_solid_compressed_volumes() {
-        let mut features = FeatureSet::store_only();
-        features.solid = true;
-        let payload = b"facade rar5 solid compressed split payload\n".repeat(12);
-        let parts = write_rar50_volume_set(
-            &[rar50_entry(b"split-solid-compressed50.txt", &payload)
-                .with_attributes(0x20)
-                .with_host_os(3)],
-            rar50_options_with_features(ArchiveVersion::Rar50, features),
-            32,
-            None,
-        );
-        let archives: Vec<_> = parts
-            .iter()
-            .map(|part| rar50::Archive::parse(part).unwrap())
-            .collect();
-        assert!(archives.iter().all(|archive| archive.main.is_solid()));
-        let extracted = collect_rar50_volumes(&archives, None).unwrap();
-
-        assert_eq!(extracted[0].name, b"split-solid-compressed50.txt");
-        assert_eq!(extracted[0].data, payload);
+        let ramp = |step: usize, start: usize| -> Vec<u8> {
+            (0..512).map(|index| (index * step + start) as u8).collect()
+        };
+        for case in [
+            Rar50VolumeCase {
+                name: "split50.txt",
+                stored: true,
+                payload: b"facade rar5 stored split payload\n".repeat(20),
+                volume_payload: 80,
+                ..ROW
+            },
+            #[cfg(feature = "recovery")]
+            Rar50VolumeCase {
+                name: "split50-rr.txt",
+                stored: true,
+                payload: b"facade rar5 stored recovery split payload\n".repeat(20),
+                volume_payload: 80,
+                recovery_percent: Some(8),
+                ..ROW
+            },
+            Rar50VolumeCase {
+                name: "split-compressed50.txt",
+                payload: ramp(53, 17),
+                volume_payload: 64,
+                ..ROW
+            },
+            #[cfg(feature = "recovery")]
+            Rar50VolumeCase {
+                name: "split-compressed50-rr.txt",
+                payload: ramp(53, 17),
+                volume_payload: 64,
+                recovery_percent: Some(8),
+                ..ROW
+            },
+            Rar50VolumeCase {
+                name: "split-solid-compressed50.txt",
+                solid: true,
+                payload: b"facade rar5 solid compressed split payload\n".repeat(12),
+                volume_payload: 32,
+                ..ROW
+            },
+            #[cfg(feature = "encryption")]
+            Rar50VolumeCase {
+                name: "split-secret50.txt",
+                stored: true,
+                payload: b"facade rar5 encrypted split payload\n".repeat(12),
+                volume_payload: 16,
+                password: Some(b"password"),
+                parse_password: Some(b"password"),
+                extract_password: Some(b"password"),
+                ..ROW
+            },
+            #[cfg(all(feature = "encryption", feature = "recovery"))]
+            Rar50VolumeCase {
+                name: "split-secret50-rr.txt",
+                stored: true,
+                payload: b"facade rar5 encrypted recovery split payload\n".repeat(12),
+                volume_payload: 16,
+                recovery_percent: Some(8),
+                password: Some(b"password"),
+                parse_password: Some(b"password"),
+                extract_password: Some(b"password"),
+                ..ROW
+            },
+            #[cfg(feature = "encryption")]
+            Rar50VolumeCase {
+                name: "split-secret-compressed50.txt",
+                payload: b"facade rar5 encrypted compressed split payload\n".repeat(12),
+                volume_payload: 32,
+                password: Some(b"password"),
+                extract_password: Some(b"password"),
+                ..ROW
+            },
+            #[cfg(all(feature = "encryption", feature = "recovery"))]
+            Rar50VolumeCase {
+                name: "split-secret-compressed50-rr.txt",
+                payload: b"facade rar5 encrypted compressed recovery split payload\n".repeat(12),
+                volume_payload: 32,
+                recovery_percent: Some(8),
+                password: Some(b"password"),
+                parse_password: Some(b"password"),
+                extract_password: Some(b"password"),
+                ..ROW
+            },
+            #[cfg(feature = "encryption")]
+            Rar50VolumeCase {
+                name: "split-solid-secret-compressed50.txt",
+                solid: true,
+                payload: b"facade rar5 encrypted solid compressed split payload\n".repeat(12),
+                volume_payload: 32,
+                password: Some(b"password"),
+                extract_password: Some(b"password"),
+                ..ROW
+            },
+            #[cfg(feature = "encryption")]
+            Rar50VolumeCase {
+                name: "split-header-secret50.txt",
+                stored: true,
+                header_encryption: true,
+                payload: b"facade rar5 header encrypted split payload\n".repeat(12),
+                volume_payload: 16,
+                password: Some(b"password"),
+                parse_password: Some(b"password"),
+                extract_password: Some(b"password"),
+                ..ROW
+            },
+            #[cfg(all(feature = "encryption", feature = "recovery"))]
+            Rar50VolumeCase {
+                name: "split-header-secret50-rr.txt",
+                stored: true,
+                header_encryption: true,
+                payload: b"facade rar5 header encrypted recovery split payload\n".repeat(4),
+                volume_payload: 16,
+                recovery_percent: Some(8),
+                password: Some(b"password"),
+                parse_password: Some(b"password"),
+                extract_password: Some(b"password"),
+                ..ROW
+            },
+            #[cfg(feature = "encryption")]
+            Rar50VolumeCase {
+                name: "split-header-secret-compressed50.txt",
+                header_encryption: true,
+                payload: ramp(37, 11),
+                volume_payload: 64,
+                password: Some(b"password"),
+                parse_password: Some(b"password"),
+                ..ROW
+            },
+            #[cfg(all(feature = "encryption", feature = "recovery"))]
+            Rar50VolumeCase {
+                name: "split-header-secret-compressed50-rr.txt",
+                header_encryption: true,
+                payload: b"facade rar5 header encrypted compressed recovery split payload\n"
+                    .repeat(12),
+                volume_payload: 32,
+                recovery_percent: Some(8),
+                password: Some(b"password"),
+                parse_password: Some(b"password"),
+                extract_password: Some(b"password"),
+                ..ROW
+            },
+            #[cfg(feature = "encryption")]
+            Rar50VolumeCase {
+                name: "split-header-solid-secret-compressed50.txt",
+                solid: true,
+                header_encryption: true,
+                payload: b"facade rar5 header encrypted solid compressed split payload\n"
+                    .repeat(12),
+                volume_payload: 32,
+                password: Some(b"password"),
+                parse_password: Some(b"password"),
+                ..ROW
+            },
+        ] {
+            case.check();
+        }
     }
 
     #[test]
@@ -6694,10 +6086,8 @@ mod tests {
             &[rar13::StoredEntry {
                 name: b"old.txt",
                 data: b"r13 downcast",
-                file_time: 0,
                 file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..RAR13_STORED_ENTRY
             }],
             rar13_options(ArchiveVersion::Rar14),
         )
@@ -6713,11 +6103,9 @@ mod tests {
             &[rar15_40::StoredEntry {
                 name: b"mid.txt",
                 data: b"r15 downcast",
-                file_time: 0,
                 file_attr: 0x20,
                 host_os: 3,
-                password: None,
-                file_comment: None,
+                ..RAR15_40_STORED_ENTRY
             }],
             rar15_options(ArchiveVersion::Rar15),
         )
@@ -6758,10 +6146,7 @@ mod tests {
             &[rar13::StoredEntry {
                 name: b"old.txt",
                 data: b"old data",
-                file_time: 0,
-                file_attr: 0x20,
-                password: None,
-                file_comment: None,
+                ..RAR13_STORED_ENTRY
             }],
             rar13_options(ArchiveVersion::Rar14),
         )
@@ -7071,18 +6456,12 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let before = derivations();
-        let outputs = Rc::new(RefCell::new(Vec::new()));
-        extract_volumes_to(&volumes, Some(b"password"), |_| {
-            let output = Rc::new(RefCell::new(Vec::new()));
-            outputs.borrow_mut().push(output.clone());
-            Ok(Box::new(CollectWriter { data: output }))
-        })
-        .unwrap();
+        let entries =
+            sinks::collect(|open| extract_volumes_to(&volumes, Some(b"password"), open)).unwrap();
         assert_eq!(derivations() - before, 1);
-        let crcs = outputs
-            .borrow()
+        let crcs = entries
             .iter()
-            .map(|output| crc32fast::hash(&output.borrow()))
+            .map(|(_, data)| crc32fast::hash(data))
             .collect::<Vec<_>>();
         assert_eq!(crcs, [0x2d62b28b, 0x9ac9e626, 0xe8045ecc, 0x64c8dbc2]);
     }

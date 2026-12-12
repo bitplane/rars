@@ -1,21 +1,12 @@
+#[path = "support/process.rs"]
+mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
-use rars::{ArchiveVersion, Builder};
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Output},
-};
 
-fn extract(archive: &Path, out: &Path, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rars"))
-        .arg("extract")
-        .args(extra)
-        .arg(archive)
-        .arg(out)
-        .output()
-        .unwrap()
-}
+use process::extract;
+use rars::{ArchiveVersion, Builder};
+use std::{fs, path::Path};
+
 fn write_archive(
     path: &Path,
     version: ArchiveVersion,
@@ -97,12 +88,7 @@ fn native_legacy_targets_ignore_codepages_and_preserve_backslashes() {
     let target = b"native-\xff\\name";
     write_archive(&archive, ArchiveVersion::Rar40, true, false, target);
     let out = root.join("out");
-    let result = extract(&archive, &out, &["--legacy-name-encoding=cp850"]);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    process::succeeded(extract(&archive, &out, &["--legacy-name-encoding=cp850"]));
     assert_eq!(
         fs::read_link(out.join("link-to-real.txt"))
             .unwrap()
@@ -262,12 +248,7 @@ fn legacy_link_overwrite_and_colliding_paths_use_shared_publication_rules() {
             .unwrap()
             .file_type()
             .is_symlink());
-        let replaced = extract(&archive, &out, &["--overwrite=always"]);
-        assert!(
-            replaced.status.success(),
-            "{}",
-            String::from_utf8_lossy(&replaced.stderr)
-        );
+        process::succeeded(extract(&archive, &out, &["--overwrite=always"]));
         assert_eq!(
             fs::read_link(out.join("link-to-real.txt")).unwrap(),
             Path::new("real.txt")
@@ -295,22 +276,17 @@ fn legacy_link_result_matches_unrar_when_available() {
     write_archive(&archive, ArchiveVersion::Rar40, true, false, b"real.txt");
     let reference = root.join("reference");
     fs::create_dir(&reference).unwrap();
-    let unrar = match Command::new("unrar")
+    match std::process::Command::new("unrar")
         .args(["x", "-idq"])
         .arg(&archive)
         .arg(format!("{}/", reference.display()))
         .output()
     {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        result => result.unwrap(),
+        result => process::succeeded(result.unwrap()),
     };
-    assert!(
-        unrar.status.success(),
-        "{}",
-        String::from_utf8_lossy(&unrar.stderr)
-    );
     let out = root.join("out");
-    assert!(extract(&archive, &out, &[]).status.success());
+    process::succeeded(extract(&archive, &out, &[]));
     assert_eq!(
         fs::read_link(out.join("link-to-real.txt")).unwrap(),
         fs::read_link(reference.join("link-to-real.txt")).unwrap()

@@ -1,30 +1,20 @@
 // Tests still build archives with the deprecated per-family writers and parsers.
 #![allow(deprecated)]
 
+#[path = "support/process.rs"]
+mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
+
+use process::{extract, succeeded};
 use rars::{ArchiveVersion, Builder};
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Output},
-};
+use std::{fs, path::Path, process::Output};
 
 const VERSIONS: [ArchiveVersion; 3] = [
     ArchiveVersion::Rar14,
     ArchiveVersion::Rar29,
     ArchiveVersion::Rar50,
 ];
-
-fn extract(archive: &Path, out: &Path, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rars"))
-        .arg("extract")
-        .args(extra)
-        .arg(archive)
-        .arg(out)
-        .output()
-        .unwrap()
-}
 
 fn write_archive(path: &Path, version: ArchiveVersion, files: &[(&str, &str)]) {
     let mut builder = Builder::new(version);
@@ -65,12 +55,6 @@ fn owned(entries: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn succeeded(result: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
-    assert!(result.status.success(), "{stderr}");
-    String::from_utf8_lossy(&result.stdout).into_owned()
-}
-
 #[test]
 fn flatten_writes_every_file_into_the_output_directory() {
     for version in VERSIONS {
@@ -82,14 +66,14 @@ fn flatten_writes_every_file_into_the_output_directory() {
             &[("a/one.txt", "1"), ("a/b/two.txt", "2"), ("top.txt", "3")],
         );
         let out = root.join("out");
-        succeeded(&extract(&archive, &out, &["--flatten"]));
+        succeeded(extract(&archive, &out, &["--flatten"]));
         assert_eq!(
             listing(&out),
             owned(&[("one.txt", "1"), ("top.txt", "3"), ("two.txt", "2")]),
             "{version:?}"
         );
         let nested = root.join("nested");
-        succeeded(&extract(&archive, &nested, &[]));
+        succeeded(extract(&archive, &nested, &[]));
         assert_eq!(fs::read_to_string(nested.join("a/b/two.txt")).unwrap(), "2");
     }
 }
@@ -128,14 +112,14 @@ fn flat_collisions_follow_the_overwrite_setting() {
         assert_eq!(entries, owned(&[("readme.txt", "first")]), "{version:?}");
 
         let (result, entries) = collide(version, false, &["--overwrite=always"]);
-        succeeded(&result);
+        succeeded(result);
         assert_eq!(entries, owned(&[("readme.txt", "second")]), "{version:?}");
         let (result, entries) = collide(version, true, &["--overwrite=always"]);
-        succeeded(&result);
+        succeeded(result);
         assert_eq!(entries, owned(&[("readme.txt", "second")]), "{version:?}");
 
         let (result, entries) = collide(version, false, &["--overwrite=rename"]);
-        let stdout = succeeded(&result);
+        let stdout = String::from_utf8_lossy(&succeeded(result).stdout).into_owned();
         assert!(stdout.contains("b/readme.txt -> readme(1).txt"), "{stdout}");
         assert_eq!(
             entries,
@@ -145,7 +129,7 @@ fn flat_collisions_follow_the_overwrite_setting() {
         for in_place in [&[][..], &["--in-place"]] {
             let (result, entries) =
                 collide(version, true, &[&["--overwrite=rename"], in_place].concat());
-            succeeded(&result);
+            succeeded(result);
             assert_eq!(
                 entries,
                 owned(&[
@@ -172,7 +156,7 @@ fn rename_without_flatten_renames_only_against_files_on_disk() {
         let out = root.join("out");
         fs::create_dir_all(out.join("a")).unwrap();
         fs::write(out.join("a/readme.txt"), "old").unwrap();
-        succeeded(&extract(&archive, &out, &["--overwrite=rename"]));
+        succeeded(extract(&archive, &out, &["--overwrite=rename"]));
         assert_eq!(
             listing(&out.join("a")),
             owned(&[("readme(1).txt", "first"), ("readme.txt", "old")]),
@@ -242,7 +226,7 @@ fn flat_links_resolve_to_flattened_targets_and_skip_any_with_a_path() {
         target.ino()
     );
 
-    let unrar = Command::new("unrar")
+    let unrar = std::process::Command::new("unrar")
         .args(["e", "-idq", "-o+"])
         .arg(fixture("flat_links.rar"))
         .arg(format!("{}/", root.join("unrar").display()))
@@ -398,7 +382,7 @@ fn flatten_reaches_across_a_volume_set_found_by_name() {
             root.join("set.rar")
         };
         let out = root.join("out");
-        succeeded(&extract(&first, &out, &["--flatten"]));
+        succeeded(extract(&first, &out, &["--flatten"]));
         let mut names: Vec<_> = fs::read_dir(&out)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -427,13 +411,13 @@ fn member_times_are_restored_on_flattened_and_renamed_files() {
         }
         fs::write(&archive, builder.to_bytes().unwrap()).unwrap();
         let out = root.join("out");
-        succeeded(&extract(
+        succeeded(extract(
             &archive,
             &out,
             &["--flatten", "--overwrite=rename"],
         ));
         let nested = root.join("nested");
-        succeeded(&extract(&archive, &nested, &[]));
+        succeeded(extract(&archive, &nested, &[]));
         let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
         assert_ne!(
             modified(&nested.join("a/readme.txt")),

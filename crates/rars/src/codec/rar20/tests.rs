@@ -1,6 +1,6 @@
 #[test]
 fn reader20_workspace_refusals_release_lz_audio_input_and_checkpoints() {
-    use crate::codec::workspace::Allowance;
+    use crate::codec::workspace::assert_each_refusal;
     let data = b"resource accounting for legacy audio and LZ\n".repeat(24);
     let streams = [
         super::unpack20_encode_literals(&data).unwrap(),
@@ -8,37 +8,28 @@ fn reader20_workspace_refusals_release_lz_audio_input_and_checkpoints() {
     ];
     for packed in streams {
         for streaming in [false, true] {
-            let run = |budget: &Allowance| -> super::Result<()> {
-                let mut decoder = super::Reader20State::with_allowance(budget);
-                if streaming {
-                    let mut output = super::Buffer::new(budget);
-                    decoder.decode_member_from_reader(
-                        &mut packed.as_slice(),
-                        data.len(),
-                        &mut output,
-                    )?;
-                    assert_eq!(&*output, &data);
-                } else {
-                    let output = decoder.decode_member_owned(&packed, data.len())?;
-                    assert_eq!(&*output, &data);
-                }
-                let checkpoint = decoder.try_clone()?;
-                assert_eq!(checkpoint.output, decoder.output);
-                Ok(())
-            };
-            let baseline = Allowance::refusing(usize::MAX);
-            run(&baseline).unwrap();
-            let attempts = baseline.attempts();
-            assert!(attempts > 10);
-            assert_eq!(baseline.used(), 0);
-            for index in 0..attempts {
-                let budget = Allowance::refusing(index);
-                assert!(
-                    matches!(run(&budget), Err(Error::Cancelled)),
-                    "allocation {index}, streaming={streaming}"
-                );
-                assert_eq!(budget.used(), 0);
-            }
+            assert_each_refusal(
+                format_args!("streaming={streaming}"),
+                11,
+                |budget| -> super::Result<()> {
+                    let mut decoder = super::Reader20State::with_allowance(budget);
+                    if streaming {
+                        let mut output = super::Buffer::new(budget);
+                        decoder.decode_member_from_reader(
+                            &mut packed.as_slice(),
+                            data.len(),
+                            &mut output,
+                        )?;
+                        assert_eq!(&*output, &data);
+                    } else {
+                        let output = decoder.decode_member_owned(&packed, data.len())?;
+                        assert_eq!(&*output, &data);
+                    }
+                    let checkpoint = decoder.try_clone()?;
+                    assert_eq!(checkpoint.output, decoder.output);
+                    Ok(())
+                },
+            );
         }
     }
 }

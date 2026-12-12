@@ -33,15 +33,7 @@ fn decode_solid_run(packed: &[Vec<u8>], members: &[&[u8]]) -> Vec<Vec<u8>> {
 
 #[cfg(feature = "write")]
 fn long_literal_runs_ladder(format: crate::ArchiveVersion) {
-    let mut state = 1u32;
-    let noise: Vec<u8> = (0..20_000)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let noise = crate::test_data::xorshift(20_000, 1);
     let pack = |level| {
         let mut builder = crate::Builder::new(format)
             .solid(true)

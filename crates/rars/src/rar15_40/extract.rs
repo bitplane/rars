@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn reader_session_workspace_refusals_charge_every_legacy_decoder_and_encrypted_payload() {
-        use crate::codec::workspace::Allowance;
+        use crate::codec::workspace::assert_each_refusal;
         let plain = b"abcabcabc";
         for version in [15, 20, 29] {
             let packed = match version {
@@ -592,28 +592,20 @@ mod tests {
                 entry.packed_range = 0..payload.len();
                 entry.file_crc = crate::crc32::crc32(plain);
                 let archive = archive_with_source(vec![Block::File(entry.clone())], payload);
-                let run = |budget: &Allowance| -> Result<()> {
-                    let mut session = DecoderSession::with_allowance(false, Some(b"pw"), budget);
-                    let mut out = Buffer::new(budget);
-                    session.write_file_to(&archive, &entry, &mut out)?;
-                    assert_eq!(&out[..], plain);
-                    let decoded = session.decode_file_owned(&archive, &entry)?;
-                    assert_eq!(&decoded[..], plain);
-                    Ok(())
-                };
-                let baseline = Allowance::refusing(usize::MAX);
-                run(&baseline).unwrap();
-                assert_eq!(baseline.used(), 0);
-                for index in 0..baseline.attempts() {
-                    let budget = Allowance::refusing(index);
-                    let error = run(&budget).unwrap_err();
-                    assert_eq!(
-                        error.kind(),
-                        crate::ErrorKind::Cancelled,
-                        "version {version}, encrypted {encrypted}, allocation {index}: {error}"
-                    );
-                    assert_eq!(budget.used(), 0);
-                }
+                assert_each_refusal(
+                    format_args!("version {version}, encrypted {encrypted}"),
+                    1,
+                    |budget| -> Result<()> {
+                        let mut session =
+                            DecoderSession::with_allowance(false, Some(b"pw"), budget);
+                        let mut out = Buffer::new(budget);
+                        session.write_file_to(&archive, &entry, &mut out)?;
+                        assert_eq!(&out[..], plain);
+                        let decoded = session.decode_file_owned(&archive, &entry)?;
+                        assert_eq!(&decoded[..], plain);
+                        Ok(())
+                    },
+                );
             }
         }
     }
@@ -649,7 +641,7 @@ mod tests {
     #[test]
     #[cfg(feature = "encryption")]
     fn reader_workspace_refusals_release_legacy_cipher_and_decryption_buffers() {
-        use crate::codec::workspace::Allowance;
+        use crate::codec::workspace::assert_each_refusal;
         for version in [15, 20, 29] {
             let plain = *b"0123456789abcdefRAR AES CBC data";
             let mut encrypted = plain;
@@ -663,34 +655,25 @@ mod tests {
                     .encrypt_in_place(&mut encrypted)
                     .unwrap(),
             }
-            let run = |budget: &Allowance| -> Result<()> {
-                let input = ChunkedReader::new(Cursor::new(&encrypted), 7);
-                let mut reader = DecryptingReader::with_allowance(
-                    input,
-                    version,
-                    b"pw",
-                    None,
-                    &KeyCache::default(),
-                    budget,
-                )?;
-                let mut out = Buffer::new(budget);
-                out.read_to_end(&mut reader)?;
-                assert_eq!(&out[..], &plain);
-                Ok(())
-            };
-            let baseline = Allowance::refusing(usize::MAX);
-            run(&baseline).unwrap();
-            assert_eq!(baseline.used(), 0);
-            for index in 0..baseline.attempts() {
-                let budget = Allowance::refusing(index);
-                let error = run(&budget).unwrap_err();
-                assert_eq!(
-                    error.kind(),
-                    crate::ErrorKind::Cancelled,
-                    "version {version}, allocation {index}: {error}"
-                );
-                assert_eq!(budget.used(), 0);
-            }
+            assert_each_refusal(
+                format_args!("version {version}"),
+                1,
+                |budget| -> Result<()> {
+                    let input = ChunkedReader::new(Cursor::new(&encrypted), 7);
+                    let mut reader = DecryptingReader::with_allowance(
+                        input,
+                        version,
+                        b"pw",
+                        None,
+                        &KeyCache::default(),
+                        budget,
+                    )?;
+                    let mut out = Buffer::new(budget);
+                    out.read_to_end(&mut reader)?;
+                    assert_eq!(&out[..], &plain);
+                    Ok(())
+                },
+            );
         }
     }
 
@@ -1484,27 +1467,13 @@ mod tests {
         bytes: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
         opened: std::rc::Rc<std::cell::RefCell<Vec<ExtractedEntryMeta>>>,
     }
-
-    struct CaptureWriter(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
-
-    impl Write for CaptureWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.borrow_mut().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     impl Capture {
         fn opener(&self) -> impl FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>> + '_ {
             let bytes = self.bytes.clone();
             let opened = self.opened.clone();
             move |meta| {
                 opened.borrow_mut().push(meta.clone());
-                Ok(Box::new(CaptureWriter(bytes.clone())))
+                Ok(Box::new(crate::sinks::Capture(bytes.clone())))
             }
         }
     }

@@ -1,4 +1,5 @@
 use super::{write_archive_reporting, ArchiveEntry, ArchiveExtras, WriterOptions};
+use crate::test_data::xorshift;
 use crate::write_stream::CallerOutput;
 use crate::{
     ArchiveReadOptions, ArchiveReader, EntrySource, Error, FeatureSet, FilterKind, FilterPolicy,
@@ -19,18 +20,6 @@ fn text(len: usize, seed: u32) -> Vec<u8> {
             } else {
                 b'a' + (at % 13) as u8
             }
-        })
-        .collect()
-}
-
-fn noise(len: usize, seed: u32) -> Vec<u8> {
-    let mut state = seed;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
         })
         .collect()
 }
@@ -201,7 +190,7 @@ fn a_large_member_is_spooled_only_on_a_stream_output() {
 
 #[test]
 fn a_large_member_that_does_not_pack_is_stored_over_its_attempt() {
-    let large = noise(600 * 1024, 7);
+    let large = xorshift(600 * 1024, 7);
     for members in [
         vec![text(4096, 1), large.clone(), text(4096, 3)],
         vec![text(4096, 1), large.clone()],
@@ -265,7 +254,7 @@ fn a_large_member_with_a_blake2sp_record_is_patched_and_stored_over() {
         WriterOptions::new(crate::ArchiveVersion::Rar50, features).with_compression_level(1);
     for members in [
         vec![text(4096, 1), text(1024 * 1024, 2), text(4096, 3)],
-        vec![text(4096, 1), noise(600 * 1024, 7)],
+        vec![text(4096, 1), xorshift(600 * 1024, 7)],
     ] {
         let mut output = Cursor::new(Vec::new());
         write_archive_reporting(
@@ -314,8 +303,8 @@ fn members_as_read(archive: &[u8], lock: Encryption) -> Vec<impl PartialEq + std
 fn seeded_encrypted_outputs_differ_only_in_the_padded_size_field() {
     for members in [
         vec![text(4096, 1), text(1024 * 1024, 2), text(4096, 3)],
-        vec![text(4096, 1), noise(600 * 1024, 7), text(4096, 3)],
-        vec![text(4096, 1), noise(600 * 1024, 7)],
+        vec![text(4096, 1), xorshift(600 * 1024, 7), text(4096, 3)],
+        vec![text(4096, 1), xorshift(600 * 1024, 7)],
     ] {
         for lock in member_encryption_cases() {
             let resources = WriterResources::default();
@@ -426,7 +415,7 @@ fn quick_open_repeats_every_header_as_finally_written() {
     let members = vec![
         text(4096, 1),
         text(1024 * 1024, 2),
-        noise(600 * 1024, 7),
+        xorshift(600 * 1024, 7),
         text(4096, 3),
     ];
     for lock in header_encryption_cases() {
@@ -570,7 +559,7 @@ fn an_explicit_filter_member_reserves_room_to_outgrow_its_size() {
 
 #[test]
 fn an_explicit_filter_member_that_outgrows_its_size_goes_out_in_place() {
-    let members = vec![text(4096, 1), noise(600 * 1024, 7), text(4096, 3)];
+    let members = vec![text(4096, 1), xorshift(600 * 1024, 7), text(4096, 3)];
     for lock in every_encryption_case() {
         let resources = WriterResources::default().with_max_spool_bytes(64 * 1024);
         let archive = seekable_with(&members, lock, filtered(lock), &resources).unwrap();
@@ -584,7 +573,7 @@ fn an_explicit_filter_member_that_outgrows_its_size_goes_out_in_place() {
 
 #[test]
 fn an_in_place_explicit_filter_archive_does_not_depend_on_the_thread_count() {
-    let members = vec![text(4096, 1), text(1024 * 1024, 2), noise(300 * 1024, 4)];
+    let members = vec![text(4096, 1), text(1024 * 1024, 2), xorshift(300 * 1024, 4)];
     let lock = Encryption::headers_only(false);
     let resources = WriterResources::default();
     let archive = seekable_with(&members, lock, filtered(lock), &resources).unwrap();
@@ -608,7 +597,7 @@ fn a_record_read_back_covers_headers_patched_in_place() {
     let members = vec![
         text(4096, 1),
         text(1024 * 1024, 2),
-        noise(600 * 1024, 7),
+        xorshift(600 * 1024, 7),
         text(4096, 3),
     ];
     for lock in header_encryption_cases() {
@@ -820,7 +809,7 @@ fn solid_outputs_pack_alike_and_differ_only_in_the_padded_size_field() {
 
 #[test]
 fn an_in_place_member_after_an_empty_one_starts_the_solid_stream() {
-    let members = vec![Vec::new(), noise(3 * 1024 * 1024, 2), text(4096, 3)];
+    let members = vec![Vec::new(), xorshift(3 * 1024 * 1024, 2), text(4096, 3)];
     let lock = Encryption::headers_only(false);
     let flags = |bytes: &[u8]| {
         crate::rar50::Archive::parse(bytes)

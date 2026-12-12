@@ -211,13 +211,7 @@ fn reference_encode_block(
 }
 
 fn noise(size: usize) -> Vec<u8> {
-    let mut state = 0x8bad_f00du32;
-    (0..size)
-        .map(|_| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 24) as u8
-        })
-        .collect()
+    crate::test_data::lcg(size, 0x8bad_f00d)
 }
 
 fn empty_matches(span: usize, allowance: &Allowance) -> Result<BlockMatches> {

@@ -30,6 +30,30 @@ use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 
+/// A plain file. Tests name it, fill it and change only what they are about.
+#[cfg(feature = "write")]
+const ENTRY: FileEntry<'static> = FileEntry {
+    name: b"",
+    data: b"",
+    file_time: 0x5a21_0000,
+    file_attr: 0x20,
+    host_os: 3,
+    password: None,
+    file_comment: None,
+};
+
+/// [`ENTRY`] for the stored writers.
+#[cfg(feature = "write")]
+const STORED_ENTRY: StoredEntry<'static> = StoredEntry {
+    name: b"",
+    data: b"",
+    file_time: 0x5a21_0000,
+    file_attr: 0x20,
+    host_os: 3,
+    password: None,
+    file_comment: None,
+};
+
 /// What the writer declares for RAR 2.9, and so the distance limit PPMd has to
 /// encode within. Passing anything else here compares the codec against an
 /// archive the writer would not have written.
@@ -354,11 +378,7 @@ fn generated_rar29_e8_filtered_archive_round_trips() {
     let entries = [FileEntry {
         name: b"rar29-e8-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_filter(
@@ -385,10 +405,7 @@ fn forced_rar29_lz_round_trips_with_each_filter_policy() {
         name: b"forced-lz.bin",
         data: &payload,
         file_time: 0,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only())
         .with_method(Rar29Method::Lz);
@@ -413,10 +430,7 @@ fn forced_rar29_lz_stores_unprofitable_and_empty_members() {
             name: b"small.bin",
             data: payload,
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
         let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only())
             .with_method(Rar29Method::Lz);
@@ -441,10 +455,7 @@ fn rar29_level_zero_stores_even_with_a_filter_policy() {
         name: b"stored.bin",
         data: &payload,
         file_time: 0,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only())
         .with_compression_level(0);
@@ -474,19 +485,13 @@ fn solid_rar29_writer_respects_forced_lz_and_ppmd_engines() {
             name: b"first.txt",
             data: &payload,
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"second.txt",
             data: &payload,
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     for method in [Rar29Method::Lz, Rar29Method::Ppmd] {
@@ -514,11 +519,7 @@ fn generated_rar29_auto_filtered_archive_round_trips() {
     let entries = [FileEntry {
         name: b"rar29-auto-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_auto(
@@ -549,11 +550,7 @@ fn generated_rar29_auto_filtered_archive_considers_delta_candidates() {
     let entries = [FileEntry {
         name: b"rar29-auto-delta-candidate.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
 
@@ -579,11 +576,7 @@ fn generated_rar29_auto_filtered_archive_considers_audio_candidates() {
     let entries = [FileEntry {
         name: b"rar29-auto-audio-candidate.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
 
@@ -617,11 +610,7 @@ fn generated_rar29_auto_filtered_archive_considers_rgb_candidates() {
     let entries = [FileEntry {
         name: b"rar29-auto-rgb-candidate.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
 
@@ -645,11 +634,7 @@ fn generated_rar29_auto_filtered_archive_considers_itanium_candidates() {
     let entries = [FileEntry {
         name: b"rar29-auto-itanium-candidate.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
 
@@ -693,11 +678,7 @@ fn generated_rar29_segmented_e8_filtered_archive_round_trips() {
     let entries = [FileEntry {
         name: b"rar29-segmented-e8-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_filter_range(
@@ -725,20 +706,12 @@ fn generated_rar29_solid_e8_filtered_archive_round_trips() {
         FileEntry {
             name: b"rar29-solid-e8-first.bin",
             data: &first,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"rar29-solid-e8-second.bin",
             data: &second,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -769,11 +742,8 @@ fn generated_rar29_encrypted_e8_filtered_archive_round_trips() {
     let entries = [FileEntry {
         name: b"rar29-encrypted-e8-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
         password: Some(b"password"),
-        file_comment: None,
+        ..ENTRY
     }];
     let features = FeatureSet::store_only();
 
@@ -803,11 +773,8 @@ fn generated_rar30_header_encrypted_e8_filtered_archive_round_trips() {
     let entries = [FileEntry {
         name: b"rar30-header-encrypted-e8-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
         password: Some(b"password"),
-        file_comment: None,
+        ..ENTRY
     }];
     let mut features = FeatureSet::store_only();
     features.header_encryption = true;
@@ -848,20 +815,12 @@ fn reference_unrar_accepts_rar29_solid_e8_filter_record() {
         FileEntry {
             name: b"solid-e8-first.bin",
             data: &first,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"solid-e8-second.bin",
             data: &second,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -904,11 +863,7 @@ fn reference_unrar_accepts_rar29_segmented_e8_filter_record() {
     let entries = [FileEntry {
         name: b"segmented-e8.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let bytes = write_rar29_filter_range(
         &entries,
@@ -946,11 +901,7 @@ fn reference_unrar_accepts_rar29_segmented_e8e9_filter_record() {
     let entries = [FileEntry {
         name: b"segmented-e8e9.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let bytes = write_rar29_filter_range(
         &entries,
@@ -977,11 +928,7 @@ fn generated_rar29_e8e9_filtered_archive_round_trips() {
     let entries = [FileEntry {
         name: b"rar29-e8e9-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_filter(
@@ -1011,11 +958,7 @@ fn generated_rar29_segmented_delta_filtered_archive_round_trips() {
     let entries = [FileEntry {
         name: b"rar29-segmented-delta-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_filter_range(
@@ -1052,11 +995,7 @@ fn reference_unrar_accepts_rar29_segmented_delta_filter_record() {
     let entries = [FileEntry {
         name: b"segmented-delta.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let bytes = write_rar29_filter_range(
         &entries,
@@ -1091,11 +1030,7 @@ fn generated_rar29_segmented_itanium_filtered_archive_round_trips() {
     let entries = [FileEntry {
         name: b"rar29-segmented-itanium-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_filter_range(
@@ -1135,11 +1070,7 @@ fn reference_unrar_accepts_rar29_segmented_itanium_filter_record() {
     let entries = [FileEntry {
         name: b"segmented-itanium.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let bytes = write_rar29_filter_range(
         &entries,
@@ -1172,11 +1103,7 @@ fn generated_rar29_segmented_rgb_filtered_archive_round_trips() {
     let entries = [FileEntry {
         name: b"rar29-segmented-rgb-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_filter_range(
@@ -1214,11 +1141,7 @@ fn reference_unrar_accepts_rar29_segmented_rgb_filter_record() {
     let entries = [FileEntry {
         name: b"segmented-rgb.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let bytes = write_rar29_filter_range(
         &entries,
@@ -1250,11 +1173,7 @@ fn generated_rar29_segmented_audio_filtered_archive_round_trips() {
     let entries = [FileEntry {
         name: b"rar29-segmented-audio-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_filter_range(
@@ -1282,11 +1201,7 @@ fn generated_rar29_large_delta_filter_uses_multiple_vm_records() {
     let entries = [FileEntry {
         name: b"rar29-large-delta-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_filter(
@@ -1312,11 +1227,7 @@ fn generated_rar29_large_audio_filter_uses_multiple_redeclared_vm_records() {
     let entries = [FileEntry {
         name: b"rar29-large-audio-filtered.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_filter(
@@ -1505,11 +1416,7 @@ fn write_reference_segmented_archive(
     let entries = [FileEntry {
         name,
         data: payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let bytes = write(&entries).unwrap();
     std::fs::write(archive_path, bytes).unwrap();
@@ -1533,11 +1440,7 @@ fn reference_unrar_accepts_rar29_segmented_audio_filter_record() {
     let entries = [FileEntry {
         name: b"segmented-audio.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let bytes = write_rar29_filter_range(
         &entries,
@@ -1600,10 +1503,8 @@ fn extracts_file_data_when_a_nested_legacy_comment_header_is_malformed() {
         name: b"file",
         data: b"payload",
         file_time: 0,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
         file_comment: Some(b"note"),
+        ..STORED_ENTRY
     };
     let original = write_stored_archive(&[entry], WriterOptions::default()).unwrap();
     let archive = Archive::parse(&original).unwrap();
@@ -1635,10 +1536,8 @@ fn extracts_stored_newsub_comments_with_and_without_encryption() {
             name: b"CMT",
             data: plain,
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
             password,
-            file_comment: None,
+            ..STORED_ENTRY
         };
         let mut bytes = write_stored_archive(
             &[entry],
@@ -1707,10 +1606,7 @@ fn extracts_compressed_legacy_comment_blocks_with_rar15_and_rar20_coding() {
             name: b"file",
             data: plain,
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         };
         let original = write_compressed_archive(
             &[entry],
@@ -1781,10 +1677,7 @@ fn extracts_stored_solid_flagged_member_via_parallel_entry_point() {
         name: b"file",
         data: b"payload",
         file_time: 0,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..STORED_ENTRY
     };
     let mut bytes = write_stored_archive(
         &[entry],
@@ -1816,10 +1709,8 @@ fn rejects_unsupported_stored_split_cipher_without_decoding_or_diagnostics() {
         name: b"file",
         data: &[42; 120],
         file_time: 0,
-        file_attr: 0x20,
-        host_os: 3,
         password: Some(b"secret"),
-        file_comment: None,
+        ..STORED_ENTRY
     };
     let parts = volume_size::sized_for_payload(64, |volume_size| {
         write_stored_volumes(entry, WriterOptions::default(), volume_size)
@@ -1866,10 +1757,8 @@ fn extracts_stored_members_through_public_member_writer_for_each_cipher() {
                 name: b"stored.txt",
                 data: b"stored member data",
                 file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
                 password,
-                file_comment: None,
+                ..STORED_ENTRY
             };
             let bytes = write_stored_archive(
                 &[entry],
@@ -1928,20 +1817,12 @@ fn writes_store_only_rar15_archive_that_reader_extracts() {
         StoredEntry {
             name: b"hello.txt",
             data: b"Hello from a generated RAR 1.5 archive.\n",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         },
         StoredEntry {
             name: b"tiny.bin",
             data: b"\x00\x01\x02\x03",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         },
     ];
 
@@ -1968,11 +1849,7 @@ fn writes_stored_rar15_archive_comment_that_reader_decodes() {
     let entries = [StoredEntry {
         name: b"hello.txt",
         data: b"hello with comment\n",
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..STORED_ENTRY
     }];
 
     let bytes = write_stored_archive_with_comment(
@@ -1999,11 +1876,8 @@ fn writes_rar15_file_comments_that_reader_decodes() {
     let stored = [StoredEntry {
         name: b"stored-comment.txt",
         data: b"stored file comment payload\n",
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
         file_comment: Some(b"stored note\r\n"),
+        ..STORED_ENTRY
     }];
     let stored_bytes =
         write_stored_archive(&stored, WriterOptions::new(ArchiveVersion::Rar15, features)).unwrap();
@@ -2022,11 +1896,8 @@ fn writes_rar15_file_comments_that_reader_decodes() {
     let compressed = [FileEntry {
         name: b"compressed-comment.txt",
         data: b"compressed file comment payload compressed file comment payload\n",
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
         file_comment: Some(b"compressed note"),
+        ..ENTRY
     }];
     let compressed_bytes = write_compressed_archive(
         &compressed,
@@ -2053,11 +1924,8 @@ fn writes_rar20_old_style_comments_that_reader_decodes() {
     let stored = [StoredEntry {
         name: b"rar20-commented.txt",
         data: b"rar20 archive comment payload\n",
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
         file_comment: None,
+        ..STORED_ENTRY
     }];
     let archive_bytes = write_stored_archive_with_comment(
         &stored,
@@ -2077,11 +1945,8 @@ fn writes_rar20_old_style_comments_that_reader_decodes() {
     let compressed = [FileEntry {
         name: b"rar20-file-commented.txt",
         data: b"rar20 compressed file comment payload payload payload\n",
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
         file_comment: Some(b"rar20 file note"),
+        ..ENTRY
     }];
     let file_bytes = write_compressed_archive_with_comment(
         &compressed,
@@ -2110,11 +1975,8 @@ fn writes_rar29_comments_that_reader_decodes() {
     let stored = [StoredEntry {
         name: b"rar29-commented.txt",
         data: b"rar29 archive comment payload\n",
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
         file_comment: None,
+        ..STORED_ENTRY
     }];
     let archive_bytes = write_stored_archive_with_comment(
         &stored,
@@ -2134,11 +1996,8 @@ fn writes_rar29_comments_that_reader_decodes() {
     let compressed = [FileEntry {
         name: b"rar29-file-commented.txt",
         data: b"rar29 compressed file comment payload payload payload\n",
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
         file_comment: Some(b"rar29 file note"),
+        ..ENTRY
     }];
     let file_bytes = write_compressed_archive_with_comment(
         &compressed,
@@ -2168,20 +2027,12 @@ fn writes_rar29_archive_comment_with_empty_auto_members() {
         FileEntry {
             name: b"file1.txt",
             data: b"",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"file2.txt",
             data: b"",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
 
@@ -2213,11 +2064,7 @@ fn writes_rar3_newsub_archive_comment_that_reader_decodes() {
         let entries = [FileEntry {
             name: b"rar3-commented.txt",
             data: b"rar3 NEWSUB comment payload payload payload\n",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         }];
         let bytes = write_compressed_archive_with_comment(
             &entries,
@@ -2252,11 +2099,9 @@ fn rar15_writer_downgrades_unix_metadata_for_unrar_compatibility() {
     let entries = [StoredEntry {
         name: b"unix-mode.txt",
         data: b"RAR15 stored data\n",
-        file_time: 0x5a21_0000,
         file_attr: unix_regular_file,
         host_os: 3,
-        password: None,
-        file_comment: None,
+        ..STORED_ENTRY
     }];
 
     let rar15 = write_stored_archive(
@@ -2293,20 +2138,12 @@ fn writes_compressed_rar15_archive_that_reader_extracts() {
         FileEntry {
             name: b"alpha.txt",
             data: b"alpha beta gamma alpha beta gamma alpha beta gamma\n",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"binary.bin",
             data: b"\x00\x01\x02\x03\x00\x01\x02\x03\x00\x01\x02\x03",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
 
@@ -2334,11 +2171,7 @@ fn rar15_writer_levels_control_unpack15_encoder_policy() {
     let entries = [FileEntry {
         name: b"rar15-level-policy.bin",
         data: &data,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let mut packed_sizes = [0; 6];
@@ -2366,19 +2199,13 @@ fn rar15_solid_level_zero_stores_each_member_without_a_solid_dependency() {
             name: b"first",
             data: b"repeated repeated repeated",
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"second",
             data: b"repeated repeated repeated again",
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -2403,19 +2230,15 @@ fn stored_writer_refuses_solid_option_before_emitting_members() {
             name: b"first",
             data: b"shared shared shared",
             file_time: 0,
-            file_attr: 0x20,
             host_os: 0,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         },
         StoredEntry {
             name: b"second",
             data: b"shared shared shared again",
             file_time: 0,
-            file_attr: 0x20,
             host_os: 0,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -2444,19 +2267,13 @@ fn later_legacy_solid_level_zero_stores_each_member() {
             name: b"first",
             data: b"shared shared shared",
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"second",
             data: b"shared shared shared again",
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -2490,38 +2307,22 @@ fn writes_literal_compressed_rar20_archive_that_reader_extracts() {
         FileEntry {
             name: b"rar20-alpha.txt",
             data: b"RAR 2.0 literal writer baseline alpha alpha alpha\n",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"rar20-binary.bin",
             data: b"\x00\xff\x00\xff\x10\x20\x30\x40\x00\xff",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"rar20-run.bin",
             data: &[b'A'; 1024],
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"rar20-repeat.bin",
             data: &b"abc123xyz-"[..].repeat(128),
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let bytes = write_compressed_archive(
@@ -2568,11 +2369,7 @@ fn rar20_writer_uses_audio_block_for_pcm_like_payload_when_smaller() {
     let entries = [FileEntry {
         name: b"rar20-audio.wav",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_compressed_archive(
@@ -2600,11 +2397,7 @@ fn rar20_writer_uses_audio_block_for_synthetic_speech_fixture() {
     let entries = [FileEntry {
         name: b"SyntheticSpeech.wav",
         data: payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_compressed_archive(
@@ -2633,11 +2426,7 @@ fn rar20_writer_uses_repeat_last_for_regular_pcm_fixture() {
     let entries = [FileEntry {
         name: b"PCM_LR.WAV",
         data: payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_compressed_archive(
@@ -2662,11 +2451,7 @@ fn rar20_writer_stamps_requested_method_levels() {
     let entries = [FileEntry {
         name: b"rar20-level.txt",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     for level in 1..=5 {
@@ -2697,11 +2482,7 @@ fn rar20_writer_stores_member_when_lz_payload_would_grow() {
     let entries = [FileEntry {
         name: b"rar20-randomish.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_compressed_archive(
@@ -2725,38 +2506,22 @@ fn writes_literal_compressed_rar29_archive_that_reader_extracts() {
         FileEntry {
             name: b"rar29-alpha.txt",
             data: b"RAR 2.9 literal writer baseline alpha alpha alpha\n",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"rar29-binary.bin",
             data: b"\x00\xff\x00\xff\x10\x20\x30\x40\x00\xff",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"rar29-run.bin",
             data: &[b'Z'; 1024],
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"rar29-repeat.bin",
             data: &b"abc123xyz-"[..].repeat(128),
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let bytes = write_compressed_archive(
@@ -2800,20 +2565,12 @@ fn writes_solid_compressed_rar29_rar30_and_rar40_archives_that_reader_extracts()
             FileEntry {
                 name: b"solid-one.txt",
                 data: b"solid writer baseline alpha beta gamma alpha beta gamma\n",
-                file_time: 0x5a21_0000,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
             FileEntry {
                 name: b"solid-two.txt",
                 data: b"solid writer baseline alpha beta gamma delta epsilon\n",
-                file_time: 0x5a21_0000,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
         ];
         let mut features = FeatureSet::store_only();
@@ -2848,20 +2605,12 @@ fn writes_solid_compressed_rar20_archive_that_reader_extracts() {
         FileEntry {
             name: b"solid-rar20-one.txt",
             data: &first_data,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"solid-rar20-two.txt",
             data: &second_data,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -2900,29 +2649,17 @@ fn writes_solid_rar20_archive_across_table_boundary_and_multiple_history_members
         FileEntry {
             name: b"solid-rar20-table.bin",
             data: &first_data,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"solid-rar20-boundary.txt",
             data: &second_data,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"solid-rar20-third.txt",
             data: &third_data,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -2966,11 +2703,7 @@ fn compressed_rar29_writer_stores_incompressible_member_when_smaller() {
     let entries = [FileEntry {
         name: b"randomish.bin",
         data: &data,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_compressed_archive(
@@ -2996,29 +2729,17 @@ fn solid_rar29_writer_stores_incompressible_member_and_resets_solid_run() {
         FileEntry {
             name: b"solid-before.txt",
             data: &first_data,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"solid-random.bin",
             data: &randomish,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"solid-after.txt",
             data: &second_data,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -3056,29 +2777,17 @@ fn solid_rar29_explicit_filter_codes_members_into_one_chain() {
         FileEntry {
             name: b"solid-filter-before.txt",
             data: &first_data,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"solid-filter-random.bin",
             data: &randomish,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"solid-filter-after.txt",
             data: &second_data,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -3124,11 +2833,7 @@ fn a_solid_chain_survives_asking_for_no_filter() {
     let entry = |name: &'static [u8]| FileEntry {
         name,
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     };
     let entries = [entry(b"first.bin"), entry(b"second.bin")];
     let mut features = FeatureSet::store_only();
@@ -3174,20 +2879,12 @@ fn an_empty_member_is_written_under_every_explicit_filter() {
             FileEntry {
                 name: b"empty.bin",
                 data: b"",
-                file_time: 0x5a21_0000,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
             FileEntry {
                 name: b"payload.bin",
                 data: &payload,
-                file_time: 0x5a21_0000,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
+                ..ENTRY
             },
         ];
 
@@ -3229,29 +2926,17 @@ fn an_empty_member_keeps_a_filtered_solid_chain_intact() {
         FileEntry {
             name: b"first.bin",
             data: &payload,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"empty.bin",
             data: b"",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"second.bin",
             data: &payload,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -3311,20 +2996,12 @@ fn a_solid_rar29_chain_survives_a_filter_and_stays_solid() {
         FileEntry {
             name: b"chain-one.bin",
             data: &first,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"chain-two.bin",
             data: &second,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -3388,20 +3065,12 @@ fn solid_rar29_entries<'a>(first: &'a [u8], second: &'a [u8]) -> [FileEntry<'a>;
         FileEntry {
             name: b"searched-first.bin",
             data: first,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"searched-second.bin",
             data: second,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ]
 }
@@ -3487,11 +3156,7 @@ fn auto_filtered_rar29_writer_stores_incompressible_member_when_smaller() {
     let entries = [FileEntry {
         name: b"auto-randomish.bin",
         data: &data,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_compressed_archive_with_filter_policy(
@@ -3528,11 +3193,7 @@ fn auto_filtered_rar29_writer_chooses_ppmd_for_text_when_smaller() {
     let entries = [FileEntry {
         name: b"auto-ppmd.txt",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_compressed_archive_with_filter_policy(
@@ -3559,11 +3220,7 @@ fn default_rar29_writer_uses_auto_policy_for_text() {
     let entries = [FileEntry {
         name: b"default-auto-text.txt",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_compressed_archive(
@@ -3603,11 +3260,7 @@ fn auto_filtered_rar29_writer_improves_x86_relative_calls() {
     let entries = [FileEntry {
         name: b"x86-calls.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let plain_packed = rars::codec::rar29::unpack29_encode_literals(&payload).unwrap();
@@ -3648,11 +3301,7 @@ fn default_rar29_writer_uses_auto_policy_for_x86() {
     let entries = [FileEntry {
         name: b"default-auto-x86.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
 
@@ -3675,11 +3324,7 @@ fn rar29_family_writer_levels_increase_lz_match_effort() {
     let entries = [FileEntry {
         name: b"rar29-level-effort.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     for target in [
@@ -3741,11 +3386,7 @@ fn the_writer_fits_the_dictionary_to_the_member() {
         let entries = [StoredEntry {
             name: b"fitted-dict.bin",
             data: &data,
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..STORED_ENTRY
         }];
         let expected_flags = ((expected.trailing_zeros() as u16) - 16) << 5;
 
@@ -3779,11 +3420,7 @@ fn rar29_family_writer_stamps_requested_dictionary_size() {
     let entries = [FileEntry {
         name: b"dictionary.txt",
         data: b"dictionary override payload\n",
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     for (size, flags) in [(2 * 1024 * 1024, 0x00a0), (4 * 1024 * 1024, 0x00c0)] {
         let bytes = write_compressed_archive(
@@ -3808,11 +3445,7 @@ fn rar29_family_compressed_writer_level_zero_stores_member() {
     let entries = [FileEntry {
         name: b"level-zero.txt",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     for target in [
@@ -3841,11 +3474,7 @@ fn rar29_family_writer_stamps_requested_lz_method_levels() {
     let entries = [FileEntry {
         name: b"method-level.txt",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     for target in [
@@ -3877,11 +3506,7 @@ fn rar29_family_writer_stores_small_incompressible_member_when_smaller() {
     let entries = [FileEntry {
         name: b"fgrep",
         data: &data,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_compressed_archive(
@@ -3905,11 +3530,7 @@ fn rar29_family_writer_level_three_uses_lz_and_level_five_uses_auto_policy() {
     let entries = [FileEntry {
         name: b"rar29-level-policy.txt",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     for target in [
         ArchiveVersion::Rar29,
@@ -3959,11 +3580,7 @@ fn rar29_family_writer_middle_levels_use_lz_filter_policy_without_ppmd() {
     let entries = [FileEntry {
         name: b"rar29-level-four-x86.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     for target in [
@@ -3998,11 +3615,7 @@ fn rar29_family_level_four_stamps_method_and_round_trips_lazy_payload() {
     let entries = [FileEntry {
         name: b"lazy-lz.txt",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     for target in [
@@ -4047,11 +3660,7 @@ fn default_rar29_writer_uses_auto_policy_for_audio_shaped_data() {
     let entries = [FileEntry {
         name: b"default-auto-audio.wav",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
 
@@ -4112,11 +3721,7 @@ fn auto_filtered_rar29_writer_spans_separated_x86_call_clusters() {
     let entries = [FileEntry {
         name: b"x86-call-clusters.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
 
@@ -4153,11 +3758,7 @@ fn ppmd_rar29_writer_stamps_the_level_and_still_reads_back_as_ppmd() {
     let entries = [FileEntry {
         name: b"rar29-ppmd.txt",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_compressed_archive_with_filter_policy(
@@ -4206,11 +3807,7 @@ fn ppmd_rar29_writer_uses_period_compatible_lz_escapes_for_repeated_data() {
     let entries = [FileEntry {
         name: b"rar29-ppmd-lz.txt",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
 
@@ -4237,11 +3834,7 @@ fn ppmd_rar29_writer_embeds_vm_filter_record() {
     let entries = [FileEntry {
         name: b"rar29-ppmd-e8.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_compressed_archive_with_filter_policy(
@@ -4268,19 +3861,13 @@ fn solid_rar29_forced_ppmd_keeps_explicit_filters_self_contained() {
             name: b"first",
             data: &first,
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"second",
             data: &second,
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -4305,20 +3892,12 @@ fn writes_solid_compressed_rar15_archive_that_reader_extracts() {
         FileEntry {
             name: b"one.txt",
             data: b"shared prefix shared prefix shared prefix alpha\n",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"two.txt",
             data: b"shared prefix shared prefix shared prefix beta\n",
-            file_time: 0x5a21_0000,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let mut features = FeatureSet::store_only();
@@ -4394,11 +3973,8 @@ fn writes_password_protected_archives_that_reader_extracts_with_password() {
                     .map(|&(name, data)| StoredEntry {
                         name,
                         data,
-                        file_time: 0x5a21_0000,
-                        file_attr: 0x20,
-                        host_os: 3,
                         password: Some(PASSWORD),
-                        file_comment: None,
+                        ..STORED_ENTRY
                     })
                     .collect();
                 write_stored_archive(&entries, options)
@@ -4408,11 +3984,8 @@ fn writes_password_protected_archives_that_reader_extracts_with_password() {
                     .map(|&(name, data)| FileEntry {
                         name,
                         data,
-                        file_time: 0x5a21_0000,
-                        file_attr: 0x20,
-                        host_os: 3,
                         password: Some(PASSWORD),
-                        file_comment: None,
+                        ..ENTRY
                     })
                     .collect();
                 write_compressed_archive(&entries, options)
@@ -4500,11 +4073,7 @@ fn writes_stored_rar15_volume_set_that_reader_reassembles() {
     let entry = StoredEntry {
         name: b"split-store.bin",
         data: b"abcdefghijklmnopqrstuvwxyz0123456789",
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..STORED_ENTRY
     };
 
     let parts = volume_size::sized_for_payload(10, |volume_size| {
@@ -4539,11 +4108,7 @@ fn a_volume_set_that_fits_in_one_volume_is_written_not_refused() {
     let entry = StoredEntry {
         name: b"fits-in-one.bin",
         data: b"abcdefghijklmnopqrstuvwxyz0123456789",
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..STORED_ENTRY
     };
 
     let parts = write_stored_volumes(entry, WriterOptions::default(), 4096).unwrap();
@@ -4586,10 +4151,8 @@ fn solid_compressed_volume_sets_keep_the_solid_main_flag() {
             name: b"split-solid.txt",
             data: &data,
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
             password: encrypted_headers.then_some(b"password".as_slice()),
-            file_comment: None,
+            ..ENTRY
         };
         let options = WriterOptions::new(target, features);
         let parts = volume_size::sized_for_payload_probed(
@@ -4626,10 +4189,7 @@ fn compressed_rar29_volumes_keep_requested_dictionary_size() {
         name: b"dictionary.txt",
         data: &data,
         file_time: 0,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     };
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only())
         .with_dictionary_size(2 * 1024 * 1024);
@@ -4689,10 +4249,8 @@ fn rars_generated_comments_archive() -> Vec<u8> {
         name: b"payload.txt",
         data: RARS_GENERATED_PAYLOAD,
         file_time: 0,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
         file_comment: Some(b"file-note"),
+        ..ENTRY
     }];
     let mut options = WriterOptions::default();
     options.target = ArchiveVersion::Rar15;
@@ -4799,10 +4357,7 @@ fn rar15_writer_rejects_header_encryption_by_name() {
         name: b"hello.txt",
         data: b"hello",
         file_time: 0,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..STORED_ENTRY
     };
 
     let error = write_stored_archive(&[entry], options).unwrap_err();
@@ -4945,10 +4500,9 @@ fn a_written_file_comment_matches_the_block_winrar_writes() {
         name: b"FILE1.TXT",
         data: b"file1\r\n",
         file_time: 0,
-        file_attr: 0x20,
         host_os: 0,
-        password: None,
         file_comment: Some(b"file1comment"),
+        ..STORED_ENTRY
     }];
     let mut options = WriterOptions::default();
     options.target = ArchiveVersion::Rar20;
@@ -4979,10 +4533,9 @@ fn an_encrypted_member_with_a_comment_keeps_its_header_checksum() {
             name: b"secret.txt",
             data: b"salted and commented\n",
             file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
             password: Some(b"pw"),
             file_comment: Some(b"note"),
+            ..ENTRY
         }];
         let mut options = WriterOptions::default();
         options.target = target;
@@ -5813,19 +5366,15 @@ fn sfx_cut_inside_trailing_recovery_record_still_tests() {
             name: b"first.txt",
             data: &first,
             file_time: 0,
-            file_attr: 0x20,
             host_os: 2,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
         FileEntry {
             name: b"second.txt",
             data: &second,
             file_time: 0,
-            file_attr: 0x20,
             host_os: 2,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         },
     ];
     let written = write_compressed_archive(
@@ -5915,10 +5464,8 @@ fn cut_after_the_last_member_reads_it_and_says_where() {
         name,
         data,
         file_time: 0,
-        file_attr: 0x20,
         host_os: 2,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     };
     let entries = [
         entry(&b"first.txt"[..], &first[..]),
@@ -7487,11 +7034,7 @@ fn rar29_chooses_engine_and_filter_independently() {
     let entries = [FileEntry {
         name: b"two-axis.txt",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
 
@@ -7550,11 +7093,7 @@ fn rar29_auto_filter_round_trips_a_member_with_two_distant_code_regions() {
     let entries = [FileEntry {
         name: b"two-regions.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_compressed_archive_with_filter_policy(
@@ -7579,11 +7118,7 @@ fn rar29_rgb_filter_handles_a_length_that_leaves_a_short_trailing_chunk() {
     let entries = [FileEntry {
         name: b"short-tail.rgb",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     let bytes = write_rar29_compressed_archive_with_filter_policy(
@@ -7624,11 +7159,7 @@ fn rar29_applies_a_filter_that_starts_beyond_the_dictionary() {
     let entries = [FileEntry {
         name: b"late-filter.bin",
         data: &payload,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
-        password: None,
-        file_comment: None,
+        ..ENTRY
     }];
 
     for policy in [
@@ -7715,8 +7246,7 @@ fn streaming_and_buffered_writers_agree_byte_for_byte() {
                                 file_time: 0,
                                 file_attr: 0,
                                 host_os: 3,
-                                password: None,
-                                file_comment: None,
+                                ..STORED_ENTRY
                             })
                             .collect();
                         write_stored_archive_with_comment(&entries, options, comment)
@@ -7730,8 +7260,7 @@ fn streaming_and_buffered_writers_agree_byte_for_byte() {
                                 file_time: 0,
                                 file_attr: 0,
                                 host_os: 3,
-                                password: None,
-                                file_comment: None,
+                                ..ENTRY
                             })
                             .collect();
                         match coding {
@@ -7909,15 +7438,7 @@ fn local_reference_test_volumes(
 #[cfg(all(feature = "write", feature = "encryption"))]
 fn reference_tool_accepts_rar29_header_encrypted_archives_and_volumes() {
     let text = b"rar29 header encrypted text that compresses well\n".repeat(200);
-    let mut state = 0x9e37_79b9u32;
-    let noise: Vec<u8> = (0..6000)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let noise = data::xorshift(6000, 0x9e37_79b9);
     let members: Vec<(&[u8], Vec<u8>)> = vec![(b"text.txt", text), (b"noise.bin", noise)];
     let entries: Vec<_> = file_entries(&members)
         .into_iter()
@@ -7935,7 +7456,7 @@ fn reference_tool_accepts_rar29_header_encrypted_archives_and_volumes() {
             file_attr: entry.file_attr,
             host_os: entry.host_os,
             password: entry.password,
-            file_comment: None,
+            ..STORED_ENTRY
         })
         .collect();
     let options = |solid| {
@@ -7995,26 +7516,15 @@ fn reference_tool_accepts_rar29_header_encrypted_archives_and_volumes() {
 #[cfg(all(feature = "write", feature = "encryption"))]
 fn reference_tool_accepts_rar29_header_encrypted_comments() {
     let comment = b"rar29 encrypted archive note\r\n";
-    let mut state = 0x9e37_79b9u32;
-    let data: Vec<u8> = (0..6000)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let data = data::xorshift(6000, 0x9e37_79b9);
     let mut features = FeatureSet::store_only();
     features.header_encryption = true;
     let options = WriterOptions::new(ArchiveVersion::Rar29, features);
     let entry = FileEntry {
         name: b"member.bin",
         data: &data,
-        file_time: 0x5a21_0000,
-        file_attr: 0x20,
-        host_os: 3,
         password: Some(b"secret"),
-        file_comment: None,
+        ..ENTRY
     };
     let mut cases = vec![(
         "rar29-hp-comment-single".to_owned(),
@@ -8079,9 +7589,7 @@ fn file_entries<'a>(members: &'a [(&'a [u8], Vec<u8>)]) -> Vec<FileEntry<'a>> {
             data,
             file_time: 0,
             file_attr: 0,
-            host_os: 3,
-            password: None,
-            file_comment: None,
+            ..ENTRY
         })
         .collect()
 }

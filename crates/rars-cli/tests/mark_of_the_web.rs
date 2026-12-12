@@ -2,13 +2,17 @@
 //! unrar, and then the archive's `Zone.Identifier` on the files chosen.
 #![cfg(windows)]
 
+#[path = "support/process.rs"]
+mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
+
+use process::run;
 use rars::{ArchiveVersion, Builder};
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
 
 const ZONE: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 const DOWNLOADED: &[u8] =
@@ -38,34 +42,18 @@ fn downloaded(root: &Path) -> Option<()> {
     fs::write(stream(&path), DOWNLOADED).ok()
 }
 
-fn succeeded(output: Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 fn unrars(root: &Path, args: &[&str]) {
-    succeeded(
-        Command::new(env!("CARGO_BIN_EXE_unrars"))
-            .current_dir(root)
-            .args(args)
-            .output()
-            .unwrap(),
-    );
+    run(Command::new(env!("CARGO_BIN_EXE_unrars"))
+        .current_dir(root)
+        .args(args));
 }
 
 fn rars_x(root: &Path, out: &str, extra: &[&str]) {
-    succeeded(
-        Command::new(env!("CARGO_BIN_EXE_rars"))
-            .current_dir(root)
-            .arg("x")
-            .args(extra)
-            .args(["downloaded.rar", out])
-            .output()
-            .unwrap(),
-    );
+    run(Command::new(env!("CARGO_BIN_EXE_rars"))
+        .current_dir(root)
+        .arg("x")
+        .args(extra)
+        .args(["downloaded.rar", out]));
 }
 
 #[test]
