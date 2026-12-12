@@ -7871,40 +7871,18 @@ mod tests {
     }
 
     fn extracted_set(volumes: &[Vec<u8>], password: Option<&[u8]>) -> Vec<(Vec<u8>, Vec<u8>)> {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        struct Capture(Rc<RefCell<Vec<u8>>>);
-        impl std::io::Write for Capture {
-            fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-                self.0.borrow_mut().extend_from_slice(buffer);
-                Ok(buffer.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         let parsed: Vec<_> = volumes
             .iter()
             .map(|volume| crate::rar15_40::Archive::parse_with_password(volume, password).unwrap())
             .collect();
-        let mut out = Vec::new();
-        crate::rar15_40::extract_volumes_to(
-            &parsed,
-            match password {
-                Some(password) => crate::ArchiveReadOptions::with_password(password),
-                None => crate::ArchiveReadOptions::default(),
-            },
-            |meta| {
-                let data = Rc::new(RefCell::new(Vec::new()));
-                out.push((meta.name.clone(), data.clone()));
-                Ok(Box::new(Capture(data)))
-            },
-        )
-        .unwrap();
-        out.into_iter()
-            .map(|(name, data)| (name, data.take()))
+        let options = match password {
+            Some(password) => crate::ArchiveReadOptions::with_password(password),
+            None => crate::ArchiveReadOptions::default(),
+        };
+        crate::sinks::collect(|open| crate::rar15_40::extract_volumes_to(&parsed, options, open))
+            .unwrap()
+            .into_iter()
+            .map(|(meta, data)| (meta.name, data))
             .collect()
     }
 

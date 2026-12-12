@@ -3133,11 +3133,10 @@ mod tests {
     use super::*;
     use crate::atomic64::AtomicU64;
     use crate::codec::rar13::{find_long_lz, LongLz};
+    use crate::sinks::Capture;
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    struct CollectWriter(Rc<RefCell<Vec<u8>>>);
 
     #[test]
     fn compressed_writer_reports_balanced_progress_events() {
@@ -3219,31 +3218,13 @@ mod tests {
         file_attr: u8,
         is_directory: bool,
     }
-
-    impl Write for CollectWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.borrow_mut().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     fn collect_extract(archive: &Archive, password: Option<&[u8]>) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        archive.extract_to(password, |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter(data)))
-        })?;
+        let entries = crate::sinks::collect(|open| archive.extract_to(password, open))?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 file_time: meta.file_time,
                 file_attr: meta.file_attr,
                 is_directory: meta.is_directory,
@@ -3255,18 +3236,12 @@ mod tests {
         volumes: &[Archive],
         password: Option<&[u8]>,
     ) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        extract_volumes_to(volumes, password, |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter(data)))
-        })?;
+        let entries = crate::sinks::collect(|open| extract_volumes_to(volumes, password, open))?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 file_time: meta.file_time,
                 file_attr: meta.file_attr,
                 is_directory: meta.is_directory,
@@ -4660,7 +4635,7 @@ mod tests {
         let outcome = archive
             .extract_with_control(crate::ArchiveReadOptions::new(), |member| {
                 seen.push(member.meta.name.clone());
-                Ok(crate::ExtractionDecision::Extract(Box::new(CollectWriter(
+                Ok(crate::ExtractionDecision::Extract(Box::new(Capture(
                     Rc::clone(&output),
                 ))))
             })

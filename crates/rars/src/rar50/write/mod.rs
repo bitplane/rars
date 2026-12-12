@@ -1979,15 +1979,14 @@ mod tests {
     use crate::filter_search::{
         auto_delta_filter_range, disjoint_filter_ranges, AUTO_DELTA_EDGE_SKIP,
     };
+    use crate::sinks::Capture;
     use crate::x86_filter_scan::auto_x86_filter_ranges;
     use crate::{ArchiveVersion, FeatureSet};
     use crate::{WriteOperation, WriteProgressEvent};
     use std::cell::RefCell;
-    use std::io::{Cursor, Result as IoResult, Write};
+    use std::io::{Cursor, Write};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct CollectWriter(Rc<RefCell<Vec<u8>>>);
 
     #[test]
     fn stored_writer_does_not_require_lz_workspace() {
@@ -2398,18 +2397,6 @@ mod tests {
             finishes.load(Ordering::Relaxed)
         );
     }
-
-    impl Write for CollectWriter {
-        fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-            self.0.borrow_mut().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> IoResult<()> {
-            Ok(())
-        }
-    }
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     // Historical numeric snapshots; timestamp presence has dedicated regression tests.
     struct CollectedEntry {
@@ -2422,18 +2409,14 @@ mod tests {
     }
 
     fn collect_extract(archive: &Archive) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        archive.extract_to(crate::ArchiveReadOptions::default(), |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter(data)))
+        let entries = crate::sinks::collect(|open| {
+            archive.extract_to(crate::ArchiveReadOptions::default(), open)
         })?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 file_time: meta.file_time.unwrap_or(0),
                 attr: meta.attr,
                 host_os: meta.host_os,
@@ -2735,23 +2718,13 @@ mod tests {
         )
         .unwrap();
         let archive = Archive::parse(&bytes).unwrap();
-        let entries = RefCell::new(Vec::new());
-        archive
-            .extract_to(
-                crate::ArchiveReadOptions::with_password(b"password"),
-                |meta| {
-                    let output = Rc::new(RefCell::new(Vec::new()));
-                    entries
-                        .borrow_mut()
-                        .push((meta.name.clone(), Rc::clone(&output)));
-                    Ok(Box::new(CollectWriter(output)))
-                },
-            )
-            .unwrap();
-        let entries = entries.into_inner();
+        let entries = crate::sinks::collect(|open| {
+            archive.extract_to(crate::ArchiveReadOptions::with_password(b"password"), open)
+        })
+        .unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, b"secret.txt");
-        assert_eq!(*entries[0].1.borrow(), data);
+        assert_eq!(entries[0].0.name, b"secret.txt");
+        assert_eq!(entries[0].1, data);
     }
 
     #[test]
@@ -2892,7 +2865,7 @@ mod tests {
                 .extract_to(
                     crate::ArchiveReadOptions::default()
                         .with_max_rar50_buffered_member_bytes(buffered_limit),
-                    |_| Ok(Box::new(CollectWriter(Rc::clone(&output)))),
+                    |_| Ok(Box::new(Capture(Rc::clone(&output)))),
                 )
                 .unwrap();
             assert_eq!(*output.borrow(), data, "buffered limit {buffered_limit}");

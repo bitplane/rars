@@ -1,5 +1,6 @@
 use super::super::{ArchiveEntry, Block, FilterKind, FilterPolicy, Rar50Writer, WriterOptions};
 use super::*;
+use crate::sinks::Capture;
 use crate::{ArchiveVersion, FeatureSet};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -20,17 +21,6 @@ fn entry(name: &[u8], data: &[u8]) -> ArchiveEntry {
         name.to_vec(),
         crate::EntrySource::from_bytes(Arc::<[u8]>::from(data.to_vec())),
     )
-}
-#[derive(Clone)]
-struct Sink(Rc<RefCell<Vec<u8>>>);
-impl Write for Sink {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 fn archive(version: ArchiveVersion, filter: Option<FilterKind>) -> (Archive, Vec<u8>) {
     let data = b"independent buffered dictionary filter member repeated bytes\n".repeat(64);
@@ -73,7 +63,7 @@ fn extract(
     let mut open = |meta: &ExtractedEntryMeta| {
         let data = Rc::new(RefCell::new(Vec::new()));
         writers.push((meta.name.clone(), data.clone()));
-        Ok(Box::new(Sink(data)) as Box<dyn Write>)
+        Ok(Box::new(Capture(data)) as Box<dyn Write>)
     };
     let result = if parallel {
         archive.extract_to_parallel_buffered(options, &mut open)
@@ -311,7 +301,7 @@ fn independent_history_late_publication_cancellation_keeps_the_verified_prefix()
             if meta.name == b"second" {
                 token.cancel();
             }
-            Ok(Box::new(Sink(bytes)) as Box<dyn Write>)
+            Ok(Box::new(Capture(bytes)) as Box<dyn Write>)
         };
         let error = if parallel {
             archive.extract_to_parallel_buffered(options, &mut open)

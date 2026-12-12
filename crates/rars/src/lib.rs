@@ -28,6 +28,10 @@
 mod scratch;
 
 #[cfg(test)]
+#[path = "../tests/support/sinks.rs"]
+mod sinks;
+
+#[cfg(test)]
 mod test_features;
 
 #[cfg(all(test, feature = "write"))]
@@ -2640,9 +2644,7 @@ pub fn rar50_meta(meta: &rar50::ExtractedEntryMeta) -> ExtractedEntryMeta {
 #[cfg(all(test, feature = "write"))]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
     use std::path::{Path, PathBuf};
-    use std::rc::Rc;
 
     #[test]
     fn facade_buffer_flush_preserves_written_bytes() {
@@ -2797,10 +2799,6 @@ mod tests {
         }
     }
 
-    struct CollectWriter {
-        data: Rc<RefCell<Vec<u8>>>,
-    }
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     // Historical numeric snapshots; timestamp presence has dedicated regression tests.
     struct CollectedEntry {
@@ -2875,30 +2873,13 @@ mod tests {
         assert_eq!(meta.name_lossy(), "\u{fffd}.txt");
     }
 
-    impl Write for CollectWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.data.borrow_mut().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     fn collect_extract(archive: &Archive, password: Option<&[u8]>) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        archive.extract_to(password, |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter { data }))
-        })?;
+        let entries = sinks::collect(|open| archive.extract_to(password, open))?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 modified: meta.modified,
                 file_attr: meta.file_attr,
                 is_directory: meta.is_directory,
@@ -2907,18 +2888,13 @@ mod tests {
     }
 
     fn collect_rar15_40(archive: &rar15_40::Archive) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        archive.extract_to(ArchiveReadOptions::default(), |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter { data }))
-        })?;
+        let entries =
+            sinks::collect(|open| archive.extract_to(ArchiveReadOptions::default(), open))?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 modified: timestamp::stored_to_unix(
                     ArchiveFamily::Rar15To40,
                     Some(meta.file_time),
@@ -2934,18 +2910,14 @@ mod tests {
         archives: &[rar15_40::Archive],
         password: Option<&[u8]>,
     ) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        rar15_40::extract_volumes_to(archives, read_options(password), |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter { data }))
+        let entries = sinks::collect(|open| {
+            rar15_40::extract_volumes_to(archives, read_options(password), open)
         })?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 modified: timestamp::stored_to_unix(
                     ArchiveFamily::Rar15To40,
                     Some(meta.file_time),
@@ -2961,18 +2933,14 @@ mod tests {
         archives: &[rar50::Archive],
         password: Option<&[u8]>,
     ) -> Result<Vec<CollectedEntry>> {
-        let entries = RefCell::new(Vec::new());
-        rar50::extract_volumes_to(archives, read_options(password), |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter { data }))
+        let entries = sinks::collect(|open| {
+            rar50::extract_volumes_to(archives, read_options(password), open)
         })?;
         Ok(entries
-            .into_inner()
             .into_iter()
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
-                data: data.borrow().clone(),
+                data,
                 modified: timestamp::stored_to_unix(
                     ArchiveFamily::Rar50Plus,
                     meta.file_time,
@@ -2989,15 +2957,8 @@ mod tests {
         file: &rar50::FileHeader,
     ) -> Result<CollectedEntry> {
         let meta = file.metadata();
-        let data = Rc::new(RefCell::new(Vec::new()));
-        file.write_to(
-            archive,
-            None,
-            &mut CollectWriter {
-                data: Rc::clone(&data),
-            },
-        )?;
-        let data = data.borrow().clone();
+        let mut data = Vec::new();
+        file.write_to(archive, None, &mut data)?;
         Ok(CollectedEntry {
             name: meta.name,
             data,
@@ -7071,18 +7032,12 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let before = derivations();
-        let outputs = Rc::new(RefCell::new(Vec::new()));
-        extract_volumes_to(&volumes, Some(b"password"), |_| {
-            let output = Rc::new(RefCell::new(Vec::new()));
-            outputs.borrow_mut().push(output.clone());
-            Ok(Box::new(CollectWriter { data: output }))
-        })
-        .unwrap();
+        let entries =
+            sinks::collect(|open| extract_volumes_to(&volumes, Some(b"password"), open)).unwrap();
         assert_eq!(derivations() - before, 1);
-        let crcs = outputs
-            .borrow()
+        let crcs = entries
             .iter()
-            .map(|output| crc32fast::hash(&output.borrow()))
+            .map(|(_, data)| crc32fast::hash(data))
             .collect::<Vec<_>>();
         assert_eq!(crcs, [0x2d62b28b, 0x9ac9e626, 0xe8045ecc, 0x64c8dbc2]);
     }

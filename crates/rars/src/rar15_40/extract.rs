@@ -1484,27 +1484,13 @@ mod tests {
         bytes: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
         opened: std::rc::Rc<std::cell::RefCell<Vec<ExtractedEntryMeta>>>,
     }
-
-    struct CaptureWriter(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
-
-    impl Write for CaptureWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.borrow_mut().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     impl Capture {
         fn opener(&self) -> impl FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>> + '_ {
             let bytes = self.bytes.clone();
             let opened = self.opened.clone();
             move |meta| {
                 opened.borrow_mut().push(meta.clone());
-                Ok(Box::new(CaptureWriter(bytes.clone())))
+                Ok(Box::new(crate::sinks::Capture(bytes.clone())))
             }
         }
     }
