@@ -3363,12 +3363,15 @@ struct CreateCase<'a> {
     /// Substrings `rars a` must print to stderr.
     create_stderr: &'static [&'static str],
     /// Substrings `info -v` must print, all of them. `info` gets the password
-    /// only when headers are encrypted.
+    /// when headers are encrypted, and otherwise only with `info_with_password`.
     info: &'static [&'static str],
     /// Substrings of which `info -v` must print at least one.
     info_any: &'static [&'static str],
     /// Which archives `info -v` reads.
     info_on: InfoOn,
+    /// Whether `info -v` gets the password even though the headers are in the
+    /// clear.
+    info_with_password: bool,
     /// Commands that must report a missing password when run without one.
     needs_password: &'static [&'static [&'static str]],
     /// Whether `test` with a wrong password must report a bad password.
@@ -3408,6 +3411,7 @@ const ROW: CreateCase<'static> = CreateCase {
     info: &[],
     info_any: &[],
     info_on: InfoOn::WholeSet,
+    info_with_password: false,
     needs_password: &[],
     wrong_password: false,
     extra: None,
@@ -3496,7 +3500,7 @@ fn run_create_case(case: &CreateCase<'_>) {
     if !case.info.is_empty() || !case.info_any.is_empty() {
         let mut info = rars();
         info.args(INFO);
-        if case.flags.contains(&"--encrypt-headers") {
+        if case.info_with_password || case.flags.contains(&"--encrypt-headers") {
             info.args(["--password", case.password.unwrap()]);
         }
         let info = match case.info_on {
@@ -3677,6 +3681,20 @@ fn creates_legacy_archives_that_can_be_tested() {
                 b"hello from rar20 cli hello from rar20 cli\n".repeat(32)
             })],
             info: &["method=0x33", "ver=20"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar20-solid",
+            flags: &["--format", "rar20", "--solid"],
+            files: &[
+                ("one.txt", || {
+                    b"rar20 shared phrase alpha beta gamma\n".repeat(64)
+                }),
+                ("two.txt", || {
+                    b"rar20 shared phrase alpha beta gamma\nsecond member\n".repeat(32)
+                }),
+            ],
+            info: &["rar15-40 main: flags=0x0008"],
             ..ROW
         },
         CreateCase {
@@ -4375,6 +4393,337 @@ fn creates_rar50_multivolume_archives_that_can_be_tested() {
             password: Some("pass"),
             volumes: 2,
             needs_password: &[TEST],
+            ..ROW
+        },
+    ];
+    for case in &cases {
+        run_create_case(case);
+    }
+}
+
+/// Checks the first member's algorithm version and dictionary as the library
+/// decodes them.
+fn assert_compression_info(created: &Created, algorithm_version: u8, dictionary_size: u64) {
+    let parsed = rars::rar50::Archive::parse_path(&created.volumes[0]).unwrap();
+    let file = parsed.files().next().unwrap();
+    let info = file.decoded_compression_info().unwrap();
+    assert_eq!(info.algorithm_version, algorithm_version);
+    assert_eq!(info.dictionary_size, dictionary_size);
+}
+
+/// `--level` and `--dict-size` reach the members, and the defaults without them.
+#[test]
+fn creates_archives_at_the_level_and_dictionary_asked_for() {
+    let cases = [
+        CreateCase {
+            name: "rar50-level-0",
+            flags: &["--format", "rar50", "--level", "0"],
+            files: &[("source.txt", || b"rar50 level zero store\n".to_vec())],
+            info: &["method=0"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar50-level-5",
+            flags: &["--format", "rar50", "--level", "5"],
+            files: &[("source.txt", || b"rar50 level accepted by cli\n".repeat(64))],
+            info: &["method=5"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar40-dictionary-512k",
+            flags: &["--format", "rar40", "--dict-size", "512k"],
+            files: &[("source.txt", || {
+                b"rar15-40 dictionary size accepted by cli\n".repeat(64)
+            })],
+            extra: Some(|created| {
+                let parsed = rar15_40::Archive::parse_path(&created.volumes[0]).unwrap();
+                let file = parsed.files().next().unwrap();
+                assert_eq!(file.block.flags & 0x00e0, 0x0060);
+            }),
+            ..ROW
+        },
+        CreateCase {
+            name: "rar50-dictionary-512k",
+            flags: &["--format", "rar50", "--dict-size", "512k"],
+            files: &[("source.txt", || {
+                b"rar50 dictionary size accepted by cli\n".repeat(64)
+            })],
+            info: &["dict=524288"],
+            ..ROW
+        },
+        // Without --dict-size, RAR 7 keeps the algorithm RAR 5 readers know.
+        CreateCase {
+            name: "rar70-default-dictionary",
+            flags: &["--format", "rar70"],
+            files: &[("source.txt", || {
+                b"rar70 default dictionary remains rar5-compatible\n".repeat(64)
+            })],
+            info: &["algo=0", "dict=131072"],
+            extra: Some(|created| assert_compression_info(created, 0, 128 * 1024)),
+            ..ROW
+        },
+        CreateCase {
+            name: "rar70-dictionary-192k",
+            flags: &["--format", "rar70", "--dict-size", "192k"],
+            files: &[("source.txt", || {
+                b"rar70 v1 dictionary size accepted by cli\n".repeat(64)
+            })],
+            info: &["algo=1", "dict=196608"],
+            extra: Some(|created| assert_compression_info(created, 1, 192 * 1024)),
+            ..ROW
+        },
+    ];
+    for case in &cases {
+        run_create_case(case);
+    }
+}
+
+/// Archive comments, file comments and stored archive names, in each format that
+/// holds them, with and without encryption.
+#[test]
+fn creates_archives_with_comments_and_names() {
+    let cases = [
+        CreateCase {
+            name: "rar14-comments",
+            flags: &[
+                "--format",
+                "rar14",
+                "--comment",
+                "archive note",
+                "--file-comment",
+                "file note",
+            ],
+            files: &[("commented.txt", || {
+                b"commented payload over sixteen".to_vec()
+            })],
+            info: &["comment: archive note", "comment: file note"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar15-comment",
+            flags: &["--format", "rar15", "--comment", "rar15 note"],
+            files: &[("commented.txt", || b"rar15 commented payload\n".to_vec())],
+            info: &["comment: rar15 note"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar15-file-comment",
+            flags: &["--format", "rar15", "--file-comment", "file note"],
+            files: &[("commented.txt", || b"file commented payload\n".to_vec())],
+            info: &["comment: file note"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar30-file-comment",
+            flags: &["--format", "rar30", "--file-comment", "file note"],
+            files: &[("commented.txt", || b"file commented payload\n".to_vec())],
+            info: &["comment: file note"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar40-file-comment",
+            flags: &["--format", "rar40", "--file-comment", "file note"],
+            files: &[("commented.txt", || b"file commented payload\n".to_vec())],
+            info: &["comment: file note"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar20-comment",
+            flags: &["--format", "rar20", "--comment", "rar20 note"],
+            files: &[("commented.txt", || b"rar20 commented payload\n".to_vec())],
+            info: &["comment: rar20 note"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar20-file-comment",
+            flags: &["--format", "rar20", "--file-comment", "rar20 file note"],
+            files: &[("commented.txt", || b"rar20 commented payload\n".to_vec())],
+            info: &["comment: rar20 file note"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar29-comment",
+            flags: &["--format", "rar29", "--comment", "rar29 note"],
+            files: &[("commented.txt", || b"rar29 commented payload\n".to_vec())],
+            info: &["comment: rar29 note"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar29-file-comment",
+            flags: &["--format", "rar29", "--file-comment", "rar29 file note"],
+            files: &[("commented.txt", || b"rar29 commented payload\n".to_vec())],
+            info: &["comment: rar29 file note"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar30-newsub-comment",
+            flags: &["--format", "rar30", "--comment", "rar30 NEWSUB note"],
+            files: &[("commented.txt", || {
+                b"rar30 NEWSUB commented payload\n".to_vec()
+            })],
+            info: &["comment: rar30 NEWSUB note", "subblock: ArchiveComment CMT"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar50-stored-comment",
+            flags: &[
+                "--format",
+                "rar50",
+                "--store",
+                "--comment",
+                "RAR5 CLI comment",
+            ],
+            files: &[("payload.txt", || b"rar50 comment cli payload\n".to_vec())],
+            info: &["comment: RAR5 CLI comment"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar50-compressed-comment",
+            flags: &[
+                "--format",
+                "rar50",
+                "--comment",
+                "RAR5 compressed CLI comment",
+            ],
+            files: &[("payload.txt", || {
+                b"rar50 compressed comment cli payload\n".to_vec()
+            })],
+            info: &["comment: RAR5 compressed CLI comment"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar50-encrypted-comment",
+            flags: &[
+                "--format",
+                "rar50",
+                "--store",
+                "--comment",
+                "Encrypted RAR5 CLI comment",
+            ],
+            files: &[("secret.txt", || {
+                b"rar50 encrypted comment cli payload\n".to_vec()
+            })],
+            password: Some("pass"),
+            info: &["comment: Encrypted RAR5 CLI comment"],
+            info_with_password: true,
+            needs_password: &[TEST],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar50-header-encrypted-comment",
+            flags: &[
+                "--format",
+                "rar50",
+                "--store",
+                "--encrypt-headers",
+                "--comment",
+                "Header encrypted RAR5 CLI comment",
+            ],
+            files: &[("secret.txt", || {
+                b"rar50 header encrypted comment cli payload\n".to_vec()
+            })],
+            password: Some("pass"),
+            info: &["comment: Header encrypted RAR5 CLI comment"],
+            needs_password: &[INFO],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar50-file-comment",
+            flags: &[
+                "--format",
+                "rar50",
+                "--store",
+                "--file-comment",
+                "RAR5 CLI file comment",
+            ],
+            files: &[("commented.txt", || {
+                b"rar50 file comment cli payload\n".to_vec()
+            })],
+            info: &["service: CMT"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar50-encrypted-file-comment",
+            flags: &[
+                "--format",
+                "rar50",
+                "--store",
+                "--file-comment",
+                "Encrypted RAR5 CLI file comment",
+            ],
+            files: &[("commented.txt", || {
+                b"rar50 encrypted file comment cli payload\n".to_vec()
+            })],
+            password: Some("pass"),
+            info: &["service: CMT"],
+            info_with_password: true,
+            needs_password: &[TEST],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar50-header-encrypted-file-comment",
+            flags: &[
+                "--format",
+                "rar50",
+                "--store",
+                "--encrypt-headers",
+                "--file-comment",
+                "Header encrypted RAR5 CLI file comment",
+            ],
+            files: &[("commented.txt", || {
+                b"rar50 header encrypted file comment cli payload\n".to_vec()
+            })],
+            password: Some("pass"),
+            info: &["service: CMT"],
+            needs_password: &[INFO],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar70-archive-name",
+            flags: &[
+                "--format",
+                "rar70",
+                "--store",
+                "--archive-name",
+                "cli-metadata.rar",
+            ],
+            files: &[("payload.txt", || b"rar70 metadata cli payload\n".to_vec())],
+            info: &["archive name: cli-metadata.rar"],
+            ..ROW
+        },
+        // Encrypting members leaves the name readable without the password.
+        CreateCase {
+            name: "rar70-encrypted-archive-name",
+            flags: &[
+                "--format",
+                "rar70",
+                "--store",
+                "--archive-name",
+                "cli-encrypted-metadata.rar",
+            ],
+            files: &[("payload.txt", || {
+                b"rar70 encrypted metadata cli payload\n".to_vec()
+            })],
+            password: Some("pass"),
+            info: &["archive name: cli-encrypted-metadata.rar"],
+            ..ROW
+        },
+        CreateCase {
+            name: "rar70-header-encrypted-archive-name",
+            flags: &[
+                "--format",
+                "rar70",
+                "--store",
+                "--encrypt-headers",
+                "--archive-name",
+                "cli-header-metadata.rar",
+            ],
+            files: &[("payload.txt", || {
+                b"rar70 header encrypted metadata cli payload\n".to_vec()
+            })],
+            password: Some("pass"),
+            info: &["archive name: cli-header-metadata.rar"],
+            needs_password: &[INFO],
             ..ROW
         },
     ];
@@ -5297,132 +5646,6 @@ fn rar29_lz_compression_levels_change_output_size() {
 }
 
 #[test]
-fn accepts_rar50_compression_level() {
-    let dir = scratch("accept-rar50-level");
-    let source = dir.join("source.txt");
-    let archive = dir.join("level.rar");
-    let payload = b"rar50 level accepted by cli\n".repeat(64);
-    fs::write(&source, &payload).unwrap();
-
-    let create = rars()
-        .args(["a", "--format", "rar50", "--level", "5"])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("method=5"));
-    assert_archive_tests_and_extracts_file(&archive, None, "source.txt", &payload);
-}
-
-#[test]
-fn accepts_rar50_dictionary_size() {
-    let dir = scratch("accept-rar50-dict-size");
-    let source = dir.join("source.txt");
-    let archive = dir.join("dict.rar");
-    let payload = b"rar50 dictionary size accepted by cli\n".repeat(64);
-    fs::write(&source, &payload).unwrap();
-
-    let create = rars()
-        .args(["a", "--format", "rar50", "--dict-size", "512k"])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("dict=524288"));
-    assert_archive_tests_and_extracts_file(&archive, None, "source.txt", &payload);
-}
-
-#[test]
-fn rar70_default_dictionary_keeps_rar5_compatible_algorithm() {
-    let dir = scratch("rar70-default-dict-uses-v0");
-    let source = dir.join("source.txt");
-    let archive = dir.join("dict.rar");
-    let payload = b"rar70 default dictionary remains rar5-compatible\n".repeat(64);
-    fs::write(&source, &payload).unwrap();
-
-    let create = rars()
-        .args(["a", "--format", "rar70"])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    let info_stdout = stdout(&info);
-    assert!(info_stdout.contains("algo=0"));
-    assert!(info_stdout.contains("dict=131072"));
-
-    let parsed = rars::rar50::Archive::parse_path(&archive).unwrap();
-    let file = parsed.files().next().unwrap();
-    let compression_info = file.decoded_compression_info().unwrap();
-    assert_eq!(compression_info.algorithm_version, 0);
-    assert_eq!(compression_info.dictionary_size, 128 * 1024);
-    assert_archive_tests_and_extracts_file(&archive, None, "source.txt", &payload);
-}
-
-#[test]
-fn accepts_rar70_v1_dictionary_size() {
-    let dir = scratch("accept-rar70-v1-dict-size");
-    let source = dir.join("source.txt");
-    let archive = dir.join("dict.rar");
-    let payload = b"rar70 v1 dictionary size accepted by cli\n".repeat(64);
-    fs::write(&source, &payload).unwrap();
-
-    let create = rars()
-        .args(["a", "--format", "rar70", "--dict-size", "192k"])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    let info_stdout = stdout(&info);
-    assert!(info_stdout.contains("algo=1"));
-    assert!(info_stdout.contains("dict=196608"));
-
-    let parsed = rars::rar50::Archive::parse_path(&archive).unwrap();
-    let file = parsed.files().next().unwrap();
-    let compression_info = file.decoded_compression_info().unwrap();
-    assert_eq!(compression_info.algorithm_version, 1);
-    assert_eq!(compression_info.dictionary_size, 192 * 1024);
-    assert_archive_tests_and_extracts_file(&archive, None, "source.txt", &payload);
-}
-
-#[test]
-fn accepts_rar15_40_dictionary_size() {
-    let dir = scratch("accept-rar15-40-dict-size");
-    let source = dir.join("source.txt");
-    let archive = dir.join("dict.rar");
-    let payload = b"rar15-40 dictionary size accepted by cli\n".repeat(64);
-    fs::write(&source, &payload).unwrap();
-
-    let create = rars()
-        .args(["a", "--format", "rar40", "--dict-size", "512k"])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-    let parsed = rars::rar15_40::Archive::parse_path(&archive).unwrap();
-    let file = parsed.files().next().unwrap();
-    assert_eq!(file.block.flags & 0x00e0, 0x0060);
-    assert_archive_tests_and_extracts_file(&archive, None, "source.txt", &payload);
-}
-
-#[test]
 fn rejects_dictionary_size_for_rar13_writer() {
     let dir = scratch("reject-rar13-dict-size");
     let source = dir.join("source.txt");
@@ -5479,302 +5702,6 @@ fn rar50_compression_levels_change_output_size() {
 }
 
 #[test]
-fn level_zero_stores_payload_for_rar50() {
-    let dir = scratch("level-zero-rar50");
-    let source = dir.join("source.txt");
-    let archive = dir.join("level0.rar");
-    fs::write(&source, b"rar50 level zero store\n").unwrap();
-
-    let create = rars()
-        .args(["a", "--format", "rar50", "--level", "0"])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("method=0"));
-    assert_archive_tests_and_extracts_file(
-        &archive,
-        None,
-        "source.txt",
-        b"rar50 level zero store\n",
-    );
-}
-
-#[test]
-fn creates_rar20_solid_archive_that_tests() {
-    let dir = scratch("create-rar20-solid");
-    let first = dir.join("one.txt");
-    let second = dir.join("two.txt");
-    let archive = dir.join("rar20-solid.rar");
-    fs::write(&first, b"rar20 shared phrase alpha beta gamma\n".repeat(64)).unwrap();
-    fs::write(
-        &second,
-        b"rar20 shared phrase alpha beta gamma\nsecond member\n".repeat(32),
-    )
-    .unwrap();
-
-    let create = rars()
-        .args(["a", "--format", "rar20", "--solid"])
-        .arg(&archive)
-        .arg(&first)
-        .arg(&second)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("rar15-40 main: flags=0x0008"));
-
-    assert_archive_tests_and_extracts_files(
-        &archive,
-        None,
-        &[
-            (
-                "one.txt",
-                b"rar20 shared phrase alpha beta gamma\n"
-                    .repeat(64)
-                    .as_slice(),
-            ),
-            (
-                "two.txt",
-                b"rar20 shared phrase alpha beta gamma\nsecond member\n"
-                    .repeat(32)
-                    .as_slice(),
-            ),
-        ],
-    );
-}
-
-#[test]
-fn creates_rar15_archive_comment() {
-    let dir = scratch("create-rar15-comment");
-    let source = dir.join("commented.txt");
-    let archive = dir.join("commented.rar");
-    fs::write(&source, b"rar15 commented payload\n").unwrap();
-
-    let create = rars()
-        .args(["a", "--format", "rar15", "--comment", "rar15 note"])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("comment: rar15 note"));
-
-    assert_archive_tests_and_extracts_file(
-        &archive,
-        None,
-        "commented.txt",
-        b"rar15 commented payload\n",
-    );
-}
-
-#[test]
-fn creates_legacy_file_comment() {
-    let dir = scratch("create-legacy-file-comment");
-    let source = dir.join("commented.txt");
-    fs::write(&source, b"file commented payload\n").unwrap();
-
-    for format in ["rar15", "rar30", "rar40"] {
-        let archive = dir.join(format!("file-comment-{format}.rar"));
-        let create = rars()
-            .args(["a", "--format", format, "--file-comment", "file note"])
-            .arg(&archive)
-            .arg(&source)
-            .output()
-            .unwrap();
-        assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-        let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-        assert!(info.status.success(), "stderr: {}", stderr(&info));
-        assert!(stdout(&info).contains("comment: file note"));
-
-        let test = rars().arg("test").arg(&archive).output().unwrap();
-        assert!(test.status.success(), "stderr: {}", stderr(&test));
-        assert!(stdout(&test).contains("OK commented.txt"));
-    }
-}
-
-#[test]
-fn creates_rar20_archive_and_file_comments() {
-    let dir = scratch("create-rar20-comments");
-    let source = dir.join("commented.txt");
-    let archive = dir.join("commented20.rar");
-    fs::write(&source, b"rar20 commented payload\n").unwrap();
-
-    let archive_comment = rars()
-        .args(["a", "--format", "rar20", "--comment", "rar20 note"])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(
-        archive_comment.status.success(),
-        "stderr: {}",
-        stderr(&archive_comment)
-    );
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("comment: rar20 note"));
-
-    let file_comment_archive = dir.join("file-comment20.rar");
-    let file_comment = rars()
-        .args([
-            "a",
-            "--format",
-            "rar20",
-            "--file-comment",
-            "rar20 file note",
-        ])
-        .arg(&file_comment_archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(
-        file_comment.status.success(),
-        "stderr: {}",
-        stderr(&file_comment)
-    );
-    let info = rars()
-        .args(["info", "-v"])
-        .arg(&file_comment_archive)
-        .output()
-        .unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("comment: rar20 file note"));
-
-    assert_archive_tests_and_extracts_file(
-        &file_comment_archive,
-        None,
-        "commented.txt",
-        b"rar20 commented payload\n",
-    );
-}
-
-#[test]
-fn creates_rar29_archive_and_file_comments() {
-    let dir = scratch("create-rar29-comments");
-    let source = dir.join("commented.txt");
-    let archive = dir.join("commented29.rar");
-    fs::write(&source, b"rar29 commented payload\n").unwrap();
-
-    let archive_comment = rars()
-        .args(["a", "--format", "rar29", "--comment", "rar29 note"])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(
-        archive_comment.status.success(),
-        "stderr: {}",
-        stderr(&archive_comment)
-    );
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("comment: rar29 note"));
-
-    let file_comment_archive = dir.join("file-comment29.rar");
-    let file_comment = rars()
-        .args([
-            "a",
-            "--format",
-            "rar29",
-            "--file-comment",
-            "rar29 file note",
-        ])
-        .arg(&file_comment_archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(
-        file_comment.status.success(),
-        "stderr: {}",
-        stderr(&file_comment)
-    );
-    let info = rars()
-        .args(["info", "-v"])
-        .arg(&file_comment_archive)
-        .output()
-        .unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("comment: rar29 file note"));
-
-    assert_archive_tests_and_extracts_file(
-        &file_comment_archive,
-        None,
-        "commented.txt",
-        b"rar29 commented payload\n",
-    );
-}
-
-#[test]
-fn creates_rar30_newsub_archive_comment() {
-    let dir = scratch("create-rar30-newsub-comment");
-    let source = dir.join("commented.txt");
-    let archive = dir.join("commented30.rar");
-    fs::write(&source, b"rar30 NEWSUB commented payload\n").unwrap();
-
-    let create = rars()
-        .args(["a", "--format", "rar30", "--comment", "rar30 NEWSUB note"])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    let info_stdout = stdout(&info);
-    assert!(info_stdout.contains("comment: rar30 NEWSUB note"));
-    assert!(info_stdout.contains("subblock: ArchiveComment CMT"));
-
-    assert_archive_tests_and_extracts_file(
-        &archive,
-        None,
-        "commented.txt",
-        b"rar30 NEWSUB commented payload\n",
-    );
-}
-
-#[test]
-fn creates_archive_and_file_comments() {
-    let dir = scratch("create-comments");
-    let source = dir.join("commented.txt");
-    let archive = dir.join("comments.rar");
-    fs::write(&source, b"commented payload over sixteen").unwrap();
-
-    let create = rars()
-        .args([
-            "a",
-            "--format",
-            "rar14",
-            "--comment",
-            "archive note",
-            "--file-comment",
-            "file note",
-        ])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    let stdout = stdout(&info);
-    assert!(stdout.contains("comment: archive note"));
-    assert!(stdout.contains("comment: file note"));
-}
-
-#[test]
 fn rar50_members_carry_a_blake2sp_hash_only_when_asked_for() {
     let dir = scratch("create-rar50-checksum");
     let source = dir.join("payload.txt");
@@ -5820,393 +5747,6 @@ fn rar50_members_carry_a_blake2sp_hash_only_when_asked_for() {
         "{}",
         stderr(&refused)
     );
-}
-
-#[test]
-fn creates_rar50_encrypted_stored_archive_comment_service() {
-    let dir = scratch("create-rar50-encrypted-comment");
-    let source = dir.join("secret.txt");
-    let archive = dir.join("created.rar");
-    fs::write(&source, b"rar50 encrypted comment cli payload\n").unwrap();
-
-    let create = rars()
-        .args([
-            "a",
-            "--password",
-            "pass",
-            "--format",
-            "rar50",
-            "--store",
-            "--comment",
-            "Encrypted RAR5 CLI comment",
-        ])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let missing_password = rars().arg("test").arg(&archive).output().unwrap();
-    assert_password_required(&missing_password);
-
-    let info = rars()
-        .args(["info", "-v", "--password", "pass"])
-        .arg(&archive)
-        .output()
-        .unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("comment: Encrypted RAR5 CLI comment"));
-
-    let test = rars()
-        .args(["test", "--password", "pass"])
-        .arg(&archive)
-        .output()
-        .unwrap();
-    assert!(test.status.success(), "stderr: {}", stderr(&test));
-    assert!(stdout(&test).contains("OK secret.txt"));
-}
-
-#[test]
-fn creates_rar50_header_encrypted_stored_archive_comment_service() {
-    let dir = scratch("create-rar50-header-encrypted-comment");
-    let source = dir.join("secret.txt");
-    let archive = dir.join("created.rar");
-    fs::write(&source, b"rar50 header encrypted comment cli payload\n").unwrap();
-
-    let create = rars()
-        .args([
-            "a",
-            "--password",
-            "pass",
-            "--format",
-            "rar50",
-            "--store",
-            "--encrypt-headers",
-            "--comment",
-            "Header encrypted RAR5 CLI comment",
-        ])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let missing_password = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert_password_required(&missing_password);
-
-    let info = rars()
-        .args(["info", "-v", "--password", "pass"])
-        .arg(&archive)
-        .output()
-        .unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("comment: Header encrypted RAR5 CLI comment"));
-
-    let test = rars()
-        .args(["test", "--password", "pass"])
-        .arg(&archive)
-        .output()
-        .unwrap();
-    assert!(test.status.success(), "stderr: {}", stderr(&test));
-    assert!(stdout(&test).contains("OK secret.txt"));
-}
-
-#[test]
-fn creates_rar50_stored_archive_comment_service() {
-    let dir = scratch("create-rar50-comment");
-    let source = dir.join("payload.txt");
-    let archive = dir.join("created.rar");
-    fs::write(&source, b"rar50 comment cli payload\n").unwrap();
-
-    let create = rars()
-        .args([
-            "a",
-            "--format",
-            "rar50",
-            "--store",
-            "--comment",
-            "RAR5 CLI comment",
-        ])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("comment: RAR5 CLI comment"));
-
-    let test = rars().arg("test").arg(&archive).output().unwrap();
-    assert!(test.status.success(), "stderr: {}", stderr(&test));
-    assert!(stdout(&test).contains("OK payload.txt"));
-}
-
-#[test]
-fn creates_rar50_compressed_archive_comment_service() {
-    let dir = scratch("create-rar50-compressed-comment");
-    let source = dir.join("payload.txt");
-    let archive = dir.join("created.rar");
-    fs::write(&source, b"rar50 compressed comment cli payload\n").unwrap();
-
-    let create = rars()
-        .args([
-            "a",
-            "--format",
-            "rar50",
-            "--comment",
-            "RAR5 compressed CLI comment",
-        ])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("comment: RAR5 compressed CLI comment"));
-
-    let test = rars().arg("test").arg(&archive).output().unwrap();
-    assert!(test.status.success(), "stderr: {}", stderr(&test));
-    assert!(stdout(&test).contains("OK payload.txt"));
-}
-
-#[test]
-fn creates_rar50_stored_file_comment_service() {
-    let dir = scratch("create-rar50-file-comment");
-    let source = dir.join("commented.txt");
-    let archive = dir.join("file-comment.rar");
-    fs::write(&source, b"rar50 file comment cli payload\n").unwrap();
-
-    let create = rars()
-        .args([
-            "a",
-            "--format",
-            "rar50",
-            "--store",
-            "--file-comment",
-            "RAR5 CLI file comment",
-        ])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("service: CMT"));
-
-    let test = rars().arg("test").arg(&archive).output().unwrap();
-    assert!(test.status.success(), "stderr: {}", stderr(&test));
-    assert!(stdout(&test).contains("OK commented.txt"));
-}
-
-#[test]
-fn creates_rar50_encrypted_stored_file_comment_service() {
-    let dir = scratch("create-rar50-encrypted-file-comment");
-    let source = dir.join("commented.txt");
-    let archive = dir.join("file-comment.rar");
-    fs::write(&source, b"rar50 encrypted file comment cli payload\n").unwrap();
-
-    let create = rars()
-        .args([
-            "a",
-            "--password",
-            "pass",
-            "--format",
-            "rar50",
-            "--store",
-            "--file-comment",
-            "Encrypted RAR5 CLI file comment",
-        ])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let missing_password = rars().arg("test").arg(&archive).output().unwrap();
-    assert_password_required(&missing_password);
-
-    let info = rars()
-        .args(["info", "-v", "--password", "pass"])
-        .arg(&archive)
-        .output()
-        .unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("service: CMT"));
-
-    let test = rars()
-        .args(["test", "--password", "pass"])
-        .arg(&archive)
-        .output()
-        .unwrap();
-    assert!(test.status.success(), "stderr: {}", stderr(&test));
-    assert!(stdout(&test).contains("OK commented.txt"));
-}
-
-#[test]
-fn creates_rar50_header_encrypted_stored_file_comment_service() {
-    let dir = scratch("create-rar50-header-encrypted-file-comment");
-    let source = dir.join("commented.txt");
-    let archive = dir.join("file-comment.rar");
-    fs::write(
-        &source,
-        b"rar50 header encrypted file comment cli payload\n",
-    )
-    .unwrap();
-
-    let create = rars()
-        .args([
-            "a",
-            "--password",
-            "pass",
-            "--format",
-            "rar50",
-            "--store",
-            "--encrypt-headers",
-            "--file-comment",
-            "Header encrypted RAR5 CLI file comment",
-        ])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let missing_password = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert_password_required(&missing_password);
-
-    let info = rars()
-        .args(["info", "-v", "--password", "pass"])
-        .arg(&archive)
-        .output()
-        .unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("service: CMT"));
-
-    let test = rars()
-        .args(["test", "--password", "pass"])
-        .arg(&archive)
-        .output()
-        .unwrap();
-    assert!(test.status.success(), "stderr: {}", stderr(&test));
-    assert!(stdout(&test).contains("OK commented.txt"));
-}
-
-#[test]
-fn creates_rar70_stored_archive_metadata() {
-    let dir = scratch("create-rar70-metadata");
-    let source = dir.join("payload.txt");
-    let archive = dir.join("created.rar");
-    fs::write(&source, b"rar70 metadata cli payload\n").unwrap();
-
-    let create = rars()
-        .args([
-            "a",
-            "--format",
-            "rar70",
-            "--store",
-            "--archive-name",
-            "cli-metadata.rar",
-        ])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("archive name: cli-metadata.rar"));
-
-    let test = rars().arg("test").arg(&archive).output().unwrap();
-    assert!(test.status.success(), "stderr: {}", stderr(&test));
-    assert!(stdout(&test).contains("OK payload.txt"));
-}
-
-#[test]
-fn creates_rar70_encrypted_stored_archive_metadata() {
-    let dir = scratch("create-rar70-encrypted-metadata");
-    let source = dir.join("payload.txt");
-    let archive = dir.join("created.rar");
-    fs::write(&source, b"rar70 encrypted metadata cli payload\n").unwrap();
-
-    let create = rars()
-        .args([
-            "a",
-            "--format",
-            "rar70",
-            "--store",
-            "--password",
-            "pass",
-            "--archive-name",
-            "cli-encrypted-metadata.rar",
-        ])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let info = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("archive name: cli-encrypted-metadata.rar"));
-
-    let test = rars()
-        .args(["test", "--password", "pass"])
-        .arg(&archive)
-        .output()
-        .unwrap();
-    assert!(test.status.success(), "stderr: {}", stderr(&test));
-    assert!(stdout(&test).contains("OK payload.txt"));
-}
-
-#[test]
-fn creates_rar70_header_encrypted_stored_archive_metadata() {
-    let dir = scratch("create-rar70-header-encrypted-metadata");
-    let source = dir.join("payload.txt");
-    let archive = dir.join("created.rar");
-    fs::write(&source, b"rar70 header encrypted metadata cli payload\n").unwrap();
-
-    let create = rars()
-        .args([
-            "a",
-            "--format",
-            "rar70",
-            "--store",
-            "--password",
-            "pass",
-            "--encrypt-headers",
-            "--archive-name",
-            "cli-header-metadata.rar",
-        ])
-        .arg(&archive)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(create.status.success(), "stderr: {}", stderr(&create));
-
-    let missing_password = rars().args(["info", "-v"]).arg(&archive).output().unwrap();
-    assert_password_required(&missing_password);
-
-    let info = rars()
-        .args(["info", "-v", "--password", "pass"])
-        .arg(&archive)
-        .output()
-        .unwrap();
-    assert!(info.status.success(), "stderr: {}", stderr(&info));
-    assert!(stdout(&info).contains("archive name: cli-header-metadata.rar"));
-
-    let test = rars()
-        .args(["test", "--password", "pass"])
-        .arg(&archive)
-        .output()
-        .unwrap();
-    assert!(test.status.success(), "stderr: {}", stderr(&test));
-    assert!(stdout(&test).contains("OK payload.txt"));
 }
 
 #[test]
