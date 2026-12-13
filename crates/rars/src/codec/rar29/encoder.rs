@@ -1,9 +1,6 @@
 //! RAR29 LZ and PPMd encoding, filter preparation and table emission.
 use super::super::ppmd::{PpmdEncoder, PpmdModel};
-use super::super::{
-    filters::{self, FilterOp},
-    huffman, lz_slots, match_finder,
-};
+use super::super::{filters, huffman, lz_slots, match_finder};
 use super::standard_filters::rgb_predict;
 use super::*;
 use crate::codec::bit_writer::BitWriter;
@@ -872,12 +869,13 @@ fn filter_in_place(
             (Vec::new(), RAR3_E8E9_FILTER_BYTECODE)
         }
         Rar29Filter::Delta { channels } => {
-            filters::encode_in_place(
-                FilterOp::Delta { channels },
-                &mut filtered[local.clone()],
-                0,
+            let encoded = filters::delta_encode_with_allowance(
+                &filtered[local.clone()],
+                channels,
                 rar29_delta_messages(),
+                &Allowance::default(),
             )?;
+            filtered[local.clone()].copy_from_slice(&encoded);
             (vec![(0, channels as u32)], RAR3_DELTA_FILTER_BYTECODE)
         }
         Rar29Filter::Itanium => {
@@ -1325,24 +1323,7 @@ impl Unpack29Encoder {
         input: &[u8],
         filter: crate::FilterSpec,
     ) -> Result<Vec<u8>> {
-        let filters = split_large_filter(input.len(), filter)?;
-        let filtered = filtered_members(input, 0, &filters)?;
-        let mut levels = self.levels;
-        let packed = encode_filtered_member_blocks(
-            &filtered.data,
-            &self.history,
-            &filtered.records,
-            self.options,
-            &mut levels,
-            None,
-        )?;
-        // The LZ layer coded the filtered bytes, so that is what a decoder's
-        // window holds and what the next member in a solid chain can match
-        // against. Remembering the caller's input instead leaves every member
-        // after this one referring to bytes no decoder ever had.
-        self.levels = levels;
-        self.remember(&filtered.data);
-        Ok(packed)
+        self.encode_member_with_filters(input, &[filter])
     }
 
     pub fn encode_member_with_filters(
