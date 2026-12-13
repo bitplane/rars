@@ -1,48 +1,10 @@
 use super::{Error, Result};
 use crate::codec::workspace::Allowance;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(test, feature = "write"))]
-pub(crate) enum FilterOp {
-    #[cfg(test)]
-    E8,
-    #[cfg(test)]
-    E8E9,
-    Delta {
-        channels: usize,
-    },
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DeltaErrorMessages {
     pub invalid_channels: &'static str,
     pub zero_channels: &'static str,
-}
-
-#[cfg(any(test, feature = "write"))]
-pub(crate) fn encode_in_place(
-    op: FilterOp,
-    data: &mut [u8],
-    file_offset: u32,
-    messages: DeltaErrorMessages,
-) -> Result<()> {
-    let _ = file_offset;
-    match op {
-        #[cfg(test)]
-        FilterOp::E8 => e8e9_encode(data, file_offset, false),
-        #[cfg(test)]
-        FilterOp::E8E9 => e8e9_encode(data, file_offset, true),
-        FilterOp::Delta { channels } => {
-            let encoded = delta_encode_with_allowance(
-                data,
-                channels,
-                messages,
-                &super::workspace::Allowance::default(),
-            )?;
-            data.copy_from_slice(&encoded);
-        }
-    }
-    Ok(())
 }
 
 /// Channel ceiling on the decode side.
@@ -58,44 +20,6 @@ const GENERIC_DELTA_MESSAGES: DeltaErrorMessages = DeltaErrorMessages {
     invalid_channels: "DELTA filter channel count is invalid",
     zero_channels: "DELTA filter has zero channels",
 };
-
-#[cfg(test)]
-pub(crate) fn decode_in_place(
-    op: FilterOp,
-    data: &mut Vec<u8>,
-    file_offset: u32,
-    messages: DeltaErrorMessages,
-) -> Result<()> {
-    decode_in_place_with_control(
-        op,
-        data,
-        file_offset,
-        messages,
-        &crate::read_control::ReadControl::default(),
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn decode_in_place_with_control(
-    op: FilterOp,
-    data: &mut Vec<u8>,
-    file_offset: u32,
-    messages: DeltaErrorMessages,
-    control: &crate::read_control::ReadControl,
-) -> Result<()> {
-    control.check_codec()?;
-
-    match op {
-        #[cfg(test)]
-        FilterOp::E8 => e8e9_decode_with_control(data, file_offset, false, control)?,
-        #[cfg(test)]
-        FilterOp::E8E9 => e8e9_decode_with_control(data, file_offset, true, control)?,
-        FilterOp::Delta { channels } => {
-            *data = delta_decode_with_control(data, channels, messages, control)?;
-        }
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 pub(crate) fn e8e9_decode(data: &mut [u8], file_offset: u32, include_e9: bool) {
@@ -418,13 +342,6 @@ mod tests {
     }
     use super::*;
 
-    /// Filters a copy, going through the same dispatch the writers use.
-    fn encode(op: FilterOp, data: &[u8], file_offset: u32) -> Result<Vec<u8>> {
-        let mut out = data.to_vec();
-        encode_in_place(op, &mut out, file_offset, GENERIC_DELTA_MESSAGES)?;
-        Ok(out)
-    }
-
     fn x86_sample() -> Vec<u8> {
         let mut data = b"prefix ".to_vec();
         data.extend_from_slice(&[0xe8, 0x10, 0x20, 0x00, 0x00]);
@@ -502,9 +419,11 @@ mod tests {
     #[test]
     fn e8_transform_round_trips_representative_bytes() {
         let input = x86_sample();
-        let mut filtered = encode(FilterOp::E8, &input, 4096).unwrap();
+        let mut filtered = input.clone();
+        e8e9_encode(&mut filtered, 4096, false);
+        assert_ne!(filtered, input);
 
-        decode_in_place(FilterOp::E8, &mut filtered, 4096, GENERIC_DELTA_MESSAGES).unwrap();
+        e8e9_decode(&mut filtered, 4096, false);
 
         assert_eq!(filtered, input);
     }
@@ -512,9 +431,11 @@ mod tests {
     #[test]
     fn e8e9_transform_round_trips_representative_bytes() {
         let input = x86_sample();
-        let mut filtered = encode(FilterOp::E8E9, &input, 8192).unwrap();
+        let mut filtered = input.clone();
+        e8e9_encode(&mut filtered, 8192, true);
+        assert_ne!(filtered, input);
 
-        decode_in_place(FilterOp::E8E9, &mut filtered, 8192, GENERIC_DELTA_MESSAGES).unwrap();
+        e8e9_decode(&mut filtered, 8192, true);
 
         assert_eq!(filtered, input);
     }
@@ -552,49 +473,24 @@ mod tests {
     #[test]
     fn delta_transform_round_trips_interleaved_channels() {
         let input = b"abcdefghijklmnopqrstuvwxyz0123456789".repeat(3);
-        let mut filtered = encode(FilterOp::Delta { channels: 3 }, &input, 0).unwrap();
+        let filtered =
+            delta_encode_with_allowance(&input, 3, GENERIC_DELTA_MESSAGES, &Allowance::default())
+                .unwrap();
 
-        decode_in_place(
-            FilterOp::Delta { channels: 3 },
-            &mut filtered,
-            0,
-            GENERIC_DELTA_MESSAGES,
-        )
-        .unwrap();
-
-        assert_eq!(filtered, input);
+        assert_eq!(delta_decode(&filtered, 3).unwrap(), input);
     }
 
     #[test]
     fn delta_decode_accepts_channel_counts_the_rar29_vm_can_ask_for() {
         // 33 is past what RAR 5 can encode and well inside what the RAR 2.9
         // VM can put in R[0]. Refusing it here refused whole archives.
-        let mut filtered = vec![0; 64];
-
-        assert_eq!(
-            decode_in_place(
-                FilterOp::Delta { channels: 33 },
-                &mut filtered,
-                0,
-                GENERIC_DELTA_MESSAGES,
-            ),
-            Ok(())
-        );
+        assert_eq!(delta_decode(&[0; 64], 33), Ok(vec![0; 64]));
     }
 
     #[test]
     fn delta_decode_rejects_channel_counts_above_the_vm_limit() {
-        let mut filtered = vec![0; 64];
-
         assert_eq!(
-            decode_in_place(
-                FilterOp::Delta {
-                    channels: MAX_DELTA_CHANNELS + 1,
-                },
-                &mut filtered,
-                0,
-                GENERIC_DELTA_MESSAGES,
-            ),
+            delta_decode(&[0; 64], MAX_DELTA_CHANNELS + 1),
             Err(Error::InvalidData("DELTA filter channel count is invalid"))
         );
     }
@@ -711,16 +607,5 @@ mod tests {
             .unwrap();
             assert_eq!(decoded, per_byte_delta_decode(&data, channels));
         }
-    }
-
-    #[test]
-    fn encode_in_place_matches_allocating_encode() {
-        let input = x86_sample();
-        let expected = encode(FilterOp::E8E9, &input, 1234).unwrap();
-        let mut actual = input;
-
-        encode_in_place(FilterOp::E8E9, &mut actual, 1234, GENERIC_DELTA_MESSAGES).unwrap();
-
-        assert_eq!(actual, expected);
     }
 }
