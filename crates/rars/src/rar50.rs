@@ -3514,6 +3514,9 @@ where
         handle(record_type, payload_start + type_len..record_end)?;
         pos = record_end;
     }
+    if pos != range.end && control.strict_rar5_extra_records() {
+        return Err(Error::InvalidHeader("incomplete RAR 5 extra record"));
+    }
     Ok(pos == range.end)
 }
 

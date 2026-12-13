@@ -379,6 +379,8 @@ pub struct ArchiveReadOptions<'a> {
     /// solid archive continues from where the stream ended. `rars test` turns
     /// this on to report such members.
     pub strict_member_sizes: bool,
+    /// Reject incomplete RAR 5 extra records during parsing. Off by default.
+    pub strict_rar5_extra_records: bool,
     /// Read a damaged archive for what it still holds. Off by default; see
     /// [`Self::with_salvage`].
     pub salvage: bool,
@@ -561,6 +563,13 @@ impl<'a> ArchiveReadOptions<'a> {
     /// [`ArchiveReadOptions::strict_member_sizes`].
     pub fn with_strict_member_sizes(mut self, strict: bool) -> Self {
         self.strict_member_sizes = strict;
+        self
+    }
+
+    /// Reject incomplete RAR 5 extra records during normal reads.
+    /// Salvage can still skip a damaged header and report it.
+    pub fn with_strict_rar5_extra_records(mut self, strict: bool) -> Self {
+        self.strict_rar5_extra_records = strict;
         self
     }
 

@@ -73,6 +73,7 @@ pub(crate) struct ReadControl(
     /// What custom RAR 3 filter programs may still run in this operation,
     /// across all its members; set when they may run at all.
     Option<Arc<Mutex<crate::codec::rarvm::VmWork>>>,
+    bool,
 );
 
 /// Whether RAR 3 decoding may run filter programs other than the six
@@ -121,6 +122,7 @@ impl ReadControl {
             .rar50_decode_workers
             .map_or(DecodeWorkers::Auto, DecodeWorkers::AtMost);
         control.3 = options.strict_member_sizes;
+        control.7 = options.strict_rar5_extra_records;
         if options.salvage {
             // A failed member's bytes must not depend on how far ahead
             // workers had decoded.
@@ -133,6 +135,9 @@ impl ReadControl {
     /// Whether to salvage: deliver what decodes and read past header damage.
     pub(crate) fn salvage(&self) -> bool {
         self.4.is_some()
+    }
+    pub(crate) fn strict_rar5_extra_records(&self) -> bool {
+        self.7
     }
     /// How many bytes a member's stream may decode to in all, under salvage,
     /// when it runs past its declared size and is decoded on into the window
@@ -222,6 +227,7 @@ impl ReadControl {
             None,
             None,
             None,
+            false,
         )
     }
     pub(crate) fn check(&self) -> Result<()> {
