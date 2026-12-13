@@ -47,7 +47,7 @@ pub(crate) use encoder::{
 pub(crate) use filter_thread::FILTER_THREAD_BYTES;
 
 use super::cached_bits::CachedBits as BitReader;
-use super::filters::{self, DeltaErrorMessages};
+use super::filters::{self, DeltaErrorMessages, X86Offsets};
 use super::workspace::{Allowance, Buffer};
 use super::{Error, Result};
 use std::io::Read;
@@ -3087,8 +3087,20 @@ pub(crate) fn apply_filter_data_with_allowance(
             )?;
             data.copy_from_slice(&decoded);
         }
-        FilterType::E8 => e8e9_decode_with_control(data, filter.start as u32, false, control)?,
-        FilterType::E8E9 => e8e9_decode_with_control(data, filter.start as u32, true, control)?,
+        FilterType::E8 => filters::e8e9_decode_with_control(
+            data,
+            filter.start as u32,
+            false,
+            X86Offsets::Wrapped,
+            control,
+        )?,
+        FilterType::E8E9 => filters::e8e9_decode_with_control(
+            data,
+            filter.start as u32,
+            true,
+            X86Offsets::Wrapped,
+            control,
+        )?,
         FilterType::Arm => arm_decode_with_control(data, filter.start as u32, control)?,
     }
     Ok(())
@@ -3100,68 +3112,6 @@ fn rar50_delta_messages() -> DeltaErrorMessages {
         zero_channels: "RAR 5 DELTA filter has zero channels",
     }
 }
-
-#[cfg(all(test, feature = "write"))]
-fn e8e9_decode(data: &mut [u8], file_offset: u32, include_e9: bool) {
-    e8e9_decode_with_control(
-        data,
-        file_offset,
-        include_e9,
-        &crate::read_control::ReadControl::default(),
-    )
-    .expect("uncancelled filter");
-}
-
-fn e8e9_decode_with_control(
-    data: &mut [u8],
-    file_offset: u32,
-    include_e9: bool,
-    control: &crate::read_control::ReadControl,
-) -> Result<()> {
-    control.check_codec()?;
-    let mut poller = control.poller();
-    if data.len() <= 4 {
-        return Ok(());
-    }
-    let cmp_mask = if include_e9 { 0xfe } else { 0xff };
-    let opcode_limit = data.len() - 4;
-    let mut opcode_pos = 0usize;
-    while opcode_pos < opcode_limit {
-        poller.check_codec(opcode_pos)?;
-        let scan_end = if control.is_enabled() {
-            opcode_limit.min(opcode_pos.saturating_add(64 * 1024))
-        } else {
-            opcode_limit
-        };
-        let Some(pos) = super::fast::next_x86_opcode(data, opcode_pos, scan_end, cmp_mask) else {
-            opcode_pos = scan_end;
-            continue;
-        };
-        let cur_pos = pos + 1;
-        let offset = file_offset.wrapping_add(cur_pos as u32) % X86_FILTER_FILE_SIZE;
-        let addr = u32::from_le_bytes([
-            data[cur_pos],
-            data[cur_pos + 1],
-            data[cur_pos + 2],
-            data[cur_pos + 3],
-        ]);
-        let new_addr = if addr & 0x8000_0000 != 0 {
-            (addr.wrapping_add(offset) & 0x8000_0000 == 0)
-                .then(|| addr.wrapping_add(X86_FILTER_FILE_SIZE))
-        } else {
-            (addr.wrapping_sub(X86_FILTER_FILE_SIZE) & 0x8000_0000 != 0)
-                .then(|| addr.wrapping_sub(offset))
-        };
-        if let Some(value) = new_addr {
-            data[cur_pos..cur_pos + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        opcode_pos = pos + 5;
-    }
-
-    Ok(())
-}
-
-const X86_FILTER_FILE_SIZE: u32 = 0x0100_0000;
 
 #[cfg(all(test, feature = "write"))]
 fn arm_decode(data: &mut [u8], file_offset: u32) {

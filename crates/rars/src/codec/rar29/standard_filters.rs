@@ -59,10 +59,20 @@ pub(super) fn apply_standard_filter_with_allowance(
     control.check_codec()?;
 
     match filter {
-        StandardFilter::E8 => filters::e8e9_decode_with_control(data, file_offset, false, control)?,
-        StandardFilter::E8E9 => {
-            filters::e8e9_decode_with_control(data, file_offset, true, control)?
-        }
+        StandardFilter::E8 => filters::e8e9_decode_with_control(
+            data,
+            file_offset,
+            false,
+            filters::X86Offsets::Full,
+            control,
+        )?,
+        StandardFilter::E8E9 => filters::e8e9_decode_with_control(
+            data,
+            file_offset,
+            true,
+            filters::X86Offsets::Full,
+            control,
+        )?,
         StandardFilter::Itanium => itanium_decode_with_control(data, file_offset, control)?,
         StandardFilter::Delta => {
             let channels = regs[0] as usize;

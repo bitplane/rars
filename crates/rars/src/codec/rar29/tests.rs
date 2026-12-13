@@ -5653,6 +5653,7 @@ fn a_member_filtered_a_segment_at_a_time_codes_to_the_in_memory_bytes() {
 
 #[test]
 fn x86_filters_leave_operands_a_decoder_cannot_restore_unfiltered() {
+    use crate::codec::filters::X86Offsets;
     use crate::{FilterKind, FilterSpec};
     // Calls one byte forward. Once a member is 2^31 + 2^24 bytes in, no
     // encoding of one decodes back.
@@ -5662,8 +5663,18 @@ fn x86_filters_leave_operands_a_decoder_cannot_restore_unfiltered() {
     }
     let half = 1usize << 31;
     let mut lost = original.clone();
-    crate::codec::filters::e8e9_encode(&mut lost, (half + (1 << 24)) as u32, false);
-    crate::codec::filters::e8e9_decode(&mut lost, (half + (1 << 24)) as u32, false);
+    crate::codec::filters::e8e9_encode(
+        &mut lost,
+        (half + (1 << 24)) as u32,
+        false,
+        X86Offsets::Full,
+    );
+    crate::codec::filters::e8e9_decode(
+        &mut lost,
+        (half + (1 << 24)) as u32,
+        false,
+        X86Offsets::Full,
+    );
     assert_ne!(lost, original, "filtered there, the calls come back");
     let mut cases = vec![
         (half - 64, true),
@@ -5682,7 +5693,7 @@ fn x86_filters_leave_operands_a_decoder_cannot_restore_unfiltered() {
         assert_eq!(!records.is_empty(), filtered, "{offset:#x}");
         if filtered {
             assert_ne!(data, original, "{offset:#x}");
-            crate::codec::filters::e8e9_decode(&mut data, offset as u32, false);
+            crate::codec::filters::e8e9_decode(&mut data, offset as u32, false, X86Offsets::Full);
         }
         assert_eq!(data, original, "{offset:#x}");
     }

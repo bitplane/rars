@@ -861,11 +861,21 @@ fn filter_in_place(
     let local = range.start - offset..range.end - offset;
     let (init_regs, code): (Vec<(usize, u32)>, &'static [u8]) = match rar29_filter(filter.kind)? {
         Rar29Filter::E8 => {
-            filters::e8e9_encode(&mut filtered[local.clone()], range.start as u32, false);
+            filters::e8e9_encode(
+                &mut filtered[local.clone()],
+                range.start as u32,
+                false,
+                filters::X86Offsets::Full,
+            );
             (Vec::new(), RAR3_E8_FILTER_BYTECODE)
         }
         Rar29Filter::E8E9 => {
-            filters::e8e9_encode(&mut filtered[local.clone()], range.start as u32, true);
+            filters::e8e9_encode(
+                &mut filtered[local.clone()],
+                range.start as u32,
+                true,
+                filters::X86Offsets::Full,
+            );
             (Vec::new(), RAR3_E8E9_FILTER_BYTECODE)
         }
         Rar29Filter::Delta { channels } => {
