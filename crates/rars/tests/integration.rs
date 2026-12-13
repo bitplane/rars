@@ -28,6 +28,7 @@ mod builder_output;
 mod builder_symlinks;
 mod builder_timestamps;
 mod comment_options;
+mod strict_metadata;
 mod crypto_api;
 mod extract_settled;
 mod extract_to_dir;
