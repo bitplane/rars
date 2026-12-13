@@ -1490,11 +1490,11 @@ fn encode_filter_data(
             Ok((FilterType::Delta, channels))
         }
         Rar50Filter::E8 => {
-            e8e9_encode(data, file_offset as u32, false);
+            filters::e8e9_encode(data, file_offset as u32, false, X86Offsets::Wrapped);
             Ok((FilterType::E8, 0))
         }
         Rar50Filter::E8E9 => {
-            e8e9_encode(data, file_offset as u32, true);
+            filters::e8e9_encode(data, file_offset as u32, true, X86Offsets::Wrapped);
             Ok((FilterType::E8E9, 0))
         }
         Rar50Filter::Arm => {
@@ -5672,39 +5672,6 @@ fn try_write_filter_data(writer: &mut BitWriter, value: u32) -> Result<()> {
         writer.try_write_bits(((value >> (index * 8)) & 0xff) as usize, 8)?;
     }
     Ok(())
-}
-
-fn e8e9_encode(data: &mut [u8], file_offset: u32, include_e9: bool) {
-    if data.len() <= 4 {
-        return;
-    }
-    let cmp_mask = if include_e9 { 0xfe } else { 0xff };
-    let opcode_limit = data.len() - 4;
-    let mut opcode_pos = 0usize;
-    while let Some(pos) =
-        super::super::fast::next_x86_opcode(data, opcode_pos, opcode_limit, cmp_mask)
-    {
-        let cur_pos = pos + 1;
-        let offset = file_offset.wrapping_add(cur_pos as u32) % X86_FILTER_FILE_SIZE;
-        let addr = u32::from_le_bytes([
-            data[cur_pos],
-            data[cur_pos + 1],
-            data[cur_pos + 2],
-            data[cur_pos + 3],
-        ]);
-        let candidate = addr.wrapping_add(offset);
-        let new_addr = if candidate < X86_FILTER_FILE_SIZE {
-            Some(candidate)
-        } else {
-            let candidate = addr.wrapping_sub(X86_FILTER_FILE_SIZE);
-            (candidate & 0x8000_0000 != 0 && candidate.wrapping_add(offset) & 0x8000_0000 == 0)
-                .then_some(candidate)
-        };
-        if let Some(value) = new_addr {
-            data[cur_pos..cur_pos + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        opcode_pos = pos + 5;
-    }
 }
 
 fn arm_encode(data: &mut [u8], file_offset: u32) {

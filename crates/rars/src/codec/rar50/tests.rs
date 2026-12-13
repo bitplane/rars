@@ -1331,25 +1331,10 @@ fn lazy_parser_honors_cancellation_at_final_progress_report() {
 }
 
 #[test]
-fn configured_x86_scanning_matches_default_across_poll_boundaries() {
-    let mut input = vec![0; 192 * 1024];
-    for pos in [65530, 65535, 65541, 131070, 131080] {
-        input[pos] = 0xe9;
-        input[pos + 1..pos + 5].copy_from_slice(&123456u32.to_le_bytes());
-    }
-    let token = crate::ReadCancellation::new();
-    let control = crate::read_control::ReadControl::new(Some(&token));
-    let mut expected = input.clone();
-    e8e9_decode(&mut expected, 4096, true);
-    e8e9_decode_with_control(&mut input, 4096, true, &control).unwrap();
-    assert_eq!(input, expected);
-}
-
-#[test]
 fn e8_decoder_adjusts_wrapped_negative_addresses() {
     let mut data = [0xe8, 0xff, 0xff, 0xff, 0xff];
 
-    e8e9_decode(&mut data, 0, false);
+    filters::e8e9_decode(&mut data, 0, false, X86Offsets::Wrapped);
 
     assert_eq!(
         u32::from_le_bytes(data[1..5].try_into().unwrap()),
@@ -1371,18 +1356,14 @@ fn cancellation_interrupts_buffered_decode_and_filters() {
             .unwrap_err(),
         Error::Cancelled
     );
-    for arm in [false, true] {
-        let token = crate::ReadCancellation::new();
-        let control = crate::read_control::ReadControl::new(Some(&token));
-        control.cancel_after_checks(2);
-        let mut bytes = vec![0; 384 * 1024];
-        let result = if arm {
-            arm_decode_with_control(&mut bytes, 0, &control)
-        } else {
-            e8e9_decode_with_control(&mut bytes, 0, true, &control)
-        };
-        assert_eq!(result.unwrap_err(), Error::Cancelled);
-    }
+    let token = crate::ReadCancellation::new();
+    let control = crate::read_control::ReadControl::new(Some(&token));
+    control.cancel_after_checks(2);
+    let mut bytes = vec![0; 384 * 1024];
+    assert_eq!(
+        arm_decode_with_control(&mut bytes, 0, &control),
+        Err(Error::Cancelled)
+    );
 }
 
 #[test]
@@ -2828,10 +2809,10 @@ fn rar50_e8_filter_wraps_file_offset_modulo_16m() {
     encoded.extend_from_slice(&0x0010_0c08u32.to_le_bytes());
 
     let mut decoded = encoded.clone();
-    e8e9_decode(&mut decoded, file_offset, false);
+    filters::e8e9_decode(&mut decoded, file_offset, false, X86Offsets::Wrapped);
 
     assert_eq!(&decoded[1..5], &0x0000_0c07u32.to_le_bytes());
-    e8e9_encode(&mut decoded, file_offset, false);
+    filters::e8e9_encode(&mut decoded, file_offset, false, X86Offsets::Wrapped);
     assert_eq!(decoded, encoded);
 }
 

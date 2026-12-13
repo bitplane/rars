@@ -21,12 +21,39 @@ const GENERIC_DELTA_MESSAGES: DeltaErrorMessages = DeltaErrorMessages {
     zero_channels: "DELTA filter has zero channels",
 };
 
+const X86_FILTER_FILE_SIZE: u32 = 0x0100_0000;
+
+/// How an x86 filter counts the position it adds to a call's address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum X86Offsets {
+    /// RAR 2.9: the position in the file, mod 2^32.
+    Full,
+    /// RAR 5: the position in the file, mod 16 MiB.
+    Wrapped,
+}
+
+impl X86Offsets {
+    fn at(self, file_offset: u32, pos: usize) -> u32 {
+        let offset = file_offset.wrapping_add(pos as u32);
+        match self {
+            Self::Full => offset,
+            Self::Wrapped => offset % X86_FILTER_FILE_SIZE,
+        }
+    }
+}
+
 #[cfg(test)]
-pub(crate) fn e8e9_decode(data: &mut [u8], file_offset: u32, include_e9: bool) {
+pub(crate) fn e8e9_decode(
+    data: &mut [u8],
+    file_offset: u32,
+    include_e9: bool,
+    offsets: X86Offsets,
+) {
     e8e9_decode_with_control(
         data,
         file_offset,
         include_e9,
+        offsets,
         &crate::read_control::ReadControl::default(),
     )
     .expect("uncancelled filter");
@@ -36,6 +63,7 @@ pub(crate) fn e8e9_decode_with_control(
     data: &mut [u8],
     file_offset: u32,
     include_e9: bool,
+    offsets: X86Offsets,
     control: &crate::read_control::ReadControl,
 ) -> Result<()> {
     control.check_codec()?;
@@ -58,17 +86,17 @@ pub(crate) fn e8e9_decode_with_control(
             continue;
         };
         let cur_pos = pos + 1;
-        let offset = file_offset.wrapping_add(cur_pos as u32);
+        let offset = offsets.at(file_offset, cur_pos);
         let addr = u32::from_le_bytes([
             data[cur_pos],
             data[cur_pos + 1],
             data[cur_pos + 2],
             data[cur_pos + 3],
         ]);
-        let new_addr = if addr < 0x0100_0000 {
+        let new_addr = if addr < X86_FILTER_FILE_SIZE {
             Some(addr.wrapping_sub(offset))
         } else if addr & 0x8000_0000 != 0 && addr.wrapping_add(offset) & 0x8000_0000 == 0 {
-            Some(addr.wrapping_add(0x0100_0000))
+            Some(addr.wrapping_add(X86_FILTER_FILE_SIZE))
         } else {
             None
         };
@@ -82,7 +110,12 @@ pub(crate) fn e8e9_decode_with_control(
 }
 
 #[cfg(any(test, feature = "write"))]
-pub(crate) fn e8e9_encode(data: &mut [u8], file_offset: u32, include_e9: bool) {
+pub(crate) fn e8e9_encode(
+    data: &mut [u8],
+    file_offset: u32,
+    include_e9: bool,
+    offsets: X86Offsets,
+) {
     if data.len() <= 4 {
         return;
     }
@@ -91,7 +124,7 @@ pub(crate) fn e8e9_encode(data: &mut [u8], file_offset: u32, include_e9: bool) {
     let mut opcode_pos = 0usize;
     while let Some(pos) = super::fast::next_x86_opcode(data, opcode_pos, opcode_limit, cmp_mask) {
         let cur_pos = pos + 1;
-        let offset = file_offset.wrapping_add(cur_pos as u32);
+        let offset = offsets.at(file_offset, cur_pos);
         let addr = u32::from_le_bytes([
             data[cur_pos],
             data[cur_pos + 1],
@@ -99,10 +132,10 @@ pub(crate) fn e8e9_encode(data: &mut [u8], file_offset: u32, include_e9: bool) {
             data[cur_pos + 3],
         ]);
         let candidate = addr.wrapping_add(offset);
-        if candidate < 0x0100_0000 {
+        if candidate < X86_FILTER_FILE_SIZE {
             data[cur_pos..cur_pos + 4].copy_from_slice(&candidate.to_le_bytes());
         } else {
-            let candidate = addr.wrapping_sub(0x0100_0000);
+            let candidate = addr.wrapping_sub(X86_FILTER_FILE_SIZE);
             if candidate & 0x8000_0000 != 0 && candidate.wrapping_add(offset) & 0x8000_0000 == 0 {
                 data[cur_pos..cur_pos + 4].copy_from_slice(&candidate.to_le_bytes());
             }
@@ -294,15 +327,21 @@ mod tests {
             for include_e9 in [false, true] {
                 let original = vec![0xe8; length];
                 let mut data = original.clone();
-                super::e8e9_encode(&mut data, u32::MAX, include_e9);
+                super::e8e9_encode(&mut data, u32::MAX, include_e9, super::X86Offsets::Full);
                 assert_eq!(data, original);
-                super::e8e9_decode(&mut data, u32::MAX, include_e9);
+                super::e8e9_decode(&mut data, u32::MAX, include_e9, super::X86Offsets::Full);
                 assert_eq!(data, original);
                 let token = crate::ReadCancellation::new();
                 token.cancel();
                 let control = crate::read_control::ReadControl::new(Some(&token));
                 assert_eq!(
-                    super::e8e9_decode_with_control(&mut data, 0, include_e9, &control),
+                    super::e8e9_decode_with_control(
+                        &mut data,
+                        0,
+                        include_e9,
+                        super::X86Offsets::Full,
+                        &control
+                    ),
                     Err(super::Error::Cancelled)
                 );
                 assert_eq!(data, original);
@@ -320,8 +359,8 @@ mod tests {
         let token = crate::ReadCancellation::new();
         let control = crate::read_control::ReadControl::new(Some(&token));
         let mut expected = input.clone();
-        e8e9_decode(&mut expected, 4096, true);
-        e8e9_decode_with_control(&mut input, 4096, true, &control).unwrap();
+        e8e9_decode(&mut expected, 4096, true, X86Offsets::Full);
+        e8e9_decode_with_control(&mut input, 4096, true, X86Offsets::Full, &control).unwrap();
         assert_eq!(input, expected);
     }
 
@@ -333,7 +372,7 @@ mod tests {
             control.cancel_after_checks(2);
             let mut bytes = vec![0; 384 * 1024];
             let result = if x86 {
-                e8e9_decode_with_control(&mut bytes, 0, true, &control)
+                e8e9_decode_with_control(&mut bytes, 0, true, X86Offsets::Full, &control)
             } else {
                 delta_decode_with_control(&bytes, 2, GENERIC_DELTA_MESSAGES, &control).map(|_| ())
             };
@@ -351,7 +390,12 @@ mod tests {
         data
     }
 
-    fn reference_e8e9_encode(data: &mut [u8], file_offset: u32, include_e9: bool) {
+    fn reference_e8e9_encode(
+        data: &mut [u8],
+        file_offset: u32,
+        include_e9: bool,
+        offsets: X86Offsets,
+    ) {
         if data.len() <= 4 {
             return;
         }
@@ -361,7 +405,10 @@ mod tests {
             cur_pos += 1;
             let opcode = data[cur_pos - 1];
             if opcode & cmp_mask == 0xe8 {
-                let offset = file_offset.wrapping_add(cur_pos as u32);
+                let mut offset = file_offset.wrapping_add(cur_pos as u32);
+                if offsets == X86Offsets::Wrapped {
+                    offset &= 0x00ff_ffff;
+                }
                 let addr = u32::from_le_bytes([
                     data[cur_pos],
                     data[cur_pos + 1],
@@ -384,7 +431,12 @@ mod tests {
         }
     }
 
-    fn reference_e8e9_decode(data: &mut [u8], file_offset: u32, include_e9: bool) {
+    fn reference_e8e9_decode(
+        data: &mut [u8],
+        file_offset: u32,
+        include_e9: bool,
+        offsets: X86Offsets,
+    ) {
         if data.len() <= 4 {
             return;
         }
@@ -394,7 +446,10 @@ mod tests {
             cur_pos += 1;
             let opcode = data[cur_pos - 1];
             if opcode & cmp_mask == 0xe8 {
-                let offset = file_offset.wrapping_add(cur_pos as u32);
+                let mut offset = file_offset.wrapping_add(cur_pos as u32);
+                if offsets == X86Offsets::Wrapped {
+                    offset &= 0x00ff_ffff;
+                }
                 let addr = u32::from_le_bytes([
                     data[cur_pos],
                     data[cur_pos + 1],
@@ -420,10 +475,10 @@ mod tests {
     fn e8_transform_round_trips_representative_bytes() {
         let input = x86_sample();
         let mut filtered = input.clone();
-        e8e9_encode(&mut filtered, 4096, false);
+        e8e9_encode(&mut filtered, 4096, false, X86Offsets::Full);
         assert_ne!(filtered, input);
 
-        e8e9_decode(&mut filtered, 4096, false);
+        e8e9_decode(&mut filtered, 4096, false, X86Offsets::Full);
 
         assert_eq!(filtered, input);
     }
@@ -432,10 +487,10 @@ mod tests {
     fn e8e9_transform_round_trips_representative_bytes() {
         let input = x86_sample();
         let mut filtered = input.clone();
-        e8e9_encode(&mut filtered, 8192, true);
+        e8e9_encode(&mut filtered, 8192, true, X86Offsets::Full);
         assert_ne!(filtered, input);
 
-        e8e9_decode(&mut filtered, 8192, true);
+        e8e9_decode(&mut filtered, 8192, true, X86Offsets::Full);
 
         assert_eq!(filtered, input);
     }
@@ -456,17 +511,28 @@ mod tests {
         input[32] = 0xe8;
         input[65] = 0xe9;
 
-        for &include_e9 in &[false, true] {
-            let mut expected = input.clone();
-            let mut actual = input.clone();
-            reference_e8e9_encode(&mut expected, 0x1000, include_e9);
-            e8e9_encode(&mut actual, 0x1000, include_e9);
-            assert_eq!(actual, expected);
+        for (file_offset, offsets) in [
+            (0x1000, X86Offsets::Full),
+            (0x1000, X86Offsets::Wrapped),
+            // The 16 MiB boundary falls between the calls.
+            (0x0100_0000 - 48, X86Offsets::Full),
+            (0x0100_0000 - 48, X86Offsets::Wrapped),
+            (0x0110_0000, X86Offsets::Full),
+            (0x0110_0000, X86Offsets::Wrapped),
+        ] {
+            for include_e9 in [false, true] {
+                let mut expected = input.clone();
+                let mut actual = input.clone();
+                reference_e8e9_encode(&mut expected, file_offset, include_e9, offsets);
+                e8e9_encode(&mut actual, file_offset, include_e9, offsets);
+                assert_eq!(actual, expected);
+                assert_ne!(actual, input);
 
-            reference_e8e9_decode(&mut expected, 0x1000, include_e9);
-            e8e9_decode(&mut actual, 0x1000, include_e9);
-            assert_eq!(actual, expected);
-            assert_eq!(actual, input);
+                reference_e8e9_decode(&mut expected, file_offset, include_e9, offsets);
+                e8e9_decode(&mut actual, file_offset, include_e9, offsets);
+                assert_eq!(actual, expected);
+                assert_eq!(actual, input);
+            }
         }
     }
 
