@@ -292,6 +292,9 @@ jobs:
   # its JavaScript API is executed rather than compiled. The wasm-bindgen
   # version has to match the crate the module was compiled against or the
   # generated glue will not load it, so it is read from Cargo.lock.
+  #
+  # `publish` uploads the tarball packed here, so what ships is the build the
+  # checks ran against. A `pypi` dispatch has no use for it.
   gate-npm:
     name: Gate / npm package
     needs: verify-tag
@@ -331,6 +334,23 @@ jobs:
 
       - run: ./scripts/build-npm.sh
       - run: node scripts/test-npm-package.js
+
+      - name: Pack
+        if: github.event_name != 'workflow_dispatch' || inputs.publish == 'npm' || inputs.publish == 'all'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          npm pack --pack-destination dist ./npm
+          ls -la dist/
+
+      - name: Upload npm artifact
+        if: github.event_name != 'workflow_dispatch' || inputs.publish == 'npm' || inputs.publish == 'all'
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-${{ needs.verify-tag.outputs.version }}
+          path: dist/*.tgz
+          if-no-files-found: error
+          retention-days: 7
 
   # One job for everything after the gate to wait on. It runs only when every
   # gate job succeeded; otherwise it is skipped, and so is everything after it.
@@ -572,63 +592,6 @@ jobs:
           retention-days: 7
 
   # ----------------------------------------------------------------------
-  # 4b. Build the npm package. One WebAssembly module serves every platform,
-  #     so unlike the wheels this is a single job with no matrix.
-  # ----------------------------------------------------------------------
-  build-npm:
-    name: Build npm package
-    needs: [verify-tag, test]
-    if: github.event_name != 'workflow_dispatch' || inputs.publish == 'npm' || inputs.publish == 'all'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.RELEASE_REF }}
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: wasm32
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
-
-      - name: Install wasm tooling
-        run: |
-          set -euo pipefail
-          WASM_BINDGEN_VERSION="$(python3 scripts/wasm-bindgen-version.py)"
-          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
-          npm install --global binaryen@132
-
-      - run: ./scripts/build-npm.sh
-
-      # Building and testing in one job so the tarball that gets published is
-      # the one the checks ran against, byte for byte.
-      - run: node scripts/test-npm-package.js
-
-      - name: Pack
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          npm pack --pack-destination dist ./npm
-          ls -la dist/
-
-      - name: Upload npm artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: npm-${{ needs.verify-tag.outputs.version }}
-          path: dist/*.tgz
-          if-no-files-found: error
-          retention-days: 7
-
-  # ----------------------------------------------------------------------
   # 5. Publish to crates.io, PyPI and npm, in that order, from one job.
   #
   #    The `release` environment holds CARGO_REGISTRY_TOKEN and is the PyPI
@@ -636,12 +599,12 @@ jobs:
   #    asks once per job, so all three registries share this job: one click
   #    publishes the release. A failed step stops the later registries.
   #
-  #    A dispatch with `pypi` or `npm` publishes only that registry; its
-  #    build jobs run and the others are skipped.
+  #    A dispatch with `pypi` or `npm` publishes only that registry;
+  #    build jobs for the others are skipped.
   # ----------------------------------------------------------------------
   publish:
     name: Publish to crates.io, PyPI and npm
-    needs: [verify-tag, test, tag, build-python-wheels, build-python-sdist, build-npm]
+    needs: [verify-tag, test, tag, build-python-wheels, build-python-sdist]
     if: >-
       always()
       && needs.verify-tag.result == 'success'
