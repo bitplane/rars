@@ -4218,36 +4218,17 @@ fn write_member(
         );
     };
     let output = sink.writer();
-    let (payload, salt) = match encoded.payload {
-        MemberPayload::Packed(mut packed) => {
-            let salt = encrypt_packed_data_with_progress(
-                &mut packed,
-                target,
-                member.password,
-                data_keys,
-                reporter,
-            )?;
-            (MemberPayload::Packed(packed), salt)
-        }
-        copied => (copied, None),
-    };
-    let cipher = match payload {
-        MemberPayload::Copied(_) | MemberPayload::Borrowed(_) if member.password.is_some() => Some(
-            volumes::CipherPlan::new(target, member.password, data_keys)?,
-        ),
-        _ => None,
-    };
-    let salt = salt.or(cipher.as_ref().and_then(volumes::CipherPlan::salt));
-    let packed_size = match &cipher {
-        // Padded to the cipher's block, as the in-memory path pads.
-        Some(cipher) => cipher.packed_len(encoded.unpacked_size)?,
-        None => payload.size(encoded.unpacked_size),
-    };
+    let mut payload = encoded.payload;
+    let cipher = volumes::CipherPlan::new(target, member.password, data_keys)?;
+    if let MemberPayload::Packed(packed) = &mut payload {
+        cipher.encrypt_packed(packed, reporter)?;
+    }
+    let packed_size = cipher.packed_len(payload.size(encoded.unpacked_size))?;
     let header = member_header(
         member,
         options,
         solid_continuation,
-        salt,
+        cipher.salt(),
         HeaderPayload {
             method: encoded.method,
             unpacked_size: encoded.unpacked_size,
@@ -4259,8 +4240,8 @@ fn write_member(
         Some(key) => write_encrypted_header(output, &header, key)?,
         None => output.write_all(&header)?,
     }
-    match cipher {
-        Some(cipher) => {
+    match payload {
+        MemberPayload::Copied(_) | MemberPayload::Borrowed(_) if member.password.is_some() => {
             let mut stream = volumes::PackedStream::open(
                 &member.bytes,
                 encoded.unpacked_size,
@@ -4276,7 +4257,7 @@ fn write_member(
             }
             Ok(())
         }
-        None if matches!(payload, MemberPayload::Copied(_)) => {
+        MemberPayload::Copied(_) => {
             let mut checksum = Crc32::new();
             payload.write_to(
                 &mut CrcWriter {
@@ -4293,7 +4274,7 @@ fn write_member(
             }
             Ok(())
         }
-        None => payload.write_to(output, packed_size, resources),
+        _ => payload.write_to(output, packed_size, resources),
     }
 }
 
@@ -5283,84 +5264,6 @@ fn header_encryption_password<'a>(
     Ok(first)
 }
 
-fn encrypt_packed_data_for_writer(
-    data: &mut Vec<u8>,
-    target: ArchiveVersion,
-    password: Option<&[u8]>,
-    keys: &mut DataKeys,
-) -> Result<Option<[u8; 8]>> {
-    encrypt_packed_data_with_progress(data, target, password, keys, None)
-}
-
-fn encrypt_packed_data_with_progress(
-    data: &mut Vec<u8>,
-    target: ArchiveVersion,
-    password: Option<&[u8]>,
-    keys: &mut DataKeys,
-    progress: Option<ProgressReporter<'_>>,
-) -> Result<Option<[u8; 8]>> {
-    #[cfg(not(feature = "encryption"))]
-    {
-        let _ = (data, target, keys);
-        crate::write_progress::check_cancelled(progress)?;
-        if password.is_none() {
-            Ok(None)
-        } else {
-            Err(Error::FeatureDisabled {
-                feature: "encryption",
-            })
-        }
-    }
-    #[cfg(feature = "encryption")]
-    {
-        crate::write_progress::check_cancelled(progress)?;
-        let Some(password) = password else {
-            return Ok(None);
-        };
-        match target {
-            ArchiveVersion::Rar15 => {
-                let mut cipher = Rar15Cipher::new(password);
-                for chunk in data.chunks_mut(64 * 1024) {
-                    crate::write_progress::check_cancelled(progress)?;
-                    cipher.crypt_in_place(chunk);
-                }
-                Ok(None)
-            }
-            ArchiveVersion::Rar20 => {
-                let padded_len = checked_align16(data.len(), RAR15_ALIGN_OVERFLOW)
-                    .expect("byte vector length plus padding fits usize");
-                data.resize(padded_len, 0);
-                let mut cipher = Rar20Cipher::new(password);
-                for chunk in data.chunks_mut(64 * 1024) {
-                    crate::write_progress::check_cancelled(progress)?;
-                    cipher
-                        .encrypt_in_place(chunk)
-                        .expect("padded ciphertext and 64 KiB chunks are block aligned");
-                }
-                Ok(None)
-            }
-            ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40 => {
-                let (salt, mut cipher) = keys.rar30(password)?;
-                // Byte vectors are bounded by isize::MAX, so adding 15 fits usize.
-                let padded_len = checked_align16(data.len(), RAR15_ALIGN_OVERFLOW)
-                    .expect("byte vector length plus padding fits usize");
-                data.resize(padded_len, 0);
-                for chunk in data.chunks_mut(64 * 1024) {
-                    crate::write_progress::check_cancelled(progress)?;
-                    cipher
-                        .encrypt_in_place(chunk)
-                        .expect("padded ciphertext and 64 KiB chunks are block aligned");
-                }
-                Ok(Some(salt))
-            }
-            _ => Err(Error::UnsupportedFeature {
-                version: target,
-                feature: "RAR writer file encryption",
-            }),
-        }
-    }
-}
-
 #[cfg(feature = "encryption")]
 fn random_rar30_salt() -> Result<[u8; 8]> {
     let mut salt = [0; 8];
@@ -5632,7 +5535,8 @@ fn encode_archive_comment(
     } else {
         data_keys
     };
-    let salt = encrypt_packed_data_for_writer(&mut packed, options.target, password, keys)?;
+    let cipher = volumes::CipherPlan::new(options.target, password, keys)?;
+    cipher.encrypt_packed(&mut packed, None)?;
     let metadata = options.archive_comment_metadata;
     let mut header = Vec::new();
     write_file_header(
@@ -5654,7 +5558,7 @@ fn encode_archive_comment(
             } else {
                 0
             },
-            salt,
+            salt: cipher.salt(),
             extra: &[],
         },
     )?;
@@ -6094,13 +5998,14 @@ mod tests {
                     .map(|index| (index as u8).wrapping_mul(37))
                     .collect();
                 let mut data = plaintext.clone();
-                let salt = super::encrypt_packed_data_for_writer(
-                    &mut data,
+                let cipher = super::volumes::CipherPlan::new(
                     target,
                     Some(b"pw"),
                     &mut super::DataKeys::default(),
                 )
                 .unwrap();
+                cipher.encrypt_packed(&mut data, None).unwrap();
+                let salt = cipher.salt();
                 let padded = length.div_ceil(16) * 16;
                 assert_eq!(data.len(), padded);
                 match target {

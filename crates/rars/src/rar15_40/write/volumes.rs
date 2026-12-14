@@ -1274,6 +1274,25 @@ impl<'a> CipherPlan<'a> {
         }
     }
 
+    /// Encrypts a whole member's packed data where it lies, padded if it must be.
+    pub(super) fn encrypt_packed(
+        &self,
+        data: &mut Vec<u8>,
+        progress: Option<ProgressReporter<'_>>,
+    ) -> Result<()> {
+        let Some(mut cipher) = self.start()? else {
+            return Ok(());
+        };
+        if cipher.pads() {
+            data.resize(data.len().next_multiple_of(16), 0);
+        }
+        for chunk in data.chunks_mut(STREAM_CHUNK) {
+            crate::write_progress::check_cancelled(progress)?;
+            cipher.encrypt(chunk);
+        }
+        Ok(())
+    }
+
     pub(super) fn start(&self) -> Result<Option<Cipher>> {
         let Some(password) = self.password else {
             return Ok(None);
@@ -1326,11 +1345,11 @@ impl Cipher {
             #[cfg(feature = "encryption")]
             Self::Rar20(cipher) => cipher
                 .encrypt_in_place(data)
-                .expect("stream chunks are block aligned"),
+                .expect("chunks are block aligned"),
             #[cfg(feature = "encryption")]
             Self::Rar30(cipher) => cipher
                 .encrypt_in_place(data)
-                .expect("stream chunks are block aligned"),
+                .expect("chunks are block aligned"),
             #[cfg(not(feature = "encryption"))]
             _ => {
                 let _ = data;
