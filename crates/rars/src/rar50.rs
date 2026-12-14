@@ -840,55 +840,31 @@ impl Archive {
         }
         // Signature detection admitted this offset within the immutable input.
         let archive = &input[sig.offset..];
-        let mut parsed = Self::parse_seekable(
-            archive,
+        Self::parse_blocks(
+            archive.len(),
             sig.offset,
             ArchiveSource::Memory(Arc::clone(&input)),
             options,
             key_cache,
-        )?;
-        parsed.sfx_offset = sig.offset;
-        Ok(parsed)
+            |range| Ok(archive[range].to_vec()),
+        )
     }
 
-    fn parse_seekable(
-        input: &[u8],
+    /// `read` gives a range of the archive, counted from its signature.
+    fn parse_blocks(
+        archive_len: usize,
         sfx_offset: usize,
         source: ArchiveSource,
         options: crate::ArchiveReadOptions<'_>,
         key_cache: Arc<KeyCache>,
+        mut read: impl FnMut(Range<usize>) -> Result<Vec<u8>>,
     ) -> Result<Self> {
-        options.check_cancelled()?;
-        // parse_shared supplies the exact signature found in this buffer.
-        let archive_len = input.len();
-        let data_limit = usize::MAX - sfx_offset;
         let (main, blocks, truncation, damage) = parse_archive_blocks(
             archive_len,
             sfx_offset,
             options,
             &key_cache,
-            |offset, budget| {
-                parse_block_header_bytes_to(
-                    input,
-                    offset,
-                    archive_len,
-                    sfx_offset,
-                    budget,
-                    data_limit,
-                )
-            },
-            |offset, keys, budget| {
-                parse_encrypted_block_header_bytes_to(
-                    input,
-                    offset,
-                    archive_len,
-                    sfx_offset,
-                    keys,
-                    budget,
-                    data_limit,
-                )
-            },
-            |offset, len| Ok(input[offset..archive_len.min(offset + len)].to_vec()),
+            |offset, len| read(offset..offset + archive_len.saturating_sub(offset).min(len)),
         )?;
 
         options.check_cancelled()?;
@@ -935,51 +911,15 @@ impl Archive {
         }
 
         let control = crate::read_control::ReadControl::for_options(&options);
-        let file_cell =
-            std::cell::RefCell::new(crate::io_util::ReadAhead::new(control.reader(file)));
-        let data_limit = usize::MAX - sfx_offset;
-        let (main, blocks, truncation, damage) = parse_archive_blocks(
+        let mut file = crate::io_util::ReadAhead::new(control.reader(file));
+        Self::parse_blocks(
             archive_len,
             sfx_offset,
-            options,
-            &key_cache,
-            |offset, budget| {
-                read_block_header_at_to(
-                    &mut *file_cell.borrow_mut(),
-                    offset,
-                    archive_len,
-                    sfx_offset,
-                    budget,
-                    data_limit,
-                )
-            },
-            |offset, keys, budget| {
-                read_encrypted_block_header_at_to(
-                    &mut *file_cell.borrow_mut(),
-                    offset,
-                    archive_len,
-                    sfx_offset,
-                    keys,
-                    budget,
-                    data_limit,
-                )
-            },
-            |offset, len| {
-                let len = archive_len.saturating_sub(offset).min(len);
-                read_exact_at(&mut *file_cell.borrow_mut(), sfx_offset + offset, len)
-            },
-        )?;
-
-        options.check_cancelled()?;
-        Ok(Self {
-            sfx_offset,
-            main,
-            blocks,
             source,
+            options,
             key_cache,
-            truncation,
-            damage,
-        })
+            |range| read_exact_at(&mut file, sfx_offset + range.start, range.len()),
+        )
     }
 
     fn read_range(&self, range: Range<usize>) -> Result<Vec<u8>> {
@@ -1909,8 +1849,8 @@ pub(crate) fn recovery_end_header(
     let first = parse_block_header_bytes(
         input,
         RAR50_SIGNATURE.len(),
-        input.len(),
         0,
+        None,
         &mut crate::parse_budget::ParseBudget::new(options),
     )?;
     let keys = if first.block.header_type == HEAD_CRYPT {
@@ -2464,13 +2404,8 @@ pub(crate) fn header_encryption(
     options: crate::ArchiveReadOptions<'_>,
 ) -> Result<Option<HeaderEncryption>> {
     let mut budget = crate::parse_budget::ParseBudget::new(options);
-    let first = parse_block_header_bytes(
-        input,
-        RAR50_SIGNATURE.len(),
-        input.len(),
-        sfx_offset,
-        &mut budget,
-    )?;
+    let first =
+        parse_block_header_bytes(input, RAR50_SIGNATURE.len(), sfx_offset, None, &mut budget)?;
     if first.block.header_type != HEAD_CRYPT {
         return Ok(None);
     }
@@ -2509,12 +2444,11 @@ pub(crate) fn header_password_matches(
         // damaged main header reads as a wrong password: one CRC can't tell them apart.
         let keys = key_cache.rar50(password, record.salt, record.kdf_count)?;
         let mut budget = crate::parse_budget::ParseBudget::new(options);
-        match parse_encrypted_block_header_bytes(
+        match parse_block_header_bytes(
             input,
             encryption.main_offset,
-            input.len(),
             sfx_offset,
-            &keys,
+            Some(&keys),
             &mut budget,
         ) {
             Ok(_) => Ok(true),
@@ -2687,24 +2621,15 @@ type ParsedArchive = (
 );
 
 /// Reads the blocks of an archive `archive_len` bytes long that starts at file
-/// offset `sfx_offset`. `read_block` and `read_encrypted_block` read one block
-/// header without checking that its data fits, and `peek` returns up to
-/// [`CUT_HEADER_PEEK`] bytes from an offset, so a block cut short by the end of
-/// the file can be told apart from a damaged one.
-fn parse_archive_blocks<F, G, H>(
+/// offset `sfx_offset`. `read` returns up to a length of bytes from an offset
+/// into the archive, and fewer only where the archive ends.
+fn parse_archive_blocks(
     archive_len: usize,
     sfx_offset: usize,
     options: crate::ArchiveReadOptions<'_>,
     key_cache: &KeyCache,
-    mut read_block: F,
-    mut read_encrypted_block: G,
-    mut read: H,
-) -> Result<ParsedArchive>
-where
-    F: FnMut(usize, &mut crate::parse_budget::ParseBudget) -> Result<ParsedBlockHeader>,
-    G: FnMut(usize, &Rar50Keys, &mut crate::parse_budget::ParseBudget) -> Result<ParsedBlockHeader>,
-    H: FnMut(usize, usize) -> Result<Vec<u8>>,
-{
+    mut read: impl FnMut(usize, usize) -> Result<Vec<u8>>,
+) -> Result<ParsedArchive> {
     options.check_cancelled()?;
     // Budget refusals already identify the header; do not duplicate its context.
     let at_offset = |error: Error, offset| match error {
@@ -2716,7 +2641,18 @@ where
     let mut salvage = Salvage::new(archive_len);
     let mut pos = RAR50_SIGNATURE.len();
     let main_pos = pos;
-    let first = match read_block(pos, &mut budget) {
+    // A block's data may run past the end of the archive: one cut short by the
+    // end of the file can then be told apart from a damaged one.
+    let data_limit = usize::MAX - sfx_offset;
+    let first = match read_block_header(
+        &mut read,
+        pos,
+        archive_len,
+        sfx_offset,
+        None,
+        &mut budget,
+        data_limit,
+    ) {
         // Salvage reads on past a plaintext main header that is lost.
         Err(error) if options.salvage && error.kind() == crate::ErrorKind::InvalidArchive => {
             Err(crate::header_damage::record_reason(&error))
@@ -2749,8 +2685,16 @@ where
             };
             let main_block;
             let first = if let Some(keys) = &header_keys {
-                main_block = read_encrypted_block(pos, keys, &mut budget)
-                    .map_err(|error| at_offset(error, pos))?;
+                main_block = read_block_header(
+                    &mut read,
+                    pos,
+                    archive_len,
+                    sfx_offset,
+                    Some(keys),
+                    &mut budget,
+                    data_limit,
+                )
+                .map_err(|error| at_offset(error, pos))?;
                 &main_block
             } else {
                 &first
@@ -2844,11 +2788,15 @@ where
             };
         }
         while pos < archive_len {
-            let parsed = if let Some(keys) = &header_keys {
-                read_encrypted_block(pos, keys, &mut budget)
-            } else {
-                read_block(pos, &mut budget)
-            };
+            let parsed = read_block_header(
+                &mut read,
+                pos,
+                archive_len,
+                sfx_offset,
+                header_keys.as_ref(),
+                &mut budget,
+                data_limit,
+            );
             let parsed = match parsed {
                 // Salvage resyncs past a plaintext header that doesn't
                 // parse, or ends the walk there, keeping the members before
@@ -3536,326 +3484,122 @@ struct HeaderPrefix {
     plaintext: bool,
 }
 
+impl HeaderPrefix {
+    /// The longest one is a checksum and a ten-byte size.
+    const MAX_LEN: usize = 14;
+
+    /// The prefix that starts `bytes`, and the length of the whole header.
+    fn parse(bytes: &[u8], plaintext: bool) -> Result<(Self, usize)> {
+        let crc = read_array_at(bytes, &mut 0, bytes.len()).map(u32::from_le_bytes)?;
+        let (size, size_len) = read_vint_at(bytes, 4, bytes.len())?;
+        let header_total = usize_from_u64(size, "RAR 5 header size overflows usize")?
+            .checked_add(4 + size_len)
+            .ok_or(Error::InvalidHeader("RAR 5 header size overflows usize"))?;
+        let prefix = Self {
+            crc,
+            size,
+            size_len,
+            plaintext,
+        };
+        Ok((prefix, header_total))
+    }
+}
+
+/// [`read_block_header`] from a buffer that holds the archive from its
+/// signature, and has to hold the block's data too.
 fn parse_block_header_bytes(
     input: &[u8],
     offset: usize,
-    archive_len: usize,
     sfx_offset: usize,
+    keys: Option<&Rar50Keys>,
     budget: &mut crate::parse_budget::ParseBudget,
 ) -> Result<ParsedBlockHeader> {
-    parse_block_header_bytes_to(input, offset, archive_len, sfx_offset, budget, archive_len)
+    read_block_header(
+        &mut |offset, len| Ok(input[offset..offset + len].to_vec()),
+        offset,
+        input.len(),
+        sfx_offset,
+        keys,
+        budget,
+        input.len(),
+    )
 }
 
-fn parse_block_header_bytes_to(
-    input: &[u8],
+/// Reads the block header at `offset`, encrypted if there are `keys`.
+///
+/// `read` is only asked for bytes inside `archive_len`, and for a whole header
+/// only once `budget` admits it. The block's data must end by `data_limit`.
+fn read_block_header(
+    read: &mut impl FnMut(usize, usize) -> Result<Vec<u8>>,
     offset: usize,
     archive_len: usize,
     sfx_offset: usize,
+    keys: Option<&Rar50Keys>,
     budget: &mut crate::parse_budget::ParseBudget,
     data_limit: usize,
 ) -> Result<ParsedBlockHeader> {
     let remaining = archive_len.saturating_sub(offset);
-    if remaining < 5 {
-        return Err(Error::TooShort);
-    }
-    // The physical archive slice contains this complete five-byte prefix.
-    let header_crc = u32::from_le_bytes([
-        input[offset],
-        input[offset + 1],
-        input[offset + 2],
-        input[offset + 3],
-    ]);
-    let after_crc = offset + 4;
-    let (header_size, header_size_len) = read_vint_at(input, after_crc, archive_len)?;
-    let header_body_len = usize_from_u64(header_size, "RAR 5 header size overflows usize")?;
-    let header_total = 4usize
-        .checked_add(header_size_len)
-        .and_then(|size| size.checked_add(header_body_len))
-        .ok_or(Error::InvalidHeader("RAR 5 header size overflows usize"))?;
-    if header_total > remaining {
-        return Err(Error::TooShort);
-    }
-    budget.admit(header_total, offset)?;
-    // header_total <= archive_len-offset and archive_len == input.len().
-    let header_end = offset + header_total;
-    let header = input[offset..header_end].to_vec();
+    let (header, prefix, disk_header_len) = match keys {
+        None => {
+            if remaining < 5 {
+                return Err(Error::TooShort);
+            }
+            let first = read(offset, remaining.min(HeaderPrefix::MAX_LEN))?;
+            let (prefix, header_total) = HeaderPrefix::parse(&first, true)?;
+            if header_total > remaining {
+                return Err(Error::TooShort);
+            }
+            budget.admit(header_total, offset)?;
+            (read(offset, header_total)?, prefix, header_total)
+        }
+        #[cfg(not(feature = "encryption"))]
+        Some(_) => {
+            return Err(Error::FeatureDisabled {
+                feature: "encryption",
+            })
+        }
+        #[cfg(feature = "encryption")]
+        Some(keys) => {
+            if remaining < 32 {
+                return Err(Error::TooShort);
+            }
+            budget.check_count(offset)?;
+            let first = read(offset, 32)?;
+            let mut iv = [0; 16];
+            iv.copy_from_slice(&first[..16]);
+            let mut first_plain = [0; 16];
+            first_plain.copy_from_slice(&first[16..]);
+            Rar50Cipher::new(keys.key, iv).decrypt_block(&mut first_plain);
+            let (prefix, header_total) = HeaderPrefix::parse(&first_plain, false)?;
+            let encrypted_len =
+                checked_align16(header_total, "RAR 5 encrypted header size overflows")?;
+            let disk_header_len =
+                16usize
+                    .checked_add(encrypted_len)
+                    .ok_or(Error::InvalidHeader(
+                        "RAR 5 encrypted header size overflows",
+                    ))?;
+            if disk_header_len > remaining {
+                return Err(Error::TooShort);
+            }
+            budget.admit(header_total, offset)?;
+            let mut header = read(offset + 16, encrypted_len)?;
+            Rar50Cipher::new(keys.key, iv)
+                .decrypt_in_place(&mut header)
+                .map_err(map_rar50_crypto_error)?;
+            header.truncate(header_total);
+            (header, prefix, disk_header_len)
+        }
+    };
     parse_block_header_image(
         header,
         offset,
         data_limit,
         sfx_offset,
-        HeaderPrefix {
-            crc: header_crc,
-            size: header_size,
-            size_len: header_size_len,
-            plaintext: true,
-        },
-        header_total,
+        prefix,
+        disk_header_len,
         &budget.control,
     )
-}
-
-#[cfg(feature = "encryption")]
-fn parse_encrypted_block_header_bytes(
-    input: &[u8],
-    offset: usize,
-    archive_len: usize,
-    sfx_offset: usize,
-    keys: &Rar50Keys,
-    budget: &mut crate::parse_budget::ParseBudget,
-) -> Result<ParsedBlockHeader> {
-    parse_encrypted_block_header_bytes_to(
-        input,
-        offset,
-        archive_len,
-        sfx_offset,
-        keys,
-        budget,
-        archive_len,
-    )
-}
-
-fn parse_encrypted_block_header_bytes_to(
-    input: &[u8],
-    offset: usize,
-    archive_len: usize,
-    sfx_offset: usize,
-    keys: &Rar50Keys,
-    budget: &mut crate::parse_budget::ParseBudget,
-    data_limit: usize,
-) -> Result<ParsedBlockHeader> {
-    #[cfg(not(feature = "encryption"))]
-    {
-        let _ = (
-            input,
-            offset,
-            archive_len,
-            sfx_offset,
-            keys,
-            budget,
-            data_limit,
-        );
-        Err(Error::FeatureDisabled {
-            feature: "encryption",
-        })
-    }
-    #[cfg(feature = "encryption")]
-    {
-        let remaining = archive_len.saturating_sub(offset);
-        if remaining < 32 {
-            return Err(Error::TooShort);
-        }
-        budget.check_count(offset)?;
-        // archive_len is this physical slice's length; remaining admitted 32 bytes.
-        let first = &input[offset..offset + 32];
-        let mut iv = [0; 16];
-        iv.copy_from_slice(&first[..16]);
-        let mut first_plain = [0; 16];
-        first_plain.copy_from_slice(&first[16..32]);
-        Rar50Cipher::new(keys.key, iv).decrypt_block(&mut first_plain);
-        let header_crc = u32::from_le_bytes([
-            first_plain[0],
-            first_plain[1],
-            first_plain[2],
-            first_plain[3],
-        ]);
-        let (header_size, header_size_len) = read_vint_at(&first_plain, 4, first_plain.len())?;
-        let header_body_len = usize_from_u64(header_size, "RAR 5 header size overflows usize")?;
-        let header_total = 4usize
-            .checked_add(header_size_len)
-            .and_then(|size| size.checked_add(header_body_len))
-            .ok_or(Error::InvalidHeader("RAR 5 header size overflows usize"))?;
-        let encrypted_len = checked_align16(header_total, "RAR 5 encrypted header size overflows")?;
-        let disk_header_len = 16usize
-            .checked_add(encrypted_len)
-            .ok_or(Error::InvalidHeader(
-                "RAR 5 encrypted header size overflows",
-            ))?;
-        if disk_header_len > remaining {
-            return Err(Error::TooShort);
-        }
-        budget.admit(header_total, offset)?;
-        // The complete IV plus ciphertext length was admitted above.
-        let encrypted = &input[offset + 16..offset + disk_header_len];
-        let mut header = encrypted.to_vec();
-        Rar50Cipher::new(keys.key, iv)
-            .decrypt_in_place(&mut header)
-            .map_err(map_rar50_crypto_error)?;
-        header.truncate(header_total);
-
-        parse_block_header_image(
-            header,
-            offset,
-            data_limit,
-            sfx_offset,
-            HeaderPrefix {
-                crc: header_crc,
-                size: header_size,
-                size_len: header_size_len,
-                plaintext: false,
-            },
-            disk_header_len,
-            &budget.control,
-        )
-    }
-}
-
-#[cfg(all(test, feature = "write"))]
-fn read_block_header_at(
-    file: &mut (impl Read + std::io::Seek),
-    offset: usize,
-    archive_len: usize,
-    sfx_offset: usize,
-    budget: &mut crate::parse_budget::ParseBudget,
-) -> Result<ParsedBlockHeader> {
-    read_block_header_at_to(file, offset, archive_len, sfx_offset, budget, archive_len)
-}
-
-fn read_block_header_at_to(
-    file: &mut (impl Read + std::io::Seek),
-    offset: usize,
-    archive_len: usize,
-    sfx_offset: usize,
-    budget: &mut crate::parse_budget::ParseBudget,
-    data_limit: usize,
-) -> Result<ParsedBlockHeader> {
-    let remaining = archive_len.saturating_sub(offset);
-    if remaining < 5 {
-        return Err(Error::TooShort);
-    }
-    let prefix_len = remaining.min(14);
-    let prefix = read_exact_at(file, sfx_offset + offset, prefix_len)?;
-    // An exact prefix read returned at least five bytes above.
-    let header_crc = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
-    let (header_size, header_size_len) = read_vint_at(&prefix, 4, prefix.len())?;
-    let header_body_len = usize_from_u64(header_size, "RAR 5 header size overflows usize")?;
-    let header_total = 4usize
-        .checked_add(header_size_len)
-        .and_then(|size| size.checked_add(header_body_len))
-        .ok_or(Error::InvalidHeader("RAR 5 header size overflows usize"))?;
-    if header_total > remaining {
-        return Err(Error::TooShort);
-    }
-
-    budget.admit(header_total, offset)?;
-    let header = read_exact_at(file, sfx_offset + offset, header_total)?;
-    parse_block_header_image(
-        header,
-        offset,
-        data_limit,
-        sfx_offset,
-        HeaderPrefix {
-            crc: header_crc,
-            size: header_size,
-            size_len: header_size_len,
-            plaintext: true,
-        },
-        header_total,
-        &budget.control,
-    )
-}
-
-#[cfg(all(test, feature = "write", feature = "encryption"))]
-fn read_encrypted_block_header_at(
-    file: &mut (impl Read + std::io::Seek),
-    offset: usize,
-    archive_len: usize,
-    sfx_offset: usize,
-    keys: &Rar50Keys,
-    budget: &mut crate::parse_budget::ParseBudget,
-) -> Result<ParsedBlockHeader> {
-    read_encrypted_block_header_at_to(
-        file,
-        offset,
-        archive_len,
-        sfx_offset,
-        keys,
-        budget,
-        archive_len,
-    )
-}
-
-fn read_encrypted_block_header_at_to(
-    file: &mut (impl Read + std::io::Seek),
-    offset: usize,
-    archive_len: usize,
-    sfx_offset: usize,
-    keys: &Rar50Keys,
-    budget: &mut crate::parse_budget::ParseBudget,
-    data_limit: usize,
-) -> Result<ParsedBlockHeader> {
-    #[cfg(not(feature = "encryption"))]
-    {
-        let _ = (
-            file,
-            offset,
-            archive_len,
-            sfx_offset,
-            keys,
-            budget,
-            data_limit,
-        );
-        Err(Error::FeatureDisabled {
-            feature: "encryption",
-        })
-    }
-    #[cfg(feature = "encryption")]
-    {
-        let remaining = archive_len.saturating_sub(offset);
-        if remaining < 32 {
-            return Err(Error::TooShort);
-        }
-        budget.check_count(offset)?;
-        let first = read_exact_at(file, sfx_offset + offset, 32)?;
-        let mut iv = [0; 16];
-        iv.copy_from_slice(&first[..16]);
-        let mut first_plain = [0; 16];
-        first_plain.copy_from_slice(&first[16..32]);
-        Rar50Cipher::new(keys.key, iv).decrypt_block(&mut first_plain);
-        let header_crc = u32::from_le_bytes([
-            first_plain[0],
-            first_plain[1],
-            first_plain[2],
-            first_plain[3],
-        ]);
-        let (header_size, header_size_len) = read_vint_at(&first_plain, 4, first_plain.len())?;
-        let header_body_len = usize_from_u64(header_size, "RAR 5 header size overflows usize")?;
-        let header_total = 4usize
-            .checked_add(header_size_len)
-            .and_then(|size| size.checked_add(header_body_len))
-            .ok_or(Error::InvalidHeader("RAR 5 header size overflows usize"))?;
-        let encrypted_len = checked_align16(header_total, "RAR 5 encrypted header size overflows")?;
-        let disk_header_len = 16usize
-            .checked_add(encrypted_len)
-            .ok_or(Error::InvalidHeader(
-                "RAR 5 encrypted header size overflows",
-            ))?;
-        if disk_header_len > remaining {
-            return Err(Error::TooShort);
-        }
-        budget.admit(header_total, offset)?;
-        let encrypted = read_exact_at(file, sfx_offset + offset + 16, encrypted_len)?;
-        let mut header = encrypted;
-        Rar50Cipher::new(keys.key, iv)
-            .decrypt_in_place(&mut header)
-            .map_err(map_rar50_crypto_error)?;
-        header.truncate(header_total);
-
-        parse_block_header_image(
-            header,
-            offset,
-            data_limit,
-            sfx_offset,
-            HeaderPrefix {
-                crc: header_crc,
-                size: header_size,
-                size_len: header_size_len,
-                plaintext: false,
-            },
-            disk_header_len,
-            &budget.control,
-        )
-    }
 }
 
 fn parse_block_header_image(
@@ -3869,8 +3613,7 @@ fn parse_block_header_image(
 ) -> Result<ParsedBlockHeader> {
     control.check()?;
     let header_total = header.len();
-    // All four callers decoded this same immutable size prefix before reading
-    // or decrypting the complete header image.
+    // Every caller decoded `prefix` from the start of this same header.
     let mut damaged = false;
     match validate_block_header_crc(&header, prefix.crc) {
         // Salvage reads the header as stored, and the walk stops if it
@@ -3919,8 +3662,8 @@ fn parse_block_header_image(
         return Err(Error::TooShort);
     }
     let type_specific_start = reader.pos;
-    // Both source adapters set archive_len = source_len-sfx_offset, and pass
-    // it or at most usize::MAX-sfx_offset as data_limit. Since next_offset <=
+    // Every caller sets archive_len = source_len-sfx_offset, and passes it
+    // or at most usize::MAX-sfx_offset as data_limit. Since next_offset <=
     // data_limit, these absolute positions fit a usize.
     let data_start = sfx_offset + offset + disk_header_len;
     let data_end = data_start + data_len;
@@ -4085,6 +3828,29 @@ fn decode_compression_info(raw: u64) -> Result<CompressionInfo> {
 
 #[cfg(all(test, feature = "write"))]
 mod tests {
+    fn parse_first_header(input: &[u8], keys: Option<&Rar50Keys>) -> Result<ParsedBlockHeader> {
+        let mut budget = crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new());
+        parse_block_header_bytes(input, 0, 0, keys, &mut budget)
+    }
+
+    /// The first header of `file`, for tests that watch what is read from it.
+    fn read_block_header_at(
+        file: &mut (impl Read + std::io::Seek),
+        archive_len: usize,
+        keys: Option<&Rar50Keys>,
+        budget: &mut crate::parse_budget::ParseBudget,
+    ) -> Result<ParsedBlockHeader> {
+        read_block_header(
+            &mut |offset, len| read_exact_at(file, offset, len),
+            0,
+            archive_len,
+            0,
+            keys,
+            budget,
+            archive_len,
+        )
+    }
+
     #[test]
     fn file_encryption_record_accepts_optional_check_and_rejects_truncation() {
         let mut without_check = vec![0, 0, 0]; // Version, flags, KDF count.
@@ -4763,14 +4529,7 @@ mod tests {
                 expected != 0
             );
             let end = recovery_end_header(bytes, crate::ArchiveReadOptions::new()).unwrap();
-            let parsed = parse_block_header_bytes(
-                &end,
-                0,
-                end.len(),
-                0,
-                &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-            )
-            .unwrap();
+            let parsed = parse_first_header(&end, None).unwrap();
             assert_eq!(parsed.block.header_type, HEAD_END);
             let mut reader = HeaderReader::new(&parsed.header, parsed.type_specific_range);
             assert_eq!(reader.read_vint().unwrap(), expected);
@@ -4842,15 +4601,7 @@ mod tests {
             header.extend_from_slice(&bytes);
             header
         };
-        let parse = |bytes: &[u8]| {
-            parse_block_header_bytes(
-                bytes,
-                0,
-                bytes.len(),
-                0,
-                &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-            )
-        };
+        let parse = |bytes: &[u8]| parse_first_header(bytes, None);
         for flags in [FHFL_MTIME, FHFL_CRC32] {
             let header = image(&[HEAD_FILE as u8, 0, flags as u8, 0, 0]);
             let parsed = parse(&header).unwrap();
@@ -4989,29 +4740,14 @@ mod tests {
             let mut prefix = vec![0; 4];
             prefix.extend_from_slice(&vint(declared));
             assert_eq!(prefix.len(), 14);
-            let memory = parse_block_header_bytes(
-                &prefix,
-                0,
-                prefix.len(),
-                0,
-                &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-            );
-            let seekable = read_block_header_at(
-                &mut std::io::Cursor::new(&prefix),
-                0,
-                prefix.len(),
-                0,
-                &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-            );
-            for result in [memory, seekable] {
-                if usize::BITS == 32 || declared == u64::MAX {
-                    assert!(matches!(
-                        result,
-                        Err(Error::InvalidHeader("RAR 5 header size overflows usize"))
-                    ));
-                } else {
-                    assert!(matches!(result, Err(Error::TooShort)));
-                }
+            let result = parse_first_header(&prefix, None);
+            if usize::BITS == 32 || declared == u64::MAX {
+                assert!(matches!(
+                    result,
+                    Err(Error::InvalidHeader("RAR 5 header size overflows usize"))
+                ));
+            } else {
+                assert!(matches!(result, Err(Error::TooShort)));
             }
 
             #[cfg(feature = "encryption")]
@@ -5023,61 +4759,28 @@ mod tests {
                     .unwrap();
                 let mut encrypted = vec![0; 16];
                 encrypted.extend_from_slice(&first_plain);
-                let memory = parse_encrypted_block_header_bytes(
-                    &encrypted,
-                    0,
-                    encrypted.len(),
-                    0,
-                    &keys,
-                    &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
+                let result = parse_first_header(&encrypted, Some(&keys));
+                let expected = if usize::BITS == 32 {
+                    "RAR 5 header size overflows usize"
+                } else {
+                    _encrypted_expected
+                };
+                assert!(
+                    matches!(result, Err(Error::InvalidHeader(message)) if message == expected)
                 );
-                let seekable = read_encrypted_block_header_at(
-                    &mut std::io::Cursor::new(&encrypted),
-                    0,
-                    encrypted.len(),
-                    0,
-                    &keys,
-                    &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-                );
-                for result in [memory, seekable] {
-                    let expected = if usize::BITS == 32 {
-                        "RAR 5 header size overflows usize"
-                    } else {
-                        _encrypted_expected
-                    };
-                    assert!(
-                        matches!(result, Err(Error::InvalidHeader(message)) if message == expected)
-                    );
-                }
             }
         }
     }
 
     #[test]
-    fn malformed_header_size_vints_and_optional_lengths_reach_both_adapters() {
+    fn malformed_header_size_vints_and_optional_lengths_are_refused() {
         let mut overlong = vec![0; 4];
         overlong.extend_from_slice(&[0x80; 10]);
-        for result in [
-            parse_block_header_bytes(
-                &overlong,
-                0,
-                overlong.len(),
-                0,
-                &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-            ),
-            read_block_header_at(
-                &mut std::io::Cursor::new(&overlong),
-                0,
-                overlong.len(),
-                0,
-                &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-            ),
-        ] {
-            assert!(matches!(
-                result,
-                Err(Error::InvalidHeader("RAR 5 vint is too long"))
-            ));
-        }
+        let result = parse_first_header(&overlong, None);
+        assert!(matches!(
+            result,
+            Err(Error::InvalidHeader("RAR 5 vint is too long"))
+        ));
         #[cfg(feature = "encryption")]
         {
             let keys = Rar50Keys::derive(b"pw", [0; 16], 0).unwrap();
@@ -5088,29 +4791,11 @@ mod tests {
                 .unwrap();
             let mut encrypted = vec![0; 16];
             encrypted.extend_from_slice(&first_plain);
-            for result in [
-                parse_encrypted_block_header_bytes(
-                    &encrypted,
-                    0,
-                    encrypted.len(),
-                    0,
-                    &keys,
-                    &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-                ),
-                read_encrypted_block_header_at(
-                    &mut std::io::Cursor::new(&encrypted),
-                    0,
-                    encrypted.len(),
-                    0,
-                    &keys,
-                    &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-                ),
-            ] {
-                assert!(matches!(
-                    result,
-                    Err(Error::InvalidHeader("RAR 5 vint is too long"))
-                ));
-            }
+            let result = parse_first_header(&encrypted, Some(&keys));
+            assert!(matches!(
+                result,
+                Err(Error::InvalidHeader("RAR 5 vint is too long"))
+            ));
         }
         let maximum_vint = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1];
         for (flag, expected) in [
@@ -5123,29 +4808,13 @@ mod tests {
             encoded.extend_from_slice(&body);
             let mut header = crc32(&encoded).to_le_bytes().to_vec();
             header.extend_from_slice(&encoded);
-            for result in [
-                parse_block_header_bytes(
-                    &header,
-                    0,
-                    header.len(),
-                    0,
-                    &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-                ),
-                read_block_header_at(
-                    &mut std::io::Cursor::new(&header),
-                    0,
-                    header.len(),
-                    0,
-                    &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-                ),
-            ] {
-                if flag == HFL_EXTRA && usize::BITS == 64 {
-                    assert!(matches!(result, Err(Error::TooShort)));
-                } else {
-                    assert!(
-                        matches!(result, Err(Error::InvalidHeader(message)) if message == expected)
-                    );
-                }
+            let result = parse_first_header(&header, None);
+            if flag == HFL_EXTRA && usize::BITS == 64 {
+                assert!(matches!(result, Err(Error::TooShort)));
+            } else {
+                assert!(
+                    matches!(result, Err(Error::InvalidHeader(message)) if message == expected)
+                );
             }
         }
     }
@@ -5207,29 +4876,13 @@ mod tests {
             encoded.extend_from_slice(&body);
             let mut header = crc32(&encoded).to_le_bytes().to_vec();
             header.extend_from_slice(&encoded);
-            for result in [
-                parse_block_header_bytes(
-                    &header,
-                    0,
-                    header.len(),
-                    0,
-                    &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-                ),
-                read_block_header_at(
-                    &mut std::io::Cursor::new(&header),
-                    0,
-                    header.len(),
-                    0,
-                    &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-                ),
-            ] {
-                if complete {
-                    let parsed = result.unwrap();
-                    assert_eq!(parsed.block.extra_area_size, Some(0));
-                    assert_eq!(parsed.block.data_size, Some(0));
-                } else {
-                    assert!(matches!(result, Err(Error::TooShort)));
-                }
+            let result = parse_first_header(&header, None);
+            if complete {
+                let parsed = result.unwrap();
+                assert_eq!(parsed.block.extra_area_size, Some(0));
+                assert_eq!(parsed.block.data_size, Some(0));
+            } else {
+                assert!(matches!(result, Err(Error::TooShort)));
             }
         }
     }
@@ -5457,17 +5110,15 @@ mod tests {
             encrypted.extend_from_slice(&first_plain);
             let parse_encrypted = |stop_at, cancellation: Option<&crate::ReadCancellation>| {
                 operations.store(0, Ordering::Relaxed);
-                read_encrypted_block_header_at(
+                read_block_header_at(
                     &mut FaultReader {
                         input: Cursor::new(encrypted.clone()),
                         operations: operations.clone(),
                         stop_at,
                         cancellation: cancellation.cloned(),
                     },
-                    0,
                     encrypted.len(),
-                    0,
-                    &keys,
+                    Some(&keys),
                     &mut crate::parse_budget::ParseBudget::new(
                         cancellation.map_or_else(crate::ArchiveReadOptions::new, |token| {
                             crate::ArchiveReadOptions::new().with_cancellation(token)
@@ -5581,8 +5232,8 @@ mod tests {
         let parsed = parse_block_header_bytes(
             &bytes,
             RAR50_SIGNATURE.len(),
-            bytes.len(),
             0,
+            None,
             &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
         )
         .unwrap();
@@ -5912,14 +5563,7 @@ mod tests {
         let bytes = archive
             .read_range(file.block.offset..file.block.data_range.end)
             .unwrap();
-        let mut parsed = parse_block_header_bytes(
-            &bytes,
-            0,
-            bytes.len(),
-            0,
-            &mut crate::parse_budget::ParseBudget::new(crate::ArchiveReadOptions::new()),
-        )
-        .unwrap();
+        let mut parsed = parse_first_header(&bytes, None).unwrap();
         assert!(!parsed.extra_range.is_empty());
         let token = crate::ReadCancellation::new();
         parsed.control = crate::read_control::ReadControl::new(Some(&token));
@@ -5933,7 +5577,6 @@ mod tests {
     #[test]
     #[cfg(feature = "encryption")]
     fn encrypted_header_extent_rejects_short_prefix_and_declared_ciphertext() {
-        use crate::parse_budget::ParseBudget;
         let keys = crate::crypto::rar50::Rar50Keys::derive(b"secret", [0; 16], 0).unwrap();
         let mut plain = vec![0; 16];
         plain[4] = 60;
@@ -5944,28 +5587,10 @@ mod tests {
         bytes.extend_from_slice(&plain);
         for len in [31, 32] {
             let input = &bytes[..len];
-            let memory = super::parse_encrypted_block_header_bytes(
-                input,
-                0,
-                len,
-                0,
-                &keys,
-                &mut ParseBudget::new(crate::ArchiveReadOptions::new()),
-            )
-            .map(|_| ())
-            .unwrap_err();
-            let seekable = super::read_encrypted_block_header_at(
-                &mut std::io::Cursor::new(input),
-                0,
-                len,
-                0,
-                &keys,
-                &mut ParseBudget::new(crate::ArchiveReadOptions::new()),
-            )
-            .map(|_| ())
-            .unwrap_err();
-            assert!(matches!(memory, crate::Error::TooShort));
-            assert!(matches!(seekable, crate::Error::TooShort));
+            let result = parse_first_header(input, Some(&keys))
+                .map(|_| ())
+                .unwrap_err();
+            assert!(matches!(result, crate::Error::TooShort));
         }
     }
 
@@ -5976,7 +5601,7 @@ mod tests {
         plain[4] = 60; // 65 plaintext header bytes, larger than the prefix.
         let mut reader = PrefixReader::new(plain[..14].to_vec());
         let options = crate::ArchiveReadOptions::new().with_max_header_bytes(64);
-        let e = super::read_block_header_at(&mut reader, 0, 128, 0, &mut ParseBudget::new(options))
+        let e = read_block_header_at(&mut reader, 128, None, &mut ParseBudget::new(options))
             .map(|_| ())
             .expect_err("header budget must refuse");
         assert!(matches!(
@@ -5994,12 +5619,10 @@ mod tests {
             let mut prefix = vec![0; 16];
             prefix.extend_from_slice(&plain);
             let mut reader = PrefixReader::new(prefix);
-            let e = super::read_encrypted_block_header_at(
+            let e = read_block_header_at(
                 &mut reader,
-                0,
                 128,
-                0,
-                &keys,
+                Some(&keys),
                 &mut ParseBudget::new(options),
             )
             .map(|_| ())
