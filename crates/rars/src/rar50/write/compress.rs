@@ -30,8 +30,8 @@ use crate::codec::rar50::EncodeOptions;
 use crate::codec::rar50::{
     filter_streaming_blocks_in_place, filtered_run_cuts, run_trees_workspace, seed_chain,
     seed_chains, seed_run_tree, streaming_blocks_handing_on, streaming_blocks_in_window,
-    streaming_blocks_with_finder, streaming_blocks_with_tree, BlockSplitter, EncodeFilter,
-    HandedTree, RunFinder,
+    streaming_blocks_with_finder, streaming_blocks_with_tree, BlockCoding, BlockSplitter,
+    EncodeFilter, HandedTree, RunFinder,
 };
 use crate::codec::workspace::{Allowance, Buffer};
 use crate::crc32::Crc32;
@@ -1402,11 +1402,9 @@ fn probe_packed_len(
     let options = super::filter_policy::encode_options_for_level(Some(2), sample.len() as u64)?;
     let packed = crate::codec::rar50::encode_owned_member(
         sample,
-        plan.algorithm_version,
-        options,
         None,
+        &BlockCoding::new(plan.algorithm_version, options, allowance),
         Some(&mut |_| !cancelled()),
-        allowance,
     )?;
     Ok(packed.len())
 }
@@ -3592,6 +3590,7 @@ fn encode_block_job(
 ) -> Result<PackedBlocks> {
     let mut job = job;
     debug_assert!(!job.history_pending);
+    let coding = &plan.block_coding(allowance);
     if !job.filters.is_empty() && job.seams.is_empty() && !job.tree {
         let (member, _, last) = *job.blocks.last().expect("a job holds a block");
         let len = job.data().len();
@@ -3608,10 +3607,8 @@ fn encode_block_job(
             job.offset,
             job.handed,
             last,
-            plan.algorithm_version,
-            plan.encode_options,
+            coding,
             Some(&mut run_progress),
-            allowance,
         )?;
         if reported < len && !progress.advance((len - reported) as u64) {
             return Err(Error::Cancelled);
@@ -3650,10 +3647,8 @@ fn encode_block_job(
             tree,
             cuts,
             records,
-            plan.algorithm_version,
-            plan.encode_options,
+            coding,
             Some(&mut block_done),
-            allowance,
         )?
     } else {
         // A job's offset is in the stream its history comes from: its member,
@@ -3667,10 +3662,8 @@ fn encode_block_job(
             job.hand_on && offset.is_some(),
             cuts,
             records,
-            plan.algorithm_version,
-            plan.encode_options,
+            coding,
             Some(&mut block_done),
-            allowance,
         )?;
         if tree.is_some() {
             *handed.lock().expect("no job panicked holding the tree") = tree;
@@ -3725,6 +3718,7 @@ fn encode_shared_block_job(
         )?)),
         finder => finder,
     };
+    let coding = &plan.block_coding(allowance);
     let mut block_done = |bytes: usize| progress.advance(bytes as u64);
     let (cuts, records) = match &filtered {
         Some((cuts, records)) => (&cuts[..], Some(&records[..])),
@@ -3737,10 +3731,8 @@ fn encode_shared_block_job(
             finder,
             cuts,
             records,
-            plan.algorithm_version,
-            plan.encode_options,
+            coding,
             Some(&mut block_done),
-            allowance,
         )?,
         Some(RunFinder::Tree(tree)) => streaming_blocks_with_tree(
             &window[..end],
@@ -3748,20 +3740,16 @@ fn encode_shared_block_job(
             tree,
             cuts,
             records,
-            plan.algorithm_version,
-            plan.encode_options,
+            coding,
             Some(&mut block_done),
-            allowance,
         )?,
         None => streaming_blocks_in_window(
             &window[..end],
             start,
             cuts,
             records,
-            plan.algorithm_version,
-            plan.encode_options,
+            coding,
             Some(&mut block_done),
-            allowance,
         )?,
     };
     drop(window);
