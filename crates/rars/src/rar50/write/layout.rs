@@ -180,6 +180,7 @@ fn main_header_len(
         None,
         &specific,
         extra,
+        None,
         resources,
     )?;
     Ok(emitted_header_len(
@@ -206,6 +207,7 @@ pub(super) fn stored_service_block_len(
         Some(data_len),
         &specific,
         &extra,
+        None,
         resources,
     )?;
     emitted_header_len(header.len() as u64, header_encrypted)
@@ -240,6 +242,7 @@ pub(super) fn quick_open_block_len(
         Some(data_len),
         &specific,
         &extra,
+        None,
         resources,
     )?;
     emitted_header_len(header.len() as u64, true)

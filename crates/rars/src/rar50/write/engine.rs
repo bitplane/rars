@@ -25,12 +25,11 @@ use super::compress::{self, ClosedMember, CompressPlan, CompressedMember, Handed
 #[cfg(test)]
 use super::headers::write_vint;
 use super::headers::{
-    block_header_image, encrypted_header_block, encrypted_main_header_block, file_specific,
-    fresh_iv, header_encryption_keys, header_encryption_password, prepared_header_image,
-    quick_open_parts, repeated_header_image, stored_file_specific, write_end_header,
-    write_extra_record, write_file_encryption_record, write_hash_record_with_value,
-    write_head_crypt, write_main_header, HeaderEncryptionKeys, PreparedHeader, QuickOpenEncryption,
-    WriteKeys,
+    block_header_image, end_header_block, file_specific, fresh_iv, header_encryption_keys,
+    header_encryption_password, main_header_block, prepared_header_image, quick_open_parts,
+    repeated_header_image, stored_file_specific, write_extra_record, write_file_encryption_record,
+    write_hash_record_with_value, write_head_crypt, HeaderEncryptionKeys, PreparedHeader,
+    QuickOpenEncryption, WriteKeys,
 };
 use super::headers::{prepared_header_image_at_least, reserved_header_image};
 use super::layout::{recovery_covers, resolve_layout, settle_layout, LayoutInputs};
@@ -39,8 +38,7 @@ use crate::crypto::rar50::Rar50Keys;
 use crate::detect::RAR50_SIGNATURE;
 use crate::rar50::framing::HeaderScratch;
 use crate::rar50::{
-    FHEXTRA_SUBDATA, HEAD_END, HEAD_FILE, HEAD_SERVICE, HFL_DATA, HFL_EXTRA, MHFL_RECOVERY,
-    MHFL_SOLID,
+    FHEXTRA_SUBDATA, HEAD_FILE, HEAD_SERVICE, HFL_DATA, HFL_EXTRA, MHFL_RECOVERY, MHFL_SOLID,
 };
 #[cfg(feature = "recovery")]
 use crate::recovery::rar5::{
@@ -719,8 +717,9 @@ pub(super) fn write_archive<'a>(
         )?;
         let main = main_header_block(
             main_iv,
-            &resolved.main_extra,
             main_flags,
+            None,
+            &resolved.main_extra,
             header_keys.as_ref(),
             resources,
         )?;
@@ -907,23 +906,7 @@ pub(super) fn write_archive<'a>(
     }
     let output = sink.writer();
 
-    match &header_keys {
-        Some(keys) => output.write_all(&encrypted_header_block(
-            &keys.keys,
-            HEAD_END,
-            0,
-            None,
-            &super::end_header_specific(0),
-            &[],
-            &[],
-            resources,
-        )?)?,
-        None => {
-            let mut end = Bytes::new(resources);
-            write_end_header(&mut end, 0, resources)?;
-            output.write_all(&end)?;
-        }
-    }
+    output.write_all(&end_header_block(0, header_keys.as_ref(), resources)?)?;
     check_cancelled(plan.progress)?;
     report_emission(plan.progress, false);
     Ok(())
@@ -941,7 +924,14 @@ fn write_archive_head(
     header_keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<()> {
-    let main = main_header_block(main_iv, main_extra, main_flags, header_keys, resources)?;
+    let main = main_header_block(
+        main_iv,
+        main_flags,
+        None,
+        main_extra,
+        header_keys,
+        resources,
+    )?;
     // The layout predicted this before any of it existed. If the
     // prediction is off, every offset in the locator is off with it.
     debug_assert_eq!(
@@ -957,25 +947,6 @@ fn write_archive_head(
     tee.write_all(head_crypt)?;
     tee.write_all(&main)?;
     Ok(())
-}
-
-fn main_header_block(
-    main_iv: Option<[u8; 16]>,
-    main_extra: &[u8],
-    main_flags: u64,
-    header_keys: Option<&HeaderEncryptionKeys>,
-    resources: &WriterResources,
-) -> Result<Bytes> {
-    match header_keys {
-        Some(keys) => encrypted_main_header_block(
-            &keys.keys, main_iv, main_flags, None, main_extra, resources,
-        ),
-        None => {
-            let mut main = Bytes::new(resources);
-            write_main_header(&mut main, main_flags, None, main_extra, resources)?;
-            Ok(main)
-        }
-    }
 }
 
 /// Twice a declared size covers members that cannot be stored when packing grows them.
@@ -2532,26 +2503,15 @@ fn recovery_header(
     let mut extra = Bytes::new(resources);
     write_extra_record(&mut extra, FHEXTRA_SUBDATA, &service_data)?;
     let specific = stored_file_specific(b"RR", payload_len, payload_crc32, 0, None, 0, resources)?;
-    match header_keys {
-        Some(keys) => encrypted_header_block(
-            &keys.keys,
-            HEAD_SERVICE,
-            HFL_EXTRA | HFL_DATA,
-            Some(payload_len),
-            &specific,
-            &extra,
-            &[],
-            resources,
-        ),
-        None => block_header_image(
-            HEAD_SERVICE,
-            HFL_EXTRA | HFL_DATA,
-            Some(payload_len),
-            &specific,
-            &extra,
-            resources,
-        ),
-    }
+    block_header_image(
+        HEAD_SERVICE,
+        HFL_EXTRA | HFL_DATA,
+        Some(payload_len),
+        &specific,
+        &extra,
+        header_keys,
+        resources,
+    )
 }
 
 /// Positions count from the archive, as the output may hold a prefix before it.
@@ -3853,23 +3813,7 @@ impl VolumeWriter<'_> {
         } else {
             0
         };
-        match self.header_keys {
-            Some(keys) => encrypted_header_block(
-                &keys.keys,
-                HEAD_END,
-                0,
-                None,
-                &super::end_header_specific(end_flags),
-                &[],
-                &[],
-                self.resources,
-            ),
-            None => {
-                let mut end = Bytes::new(self.resources);
-                write_end_header(&mut end, end_flags, self.resources)?;
-                Ok(end)
-            }
-        }
+        end_header_block(end_flags, self.header_keys, self.resources)
     }
 
     fn finish(mut self) -> Result<()> {
@@ -4095,27 +4039,14 @@ impl VolumeWriter<'_> {
     ) -> Result<Bytes> {
         let main_flags = self.main_flags(volume_number);
         let stored_number = (volume_number > 0).then_some(volume_number);
-        let main = match self.header_keys {
-            Some(keys) => encrypted_main_header_block(
-                &keys.keys,
-                None,
-                main_flags,
-                stored_number,
-                &layout.main_extra,
-                self.resources,
-            )?,
-            None => {
-                let mut main = Bytes::new(self.resources);
-                write_main_header(
-                    &mut main,
-                    main_flags,
-                    stored_number,
-                    &layout.main_extra,
-                    self.resources,
-                )?;
-                main
-            }
-        };
+        let main = main_header_block(
+            None,
+            main_flags,
+            stored_number,
+            &layout.main_extra,
+            self.header_keys,
+            self.resources,
+        )?;
         debug_assert_eq!(main.len() as u64, layout.main_header_len);
         Ok(main)
     }
@@ -4890,26 +4821,15 @@ fn fragment_header(
     if split_after {
         flags |= crate::rar50::HFL_SPLIT_AFTER;
     }
-    match header_keys {
-        Some(keys) => encrypted_header_block(
-            &keys.keys,
-            HEAD_FILE,
-            flags,
-            Some(fragment_len),
-            &specific,
-            &extra,
-            &[],
-            resources,
-        ),
-        None => block_header_image(
-            HEAD_FILE,
-            flags,
-            Some(fragment_len),
-            &specific,
-            &extra,
-            resources,
-        ),
-    }
+    block_header_image(
+        HEAD_FILE,
+        flags,
+        Some(fragment_len),
+        &specific,
+        &extra,
+        header_keys,
+        resources,
+    )
 }
 
 fn report_emission(progress: Option<ProgressReporter<'_>>, started: bool) {
@@ -5489,8 +5409,7 @@ mod emission_ledger_tests {
                     } else {
                         // The member went out as it finished; the archive was
                         // never closed.
-                        let mut end = Bytes::new(&resources);
-                        write_end_header(&mut end, 0, &resources).unwrap();
+                        let end = end_header_block(0, None, &resources).unwrap();
                         assert!(!output.is_empty() && !output.ends_with(&end));
                     }
                     error
