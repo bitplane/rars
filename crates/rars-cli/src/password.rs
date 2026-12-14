@@ -50,30 +50,42 @@ fn trim_password_line(mut bytes: Password) -> Password {
     bytes
 }
 
+/// Runs `attempt` and, if it needs a password and none was given, asks for one
+/// on the terminal and runs it once more. The password given is kept in
+/// `password`, and is not asked for again if it turns out to be wrong.
+///
+/// The outer error is from the prompt, the inner one from the last attempt.
+pub(crate) fn with_password_prompt<T>(
+    password: &mut Option<Password>,
+    attempt: impl FnMut(Option<&[u8]>) -> rars::Result<T>,
+) -> CliResult<rars::Result<T>> {
+    retry_with_password(password, prompt_password_if_tty, attempt)
+}
+
+fn retry_with_password<T>(
+    password: &mut Option<Password>,
+    prompt: impl FnOnce() -> CliResult<Option<Password>>,
+    mut attempt: impl FnMut(Option<&[u8]>) -> rars::Result<T>,
+) -> CliResult<rars::Result<T>> {
+    let result = attempt(password_bytes(password));
+    if password.is_none() && result.as_ref().is_err_and(error_needs_password) {
+        *password = prompt()?;
+        if password.is_some() {
+            return Ok(attempt(password_bytes(password)));
+        }
+    }
+    Ok(result)
+}
+
 pub(crate) fn read_archive_path_prompting_with_options(
     path: &Path,
     password: &mut Option<Password>,
     settings: &crate::cli::ReadOptionsArgs,
 ) -> CliResult<DetectedArchive> {
-    match ArchiveReader::read_path_with_options(
-        path,
-        settings.options(password_bytes(password), None),
-    ) {
-        Ok(archive) => Ok(archive),
-        Err(error) if password.is_none() && error_needs_password(&error) => {
-            if let Some(prompted) = prompt_password_if_tty()? {
-                *password = Some(prompted);
-                ArchiveReader::read_path_with_options(
-                    path,
-                    settings.options(password_bytes(password), None),
-                )
-                .map_err(|err| read_archive_cli_error(path, err))
-            } else {
-                Err(read_archive_cli_error(path, error))
-            }
-        }
-        Err(error) => Err(read_archive_cli_error(path, error)),
-    }
+    with_password_prompt(password, |password| {
+        ArchiveReader::read_path_with_options(path, settings.options(password, None))
+    })?
+    .map_err(|error| read_archive_cli_error(path, error))
 }
 
 /// Reads an archive to write it again. Unlike the readers above, this sets no
@@ -83,25 +95,13 @@ pub(crate) fn read_archive_to_rewrite(
     path: &Path,
     password: &mut Option<Password>,
 ) -> CliResult<DetectedArchive> {
-    let read = |password: &Option<Password>| {
+    let archive = with_password_prompt(password, |password| {
         ArchiveReader::read_path_with_options(
             path,
-            rars::ArchiveReadOptions::with_optional_password(password_bytes(password)),
+            rars::ArchiveReadOptions::with_optional_password(password),
         )
-    };
-    let archive = match read(password) {
-        Ok(archive) => archive,
-        Err(error) if password.is_none() && error_needs_password(&error) => {
-            match prompt_password_if_tty()? {
-                Some(prompted) => {
-                    *password = Some(prompted);
-                    read(password).map_err(|err| read_archive_cli_error(path, err))?
-                }
-                None => return Err(read_archive_cli_error(path, error)),
-            }
-        }
-        Err(error) => return Err(read_archive_cli_error(path, error)),
-    };
+    })?
+    .map_err(|error| read_archive_cli_error(path, error))?;
     ensure_password_for_extract(&archive, password)?;
     Ok(archive)
 }
@@ -126,34 +126,22 @@ pub(crate) fn for_each_archive_prompting(
     settings: &crate::cli::ReadOptionsArgs,
     mut each: impl FnMut(&Path, DetectedArchive, Option<&[u8]>) -> CliResult<()>,
 ) -> CliResult<()> {
+    // Outlives an attempt, so the archives read before one that needs a
+    // password are not handed to `each` twice.
     let mut next = 0;
-    while next < paths.len() {
-        let refused = {
-            let bytes = password_bytes(password);
-            let mut session = ReadSession::new(settings.options(bytes, None));
-            let mut refused = None;
-            for path in &paths[next..] {
-                match session.read_path(path) {
-                    Ok(archive) => {
-                        next += 1;
-                        each(path, archive, bytes)?;
-                    }
-                    Err(error) if bytes.is_none() && error_needs_password(&error) => {
-                        refused = Some(error);
-                        break;
-                    }
-                    Err(error) => return Err(read_archive_cli_error(path, error)),
-                }
+    with_password_prompt(password, |password| {
+        let mut session = ReadSession::new(settings.options(password, None));
+        while let Some(path) = paths.get(next) {
+            let archive = session.read_path(path)?;
+            next += 1;
+            let done = each(path, archive, password);
+            if done.is_err() {
+                return Ok(done);
             }
-            refused
-        };
-        let Some(error) = refused else { break };
-        match prompt_password_if_tty()? {
-            Some(prompted) => *password = Some(prompted),
-            None => return Err(read_archive_cli_error(&paths[next], error)),
         }
-    }
-    Ok(())
+        Ok(Ok(()))
+    })?
+    .map_err(|error| read_archive_cli_error(&paths[next], error))?
 }
 
 pub(crate) fn ensure_password_for_archives_extract(
@@ -179,7 +167,7 @@ pub(crate) fn ensure_password_for_extract(
     ensure_password_for_archives_extract(std::slice::from_ref(archive), password)
 }
 
-pub(crate) fn prompt_password_if_tty() -> CliResult<Option<Password>> {
+fn prompt_password_if_tty() -> CliResult<Option<Password>> {
     if !should_prompt_password(std::io::stdin().is_terminal()) {
         return Ok(None);
     }
@@ -296,6 +284,52 @@ mod tests {
             assert!(cli.to_string().starts_with(prefix));
             assert!(cli.to_string().contains("archive.rar"));
         }
+    }
+
+    #[test]
+    fn a_missing_password_is_prompted_for_once_and_kept() {
+        let secret = || Some(Zeroizing::new(b"secret".to_vec()));
+        let needed = || Err(Error::NeedPassword);
+        let wrong = || Err(Error::WrongPasswordOrCorruptData);
+        // Given, typed at the prompt, results in turn, tries, prompts, last result.
+        for (given, typed, results, tries, prompts, last) in [
+            (None, secret(), vec![Ok(())], 1, 0, "Ok"),
+            (None, secret(), vec![needed(), Ok(())], 2, 1, "Ok"),
+            (None, secret(), vec![needed(), wrong()], 2, 1, "Wrong"),
+            (None, None, vec![needed()], 1, 1, "Need"),
+            (None, secret(), vec![wrong()], 1, 0, "Wrong"),
+            (secret(), None, vec![wrong()], 1, 0, "Wrong"),
+            (secret(), None, vec![needed()], 1, 0, "Need"),
+        ] {
+            let mut password = given.clone();
+            let mut results = results.into_iter();
+            let mut seen = Vec::new();
+            let mut prompted = 0;
+            let result = retry_with_password(
+                &mut password,
+                || {
+                    prompted += 1;
+                    Ok(typed.clone())
+                },
+                |password| {
+                    seen.push(password.map(<[u8]>::to_vec));
+                    results.next().unwrap()
+                },
+            )
+            .unwrap();
+            assert!(format!("{result:?}").contains(last), "{result:?}");
+            assert_eq!((seen.len(), prompted), (tries, prompts));
+            assert_eq!(seen[0].as_deref(), password_bytes(&given));
+            assert_eq!(seen[tries - 1].as_deref(), password_bytes(&password));
+        }
+
+        let error = retry_with_password::<()>(
+            &mut None,
+            || Err(CliError::general("no terminal")),
+            |_| needed(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "no terminal");
     }
 
     #[test]
