@@ -23,7 +23,7 @@ pub use write::{
 };
 
 use crate::codec::rar13::Reader15State;
-use crate::codec::workspace::{Allowance, Buffer};
+use crate::codec::workspace::Allowance;
 use crate::crypto::rar13::{Rar13Cipher, Rar13DecryptReader};
 use crate::detect::{find_archive_start, ArchiveSignature, RAR13_SIGNATURE, SFX_SCAN_LIMIT};
 use crate::error::{Error, Result};

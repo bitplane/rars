@@ -594,6 +594,8 @@ pub(crate) trait SplitFormat: Sized {
     type State: Default + Send;
     const INCOMPLETE: &'static str;
     const INTERRUPTED: &'static str;
+    /// Fragments to charge for before any is pushed; 0 leaves it to the buffer's growth.
+    const FRAGMENTS_RESERVED: usize = 0;
     fn first_header(volume: &Self::Archive) -> Option<&Self::Header>;
     fn header_count(volume: &Self::Archive) -> usize;
     fn known_size(file: &Self::Header) -> Option<u64>;
@@ -635,7 +637,8 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
         first: &F::Header,
         allowance: &crate::codec::workspace::Allowance,
     ) -> crate::Result<Self> {
-        let mut fragments = crate::codec::workspace::Buffer::new(allowance);
+        let mut fragments =
+            crate::codec::workspace::Buffer::with_capacity(F::FRAGMENTS_RESERVED, allowance)?;
         fragments.try_push(F::fragment(feed.current_index(), volume, first))?;
         let mut state = F::State::default();
         F::record(&mut state, first)?;
