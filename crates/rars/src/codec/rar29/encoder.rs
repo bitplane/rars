@@ -1866,6 +1866,17 @@ impl Segments for ReadSegments<'_, '_> {
     }
 }
 
+/// How many blocks a segment holds: four reaches, and at least the largest parse batch.
+///
+/// A streamed member's filters are chosen a segment at a time, so the cut
+/// decides what it packs to and must not follow the thread count.
+fn blocks_per_segment(reach: usize, block_size: usize) -> usize {
+    reach
+        .saturating_mul(4)
+        .div_ceil(block_size)
+        .max(LzParser::MAX_BATCH_BLOCKS)
+}
+
 /// Parses and codes `input` a block at a time, handing each coded piece to `out` in order.
 ///
 /// `filters_for` gives the coded filter records a piece declares, from its
@@ -1889,11 +1900,7 @@ fn for_each_block(
     ends.push(len);
     let per_batch = (LzParser::batch_bytes(block_size) / block_size).max(1);
     // Segments bound what a parser holds, for one re-hashed reach each.
-    let per_segment = per_batch
-        * reach
-            .saturating_mul(4)
-            .div_ceil(per_batch * block_size)
-            .max(1);
+    let per_segment = blocks_per_segment(reach, block_size);
     let mut block_start = 0;
     let mut long = None;
     for segment in ends.chunks(per_segment) {
@@ -2864,10 +2871,14 @@ struct LzParser<'a> {
 }
 
 impl<'a> LzParser<'a> {
-    /// Two blocks per thread, up to 16 threads, so the window stays bounded.
+    /// Most blocks parsed at once, so the window stays bounded.
+    const MAX_BATCH_BLOCKS: usize = 32;
+
+    /// Two blocks per thread, up to [`Self::MAX_BATCH_BLOCKS`].
     fn batch_bytes(block_size: usize) -> usize {
+        let blocks = crate::parallel::threads().saturating_mul(2);
         block_size
-            .saturating_mul(crate::parallel::threads().min(16) * 2)
+            .saturating_mul(blocks.min(Self::MAX_BATCH_BLOCKS))
             .max(block_size)
     }
 
@@ -3020,7 +3031,7 @@ pub(crate) fn side_encode_workspace(len: usize, options: EncodeOptions) -> u64 {
 /// [`Self::window`] alone, never beside [`Self::coding`].
 pub(crate) struct StreamedLzWorkspace {
     /// The most bytes one segment reads, and so hands its filter chooser:
-    /// four reaches, in whole parse batches.
+    /// [`blocks_per_segment`] blocks.
     pub(crate) segment: usize,
     /// The window it reads segments into after the reach before them, which
     /// doubles from one segment to two.
@@ -3042,7 +3053,7 @@ impl StreamedLzWorkspace {
             .unwrap_or(reach)
             .max(1);
         let batch = LzParser::batch_bytes(block);
-        let segment = reach.saturating_mul(4).div_ceil(batch).max(1) * batch;
+        let segment = blocks_per_segment(reach, block).saturating_mul(block);
         let finder = Rar29MatchFinder::bytes_for_reach(reach.saturating_add(batch), reach);
         let token = std::mem::size_of::<EncodeToken>() as u64;
         let per_byte = match options.split_blocks {

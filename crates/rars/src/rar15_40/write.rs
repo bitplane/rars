@@ -6495,6 +6495,40 @@ mod tests {
         }
     }
 
+    /// Each segment of a streamed member is searched for its own filters, so
+    /// the segments have to fall in the same places at any thread count.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_member_searched_a_segment_at_a_time_streams_the_same_at_any_thread_count() {
+        // Runs of data that want different filters, shorter than a segment
+        // and out of step with one.
+        let mut large = Vec::new();
+        while large.len() < 5 * 512 * 1024 {
+            large.extend(x86_calls(300 * 1024));
+            large.extend(relocations(9000));
+            large.extend(noisy_stereo(170 * 1024));
+        }
+        let members = entries(&[("large.bin", &large)]);
+        let options = rar40()
+            .with_compression_level(1)
+            .with_dictionary_size(64 * 1024);
+        let write = |threads: usize| {
+            crate::parallel::private_pool(threads).install(|| {
+                let coding = crate::MemberCoding::Filtered(crate::FilterPolicy::Auto);
+                let out = streamed_with(&members, options, coding, None).unwrap();
+                assert!(out.seeks > 0, "not streamed");
+                out.inner.into_inner()
+            })
+        };
+        let one = write(1);
+        for threads in [2, 3, 16] {
+            assert!(write(threads) == one, "{threads} threads");
+        }
+    }
+
     #[test]
     fn a_long_binary_member_streams_below_the_threshold_and_text_does_not() {
         let len = super::RAR29_STREAM_BINARY_ABOVE as usize + 1;
@@ -6676,11 +6710,10 @@ mod tests {
 
     #[test]
     fn x86_code_past_the_first_segment_streams_close_to_the_in_memory_ratio() {
-        // With a 64 KiB window a segment is at most 2 MiB, at any thread
-        // count, so every segment after the first starts past the targets.
-        // Searched as if it began the file, a later segment would see calls
-        // back to before its start as calls the filter cannot convert, and
-        // leave them unfiltered.
+        // With a 64 KiB window a segment is 2 MiB, so every segment after the
+        // first starts past the targets. Searched as if it began the file, a
+        // later segment would see calls back to before its start as calls the
+        // filter cannot convert, and leave them unfiltered.
         let code = x86_calls(4 * 1024 * 1024 + 64 * 1024);
         let members = entries(&[("code.bin", &code)]);
         let options = rar40().with_dictionary_size(64 * 1024);
@@ -7475,7 +7508,7 @@ mod tests {
 
     #[test]
     fn a_streamed_segment_that_opens_with_text_is_searched_for_the_code_after_it() {
-        // With a 64 KiB window a segment is at most 2 MiB, so the text opens
+        // With a 64 KiB window a segment is 2 MiB, so the text opens
         // the first segment and the code fills the rest of it.
         let data = script_then_code(2 * 1024 * 1024);
         let members = entries(&[("tool", &data)]);
