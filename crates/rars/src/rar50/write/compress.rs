@@ -1039,9 +1039,84 @@ fn hand_on_done(
     Ok(())
 }
 
-/// `advance` is called with each newly completed chunk of work and returns
-/// false when the caller wants to stop. Stored members are hashed before they
-/// are handed on; the writers hash them on their copy instead.
+/// How a set of members is coded, whichever path each one takes.
+#[derive(Clone, Copy)]
+pub(super) struct Coding<'a> {
+    pub(super) plan: &'a CompressPlan,
+    pub(super) resources: &'a WriterResources,
+    /// Told of each newly completed chunk of work; false stops the coding.
+    pub(super) advance: &'a dyn CompressionProgress,
+    /// Names the member at an index in its error.
+    pub(super) error_context: &'a (dyn Fn(usize, Error) -> Error + Sync),
+    /// Whether the member at an index, this long, goes out as it is packed.
+    pub(super) straight: &'a Straight<'a>,
+    /// Whether the writer hashes stored members as it copies them.
+    pub(super) stored_hashed_later: bool,
+}
+
+impl Coding<'_> {
+    /// Runs `code` on some of the members, numbered from 0. `index_of` gives
+    /// the index each one is reported under.
+    fn renumbered<T>(
+        &self,
+        index_of: &(dyn Fn(usize) -> usize + Sync),
+        code: impl FnOnce(&Coding<'_>) -> T,
+    ) -> T {
+        code(&Coding {
+            advance: &Renumbered {
+                index_of,
+                progress: self.advance,
+            },
+            error_context: &|member, error| (self.error_context)(index_of(member), error),
+            straight: &|member, size| (self.straight)(index_of(member), size),
+            ..*self
+        })
+    }
+}
+
+#[cfg(test)]
+impl<'a> Coding<'a> {
+    /// Every member is handed on whole, and stored ones are hashed first.
+    fn spooled(
+        plan: &'a CompressPlan,
+        resources: &'a WriterResources,
+        advance: &'a dyn CompressionProgress,
+        error_context: &'a (dyn Fn(usize, Error) -> Error + Sync),
+    ) -> Self {
+        Self {
+            plan,
+            resources,
+            advance,
+            error_context,
+            straight: &|_, _| false,
+            stored_hashed_later: false,
+        }
+    }
+}
+
+/// Progress for some of the members, reported under their own indexes.
+struct Renumbered<'a> {
+    index_of: &'a (dyn Fn(usize) -> usize + Sync),
+    progress: &'a dyn CompressionProgress,
+}
+
+impl CompressionProgress for Renumbered<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.progress.is_cancelled()
+    }
+    fn advance(&self, bytes: u64) -> bool {
+        self.progress.advance(bytes)
+    }
+    fn started(&self, member: usize, size: u64) {
+        self.progress.started((self.index_of)(member), size);
+    }
+    fn finished(&self, member: usize, size: u64) {
+        self.progress.finished((self.index_of)(member), size);
+    }
+}
+
+/// Stored members are hashed before they are handed on; the writers hash them
+/// on their copy instead.
 #[cfg(test)]
 pub(super) fn compress_members_with_context(
     sources: &[EntrySource],
@@ -1053,12 +1128,7 @@ pub(super) fn compress_members_with_context(
     let mut members = Vec::with_capacity(sources.len());
     compress_members_in_order(
         sources,
-        plan,
-        resources,
-        advance,
-        error_context,
-        false,
-        &|_, _| false,
+        &Coding::spooled(plan, resources, advance, error_context),
         &mut |_, handed| match handed {
             Handed::Member(member) => {
                 members.push(member);
@@ -1071,32 +1141,24 @@ pub(super) fn compress_members_with_context(
 }
 
 /// Members are handed on as their windows finish, so a writer need not hold them all.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn compress_members_in_order(
     sources: &[EntrySource],
-    plan: &CompressPlan,
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
-    stored_hashed_later: bool,
-    straight: &Straight<'_>,
+    coding: &Coding<'_>,
     consume: &mut Consume<'_>,
 ) -> Result<()> {
+    let Coding {
+        plan,
+        resources,
+        advance,
+        error_context,
+        stored_hashed_later,
+        ..
+    } = *coding;
     if advance.is_cancelled() || resources.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let Some(stored_early) = probe_members(sources, plan, resources, advance, error_context)?
-    else {
-        return compress_members_as_planned(
-            sources,
-            plan,
-            resources,
-            advance,
-            error_context,
-            stored_hashed_later,
-            straight,
-            consume,
-        );
+    let Some(stored_early) = probe_members(sources, coding)? else {
+        return compress_members_as_planned(sources, coding, consume);
     };
 
     // The rest are planned and coded as if the stored members were not there:
@@ -1135,32 +1197,24 @@ pub(super) fn compress_members_in_order(
             checksums.push(integrity);
         }
     } else {
-        hash_stored_members(
-            &stored_sources,
-            &stored_integrity,
-            plan.blake2sp,
-            resources,
-            &Remapped::new(&stored, advance),
-            &|member, error| error_context(stored[member], error),
-            &mut |_, size, crc, hash| {
-                checksums.push((size, crc, hash));
-                Ok(())
-            },
-        )?;
+        coding.renumbered(&|member| stored[member], |coding| {
+            hash_stored_members(
+                &stored_sources,
+                &stored_integrity,
+                coding,
+                &mut |_, size, crc, hash| {
+                    checksums.push((size, crc, hash));
+                    Ok(())
+                },
+            )
+        })?;
     }
 
     // Members go out in order, so each coded one waits for the stored ones before it.
     let mut next_stored = 0;
     if !coded.is_empty() {
-        compress_members_as_planned(
-            &coded_sources,
-            plan,
-            resources,
-            &Remapped::new(&coded, advance),
-            &|member, error| error_context(coded[member], error),
-            stored_hashed_later,
-            &|member, size| straight(coded[member], size),
-            &mut |member, handed| {
+        coding.renumbered(&|member| coded[member], |coding| {
+            compress_members_as_planned(&coded_sources, coding, &mut |member, handed| {
                 let index = coded[member];
                 hand_on_stored(
                     &stored,
@@ -1172,8 +1226,8 @@ pub(super) fn compress_members_in_order(
                     consume,
                 )?;
                 consume(index, handed)
-            },
-        )?;
+            })
+        })?;
     }
     hand_on_stored(
         &stored,
@@ -1190,29 +1244,19 @@ pub(super) fn compress_members_in_order(
 /// handed on in their places as [`Handed::Copied`], and the rest are planned
 /// and coded as if they were not there: nothing about one non-solid member
 /// depends on another. A copied member's source gives its packed length.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn compress_members_around_copies(
     sources: &[EntrySource],
     copied: &[bool],
-    plan: &CompressPlan,
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
-    stored_hashed_later: bool,
-    straight: &Straight<'_>,
+    coding: &Coding<'_>,
     consume: &mut Consume<'_>,
 ) -> Result<()> {
+    let Coding {
+        advance,
+        error_context,
+        ..
+    } = *coding;
     if !copied.contains(&true) {
-        return compress_members_in_order(
-            sources,
-            plan,
-            resources,
-            advance,
-            error_context,
-            stored_hashed_later,
-            straight,
-            consume,
-        );
+        return compress_members_in_order(sources, coding, consume);
     }
     let coded: Vec<usize> = (0..sources.len()).filter(|&index| !copied[index]).collect();
     let coded_sources: Vec<EntrySource> =
@@ -1238,20 +1282,13 @@ pub(super) fn compress_members_around_copies(
         Ok(())
     };
     if !coded.is_empty() {
-        compress_members_in_order(
-            &coded_sources,
-            plan,
-            resources,
-            &Remapped::new(&coded, advance),
-            &|member, error| error_context(coded[member], error),
-            stored_hashed_later,
-            &|member, size| straight(coded[member], size),
-            &mut |member, handed| {
+        coding.renumbered(&|member| coded[member], |coding| {
+            compress_members_in_order(&coded_sources, coding, &mut |member, handed| {
                 let index = coded[member];
                 hand_on_copied(index, consume)?;
                 consume(index, handed)
-            },
-        )?;
+            })
+        })?;
     }
     hand_on_copied(sources.len(), consume)
 }
@@ -1282,51 +1319,25 @@ fn hand_on_stored(
     Ok(())
 }
 
-/// Progress for a subset of the members, reported under their own indexes.
-struct Remapped<'a> {
-    members: &'a [usize],
-    progress: &'a dyn CompressionProgress,
-}
-
-impl<'a> Remapped<'a> {
-    fn new(members: &'a [usize], progress: &'a dyn CompressionProgress) -> Self {
-        Self { members, progress }
-    }
-}
-
-impl CompressionProgress for Remapped<'_> {
-    fn is_cancelled(&self) -> bool {
-        self.progress.is_cancelled()
-    }
-    fn advance(&self, bytes: u64) -> bool {
-        self.progress.advance(bytes)
-    }
-    fn started(&self, member: usize, size: u64) {
-        self.progress.started(self.members[member], size);
-    }
-    fn finished(&self, member: usize, size: u64) {
-        self.progress.finished(self.members[member], size);
-    }
-}
-
 /// Which members to store without coding them, judged from samples of each
 /// (#481), or `None` when there are none.
 ///
 /// [`crate::incompressible::screens`] says which members are sampled. A stored
 /// member in a solid chain would also leave a gap in the dictionary the next
 /// one is decoded against.
-fn probe_members(
-    sources: &[EntrySource],
-    plan: &CompressPlan,
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
-) -> Result<Option<Vec<bool>>> {
-    let coding = MemberCoding::Filtered(plan.filter_policy.clone());
+fn probe_members(sources: &[EntrySource], coding: &Coding<'_>) -> Result<Option<Vec<bool>>> {
+    let Coding {
+        plan,
+        resources,
+        advance,
+        error_context,
+        ..
+    } = *coding;
+    let member_coding = MemberCoding::Filtered(plan.filter_policy.clone());
     let mut candidates = Vec::with_capacity(sources.len());
     for (index, source) in sources.iter().enumerate() {
         if let Some(size) = crate::incompressible::screens(
-            &coding,
+            &member_coding,
             Some(plan.method),
             plan.solid,
             Some(source),
@@ -1400,17 +1411,19 @@ fn probe_packed_len(
     Ok(packed.len())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compress_members_as_planned(
     sources: &[EntrySource],
-    plan: &CompressPlan,
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
-    stored_hashed_later: bool,
-    straight: &Straight<'_>,
+    coding: &Coding<'_>,
     consume: &mut Consume<'_>,
 ) -> Result<()> {
+    let Coding {
+        plan,
+        resources,
+        error_context,
+        straight,
+        stored_hashed_later,
+        ..
+    } = *coding;
     let mut integrity = Vec::with_capacity(sources.len());
     for (index, source) in sources.iter().enumerate() {
         let input_size = source.len().map_err(|error| error_context(index, error))?;
@@ -1457,17 +1470,9 @@ fn compress_members_as_planned(
         }))
     };
     match execution {
-        ExecutionPlan::IndependentMembers(members) => compress_members_whole(
-            sources,
-            &integrity,
-            plan,
-            &members,
-            resources,
-            advance,
-            error_context,
-            straight,
-            consume,
-        ),
+        ExecutionPlan::IndependentMembers(members) => {
+            compress_members_whole(sources, &integrity, coding, &members, consume)
+        }
         // Storing is not "compress and hope it does not help": the header
         // records method zero, so the payload must be the source bytes.
         ExecutionPlan::Stored if stored_hashed_later => integrity
@@ -1477,10 +1482,7 @@ fn compress_members_as_planned(
         ExecutionPlan::Stored => hash_stored_members(
             sources,
             &integrity,
-            plan.blake2sp,
-            resources,
-            advance,
-            error_context,
+            coding,
             &mut |index, size, crc, hash| consume(index, stored(index, (size, crc, hash), false)?),
         ),
         ExecutionPlan::Blocks {
@@ -1490,14 +1492,10 @@ fn compress_members_as_planned(
         } => compress_streaming_members(
             sources,
             &integrity,
-            plan,
+            coding,
             run_filters,
             workspace,
             admission,
-            resources,
-            advance,
-            error_context,
-            straight,
             &mut |index, packing| {
                 let input_size = integrity[index].0;
                 let handed = settle(packing, input_size, continues(index), &store);
@@ -1609,12 +1607,16 @@ fn source_preparation_window(sources: &[EntrySource]) -> usize {
 fn hash_stored_members(
     sources: &[EntrySource],
     integrity: &[Integrity],
-    blake2sp: bool,
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
+    coding: &Coding<'_>,
     consume: &mut dyn FnMut(usize, u64, u32, Option<[u8; 32]>) -> Result<()>,
 ) -> Result<()> {
+    let Coding {
+        plan,
+        resources,
+        advance,
+        error_context,
+        ..
+    } = *coding;
     let jobs = (integrity
         .iter()
         .enumerate()
@@ -1643,7 +1645,7 @@ fn hash_stored_members(
             Ok(super::source_integrity(
                 &sources[index],
                 size,
-                blake2sp,
+                plan.blake2sp,
                 advance,
                 resources,
             ))
@@ -1657,20 +1659,21 @@ fn hash_stored_members(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compress_streaming_members(
     sources: &[EntrySource],
     integrity: &[Integrity],
-    plan: &CompressPlan,
+    coding: &Coding<'_>,
     run_filters: bool,
     required: u64,
     admission: u64,
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
-    straight: &Straight<'_>,
     consume: &mut ConsumePacked<'_>,
 ) -> Result<()> {
+    let Coding {
+        plan,
+        resources,
+        advance,
+        ..
+    } = *coding;
     if resources.memory_limit() < required {
         resources
             .acquire_cancellable(required, plan.dictionary_size, &|| advance.is_cancelled())?;
@@ -1704,30 +1707,22 @@ fn compress_streaming_members(
         compress_solid_chain(
             sources,
             integrity,
-            plan,
+            coding,
             run_filters,
             runs_per_job,
             batch_capacity,
-            resources,
-            advance,
-            error_context,
             &allowance,
-            straight,
             consume,
         )
     } else {
         compress_independent_members(
             sources,
             integrity,
-            plan,
+            coding,
             run_filters,
             runs_per_job,
             batch_capacity,
-            resources,
-            advance,
-            error_context,
             &allowance,
-            straight,
             consume,
         )
     }
@@ -2120,18 +2115,21 @@ fn job_runs_bound(plan: &CompressPlan, joined: usize) -> u64 {
 /// admitted against the shared budget before its input is loaded.
 ///
 /// The resolved plan schedules filter fallback outside whole-member batches.
-#[allow(clippy::too_many_arguments)]
 fn compress_members_whole(
     sources: &[EntrySource],
     integrity: &[Integrity],
-    plan: &CompressPlan,
+    coding: &Coding<'_>,
     members: &[MemberPlan],
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
-    straight: &Straight<'_>,
     consume: &mut Consume<'_>,
 ) -> Result<()> {
+    let Coding {
+        plan,
+        resources,
+        advance,
+        error_context,
+        straight,
+        ..
+    } = *coding;
     let source_window = source_preparation_window(sources);
     let mut start = 0;
     while start < sources.len() {
@@ -2146,18 +2144,7 @@ fn compress_members_whole(
                 .iter()
                 .any(|member| runs_kind(member) != Some(run_filters))
             {
-                compress_lookahead(
-                    start..end,
-                    sources,
-                    integrity,
-                    plan,
-                    members,
-                    resources,
-                    advance,
-                    error_context,
-                    straight,
-                    consume,
-                )?;
+                compress_lookahead(start..end, sources, integrity, coding, members, consume)?;
                 start = end;
                 continue;
             }
@@ -2184,14 +2171,10 @@ fn compress_members_whole(
                 start,
                 &sources[start..end],
                 &integrity[start..end],
-                plan,
+                coding,
                 run_filters,
                 required,
                 admission,
-                resources,
-                advance,
-                error_context,
-                straight,
                 consume,
             )?;
             start = end;
@@ -2261,17 +2244,12 @@ fn runs_lookahead(
 }
 
 /// No member's bytes depend on its neighbours, so each kind is coded as if the others were not there.
-#[allow(clippy::too_many_arguments)]
 fn compress_lookahead(
     window: std::ops::Range<usize>,
     sources: &[EntrySource],
     integrity: &[Integrity],
-    plan: &CompressPlan,
+    coding: &Coding<'_>,
     members: &[MemberPlan],
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
-    straight: &Straight<'_>,
     consume: &mut Consume<'_>,
 ) -> Result<()> {
     let first = window.start;
@@ -2300,23 +2278,21 @@ fn compress_lookahead(
             picked_integrity.push(integrity[index]);
             picked_members.push(members[index]);
         }
-        compress_members_whole(
-            &picked_sources,
-            &picked_integrity,
-            plan,
-            &picked_members,
-            resources,
-            &Remapped::new(&indexes, advance),
-            &|member, error| error_context(indexes[member], error),
-            &|member, size| straight(indexes[member], size),
-            &mut |member, handed| match handed {
-                Handed::Member(member_packed) => {
-                    packed[indexes[member] - first] = Some(member_packed);
-                    Ok(())
-                }
-                _ => unreachable!("no member in a lookahead goes out straight"),
-            },
-        )?;
+        coding.renumbered(&|member| indexes[member], |coding| {
+            compress_members_whole(
+                &picked_sources,
+                &picked_integrity,
+                coding,
+                &picked_members,
+                &mut |member, handed| match handed {
+                    Handed::Member(member_packed) => {
+                        packed[indexes[member] - first] = Some(member_packed);
+                        Ok(())
+                    }
+                    _ => unreachable!("no member in a lookahead goes out straight"),
+                },
+            )
+        })?;
     }
     for (offset, member) in packed.into_iter().enumerate() {
         let member = member.expect("every member in a lookahead is coded");
@@ -2477,64 +2453,50 @@ fn compress_fallback_members(
     first: usize,
     sources: &[EntrySource],
     integrity: &[Integrity],
-    plan: &CompressPlan,
+    coding: &Coding<'_>,
     run_filters: bool,
     required: u64,
     admission: u64,
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
-    straight: &Straight<'_>,
     consume: &mut Consume<'_>,
 ) -> Result<()> {
-    struct Remapped<'a> {
-        first: usize,
-        progress: &'a dyn CompressionProgress,
-    }
-    impl CompressionProgress for Remapped<'_> {
-        fn is_cancelled(&self) -> bool {
-            self.progress.is_cancelled()
-        }
-        fn advance(&self, bytes: u64) -> bool {
-            self.progress.advance(bytes)
-        }
-        fn started(&self, member: usize, size: u64) {
-            self.progress.started(self.first + member, size);
-        }
-        fn finished(&self, member: usize, size: u64) {
-            self.progress.finished(self.first + member, size);
-        }
-    }
+    let Coding {
+        plan,
+        resources,
+        advance,
+        error_context,
+        ..
+    } = *coding;
     if advance.is_cancelled() || resources.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    compress_streaming_members(
-        sources,
-        integrity,
-        plan,
-        run_filters,
-        required,
-        admission,
-        resources,
-        &Remapped {
-            first,
-            progress: advance,
-        },
-        &|member, error| error_context(first + member, error),
-        &|member, size| straight(first + member, size),
-        &mut |member, packing| {
-            let store = |input_size, packed_len| {
-                should_store_compressed_payload(input_size, packed_len, false, &plan.filter_policy)
-            };
-            let handed = settle(packing, integrity[member].0, false, &store);
-            consume(first + member, handed)
-        },
-    )
-    // What a member was handed back with already names its member.
-    .map_err(|error| match error.entry_context() {
-        Some(_) => error,
-        None => error_context(first, error),
-    })
+    coding
+        .renumbered(&|member| first + member, |coding| {
+            compress_streaming_members(
+                sources,
+                integrity,
+                coding,
+                run_filters,
+                required,
+                admission,
+                &mut |member, packing| {
+                    let store = |input_size, packed_len| {
+                        should_store_compressed_payload(
+                            input_size,
+                            packed_len,
+                            false,
+                            &plan.filter_policy,
+                        )
+                    };
+                    let handed = settle(packing, integrity[member].0, false, &store);
+                    consume(first + member, handed)
+                },
+            )
+        })
+        // What a member was handed back with already names its member.
+        .map_err(|error| match error.entry_context() {
+            Some(_) => error,
+            None => error_context(first, error),
+        })
 }
 
 /// Members with independent dictionaries. A wave takes each member's runs in
@@ -2549,17 +2511,21 @@ fn compress_fallback_members(
 fn compress_independent_members(
     sources: &[EntrySource],
     integrity: &[Integrity],
-    plan: &CompressPlan,
+    coding: &Coding<'_>,
     filter_runs: bool,
     runs_per_job: usize,
     batch_capacity: usize,
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
     allowance: &Allowance,
-    straight: &Straight<'_>,
     consume: &mut ConsumePacked<'_>,
 ) -> Result<()> {
+    let Coding {
+        plan,
+        resources,
+        advance,
+        error_context,
+        straight,
+        ..
+    } = *coding;
     let group_capacity = batch_capacity.min(source_preparation_window(sources));
     let mut group_start = 0;
     while group_start < sources.len() {
@@ -2765,7 +2731,7 @@ fn compress_independent_members(
                         explicit_run_filter(job, spec)?;
                     }
                 } else {
-                    choose_run_filters(&mut jobs, plan, resources, advance)?;
+                    choose_run_filters(&mut jobs, coding)?;
                 }
             }
             if tails > 0 {
@@ -2806,16 +2772,7 @@ fn compress_independent_members(
             }
 
             let seeding = share_member_windows(&mut jobs, plan, false, allowance)?;
-            let tree = compress_wave(
-                jobs,
-                seeding,
-                plan,
-                &mut streams,
-                resources,
-                advance,
-                error_context,
-                consume,
-            )?;
+            let tree = compress_wave(jobs, seeding, coding, &mut streams, consume)?;
             carried = tree.zip(hands_on).and_then(|(tree, member)| {
                 let permit = wave.into_carried(&tree)?;
                 Some((member, tree, permit))
@@ -2834,17 +2791,21 @@ fn compress_independent_members(
 fn compress_solid_chain(
     sources: &[EntrySource],
     integrity: &[Integrity],
-    plan: &CompressPlan,
+    coding: &Coding<'_>,
     filter_runs: bool,
     runs_per_job: usize,
     batch_capacity: usize,
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
     allowance: &Allowance,
-    straight: &Straight<'_>,
     consume: &mut ConsumePacked<'_>,
 ) -> Result<()> {
+    let Coding {
+        plan,
+        resources,
+        advance,
+        error_context,
+        straight,
+        ..
+    } = *coding;
     let source_window = source_preparation_window(sources);
     let mut streams = Vec::with_capacity(sources.len());
 
@@ -3018,7 +2979,7 @@ fn compress_solid_chain(
 
         if filter_runs && !jobs.is_empty() {
             // A solid run can hold many members, each searched on its own.
-            choose_run_filters(&mut jobs, plan, resources, advance)?;
+            choose_run_filters(&mut jobs, coding)?;
             for job in jobs.iter_mut() {
                 // As in `compress_independent_members`: a job that took the
                 // history hands on the end of its window, and otherwise the
@@ -3054,16 +3015,7 @@ fn compress_solid_chain(
             None
         } else {
             share_member_windows(&mut jobs, plan, true, allowance)?;
-            compress_wave(
-                jobs,
-                Vec::new(),
-                plan,
-                &mut streams,
-                resources,
-                advance,
-                error_context,
-                consume,
-            )?
+            compress_wave(jobs, Vec::new(), coding, &mut streams, consume)?
         };
         // The writer may need workspace of its own for what it is handed, so
         // the wave keeps only the charge for a tree it hands on, and not even
@@ -3351,12 +3303,13 @@ fn explicit_run_range(
 
 /// Every piece of the wave is searched side by side, as many at once as there
 /// are threads ([`WaveWorkspace::peak`]).
-fn choose_run_filters(
-    jobs: &mut [BlockJob],
-    plan: &CompressPlan,
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-) -> Result<()> {
+fn choose_run_filters(jobs: &mut [BlockJob], coding: &Coding<'_>) -> Result<()> {
+    let Coding {
+        plan,
+        resources,
+        advance,
+        ..
+    } = *coding;
     let allowance = resources.allowance();
     let mut pieces = Vec::with_capacity(0);
     for (index, job) in jobs.iter().enumerate() {
@@ -3440,17 +3393,19 @@ fn search_filter_piece(
 /// Compresses a wave of blocks in parallel, then appends the results to their
 /// members in job order so output does not depend on scheduling. Returns the
 /// tree a job that hands one on handed on.
-#[allow(clippy::too_many_arguments)]
 fn compress_wave(
     jobs: Vec<BlockJob>,
     seeding: Vec<TreeRuns>,
-    plan: &CompressPlan,
+    coding: &Coding<'_>,
     streams: &mut [MemberStream],
-    resources: &WriterResources,
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
     consume: &mut ConsumePacked<'_>,
 ) -> Result<Option<HandedTree>> {
+    let Coding {
+        plan,
+        resources,
+        advance,
+        ..
+    } = *coding;
     debug_assert!(jobs.iter().filter(|job| job.hand_on).count() <= 1);
     let handed = std::sync::Mutex::new(None);
     let jobs = prepare_block_jobs(jobs);
@@ -3470,7 +3425,7 @@ fn compress_wave(
         },
         |slots, run| code_seeded_wave(slots, &seeding, plan.encode_options, run),
     )?;
-    append_packed_runs(packed_runs, plan, streams, advance, error_context, consume)?;
+    append_packed_runs(packed_runs, coding, streams, consume)?;
     Ok(handed
         .into_inner()
         .expect("no job panicked holding the tree"))
@@ -3829,12 +3784,16 @@ fn encode_shared_block_job(
 
 fn append_packed_runs(
     packed_runs: Vec<PackedBlocks>,
-    plan: &CompressPlan,
+    coding: &Coding<'_>,
     streams: &mut [MemberStream],
-    advance: &dyn CompressionProgress,
-    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
     consume: &mut ConsumePacked<'_>,
 ) -> Result<()> {
+    let Coding {
+        plan,
+        advance,
+        error_context,
+        ..
+    } = *coding;
     // A solid wave can cover thousands of tiny members. Keep only the spool
     // currently being appended open, rather than one descriptor per member.
     let mut previous: Option<usize> = None;
@@ -3916,12 +3875,10 @@ fn compress_members_hashing_stored_later(
     let mut members = Vec::with_capacity(sources.len());
     compress_members_in_order(
         sources,
-        plan,
-        resources,
-        advance,
-        error_context,
-        true,
-        &|_, _| false,
+        &Coding {
+            stored_hashed_later: true,
+            ..Coding::spooled(plan, resources, advance, error_context)
+        },
         &mut |_, handed| match handed {
             Handed::Member(member) => {
                 members.push(member);
@@ -3968,15 +3925,11 @@ mod tests {
         compress_independent_members(
             sources,
             integrity,
-            plan,
+            &Coding::spooled(plan, resources, advance, error_context),
             filter_runs,
             1,
             batch_capacity,
-            resources,
-            advance,
-            error_context,
             allowance,
-            &|_, _| false,
             consume,
         )
     }
@@ -3997,15 +3950,11 @@ mod tests {
         compress_solid_chain(
             sources,
             integrity,
-            plan,
+            &Coding::spooled(plan, resources, advance, error_context),
             filter_runs,
             1,
             batch_capacity,
-            resources,
-            advance,
-            error_context,
             allowance,
-            &|_, _| false,
             consume,
         )
     }
@@ -4138,15 +4087,11 @@ mod tests {
         let error = compress_members_whole(
             &[source],
             &[(32, 0, None)],
-            &plan,
-            &members,
-            &resources,
-            &progress,
-            &|index, error| {
+            &Coding::spooled(&plan, &resources, &progress, &|index, error| {
                 assert_eq!(index, 0);
                 error.at_entry(b"waiting.bin".to_vec(), "compressing")
-            },
-            &|_, _| false,
+            }),
+            &members,
             &mut |_, _| Ok(()),
         )
         .err()
@@ -4507,14 +4452,10 @@ mod tests {
                     0,
                     &[EntrySource::from_factory(Untouched)],
                     &[(7, 0, None)],
-                    &plan,
+                    &Coding::spooled(&plan, &resources, progress, &|_, error| error),
                     false,
                     0,
                     0,
-                    &resources,
-                    progress,
-                    &|_, error| error,
-                    &|_, _| false,
                     &mut |_, _| Ok(()),
                 )
                 .err()
@@ -5660,12 +5601,7 @@ mod tests {
         let mut handed = Vec::new();
         compress_members_in_order(
             &sources,
-            &plan,
-            &resources,
-            &starts,
-            &|_, error| error,
-            false,
-            &|_, _| false,
+            &Coding::spooled(&plan, &resources, &starts, &|_, error| error),
             &mut |index, member| match member {
                 Handed::Member(member) => {
                     handed.push((index, member));
@@ -6587,15 +6523,11 @@ mod tests {
                         compress_independent_members(
                             &sources,
                             integrity,
-                            &plan,
+                            &Coding::spooled(&plan, &resources, &|_| true, &|_, error| error),
                             true,
                             1,
                             threads,
-                            &resources,
-                            &|_| true,
-                            &|_, error| error,
                             &Allowance::default(),
-                            &|_, _| false,
                             consume,
                         )
                     })
@@ -6655,15 +6587,11 @@ mod tests {
                         compress_independent_members(
                             &sources,
                             integrity,
-                            &plan,
+                            &Coding::spooled(&plan, &resources, &|_| true, &|_, error| error),
                             filter_runs,
                             runs_per_job,
                             batch_capacity,
-                            &resources,
-                            &|_| true,
-                            &|_, error| error,
                             &Allowance::default(),
-                            &|_, _| false,
                             consume,
                         )
                     })
