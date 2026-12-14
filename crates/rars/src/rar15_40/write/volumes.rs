@@ -635,14 +635,9 @@ impl FragmentHead<'_> {
                 extra: &[],
             },
         )?;
-        match header_key {
-            Some(key) => {
-                let mut out = Vec::new();
-                write_encrypted_header(&mut out, &header, key)?;
-                Ok(out)
-            }
-            None => Ok(header),
-        }
+        let mut out = Vec::new();
+        write_header(&mut out, &header, header_key)?;
+        Ok(out)
     }
 }
 

@@ -174,12 +174,7 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
         // PPMd arrived with RAR 2.9 and left again with RAR 5. A split set
         // takes the automatic choice only: the volume writer is handed the
         // method, but asking for one across volumes has never been tested.
-        WriterOption::CompressionMethod => {
-            matches!(
-                target,
-                ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-            ) && !shape.volumes
-        }
+        WriterOption::CompressionMethod => target.is_rar29_format() && !shape.volumes,
         WriterOption::DictionarySize => !family_is(family, ArchiveFamily::Rar13),
         // RAR 1.3 and 1.5 have no filters at all; RAR 2.0 predates the VM. The
         // legacy volume writer is handed a policy, but a named filter across
@@ -210,13 +205,7 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
         WriterOption::VolumeSize => true,
         // A CMT block goes in the first volume. An old-style comment has no
         // volume layout here, and the RAR 5 volume writer refuses comments.
-        WriterOption::ArchiveComment => {
-            !shape.volumes
-                || matches!(
-                    target,
-                    ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-                )
-        }
+        WriterOption::ArchiveComment => !shape.volumes || target.is_rar29_format(),
         // Embedded legacy file comments and RAR5 service comments are supported
         // for single archives; volume writers cannot retain their association.
         WriterOption::FileComment => !shape.volumes,

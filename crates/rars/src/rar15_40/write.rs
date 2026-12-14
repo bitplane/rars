@@ -2510,10 +2510,7 @@ fn ppmd_held(
     if member.is_directory
         || !coding.compresses()
         || level == 0
-        || !matches!(
-            options.target,
-            ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-        )
+        || !options.target.is_rar29_format()
     {
         return Ok(PpmdHeld::None);
     }
@@ -2565,7 +2562,7 @@ fn member_workspace(
         // bytes or copied from its source, encrypted as it goes.
         return WRITE_WORKSPACE;
     }
-    if is_rar29(options) {
+    if options.target.is_rar29_format() {
         return unpacked.saturating_add(rar29_coding_workspace(
             options,
             coding,
@@ -2585,13 +2582,6 @@ fn member_workspace(
 /// What RAR 1.5 and 2.0 hold beside the parts they charge: tables, headers
 /// and small buffers.
 const CODER_SCRATCH: u64 = 2 * 1024 * 1024;
-
-fn is_rar29(options: WriterOptions) -> bool {
-    matches!(
-        options.target,
-        ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-    )
-}
 
 /// What a RAR 2.9 coding is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2920,10 +2910,7 @@ fn rar29_chain_workspace(options: WriterOptions, coding: &MemberCoding, unpacked
     let chained = options.features.solid
         && coding.compresses()
         && compression_method_for_level(options) != 0x30
-        && matches!(
-            options.target,
-            ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-        );
+        && options.target.is_rar29_format();
     if !chained {
         return 0;
     }
@@ -3183,14 +3170,7 @@ fn streams_member(
     if member.is_directory
         || member.is_symlink
         || level == 0
-        || !matches!(
-            options.target,
-            ArchiveVersion::Rar15
-                | ArchiveVersion::Rar20
-                | ArchiveVersion::Rar29
-                | ArchiveVersion::Rar30
-                | ArchiveVersion::Rar40
-        )
+        || options.target.family() != crate::version::ArchiveFamily::Rar15To40
         || !match coding {
             MemberCoding::Compressed
             | MemberCoding::Filtered(FilterPolicy::None | FilterPolicy::Auto) => true,
@@ -3210,10 +3190,7 @@ fn streams_member(
     // do to force either path, gets exactly that.
     let binary_streams = stream_above == STREAM_MEMBERS_ABOVE
         && len > RAR29_STREAM_BINARY_ABOVE
-        && matches!(
-            options.target,
-            ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-        )
+        && options.target.is_rar29_format()
         && options.method == Rar29Method::Auto
         && matches!(
             coding,
@@ -3376,7 +3353,7 @@ fn sampled_text(bytes: &MemberBytes<'_>, len: u64) -> Result<TextScore> {
 fn streamed_workspace(options: WriterOptions, coding: &MemberCoding, ppmd: PpmdHeld) -> u64 {
     let dictionary =
         dictionary_size_for_options(options).unwrap_or(RAR29_MAX_DICTIONARY_SIZE) as u64;
-    if !is_rar29(options) {
+    if !options.target.is_rar29_format() {
         // A window, the parse of each block in a batch, and a chain's history.
         return coder_workspace(options, None, dictionary, 2).saturating_add(CODER_SCRATCH);
     }
@@ -3560,12 +3537,9 @@ impl InPlace<'_, '_> {
     fn header(&self, sizes: HeaderPayload) -> Result<Vec<u8>> {
         let continuation = self.continues && sizes.method != 0x30;
         let header = member_header(self.member, self.options, continuation, self.salt, sizes)?;
-        let Some(key) = self.header_key else {
-            return Ok(header);
-        };
-        let mut encrypted = Vec::new();
-        write_encrypted_header(&mut encrypted, &header, key)?;
-        Ok(encrypted)
+        let mut out = Vec::new();
+        write_header(&mut out, &header, self.header_key)?;
+        Ok(out)
     }
 }
 
@@ -3650,10 +3624,7 @@ impl StreamedOut for Spooled<'_, '_> {
     fn finish(&mut self, sizes: HeaderPayload) -> Result<()> {
         let continuation = self.continues && sizes.method != 0x30;
         let header = member_header(self.member, self.options, continuation, self.salt, sizes)?;
-        match self.header_key {
-            Some(key) => write_encrypted_header(self.output, &header, key)?,
-            None => self.output.write_all(&header)?,
-        }
+        write_header(self.output, &header, self.header_key)?;
         let mut spool = self.spool.take().ok_or(Error::InvalidArgument(
             "spooled member finished before it began",
         ))?;
@@ -4236,10 +4207,7 @@ fn write_member(
             packed_size,
         },
     )?;
-    match header_key {
-        Some(key) => write_encrypted_header(output, &header, key)?,
-        None => output.write_all(&header)?,
-    }
+    write_header(output, &header, header_key)?;
     match payload {
         MemberPayload::Copied(_) | MemberPayload::Borrowed(_) if member.password.is_some() => {
             let mut stream = volumes::PackedStream::open(
@@ -4315,10 +4283,7 @@ fn write_copied_member(
         Some(copied.unpack_version),
     )?;
     let output = sink.writer();
-    match header_key {
-        Some(key) => write_encrypted_header(output, &header, key)?,
-        None => output.write_all(&header)?,
-    }
+    write_header(output, &header, header_key)?;
     crate::write_stream::copy_packed_range(
         &copied.source,
         copied.range.clone(),
@@ -5025,12 +4990,7 @@ fn encode_or_store_payload(
         return Ok(EncodedPayload::stored());
     }
     let solid = solid_encoder.is_some();
-    if !solid
-        && matches!(
-            target,
-            ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-        )
-    {
+    if !solid && target.is_rar29_format() {
         let encode_options = rar29_encode_options_for_options(options)?;
         let lz_method = compression_method_for_level(options);
         // Forcing PPMd leaves nothing for a filter search to measure against.
@@ -5343,10 +5303,7 @@ const END_HEADER_SIZE: usize = 7;
 
 /// RAR 3.00 beta 2, the first build writing the 2.9 format, closes with this block; 2.90 did not.
 fn writes_end_block(target: ArchiveVersion) -> bool {
-    matches!(
-        target,
-        ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-    )
+    target.is_rar29_format()
 }
 
 fn volume_end_flags(more_volumes: bool) -> u16 {
@@ -5442,14 +5399,7 @@ fn write_producer(
     progress: Option<ProgressReporter<'_>>,
 ) -> Result<()> {
     crate::write_progress::check_cancelled(progress)?;
-    if !matches!(
-        target,
-        ArchiveVersion::Rar15
-            | ArchiveVersion::Rar20
-            | ArchiveVersion::Rar29
-            | ArchiveVersion::Rar30
-            | ArchiveVersion::Rar40
-    ) {
+    if target.family() != crate::version::ArchiveFamily::Rar15To40 {
         return Ok(());
     }
     let data = crate::producer::DATA;
@@ -5473,11 +5423,7 @@ fn write_producer(
             extra: &[],
         },
     )?;
-    if let Some(key) = header_key {
-        write_encrypted_header(out, &header, key)?;
-    } else {
-        out.write_all(&header)?;
-    }
+    write_header(out, &header, header_key)?;
     out.write_all(data)?;
     crate::write_progress::check_cancelled(progress)
 }
@@ -5562,11 +5508,7 @@ fn encode_archive_comment(
             extra: &[],
         },
     )?;
-    if let Some(key) = header_key {
-        write_encrypted_header(&mut out, &header, key)?;
-    } else {
-        out.extend_from_slice(&header);
-    }
+    write_header(&mut out, &header, header_key)?;
     out.extend_from_slice(&packed);
     Ok(out)
 }
@@ -5582,6 +5524,13 @@ fn encode_archive_comment(
 /// member and never looks, which is why nothing caught this.
 fn write_encrypted_end_block(out: &mut dyn Write, end: &[u8], key: &HeaderKey) -> Result<()> {
     write_encrypted_header(out, end, key)
+}
+
+fn write_header(out: &mut dyn Write, header: &[u8], key: Option<&HeaderKey>) -> Result<()> {
+    match key {
+        Some(key) => write_encrypted_header(out, header, key),
+        None => Ok(out.write_all(header)?),
+    }
 }
 
 fn write_encrypted_header(out: &mut dyn Write, header: &[u8], key: &HeaderKey) -> Result<()> {
@@ -5678,10 +5627,7 @@ fn write_file_header(out: &mut Vec<u8>, record: &FileRecord<'_>) -> Result<()> {
         || record.unpacked_size > MAX_SHORT_SIZE
         || (record.target == ArchiveVersion::Rar20
             && (record.unpacked_size >= RAR20_LARGE_FROM || sealed_past_short))
-        || (matches!(
-            record.target,
-            ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-        ) && record.unpacked_size > RAR29_LARGE_FROM);
+        || (record.target.is_rar29_format() && record.unpacked_size > RAR29_LARGE_FROM);
     if large && record.target == ArchiveVersion::Rar15 {
         return Err(RAR15_LARGE_MEMBER);
     }
