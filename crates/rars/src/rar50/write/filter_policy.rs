@@ -1,6 +1,6 @@
 use super::plan::filter_search_bytes;
 use super::*;
-use crate::codec::rar50::EncodeOptions;
+use crate::codec::rar50::{BlockCoding, EncodeOptions};
 #[cfg(test)]
 use crate::codec::workspace::Allowance;
 use crate::codec::workspace::Buffer;
@@ -669,6 +669,13 @@ struct Rar50OwnedSearch {
     estimates: bool,
     allowance: Allowance,
 }
+
+impl Rar50OwnedSearch {
+    fn coding(&self, options: EncodeOptions) -> BlockCoding<'_> {
+        BlockCoding::new(self.algorithm_version, options, &self.allowance)
+    }
+}
+
 impl OwnedSearch for Rar50OwnedSearch {
     type Options = EncodeOptions;
     fn allowance(&self) -> &Allowance {
@@ -743,11 +750,9 @@ impl OwnedSearch for Rar50OwnedSearch {
     ) -> Result<Buffer<u8>> {
         Ok(crate::codec::rar50::encode_owned_member(
             data,
-            self.algorithm_version,
-            options,
             None,
+            &self.coding(options),
             progress,
-            &self.allowance,
         )?)
     }
     fn encode_filtered(
@@ -764,19 +769,15 @@ impl OwnedSearch for Rar50OwnedSearch {
                 &[],
                 self.file_offset,
                 true,
-                self.algorithm_version,
-                options,
+                &self.coding(options),
                 progress,
-                &self.allowance,
             )?);
         }
         Ok(crate::codec::rar50::encode_owned_member(
             data,
-            self.algorithm_version,
-            options,
             Some(filters),
+            &self.coding(options),
             progress,
-            &self.allowance,
         )?)
     }
 }
@@ -944,11 +945,9 @@ fn specs_with_allowance(
     encode_pass(progress, |progress| {
         Ok(crate::codec::rar50::encode_owned_member(
             data,
-            algorithm_version,
-            options,
             (!filters.is_empty()).then_some(filters),
+            &BlockCoding::new(algorithm_version, options, allowance),
             progress,
-            allowance,
         )?)
     })
 }

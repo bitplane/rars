@@ -1,7 +1,7 @@
 //! Codec settings and execution decisions, resolved before scheduling work.
 
-use super::FilterPolicy;
-use crate::codec::rar50::EncodeOptions;
+use super::{Allowance, FilterPolicy};
+use crate::codec::rar50::{BlockCoding, EncodeOptions};
 use crate::{Result, WriterResources};
 
 /// How much of a run one filter search covers when a member is too large to
@@ -413,6 +413,13 @@ pub(super) struct CompressPlan {
     /// Hash members with BLAKE2sp as well as CRC32, for an archive that
     /// stores the hash.
     pub(super) blake2sp: bool,
+}
+
+impl CompressPlan {
+    /// How a run's blocks are coded, charging `allowance`.
+    pub(super) fn block_coding<'a>(&self, allowance: &'a Allowance) -> BlockCoding<'a> {
+        BlockCoding::new(self.algorithm_version, self.encode_options, allowance)
+    }
 }
 
 /// Working memory a member needs to be filtered as a whole: the member, the

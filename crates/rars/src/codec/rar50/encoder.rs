@@ -616,6 +616,38 @@ impl Default for EncodeOptions {
     }
 }
 
+/// How a member's blocks are coded, whichever blocks and window they are.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockCoding<'a> {
+    algorithm_version: u8,
+    options: EncodeOptions,
+    allowance: &'a Allowance,
+}
+
+impl<'a> BlockCoding<'a> {
+    pub(crate) const fn new(
+        algorithm_version: u8,
+        options: EncodeOptions,
+        allowance: &'a Allowance,
+    ) -> Self {
+        Self {
+            algorithm_version,
+            options,
+            allowance,
+        }
+    }
+
+    fn distance_size(&self) -> Result<usize> {
+        match self.algorithm_version {
+            0 => Ok(DISTANCE_TABLE_SIZE_50),
+            1 => Ok(DISTANCE_TABLE_SIZE_70),
+            _ => Err(Error::InvalidData(
+                "RAR 5 unknown compression algorithm version",
+            )),
+        }
+    }
+}
+
 pub fn encode_lz_member_with_history(
     data: &[u8],
     history: &[u8],
@@ -727,12 +759,10 @@ fn reader_to_with_allowance(
             &window,
             start..window.len(),
             MemberSearch::Fresh,
-            algorithm_version,
             &[],
-            options,
             remaining == 0 && held.is_none(),
+            &BlockCoding::new(algorithm_version, options, allowance),
             None,
-            allowance,
         )?;
         drop(window);
         output.write_all(&packed)?;
@@ -811,10 +841,8 @@ pub(crate) fn streaming_blocks_with_allowance(
         history,
         blocks,
         None,
-        algorithm_version,
-        options,
+        &BlockCoding::new(algorithm_version, options, allowance),
         block_done,
-        allowance,
     )
 }
 
@@ -823,31 +851,20 @@ pub(crate) fn streaming_blocks_with_allowance(
 /// [`filter_streaming_blocks_in_place`], whose records these are, one list to
 /// a block. `history` is the window the decoder will hold, so it is filtered
 /// wherever the runs before were.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn streaming_blocks_with_records(
     data: &[u8],
     history: &[u8],
     blocks: &[(usize, bool)],
     records: Option<&[Buffer<EncodeFilter>]>,
-    algorithm_version: u8,
-    options: EncodeOptions,
+    coding: &BlockCoding<'_>,
     block_done: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
 ) -> Result<Buffer<Buffer<u8>>> {
     // Refuse bad ranges before the window is allocated, as a caller's budget
     // would otherwise report the allocation instead.
     check_streaming_blocks(data.len(), blocks, records)?;
-    let (combined, start) = member_window_with_allowance(data, history, options, allowance)?;
-    streaming_blocks_in_window(
-        &combined,
-        start,
-        blocks,
-        records,
-        algorithm_version,
-        options,
-        block_done,
-        allowance,
-    )
+    let (combined, start) =
+        member_window_with_allowance(data, history, coding.options, coding.allowance)?;
+    streaming_blocks_in_window(&combined, start, blocks, records, coding, block_done)
 }
 
 fn check_streaming_blocks(
@@ -880,29 +897,16 @@ fn check_streaming_blocks(
 /// copied into a third. The run starts at `start`; block ends are offsets into
 /// the run, as there. History further back than the match distance is ignored,
 /// as it is when the window is built from separate parts.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn streaming_blocks_in_window(
     window: &[u8],
     start: usize,
     blocks: &[(usize, bool)],
     records: Option<&[Buffer<EncodeFilter>]>,
-    algorithm_version: u8,
-    options: EncodeOptions,
+    coding: &BlockCoding<'_>,
     block_done: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
 ) -> Result<Buffer<Buffer<u8>>> {
     streaming_blocks_handing_on(
-        window,
-        start,
-        0,
-        None,
-        false,
-        blocks,
-        records,
-        algorithm_version,
-        options,
-        block_done,
-        allowance,
+        window, start, 0, None, false, blocks, records, coding, block_done,
     )
     .map(|(blocks, _)| blocks)
 }
@@ -1020,11 +1024,10 @@ pub(crate) fn streaming_blocks_handing_on(
     hand_on: bool,
     blocks: &[(usize, bool)],
     records: Option<&[Buffer<EncodeFilter>]>,
-    algorithm_version: u8,
-    options: EncodeOptions,
+    coding: &BlockCoding<'_>,
     block_done: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
 ) -> Result<(Buffer<Buffer<u8>>, Option<HandedTree>)> {
+    let options = coding.options;
     if start > window.len() {
         return Err(Error::InvalidData(
             "RAR 5 streaming run starts past its window",
@@ -1044,10 +1047,8 @@ pub(crate) fn streaming_blocks_handing_on(
         hand_on && options.optimal_parse,
         blocks,
         records,
-        algorithm_version,
-        options,
+        coding,
         block_done,
-        allowance,
     )?;
     let handed = tree.map(|(tree, from)| HandedTree {
         tree,
@@ -1073,19 +1074,16 @@ pub(crate) fn streaming_blocks_handing_on(
 /// A filtered run passes the blocks and records [`filter_run_in_place`] gave
 /// it, over a window already holding its filtered bytes. Its own encode,
 /// [`encode_filtered_run`], parses those blocks with the same collector.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn streaming_blocks_with_finder(
     window: &[u8],
     start: usize,
     finder: crate::codec::packed_chain::PackedMatchFinder,
     blocks: &[(usize, bool)],
     records: Option<&[Buffer<EncodeFilter>]>,
-    algorithm_version: u8,
-    options: EncodeOptions,
+    coding: &BlockCoding<'_>,
     block_done: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
 ) -> Result<Buffer<Buffer<u8>>> {
-    if start > window.len() || !options.optimal_parse {
+    if start > window.len() || !coding.options.optimal_parse {
         return Err(Error::InvalidData(
             "RAR 5 shared finder needs an optimal parse within its window",
         ));
@@ -1097,34 +1095,29 @@ pub(crate) fn streaming_blocks_with_finder(
         false,
         blocks,
         records,
-        algorithm_version,
-        options,
+        coding,
         block_done,
-        allowance,
     )
     .map(|(blocks, _)| blocks)
 }
 
 /// [`streaming_blocks_in_window`] for a run whose tree its group seeded,
 /// [`seed_run_tree`] or [`seed_chain`] given the same window, run and options.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn streaming_blocks_with_tree(
     window: &[u8],
     start: usize,
     tree: Rar50TreeMatchFinder,
     blocks: &[(usize, bool)],
     records: Option<&[Buffer<EncodeFilter>]>,
-    algorithm_version: u8,
-    options: EncodeOptions,
+    coding: &BlockCoding<'_>,
     block_done: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
 ) -> Result<Buffer<Buffer<u8>>> {
-    if start > window.len() || !options.optimal_parse {
+    if start > window.len() || !coding.options.optimal_parse {
         return Err(Error::InvalidData(
             "RAR 5 shared tree needs an optimal parse within its window",
         ));
     }
-    let skip = tree_history(start, options).start;
+    let skip = tree_history(start, coding.options).start;
     streaming_blocks_from(
         &window[skip..],
         start - skip,
@@ -1132,10 +1125,8 @@ pub(crate) fn streaming_blocks_with_tree(
         false,
         blocks,
         records,
-        algorithm_version,
-        options,
+        coding,
         block_done,
-        allowance,
     )
     .map(|(blocks, _)| blocks)
 }
@@ -1149,94 +1140,52 @@ type CodedRun = (Buffer<Buffer<u8>>, Option<(Rar50TreeMatchFinder, usize)>);
 fn streaming_blocks_from(
     combined: &[u8],
     start: usize,
-    mut finder: Option<RunFinder>,
+    finder: Option<RunFinder>,
     hand_on: bool,
     blocks: &[(usize, bool)],
     records: Option<&[Buffer<EncodeFilter>]>,
-    algorithm_version: u8,
-    options: EncodeOptions,
+    coding: &BlockCoding<'_>,
     mut block_done: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
 ) -> Result<CodedRun> {
-    let data = &combined[start..];
-    check_streaming_blocks(data.len(), blocks, records)?;
-    let records_of =
-        |index: usize| -> &[EncodeFilter] { records.map_or(NO_RECORDS, |records| &records[index]) };
-
-    let mut at = start;
+    let BlockCoding {
+        options, allowance, ..
+    } = *coding;
+    check_streaming_blocks(combined.len() - start, blocks, records)?;
     let mut output = Buffer::with_capacity(blocks.len(), allowance)?;
-    // Block ends are offsets into `data`, so the bytes a block covers are the
-    // step from the end before it. Reporting them as they land is what keeps a
-    // progress bar moving: a whole member can be one run, and a run that
-    // reports only when it finishes reports nothing until it is done.
-    let mut reported = 0usize;
-    let mut report = |end: usize, block_done: &mut Option<&mut dyn FnMut(usize) -> bool>| {
-        let delta = end - reported;
-        reported = end;
-        match block_done {
-            Some(report) => report(delta),
-            None => true,
-        }
-    };
     if blocks.is_empty() {
         return Ok((output, None));
     }
-    let collector = |finder: Option<RunFinder>| -> Result<OptimalCollector> {
-        let mut collector = collector_at(combined, at, finder, options, allowance)?;
+    let mut search = if options.optimal_parse {
+        let mut collector = collector_at(combined, start, finder, options, allowance)?;
         if hand_on {
             collector.hand_on_from(combined, start, options, allowance)?;
         }
-        Ok(collector)
-    };
-    if pipelines(options) {
-        let mut block_start = at;
-        let mut collector = collector(finder.take())?;
-        pipelined_optimal_blocks(
-            combined,
-            blocks.iter().enumerate().map(|(index, &(end, is_last))| {
-                let block = block_start..start + end;
-                block_start = block.end;
-                (block, records_of(index), is_last)
-            }),
-            &mut collector,
-            algorithm_version,
-            options,
-            &mut |block, packed| {
-                output.push_admitted(packed);
-                if !report(block.end - start, &mut block_done) {
-                    return Err(Error::Cancelled);
-                }
-                Ok(())
-            },
-            allowance,
-        )?;
-        return Ok((output, collector.into_handed()));
-    }
-    let mut search = if options.optimal_parse {
-        SharedMemberSearch::Optimal(collector(finder.take())?)
+        SharedMemberSearch::Optimal(collector)
     } else {
-        SharedMemberSearch::Lazy(member_finder_with_allowance(
-            combined, at, options, allowance,
-        )?)
+        SharedMemberSearch::new(combined, start, options, allowance)?
     };
-    for (index, &(end, is_last)) in blocks.iter().enumerate() {
-        let end = start + end;
-        output.push_admitted(encode_lz_block_with_allowance(
-            combined,
-            at..end,
-            search.borrow(),
-            algorithm_version,
-            records_of(index),
-            options,
-            is_last,
-            None,
-            allowance,
-        )?);
-        at = end;
-        if !report(end - start, &mut block_done) {
-            return Err(Error::Cancelled);
-        }
-    }
+    let mut block_start = start;
+    let blocks = blocks.iter().enumerate().map(|(index, &(end, is_last))| {
+        let block = block_start..start + end;
+        block_start = block.end;
+        let records = records.map_or(NO_RECORDS, |records| &records[index]);
+        (block, records, is_last)
+    });
+    // Reporting the blocks as they land is what keeps a progress bar moving:
+    // a whole member can be one run, and a run that reports only when it
+    // finishes reports nothing until it is done.
+    code_blocks(
+        combined,
+        start,
+        blocks,
+        &mut search,
+        coding,
+        None,
+        &mut |block, packed| {
+            output.push_admitted(packed);
+            report_through(&mut block_done, block.len())
+        },
+    )?;
     let handed = match search {
         SharedMemberSearch::Optimal(collector) => collector.into_handed(),
         SharedMemberSearch::Lazy(_) => None,
@@ -1320,20 +1269,19 @@ pub(crate) fn filtered_run_cuts(data: &[u8]) -> impl Iterator<Item = usize> + '_
 /// One run of a member, `file_offset` bytes in, with `filters` ranged over the
 /// run. `history` is what the window already holds, so it is filtered bytes
 /// wherever earlier runs were filtered.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_filtered_run(
     data: &[u8],
     filters: &[crate::FilterSpec],
     history: &[u8],
     file_offset: usize,
     is_last: bool,
-    algorithm_version: u8,
-    options: EncodeOptions,
+    coding: &BlockCoding<'_>,
     progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
-    let history = &history[history.len().saturating_sub(options.max_match_distance)..];
-    let mut window = Buffer::from_slices(&[history, data], allowance)?;
+    let history = &history[history
+        .len()
+        .saturating_sub(coding.options.max_match_distance)..];
+    let mut window = Buffer::from_slices(&[history, data], coding.allowance)?;
     encode_filtered_run_on(
         &mut window,
         history.len(),
@@ -1341,10 +1289,8 @@ pub(crate) fn encode_filtered_run(
         file_offset,
         None,
         is_last,
-        algorithm_version,
-        options,
+        coding,
         progress,
-        allowance,
     )
 }
 
@@ -1369,74 +1315,40 @@ pub(crate) fn encode_filtered_run_on(
     file_offset: usize,
     handed: Option<HandedTree>,
     is_last: bool,
-    algorithm_version: u8,
-    options: EncodeOptions,
-    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
+    coding: &BlockCoding<'_>,
+    progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Buffer<u8>> {
+    let BlockCoding {
+        options, allowance, ..
+    } = *coding;
     debug_assert!(start <= options.max_match_distance);
     let blocks = filter_blocks_in_place(&mut window[start..], filters, file_offset, allowance)?;
     let combined = &*window;
-    let data_len = combined.len() - start;
     let tree = handed
         .filter(|_| options.optimal_parse)
         .zip(file_offset.checked_sub(start))
         .and_then(|(handed, origin)| handed.adopt(combined, start, origin, options));
-    let collector = |tree: Option<Rar50TreeMatchFinder>| match tree {
-        Some(tree) => OptimalCollector::with_tree(combined, start, tree, options, allowance),
-        None => OptimalCollector::with_allowance(combined, start, options, allowance),
+    let mut search = match tree {
+        Some(tree) => SharedMemberSearch::Optimal(OptimalCollector::with_tree(
+            combined, start, tree, options, allowance,
+        )?),
+        None => SharedMemberSearch::new(combined, start, options, allowance)?,
     };
-    if pipelines(options) {
-        let mut out = Buffer::new(allowance);
-        let end = combined.len();
-        pipelined_optimal_blocks(
-            combined,
-            blocks.into_iter().map(|(block, records)| {
-                let block = start + block.start..start + block.end;
-                let last = is_last && block.end == end;
-                (block, records, last)
-            }),
-            &mut collector(tree)?,
-            algorithm_version,
-            options,
-            &mut |block, packed| {
-                out.extend_from_slice(&packed)?;
-                report_through(&mut progress, block.end - start)
-            },
-            allowance,
-        )?;
-        return Ok(out);
-    }
-
-    // One search state for the whole member, as the unfiltered path has.
-    let mut search = if options.optimal_parse {
-        SharedMemberSearch::Optimal(collector(tree)?)
-    } else {
-        SharedMemberSearch::Lazy(member_finder_with_allowance(
-            combined, start, options, allowance,
-        )?)
-    };
-
+    let blocks = blocks.into_iter().map(|(block, records)| {
+        let block = start + block.start..start + block.end;
+        let last = is_last && block.end == combined.len();
+        (block, records, last)
+    });
     let mut out = Buffer::new(allowance);
-    for (block, records) in blocks {
-        let mut chunk_progress = |position: usize| {
-            progress
-                .as_deref_mut()
-                .is_none_or(|report| report(block.start.saturating_add(position)))
-        };
-        let packed = encode_lz_block_with_allowance(
-            combined,
-            start + block.start..start + block.end,
-            search.borrow(),
-            algorithm_version,
-            &records,
-            options,
-            is_last && block.end == data_len,
-            Some(&mut chunk_progress),
-            allowance,
-        )?;
-        out.extend_from_slice(&packed)?;
-    }
+    code_blocks(
+        combined,
+        start,
+        blocks,
+        &mut search,
+        coding,
+        progress,
+        &mut |_, packed| out.extend_from_slice(&packed),
+    )?;
     Ok(out)
 }
 
@@ -1685,27 +1597,26 @@ fn encode_lz_member_inner(
     encode_member_with_allowance(
         data,
         history,
-        algorithm_version,
-        options,
+        &BlockCoding::new(algorithm_version, options, &Allowance::default()),
         progress,
-        &Allowance::default(),
     )
     .map(Buffer::into_vec)
 }
 
 pub(crate) fn encode_owned_member(
     data: &[u8],
-    version: u8,
-    options: EncodeOptions,
     filters: Option<&[crate::FilterSpec]>,
+    coding: &BlockCoding<'_>,
     progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
     match filters {
-        None => encode_member_with_allowance(data, &[], version, options, progress, allowance),
-        Some(filters) => {
-            EncoderState::new(options, allowance).encode(data, version, Some(filters), progress)
-        }
+        None => encode_member_with_allowance(data, &[], coding, progress),
+        Some(filters) => EncoderState::new(coding.options, coding.allowance).encode(
+            data,
+            coding.algorithm_version,
+            Some(filters),
+            progress,
+        ),
     }
 }
 
@@ -1720,82 +1631,41 @@ pub(crate) fn filtered_owned_member(
 fn encode_member_with_allowance(
     data: &[u8],
     history: &[u8],
-    algorithm_version: u8,
-    options: EncodeOptions,
-    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
+    coding: &BlockCoding<'_>,
+    progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Buffer<u8>> {
+    let BlockCoding {
+        options, allowance, ..
+    } = *coding;
     let (window, start) = member_window_with_allowance(data, history, options, allowance)?;
     let combined = &*window;
-    if data.len() > LZ_BLOCK_SIZE {
-        // One search state for the whole member; building one per block
-        // rehashes a window of history every 64 KiB, half the encode of a
-        // 16 MiB member. The optimal parse's collector searches each block
-        // once and lets the passes replay the answers.
-        if pipelines(options) {
-            let mut out = Buffer::new(allowance);
-            pipelined_optimal_blocks(
-                combined,
-                MemberBlocks::new(combined, start)
-                    .map(|block| (block.clone(), NO_RECORDS, block.end == combined.len())),
-                &mut OptimalCollector::with_allowance(combined, start, options, allowance)?,
-                algorithm_version,
-                options,
-                &mut |block, packed| {
-                    out.extend_from_slice(&packed)?;
-                    report_through(&mut progress, block.end - start)
-                },
-                allowance,
-            )?;
-            return Ok(out);
-        }
-        let mut search = if options.optimal_parse {
-            SharedMemberSearch::Optimal(OptimalCollector::with_allowance(
-                combined, start, options, allowance,
-            )?)
-        } else {
-            SharedMemberSearch::Lazy(member_finder_with_allowance(
-                combined, start, options, allowance,
-            )?)
-        };
-
-        let mut out = Buffer::new(allowance);
-        let mut completed = 0usize;
-        for block in MemberBlocks::new(combined, start) {
-            let is_last = block.end == combined.len();
-            let mut chunk_progress = |position: usize| {
-                progress
-                    .as_deref_mut()
-                    .is_none_or(|report| report(completed.saturating_add(position)))
-            };
-            let len = block.end - block.start;
-            let packed = encode_lz_block_with_allowance(
-                combined,
-                block,
-                search.borrow(),
-                algorithm_version,
-                &[],
-                options,
-                is_last,
-                Some(&mut chunk_progress),
-                allowance,
-            )?;
-            out.extend_from_slice(&packed)?;
-            completed = completed.saturating_add(len);
-        }
-        return Ok(out);
+    if data.len() <= LZ_BLOCK_SIZE {
+        return encode_lz_block_with_allowance(
+            combined,
+            start..combined.len(),
+            MemberSearch::Fresh,
+            &[],
+            true,
+            coding,
+            progress,
+        );
     }
-    encode_lz_block_with_allowance(
+    let mut search = SharedMemberSearch::new(combined, start, options, allowance)?;
+    let blocks = MemberBlocks::new(combined, start).map(|block| {
+        let last = block.end == combined.len();
+        (block, NO_RECORDS, last)
+    });
+    let mut out = Buffer::new(allowance);
+    code_blocks(
         combined,
-        start..combined.len(),
-        MemberSearch::Fresh,
-        algorithm_version,
-        &[],
-        options,
-        true,
+        start,
+        blocks,
+        &mut search,
+        coding,
         progress,
-        allowance,
-    )
+        &mut |_, packed| out.extend_from_slice(&packed),
+    )?;
+    Ok(out)
 }
 
 /// A member's LZ blocks, from `start` to the end of `combined`: one chunk at a
@@ -1840,6 +1710,59 @@ impl Iterator for MemberBlocks<'_> {
     }
 }
 
+/// Codes `blocks` of `combined`, which follow one another from `start`, on one
+/// search state. A new one for each block would hash a window of history again
+/// every 64 KiB, half the encode of a 16 MiB member.
+///
+/// `blocks` gives each block with the filter records it opens with and whether
+/// it is the last. `emit` takes each block's packed bytes in order. `progress`
+/// is told how far past `start` the coding is.
+fn code_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
+    combined: &[u8],
+    start: usize,
+    blocks: impl Iterator<Item = (Range<usize>, R, bool)> + Send,
+    search: &mut SharedMemberSearch,
+    coding: &BlockCoding<'_>,
+    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
+    emit: &mut dyn FnMut(Range<usize>, Buffer<u8>) -> Result<()>,
+) -> Result<()> {
+    match search {
+        SharedMemberSearch::Optimal(collector) if crate::parallel::may_nest() => {
+            return pipelined_optimal_blocks(
+                combined,
+                blocks,
+                collector,
+                coding,
+                &mut |block, packed| {
+                    let done = block.end - start;
+                    emit(block, packed)?;
+                    report_through(&mut progress, done)
+                },
+            );
+        }
+        _ => {}
+    }
+    for (block, records, is_last) in blocks {
+        let completed = block.start - start;
+        let mut block_progress = |position: usize| {
+            progress
+                .as_deref_mut()
+                .is_none_or(|report| report(completed.saturating_add(position)))
+        };
+        let packed = encode_lz_block_with_allowance(
+            combined,
+            block.clone(),
+            search.borrow(),
+            &records,
+            is_last,
+            coding,
+            Some(&mut block_progress),
+        )?;
+        emit(block, packed)?;
+    }
+    Ok(())
+}
+
 /// How many bytes of blocks the pipelined parse holds at once, collected or
 /// being priced. A member over this size is charged for one block of it (see
 /// `tree_lz_workspace`), and a block's matches and parse arrays grow with its
@@ -1860,20 +1783,15 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
     combined: &[u8],
     blocks: impl Iterator<Item = (std::ops::Range<usize>, R, bool)> + Send,
     collector: &mut OptimalCollector,
-    algorithm_version: u8,
-    options: EncodeOptions,
+    coding: &BlockCoding<'_>,
     emit: &mut dyn FnMut(std::ops::Range<usize>, Buffer<u8>) -> Result<()>,
-    allowance: &Allowance,
 ) -> Result<()> {
-    let distance_size = match algorithm_version {
-        0 => DISTANCE_TABLE_SIZE_50,
-        1 => DISTANCE_TABLE_SIZE_70,
-        _ => {
-            return Err(Error::InvalidData(
-                "RAR 5 unknown compression algorithm version",
-            ))
-        }
-    };
+    let distance_size = coding.distance_size()?;
+    let BlockCoding {
+        algorithm_version,
+        options,
+        allowance,
+    } = *coding;
     type Collected<R> = Vec<(std::ops::Range<usize>, R, bool, BlockMatches)>;
     let mut blocks = blocks.peekable();
     // Takes blocks while they fit `room`, and one anyway when `at_least_one`,
@@ -1902,13 +1820,11 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
                 let packed = encode_single_pass_block(
                     combined,
                     block.clone(),
-                    options,
-                    algorithm_version,
                     distance_size,
                     is_last,
                     matches,
+                    coding,
                     None,
-                    allowance,
                 )?;
                 return Ok((block, packed));
             }
@@ -1985,33 +1901,24 @@ fn report_through(
     Ok(())
 }
 
-/// Whether a member's optimal parse may price its blocks on other threads.
-fn pipelines(options: EncodeOptions) -> bool {
-    options.optimal_parse && crate::parallel::may_nest()
-}
-
-#[allow(clippy::too_many_arguments)]
 fn encode_filtered_member_with_allowance(
     data: &[u8],
     history: &[u8],
-    algorithm_version: u8,
     filters: &[EncodeFilter],
-    options: EncodeOptions,
+    coding: &BlockCoding<'_>,
     progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
-    let (window, start) = member_window_with_allowance(data, history, options, allowance)?;
+    let (window, start) =
+        member_window_with_allowance(data, history, coding.options, coding.allowance)?;
     let end = window.len();
     encode_lz_block_with_allowance(
         &window,
         start..end,
         MemberSearch::Fresh,
-        algorithm_version,
         filters,
-        options,
         true,
+        coding,
         progress,
-        allowance,
     )
 }
 
@@ -2429,6 +2336,23 @@ enum SharedMemberSearch {
 }
 
 impl SharedMemberSearch {
+    fn new(
+        combined: &[u8],
+        start: usize,
+        options: EncodeOptions,
+        allowance: &Allowance,
+    ) -> Result<Self> {
+        Ok(if options.optimal_parse {
+            Self::Optimal(OptimalCollector::with_allowance(
+                combined, start, options, allowance,
+            )?)
+        } else {
+            Self::Lazy(member_finder_with_allowance(
+                combined, start, options, allowance,
+            )?)
+        })
+    }
+
     fn borrow(&mut self) -> MemberSearch<'_> {
         match self {
             Self::Lazy(finder) => MemberSearch::Lazy(finder),
@@ -2652,13 +2576,28 @@ fn a_handed_tree_codes_the_next_run_as_a_seeded_one() {
         .collect();
     let code = |window: &[u8], start: usize, offset: usize, handed: Option<HandedTree>| {
         streaming_blocks_handing_on(
-            window, start, offset, handed, true, &blocks, None, 0, options, None, &allowance,
+            window,
+            start,
+            offset,
+            handed,
+            true,
+            &blocks,
+            None,
+            &BlockCoding::new(0, options, &allowance),
+            None,
         )
         .unwrap()
     };
     let seeded = |window: &[u8], start: usize| {
-        streaming_blocks_in_window(window, start, &blocks, None, 0, options, None, &allowance)
-            .unwrap()
+        streaming_blocks_in_window(
+            window,
+            start,
+            &blocks,
+            None,
+            &BlockCoding::new(0, options, &allowance),
+            None,
+        )
+        .unwrap()
     };
     let same = |a: &Buffer<Buffer<u8>>, b: &Buffer<Buffer<u8>>| {
         a.iter()
@@ -2690,10 +2629,8 @@ fn a_handed_tree_codes_the_next_run_as_a_seeded_one() {
             run,
             handed,
             true,
-            0,
-            options,
+            &BlockCoding::new(0, options, &allowance),
             None,
-            &allowance,
         )
         .unwrap()
     };
@@ -2783,10 +2720,8 @@ fn runs_seeded_together_code_as_runs_seeded_alone() {
                 run.start,
                 &blocks,
                 None,
-                0,
-                options,
+                &BlockCoding::new(0, options, &allowance),
                 None,
-                &allowance,
             )
             .unwrap()
             .into_iter()
@@ -2833,10 +2768,8 @@ fn check_seeded_run(
         tree,
         blocks,
         None,
-        0,
-        options,
+        &BlockCoding::new(0, options, &Allowance::default()),
         None,
-        &Allowance::default(),
     )
     .unwrap();
     assert!(
@@ -3358,37 +3291,29 @@ fn encode_lz_block_in_window(
         combined,
         block,
         search,
-        algorithm_version,
         initial_filters,
-        options,
         is_last,
+        &BlockCoding::new(algorithm_version, options, &allowance),
         progress,
-        &allowance,
     )
     .map(Buffer::into_vec)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_lz_block_with_allowance(
     combined: &[u8],
     block: std::ops::Range<usize>,
     search: MemberSearch<'_>,
-    algorithm_version: u8,
     initial_filters: &[EncodeFilter],
-    options: EncodeOptions,
     is_last: bool,
+    coding: &BlockCoding<'_>,
     progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
-    let distance_size = match algorithm_version {
-        0 => DISTANCE_TABLE_SIZE_50,
-        1 => DISTANCE_TABLE_SIZE_70,
-        _ => {
-            return Err(Error::InvalidData(
-                "RAR 5 unknown compression algorithm version",
-            ))
-        }
-    };
+    let distance_size = coding.distance_size()?;
+    let BlockCoding {
+        algorithm_version,
+        options,
+        allowance,
+    } = *coding;
     if !options.optimal_parse {
         let tokens = lazy_tokens::<PackedToken>(
             combined,
@@ -3421,13 +3346,11 @@ fn encode_lz_block_with_allowance(
         return encode_single_pass_block(
             combined,
             block,
-            options,
-            algorithm_version,
             distance_size,
             is_last,
             matches,
+            coding,
             progress,
-            allowance,
         );
     }
 
@@ -3597,37 +3520,21 @@ impl EncoderState {
         progress: Option<&mut dyn FnMut(usize) -> bool>,
     ) -> Result<Buffer<u8>> {
         let allowance = self.history.allowance();
+        let coding = &BlockCoding::new(version, self.options, &allowance);
         let packed = match filters {
-            None => encode_member_with_allowance(
-                input,
-                &self.history,
-                version,
-                self.options,
-                progress,
-                &allowance,
-            )?,
-            Some(filters) if input.len() > LZ_BLOCK_SIZE => encode_filtered_run(
-                input,
-                filters,
-                &self.history,
-                0,
-                true,
-                version,
-                self.options,
-                progress,
-                &allowance,
-            )?,
+            None => encode_member_with_allowance(input, &self.history, coding, progress)?,
+            Some(filters) if input.len() > LZ_BLOCK_SIZE => {
+                encode_filtered_run(input, filters, &self.history, 0, true, coding, progress)?
+            }
             Some(filters) => {
                 let (filtered, records) =
                     filtered_member_with_allowance(input, filters, &allowance)?;
                 encode_filtered_member_with_allowance(
                     &filtered,
                     &self.history,
-                    version,
                     &records,
-                    self.options,
+                    coding,
                     progress,
-                    &allowance,
                 )?
             }
         };
@@ -5076,18 +4983,20 @@ fn collect_optimal_matches(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_single_pass_block(
     combined: &[u8],
     block: Range<usize>,
-    options: EncodeOptions,
-    algorithm_version: u8,
     distance_size: usize,
     is_last: bool,
     matches: BlockMatches,
+    coding: &BlockCoding<'_>,
     progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
+    let BlockCoding {
+        algorithm_version,
+        options,
+        allowance,
+    } = *coding;
     let span = block.len();
     let mut tokens = Buffer::new(allowance);
     price_optimal_tokens::<PackedToken, true>(

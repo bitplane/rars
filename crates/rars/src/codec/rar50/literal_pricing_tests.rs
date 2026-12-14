@@ -487,12 +487,10 @@ fn literal_pipeline_retains_validation_before_final_progress_and_cancellation() 
                     &data,
                     0..data.len(),
                     MemberSearch::Fresh,
-                    version,
                     records,
-                    options,
                     true,
+                    &BlockCoding::new(version, options, &allowance),
                     Some(&mut actual_report),
-                    &allowance,
                 )
                 .map(|buffer| buffer.to_vec());
                 assert_eq!(actual, expected);
@@ -619,12 +617,10 @@ fn bounded_outer_pipeline_keeps_errors_before_progress() {
             &data,
             0..data.len(),
             MemberSearch::Fresh,
-            0,
             &[],
-            options,
             true,
+            &BlockCoding::new(0, options, &Allowance::limited(limit)),
             Some(&mut actual_report),
-            &Allowance::limited(limit),
         )
         .map(|buffer| buffer.to_vec());
         assert_eq!(actual, expected, "limit={limit}");
@@ -732,12 +728,10 @@ fn bounded_outer_reparses_match_the_reference_or_refuse_and_release_everything()
                 &data,
                 0..data.len(),
                 MemberSearch::Fresh,
-                0,
                 &[],
-                options,
                 true,
+                &BlockCoding::new(0, options, &actual_budget),
                 Some(&mut actual_report),
-                &actual_budget,
             )
             .map(|buffer| buffer.to_vec());
             saw_refusal |= matches!(actual, Err(Error::Cancelled));
