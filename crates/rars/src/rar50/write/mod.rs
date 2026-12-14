@@ -32,7 +32,6 @@ use filter_policy::{
     compression_method_for_level, dictionary_size_for_options, encode_option_candidates_for_level,
     filter_policy_for_level, filter_policy_walk_bytes, rar50_algorithm_version,
 };
-pub(super) use headers::end_header_specific;
 
 const DEFAULT_RAR50_DICTIONARY_SIZE: u64 = 128 * 1024;
 
@@ -1970,8 +1969,8 @@ mod tests {
         encode_member_with_auto_size_filter_progress, encode_member_with_filter_policy_and_progress,
     };
     use super::headers::{
-        file_specific, write_block, write_end_header, write_hash_record_with_value,
-        write_main_header,
+        end_header_block, file_specific, main_header_block, write_block,
+        write_hash_record_with_value,
     };
     use super::*;
     use crate::codec::rar50::encode_literal_only;
@@ -2729,14 +2728,9 @@ mod tests {
 
         let mut archive = Vec::new();
         archive.extend_from_slice(RAR50_SIGNATURE);
-        write_main_header(
-            &mut archive,
-            0,
-            None,
-            &[],
-            &crate::WriterResources::default(),
-        )
-        .unwrap();
+        let resources = crate::WriterResources::default();
+        archive
+            .extend_from_slice(&main_header_block(None, 0, None, &[], None, &resources).unwrap());
 
         let mut extra = Vec::new();
         write_hash_record_with_value(&mut extra, blake2sp::hash(data)).unwrap();
@@ -2764,7 +2758,7 @@ mod tests {
             &crate::WriterResources::default(),
         )
         .unwrap();
-        write_end_header(&mut archive, 0, &crate::WriterResources::default()).unwrap();
+        archive.extend_from_slice(&end_header_block(0, None, &resources).unwrap());
 
         let parsed = Archive::parse(&archive).unwrap();
         let file = parsed.files().next().unwrap();
@@ -2816,14 +2810,9 @@ mod tests {
 
         let mut archive = Vec::new();
         archive.extend_from_slice(RAR50_SIGNATURE);
-        write_main_header(
-            &mut archive,
-            0,
-            None,
-            &[],
-            &crate::WriterResources::default(),
-        )
-        .unwrap();
+        let resources = crate::WriterResources::default();
+        archive
+            .extend_from_slice(&main_header_block(None, 0, None, &[], None, &resources).unwrap());
         let mut extra = Vec::new();
         write_hash_record_with_value(&mut extra, blake2sp::hash(data)).unwrap();
         let compression_info = 1 | 1 << 7; // RAR 7 stream, method m1, 128 KiB dictionary.
@@ -2850,7 +2839,7 @@ mod tests {
             &crate::WriterResources::default(),
         )
         .unwrap();
-        write_end_header(&mut archive, 0, &crate::WriterResources::default()).unwrap();
+        archive.extend_from_slice(&end_header_block(0, None, &resources).unwrap());
 
         let parsed = Archive::parse(&archive).unwrap();
         for buffered_limit in [0, u64::MAX] {

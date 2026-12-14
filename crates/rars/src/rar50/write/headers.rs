@@ -175,16 +175,21 @@ impl HeaderImage<'_> {
     }
 }
 
+/// A whole header block: `iv || ciphertext` under `keys`, plain without them.
+///
+/// Each encrypted block gets its own IV and its own CBC chain, so headers can
+/// be built and emitted one at a time without any cross-block state.
 pub(super) fn block_header_image(
     header_type: u64,
     flags: u64,
     data_size: Option<u64>,
     type_specific: &[u8],
     extra: &[u8],
+    keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<Bytes> {
     HeaderImage::new(header_type, flags, data_size, type_specific, extra)?.render(
-        None,
+        keys.map(|keys| &keys.keys),
         &[],
         resources,
     )
@@ -207,6 +212,7 @@ pub(super) fn write_block(
         data_size,
         type_specific,
         extra,
+        None,
         resources,
     )?;
     out.append(&header)?;
@@ -262,28 +268,6 @@ mod tests {
         }
         assert!(refusals > 2);
     }
-}
-
-/// Encrypts a header block under `keys`, returning `iv || ciphertext || data`.
-///
-/// Each block gets its own IV and its own CBC chain, so headers can be built
-/// and emitted one at a time without any cross-block state.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encrypted_header_block(
-    keys: &Rar50Keys,
-    header_type: u64,
-    flags: u64,
-    data_size: Option<u64>,
-    type_specific: &[u8],
-    extra: &[u8],
-    data: &[u8],
-    resources: &WriterResources,
-) -> Result<Bytes> {
-    HeaderImage::new(header_type, flags, data_size, type_specific, extra)?.render(
-        Some(keys),
-        data,
-        resources,
-    )
 }
 
 pub(super) fn stored_file_specific(
@@ -514,37 +498,46 @@ pub(super) fn resolved_main_extra(
     Ok(main_extra)
 }
 
-pub(super) fn write_main_header(
-    out: &mut impl HeaderOutput,
-    archive_flags: u64,
-    volume_number: Option<u64>,
+/// A main or end header. The plain one is appended to a growing buffer, which
+/// charges more preparation than the exact allocation of an encrypted one.
+fn archive_header_block(
+    header_type: u64,
+    iv: Option<[u8; 16]>,
+    type_specific: &[u8],
     extra: &[u8],
+    keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
-) -> Result<()> {
-    let mut specific = HeaderScratch::<20>::new();
-    specific.vint(archive_flags);
-    if let Some(volume_number) = volume_number {
-        specific.vint(volume_number);
+) -> Result<Bytes> {
+    let flags = if extra.is_empty() { 0 } else { HFL_EXTRA };
+    if let Some(keys) = keys {
+        return HeaderImage::new(header_type, flags, None, type_specific, extra)?.render_with_iv(
+            Some(&keys.keys),
+            iv,
+            &[],
+            resources,
+        );
     }
+    let mut out = Bytes::new(resources);
     write_block(
-        out,
-        HEAD_MAIN,
-        if extra.is_empty() { 0 } else { HFL_EXTRA },
+        &mut out,
+        header_type,
+        flags,
         None,
-        specific.as_slice(),
+        type_specific,
         extra,
         &[],
         resources,
-    )
+    )?;
+    Ok(out)
 }
 
 /// The IV is drawn early when the header is rendered after the members.
-pub(super) fn encrypted_main_header_block(
-    keys: &Rar50Keys,
+pub(super) fn main_header_block(
     iv: Option<[u8; 16]>,
     archive_flags: u64,
     volume_number: Option<u64>,
     extra: &[u8],
+    keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<Bytes> {
     let mut specific = HeaderScratch::<20>::new();
@@ -552,14 +545,7 @@ pub(super) fn encrypted_main_header_block(
     if let Some(volume_number) = volume_number {
         specific.vint(volume_number);
     }
-    HeaderImage::new(
-        HEAD_MAIN,
-        if extra.is_empty() { 0 } else { HFL_EXTRA },
-        None,
-        specific.as_slice(),
-        extra,
-    )?
-    .render_with_iv(Some(keys), iv, &[], resources)
+    archive_header_block(HEAD_MAIN, iv, &specific, extra, keys, resources)
 }
 
 pub(crate) struct HeaderEncryptionKeys {
@@ -643,27 +629,14 @@ pub(super) fn write_head_crypt(
     )
 }
 
-pub(crate) fn write_end_header(
-    out: &mut impl HeaderOutput,
+pub(super) fn end_header_block(
     end_flags: u64,
+    keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
-) -> Result<()> {
-    write_block(
-        out,
-        HEAD_END,
-        0,
-        None,
-        &end_header_specific(end_flags),
-        &[],
-        &[],
-        resources,
-    )
-}
-
-pub(crate) fn end_header_specific(end_flags: u64) -> HeaderScratch<10> {
-    let mut specific = HeaderScratch::new();
+) -> Result<Bytes> {
+    let mut specific = HeaderScratch::<10>::new();
     specific.vint(end_flags);
-    specific
+    archive_header_block(HEAD_END, None, &specific, &[], keys, resources)
 }
 
 pub(crate) fn retained_archive_metadata(
@@ -892,6 +865,7 @@ mod prepared_header_tests {
                     Some(u64::MAX),
                     &specific,
                     b"extra",
+                    None,
                     &crate::WriterResources::default(),
                 )
                 .unwrap();
@@ -1019,6 +993,7 @@ mod scratch_tests {
                                 size,
                                 b"specific",
                                 &data,
+                                None,
                                 &crate::WriterResources::default()
                             )
                             .unwrap(),
@@ -1161,16 +1136,15 @@ mod image_tests {
         for size in [0, 1, 15, 16, 17, 127, 128, 16384] {
             let specific = vec![0x35; size];
             let data = b"unencrypted trailing payload";
-            let actual = encrypted_header_block(
-                &keys.keys,
+            let actual = HeaderImage::new(
                 u64::MAX,
                 HFL_EXTRA,
                 Some(data.len() as u64),
                 &specific,
                 b"extra",
-                data,
-                &crate::WriterResources::default(),
             )
+            .unwrap()
+            .render(Some(&keys.keys), data, &crate::WriterResources::default())
             .unwrap();
             let iv = actual[..16].try_into().unwrap();
             let expected = block_header_image(
@@ -1179,6 +1153,7 @@ mod image_tests {
                 Some(data.len() as u64),
                 &specific,
                 b"extra",
+                None,
                 &crate::WriterResources::default(),
             )
             .unwrap();
