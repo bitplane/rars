@@ -5170,6 +5170,28 @@ fn a_small_member_keeps_links_for_its_own_length_and_parses_the_same() {
     );
 }
 
+/// Filters are chosen a segment at a time, so its length decides what a
+/// streamed member packs to. A batch of blocks fits in it at any thread count.
+#[test]
+#[cfg(feature = "parallel")]
+fn a_streamed_segment_is_as_long_at_any_thread_count() {
+    let block_size = 64 * 1024;
+    let pool = crate::parallel::private_pool(32);
+    for (reach, expected) in [(64 << 10, 2 << 20), (1 << 20, 4 << 20), (4 << 20, 16 << 20)] {
+        let options = EncodeOptions::new(8)
+            .with_max_match_distance(reach)
+            .with_block_size(block_size);
+        for threads in [1, 2, 3, 12, 16, 32] {
+            pool.install(|| {
+                let _cap = crate::parallel::ThreadCap::set(Some(threads));
+                let segment = super::StreamedLzWorkspace::new(options).segment;
+                assert_eq!(segment, expected, "reach {reach}, {threads} threads");
+                assert!(super::LzParser::batch_bytes(block_size) <= segment);
+            });
+        }
+    }
+}
+
 /// A member's encode is charged its finder, a batch of tokens, a filtered copy
 /// of the member, its packed bytes and the best packed bytes before it, at
 /// every thread count the batch follows.
