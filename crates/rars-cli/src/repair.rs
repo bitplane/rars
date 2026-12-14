@@ -1,5 +1,5 @@
 use crate::cli::RepairArgs;
-use crate::password::{classify_rars_error, error_needs_password, prompt_password_if_tty};
+use crate::password::{classify_rars_error, with_password_prompt};
 use crate::volumes::{infer_part_index, parse_rar3_rev_volume, path_has_extension};
 use crate::{resolve_password_args, CliError, CliResult};
 use rars::crc32::crc32;
@@ -17,22 +17,14 @@ pub(crate) fn cmd_repair(args: RepairArgs) -> CliResult<()> {
         }
         return cmd_repair_volumes(&paths);
     }
-    let report = loop {
-        let options = match crate::password::password_bytes(&password) {
-            Some(password) => rars::ArchiveReadOptions::with_password(password),
-            None => rars::ArchiveReadOptions::new(),
-        };
-        match rars::ArchiveReader::repair_path_to_path_with_options(&paths[0], &paths[1], options) {
-            Ok(report) => break report,
-            Err(error) if password.is_none() && error_needs_password(&error) => {
-                match prompt_password_if_tty()? {
-                    Some(prompted) => password = Some(prompted),
-                    None => return Err(repair_error(&paths[0], error)),
-                }
-            }
-            Err(error) => return Err(repair_error(&paths[0], error)),
-        }
-    };
+    let report = with_password_prompt(&mut password, |password| {
+        rars::ArchiveReader::repair_path_to_path_with_options(
+            &paths[0],
+            &paths[1],
+            rars::ArchiveReadOptions::with_optional_password(password),
+        )
+    })?
+    .map_err(|error| repair_error(&paths[0], error))?;
     print_repair_report(&paths[1], report);
     Ok(())
 }
