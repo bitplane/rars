@@ -21,7 +21,7 @@
 //! over the preceding archive bytes, read back from the output when it can be
 //! and otherwise mirrored into a spool.
 
-use super::compress::{self, ClosedMember, CompressPlan, CompressedMember, Handed};
+use super::compress::{self, ClosedMember, Coding, CompressPlan, CompressedMember, Handed};
 #[cfg(test)]
 use super::headers::write_vint;
 use super::headers::{
@@ -541,15 +541,17 @@ pub(super) fn write_archive<'a>(
     compress::compress_members_around_copies(
         &sources,
         &copied,
-        &plan.compress,
-        resources,
-        &MemberProgress {
-            entries,
-            work: &work,
+        &Coding {
+            plan: &plan.compress,
+            resources,
+            advance: &MemberProgress {
+                entries,
+                work: &work,
+            },
+            error_context: &|index, error| member_error(error, &entries[index].name, "compressing"),
+            straight: &straight,
+            stored_hashed_later: hash_on_copy,
         },
-        &|index, error| member_error(error, &entries[index].name, "compressing"),
-        hash_on_copy,
-        &straight,
         &mut |index, handed| {
             check_cancelled(plan.progress)?;
             let entry = &entries[index];
@@ -3071,15 +3073,17 @@ pub(super) fn write_volumes<'a>(
     let mut emitting = false;
     compress::compress_members_in_order(
         &sources,
-        &plan.compress,
-        resources,
-        &MemberProgress {
-            entries,
-            work: &work,
+        &Coding {
+            plan: &plan.compress,
+            resources,
+            advance: &MemberProgress {
+                entries,
+                work: &work,
+            },
+            error_context: &|index, error| member_error(error, &entries[index].name, "compressing"),
+            straight: &straight,
+            stored_hashed_later: true,
         },
-        &|index, error| member_error(error, &entries[index].name, "compressing"),
-        true,
-        &straight,
         &mut |index, handed| {
             check_cancelled(plan.progress)?;
             if !emitting {
