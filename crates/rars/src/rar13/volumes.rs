@@ -2,7 +2,7 @@ use super::*;
 use crate::output_limit::OutputBudget;
 use crate::source::RangeReader;
 use crate::volume_extract::{
-    settle_split, FragmentWalk, LazyChain, SplitFailure, VolumeEnd, VolumeFeed,
+    settle_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
 };
 
 impl crate::volume_extract::VolumeFamily for Archive {
@@ -71,7 +71,7 @@ fn extract_split(
         crate::crypto::require_encryption()?;
         options.password.ok_or(Error::NeedPassword)?;
     }
-    let mut walk = SplitWalk::new(feed, first, &unpack15.allowance)?;
+    let mut walk = SplitWalk::new(feed, volume, first, &unpack15.allowance)?;
     let walked = extract_split_walk(volume, first, &mut walk, budget, unpack15, solid, open);
     settle_split(
         walked.map(Some),
@@ -178,129 +178,63 @@ fn packed_reader<'a>(
     )))
 }
 
-/// Fetches a split member's later volumes as its reader reaches each fragment's end.
-struct SplitWalk<'f, 'p, 'o> {
-    feed: &'f mut VolumeFeed<'p, 'o, Archive>,
-    options: crate::ArchiveReadOptions<'o>,
-    first: Entry,
-    split_after: bool,
-    last: Option<Archive>,
-    /// The volume of each fragment, charged to the reader workspace.
-    fragments: Buffer<usize>,
-    /// A refused or missing volume, reported as itself rather than as a decode failure.
-    failure: Option<Error>,
-}
+/// RAR 1.3 split members, for the shared [`SplitWalk`](crate::volume_extract::SplitWalk).
+enum Rar13 {}
 
-impl<'f, 'p, 'o> SplitWalk<'f, 'p, 'o> {
-    fn new(
-        feed: &'f mut VolumeFeed<'p, 'o, Archive>,
-        first: &Entry,
-        allowance: &Allowance,
-    ) -> Result<Self> {
-        Ok(Self {
-            fragments: Buffer::copied(&[feed.current_index()], allowance)?,
-            options: feed.options(),
-            feed,
-            first: first.clone(),
-            split_after: true,
-            last: None,
-            failure: None,
-        })
+type SplitWalk<'f, 'p, 'o> = crate::volume_extract::SplitWalk<'f, 'p, 'o, Rar13>;
+
+impl SplitFormat for Rar13 {
+    type Archive = Archive;
+    type Header = Entry;
+    /// The fragment's volume.
+    type Fragment = usize;
+    type State = ();
+    const INCOMPLETE: &'static str = "RAR 1.3 split entry is incomplete";
+    const INTERRUPTED: &'static str = "RAR 1.3 split entry is interrupted by a regular entry";
+    const FRAGMENTS_RESERVED: usize = 1;
+
+    fn first_header(volume: &Archive) -> Option<&Entry> {
+        volume.entries.first()
+    }
+    fn header_count(volume: &Archive) -> usize {
+        volume.entries.len()
+    }
+    fn known_size(entry: &Entry) -> Option<u64> {
+        Some(u64::from(entry.header.unp_size))
+    }
+    fn is_split_after(entry: &Entry) -> bool {
+        entry.is_split_after()
+    }
+    fn reader(volume: &Archive, entry: &Entry) -> Result<RangeReader<'static>> {
+        volume.source.owned_range_reader(entry.packed_range.clone())
+    }
+    fn fragment(index: usize, _: &Archive, _: &Entry) -> usize {
+        index
     }
 
-    /// Reads past any fragments the decoder did not need and returns the member's last entry.
-    fn finish(&mut self) -> Result<&Entry> {
-        while self.next_fragment()?.is_some() {}
-        // Salvaging, a failure ends the fragments rather than failing.
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
-        self.last
-            .as_ref()
-            .and_then(|volume| volume.entries.first())
-            .ok_or(Error::InvalidHeader("RAR 1.3 split entry is incomplete"))
-    }
-
-    fn into_last_volume(mut self) -> Result<Archive> {
-        self.finish()?;
-        Ok(self.last.expect("finish found the last fragment"))
-    }
-
-    fn validate_continuation(&self, entry: &Entry) -> Result<()> {
+    fn validate_continuation(walk: &SplitWalk<'_, '_, '_>, entry: &Entry) -> Result<()> {
+        let first = &walk.first;
         if !entry.is_split_before() {
-            return Err(Error::InvalidHeader(
-                "RAR 1.3 split entry is interrupted by a regular entry",
-            ));
+            return Err(Error::InvalidHeader(Self::INTERRUPTED));
         }
-        if entry.name != self.first.name {
+        if entry.name != first.name {
             return Err(Error::InvalidHeader("RAR 1.3 split entry name changed"));
         }
-        if entry.header.method != self.first.header.method {
+        if entry.header.method != first.header.method {
             return Err(Error::InvalidHeader(
                 "RAR 1.3 split entry compression method changed",
             ));
         }
-        if entry.header.unp_ver != self.first.header.unp_ver {
+        if entry.header.unp_ver != first.header.unp_ver {
             return Err(Error::InvalidHeader(
                 "RAR 1.3 split entry unpack version changed",
             ));
         }
-        if entry.is_encrypted() != self.first.is_encrypted() {
+        if entry.is_encrypted() != first.is_encrypted() {
             return Err(Error::InvalidHeader(
                 "RAR 1.3 split entry encryption flag changed",
             ));
         }
         Ok(())
-    }
-
-    fn advance(&mut self) -> Result<Option<RangeReader<'static>>> {
-        if !self.split_after {
-            return Ok(None);
-        }
-        loop {
-            let missing = self.feed.missing_next();
-            let Some(volume) = self.feed.next_part()? else {
-                // The volumes given ran out while the member continues.
-                return Err(missing);
-            };
-            let Some(entry) = volume.entries.first() else {
-                continue;
-            };
-            self.validate_continuation(entry)?;
-            if entry.is_split_after() && volume.entries.len() != 1 {
-                return Err(Error::InvalidHeader(
-                    "RAR 1.3 split entry is interrupted by a regular entry",
-                ));
-            }
-            self.fragments.try_push(self.feed.current_index())?;
-            let reader = volume
-                .source
-                .owned_range_reader(entry.packed_range.clone())?;
-            self.split_after = entry.is_split_after();
-            self.last = Some(volume);
-            return Ok(Some(reader));
-        }
-    }
-}
-
-impl FragmentWalk for SplitWalk<'_, '_, '_> {
-    fn next_fragment(&mut self) -> Result<Option<RangeReader<'static>>> {
-        let error = match &self.failure {
-            Some(error) => error.clone(),
-            None => match self.advance() {
-                Ok(reader) => return Ok(reader),
-                Err(error) => {
-                    self.failure = Some(error.clone());
-                    error
-                }
-            },
-        };
-        // Salvaging, the member's data ends where its volumes give out, so
-        // the decoder delivers what it decoded first. The failure is still
-        // the member's, once it is decoded.
-        if self.options.salvage {
-            return Ok(None);
-        }
-        Err(error)
     }
 }

@@ -741,6 +741,15 @@ enum Payload<'a> {
     Spooled(crate::streaming::Spool),
 }
 
+impl Payload<'_> {
+    fn size(&self, unpacked_size: u64) -> u64 {
+        match self {
+            Self::Shared(shared) => shared.size(unpacked_size),
+            Self::Spooled(spool) => spool.len(),
+        }
+    }
+}
+
 /// What a member packed into a spool holds besides the spool: the encoder's
 /// window and index, with headroom for reading its source.
 fn streamed_workspace() -> u64 {
@@ -1167,11 +1176,7 @@ fn write_member(
         // Encrypted, if at all, as it is copied: the cipher keeps the size.
         other => other,
     };
-    let packed_size = match &payload {
-        Payload::Shared(shared) => shared.size(encoded.unpacked_size as u64),
-        Payload::Spooled(spool) => spool.len(),
-    };
-    let packed_size = u32::try_from(packed_size)
+    let packed_size = u32::try_from(payload.size(encoded.unpacked_size as u64))
         .map_err(|_| Error::InvalidArgument("RAR 1.3 file is larger than 32-bit size fields"))?;
 
     let build_header = |file_crc: u16| -> Result<Vec<u8>> {
@@ -1606,39 +1611,6 @@ pub(crate) fn write_volumes_with_source_to(
     )
 }
 
-/// A volume member's bytes as they go into the set.
-enum VolumePayload {
-    /// The member itself, stored.
-    Member,
-    Packed(Vec<u8>),
-    Spooled(crate::streaming::Spool),
-}
-
-struct PackedVolumeMember {
-    payload: VolumePayload,
-    len: u64,
-    method: u8,
-    /// Known once the member has been packed; a stored one is summed as it is copied.
-    file_crc: Option<u16>,
-    /// The budget's charge for what waits to be written, released once the
-    /// last fragment has been.
-    held: Option<crate::streaming::MemoryPermit>,
-}
-
-impl PackedVolumeMember {
-    /// Keeps `permit` until the set is written, cut to what the member then
-    /// holds, as [`EncodedMember::holding`] does.
-    fn holding(mut self, mut permit: crate::streaming::MemoryPermit) -> Self {
-        let waiting = match &self.payload {
-            VolumePayload::Packed(packed) => packed.capacity() as u64,
-            VolumePayload::Member | VolumePayload::Spooled(_) => 0,
-        };
-        permit.shrink_to(waiting.saturating_add(WRITE_WORKSPACE));
-        self.held = Some(permit);
-        self
-    }
-}
-
 /// A member larger than `stream_above` and read from a source is packed into a spool.
 #[allow(clippy::too_many_arguments)]
 fn split_member(
@@ -1728,10 +1700,10 @@ fn split_member(
             member_workspace(unpacked_size as u64, false),
             &|| work.is_cancelled(),
         )?;
-        PackedVolumeMember {
-            payload: VolumePayload::Member,
-            len: unpacked_size as u64,
+        EncodedMember {
+            payload: Payload::Shared(member.bytes.stored()),
             method: METHOD_STORE,
+            unpacked_size,
             file_crc: None,
             held: None,
         }
@@ -1744,7 +1716,6 @@ fn split_member(
             head: &head,
             header_len,
             payload,
-            unpacked_size: unpacked_size as u32,
             features: options.features,
         },
         sink,
@@ -1763,14 +1734,14 @@ fn split_member(
 
 /// Packs a volume member as the in-memory volume writer always did: on its
 /// own even in a solid set, and stored if packing did not help.
-fn pack_volume_member(
-    member: &Member<'_>,
+fn pack_volume_member<'a>(
+    member: &Member<'a>,
     unpacked_size: usize,
     encode_options: Rar15EncodeOptions,
     resources: &WriterResources,
     work: &WorkTracker<'_>,
     stream_above: u64,
-) -> Result<PackedVolumeMember> {
+) -> Result<EncodedMember<'a>> {
     work.check()?;
     if let (true, Some(source)) = (unpacked_size as u64 > stream_above, member.bytes.source()) {
         let permit = resources
@@ -1784,27 +1755,7 @@ fn pack_volume_member(
             resources,
             work,
         )?;
-        let (payload, len) = match encoded.payload {
-            Payload::Spooled(spool) => {
-                let len = spool.len();
-                (VolumePayload::Spooled(spool), len)
-            }
-            Payload::Shared(MemberPayload::Copied(_) | MemberPayload::Borrowed(_)) => {
-                (VolumePayload::Member, unpacked_size as u64)
-            }
-            Payload::Shared(MemberPayload::Packed(packed)) => {
-                let len = packed.len() as u64;
-                (VolumePayload::Packed(packed), len)
-            }
-        };
-        return Ok(PackedVolumeMember {
-            payload,
-            len,
-            method: encoded.method,
-            file_crc: encoded.file_crc,
-            held: None,
-        }
-        .holding(permit));
+        return Ok(encoded.holding(permit));
     }
     let permit = resources
         .acquire_serialising_cancellable(member_workspace(unpacked_size as u64, true), &|| {
@@ -1825,19 +1776,19 @@ fn pack_volume_member(
                 packed.len() as u64,
             ) =>
         {
-            PackedVolumeMember {
-                len: packed.len() as u64,
-                payload: VolumePayload::Packed(packed),
+            EncodedMember {
+                payload: Payload::Shared(MemberPayload::Packed(packed)),
                 method: METHOD_BEST,
+                unpacked_size,
                 file_crc: Some(file_crc),
                 held: None,
             }
         }
         // Stored: copied from the member again rather than from a copy of it.
-        _ => PackedVolumeMember {
-            payload: VolumePayload::Member,
-            len: unpacked_size as u64,
+        _ => EncodedMember {
+            payload: Payload::Shared(member.bytes.stored()),
             method: METHOD_STORE,
+            unpacked_size,
             file_crc: Some(file_crc),
             held: None,
         },
@@ -1853,7 +1804,6 @@ struct VolumeLayout<'a> {
     header_len: usize,
     /// Packed bytes in each volume but the last.
     payload: u64,
-    unpacked_size: u32,
     features: FeatureSet,
 }
 
@@ -1861,16 +1811,17 @@ struct VolumeLayout<'a> {
 /// have been copied and summed. `stored_work` counts a stored member's bytes.
 fn write_volume_set(
     member: &Member<'_>,
-    packed: PackedVolumeMember,
+    packed: EncodedMember<'_>,
     layout: VolumeLayout<'_>,
     sink: &mut dyn VolumeSink,
     stored_work: Option<&WorkTracker<'_>>,
     progress: ProgressReporter<'_>,
 ) -> Result<()> {
-    let PackedVolumeMember {
+    let packed_len = packed.payload.size(packed.unpacked_size as u64);
+    let EncodedMember {
         payload,
-        len: packed_len,
         method,
+        unpacked_size,
         file_crc,
         held,
     } = packed;
@@ -1883,20 +1834,23 @@ fn write_volume_set(
     // before anything is written.
     sink.expect_volumes(total)?;
 
-    let copies_member = matches!(payload, VolumePayload::Member);
+    let copies_member = matches!(
+        payload,
+        Payload::Shared(MemberPayload::Copied(_) | MemberPayload::Borrowed(_))
+    );
     let mut member_reader;
     let mut packed_reader;
     let mut spool;
     let reader: &mut dyn Read = match payload {
-        VolumePayload::Member => {
+        Payload::Shared(MemberPayload::Copied(_) | MemberPayload::Borrowed(_)) => {
             member_reader = member.bytes.open()?;
             &mut member_reader
         }
-        VolumePayload::Packed(packed) => {
+        Payload::Shared(MemberPayload::Packed(packed)) => {
             packed_reader = std::io::Cursor::new(packed);
             &mut packed_reader
         }
-        VolumePayload::Spooled(spooled) => {
+        Payload::Spooled(spooled) => {
             spool = spooled;
             spool.rewind()?;
             &mut spool
@@ -1975,7 +1929,7 @@ fn write_volume_set(
             &mut header,
             FileEntryRecord {
                 name: member.name,
-                unpacked_size: layout.unpacked_size,
+                unpacked_size: unpacked_size as u32,
                 file_crc: checksum,
                 packed_size: len as u32,
                 file_time: member.file_time,
@@ -2976,7 +2930,7 @@ mod tests {
 
     #[test]
     fn reader_workspace_rar13_refusals_release_dictionary_input_and_stream_buffers() {
-        use crate::codec::workspace::{assert_each_refusal, Allowance};
+        use crate::codec::workspace::{assert_each_refusal, Buffer};
         let data = b"abcabcabc".repeat(64);
         for encrypted in crate::test_features::encryption_cases() {
             let password = encrypted.then_some(b"pw".as_slice());
