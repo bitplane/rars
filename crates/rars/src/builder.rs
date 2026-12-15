@@ -930,11 +930,7 @@ impl Builder {
     ) -> Result<()> {
         let index = self.index_by_id(id)?;
 
-        if !matches!(
-            self.format,
-            ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-        ) || self.volume_size.is_some()
-        {
+        if !self.format.is_rar29_format() || self.volume_size.is_some() {
             return Err(Error::InvalidArgument(
                 "legacy extended timestamps require single-archive RAR2.9–4.x output",
             ));
@@ -1946,19 +1942,8 @@ impl Builder {
             return Ok(());
         }
         let encrypted_entry = self.entries.iter().any(|entry| {
-            let data_password = entry
-                .encryption
-                .as_ref()
-                .map_or(self.password.as_deref(), |encryption| {
-                    encryption.data_password.as_deref()
-                });
-            let comment_password = entry
-                .encryption
-                .as_ref()
-                .map_or(self.password.as_deref(), |encryption| {
-                    encryption.comment_password.as_deref()
-                });
-            data_password.is_some() || (entry.file_comment.is_some() && comment_password.is_some())
+            self.data_password(entry).is_some()
+                || (entry.file_comment.is_some() && self.file_comment_password(entry).is_some())
         });
         if self.encrypt_headers || self.comment_password.is_some() || encrypted_entry {
             crate::crypto::require_encryption()?;
@@ -2131,14 +2116,8 @@ impl Builder {
                 .checked_mul(std::mem::size_of::<rar50::ArchiveEntry>())
                 .ok_or(Error::InvalidArgument("converted entry capacity overflows"))?;
             for entry in &self.entries {
-                let data_password = entry
-                    .encryption
-                    .as_ref()
-                    .map_or(self.password.as_deref(), |e| e.data_password.as_deref());
-                let comment_password = entry
-                    .encryption
-                    .as_ref()
-                    .map_or(self.password.as_deref(), |e| e.comment_password.as_deref());
+                let data_password = self.data_password(entry);
+                let comment_password = self.file_comment_password(entry);
                 for bytes in [
                     entry.name.len(),
                     entry
@@ -2190,18 +2169,8 @@ impl Builder {
                 .with_file_times(entry.times.record)
                 .with_attributes(entry.rar50_attr())
                 .with_host_os(entry.rar50_host_os());
-            let data_password = entry
-                .encryption
-                .as_ref()
-                .map_or(self.password.as_deref(), |encryption| {
-                    encryption.data_password.as_deref()
-                });
-            let comment_password = entry
-                .encryption
-                .as_ref()
-                .map_or(self.password.as_deref(), |encryption| {
-                    encryption.comment_password.as_deref()
-                });
+            let data_password = self.data_password(entry);
+            let comment_password = self.file_comment_password(entry);
             let built = match &entry.file_comment {
                 Some(comment) => {
                     let service = rar50::ServiceEntry::new(b"CMT".to_vec(), comment.clone());
@@ -2329,6 +2298,15 @@ impl Builder {
             .as_ref()
             .map_or(self.password.as_deref(), |encryption| {
                 encryption.data_password.as_deref()
+            })
+    }
+
+    fn file_comment_password<'a>(&'a self, entry: &'a BuilderEntry) -> Option<&'a [u8]> {
+        entry
+            .encryption
+            .as_ref()
+            .map_or(self.password.as_deref(), |encryption| {
+                encryption.comment_password.as_deref()
             })
     }
 

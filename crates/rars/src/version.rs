@@ -58,6 +58,12 @@ impl ArchiveVersion {
         matches!(self, Self::Rar13 | Self::Rar14)
     }
 
+    /// RAR 2.9, 3 and 4 write one format, the one RAR 2.9 introduced.
+    #[cfg(feature = "write")]
+    pub(crate) const fn is_rar29_format(self) -> bool {
+        matches!(self, Self::Rar29 | Self::Rar30 | Self::Rar40)
+    }
+
     /// Every version, so a caller can ask what each one supports without
     /// keeping its own list that drifts.
     pub const ALL: [Self; 9] = [
