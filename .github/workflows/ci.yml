@@ -52,8 +52,19 @@ jobs:
           cargo check --locked --manifest-path scripts/reader-consumer/Cargo.toml
           cargo check --locked --manifest-path scripts/reader-consumer/Cargo.toml --features encryption
 
-  rust:
-    name: Rust checks
+  rust-tests:
+    name: Rust ${{ matrix.suite }} tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: unit
+            targets: --lib --bins
+          - suite: integration
+            targets: --test '*'
+    # Incremental state isn't reused across runners.
+    env:
+      CARGO_INCREMENTAL: 0
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -70,6 +81,7 @@ jobs:
       # the repository under its cache quota. Every Rust job below does the same.
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.suite }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: taiki-e/install-action@nextest
@@ -88,25 +100,39 @@ jobs:
         with:
           python-version: '3.13'
 
+      # Integration tests finish earlier, leaving room for workspace checks.
       - name: Formatting
+        if: matrix.suite == 'integration'
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path scripts/reader-consumer/Cargo.toml -- --check
 
       - name: Clippy
+        if: matrix.suite == 'integration'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # Unit and integration tests, every binary at once rather than one after
-      # another; nextest does not run doctests, so they follow. External-decoder
-      # tests skip unavailable tools; the release gate requires them.
+      # Select targets at build time so each test harness is compiled once.
+      # The quoted wildcard includes new integration targets in every crate.
       # Pull requests skip the slow tests listed in .config/nextest.toml unless
       # labelled `full-tests`; pushes to master run every test.
       - name: Tests
         env:
           NEXTEST_PROFILE: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-tests') && 'pr' || 'default' }}
-        run: |
-          cargo nextest run --workspace --locked --no-fail-fast
-          cargo test --workspace --locked --doc
+        run: cargo nextest run --workspace --locked --no-fail-fast ${{ matrix.targets }}
+
+      # Doctests reuse the workspace libraries built with --lib.
+      - name: Doctests
+        if: matrix.suite == 'unit'
+        run: cargo test --workspace --locked --doc
+
+  # Keep the existing check dependent on both halves of the suite.
+  rust:
+    name: Rust checks
+    needs: rust-tests
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.rust-tests.result }}" = success
 
   python:
     name: Python bindings (${{ matrix.os }})

@@ -69,3 +69,11 @@ not (
     (binary_id(rars::integration) & test(=writer_memory_spools::a_tight_budget_sends_spools_to_disk_and_stays_within_it))
 )
 """
+
+# Start long-running encoder checks while other unit tests can fill the runner.
+[[profile.default.overrides]]
+filter = """
+test(=rar50::write::compress::tests::solid_runs_code_alike_on_any_thread_count) |
+test(=rar50::write::volume_body_tests::small_recovery_volumes_stay_within_the_volume_size)
+"""
+priority = 100
