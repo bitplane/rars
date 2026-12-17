@@ -9,20 +9,18 @@ const CHUNK: u64 = 1 << 16;
 
 /// Where an encrypted member's ciphertext and plaintext live, by offset in its packed data.
 pub(super) trait CipherIo {
-    /// Writes ciphertext into the volume files.
+    /// Writes ciphertext into the journals.
     fn keep(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
     fn read_kept(&self, at: u64, buffer: &mut [u8]) -> io::Result<()>;
     fn read_plain(&self, at: u64, buffer: &mut [u8]) -> io::Result<()>;
     fn write_plain(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
 }
 
-/// Whether bytes given to [`MemberCipher::write`] are already in the volume files.
+/// Whether bytes given to [`MemberCipher::write`] are already in the journals.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kept {
     No,
     Yes,
-    /// Where the filesystem says data is: a block of zeros there is a hole, never ciphertext.
-    Guessed,
 }
 
 pub(super) enum Keys {
@@ -63,12 +61,12 @@ impl Keys {
     }
 }
 
-/// One encrypted member's CBC blocks: which the volume files hold as
+/// One encrypted member's CBC blocks: which the journals hold as
 /// ciphertext, and which are decrypted into its output.
 ///
 /// A block decrypts once its ciphertext and the block before it are known,
 /// so a write keeps its edge blocks, which a neighbouring write needs, and
-/// one block per [`CHECKPOINT`] in the volume files. Ciphertext that is not
+/// one block per [`CHECKPOINT`] in the journals. Ciphertext that is not
 /// kept is rebuilt from the output by encrypting forward from a kept block.
 pub(super) struct MemberCipher {
     keys: Option<Keys>,
@@ -87,22 +85,28 @@ impl MemberCipher {
         size: u64,
         decrypted: &[Range<u64>],
     ) -> Self {
-        let mut blocks = RangeSet::default();
-        for range in decrypted {
-            let end = if range.end >= size {
-                size.next_multiple_of(BLOCK)
-            } else {
-                range.end / BLOCK * BLOCK
-            };
-            blocks.insert(range.start.next_multiple_of(BLOCK)..end);
-        }
-        Self {
+        let mut cipher = Self {
             keys,
             iv,
             size,
             held: RangeSet::default(),
-            decrypted: blocks,
+            decrypted: RangeSet::default(),
+        };
+        for range in decrypted {
+            cipher.mark_decrypted(range.clone());
         }
+        cipher
+    }
+
+    /// Notes that the output holds plaintext `range`, the whole blocks within it and the padding past its end.
+    pub(super) fn mark_decrypted(&mut self, range: Range<u64>) {
+        let end = if range.end >= self.size {
+            self.size.next_multiple_of(BLOCK)
+        } else {
+            range.end / BLOCK * BLOCK
+        };
+        self.decrypted
+            .insert(range.start.next_multiple_of(BLOCK)..end);
     }
 
     pub(super) fn has_keys(&self) -> bool {
@@ -125,7 +129,7 @@ impl MemberCipher {
             if kept == Kept::No {
                 io.keep(at, bytes)?;
             }
-            self.hold(at, bytes, kept);
+            self.held.insert(at..end);
             return Ok(Vec::new());
         }
         if kept == Kept::No {
@@ -135,32 +139,26 @@ impl MemberCipher {
                 self.held.insert(range);
             }
         } else {
-            self.hold(at, bytes, kept);
+            self.held.insert(at..end);
         }
         let mut fresh = Vec::new();
         let first = at.next_multiple_of(BLOCK);
         let interior = first + BLOCK..end / BLOCK * BLOCK;
-        if kept != Kept::Guessed && interior.start < interior.end {
+        if interior.start < interior.end && !self.decrypted.covers(interior.clone()) {
             let chain = block_of(slice(bytes, at, &(first..first + BLOCK)));
             let mut blocks = slice(bytes, at, &interior).to_vec();
             self.keys().decrypt(chain, &mut blocks);
             self.put(io, interior.start, &blocks)?;
             fresh.push(interior);
         }
-        let mut work: Vec<u64> = if kept == Kept::Guessed {
-            (at / BLOCK * BLOCK..end.next_multiple_of(BLOCK))
-                .step_by(BLOCK as usize)
-                .collect()
-        } else {
-            let last = end / BLOCK * BLOCK;
-            vec![
-                at / BLOCK * BLOCK,
-                first,
-                last.saturating_sub(BLOCK),
-                last,
-                end.next_multiple_of(BLOCK),
-            ]
-        };
+        let last = end / BLOCK * BLOCK;
+        let mut work = vec![
+            at / BLOCK * BLOCK,
+            first,
+            last.saturating_sub(BLOCK),
+            last,
+            end.next_multiple_of(BLOCK),
+        ];
         work.sort_unstable_by(|a, b| b.cmp(a));
         work.dedup();
         while let Some(block) = work.pop() {
@@ -203,22 +201,6 @@ impl MemberCipher {
 
     fn keys(&self) -> &Keys {
         self.keys.as_ref().expect("only called with keys")
-    }
-
-    fn hold(&mut self, at: u64, bytes: &[u8], kept: Kept) {
-        let end = at + bytes.len() as u64;
-        if kept != Kept::Guessed {
-            self.held.insert(at..end);
-            return;
-        }
-        let mut pos = at;
-        while pos < end {
-            let stop = end.min((pos / BLOCK + 1) * BLOCK);
-            if slice(bytes, at, &(pos..stop)).iter().any(|&byte| byte != 0) {
-                self.held.insert(pos..stop);
-            }
-            pos = stop;
-        }
     }
 
     // A write's first and last blocks with the partial ones beside them, a

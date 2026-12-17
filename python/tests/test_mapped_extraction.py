@@ -57,21 +57,45 @@ def test_shuffled_pieces_extract_as_extractall_does(tmp_path):
     volumes, names = build(tmp_path)
     (tmp_path / "incoming").mkdir()
     out = tmp_path / "out"
-    with rars.MappedExtraction(out) as extraction:
+    with rars.MappedExtraction(out, tmp_path / "admin") as extraction:
         mapped = [extraction.volume(tmp_path / "incoming" / name) for name in names]
-        for index, offset, data in pieces(volumes, 400, 7):
+        items = pieces(volumes, 400, 7)
+        for index, offset, data in items[:-1]:
             mapped[index].write(data, offset)
+        assert list((tmp_path / "incoming").iterdir()) == []
+        index, offset, data = items[-1]
+        mapped[index].write(data, offset)
         status = extraction.status()
         assert status.complete
         assert not status.needs_repair
         assert [member.state for member in status.members] == ["verified"] * 4
     assert tree(out) == expected(tmp_path, names)
+    assert list((tmp_path / "admin").iterdir()) == []
+
+
+def test_without_an_admin_directory_journals_go_with_the_temporary_outputs(tmp_path):
+    volumes, names = build(tmp_path)
+    (tmp_path / "incoming").mkdir()
+    out = tmp_path / "out"
+    items = pieces(volumes, 400, 5)
+    half = len(items) // 2
+    with rars.MappedExtraction(out) as extraction:
+        mapped = [extraction.volume(tmp_path / "incoming" / name) for name in names]
+        write_all(mapped, items[:half])
+    journals = sorted(path.name for path in (out / ".rars-mapped").glob("*.rars-journal"))
+    assert journals == sorted(f"{name}.rars-journal" for name in names)
+    with rars.MappedExtraction(out) as extraction:
+        mapped = [extraction.volume(tmp_path / "incoming" / name) for name in names]
+        write_unreceived(mapped, volumes)
+        assert extraction.status().complete
+    assert tree(out) == expected(tmp_path, names)
+    assert not (out / ".rars-mapped").exists()
     assert list((tmp_path / "incoming").iterdir()) == []
 
 
-def open_set(tmp_path, names, out="out", incoming="incoming", **volume):
+def open_set(tmp_path, names, out="out", incoming="incoming", admin="admin", **volume):
     (tmp_path / incoming).mkdir(exist_ok=True)
-    extraction = rars.MappedExtraction(tmp_path / out)
+    extraction = rars.MappedExtraction(tmp_path / out, tmp_path / admin)
     mapped = [extraction.volume(tmp_path / incoming / name, **volume) for name in names]
     return extraction, mapped
 
@@ -79,6 +103,15 @@ def open_set(tmp_path, names, out="out", incoming="incoming", **volume):
 def write_all(mapped, items):
     for index, offset, data in items:
         mapped[index].write(data, offset)
+
+
+def write_unreceived(mapped, volumes):
+    for volume, data in zip(mapped, volumes):
+        offset = 0
+        for start, length in volume.received() + [(len(data), 0)]:
+            if offset < start:
+                volume.write(data[offset:start], offset)
+            offset = max(offset, start + length)
 
 
 @pytest.mark.parametrize("version", ["rar50", "rar29"])
@@ -106,7 +139,9 @@ def test_writes_from_many_threads_give_the_same_outputs(tmp_path):
     volumes, names = build(tmp_path)
     want = expected(tmp_path, names)
     for threads in (1, 2, 8):
-        extraction, mapped = open_set(tmp_path, names, out=f"out{threads}", incoming=f"in{threads}")
+        extraction, mapped = open_set(
+            tmp_path, names, out=f"out{threads}", incoming=f"in{threads}", admin=f"admin{threads}"
+        )
         with concurrent.futures.ThreadPoolExecutor(threads) as pool:
             list(pool.map(lambda item: mapped[item[0]].write(item[2], item[1]), pieces(volumes, 300, threads)))
         assert extraction.status().complete
@@ -136,10 +171,38 @@ def test_a_restart_carries_on_to_the_same_outputs(tmp_path):
     extraction.close()
     with pytest.raises(ValueError):
         mapped[0].write(b"x", 0)
+    assert list((tmp_path / "incoming").iterdir()) == []
+    assert sorted(path.name for path in (tmp_path / "admin").iterdir()) == sorted(
+        f"{name}.rars-journal" for name in names
+    )
 
     extraction, mapped = open_set(tmp_path, names)
+    write_unreceived(mapped, volumes)
     write_all(mapped, items[half:])
     assert extraction.finish().complete
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+
+
+def test_held_bytes_spill_past_the_budget_and_a_restart_leaves_them_out_of_received(tmp_path):
+    volumes, names = build(tmp_path)
+    # Every volume's later half first, so most of it waits on headers.
+    items = [(index, len(volume) // 2, volume[len(volume) // 2 :]) for index, volume in enumerate(volumes)]
+    (tmp_path / "incoming").mkdir()
+    extraction = rars.MappedExtraction(tmp_path / "out", tmp_path / "admin", hold_budget=1000)
+    mapped = [extraction.volume(tmp_path / "incoming" / name) for name in names]
+    write_all(mapped, items)
+    held = extraction.status().held
+    assert held > 1000
+    assert any(path.name.endswith(".rars-spill") for path in (tmp_path / "admin").iterdir())
+    extraction.close()
+    assert not any(path.name.endswith(".rars-spill") for path in (tmp_path / "admin").iterdir())
+
+    extraction, mapped = open_set(tmp_path, names)
+    assert sum(length for volume in mapped for _, length in volume.received()) < sum(map(len, volumes)) - held
+    write_unreceived(mapped, volumes)
+    status = extraction.finish()
+    assert status.complete
+    assert status.held == 0
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
 
@@ -216,19 +279,19 @@ def test_members_from_a_stop_on_are_extracted_by_extract_rest(tmp_path, version)
     assert extraction.status().complete
 
 
-def test_a_compressed_set_stops_with_everything_in_the_volume_files(tmp_path):
+def test_a_compressed_set_stops_holding_everything_it_received(tmp_path):
     words = random.Random(1).choices([b"alpha ", b"beta ", b"gamma ", b"delta "], k=20_000)
     volumes, names = build(tmp_path, [("text.txt", b"".join(words))], level=3, volume_size=1000)
     extraction, mapped = open_set(tmp_path, names)
     write_all(mapped, pieces(volumes, 300, 2))
     assert extraction.status().stop.kind == "not_stored"
     assert tree(tmp_path / "out") == {}
+    for volume, data in zip(mapped, volumes):
+        assert volume.read(0, len(data)) == data
     extraction.close()
-    for name, volume in zip(names, volumes):
-        assert (tmp_path / "incoming" / name).read_bytes() == volume
 
 
-def test_an_adopted_file_carries_on_through_the_mapped_volume(tmp_path):
+def test_an_adopted_file_is_taken_in_and_carries_on_through_the_mapped_volume(tmp_path):
     volumes, names = build(tmp_path)
     (tmp_path / "incoming").mkdir()
     present = []
@@ -236,11 +299,12 @@ def test_an_adopted_file_carries_on_through_the_mapped_volume(tmp_path):
         half = len(volume) // 2
         (tmp_path / "incoming" / name).write_bytes(volume[:half])
         present.append((0, half))
-    extraction = rars.MappedExtraction(tmp_path / "out")
+    extraction = rars.MappedExtraction(tmp_path / "out", tmp_path / "admin")
     mapped = [
         extraction.volume(tmp_path / "incoming" / name, present=(ranges for ranges in [half]))
         for name, half in zip(names, present)
     ]
+    assert list((tmp_path / "incoming").iterdir()) == []
     for volume, data in zip(mapped, volumes):
         half = len(data) // 2
         volume.write(data[half:], half)
@@ -267,20 +331,21 @@ def test_closing_with_remove_leaves_nothing(tmp_path):
     write_all(mapped, pieces(volumes, 400, 1)[:20])
     assert extraction.status().members[1].state == "verified"
     extraction.close(remove=True)
-    assert list((tmp_path / "incoming").iterdir()) == []
+    assert list((tmp_path / "admin").iterdir()) == []
     assert not (tmp_path / "out" / ".rars-mapped").exists()
     with pytest.raises(ValueError):
         extraction.status()
 
 
-def test_rename_moves_the_volume_file(tmp_path):
+def test_rename_renames_the_journal(tmp_path):
     volumes, names = build(tmp_path)
     extraction, mapped = open_set(tmp_path, names)
     mapped[0].write(volumes[0][:100], 0)
     moved = tmp_path / "incoming" / "renamed.bin"
     mapped[0].rename(moved)
     assert mapped[0].path == str(moved)
-    assert moved.exists()
+    assert not moved.exists()
+    assert (tmp_path / "admin" / "renamed.bin.rars-journal").exists()
     mapped[0].close()
     for index, volume in enumerate(volumes):
         mapped[index].write(volume, 0)
@@ -355,6 +420,13 @@ def test_reading_back_after_a_restart_gives_the_same_bytes(tmp_path):
     write_all(mapped, items)
     extraction.close()
     extraction, mapped = open_set(tmp_path, names)
+    received = [volume.received() for volume in mapped]
+    for index, offset, data in items:
+        for start, length in received[index]:
+            if start <= offset and offset + len(data) <= start + length:
+                break
+        else:
+            mapped[index].write(data, offset)
     for volume, data in zip(mapped, want):
         assert read_back_reverse(volume, len(data)) == data
 
@@ -363,7 +435,7 @@ def test_a_wholly_missing_volume_is_created_and_written_later(tmp_path):
     volumes, names = build(tmp_path)
     missing = 1
     (tmp_path / "incoming").mkdir()
-    extraction = rars.MappedExtraction(tmp_path / "out")
+    extraction = rars.MappedExtraction(tmp_path / "out", tmp_path / "admin")
     mapped = {
         index: extraction.volume(tmp_path / "incoming" / name, size=len(volumes[index]))
         for index, name in enumerate(names)
@@ -413,7 +485,7 @@ def test_an_encrypted_set_extracts_with_its_password(tmp_path, version, header_e
     )
     (tmp_path / "incoming").mkdir()
     out = tmp_path / "out"
-    with rars.MappedExtraction(out, password="secret") as extraction:
+    with rars.MappedExtraction(out, tmp_path / "admin", password="secret") as extraction:
         mapped = [
             extraction.volume(tmp_path / "incoming" / name, name_hint=name) for name in names
         ]
@@ -426,7 +498,7 @@ def test_an_encrypted_set_extracts_with_its_password(tmp_path, version, header_e
     assert tree(out) == tree(tmp_path / "expected")
 
 
-def test_an_encrypted_member_without_the_password_fails_and_stays_in_the_volume_files(tmp_path):
+def test_an_encrypted_member_without_the_password_fails_and_stays_in_the_journals(tmp_path):
     volumes, names = build(tmp_path, password="secret")
     extraction, mapped = open_set(tmp_path, names)
     with extraction:

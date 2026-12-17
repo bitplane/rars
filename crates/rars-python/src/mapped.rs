@@ -102,6 +102,8 @@ pub(crate) struct MappedStatus {
     needs_repair: bool,
     #[pyo3(get)]
     complete: bool,
+    #[pyo3(get)]
+    held: u64,
 }
 
 fn closed_error() -> PyErr {
@@ -111,19 +113,26 @@ fn closed_error() -> PyErr {
 #[pymethods]
 impl MappedExtraction {
     #[new]
-    #[pyo3(signature = (directory, *, password = None))]
+    #[pyo3(signature = (directory, admin = None, *, password = None, hold_budget = None))]
     fn new(
         py: Python<'_>,
         directory: PathBuf,
+        admin: Option<PathBuf>,
         password: Option<&Bound<'_, PyAny>>,
+        hold_budget: Option<u64>,
     ) -> PyResult<Self> {
         let password = crate::py_password(password)?;
         let extraction = py
             .detach(|| match &password {
-                Some(password) => core::MappedExtraction::with_password(&directory, password),
-                None => core::MappedExtraction::new(&directory),
+                Some(password) => {
+                    core::MappedExtraction::with_password(&directory, admin.as_deref(), password)
+                }
+                None => core::MappedExtraction::new(&directory, admin.as_deref()),
             })
             .map_err(map_error)?;
+        if let Some(budget) = hold_budget {
+            extraction.set_hold_budget(budget);
+        }
         Ok(Self {
             extraction: RwLock::new(Some(extraction)),
             closed: Arc::new(RwLock::new(false)),
@@ -209,7 +218,7 @@ impl MappedExtraction {
     #[pyo3(signature = (remove = false))]
     fn close(&self, py: Python<'_>, remove: bool) -> PyResult<()> {
         py.detach(|| {
-            // Waits for volume calls in flight, so none recreates a file removed here.
+            // Waits for volume calls in flight, so none recreates a journal removed here.
             *self.closed.write().unwrap_or_else(PoisonError::into_inner) = true;
             let extraction = self
                 .extraction
@@ -485,6 +494,7 @@ impl MappedExtraction {
             stop,
             needs_repair: status.needs_repair,
             complete: status.complete,
+            held: status.held,
         })
     }
 }
@@ -536,6 +546,14 @@ impl MappedVolume {
         py.detach(|| self.open(|volume| volume.read_at(offset, &mut buffer)))?
             .map_err(|error| os_error(&error, &error.to_string()))?;
         Ok(PyBytes::new(py, &buffer))
+    }
+
+    fn received(&self, py: Python<'_>) -> PyResult<Vec<(u64, u64)>> {
+        let ranges = py.detach(|| self.open(core::MappedVolume::received))?;
+        Ok(ranges
+            .into_iter()
+            .map(|range| (range.start, range.end - range.start))
+            .collect())
     }
 
     fn rename(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
