@@ -761,7 +761,8 @@ class MappedExtraction:
     under `directory/.rars-mapped` until their checksum passes. Creating one again with
     the same directories and volume paths replays the journals and carries on after a
     restart; held bytes are lost then, and each volume's `received()` says what to fetch
-    again. The journals are deleted once the set is complete. Every method may be
+    again. The journals are deleted once the set is complete, or after `finish()` not
+    until `close()`, so a repair can read the volumes back. Every method may be
     called from any thread; none relies on the GIL.
 
     `password` decrypts AES-encrypted members and headers. Without it, or with one a RAR 5
@@ -803,8 +804,9 @@ class MappedExtraction:
         """Every member its headers have shown so far, in set order. A `RarInfo` compares
         equal to the same member's from this extraction."""
     def close(self, remove: bool = False) -> None:
-        """Lets go of held bytes. With `remove`, deletes the temporary outputs and every
-        journal, for a download that is deleted; outputs already verified stay. Otherwise
+        """Lets go of held bytes, and of the journals of a complete set. With `remove`,
+        deletes the temporary outputs and every journal, for a download that is deleted;
+        outputs already verified stay. Otherwise
         leaves the rest for a restart. Every later call on it or its volumes raises
         `ValueError`."""
     def __enter__(self) -> Self: ...
@@ -836,7 +838,7 @@ class MappedVolume:
     def read(self, offset: int, length: int) -> bytes:
         """The volume's bytes as received, for PAR2: member data from the outputs and the
         rest from the journal or held bytes, zeros where nothing was written. Raises `OSError` for
-        anything but member data once the set is complete and its journals are gone."""
+        anything but member data once its journals are gone."""
     def received(self) -> list[tuple[int, int]]:
         """The `(offset, length)` ranges the journal and outputs keep, which a restart
         need not fetch again; held bytes are not among them."""
@@ -923,7 +925,7 @@ class MappedStatus:
         """A member failed, a header is damaged, or after `finish()` something never arrived."""
     @property
     def complete(self) -> bool:
-        """Every member is in place and the journals are gone."""
+        """Every member is in place and nothing more is needed."""
     @property
     def held(self) -> int:
         """Bytes held in memory or spilled, waiting on headers; a downloader throttles the

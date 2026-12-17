@@ -97,7 +97,7 @@ pub struct MappedStatus {
     pub stop: Option<StopReason>,
     /// A member failed, a header is damaged, or after [`MappedExtraction::finish`] something never arrived.
     pub needs_repair: bool,
-    /// Every member is in place and the journals are gone.
+    /// Every member is in place and nothing more is needed.
     pub complete: bool,
     /// Bytes received before the headers that place them, held in memory or spilled;
     /// a downloader throttles the set as this nears its budget.
@@ -155,6 +155,8 @@ struct State {
     stop: Option<StopReason>,
     finished: bool,
     complete: bool,
+    // The journals are deleted: on completion while volumes arrive, else on `close`.
+    released: bool,
     // A stop no longer keeps the set open once `extract_rest` has extracted past it.
     extracted_rest: bool,
     renames: RenameCounters,
@@ -392,10 +394,14 @@ impl MappedExtraction {
         Ok(extracted)
     }
 
-    /// Lets go of held bytes, which a restart reports as not received. With `remove`,
-    /// deletes temporary outputs and journals, for a download that is deleted.
+    /// Lets go of held bytes, which a restart reports as not received, and of a complete
+    /// set's journals. With `remove`, deletes temporary outputs and journals, for a
+    /// download that is deleted.
     pub fn close(self, remove: bool) -> crate::Result<()> {
         let mut state = self.shared.lock();
+        if state.complete && !state.released {
+            return Ok(state.release(&self.shared)?);
+        }
         for volume in &mut state.volumes {
             volume.hold.clear();
         }
@@ -482,9 +488,9 @@ impl MappedVolume {
         if state.volumes[self.id.index()].journal.path() != journal {
             state.journal_free(&journal)?;
         }
-        let complete = state.complete;
+        let released = state.released;
         let volume = &mut state.volumes[self.id.index()];
-        if !complete {
+        if !released {
             volume.journal.flush()?;
             fs::rename(volume.journal.path(), &journal)?;
         }
@@ -508,7 +514,7 @@ impl MappedVolume {
         self.shared.lock().received(self.id).ranges()
     }
 
-    /// The volume as received, for PAR2 to verify; zeros where nothing landed, and an error off member data once the set is complete.
+    /// The volume as received, for PAR2 to verify; zeros where nothing landed, and an error off member data once the journals are gone.
     pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         self.shared.read_volume(self.id, offset, buffer)
     }
@@ -525,7 +531,7 @@ impl MappedVolume {
         let mut verify = Vec::new();
         let (segments, large) = {
             let mut state = shared.lock();
-            if state.complete {
+            if state.released {
                 // Every member is in place, so nothing more is needed.
                 return Ok(());
             }
@@ -601,7 +607,9 @@ impl MappedVolume {
         shared.verify_all(verify);
         // The last bytes of a set may be an end block after every member is in place.
         // A journal it fails to remove is tried again on the next write.
-        let _ = shared.lock().complete_if_done(shared, false);
+        let mut state = shared.lock();
+        let finished = state.finished;
+        let _ = state.complete_if_done(shared, finished);
         copied
     }
 }
@@ -887,7 +895,7 @@ impl Shared {
         let range = start..start + bytes.len() as u64;
         let slot = {
             let mut state = self.lock();
-            if state.complete {
+            if state.released {
                 return Err(journals_removed());
             }
             match state.volumes[id.index()].journal_or_reserve(start, bytes, from)? {
@@ -1513,7 +1521,7 @@ impl State {
         id: VolumeId,
         range: Range<u64>,
     ) -> io::Result<Vec<(Range<u64>, Source)>> {
-        if self.complete {
+        if self.released {
             return Err(journals_removed());
         }
         self.volumes[id.index()].sources(range)
@@ -1992,8 +2000,9 @@ impl State {
         .then_some(destination)
     }
 
-    // Once every member is in place and the set is known to end, or `finished`
-    // says nothing more is coming, deletes the journals and gives directories their times.
+    // Once every member is in place and the set is known to end, or `finished` says
+    // nothing more is coming and nothing is needed, gives directories their times. The
+    // journals go now unless `finish` was called, when a repair may still read them.
     fn complete_if_done(&mut self, shared: &Shared, finished: bool) -> crate::Result<()> {
         if self.complete
             || (!self.extracted_rest && (self.map.stop().is_some() || self.known.is_empty()))
@@ -2005,17 +2014,41 @@ impl State {
                 .get(&member.id)
                 .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
         });
-        if !all_done || !(finished || self.set_ends()) {
+        let ends =
+            self.set_ends() || (finished && (self.extracted_rest || self.missing().is_empty()));
+        if !all_done || !ends {
             return Ok(());
         }
         restore_output_metadata(&self.directories)?;
+        self.complete = true;
+        if !self.finished {
+            self.release(shared)?;
+        }
+        let _ = fs::remove_dir(&shared.temporary);
+        Ok(())
+    }
+
+    fn release(&mut self, shared: &Shared) -> io::Result<()> {
         for volume in &mut self.volumes {
             volume.hold.clear();
             volume.journal.remove()?;
         }
+        self.released = true;
         let _ = fs::remove_dir(&shared.temporary);
-        self.complete = true;
         Ok(())
+    }
+
+    // What the map needs inside the volumes as received, leaving out the header it
+    // looks for past the end of a volume no end block ends.
+    fn missing(&self) -> Vec<(VolumeId, Range<u64>)> {
+        self.map
+            .needed()
+            .into_iter()
+            .filter(|(id, range)| {
+                let volume = &self.volumes[id.index()];
+                range.start < volume.size.unwrap_or(volume.furthest)
+            })
+            .collect()
     }
 
     // Whether every volume up to the last is placed and its headers all known.
@@ -2068,7 +2101,7 @@ impl State {
                 .iter()
                 .any(|member| member.state == MemberState::Failed)
             || (self.finished
-                && (!needed.is_empty()
+                && (!self.missing().is_empty()
                     || members
                         .iter()
                         .any(|member| !matches!(member.state, MemberState::Verified(_)))));
@@ -2088,7 +2121,7 @@ impl State {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.complete {
+        if self.released {
             return Ok(());
         }
         for volume in &mut self.volumes {
@@ -2430,7 +2463,7 @@ impl CipherIo for MemberIo<'_> {
 
     fn read_kept(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
         for (volume, offset, within) in member_pieces(&self.parts, at, buffer.len() as u64)? {
-            if self.shared.lock().complete {
+            if self.shared.lock().released {
                 return Err(journals_removed());
             }
             let range = offset..offset + within.len() as u64;
