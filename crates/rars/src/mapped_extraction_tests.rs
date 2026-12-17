@@ -126,14 +126,20 @@ impl Set {
         self.root.join("out")
     }
 
+    fn admin(&self) -> PathBuf {
+        self.root.join("admin")
+    }
+
     fn path(&self, index: usize) -> PathBuf {
         self.root.join("download").join(&self.names[index])
     }
 
     fn open(&self) -> (MappedExtraction, Vec<MappedVolume>) {
         let extraction = match &self.password {
-            Some(password) => MappedExtraction::with_password(self.out(), password),
-            None => MappedExtraction::new(self.out()),
+            Some(password) => {
+                MappedExtraction::with_password(self.out(), Some(self.admin().as_path()), password)
+            }
+            None => MappedExtraction::new(self.out(), Some(self.admin().as_path())),
         }
         .unwrap();
         let volumes = (0..self.volumes.len())
@@ -178,11 +184,54 @@ impl Set {
         tree(&expected)
     }
 
+    // Files at the volume paths and journals in the admin directory.
     fn volume_files_left(&self) -> usize {
+        let at_paths = (0..self.volumes.len())
+            .filter(|&index| self.path(index).exists())
+            .count();
+        at_paths + fs::read_dir(self.admin()).map_or(0, |dir| dir.count())
+    }
+
+    fn journal_len(&self, index: usize) -> u64 {
+        let name = format!("{}{JOURNAL_SUFFIX}", self.names[index]);
+        fs::metadata(self.admin().join(name)).unwrap().len()
+    }
+
+    // Writes again the parts of `order` that a restart did not keep.
+    fn write_unreceived(&self, mapped: &[MappedVolume], order: &[(usize, u64, usize)]) {
+        let received = received_sets(mapped);
+        for &(volume, start, len) in order {
+            for (part, kept) in received[volume].split(start..start + len as u64) {
+                if !kept {
+                    mapped[volume]
+                        .write_at(
+                            part.start,
+                            &self.volumes[volume][part.start as usize..part.end as usize],
+                        )
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    fn files_at_volume_paths(&self) -> usize {
         (0..self.volumes.len())
             .filter(|&index| self.path(index).exists())
             .count()
     }
+}
+
+fn received_sets(mapped: &[MappedVolume]) -> Vec<RangeSet> {
+    mapped
+        .iter()
+        .map(|volume| {
+            let mut set = RangeSet::default();
+            for range in volume.received() {
+                set.insert(range);
+            }
+            set
+        })
+        .collect()
 }
 
 fn tree(root: &Path) -> Tree {
@@ -229,8 +278,12 @@ fn shuffled_pieces_of_a_rar5_set_extract_as_extractall_does_and_leave_no_volume_
     assert!(volumes.len() > 3);
     let set = Set::new("mapped-rar5-shuffled", volumes.clone(), names(&volumes));
     let (extraction, mapped) = set.open();
+    let order = shuffled(pieces(&volumes, 700), 7);
+    let (last, rest) = order.split_last().unwrap();
 
-    set.write(&mapped, &shuffled(pieces(&volumes, 700), 7));
+    set.write(&mapped, rest);
+    assert_eq!(set.files_at_volume_paths(), 0);
+    set.write(&mapped, std::slice::from_ref(last));
 
     let status = extraction.status();
     assert!(status.complete, "{status:?}");
@@ -244,6 +297,47 @@ fn shuffled_pieces_of_a_rar5_set_extract_as_extractall_does_and_leave_no_volume_
         .filter(|event| matches!(event, MappedEvent::MemberVerified { .. }))
         .count();
     assert_eq!(verified, members().len());
+}
+
+#[test]
+fn without_an_admin_directory_journals_go_with_the_temporary_outputs() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-default-admin", volumes.clone(), names(&volumes));
+    let open = || {
+        let extraction = MappedExtraction::new(set.out(), None).unwrap();
+        let mapped: Vec<MappedVolume> = (0..volumes.len())
+            .map(|index| {
+                extraction
+                    .volume(set.path(index), None, None, None)
+                    .unwrap()
+            })
+            .collect();
+        (extraction, mapped)
+    };
+    let order = shuffled(pieces(&volumes, 600), 8);
+    let (first, second) = order.split_at(order.len() / 2);
+    {
+        let (extraction, mapped) = open();
+        set.write(&mapped, first);
+        extraction.close(false).unwrap();
+    }
+    let journals = fs::read_dir(set.out().join(TEMPORARY_DIR))
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().ends_with(JOURNAL_SUFFIX)
+        })
+        .count();
+    assert_eq!(journals, volumes.len());
+    assert_eq!(set.files_at_volume_paths(), 0);
+
+    let (extraction, mapped) = open();
+    set.write_unreceived(&mapped, first);
+    set.write(&mapped, second);
+
+    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(tree(&set.out()), set.expected());
+    assert!(!set.out().join(TEMPORARY_DIR).exists());
 }
 
 #[test]
@@ -372,31 +466,28 @@ fn a_middle_volume_written_last_parks_the_later_parts_until_it_arrives() {
 
 #[cfg(unix)]
 #[test]
-fn a_volume_file_holds_little_more_than_its_headers_while_it_downloads() {
-    use std::os::unix::fs::MetadataExt;
+fn a_journal_holds_little_more_than_its_headers_while_it_downloads() {
     let volumes = build(
         ArchiveVersion::Rar50,
         &[("big.bin", contents(3 << 20, 4))],
         1 << 20,
         |builder| builder,
     );
-    let set = Set::new("mapped-sparse", volumes.clone(), names(&volumes));
+    let set = Set::new("mapped-journal-size", volumes.clone(), names(&volumes));
     let (_extraction, mapped) = set.open();
     let order = pieces(&volumes, 64 << 10);
     set.write(&mapped, &order[..order.len() - 1]);
 
+    assert_eq!(set.files_at_volume_paths(), 0);
     for index in 0..volumes.len() {
-        let allocated = fs::metadata(set.path(index)).unwrap().blocks() * 512;
-        assert!(
-            allocated <= 64 << 10,
-            "volume {index}: {allocated} bytes allocated"
-        );
+        let len = set.journal_len(index);
+        assert!(len <= 4 << 10, "volume {index}: a {len} byte journal");
     }
 }
 
 #[cfg(feature = "recovery")]
 #[test]
-fn a_recovery_record_stays_in_the_volume_file_and_out_of_every_output() {
+fn a_recovery_record_stays_in_the_journal_and_out_of_every_output() {
     let volumes = build(ArchiveVersion::Rar50, &members(), 6000, |builder| {
         builder.recovery_percent(Some(10))
     });
@@ -414,11 +505,11 @@ fn a_recovery_record_stays_in_the_volume_file_and_out_of_every_output() {
                 .lock()
                 .map
                 .place(mapped[index].id(), 0, bytes.len() as u64);
-        let file = fs::read(set.path(index)).unwrap();
+        let file = read_back(&mapped[index], bytes.len());
         for segment in segments {
             if matches!(segment.place, Place::Service { .. }) {
                 let range = segment.start as usize..(segment.start + segment.len) as usize;
-                if range.end <= file.len() && last.0 != index {
+                if last.0 != index {
                     assert_eq!(file[range.clone()], bytes[range.clone()]);
                 }
                 service += segment.len;
@@ -446,11 +537,117 @@ fn a_restart_over_the_same_paths_carries_on_to_the_same_outputs() {
     assert!(set.volume_files_left() > 0);
 
     let (extraction, mapped) = set.open();
+    set.write_unreceived(&mapped, first);
     set.write(&mapped, second);
 
     assert!(extraction.status().complete, "{:?}", extraction.status());
     assert_eq!(tree(&set.out()), set.expected());
     assert_eq!(set.volume_files_left(), 0);
+}
+
+// Contents whose runs of zeros span whole writes, which a restart must not take for data that never arrived.
+fn zero_runs(len: usize, seed: u32) -> Vec<u8> {
+    let mut bytes = contents(len, seed);
+    for start in (0..len).step_by(9000) {
+        bytes[start..len.min(start + 5000)].fill(0);
+    }
+    bytes
+}
+
+#[test]
+fn a_restart_from_any_point_gives_the_same_outputs_with_zero_runs_in_the_data() {
+    for (version, names) in [
+        (
+            ArchiveVersion::Rar50,
+            names as fn(&[Vec<u8>]) -> Vec<String>,
+        ),
+        (ArchiveVersion::Rar29, old_names),
+    ] {
+        let members = [
+            ("zeros.bin", zero_runs(40_000, 21)),
+            ("after.bin", contents(7000, 22)),
+        ];
+        let volumes = build(version, &members, 9000, |builder| builder);
+        let order = shuffled(pieces(&volumes, 700), 23);
+        for stop in [1, order.len() / 4, order.len() / 2, order.len() - 1] {
+            let set = Set::new("mapped-restart-zeros", volumes.clone(), names(&volumes));
+            let (first, second) = order.split_at(stop);
+            {
+                let (extraction, mapped) = set.open();
+                set.write(&mapped, first);
+                extraction.close(false).unwrap();
+            }
+
+            let (extraction, mapped) = set.open();
+            set.write_unreceived(&mapped, first);
+            set.write(&mapped, second);
+
+            let status = extraction.status();
+            assert!(status.complete, "{version:?} at {stop}: {status:?}");
+            assert_eq!(tree(&set.out()), set.expected(), "{version:?} at {stop}");
+            assert_eq!(set.volume_files_left(), 0, "{version:?} at {stop}");
+        }
+    }
+}
+
+#[test]
+fn output_bytes_lost_before_a_restart_read_back_as_never_received() {
+    let volumes = build(
+        ArchiveVersion::Rar50,
+        &[("only.bin", contents(20_000, 24))],
+        1 << 20,
+        |builder| builder,
+    );
+    let set = Set::new("mapped-restart-lost", volumes.clone(), names(&volumes));
+    let (header, data) = {
+        let mut map = VolumeMap::new();
+        let id = map.add_volume(None);
+        map.offer(id, 0, &volumes[0]);
+        let part = map.members()[0].parts[0];
+        (
+            part.volume_offset,
+            part.volume_offset..part.volume_offset + part.len,
+        )
+    };
+    let lost = data.start + 4000..data.start + 6000;
+    let before: Vec<(usize, u64, usize)> = vec![
+        (0, 0, header as usize),
+        (0, data.start, (lost.start - data.start) as usize),
+        (0, lost.start, (lost.end - lost.start) as usize),
+        (0, lost.end, 3000),
+    ];
+    {
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, &before);
+        extraction.close(false).unwrap();
+    }
+    // The output no longer holds what its journal says was written there.
+    let temporary = fs::read_dir(set.out().join(TEMPORARY_DIR))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut output = fs::read(&temporary).unwrap();
+    output[(lost.start - data.start) as usize..(lost.end - data.start) as usize].fill(0x5a);
+    fs::write(&temporary, output).unwrap();
+
+    let (extraction, mapped) = set.open();
+    let mut expected = vec![0; volumes[0].len()];
+    for &(_, start, len) in before.iter().filter(|&&(_, start, _)| start != lost.start) {
+        let range = start as usize..start as usize + len;
+        expected[range.clone()].copy_from_slice(&volumes[0][range]);
+    }
+    assert!(read_back(&mapped[0], volumes[0].len()) == expected);
+
+    set.write(
+        &mapped,
+        &[(0, lost.start, (lost.end - lost.start) as usize)],
+    );
+    let rest = lost.end + 3000;
+    set.write(&mapped, &[(0, rest, volumes[0].len() - rest as usize)]);
+    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(tree(&set.out()), set.expected());
 }
 
 #[test]
@@ -535,7 +732,7 @@ fn a_corrupt_header_parks_what_follows_until_it_is_written_again() {
 }
 
 #[test]
-fn a_compressed_set_stops_at_its_first_file_header_with_everything_in_the_volume_files() {
+fn a_compressed_set_stops_at_its_first_file_header_holding_everything_it_received() {
     let volumes = build(
         ArchiveVersion::Rar50,
         &[("text.txt", b"compressible ".repeat(800))],
@@ -557,16 +754,123 @@ fn a_compressed_set_stops_at_its_first_file_header_with_everything_in_the_volume
         .any(|event| matches!(event, MappedEvent::Stopped(StopReason::NotStored { .. }))));
     assert!(tree(&set.out()).is_empty());
     assert_eq!(temporaries(&set), 0);
+    assert_eq!(set.files_at_volume_paths(), 0);
     for (index, bytes) in volumes.iter().enumerate() {
-        assert_eq!(&fs::read(set.path(index)).unwrap(), bytes);
+        assert!(
+            read_back(&mapped[index], bytes.len()) == *bytes,
+            "volume {index}"
+        );
     }
 }
 
+// Damages each volume's journal with `damage`, restarts, and checks that what a volume
+// reports received reads back, that the rest reads as zeros, that the damage cost some
+// of it, and that writing the rest again replays.
+fn journal_damage_replays(case: &str, damage: impl Fn(&mut Vec<u8>)) {
+    let volumes = build(ArchiveVersion::Rar50, &members(), 2000, |builder| builder);
+    assert!(volumes.len() > 2);
+    let set = Set::new(case, volumes.clone(), names(&volumes));
+    let order = all_but_the_end(&volumes, 400);
+    let before: u64 = {
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, &order);
+        let received = received_sets(&mapped).iter().map(RangeSet::len).sum();
+        extraction.close(false).unwrap();
+        received
+    };
+    for index in 0..volumes.len() {
+        let path = set
+            .admin()
+            .join(format!("{}{JOURNAL_SUFFIX}", set.names[index]));
+        let mut journal = fs::read(&path).unwrap();
+        damage(&mut journal);
+        fs::write(&path, journal).unwrap();
+    }
+
+    {
+        let (extraction, mapped) = set.open();
+        let received = received_sets(&mapped);
+        assert!(
+            received.iter().map(RangeSet::len).sum::<u64>() < before,
+            "{case}"
+        );
+        for (index, bytes) in volumes.iter().enumerate() {
+            let back = read_back(&mapped[index], bytes.len());
+            for (part, kept) in received[index].split(0..bytes.len() as u64) {
+                let range = part.start as usize..part.end as usize;
+                if kept {
+                    assert!(
+                        back[range.clone()] == bytes[range],
+                        "{case}: volume {index} {part:?}"
+                    );
+                } else {
+                    assert!(
+                        back[range].iter().all(|&byte| byte == 0),
+                        "{case}: volume {index} {part:?}"
+                    );
+                }
+            }
+        }
+        set.write_unreceived(&mapped, &order);
+        extraction.close(false).unwrap();
+    }
+
+    let (_extraction, mapped) = set.open();
+    assert_reads_back_all_but_the_end(&volumes, &mapped, case);
+}
+
 #[test]
-fn an_adopted_file_reads_back_only_its_present_ranges() {
+fn a_journal_with_a_torn_tail_replays_with_its_last_range_never_received() {
+    journal_damage_replays("mapped-journal-torn", |journal| {
+        journal.truncate(journal.len() - 50);
+    });
+}
+
+#[test]
+fn a_journal_with_a_range_reserved_and_never_written_replays_around_it() {
+    journal_damage_replays("mapped-journal-gap", |journal| {
+        let middle = journal.len() / 2;
+        journal[middle..middle + 100].fill(0);
+    });
+}
+
+#[test]
+fn a_journal_torn_in_its_own_header_starts_again_empty() {
+    let volumes = rar5_set();
+    let set = Set::new(
+        "mapped-journal-torn-start",
+        volumes.clone(),
+        names(&volumes),
+    );
+    fs::create_dir_all(set.admin()).unwrap();
+    let torn = set
+        .admin()
+        .join(format!("{}{JOURNAL_SUFFIX}", set.names[0]));
+    fs::write(&torn, b"RARS").unwrap();
+    let (extraction, mapped) = set.open();
+
+    set.write(&mapped, &shuffled(pieces(&volumes, 600), 9));
+
+    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn two_volumes_with_the_same_file_name_are_refused() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-same-name", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    let elsewhere = set.root.join("elsewhere").join(&set.names[0]);
+
+    assert!(extraction.volume(&elsewhere, None, None, None).is_err());
+    assert!(mapped[1].rename(set.path(0)).is_err());
+}
+
+#[test]
+fn an_adopted_file_is_taken_in_for_its_present_ranges_and_removed() {
     let volumes = rar5_set();
     let set = Set::new("mapped-adopt", volumes.clone(), names(&volumes));
-    let extraction = MappedExtraction::new(set.out()).unwrap();
+    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
     let mut mapped = Vec::new();
     let mut rest = Vec::new();
     for (index, bytes) in volumes.iter().enumerate() {
@@ -588,6 +892,7 @@ fn an_adopted_file_reads_back_only_its_present_ranges() {
         rest.push((index, half as u64, bytes.len() - half));
     }
 
+    assert_eq!(set.files_at_volume_paths(), 0);
     set.write(&mapped, &rest);
 
     assert!(extraction.status().complete, "{:?}", extraction.status());
@@ -754,7 +1059,7 @@ fn reading_back_gives_each_volume_as_received_before_and_after_members_are_final
     assert_reads_back_all_but_the_end(&volumes, &mapped, "once finalised");
 }
 
-// Every byte but the last volume's end block, so the set never completes and its volume files stay.
+// Every byte but the last volume's end block, so the set never completes and its journals stay.
 fn all_but_the_end(volumes: &[Vec<u8>], piece: usize) -> Vec<(usize, u64, usize)> {
     let last = volumes.len() - 1;
     let withheld = end_block(&volumes[last]);
@@ -826,6 +1131,7 @@ fn reading_back_after_a_restart_gives_the_same_bytes() {
     }
 
     let (_extraction, mapped) = set.open();
+    set.write_unreceived(&mapped, first);
     set.write(&mapped, second);
 
     assert_reads_back_all_but_the_end(&volumes, &mapped, "restart");
@@ -848,11 +1154,15 @@ fn members_finalised_before_a_restart_read_back_from_where_they_are() {
 
     let (extraction, mapped) = set.open();
 
-    assert!(extraction
-        .status()
-        .members
-        .iter()
-        .all(|member| matches!(member.state, MemberState::Verified(_))));
+    let status = extraction.status();
+    assert!(
+        status
+            .members
+            .iter()
+            .all(|member| matches!(member.state, MemberState::Verified(_))),
+        "{status:#?} {:?}",
+        extraction.events()
+    );
     assert_reads_back_all_but_the_end(&volumes, &mapped, "finalised before a restart");
     assert_eq!(temporaries(&set), 0);
 }
@@ -885,7 +1195,7 @@ fn zeros_padding_volumes_past_their_end_blocks_to_their_given_sizes_still_extrac
         })
         .collect();
     let set = Set::new("mapped-padded", volumes.clone(), names(&volumes));
-    let extraction = MappedExtraction::new(set.out()).unwrap();
+    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
     let mapped: Vec<MappedVolume> = volumes
         .iter()
         .enumerate()
@@ -1017,7 +1327,7 @@ fn repaired_holes_member_data_and_headers_end_as_extractall_does() {
 fn a_wholly_missing_volume_is_created_and_written_by_a_repair() {
     let volumes = rar5_set();
     let set = Set::new("mapped-repair-missing", volumes.clone(), names(&volumes));
-    let extraction = MappedExtraction::new(set.out()).unwrap();
+    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
     let missing = 2;
     let mut mapped = BTreeMap::new();
     for index in (0..volumes.len()).filter(|&index| index != missing) {
@@ -1142,13 +1452,17 @@ fn a_set_that_stops_before_any_output_is_extracted_whole_by_extract_rest() {
         3000,
         |builder| builder.store(false),
     );
-    let set = Set::new("mapped-extract-rest-all", volumes.clone(), names(&volumes));
-    let (extraction, mapped) = set.open();
-    set.write(&mapped, &shuffled(pieces(&volumes, 400), 6));
+    for budget in [DEFAULT_HOLD_BUDGET, 0] {
+        let set = Set::new("mapped-extract-rest-all", volumes.clone(), names(&volumes));
+        let (extraction, mapped) = set.open();
+        extraction.set_hold_budget(budget);
+        set.write(&mapped, &shuffled(pieces(&volumes, 400), 6));
 
-    extraction.extract_rest().unwrap();
+        extraction.extract_rest().unwrap();
 
-    assert_eq!(tree(&set.out()), set.expected());
+        assert_eq!(tree(&set.out()), set.expected(), "budget {budget}");
+        assert_eq!(set.volume_files_left(), 0, "budget {budget}");
+    }
 }
 
 #[test]
@@ -1210,8 +1524,7 @@ fn a_late_write_after_extract_rest_leaves_nothing_behind() {
 fn a_member_finalised_before_a_restart_stays_in_place() {
     let volumes = rar5_set();
     let set = Set::new("mapped-restart-done", volumes.clone(), names(&volumes));
-    // Finalises dir/two.bin in the first run, whose volume file then reports
-    // a data region around the hole its contents left.
+    // Finalises dir/two.bin in the first run.
     let order = shuffled(pieces(&volumes, 100), 0);
     let (first, second) = order.split_at(order.len() / 2);
     {
@@ -1222,6 +1535,7 @@ fn a_member_finalised_before_a_restart_stays_in_place() {
     }
 
     let (extraction, mapped) = set.open();
+    set.write_unreceived(&mapped, first);
     set.write(&mapped, second);
 
     let status = extraction.finish().unwrap();
@@ -1306,10 +1620,89 @@ fn encrypted_members_from_a_stop_on_are_extracted_with_the_password_by_extract_r
     }
 }
 
-#[cfg(all(feature = "encryption", unix))]
+#[cfg(feature = "encryption")]
 #[test]
-fn encrypted_volumes_read_back_as_received_and_stay_sparse() {
-    use std::os::unix::fs::MetadataExt;
+fn encrypted_volumes_read_back_as_received_after_a_restart() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        let volumes = build(
+            version,
+            &[
+                ("big.bin", contents(600_000, 33)),
+                ("small.bin", contents(5000, 34)),
+            ],
+            1 << 18,
+            |builder| builder.password(Some(PASSWORD.to_vec())),
+        );
+        let names = match version {
+            ArchiveVersion::Rar50 => names(&volumes),
+            _ => old_names(&volumes),
+        };
+        let set = Set::new("mapped-encrypted-restart-read-back", volumes.clone(), names)
+            .with_password(PASSWORD);
+        let order = shuffled(all_but_the_end(&volumes, 30_011), 15);
+        let (first, second) = order.split_at(order.len() / 2);
+        {
+            let (extraction, mapped) = set.open();
+            set.write(&mapped, first);
+            extraction.close(false).unwrap();
+        }
+
+        let (_extraction, mapped) = set.open();
+        let received = received_sets(&mapped);
+        for (index, bytes) in volumes.iter().enumerate() {
+            let mut expected = vec![0; bytes.len()];
+            for range in received[index].ranges() {
+                let range = range.start as usize..range.end as usize;
+                expected[range.clone()].copy_from_slice(&bytes[range]);
+            }
+            assert!(
+                read_back(&mapped[index], bytes.len()) == expected,
+                "{version:?}: volume {index}"
+            );
+        }
+        set.write_unreceived(&mapped, first);
+        set.write(&mapped, second);
+        assert_reads_back_all_but_the_end(&volumes, &mapped, "encrypted, restarted");
+    }
+}
+
+#[test]
+fn a_renamed_volume_carries_on_from_its_new_path_after_a_restart() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-rename", volumes.clone(), names(&volumes));
+    let order = shuffled(pieces(&volumes, 600), 4);
+    let (first, second) = order.split_at(order.len() / 2);
+    let renamed = set.root.join("download").join("renamed.rar");
+    {
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, first);
+        mapped[0].rename(&renamed).unwrap();
+        assert_eq!(mapped[0].path(), renamed);
+        extraction.close(false).unwrap();
+    }
+
+    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let mapped: Vec<MappedVolume> = (0..volumes.len())
+        .map(|index| {
+            let path = if index == 0 {
+                renamed.clone()
+            } else {
+                set.path(index)
+            };
+            extraction.volume(path, None, None, None).unwrap()
+        })
+        .collect();
+    set.write_unreceived(&mapped, first);
+    set.write(&mapped, second);
+
+    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(tree(&set.out()), set.expected());
+    assert_eq!(set.volume_files_left(), 0);
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_volumes_read_back_as_received_with_little_ciphertext_kept() {
     let volumes = build(
         ArchiveVersion::Rar50,
         &[
@@ -1351,16 +1744,20 @@ fn encrypted_volumes_read_back_as_received_and_stay_sparse() {
         .all(|member| matches!(member.state, MemberState::Verified(_))));
     assert_reads_back_all_but_the_end(&volumes, &mapped, "encrypted, once finalised");
 
-    let sparse = Set::new("mapped-encrypted-sparse", volumes.clone(), names(&volumes))
-        .with_password(PASSWORD);
+    let sparse = Set::new(
+        "mapped-encrypted-journal-size",
+        volumes.clone(),
+        names(&volumes),
+    )
+    .with_password(PASSWORD);
     let (_extraction, mapped) = sparse.open();
     let order = pieces(&volumes, 65_521);
     sparse.write(&mapped, &order[..order.len() - 1]);
     for (index, bytes) in volumes.iter().enumerate() {
-        let allocated = fs::metadata(sparse.path(index)).unwrap().blocks() * 512;
+        let len = sparse.journal_len(index);
         assert!(
-            allocated <= bytes.len() as u64 / 8,
-            "volume {index}: {allocated} of {} bytes allocated",
+            len <= bytes.len() as u64 / 8,
+            "volume {index}: a {len} byte journal for {} bytes",
             bytes.len()
         );
     }
@@ -1435,6 +1832,7 @@ fn an_encrypted_set_restarted_part_way_carries_on_to_the_same_outputs() {
         }
 
         let (extraction, mapped) = set.open();
+        set.write_unreceived(&mapped, first);
         set.write(&mapped, second);
         let status = extraction.finish().unwrap();
 
@@ -1507,6 +1905,7 @@ fn a_restart_reads_back_legacy_headers_that_end_in_zeros() {
     }
 
     let (extraction, mapped) = set.open();
+    set.write_unreceived(&mapped, &first);
     set.write(&mapped, &second);
 
     let status = extraction.finish().unwrap();
@@ -1542,6 +1941,7 @@ fn header_encrypted_sets_extract_read_back_and_restart_as_extractall_does() {
         }
 
         let (extraction, mapped) = set.open();
+        set.write_unreceived(&mapped, first);
         set.write(&mapped, second);
         assert_reads_back_all_but_the_end(&volumes, &mapped, &format!("{version:?}"));
         let last = volumes.len() - 1;
@@ -1559,7 +1959,7 @@ fn header_encrypted_sets_extract_read_back_and_restart_as_extractall_does() {
 
 #[cfg(feature = "encryption")]
 #[test]
-fn a_header_encrypted_set_without_its_password_waits_with_everything_in_the_volume_files() {
+fn a_header_encrypted_set_without_its_password_waits_holding_everything_it_received() {
     let volumes = build(ArchiveVersion::Rar50, &members(), 4000, |builder| {
         builder
             .password(Some(PASSWORD.to_vec()))
@@ -1583,8 +1983,263 @@ fn a_header_encrypted_set_without_its_password_waits_with_everything_in_the_volu
     assert!(status.members.is_empty());
     for (index, bytes) in volumes.iter().enumerate() {
         assert!(
-            fs::read(set.path(index)).unwrap() == *bytes,
+            read_back(&mapped[index], bytes.len()) == *bytes,
             "volume {index}"
         );
     }
+}
+
+// Each volume's header ranges, from a map given every byte.
+fn header_ranges(volumes: &[Vec<u8>]) -> Vec<Vec<Range<u64>>> {
+    let mut map = VolumeMap::new();
+    let ids: Vec<VolumeId> = (0..volumes.len()).map(|_| map.add_volume(None)).collect();
+    for _ in 0..2 {
+        for (id, bytes) in ids.iter().zip(volumes) {
+            map.offer(*id, 0, bytes);
+        }
+    }
+    ids.iter()
+        .zip(volumes)
+        .map(|(id, bytes)| {
+            map.place(*id, 0, bytes.len() as u64)
+                .into_iter()
+                .filter(|segment| segment.place == Place::Header)
+                .map(|segment| segment.start..segment.start + segment.len)
+                .collect()
+        })
+        .collect()
+}
+
+// Every volume's other bytes, then its headers, in pieces of at most `piece`.
+fn headers_last(volumes: &[Vec<u8>], piece: u64) -> Vec<(usize, u64, usize)> {
+    let headers = header_ranges(volumes);
+    let mut data = Vec::new();
+    let mut last = Vec::new();
+    for (index, bytes) in volumes.iter().enumerate() {
+        let mut runs = RangeSet::default();
+        runs.insert(0..bytes.len() as u64);
+        for range in &headers[index] {
+            runs.remove(range.clone());
+        }
+        for (runs, into) in [
+            (runs.ranges(), &mut data),
+            (headers[index].clone(), &mut last),
+        ] {
+            for range in runs {
+                let mut pos = range.start;
+                while pos < range.end {
+                    let end = range.end.min(pos + piece);
+                    into.push((index, pos, (end - pos) as usize));
+                    pos = end;
+                }
+            }
+        }
+    }
+    data.extend(last);
+    data
+}
+
+fn header_len(volumes: &[Vec<u8>], index: usize) -> u64 {
+    header_ranges(volumes)[index]
+        .iter()
+        .map(|range| range.end - range.start)
+        .sum()
+}
+
+#[test]
+fn a_set_written_headers_last_extracts_with_no_member_data_in_its_journals() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        let volumes = build(version, &members(), 4000, |builder| builder);
+        let names = match version {
+            ArchiveVersion::Rar50 => names(&volumes),
+            _ => old_names(&volumes),
+        };
+        let set = Set::new("mapped-headers-last", volumes.clone(), names);
+        let (extraction, mapped) = set.open();
+        let order = headers_last(&volumes, 500);
+        let headers: u64 = (0..volumes.len())
+            .map(|index| header_len(&volumes, index))
+            .sum();
+        let data = order.len()
+            - order
+                .iter()
+                .filter(|piece| {
+                    piece.1 == 0 || {
+                        header_ranges(&volumes)[piece.0]
+                            .iter()
+                            .any(|range| range.contains(&piece.1))
+                    }
+                })
+                .count();
+        let (data, rest) = order.split_at(data);
+        let (last, rest) = rest.split_last().unwrap();
+
+        set.write(&mapped, data);
+        let total: u64 = volumes.iter().map(|bytes| bytes.len() as u64).sum();
+        assert!(
+            extraction.status().held > total - headers - 2000,
+            "{version:?}"
+        );
+        set.write(&mapped, rest);
+
+        for index in 0..volumes.len() {
+            let len = set.journal_len(index);
+            // Its own header, its headers' bytes, and a record per write.
+            let bound = 24 + header_len(&volumes, index) + 25 * 32;
+            assert!(len <= bound, "{version:?} volume {index}: {len} > {bound}");
+        }
+        set.write(&mapped, std::slice::from_ref(last));
+        let status = extraction.finish().unwrap();
+        assert!(status.complete, "{version:?}: {status:?}");
+        assert_eq!(status.held, 0);
+        assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
+        assert_eq!(set.volume_files_left(), 0, "{version:?}");
+    }
+}
+
+fn spill_len(set: &Set, index: usize) -> Option<u64> {
+    let name = format!("{}{SPILL_SUFFIX}", set.names[index]);
+    fs::metadata(set.admin().join(name))
+        .ok()
+        .map(|metadata| metadata.len())
+}
+
+#[test]
+fn past_its_budget_a_set_spills_what_it_holds_and_lets_the_spill_go_once_placed() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-spill", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    extraction.set_hold_budget(1000);
+    let order = headers_last(&volumes, 500);
+    let headers: Vec<_> = header_ranges(&volumes);
+    let is_header = |&(volume, start, _): &(usize, u64, usize)| {
+        headers[volume].iter().any(|range| range.contains(&start))
+    };
+    let (header_pieces, data): (Vec<_>, Vec<_>) = order.into_iter().partition(is_header);
+    let last = volumes.len() - 1;
+    let (late, early): (Vec<_>, Vec<_>) =
+        header_pieces.into_iter().partition(|piece| piece.0 == last);
+
+    set.write(&mapped, &data);
+    let held = extraction.status().held;
+    assert!(held > 2000, "{held}");
+    let spilled: u64 = (0..volumes.len())
+        .filter_map(|index| spill_len(&set, index))
+        .sum();
+    assert!(spilled + 1000 >= held, "{spilled} spilled of {held}");
+
+    set.write(&mapped, &early);
+    for index in 0..last {
+        assert_eq!(spill_len(&set, index), None, "volume {index}");
+    }
+    assert!(spill_len(&set, last).is_some());
+
+    set.write(&mapped, &late);
+    let status = extraction.finish().unwrap();
+    assert!(status.complete, "{status:?}");
+    assert_eq!(status.held, 0);
+    assert_eq!(tree(&set.out()), set.expected());
+    assert_eq!(set.volume_files_left(), 0);
+}
+
+#[test]
+fn a_restart_after_a_drop_reports_held_ranges_as_not_received() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-restart-held", volumes.clone(), names(&volumes));
+    let order = shuffled(headers_last(&volumes, 500), 5);
+    let (first, second) = order.split_at(order.len() * 2 / 3);
+    let held: Vec<RangeSet> = {
+        let (extraction, mapped) = set.open();
+        extraction.set_hold_budget(1500);
+        set.write(&mapped, first);
+        assert!(extraction.status().held > 0);
+        let state = extraction.shared.lock();
+        state
+            .volumes
+            .iter()
+            .map(|volume| volume.hold.ranges())
+            .collect()
+    };
+
+    let (extraction, mapped) = set.open();
+    let received = received_sets(&mapped);
+    for (index, held) in held.iter().enumerate() {
+        for range in held.ranges() {
+            assert!(
+                !received[index].overlaps(&range),
+                "volume {index}: {range:?} was held"
+            );
+        }
+    }
+    for &(volume, start, len) in first {
+        for (part, kept) in received[volume].split(start..start + len as u64) {
+            assert!(
+                kept || held[volume].covers(part.clone()),
+                "volume {volume}: {part:?} neither held nor received"
+            );
+        }
+    }
+    set.write_unreceived(&mapped, first);
+    set.write(&mapped, second);
+    assert!(extraction.finish().unwrap().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn held_and_spilled_bytes_read_back_and_are_extracted_past_a_stop() {
+    for budget in [DEFAULT_HOLD_BUDGET, 0] {
+        let volumes = build(ArchiveVersion::Rar50, &mixed_members(), 3000, |builder| {
+            builder.store(false)
+        });
+        let set = Set::new("mapped-rest-spilled", volumes.clone(), names(&volumes));
+        let (extraction, mapped) = set.open();
+        extraction.set_hold_budget(budget);
+
+        set.write(&mapped, &shuffled(pieces(&volumes, 400), 3));
+
+        assert!(matches!(
+            extraction.status().stop,
+            Some(StopReason::NotStored { .. })
+        ));
+        assert!(extraction.status().held > 0);
+        for (index, bytes) in volumes.iter().enumerate() {
+            assert!(
+                read_back(&mapped[index], bytes.len()) == *bytes,
+                "budget {budget}: volume {index}"
+            );
+        }
+        extraction.extract_rest().unwrap();
+        assert_eq!(tree(&set.out()), set.expected(), "budget {budget}");
+        assert!(extraction.status().complete);
+        assert_eq!(set.volume_files_left(), 0, "budget {budget}");
+    }
+}
+
+#[test]
+fn outputs_are_identical_from_any_thread_count_while_spilling() {
+    let volumes = rar5_set();
+    let written = |threads: usize| {
+        let set = Set::new("mapped-threads-spill", volumes.clone(), names(&volumes));
+        let (extraction, mapped) = set.open();
+        extraction.set_hold_budget(700);
+        let order = shuffled(headers_last(&volumes, 300), 9);
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let order: Vec<_> = order
+                    .iter()
+                    .skip(thread)
+                    .step_by(threads)
+                    .copied()
+                    .collect();
+                let (set, mapped) = (&set, &mapped);
+                scope.spawn(move || set.write(mapped, &order));
+            }
+        });
+        assert!(extraction.status().complete, "{:?}", extraction.status());
+        assert_eq!(set.volume_files_left(), 0);
+        tree(&set.out())
+    };
+    let one = written(1);
+    assert_eq!(written(2), one);
+    assert_eq!(written(8), one);
 }

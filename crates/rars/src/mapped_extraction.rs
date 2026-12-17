@@ -6,7 +6,9 @@ use crate::volume_map::{
 };
 use crate::Error;
 use cipher::{CipherIo, Kept, MemberCipher};
-use std::collections::{BTreeMap, HashMap};
+use hold::{Data, Hold};
+use journal::{Held, Journal, Record};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::Range;
@@ -16,8 +18,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 // Under the output directory, so a verified output is renamed into place without crossing a filesystem.
 const TEMPORARY_DIR: &str = ".rars-mapped";
 const COPY_CHUNK: u64 = 1 << 20;
-// How far past a needed run of zeros a restart looks for the rest of the header they end.
-const ZERO_TAIL: u64 = 64;
+const JOURNAL_SUFFIX: &str = ".rars-journal";
+const SPILL_SUFFIX: &str = ".rars-spill";
+const DEFAULT_HOLD_BUDGET: u64 = 256 << 20;
 
 /// Extracts stored members while their volumes arrive, so no volume is ever written whole.
 pub struct MappedExtraction {
@@ -42,7 +45,7 @@ pub enum MappedEvent {
         member: MemberId,
         reason: MemberFailure,
     },
-    /// The volume map stopped placing; bytes past the stop are kept in the volume files.
+    /// The volume map stopped placing; bytes past the stop are held.
     Stopped(StopReason),
     /// A damaged header was written again and passes, so placing carries on.
     Resumed,
@@ -57,7 +60,7 @@ pub enum MemberFailure {
     PartChecksum { volume: VolumeId },
     /// It is encrypted and the extraction has no password for it, or one its check
     /// value refuses; RAR 2.9-4 has none, so a wrong password there fails as [`Self::Checksum`].
-    /// Its data is kept in the volume files, for a restart with the password.
+    /// Its ciphertext is kept in the journals, for a restart with the password.
     Password,
     /// Its output could not be put in place.
     Output(Error),
@@ -94,8 +97,11 @@ pub struct MappedStatus {
     pub stop: Option<StopReason>,
     /// A member failed, a header is damaged, or after [`MappedExtraction::finish`] something never arrived.
     pub needs_repair: bool,
-    /// Every member is in place and the volume files are gone.
+    /// Every member is in place and the journals are gone.
     pub complete: bool,
+    /// Bytes received before the headers that place them, held in memory or spilled;
+    /// a downloader throttles the set as this nears its budget.
+    pub held: u64,
 }
 
 /// A write that did not land: the volume range it was writing and why.
@@ -124,7 +130,10 @@ impl std::error::Error for MappedWriteError {
 
 struct Shared {
     out_dir: PathBuf,
+    admin: PathBuf,
     temporary: PathBuf,
+    // Held bytes past this many in memory are spilled.
+    budget: crate::atomic64::AtomicU64,
     password: Option<Password>,
     #[cfg(feature = "encryption")]
     keys: crate::key_cache::KeyCache,
@@ -136,7 +145,7 @@ struct Shared {
 #[derive(Default)]
 struct State {
     map: VolumeMap,
-    volumes: Vec<VolumeFile>,
+    volumes: Vec<VolumeState>,
     outputs: BTreeMap<MemberId, Output>,
     known: Vec<MappedMember>,
     by_id: HashMap<MemberId, usize>,
@@ -152,17 +161,30 @@ struct State {
     directories: Vec<ExtractedOutput>,
 }
 
-struct VolumeFile {
+struct VolumeState {
     path: PathBuf,
-    file: Option<Arc<File>>,
+    journal: Journal,
     size: Option<u64>,
     furthest: u64,
-    // Bytes held in the volume file.
-    received: RangeSet,
+    // Bytes kept in the journal, and where.
+    journaled: RangeSet,
+    kept: Held,
+    // Bytes no header placed when they arrived.
+    hold: Hold,
+    // Member data whose output holds it.
+    placed: RangeSet,
     // Received bytes not placeable when registered, and not copied out since.
     parked: RangeSet,
-    // Received bytes a restart took from where the filesystem says data is, which may be holes.
-    guessed: RangeSet,
+    // Member data a run before a restart placed, waiting for the map to place it again.
+    claims: Vec<Claim>,
+}
+
+// A placed record replayed from a journal.
+struct Claim {
+    range: Range<u64>,
+    crc: u32,
+    // Bytes the journal held here before the claim, kept in case the output lost it.
+    fallback: Vec<Range<u64>>,
 }
 
 #[derive(Default)]
@@ -172,10 +194,6 @@ struct Output {
     written: RangeSet,
     // The CRC32 of each write by member offset, while no two overlap.
     crcs: Option<BTreeMap<u64, (u64, u32)>>,
-    // Found under its temporary name, so verified at `finish` whatever its coverage says.
-    restarted: bool,
-    // `written` may claim bytes never written, from where the filesystem says data is.
-    approximate: bool,
     checked_parts: usize,
     state: OutputState,
     // Written to while it was being verified.
@@ -193,9 +211,10 @@ enum OutputState {
     Done(Option<PathBuf>),
 }
 
-// Where a run of volume bytes is read back from: a file at an offset, an encrypted member's ciphertext, or nowhere yet.
+// Where a run of volume bytes is read back from: an output, journal or spill at an offset, held bytes, an encrypted member's ciphertext, or nowhere yet.
 enum Source {
     File(Arc<File>, u64),
+    Memory(Arc<[u8]>, usize),
     Cipher(MemberId, u64),
     Zeros,
 }
@@ -209,25 +228,32 @@ struct Unmapped {
     partial: Vec<MemberId>,
 }
 
-// A volume range to copy into outputs; `merge` keeps output bytes already written.
-struct Copy {
-    volume: VolumeId,
-    range: Range<u64>,
-    merge: bool,
+// Work queued under the lock and done outside it.
+enum Work {
+    // Copies a parked volume range from the hold or journal into outputs and the journal.
+    Copy { volume: VolumeId, range: Range<u64> },
+    // Checks a replayed claim against its output.
+    Claim { volume: VolumeId, claim: Claim },
 }
 
 impl MappedExtraction {
-    /// A mapped extraction whose outputs go into `out_dir`, created if missing.
-    pub fn new(out_dir: impl AsRef<Path>) -> crate::Result<Self> {
-        Self::open(out_dir.as_ref(), None)
+    /// A mapped extraction whose outputs go into `out_dir` and whose journals go into
+    /// `admin`, the caller's directory for a download's state, or else beside the
+    /// temporary outputs; both are created if missing.
+    pub fn new(out_dir: impl AsRef<Path>, admin: Option<&Path>) -> crate::Result<Self> {
+        Self::open(out_dir.as_ref(), admin, None)
     }
 
     /// As [`new`](Self::new), decrypting encrypted members with `password`.
-    pub fn with_password(out_dir: impl AsRef<Path>, password: &[u8]) -> crate::Result<Self> {
-        Self::open(out_dir.as_ref(), Some(password))
+    pub fn with_password(
+        out_dir: impl AsRef<Path>,
+        admin: Option<&Path>,
+        password: &[u8],
+    ) -> crate::Result<Self> {
+        Self::open(out_dir.as_ref(), admin, Some(password))
     }
 
-    fn open(out_dir: &Path, password: Option<&[u8]>) -> crate::Result<Self> {
+    fn open(out_dir: &Path, admin: Option<&Path>, password: Option<&[u8]>) -> crate::Result<Self> {
         let out_dir = out_dir.to_path_buf();
         fs::create_dir_all(&out_dir)?;
         let temporary = crate::filename::checked_output_path(&out_dir, Path::new(TEMPORARY_DIR))?;
@@ -236,10 +262,14 @@ impl MappedExtraction {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && temporary.is_dir() => {}
             Err(error) => return Err(error.into()),
         }
+        let admin = admin.unwrap_or(&temporary);
+        fs::create_dir_all(admin)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 out_dir,
+                admin: admin.to_path_buf(),
                 temporary,
+                budget: crate::atomic64::AtomicU64::new(DEFAULT_HOLD_BUDGET),
                 password: password.map(Password::new),
                 #[cfg(feature = "encryption")]
                 keys: crate::key_cache::KeyCache::default(),
@@ -249,7 +279,11 @@ impl MappedExtraction {
         })
     }
 
-    /// A volume at `path`; a file already there is taken as received, which is how a restart or adoption carries on.
+    /// A volume named by `path`, whose file name names its journal; nothing is written at
+    /// `path`. A journal left by an earlier run is replayed, which is how a restart carries on.
+    ///
+    /// With `present`, the ranges of a plain file already written at `path` are taken in
+    /// as received, and the file is then removed: this adopts a file written before its set was known.
     pub fn volume(
         &self,
         path: impl AsRef<Path>,
@@ -262,38 +296,27 @@ impl MappedExtraction {
             path.file_name()
                 .map(|name| name.to_string_lossy().into_owned())
         });
-        let existed = path.exists();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        let len = file.metadata()?.len();
-        let (received, guessed) = match (existed, present) {
-            (_, Some(present)) => (present.to_vec(), false),
-            (true, None) => (data_regions(&file)?, true),
-            (false, None) => (Vec::new(), false),
-        };
-        if let Some(size) = size {
-            if len < size {
-                file.set_len(size)?;
-            }
-        }
+        let journal_path = self.shared.journal_path(&path)?;
+        self.shared.lock().journal_free(&journal_path)?;
+        let (journal, records) = Journal::open(&journal_path)?;
+        let hold = Hold::new(self.shared.admin_path(&path, SPILL_SUFFIX)?)?;
         let id = {
             let mut state = self.shared.lock();
             let id = state.map.add_volume(hint.as_deref());
             if let Some(size) = size {
                 state.map.set_size(id, size);
             }
-            state.volumes.push(VolumeFile {
-                path,
-                file: Some(Arc::new(file)),
+            state.volumes.push(VolumeState {
+                path: path.clone(),
+                journal,
                 size,
-                furthest: received.iter().map(|range| range.end).max().unwrap_or(0),
-                received: RangeSet::default(),
+                furthest: 0,
+                journaled: RangeSet::default(),
+                kept: Held::default(),
+                hold,
+                placed: RangeSet::default(),
                 parked: RangeSet::default(),
-                guessed: RangeSet::default(),
+                claims: Vec::new(),
             });
             id
         };
@@ -301,51 +324,47 @@ impl MappedExtraction {
             shared: Arc::clone(&self.shared),
             id,
         };
-        if !received.is_empty() {
-            self.shared.adopt(id, &received, guessed)?;
+        self.shared.replay(id, records)?;
+        if let Some(present) = present {
+            adopt(&volume, &path, present)?;
         }
         Ok(volume)
     }
 
+    /// Holds at most `bytes` of parked bytes in memory, spilling the rest to a scratch
+    /// file beside the journals; 256 MiB unless set.
+    pub fn set_hold_budget(&self, bytes: u64) {
+        self.shared
+            .budget
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Takes the events writes have queued since the last call.
     pub fn events(&self) -> Vec<MappedEvent> {
-        std::mem::take(&mut self.shared.lock().events)
+        let mut state = self.shared.lock();
+        let _ = state.flush();
+        std::mem::take(&mut state.events)
     }
 
     pub fn status(&self) -> MappedStatus {
-        self.shared.lock().status()
+        let mut state = self.shared.lock();
+        let _ = state.flush();
+        state.status()
     }
 
     /// Says nothing more is coming, since a missing piece never arrives and older sets never mark their last volume.
     pub fn finish(&self) -> crate::Result<MappedStatus> {
-        let restarted: Vec<MemberId> = {
-            let mut state = self.shared.lock();
-            state.finished = true;
-            let restarted: Vec<MemberId> = state
-                .outputs
-                .iter()
-                .filter(|(_, output)| {
-                    output.restarted
-                        && matches!(output.state, OutputState::Writing | OutputState::Failed)
-                })
-                .map(|(&member, _)| member)
-                .collect();
-            for member in &restarted {
-                if let Some(output) = state.outputs.get_mut(member) {
-                    output.state = OutputState::Verifying;
-                }
-            }
-            restarted
-        };
-        self.shared.verify_all(restarted);
         let mut state = self.shared.lock();
+        state.flush()?;
+        state.finished = true;
         state.complete_if_done(&self.shared, true)?;
         Ok(state.status())
     }
 
-    /// Extracts from the volume files what a permanent stop left unmapped, never reading what was mapped.
+    /// Extracts from the held bytes and journals what a permanent stop left unmapped, never reading what was mapped.
     pub fn extract_rest(&self) -> crate::Result<crate::ExtractedDir> {
-        let rest = self.shared.unmapped()?;
+        self.shared.lock().flush()?;
+        let rest = Shared::unmapped(&self.shared)?;
         let mut options = crate::ExtractDirOptions::default();
         options.read.password = self
             .shared
@@ -373,12 +392,16 @@ impl MappedExtraction {
         Ok(extracted)
     }
 
-    /// With `remove`, deletes temporary outputs and volume files, for a download that is deleted.
+    /// Lets go of held bytes, which a restart reports as not received. With `remove`,
+    /// deletes temporary outputs and journals, for a download that is deleted.
     pub fn close(self, remove: bool) -> crate::Result<()> {
-        if !remove {
-            return Ok(());
-        }
         let mut state = self.shared.lock();
+        for volume in &mut state.volumes {
+            volume.hold.clear();
+        }
+        if !remove {
+            return Ok(state.flush()?);
+        }
         for output in state.outputs.values_mut() {
             output.file = None;
             if let (false, Some(path)) =
@@ -388,12 +411,31 @@ impl MappedExtraction {
             }
         }
         for volume in &mut state.volumes {
-            volume.file = None;
-            remove_if_present(&volume.path)?;
+            volume.journal.remove()?;
         }
         let _ = fs::remove_dir(&self.shared.temporary);
         Ok(())
     }
+}
+
+// Reads `present` from the plain file at `path` through `volume`, then removes the file.
+fn adopt(volume: &MappedVolume, path: &Path, present: &[Range<u64>]) -> crate::Result<()> {
+    let file = File::open(path)?;
+    for range in present {
+        let mut pos = range.start;
+        while pos < range.end {
+            let end = range.end.min(pos + COPY_CHUNK);
+            let mut bytes = vec![0; (end - pos) as usize];
+            read_at(&file, &mut bytes, pos)?;
+            volume
+                .write_at(pos, &bytes)
+                .map_err(|error| Error::from(error.error))?;
+            pos = end;
+        }
+    }
+    drop(file);
+    remove_if_present(path)?;
+    Ok(())
 }
 
 impl MappedVolume {
@@ -407,52 +449,63 @@ impl MappedVolume {
 
     /// The size it was given, or else the size its headers fix, or else the furthest byte written.
     pub fn size(&self) -> u64 {
-        let state = self.shared.lock();
-        let volume = &state.volumes[self.id.index()];
-        volume
-            .size
-            .or_else(|| state.map.len(self.id))
-            .unwrap_or(volume.furthest)
+        self.shared.lock().volume_len(self.id)
     }
 
-    /// Sets the volume's size, once; the file stays sparse.
+    /// Sets the volume's size, once.
     pub fn set_size(&self, size: u64) -> crate::Result<()> {
-        let (mut copies, mut verify) = (Vec::new(), Vec::new());
-        let file = {
+        let mut work = VecDeque::new();
+        let mut verify = Vec::new();
+        {
             let mut state = self.shared.lock();
             let volume = &mut state.volumes[self.id.index()];
             if volume.size.is_some() {
                 return Err(Error::InvalidArgument("the volume's size is already set"));
             }
             volume.size = Some(size);
-            let file = volume.open()?;
             // Headers already known may disagree, which stops the map now.
             state.map.set_size(self.id, size);
-            state.learn(&self.shared, Vec::new(), &mut copies, &mut verify);
-            file
-        };
-        if file.metadata()?.len() < size {
-            file.set_len(size)?;
+            state.learn(&self.shared, Vec::new(), &mut work, &mut verify);
         }
         self.shared
-            .copy_all(copies, &mut verify)
+            .run(work, &mut verify)
             .map_err(|error| Error::from(error.error))?;
         self.shared.verify_all(verify);
         Ok(())
     }
 
-    /// Moves the volume file; the volume map knows it by handle, not path.
+    /// Renames the volume and its journal; the volume map knows it by handle, not path.
     pub fn rename(&self, path: impl AsRef<Path>) -> crate::Result<()> {
+        let path = path.as_ref().to_path_buf();
+        let journal = self.shared.journal_path(&path)?;
         let mut state = self.shared.lock();
+        if state.volumes[self.id.index()].journal.path() != journal {
+            state.journal_free(&journal)?;
+        }
+        let complete = state.complete;
         let volume = &mut state.volumes[self.id.index()];
-        fs::rename(&volume.path, path.as_ref())?;
-        volume.path = path.as_ref().to_path_buf();
+        if !complete {
+            volume.journal.flush()?;
+            fs::rename(volume.journal.path(), &journal)?;
+        }
+        volume.journal.set_path(journal);
+        volume
+            .hold
+            .rename(self.shared.admin_path(&path, SPILL_SUFFIX)?)?;
+        volume.path = path;
         Ok(())
     }
 
-    /// Closes the volume file; a later write opens it again.
+    /// Closes the volume's journal; a later write opens it again.
     pub fn close(&self) {
-        self.shared.lock().volumes[self.id.index()].file = None;
+        // A record lost here only means its range is fetched again.
+        let _ = self.shared.lock().volumes[self.id.index()].journal.close();
+    }
+
+    /// The volume ranges whose bytes are kept, in the journal or an output: what a
+    /// downloader need not fetch again after a restart. Held bytes are not among them.
+    pub fn received(&self) -> Vec<Range<u64>> {
+        self.shared.lock().received(self.id).ranges()
     }
 
     /// The volume as received, for PAR2 to verify; zeros where nothing landed, and an error off member data once the set is complete.
@@ -460,78 +513,108 @@ impl MappedVolume {
         self.shared.read_volume(self.id, offset, buffer)
     }
 
-    /// Returns once every byte is in an output or the volume file, so a caller marks it done as for a plain file.
+    /// Returns once every byte is in an output, the journal or held. Held bytes are lost
+    /// on a crash, and a restart leaves them out of [`received`](Self::received).
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), MappedWriteError> {
         let shared = &self.shared;
         let id = self.id;
         let len = data.len() as u64;
         let whole = offset..offset + len;
         let failed = |range: Range<u64>| move |error: io::Error| MappedWriteError { range, error };
-        let mut copies = Vec::new();
+        let mut work = VecDeque::new();
         let mut verify = Vec::new();
-        let (segments, file) = {
+        let (segments, large) = {
             let mut state = shared.lock();
+            if state.complete {
+                // Every member is in place, so nothing more is needed.
+                return Ok(());
+            }
             let volume = &mut state.volumes[id.index()];
             volume.furthest = volume.furthest.max(whole.end);
             let mut segments = state.map.place(id, offset, len);
             if segments.iter().any(needs_offer) {
                 for segment in segments.iter().filter(|segment| needs_offer(segment)) {
                     let bytes = slice_of(data, offset, segment);
-                    state.offer(shared, id, segment.start, bytes, &mut copies, &mut verify);
+                    state.offer(shared, id, segment.start, bytes, &mut work, &mut verify);
                 }
-                state.settle(shared, &mut copies, &mut verify);
+                state.settle(shared, &mut work, &mut verify);
                 segments = state.map.place(id, offset, len);
             }
-            let file = state.volumes[id.index()]
-                .open()
-                .map_err(failed(whole.clone()))?;
-            (segments, file)
-        };
-        for segment in &segments {
-            let bytes = slice_of(data, offset, segment);
-            let range = segment.start..segment.start + segment.len;
-            match segment.place {
-                Place::Member { member, offset: at } => shared
-                    .write_member(member, at, bytes, Kept::No, &mut verify)
-                    .map_err(failed(range))?,
-                _ => write_all_at(&file, bytes, segment.start).map_err(failed(range))?,
-            }
-        }
-        {
-            let mut state = shared.lock();
-            for segment in &segments {
-                let range = segment.start..segment.start + segment.len;
-                match segment.place {
-                    Place::Member { .. } => {}
-                    Place::Unknown => {
-                        state.volumes[id.index()].received.insert(range.clone());
-                        // Placed again under the lock: a range an offer made placeable
-                        // after this write placed it is copied by this write.
-                        for now in state.map.place(id, range.start, segment.len) {
-                            let part = now.start..now.start + now.len;
-                            match now.place {
-                                Place::Unknown => state.volumes[id.index()].parked.insert(part),
-                                Place::Member { .. } => copies.push(Copy {
-                                    volume: id,
-                                    range: part,
-                                    merge: false,
-                                }),
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => state.volumes[id.index()].received.insert(range),
+            let volume = &mut state.volumes[id.index()];
+            let mut large = Vec::new();
+            for run in journal_runs(&segments) {
+                let bytes = &data[(run.start - offset) as usize..(run.end - offset) as usize];
+                if let Some(slot) = volume
+                    .journal_or_reserve(run.start, bytes, None)
+                    .map_err(failed(whole.clone()))?
+                {
+                    large.push((run, slot));
                 }
             }
-            state.settle(shared, &mut copies, &mut verify);
+            (segments, large)
+        };
+        let mut landed = Vec::new();
+        for (run, slot) in &large {
+            let at = slot
+                .write_bytes(
+                    run.start,
+                    &data[(run.start - offset) as usize..(run.end - offset) as usize],
+                )
+                .map_err(failed(run.clone()))?;
+            landed.push((run.clone(), slot.order(), at));
         }
-        let copied = shared.copy_all(copies, &mut verify);
+        for segment in &segments {
+            if let Place::Member { member, offset: at } = segment.place {
+                let bytes = slice_of(data, offset, segment);
+                let range = segment.start..segment.start + segment.len;
+                shared
+                    .write_member(member, at, bytes, Kept::No, &mut verify)
+                    .map_err(failed(range))?;
+            }
+        }
+        let mut serials = Vec::new();
+        {
+            let mut state = shared.lock();
+            for (range, order, at) in landed {
+                state.volumes[id.index()].landed(range, order, at, None);
+            }
+            for segment in &segments {
+                if segment.place != Place::Unknown {
+                    continue;
+                }
+                let range = segment.start..segment.start + segment.len;
+                let volume = &mut state.volumes[id.index()];
+                serials.push(
+                    volume
+                        .hold
+                        .insert(range.start, slice_of(data, offset, segment).into()),
+                );
+                volume.parked.insert(range.clone());
+                // Placed again under the lock: a range an offer made placeable after
+                // this write placed it is copied out of the hold by this write.
+                state.claim_placeable(id, range, &mut work);
+            }
+            state.settle(shared, &mut work, &mut verify);
+        }
+        let copied = shared.run(work, &mut verify);
+        shared.spill(id, &serials);
         shared.verify_all(verify);
         // The last bytes of a set may be an end block after every member is in place.
-        // A volume file it fails to remove is tried again on the next write.
+        // A journal it fails to remove is tried again on the next write.
         let _ = shared.lock().complete_if_done(shared, false);
         copied
     }
+}
+
+// The runs of a write's headers and service data, which go into the journal.
+fn journal_runs(segments: &[Segment]) -> Vec<Range<u64>> {
+    let mut runs = RangeSet::default();
+    for segment in segments {
+        if matches!(segment.place, Place::Header | Place::Service { .. }) {
+            runs.insert(segment.start..segment.start + segment.len);
+        }
+    }
+    runs.ranges()
 }
 
 impl Shared {
@@ -553,6 +636,9 @@ impl Shared {
             let bytes = &mut buffer[(range.start - offset) as usize..(range.end - offset) as usize];
             match source {
                 Source::File(file, at) => read_at(&file, bytes, at)?,
+                Source::Memory(held, from) => {
+                    bytes.copy_from_slice(&held[from..from + bytes.len()])
+                }
                 Source::Cipher(member, at) => self.read_encrypted(member, at, bytes)?,
                 Source::Zeros => bytes.fill(0),
             }
@@ -560,11 +646,24 @@ impl Shared {
         Ok(())
     }
 
-    // A member mapped only in part has its output bytes put back into the volume files, since the reader reads it whole.
-    fn unmapped(&self) -> crate::Result<Unmapped> {
-        let paths: Vec<(VolumeId, PathBuf)> = {
-            let state = self.lock();
-            // A size the caller got wrong says nothing about what the volume files hold.
+    fn journal_path(&self, path: &Path) -> crate::Result<PathBuf> {
+        self.admin_path(path, JOURNAL_SUFFIX)
+    }
+
+    fn admin_path(&self, path: &Path, suffix: &str) -> crate::Result<PathBuf> {
+        let mut name = path
+            .file_name()
+            .ok_or(Error::InvalidArgument("a volume path needs a file name"))?
+            .to_owned();
+        name.push(suffix);
+        Ok(self.admin.join(name))
+    }
+
+    // Each volume is read through the mapping, so a member mapped only in part reads whole from its output.
+    fn unmapped(shared: &Arc<Self>) -> crate::Result<Unmapped> {
+        let volumes: Vec<(VolumeId, u64)> = {
+            let state = shared.lock();
+            // A size the caller got wrong says nothing about what the journals hold.
             if matches!(
                 state.map.stop(),
                 None | Some(StopReason::HeaderChecksum { .. } | StopReason::VolumeSize { .. })
@@ -573,93 +672,77 @@ impl Shared {
                     "the volume map has not stopped for good",
                 ));
             }
-            state
-                .volumes
-                .iter()
-                .enumerate()
-                .map(|(index, volume)| (VolumeId::from_index(index), volume.path.clone()))
+            (0..state.volumes.len())
+                .map(|index| {
+                    let id = VolumeId::from_index(index);
+                    (id, state.volume_len(id))
+                })
                 .collect()
         };
         let mut order = Vec::new();
-        for (id, path) in paths {
+        for (id, len) in volumes {
             let options = crate::ArchiveReadOptions {
-                password: self.password.as_ref().map(Password::bytes),
+                password: shared.password.as_ref().map(Password::bytes),
                 ..Default::default()
             };
-            let archive = crate::ArchiveReader::read_path_with_options(&path, options)?;
-            let position = self.lock().map.position(id).or(archive.volume_index());
+            let reader = VolumeReader {
+                shared: Arc::clone(shared),
+                id,
+                pos: 0,
+                len,
+            };
+            let archive = crate::ArchiveReader::read_reader_with_options(reader, options)?;
+            let position = shared.lock().map.position(id).or(archive.volume_index());
             let position = position.ok_or(Error::InvalidArgument(
                 "a volume's place in the set is unknown",
             ))?;
             order.push((position, id, archive));
         }
         order.sort_by_key(|(position, ..)| *position);
-        let (runs, partial, restore) = {
-            let state = self.lock();
-            let mut by_volume: HashMap<VolumeId, Vec<&MappedMember>> = HashMap::new();
-            for member in &state.known {
-                by_volume
-                    .entry(member.id.volume())
-                    .or_default()
-                    .push(member);
-            }
-            for members in by_volume.values_mut() {
-                members.sort_by_key(|member| member.id.header_offset());
-            }
-            let mut runs: Vec<crate::volume_extract::VolumeSelection> = Vec::new();
-            let mut partial = Vec::new();
-            let mut open = false;
-            for (volume, (_, id, archive)) in order.iter().enumerate() {
-                let mapped = by_volume.get(id).map_or(&[][..], Vec::as_slice);
-                let mut ordinal = 0;
-                for (file, member) in archive.members().enumerate() {
-                    if member.meta.is_split_before {
-                        continue;
-                    }
-                    // The map parses a volume's headers in order, so it knows the first of its members.
-                    let chosen = match mapped.get(ordinal) {
-                        Some(known) if known.ends => false,
-                        Some(known) => {
-                            partial.push(known.id);
-                            true
-                        }
-                        None => true,
-                    };
-                    ordinal += 1;
-                    match (chosen, open) {
-                        (true, true) => runs.last_mut().expect("a run is open").members += 1,
-                        (true, false) => runs.push(crate::volume_extract::VolumeSelection {
-                            volume,
-                            first_file: file,
-                            members: 1,
-                        }),
-                        (false, _) => {}
-                    }
-                    open = chosen;
-                }
-            }
-            let mut restore = Vec::new();
-            for member in &partial {
-                let Some(known) = state.member(*member) else {
-                    continue;
-                };
-                let mut volumes: Vec<VolumeId> =
-                    known.parts.iter().map(|part| part.volume).collect();
-                volumes.dedup();
-                for id in volumes {
-                    for segment in state.map.place(id, 0, u64::MAX) {
-                        if matches!(segment.place, Place::Member { member: at, .. } if at == *member)
-                        {
-                            restore.push((id, segment.start..segment.start + segment.len));
-                        }
-                    }
-                }
-            }
-            (runs, partial, restore)
-        };
-        for (id, range) in restore {
-            self.restore(id, range)?;
+        let state = shared.lock();
+        let mut by_volume: HashMap<VolumeId, Vec<&MappedMember>> = HashMap::new();
+        for member in &state.known {
+            by_volume
+                .entry(member.id.volume())
+                .or_default()
+                .push(member);
         }
+        for members in by_volume.values_mut() {
+            members.sort_by_key(|member| member.id.header_offset());
+        }
+        let mut runs: Vec<crate::volume_extract::VolumeSelection> = Vec::new();
+        let mut partial = Vec::new();
+        let mut open = false;
+        for (volume, (_, id, archive)) in order.iter().enumerate() {
+            let mapped = by_volume.get(id).map_or(&[][..], Vec::as_slice);
+            let mut ordinal = 0;
+            for (file, member) in archive.members().enumerate() {
+                if member.meta.is_split_before {
+                    continue;
+                }
+                // The map parses a volume's headers in order, so it knows the first of its members.
+                let chosen = match mapped.get(ordinal) {
+                    Some(known) if known.ends => false,
+                    Some(known) => {
+                        partial.push(known.id);
+                        true
+                    }
+                    None => true,
+                };
+                ordinal += 1;
+                match (chosen, open) {
+                    (true, true) => runs.last_mut().expect("a run is open").members += 1,
+                    (true, false) => runs.push(crate::volume_extract::VolumeSelection {
+                        volume,
+                        first_file: file,
+                        members: 1,
+                    }),
+                    (false, _) => {}
+                }
+                open = chosen;
+            }
+        }
+        drop(state);
         Ok(Unmapped {
             archives: order.into_iter().map(|(_, _, archive)| archive).collect(),
             runs,
@@ -667,51 +750,57 @@ impl Shared {
         })
     }
 
-    // Puts what the volume holds at `range`, member data included, into its volume file.
-    fn restore(&self, id: VolumeId, range: Range<u64>) -> io::Result<()> {
-        let mut pos = range.start;
-        while pos < range.end {
-            let end = range.end.min(pos + COPY_CHUNK);
-            let mut bytes = vec![0; (end - pos) as usize];
-            self.read_volume(id, pos, &mut bytes)?;
-            let file = self.lock().volumes[id.index()].open()?;
-            write_all_at(&file, &bytes, pos)?;
-            self.lock().volumes[id.index()].received.insert(pos..end);
-            pos = end;
-        }
-        Ok(())
-    }
-
-    // Takes `ranges` of a volume file as received: offers the headers in
-    // them, then copies whatever member data they hold into outputs, keeping
-    // output bytes already written.
-    fn adopt(&self, id: VolumeId, ranges: &[Range<u64>], guessed: bool) -> crate::Result<()> {
-        let mut copies = Vec::new();
+    // Takes a journal's records in: bytes as received, and the member data a run before
+    // a restart placed, trusted once its output still holds it.
+    fn replay(&self, id: VolumeId, records: Vec<(u64, Record)>) -> crate::Result<()> {
+        let mut work = VecDeque::new();
         let mut verify = Vec::new();
         {
             let mut state = self.lock();
-            for range in ranges.iter().filter(|range| range.start < range.end) {
-                let volume = &mut state.volumes[id.index()];
-                volume.received.insert(range.clone());
-                volume.parked.insert(range.clone());
-                if guessed {
-                    volume.guessed.insert(range.clone());
+            let volume = &mut state.volumes[id.index()];
+            let mut placed = Vec::new();
+            for (order, record) in records {
+                volume.furthest = volume.furthest.max(match &record {
+                    Record::Bytes { range, .. } | Record::Placed { range, .. } => range.end,
+                });
+                match record {
+                    Record::Bytes { range, at } => volume.landed(range, order, at, None),
+                    Record::Placed { range, crc } => placed.push((order, range, crc)),
                 }
             }
-            state.settle(self, &mut copies, &mut verify);
+            for range in volume.journaled.ranges() {
+                volume.parked.insert(range);
+            }
+            for (index, (order, range, crc)) in placed.iter().enumerate() {
+                let mut fallback = RangeSet::default();
+                for older in volume.kept.older_than(range, *order) {
+                    volume.parked.remove(older.clone());
+                    fallback.insert(older);
+                }
+                // What a later claim covers is that claim's to fall back on.
+                for (_, later, _) in &placed[index + 1..] {
+                    fallback.remove(later.clone());
+                }
+                volume.claims.push(Claim {
+                    range: range.clone(),
+                    crc: *crc,
+                    fallback: fallback.ranges(),
+                });
+            }
+            state.settle(self, &mut work, &mut verify);
             let parked = state.volumes[id.index()].parked.ranges();
             for range in parked {
-                state.claim_placeable(id, range, &mut copies);
+                state.claim_placeable(id, range, &mut work);
             }
+            state.place_claims(id, None, &mut work);
         }
-        self.copy_all(copies, &mut verify)
+        self.run(work, &mut verify)
             .map_err(|error| Error::from(error.error))?;
         self.verify_all(verify);
         Ok(())
     }
 
-    // Writes packed data of `member` at `at`. Bytes a restart guessed were
-    // written leave bytes the output already holds, since it cannot tell which were.
+    // Writes packed data of `member` at `at`.
     fn write_member(
         &self,
         member: MemberId,
@@ -723,11 +812,16 @@ impl Shared {
         if let Some(cipher) = self.cipher(member) {
             return self.write_encrypted(member, &cipher, at, bytes, kept, verify);
         }
-        let merge = kept == Kept::Guessed;
-        let Some(file) = self.lock().output_file(self, member)? else {
+        let (file, parts) = {
+            let mut state = self.lock();
+            let parts = state.member(member).map(|mapped| mapped.parts.clone());
+            (state.output_file(self, member, true)?, parts)
+        };
+        let Some(file) = file else {
             return Ok(());
         };
-        let wrote = self.write_member_file(member, &file, at, bytes, merge, verify);
+        let wrote =
+            self.write_member_file(member, &file, &parts.unwrap_or_default(), at, bytes, verify);
         if wrote.is_err() {
             if let Some(output) = self.lock().outputs.get_mut(&member) {
                 output.writers -= 1;
@@ -740,35 +834,100 @@ impl Shared {
         &self,
         member: MemberId,
         file: &File,
+        parts: &[crate::volume_map::MemberPart],
         at: u64,
         bytes: &[u8],
-        merge: bool,
         verify: &mut Vec<MemberId>,
     ) -> io::Result<()> {
-        if !merge {
-            write_all_at(file, bytes, at)?;
-            self.lock().record(
-                member,
-                at..at + bytes.len() as u64,
-                Some(crc32(bytes)),
-                verify,
-            );
-            return Ok(());
-        }
-        let mut held = vec![0; bytes.len()];
-        read_at(file, &mut held, at)?;
-        for run in nonzero_runs(bytes) {
-            for gap in zero_runs_within(&held, run) {
-                write_all_at(file, &bytes[gap.clone()], at + gap.start as u64)?;
-            }
-        }
-        let mut state = self.lock();
-        if let Some(output) = state.outputs.get_mut(&member) {
-            output.approximate = true;
-            output.restarted = true;
-        }
-        state.record(member, at..at + bytes.len() as u64, None, verify);
+        write_all_at(file, bytes, at)?;
+        let crc = crc32(bytes);
+        self.claim(parts, at, bytes, Some(crc))?;
+        self.lock()
+            .record(member, at..at + bytes.len() as u64, Some(crc), verify);
         Ok(())
+    }
+
+    // Queues a placed record for each volume run `bytes`, now in the output at `at`, came from.
+    fn claim(
+        &self,
+        parts: &[crate::volume_map::MemberPart],
+        at: u64,
+        bytes: &[u8],
+        crc: Option<u32>,
+    ) -> io::Result<()> {
+        let pieces = member_pieces(parts, at, bytes.len() as u64)?;
+        let whole = pieces.len() == 1;
+        let crcs: Vec<u32> = pieces
+            .iter()
+            .map(|(_, _, within)| match crc {
+                Some(crc) if whole => crc,
+                _ => crc32(&bytes[within.clone()]),
+            })
+            .collect();
+        let mut state = self.lock();
+        for ((volume, offset, within), crc) in pieces.into_iter().zip(crcs) {
+            let volume = &mut state.volumes[volume.index()];
+            let range = offset..offset + within.len() as u64;
+            volume.journal.queue_placed(range.clone(), crc);
+            volume.placed.insert(range);
+            volume.journal.flush_full()?;
+        }
+        Ok(())
+    }
+
+    // Appends volume bytes `start..` to the journal. Bytes from the hold insert
+    // `from` go in only while it still holds them, so a newer write is never overwritten.
+    fn journal_bytes(
+        &self,
+        id: VolumeId,
+        start: u64,
+        bytes: &[u8],
+        from: Option<u64>,
+    ) -> io::Result<()> {
+        let range = start..start + bytes.len() as u64;
+        let slot = {
+            let mut state = self.lock();
+            if state.complete {
+                return Err(journals_removed());
+            }
+            match state.volumes[id.index()].journal_or_reserve(start, bytes, from)? {
+                Some(slot) => slot,
+                None => return Ok(()),
+            }
+        };
+        let at = slot.write_bytes(start, bytes)?;
+        self.lock().volumes[id.index()].landed(range, slot.order(), at, from);
+        Ok(())
+    }
+
+    // Reads volume bytes `range` from the hold and journal, which have every byte of it.
+    fn read_journal(&self, id: VolumeId, range: Range<u64>, buffer: &mut [u8]) -> io::Result<()> {
+        let sources = self.lock().volumes[id.index()].sources(range.clone())?;
+        read_sources(&sources, range.start, buffer)
+    }
+
+    // Moves what the inserts `serials` still hold in memory to the spill file, while
+    // the set holds more in memory than its budget. A spill that fails stays in memory.
+    fn spill(&self, id: VolumeId, serials: &[u64]) {
+        let budget = self.budget.load(std::sync::atomic::Ordering::Relaxed);
+        for &serial in serials {
+            let spilling = {
+                let mut state = self.lock();
+                if state.memory() <= budget {
+                    return;
+                }
+                match state.volumes[id.index()].hold.reserve_spill(serial) {
+                    Ok(Some(spilling)) => spilling,
+                    _ => continue,
+                }
+            };
+            let len = (spilling.range.end - spilling.range.start) as usize;
+            let bytes = &spilling.bytes[spilling.from..spilling.from + len];
+            let wrote = write_all_at(&spilling.file, bytes, spilling.at).is_ok();
+            self.lock().volumes[id.index()]
+                .hold
+                .commit_spill(&spilling, wrote);
+        }
     }
 
     // The cipher state of an encrypted member, made when its first data is written.
@@ -875,7 +1034,7 @@ impl Shared {
             let mut state = self.lock();
             let parts = state.member(member).map(|mapped| mapped.parts.clone());
             let output = if cipher.has_keys() {
-                state.output_file(self, member)?
+                state.output_file(self, member, true)?
             } else {
                 None
             };
@@ -896,7 +1055,7 @@ impl Shared {
             }
         }
         let decrypted = wrote?;
-        let crc = (kept != Kept::Guessed).then(|| crc32(bytes));
+        let crc = Some(crc32(bytes));
         state.record_encrypted(member, at..at + bytes.len() as u64, crc, &decrypted, verify);
         Ok(())
     }
@@ -1004,49 +1163,211 @@ impl Shared {
         }
     }
 
-    fn copy_all(
+    fn run(
         &self,
-        copies: Vec<Copy>,
+        mut work: VecDeque<Work>,
         verify: &mut Vec<MemberId>,
     ) -> Result<(), MappedWriteError> {
-        for copy in copies {
-            let file = {
-                let mut state = self.lock();
-                state.volumes[copy.volume.index()].open()
+        while let Some(item) = work.pop_front() {
+            match item {
+                Work::Copy { volume, range } => self.copy(volume, range, verify)?,
+                Work::Claim { volume, claim } => self.check_claim(volume, claim, &mut work, verify),
             }
-            .map_err(|error| MappedWriteError {
-                range: copy.range.clone(),
-                error,
-            })?;
-            let mut pos = copy.range.start;
-            while pos < copy.range.end {
-                let end = copy.range.end.min(pos + COPY_CHUNK);
-                let failed = |error| MappedWriteError {
-                    range: pos..end,
-                    error,
-                };
-                let mut bytes = vec![0; (end - pos) as usize];
-                read_at(&file, &mut bytes, pos).map_err(failed)?;
-                let segments = self.lock().map.place(copy.volume, pos, end - pos);
-                for segment in &segments {
-                    if let Place::Member { member, offset } = segment.place {
+        }
+        Ok(())
+    }
+
+    // Writes a parked range out: member data into outputs, and headers and service data
+    // still held into the journal. What it took from the hold is let go once written.
+    fn copy(
+        &self,
+        volume: VolumeId,
+        range: Range<u64>,
+        verify: &mut Vec<MemberId>,
+    ) -> Result<(), MappedWriteError> {
+        let mut pos = range.start;
+        while pos < range.end {
+            let end = range.end.min(pos + COPY_CHUNK);
+            let failed =
+                |range: Range<u64>| move |error: io::Error| MappedWriteError { range, error };
+            let (sources, held, segments) = {
+                let mut state = self.lock();
+                let state = &mut *state;
+                let volume_state = &mut state.volumes[volume.index()];
+                let held: Vec<(Range<u64>, u64)> = volume_state
+                    .hold
+                    .pieces(pos..end)
+                    .into_iter()
+                    .filter_map(|(piece, run)| run.map(|run| (piece, run.serial)))
+                    .collect();
+                let sources = volume_state.sources(pos..end).map_err(failed(pos..end))?;
+                (sources, held, state.map.place(volume, pos, end - pos))
+            };
+            let mut bytes = vec![0; (end - pos) as usize];
+            read_sources(&sources, pos, &mut bytes).map_err(failed(pos..end))?;
+            let from_hold = |part: &Range<u64>| -> Vec<(Range<u64>, u64)> {
+                held.iter()
+                    .map(|(piece, serial)| {
+                        (
+                            piece.start.max(part.start)..piece.end.min(part.end),
+                            *serial,
+                        )
+                    })
+                    .filter(|(overlap, _)| overlap.start < overlap.end)
+                    .collect()
+            };
+            let mut written = Vec::new();
+            for segment in &segments {
+                let part = segment.start..segment.start + segment.len;
+                match segment.place {
+                    Place::Unknown => continue,
+                    Place::Member { member, offset } => {
+                        // Bytes from the journal are kept there already; held ones are not.
+                        let kept = if from_hold(&part).is_empty() {
+                            Kept::Yes
+                        } else {
+                            Kept::No
+                        };
                         self.write_member(
                             member,
                             offset,
                             slice_of(&bytes, pos, segment),
-                            if copy.merge { Kept::Guessed } else { Kept::Yes },
+                            kept,
                             verify,
                         )
-                        .map_err(|error| MappedWriteError {
-                            range: segment.start..segment.start + segment.len,
-                            error,
-                        })?;
+                        .map_err(failed(part.clone()))?;
+                    }
+                    _ => {
+                        for (run, serial) in from_hold(&part) {
+                            let run_bytes =
+                                &bytes[(run.start - pos) as usize..(run.end - pos) as usize];
+                            self.journal_bytes(volume, run.start, run_bytes, Some(serial))
+                                .map_err(failed(run.clone()))?;
+                        }
                     }
                 }
-                pos = end;
+                written.push(part);
             }
+            let mut state = self.lock();
+            let hold = &mut state.volumes[volume.index()].hold;
+            for part in &written {
+                for (overlap, serial) in from_hold(part) {
+                    hold.release(&overlap, serial);
+                }
+            }
+            drop(state);
+            pos = end;
         }
         Ok(())
+    }
+
+    // Trusts a replayed claim if its output still holds the bytes it records, and
+    // otherwise falls back on what the journal held there before it.
+    fn check_claim(
+        &self,
+        id: VolumeId,
+        claim: Claim,
+        work: &mut VecDeque<Work>,
+        verify: &mut Vec<MemberId>,
+    ) {
+        let len = claim.range.end - claim.range.start;
+        let segments = self.lock().map.place(id, claim.range.start, len);
+        let (member, at) = match segments.as_slice() {
+            [Segment {
+                place: Place::Member { member, offset },
+                ..
+            }] => (*member, *offset),
+            _ => return self.fall_back(id, &claim, work),
+        };
+        let (file, encrypted) = {
+            let mut state = self.lock();
+            // Plaintext reaching the contents' end carries the padding block past it.
+            let encrypted = state
+                .member(member)
+                .filter(|mapped| mapped.encryption.is_some())
+                .map(|mapped| {
+                    if at + len >= mapped.size {
+                        total_len(mapped)
+                    } else {
+                        at + len
+                    }
+                });
+            if state
+                .outputs
+                .get(&member)
+                .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
+            {
+                state.volumes[id.index()].placed.insert(claim.range.clone());
+                return;
+            }
+            let file = state.output_file(self, member, false);
+            if matches!(file, Ok(None)) && !state.looked.contains(&member) {
+                // Its output may have been finalised before the restart, which is
+                // known once its last part is: until then the claim waits.
+                state.volumes[id.index()].claims.push(claim);
+                return;
+            }
+            (file, encrypted)
+        };
+        let Ok(Some(file)) = file else {
+            return self.fall_back(id, &claim, work);
+        };
+        let mut bytes = vec![0; len as usize];
+        let held = read_at(&file, &mut bytes, at).is_ok() && crc32(&bytes) == claim.crc;
+        let range = at..at + len;
+        {
+            let mut state = self.lock();
+            if held {
+                state.volumes[id.index()].placed.insert(claim.range.clone());
+            }
+            if !held {
+                if let Some(output) = state.outputs.get_mut(&member) {
+                    output.writers -= 1;
+                }
+            } else if let Some(end) = encrypted {
+                if let Some(output) = state.outputs.get_mut(&member) {
+                    output.writers -= 1;
+                }
+                let decrypted = at..end;
+                state.record_encrypted(
+                    member,
+                    range.clone(),
+                    None,
+                    std::slice::from_ref(&decrypted),
+                    verify,
+                );
+            } else {
+                state.record(member, range.clone(), Some(claim.crc), verify);
+            }
+        }
+        if !held {
+            return self.fall_back(id, &claim, work);
+        }
+        if encrypted.is_some() {
+            let cipher = self
+                .ciphers
+                .lock()
+                .expect("mapped extraction lock poisoned")
+                .get(&member)
+                .cloned();
+            if let Some(cipher) = cipher {
+                cipher
+                    .lock()
+                    .expect("mapped extraction lock poisoned")
+                    .mark_decrypted(range);
+            }
+            // The kept ciphertext under it is copied, so its cipher holds it.
+            self.fall_back(id, &claim, work);
+        }
+    }
+
+    // Parks again what the journal held under a claim, so it is copied as any parked range is.
+    fn fall_back(&self, id: VolumeId, claim: &Claim, work: &mut VecDeque<Work>) {
+        let mut state = self.lock();
+        for range in &claim.fallback {
+            state.volumes[id.index()].parked.insert(range.clone());
+            state.claim_placeable(id, range.clone(), work);
+        }
     }
 
     fn verify_all(&self, mut verify: Vec<MemberId>) {
@@ -1059,17 +1380,12 @@ impl Shared {
     // Checks a complete member and puts it in place; returns it again when
     // it was written to meanwhile.
     fn verify(&self, member: MemberId) -> Option<MemberId> {
-        let (mapped, file, crcs, approximate) = {
+        let (mapped, file, crcs) = {
             let mut state = self.lock();
             let mapped = state.member(member)?.clone();
             let output = state.outputs.entry(member).or_default();
             output.dirty = false;
-            (
-                mapped,
-                output.file.clone(),
-                output.crcs.clone(),
-                output.approximate,
-            )
+            (mapped, output.file.clone(), output.crcs.clone())
         };
         let passed = match (mapped.checksum, crcs, &file) {
             (_, _, _) if mapped.is_directory => Ok(true),
@@ -1083,7 +1399,6 @@ impl Shared {
             (Some(_), _, file) => self.checksum_matches(file.as_deref(), &mapped),
         };
         let mut state = self.lock();
-        let finished = state.finished;
         let output = state.outputs.entry(member).or_default();
         if output.dirty {
             return Some(member);
@@ -1117,27 +1432,6 @@ impl Shared {
                     }
                 }
             }
-            Ok(false) if approximate && !finished => {
-                // Its coverage over-claimed: what is not zero is what is surely written.
-                output.approximate = false;
-                output.written = RangeSet::default();
-                output.state = OutputState::Writing;
-                let runs = file
-                    .as_deref()
-                    .map(|file| nonzero_file_runs(file, total_len(&mapped)));
-                if let Some(Ok(runs)) = runs {
-                    for run in runs {
-                        output.written.insert(run);
-                    }
-                }
-                if is_complete(&mapped, Some(output)) {
-                    output.state = OutputState::Failed;
-                    state.events.push(MappedEvent::MemberFailed {
-                        member,
-                        reason: MemberFailure::Checksum,
-                    });
-                }
-            }
             Ok(false) => {
                 output.state = OutputState::Failed;
                 state.events.push(MappedEvent::MemberFailed {
@@ -1164,8 +1458,17 @@ impl Shared {
     }
 }
 
+// A clean drop keeps the queued records, so a restart fetches less again.
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            let _ = state.flush();
+        }
+    }
+}
+
 impl State {
-    // Output bytes win over the volume file, whose data regions after a restart may be holes.
+    // Output bytes win over the journal, which may hold parked bytes copied out since.
     fn sources(
         &mut self,
         id: VolumeId,
@@ -1176,7 +1479,7 @@ impl State {
         for segment in self.map.place(id, offset, len) {
             let range = segment.start..segment.start + segment.len;
             let Place::Member { member, offset: at } = segment.place else {
-                reads.push((range.clone(), self.volume_source(id, range.start)?));
+                reads.extend(self.journal_sources(id, range)?);
                 continue;
             };
             if self
@@ -1199,27 +1502,43 @@ impl State {
                         continue;
                     }
                 }
-                for (piece, received) in self.volumes[id.index()].received.split(volume_range) {
-                    let source = if received {
-                        self.volume_source(id, piece.start)?
-                    } else {
-                        Source::Zeros
-                    };
-                    reads.push((piece, source));
-                }
+                reads.extend(self.journal_sources(id, volume_range)?);
             }
         }
         Ok(reads)
     }
 
-    fn volume_source(&mut self, id: VolumeId, at: u64) -> io::Result<Source> {
+    fn journal_sources(
+        &mut self,
+        id: VolumeId,
+        range: Range<u64>,
+    ) -> io::Result<Vec<(Range<u64>, Source)>> {
         if self.complete {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "the set is complete and its volume files are removed",
+            return Err(journals_removed());
+        }
+        self.volumes[id.index()].sources(range)
+    }
+
+    // Refuses a journal another volume of the set already has, since a journal names one volume.
+    fn journal_free(&self, journal: &Path) -> crate::Result<()> {
+        if self
+            .volumes
+            .iter()
+            .any(|volume| volume.journal.path() == journal)
+        {
+            return Err(Error::InvalidArgument(
+                "another volume of the set has the same file name",
             ));
         }
-        Ok(Source::File(self.volumes[id.index()].open()?, at))
+        Ok(())
+    }
+
+    fn volume_len(&self, id: VolumeId) -> u64 {
+        let volume = &self.volumes[id.index()];
+        volume
+            .size
+            .or_else(|| self.map.len(id))
+            .unwrap_or(volume.furthest)
     }
 
     // The member's output to read, wherever it is now.
@@ -1244,40 +1563,28 @@ impl State {
         id: VolumeId,
         offset: u64,
         bytes: &[u8],
-        copies: &mut Vec<Copy>,
+        work: &mut VecDeque<Work>,
         verify: &mut Vec<MemberId>,
     ) {
         let changed = self.map.offer(id, offset, bytes);
-        self.learn(shared, changed, copies, verify);
+        self.learn(shared, changed, work, verify);
     }
 
-    // Offers what the map needs from bytes already in the volume files, until it needs none of them.
-    fn settle(&mut self, shared: &Shared, copies: &mut Vec<Copy>, verify: &mut Vec<MemberId>) {
+    // Offers what the map needs from bytes already held or journaled, until it needs none of them.
+    fn settle(&mut self, shared: &Shared, work: &mut VecDeque<Work>, verify: &mut Vec<MemberId>) {
         loop {
             let mut offered = false;
             for (id, range) in self.map.needed() {
                 let volume = &mut self.volumes[id.index()];
-                let Some(held) = volume.received.run_from(range.start, range.end) else {
+                let Some(held) = volume.readable_run(range.start, range.end) else {
                     continue;
                 };
-                let Ok(file) = volume.open() else {
-                    continue;
-                };
-                let seen = volume
-                    .received
-                    .run_from(held.start, held.end + ZERO_TAIL)
-                    .unwrap_or(held.clone());
-                let mut bytes = vec![0; (seen.end - seen.start) as usize];
-                if read_at(&file, &mut bytes, seen.start).is_err()
-                    || (volume.guessed.overlaps(&seen) && bytes.iter().all(|&b| b == 0))
-                {
-                    // A hole a restart took for data. No header is all zeros, though
-                    // the tail of one may be, so the bytes just past it decide.
+                let mut bytes = vec![0; (held.end - held.start) as usize];
+                if volume.read(held.clone(), &mut bytes).is_err() {
                     continue;
                 }
-                bytes.truncate((held.end - held.start) as usize);
                 let changed = self.map.offer(id, held.start, &bytes);
-                self.learn(shared, changed, copies, verify);
+                self.learn(shared, changed, work, verify);
                 offered = true;
             }
             if !offered {
@@ -1291,7 +1598,7 @@ impl State {
         &mut self,
         shared: &Shared,
         changed: Vec<(VolumeId, Range<u64>)>,
-        copies: &mut Vec<Copy>,
+        work: &mut VecDeque<Work>,
         verify: &mut Vec<MemberId>,
     ) {
         let mut changed = changed;
@@ -1306,8 +1613,9 @@ impl State {
         }
         for (id, range) in changed {
             for parked in self.volumes[id.index()].parked.overlapping(&range) {
-                self.claim_placeable(id, parked, copies);
+                self.claim_placeable(id, parked, work);
             }
+            self.place_claims(id, Some(&range), work);
         }
         let stop = self.map.stop();
         if stop != self.stop {
@@ -1330,11 +1638,11 @@ impl State {
             .map(|member| member.id)
             .filter(|member| !self.looked.contains(member))
             .collect();
+        let looked = self.looked.len();
         for member in unseen {
-            let mapped = &self.known[self.by_id[&member]];
-            if !self.outputs.contains_key(&member) && shared.temporary_path(mapped).exists() {
+            if !self.outputs.contains_key(&member) {
                 // A failure here shows again when a write opens it.
-                if let Ok(Some(_)) = self.output_file(shared, member) {
+                if let Ok(Some(_)) = self.output_file(shared, member, false) {
                     if let Some(output) = self.outputs.get_mut(&member) {
                         output.writers -= 1;
                     }
@@ -1345,16 +1653,15 @@ impl State {
             if !mapped.ends {
                 continue;
             }
-            // Adopting volume files may have opened an output from the holes its data left.
-            let unsure = match self.outputs.get(&member) {
-                None => true,
+            match self.outputs.get(&member) {
+                None => {}
                 Some(output) if output.writers > 0 => continue,
-                Some(output) => output.restarted && output.state == OutputState::Writing,
-            };
-            self.looked.insert(member);
-            if !unsure {
-                continue;
+                Some(_) => {
+                    self.looked.insert(member);
+                    continue;
+                }
             }
+            self.looked.insert(member);
             let size = mapped.size;
             if let Some(path) = self.finalised_before(shared, mapped) {
                 let output = self.outputs.entry(member).or_default();
@@ -1365,6 +1672,11 @@ impl State {
                 output.written = RangeSet::default();
                 output.written.insert(0..size);
                 output.state = OutputState::Done(Some(path));
+            }
+        }
+        if self.looked.len() > looked {
+            for index in 0..self.volumes.len() {
+                self.place_claims(VolumeId::from_index(index), None, work);
             }
         }
         let complete: Vec<MemberId> = self
@@ -1387,9 +1699,9 @@ impl State {
         self.by_id.get(&member).map(|&index| &self.known[index])
     }
 
-    // Takes the parts of a parked range that are placeable out of `parked`,
-    // queuing the member data among them to be copied.
-    fn claim_placeable(&mut self, id: VolumeId, range: Range<u64>, copies: &mut Vec<Copy>) {
+    // Takes the parts of a parked range that are placeable out of `parked`, queuing
+    // the member data among them, and the held headers and service data, to be copied.
+    fn claim_placeable(&mut self, id: VolumeId, range: Range<u64>, work: &mut VecDeque<Work>) {
         for segment in self.map.place(id, range.start, range.end - range.start) {
             let part = segment.start..segment.start + segment.len;
             let volume = &mut self.volumes[id.index()];
@@ -1397,45 +1709,71 @@ impl State {
                 Place::Unknown => {}
                 Place::Member { .. } => {
                     volume.parked.remove(part.clone());
-                    let guessed = volume.guessed.overlapping(&part);
-                    let mut pos = part.start;
-                    for run in guessed {
-                        if pos < run.start {
-                            copies.push(Copy {
-                                volume: id,
-                                range: pos..run.start,
-                                merge: false,
-                            });
-                        }
-                        pos = run.end;
-                        copies.push(Copy {
+                    work.push_back(Work::Copy {
+                        volume: id,
+                        range: part,
+                    });
+                }
+                _ => {
+                    volume.parked.remove(part.clone());
+                    for held in volume.hold.covered(&part) {
+                        work.push_back(Work::Copy {
                             volume: id,
-                            range: run,
-                            merge: true,
-                        });
-                    }
-                    if pos < part.end {
-                        copies.push(Copy {
-                            volume: id,
-                            range: pos..part.end,
-                            merge: false,
+                            range: held,
                         });
                     }
                 }
-                _ => volume.parked.remove(part),
             }
         }
     }
 
-    // The member's output file, opened under its temporary name; `None` once it is in place.
-    fn output_file(&mut self, shared: &Shared, member: MemberId) -> io::Result<Option<Arc<File>>> {
-        let output = self.outputs.entry(member).or_default();
-        if matches!(output.state, OutputState::Done(_)) {
-            return Ok(None);
+    // Queues the replayed claims of a volume, those overlapping `within` if given, that the map now places.
+    fn place_claims(
+        &mut self,
+        id: VolumeId,
+        within: Option<&Range<u64>>,
+        work: &mut VecDeque<Work>,
+    ) {
+        let volume = &mut self.volumes[id.index()];
+        if volume.claims.is_empty() {
+            return;
         }
-        if let Some(file) = &output.file {
-            output.writers += 1;
-            return Ok(Some(Arc::clone(file)));
+        let claims = std::mem::take(&mut volume.claims);
+        let mut waiting = Vec::new();
+        for claim in claims {
+            let wanted = within
+                .is_none_or(|range| claim.range.start < range.end && range.start < claim.range.end);
+            let unknown = wanted
+                && self
+                    .map
+                    .place(id, claim.range.start, claim.range.end - claim.range.start)
+                    .iter()
+                    .any(|segment| segment.place == Place::Unknown);
+            if !wanted || unknown {
+                waiting.push(claim);
+            } else {
+                work.push_back(Work::Claim { volume: id, claim });
+            }
+        }
+        self.volumes[id.index()].claims = waiting;
+    }
+
+    // The member's output file, opened under its temporary name, and created if
+    // `create`; `None` once it is in place, or when it is missing and not created.
+    fn output_file(
+        &mut self,
+        shared: &Shared,
+        member: MemberId,
+        create: bool,
+    ) -> io::Result<Option<Arc<File>>> {
+        if let Some(output) = self.outputs.get_mut(&member) {
+            if matches!(output.state, OutputState::Done(_)) {
+                return Ok(None);
+            }
+            if let Some(file) = &output.file {
+                output.writers += 1;
+                return Ok(Some(Arc::clone(file)));
+            }
         }
         let Some(index) = self.by_id.get(&member) else {
             return Err(io::Error::other(
@@ -1443,22 +1781,19 @@ impl State {
             ));
         };
         let path = shared.temporary_path(&self.known[*index]);
-        let output = self.outputs.entry(member).or_default();
-        let existed = path.exists();
-        let file = OpenOptions::new()
+        let file = match OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
-            .open(&path)?;
-        if existed && output.written.is_empty() {
-            output.restarted = true;
-            output.approximate = true;
-            output.crcs = None;
-            for range in data_regions(&file)? {
-                output.written.insert(range);
-            }
-        } else if output.written.is_empty() {
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let output = self.outputs.entry(member).or_default();
+        if output.written.is_empty() {
             output.crcs = Some(BTreeMap::new());
         }
         let file = Arc::new(file);
@@ -1468,8 +1803,8 @@ impl State {
         Ok(Some(file))
     }
 
-    // Notes a write of `range` of a member's contents, with its CRC32 unless
-    // it kept bytes already there, and queues the member to verify once complete.
+    // Notes a write of `range` of a member's contents, with its CRC32 when known,
+    // and queues the member to verify once complete.
     fn record(
         &mut self,
         member: MemberId,
@@ -1513,7 +1848,7 @@ impl State {
     }
 
     // Notes ciphertext `range` of an encrypted member arriving, with its CRC32
-    // unless a restart guessed it, and the blocks it let decrypt.
+    // when known, and the blocks it let decrypt.
     fn record_encrypted(
         &mut self,
         member: MemberId,
@@ -1658,8 +1993,7 @@ impl State {
     }
 
     // Once every member is in place and the set is known to end, or `finished`
-    // says nothing more is coming, deletes the volume files and gives
-    // directories their times.
+    // says nothing more is coming, deletes the journals and gives directories their times.
     fn complete_if_done(&mut self, shared: &Shared, finished: bool) -> crate::Result<()> {
         if self.complete
             || (!self.extracted_rest && (self.map.stop().is_some() || self.known.is_empty()))
@@ -1676,8 +2010,8 @@ impl State {
         }
         restore_output_metadata(&self.directories)?;
         for volume in &mut self.volumes {
-            volume.file = None;
-            remove_if_present(&volume.path)?;
+            volume.hold.clear();
+            volume.journal.remove()?;
         }
         let _ = fs::remove_dir(&shared.temporary);
         self.complete = true;
@@ -1745,26 +2079,162 @@ impl State {
             stop,
             needs_repair,
             complete: self.complete,
+            held: self.volumes.iter().map(|volume| volume.hold.len()).sum(),
         }
+    }
+
+    fn memory(&self) -> u64 {
+        self.volumes.iter().map(|volume| volume.hold.memory()).sum()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.complete {
+            return Ok(());
+        }
+        for volume in &mut self.volumes {
+            volume.journal.flush()?;
+        }
+        Ok(())
+    }
+
+    // What the journal and outputs keep of a volume, members put in place included.
+    fn received(&self, id: VolumeId) -> RangeSet {
+        let volume = &self.volumes[id.index()];
+        let mut received = volume.journaled.clone();
+        for range in volume.placed.ranges() {
+            received.insert(range);
+        }
+        for member in &self.known {
+            if !self
+                .outputs
+                .get(&member.id)
+                .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
+            {
+                continue;
+            }
+            for part in member.parts.iter().filter(|part| part.volume == id) {
+                received.insert(part.volume_offset..part.volume_offset + part.len);
+            }
+        }
+        received
     }
 }
 
-impl VolumeFile {
-    fn open(&mut self) -> io::Result<Arc<File>> {
-        if let Some(file) = &self.file {
-            return Ok(Arc::clone(file));
+impl VolumeState {
+    // Queues a bytes record, or reserves room for one too big to queue. Bytes from
+    // the hold insert `from` are left out once it no longer holds all of them.
+    fn journal_or_reserve(
+        &mut self,
+        start: u64,
+        bytes: &[u8],
+        from: Option<u64>,
+    ) -> io::Result<Option<journal::Slot>> {
+        let range = start..start + bytes.len() as u64;
+        if from.is_some_and(|serial| !self.hold.holds(&range, serial)) {
+            return Ok(None);
         }
-        let file = Arc::new(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&self.path)?,
-        );
-        self.file = Some(Arc::clone(&file));
-        Ok(file)
+        if !Journal::queues(range.end - range.start) {
+            return self.journal.reserve(range.end - range.start).map(Some);
+        }
+        let (order, at) = self.journal.queue_bytes(start, bytes);
+        self.landed(range, order, at, from);
+        self.journal.flush_full()?;
+        Ok(None)
     }
+
+    // Notes volume bytes `range` kept in the journal from `at`, by a record placed at
+    // `order`. Fresh bytes replace what is held there; copied ones only their own insert.
+    fn landed(&mut self, range: Range<u64>, order: u64, at: u64, from: Option<u64>) {
+        match from {
+            Some(serial) => self.hold.release(&range, serial),
+            None => self.hold.release_all(&range),
+        }
+        self.kept.insert(range.clone(), order, at);
+        self.journaled.insert(range);
+    }
+
+    // The run of held or journaled bytes from `start`, cut at `end`.
+    fn readable_run(&self, start: u64, end: u64) -> Option<Range<u64>> {
+        let held = self.hold.ranges();
+        let mut pos = start;
+        loop {
+            let next = [self.journaled.run_from(pos, end), held.run_from(pos, end)]
+                .into_iter()
+                .flatten()
+                .map(|run| run.end)
+                .max();
+            match next {
+                Some(next) if next > pos => pos = next,
+                _ => break,
+            }
+        }
+        (pos > start).then_some(start..pos)
+    }
+
+    // Held bytes first, as they are newer than the journal's, then the journal's.
+    fn sources(&mut self, range: Range<u64>) -> io::Result<Vec<(Range<u64>, Source)>> {
+        let mut sources = Vec::new();
+        for (piece, held) in self.hold.pieces(range) {
+            match held {
+                Some(hold::Run {
+                    data: Data::Memory(bytes, from),
+                    ..
+                }) => {
+                    sources.push((piece, Source::Memory(bytes, from)));
+                }
+                Some(hold::Run {
+                    data: Data::Spilled(file, at),
+                    ..
+                }) => sources.push((piece, Source::File(file, at))),
+                None => {
+                    let pieces = self.kept.pieces(piece);
+                    let end = pieces
+                        .iter()
+                        .filter_map(|(piece, at)| at.map(|at| at + (piece.end - piece.start)))
+                        .max();
+                    let file = match end {
+                        Some(end) => {
+                            if !self.journal.written_to(end) {
+                                self.journal.flush()?;
+                            }
+                            Some(self.journal.file()?)
+                        }
+                        None => None,
+                    };
+                    sources.extend(pieces.into_iter().map(|(piece, at)| match (at, &file) {
+                        (Some(at), Some(file)) => (piece, Source::File(Arc::clone(file), at)),
+                        _ => (piece, Source::Zeros),
+                    }));
+                }
+            }
+        }
+        Ok(sources)
+    }
+
+    fn read(&mut self, range: Range<u64>, buffer: &mut [u8]) -> io::Result<()> {
+        let sources = self.sources(range.clone())?;
+        read_sources(&sources, range.start, buffer)
+    }
+}
+
+// Fills `buffer`, which starts at volume offset `start`, from held and journal `sources`.
+fn read_sources(sources: &[(Range<u64>, Source)], start: u64, buffer: &mut [u8]) -> io::Result<()> {
+    for (piece, source) in sources {
+        let out = &mut buffer[(piece.start - start) as usize..(piece.end - start) as usize];
+        match source {
+            Source::File(file, at) => read_at(file, out, *at)?,
+            Source::Memory(held, from) => out.copy_from_slice(&held[*from..*from + out.len()]),
+            _ => out.fill(0),
+        }
+    }
+    Ok(())
+}
+
+fn journals_removed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "the set is complete and its journals are removed",
+    )
 }
 
 fn needs_offer(segment: &Segment) -> bool {
@@ -1838,58 +2308,6 @@ fn combined(crcs: &BTreeMap<u64, (u64, u32)>, len: u64) -> Option<u32> {
     (pos == len).then_some(crc)
 }
 
-fn nonzero_runs(bytes: &[u8]) -> Vec<Range<usize>> {
-    let mut runs = Vec::new();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        while pos < bytes.len() && bytes[pos] == 0 {
-            pos += 1;
-        }
-        let start = pos;
-        while pos < bytes.len() && bytes[pos] != 0 {
-            pos += 1;
-        }
-        if start < pos {
-            runs.push(start..pos);
-        }
-    }
-    runs
-}
-
-// The runs of zeros in `bytes` within `range`.
-fn zero_runs_within(bytes: &[u8], range: Range<usize>) -> Vec<Range<usize>> {
-    let mut runs = Vec::new();
-    let mut pos = range.start;
-    while pos < range.end {
-        while pos < range.end && bytes[pos] != 0 {
-            pos += 1;
-        }
-        let start = pos;
-        while pos < range.end && bytes[pos] == 0 {
-            pos += 1;
-        }
-        if start < pos {
-            runs.push(start..pos);
-        }
-    }
-    runs
-}
-
-fn nonzero_file_runs(file: &File, len: u64) -> io::Result<Vec<Range<u64>>> {
-    let mut runs = RangeSet::default();
-    let mut buffer = vec![0; COPY_CHUNK as usize];
-    let mut pos = 0;
-    while pos < len {
-        let take = (len - pos).min(COPY_CHUNK) as usize;
-        read_at(file, &mut buffer[..take], pos)?;
-        for run in nonzero_runs(&buffer[..take]) {
-            runs.insert(pos + run.start as u64..pos + run.end as u64);
-        }
-        pos += take as u64;
-    }
-    Ok(runs.ranges())
-}
-
 fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -1945,34 +2363,6 @@ fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
     Ok(())
 }
 
-// The ranges of `file` that hold data, as far as the filesystem says; all of it where it cannot.
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-fn data_regions(file: &File) -> io::Result<Vec<Range<u64>>> {
-    use rustix::fs::{seek, SeekFrom};
-    let len = file.metadata()?.len();
-    let mut regions = Vec::new();
-    let mut pos = 0;
-    while pos < len {
-        let start = match seek(file, SeekFrom::Data(pos)) {
-            Ok(start) => start,
-            Err(rustix::io::Errno::NXIO) => break,
-            Err(error) => return Err(error.into()),
-        };
-        let end = seek(file, SeekFrom::Hole(start))?.min(len);
-        if start < end {
-            regions.push(start..end);
-        }
-        pos = end.max(start + 1);
-    }
-    Ok(regions)
-}
-
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
-fn data_regions(file: &File) -> io::Result<Vec<Range<u64>>> {
-    let len = file.metadata()?.len();
-    Ok(if len == 0 { Vec::new() } else { vec![0..len] })
-}
-
 struct Password(Vec<u8>);
 
 impl Password {
@@ -1992,7 +2382,36 @@ impl Drop for Password {
     }
 }
 
-// An encrypted member's ciphertext in the volume files, by the volume runs its parts take.
+// The volume runs holding packed data `at..at + len` of a member with `parts`, each with where it starts in that range.
+fn member_pieces(
+    parts: &[crate::volume_map::MemberPart],
+    at: u64,
+    len: u64,
+) -> io::Result<Vec<(VolumeId, u64, Range<usize>)>> {
+    let end = at + len;
+    let mut pieces = Vec::new();
+    let mut covered = 0;
+    for part in parts {
+        let from = at.max(part.offset);
+        let to = end.min(part.offset + part.len);
+        if from < to {
+            pieces.push((
+                part.volume,
+                part.volume_offset + (from - part.offset),
+                (from - at) as usize..(to - at) as usize,
+            ));
+            covered += to - from;
+        }
+    }
+    if covered != len {
+        return Err(io::Error::other(
+            "member data is placed before its parts are known",
+        ));
+    }
+    Ok(pieces)
+}
+
+// An encrypted member's ciphertext in the journals, by the volume runs its parts take.
 struct MemberIo<'s> {
     shared: &'s Shared,
     member: MemberId,
@@ -2000,60 +2419,23 @@ struct MemberIo<'s> {
     output: Option<Arc<File>>,
 }
 
-impl MemberIo<'_> {
-    // The volume runs holding packed data `at..at + len`, each with where it starts in that range.
-    fn pieces(&self, at: u64, len: u64) -> io::Result<Vec<(VolumeId, u64, Range<usize>)>> {
-        let end = at + len;
-        let mut pieces = Vec::new();
-        let mut covered = 0;
-        for part in &self.parts {
-            let from = at.max(part.offset);
-            let to = end.min(part.offset + part.len);
-            if from < to {
-                pieces.push((
-                    part.volume,
-                    part.volume_offset + (from - part.offset),
-                    (from - at) as usize..(to - at) as usize,
-                ));
-                covered += to - from;
-            }
-        }
-        if covered != len {
-            return Err(io::Error::other(
-                "an encrypted member's data is placed before its parts are known",
-            ));
-        }
-        Ok(pieces)
-    }
-
-    fn volume_file(&self, volume: VolumeId) -> io::Result<Arc<File>> {
-        let mut state = self.shared.lock();
-        if state.complete {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "the set is complete and its volume files are removed",
-            ));
-        }
-        state.volumes[volume.index()].open()
-    }
-}
-
 impl CipherIo for MemberIo<'_> {
     fn keep(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
-        for (volume, offset, within) in self.pieces(at, bytes.len() as u64)? {
-            let file = self.volume_file(volume)?;
-            write_all_at(&file, &bytes[within.clone()], offset)?;
-            self.shared.lock().volumes[volume.index()]
-                .received
-                .insert(offset..offset + within.len() as u64);
+        for (volume, offset, within) in member_pieces(&self.parts, at, bytes.len() as u64)? {
+            self.shared
+                .journal_bytes(volume, offset, &bytes[within], None)?;
         }
         Ok(())
     }
 
     fn read_kept(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
-        for (volume, offset, within) in self.pieces(at, buffer.len() as u64)? {
-            let file = self.volume_file(volume)?;
-            read_at(&file, &mut buffer[within], offset)?;
+        for (volume, offset, within) in member_pieces(&self.parts, at, buffer.len() as u64)? {
+            if self.shared.lock().complete {
+                return Err(journals_removed());
+            }
+            let range = offset..offset + within.len() as u64;
+            self.shared
+                .read_journal(volume, range, &mut buffer[within])?;
         }
         Ok(())
     }
@@ -2074,9 +2456,42 @@ impl CipherIo for MemberIo<'_> {
 
     fn write_plain(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
         match &self.output {
-            Some(file) => write_all_at(file, bytes, at),
+            Some(file) => {
+                write_all_at(file, bytes, at)?;
+                self.shared.claim(&self.parts, at, bytes, None)
+            }
             None => Ok(()),
         }
+    }
+}
+
+// A volume read through the mapping, for reading it as an archive.
+struct VolumeReader {
+    shared: Arc<Shared>,
+    id: VolumeId,
+    pos: u64,
+    len: u64,
+}
+
+impl io::Read for VolumeReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let take = (self.len.saturating_sub(self.pos)).min(buffer.len() as u64) as usize;
+        self.shared
+            .read_volume(self.id, self.pos, &mut buffer[..take])?;
+        self.pos += take as u64;
+        Ok(take)
+    }
+}
+
+impl io::Seek for VolumeReader {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            io::SeekFrom::Start(pos) => Some(pos),
+            io::SeekFrom::End(delta) => self.len.checked_add_signed(delta),
+            io::SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
+        };
+        self.pos = pos.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.pos)
     }
 }
 
@@ -2185,6 +2600,12 @@ impl RangeSet {
 
 #[path = "mapped_cipher.rs"]
 mod cipher;
+
+#[path = "mapped_hold.rs"]
+mod hold;
+
+#[path = "mapped_journal.rs"]
+mod journal;
 
 #[cfg(all(test, feature = "write"))]
 #[path = "mapped_extraction_tests.rs"]
