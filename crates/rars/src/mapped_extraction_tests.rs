@@ -375,8 +375,13 @@ fn shuffled_pieces_of_old_style_legacy_sets_extract_as_extractall_does() {
         set.write(&mapped, &shuffled(pieces(&volumes, 500), 11));
         let status = extraction.finish().unwrap();
 
-        assert!(status.complete, "{version:?}: {status:?}");
+        assert!(
+            status.complete && !status.needs_repair,
+            "{version:?}: {status:?}"
+        );
         assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
+        drop(mapped);
+        extraction.close(false).unwrap();
         assert_eq!(set.volume_files_left(), 0, "{version:?}");
     }
 }
@@ -1324,6 +1329,75 @@ fn repaired_holes_member_data_and_headers_end_as_extractall_does() {
 }
 
 #[test]
+fn a_finished_set_missing_its_first_bytes_is_not_complete_until_they_are_written() {
+    let volumes = rar5_set();
+    let set = Set::new(
+        "mapped-missing-first-bytes",
+        volumes.clone(),
+        names(&volumes),
+    );
+    let (extraction, mapped) = set.open();
+    let withheld = 0..500u64;
+    let order: Vec<_> = pieces(&volumes, 500)
+        .into_iter()
+        .filter(|&(volume, start, _)| volume != 0 || start != withheld.start)
+        .collect();
+    set.write(&mapped, &shuffled(order, 5));
+
+    let status = extraction.finish().unwrap();
+    assert!(status.needs_repair, "{status:?}");
+    assert!(!status.complete, "{status:?}");
+    assert_eq!(read_back(&mapped[1], volumes[1].len()), volumes[1]);
+
+    mapped[0]
+        .write_at(
+            withheld.start,
+            &volumes[0][withheld.start as usize..withheld.end as usize],
+        )
+        .unwrap();
+    let status = extraction.status();
+    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn a_set_completed_after_finish_reads_back_until_it_is_closed() {
+    let volumes = rar5_set();
+    let set = Set::new(
+        "mapped-complete-after-finish",
+        volumes.clone(),
+        names(&volumes),
+    );
+    let (extraction, mapped) = set.open();
+    let hole = (1, 1500..2100);
+    let order: Vec<_> = pieces(&volumes, 100)
+        .into_iter()
+        .filter(|&(volume, start, _)| volume != hole.0 || !hole.1.contains(&start))
+        .collect();
+    set.write(&mapped, &order);
+    assert!(extraction.finish().unwrap().needs_repair);
+
+    mapped[hole.0]
+        .write_at(
+            hole.1.start,
+            &volumes[hole.0][hole.1.start as usize..hole.1.end as usize],
+        )
+        .unwrap();
+    assert!(extraction.status().complete);
+    for (index, bytes) in volumes.iter().enumerate() {
+        assert!(
+            read_back(&mapped[index], bytes.len()) == *bytes,
+            "volume {index}"
+        );
+    }
+    assert_eq!(tree(&set.out()), set.expected());
+
+    drop(mapped);
+    extraction.close(false).unwrap();
+    assert_eq!(set.volume_files_left(), 0);
+}
+
+#[test]
 fn a_wholly_missing_volume_is_created_and_written_by_a_repair() {
     let volumes = rar5_set();
     let set = Set::new("mapped-repair-missing", volumes.clone(), names(&volumes));
@@ -1836,8 +1910,13 @@ fn an_encrypted_set_restarted_part_way_carries_on_to_the_same_outputs() {
         set.write(&mapped, second);
         let status = extraction.finish().unwrap();
 
-        assert!(status.complete, "{version:?}: {status:?}");
+        assert!(
+            status.complete && !status.needs_repair,
+            "{version:?}: {status:?}"
+        );
         assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
+        drop(mapped);
+        extraction.close(false).unwrap();
         assert_eq!(set.volume_files_left(), 0, "{version:?}");
     }
 }
@@ -1951,8 +2030,13 @@ fn header_encrypted_sets_extract_read_back_and_restart_as_extractall_does() {
             .unwrap();
         let status = extraction.finish().unwrap();
 
-        assert!(status.complete, "{version:?}: {status:?}");
+        assert!(
+            status.complete && !status.needs_repair,
+            "{version:?}: {status:?}"
+        );
         assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
+        drop(mapped);
+        extraction.close(false).unwrap();
         assert_eq!(set.volume_files_left(), 0, "{version:?}");
     }
 }
@@ -2090,7 +2174,10 @@ fn a_set_written_headers_last_extracts_with_no_member_data_in_its_journals() {
         }
         set.write(&mapped, std::slice::from_ref(last));
         let status = extraction.finish().unwrap();
-        assert!(status.complete, "{version:?}: {status:?}");
+        assert!(
+            status.complete && !status.needs_repair,
+            "{version:?}: {status:?}"
+        );
         assert_eq!(status.held, 0);
         assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
         assert_eq!(set.volume_files_left(), 0, "{version:?}");
