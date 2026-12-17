@@ -799,6 +799,32 @@ fn reading_back_after_a_restart_gives_the_same_bytes() {
 }
 
 #[test]
+fn members_finalised_before_a_restart_read_back_from_where_they_are() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-read-back-done", volumes.clone(), names(&volumes));
+    {
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, &shuffled(all_but_the_end(&volumes, 700), 6));
+        assert!(extraction
+            .status()
+            .members
+            .iter()
+            .all(|member| matches!(member.state, MemberState::Verified(_))));
+        extraction.close(false).unwrap();
+    }
+
+    let (extraction, mapped) = set.open();
+
+    assert!(extraction
+        .status()
+        .members
+        .iter()
+        .all(|member| matches!(member.state, MemberState::Verified(_))));
+    assert_reads_back_all_but_the_end(&volumes, &mapped, "finalised before a restart");
+    assert_eq!(temporaries(&set), 0);
+}
+
+#[test]
 fn a_volume_without_a_size_reports_the_size_its_headers_fix() {
     let volumes = rar5_set();
     let set = Set::new("mapped-size-headers", volumes.clone(), names(&volumes));
@@ -1132,4 +1158,27 @@ fn a_late_write_after_extract_rest_leaves_nothing_behind() {
 
     assert_eq!(tree(&set.out()), set.expected());
     assert!(!set.out().join(TEMPORARY_DIR).exists());
+}
+
+#[test]
+fn a_member_finalised_before_a_restart_stays_in_place() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-restart-done", volumes.clone(), names(&volumes));
+    // Finalises dir/two.bin in the first run, whose volume file then reports
+    // a data region around the hole its contents left.
+    let order = shuffled(pieces(&volumes, 100), 0);
+    let (first, second) = order.split_at(order.len() / 2);
+    {
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, first);
+        assert!(set.out().join("dir/two.bin").exists());
+        extraction.close(false).unwrap();
+    }
+
+    let (extraction, mapped) = set.open();
+    set.write(&mapped, second);
+
+    let status = extraction.finish().unwrap();
+    assert!(status.complete, "{status:?}");
+    assert_eq!(tree(&set.out()), set.expected());
 }
