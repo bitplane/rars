@@ -140,6 +140,8 @@ struct Shared {
     // Taken before `state`, never while holding it.
     ciphers: Mutex<HashMap<MemberId, Arc<Mutex<MemberCipher>>>>,
     state: Mutex<State>,
+    #[cfg(test)]
+    refuse_reservations: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -202,6 +204,22 @@ struct Output {
     dirty: bool,
     // Writes holding its file between opening it and recording what they wrote.
     writers: usize,
+    // Reserved up to here, or left by an earlier run; `u64::MAX` stops retrying a failure.
+    reserved: u64,
+}
+
+impl Output {
+    // Extraction carries on without a reservation where one fails.
+    fn reserve_to(&mut self, shared: &Shared, covered: u64) {
+        if let Some(file) = &self.file {
+            if covered > self.reserved {
+                self.reserved = match shared.reserve(file, self.reserved, covered) {
+                    Ok(()) => covered,
+                    Err(_) => u64::MAX,
+                };
+            }
+        }
+    }
 }
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -277,6 +295,8 @@ impl MappedExtraction {
                 keys: crate::key_cache::KeyCache::default(),
                 ciphers: Mutex::default(),
                 state: Mutex::new(State::default()),
+                #[cfg(test)]
+                refuse_reservations: Default::default(),
             }),
         })
     }
@@ -628,6 +648,23 @@ fn journal_runs(segments: &[Segment]) -> Vec<Range<u64>> {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("mapped extraction lock poisoned")
+    }
+
+    #[cfg(all(test, feature = "write"))]
+    fn refuse_reservations(&self) {
+        self.refuse_reservations
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn reserve(&self, file: &File, from: u64, to: u64) -> io::Result<()> {
+        #[cfg(test)]
+        if self
+            .refuse_reservations
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        reserve_space(file, from, to)
     }
 
     fn temporary_path(&self, member: &MappedMember) -> PathBuf {
@@ -1640,6 +1677,9 @@ impl State {
             .enumerate()
             .map(|(index, member)| (member.id, index))
             .collect();
+        if RESERVATION_GROWS {
+            self.grow_reservations(shared);
+        }
         let unseen: Vec<MemberId> = self
             .known
             .iter()
@@ -1700,6 +1740,16 @@ impl State {
         for member in complete {
             self.outputs.entry(member).or_default().state = OutputState::Verifying;
             verify.push(member);
+        }
+    }
+
+    fn grow_reservations(&mut self, shared: &Shared) {
+        for (member, output) in &mut self.outputs {
+            if let Some(&index) = self.by_id.get(member) {
+                if output.state == OutputState::Writing {
+                    output.reserve_to(shared, covered_len(&self.known[index]));
+                }
+            }
         }
     }
 
@@ -1789,14 +1839,17 @@ impl State {
             ));
         };
         let path = shared.temporary_path(&self.known[*index]);
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(create)
-            .truncate(false)
-            .open(&path)
-        {
-            Ok(file) => file,
+        let covered = covered_len(&self.known[*index]);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let opened = match options.clone().create_new(create).open(&path) {
+            Err(error) if create && error.kind() == io::ErrorKind::AlreadyExists => {
+                options.open(&path).map(|file| (file, false))
+            }
+            opened => opened.map(|file| (file, create)),
+        };
+        let (file, created) = match opened {
+            Ok(opened) => opened,
             Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
@@ -1806,6 +1859,12 @@ impl State {
         }
         let file = Arc::new(file);
         output.file = Some(Arc::clone(&file));
+        if created {
+            output.reserved = 0;
+            output.reserve_to(shared, covered);
+        } else {
+            output.reserved = output.reserved.max(covered);
+        }
         output.path = Some(path);
         output.writers += 1;
         Ok(Some(file))
@@ -2291,6 +2350,42 @@ fn contents_len(member: &MappedMember) -> u64 {
     } else {
         total_len(member)
     }
+}
+
+// How far its known parts reach, which unlike its declared size a poster can't inflate.
+fn covered_len(member: &MappedMember) -> u64 {
+    let reach = member.parts.iter().map(|part| part.offset + part.len).max();
+    reach.unwrap_or(0).min(member.size)
+}
+
+// Apple's call allocates all of `0..to` again on each call, so it reserves only new outputs.
+const RESERVATION_GROWS: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+// Never zero-fills: the raw syscall, not `posix_fallocate`'s fallback.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn reserve_space(file: &File, from: u64, to: u64) -> io::Result<()> {
+    use rustix::fs::FallocateFlags;
+    Ok(rustix::fs::fallocate(
+        file,
+        FallocateFlags::KEEP_SIZE,
+        from,
+        to - from,
+    )?)
+}
+
+#[cfg(target_vendor = "apple")]
+fn reserve_space(file: &File, _from: u64, to: u64) -> io::Result<()> {
+    Ok(rustix::fs::fallocate(
+        file,
+        rustix::fs::FallocateFlags::empty(),
+        0,
+        to,
+    )?)
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn reserve_space(_file: &File, _from: u64, _to: u64) -> io::Result<()> {
+    Ok(())
 }
 
 fn is_complete(member: &MappedMember, output: Option<&Output>) -> bool {

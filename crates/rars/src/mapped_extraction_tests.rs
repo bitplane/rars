@@ -2330,3 +2330,88 @@ fn outputs_are_identical_from_any_thread_count_while_spilling() {
     assert_eq!(written(2), one);
     assert_eq!(written(8), one);
 }
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn temporary_output_metadata(set: &Set) -> fs::Metadata {
+    let mut outputs = fs::read_dir(set.out().join(TEMPORARY_DIR))
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let output = outputs.next().expect("an output is open");
+    assert!(outputs.next().is_none());
+    fs::metadata(output).unwrap()
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn allocated(metadata: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::blocks(metadata) * 512
+}
+
+// ZFS accepts a reservation and allocates nothing.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn reservations_show_in(dir: &Path) -> bool {
+    let probe = dir.join("reservation-probe");
+    let file = fs::File::create(&probe).unwrap();
+    let keep = rustix::fs::FallocateFlags::KEEP_SIZE;
+    let shown = rustix::fs::fallocate(&file, keep, 0, 1 << 20).is_ok()
+        && allocated(&file.metadata().unwrap()) >= 1 << 20;
+    fs::remove_file(probe).unwrap();
+    shown
+}
+
+#[cfg(target_vendor = "apple")]
+fn reservations_show_in(_dir: &Path) -> bool {
+    true
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[test]
+fn a_new_output_reserves_what_its_known_parts_cover_on_its_first_write() {
+    const SIZE: u64 = 4 << 20;
+    let member = [("big.bin", contents(SIZE as usize, 5))];
+    let volumes = build(ArchiveVersion::Rar50, &member, 1 << 20, |builder| builder);
+    assert!(volumes.len() > 3);
+    let set = Set::new("mapped-reserve", volumes.clone(), names(&volumes));
+    if !reservations_show_in(&set.root) {
+        eprintln!("skipped: this filesystem doesn't show reserved blocks");
+        return;
+    }
+    let (_extraction, mapped) = set.open();
+
+    set.write(&mapped, &[(0, 0, 8192)]);
+    let output = temporary_output_metadata(&set);
+    let first_part = (volumes[0].len() as u64).min(1 << 20);
+    assert!(
+        allocated(&output) >= first_part - (64 << 10),
+        "{} allocated",
+        allocated(&output)
+    );
+    assert!(
+        allocated(&output) <= first_part + (64 << 10),
+        "{} allocated for a member declaring {SIZE}",
+        allocated(&output)
+    );
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert!(output.len() <= 8192, "length {}", output.len());
+
+    // Another volume's header makes its part known.
+    set.write(&mapped, &[(1, 0, 4096)]);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert!(allocated(&temporary_output_metadata(&set)) >= 2 * first_part - (128 << 10));
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[test]
+fn a_reservation_that_fails_leaves_the_set_extracting_as_extractall_does() {
+    let member = [("big.bin", contents(1 << 20, 6))];
+    let volumes = build(ArchiveVersion::Rar50, &member, 300 << 10, |builder| builder);
+    let set = Set::new("mapped-reserve-refused", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    extraction.shared.refuse_reservations();
+
+    set.write(&mapped, &[(0, 0, 8192)]);
+    assert!(allocated(&temporary_output_metadata(&set)) < 64 << 10);
+    set.write(&mapped, &shuffled(pieces(&volumes, 7000), 11));
+
+    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(tree(&set.out()), set.expected());
+}
