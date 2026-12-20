@@ -4,7 +4,9 @@
 .SH NAME
 rars\-delete \- Delete members from an archive
 .SH SYNOPSIS
-\fBrars delete\fR [\fB\-p\fR|\fB\-\-password\fR] [\fB\-\-threads\fR] [\fB\-\-password\-file\fR] [\fB\-\-progress\fR] [\fB\-\-temp\-dir\fR] [\fB\-T\fR|\fB\-\-files\-from\fR] [\fB\-\-legacy\-name\-encoding\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIARCHIVE\fR> [\fINAME\fR] 
+\fBrars delete\fR [OPTIONS] <ARCHIVE> [NAME]...
+.br
+rars d [OPTIONS] <ARCHIVE> [NAME]...
 .SH DESCRIPTION
 Delete members from an archive
 .PP
@@ -58,4 +60,4 @@ Print version
 Archive to delete from
 .TP
 [\fINAME\fR]
-Members to delete, as named in the archive
+Member names to delete (at least one unless \-\-files\-from is given)

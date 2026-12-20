@@ -6,6 +6,13 @@ if grep -E '(^|/)SFXSRC[.]EXE$|^benches/' <<< "$package_files"; then
     echo 'Unexpected files in the rars crate package' >&2
     exit 1
 fi
+cli_files=$(cargo package -p rars-cli --list)
+for asset in crates/rars-cli/{man/*.1,completions/*,tests/support/test_cli_tty.py}; do
+    if ! grep -Fxq "${asset#crates/rars-cli/}" <<< "$cli_files"; then
+        echo "Missing from the rars-cli crate: $asset" >&2
+        exit 1
+    fi
+done
 if [[ ${1:-} == --package-only ]]; then
     exit 0
 fi

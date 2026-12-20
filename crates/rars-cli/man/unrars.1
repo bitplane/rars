@@ -36,7 +36,10 @@ may hold the wildcards
 and
 .BR ? ,
 which match archives in its directory.
-A multi\-volume set is read from whichever of its volumes is named.
+If a name without an extension does not exist, unrars tries appending
+.BR .rar .
+When extracting, testing or printing a multi\-volume set, unrars looks
+for the first volume even if a later volume was named.
 .PP
 Each
 .I file
@@ -50,6 +53,7 @@ and its
 reaches into subdirectories.
 .BI @ listfile
 reads masks from a file, one to a line.
+Masks are case sensitive except on Windows, where ASCII case is ignored.
 With no masks, every member is selected.
 .PP
 The last word is where to extract to if it ends in a path separator or, when
@@ -119,9 +123,9 @@ Ask for the password before starting.
 .B \-p\-
 Do not ask for a password.
 .IP
-Without
-.B \-p
-an archive that needs a password asks for one on the terminal.
+By default, unrars prompts only when a password is needed.
+It reads the password without echo on a terminal, or from one line of
+standard input when redirected.
 .TP
 .B \-kb
 Keep broken extracted files, with what could be read of them, and read past
@@ -133,7 +137,7 @@ Extract older file versions too.
 .B \-v
 With
 .B l
-and its kin, list every volume of a set, not only the one named.
+and other listing commands, list the named volume and subsequent volumes.
 .TP
 .B \-vp
 Ask before each later volume, and wait for the answer on standard input.
@@ -224,14 +228,14 @@ The letters combine, as in
 Switches that would change which files are written, or where, in ways unrars
 does not support are refused with exit code 7, rather than ignored:
 .TP
-.BR \-ta ", " \-tb ", " \-tn ", " \-to ", " \-sl ", " \-sm ", " \-e "\fIattr\fR, " \-f ", " \-u
+.BR \-ta ", " \-tb ", " \-tn ", " \-to ", " \-sl ", " \-sm ", " \-e+ "\fIattr\fR, " \-e "\fInumber\fR, " \-f ", " \-u
 Filters by time, size, attributes or freshness.
 .TP
 .BR \-cl ", " \-cu
 Case changes to the names written.
 .TP
 .BR \-ad1 ", " \-ad2 ", " \-ep1 " to " \-ep4
-Absolute paths.
+Changes to the destination directory or stored paths.
 .PP
 Other
 .B unrar
@@ -256,14 +260,22 @@ A volume of a multi\-volume set is missing.
 .B 7
 Invalid command line, or a refused switch.
 .TP
+.B 9
+Cannot create an extracted member because its path is unsafe.
+.TP
 .B 10
 No files were selected.
 .TP
 .B 11
-Wrong password.
+Missing or incorrect password.
 .TP
 .B 12
 Standard input closed while unrars was asking on it.
+.TP
+.B 13
+Bad archive, such as a file named with a
+.B .rar
+extension that contains no RAR archive when tested or extracted.
 .TP
 .B 141
 Whatever was reading standard output closed it.

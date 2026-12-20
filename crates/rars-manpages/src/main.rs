@@ -6,18 +6,22 @@
 //! without clap, and is left alone here.
 //!
 //! Usage: `rars-manpages [ROOT]`, where ROOT holds `man/` and `completions/`
-//! and defaults to the workspace root.
+//! and defaults to the rars-cli crate directory.
 
 use clap_complete::{Generator, Shell};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+fn cli_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars-cli")
+}
+
 fn main() -> io::Result<()> {
     let root = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        .unwrap_or_else(cli_root);
     let mut command = rars_cli::command();
     // Fills in what subcommands inherit: global options, bin names such as
     // `rars add` and display names such as `rars-add`.
@@ -44,12 +48,22 @@ fn write_man_pages(command: &clap::Command, dir: &Path) -> io::Result<()> {
             .filter(|subcommand| !subcommand.is_hide_set())
             .cloned(),
     );
-    for page in pages {
+    for mut page in pages {
         let title = page
             .get_display_name()
             .unwrap_or(page.get_name())
             .to_owned();
-        let man = clap_mangen::Man::new(page);
+        // clap_mangen's default synopsis loses repeated arguments and minimum counts.
+        let usage = page.render_usage().to_string();
+        let usage = usage.trim_start_matches("Usage: ");
+        let mut synopsis = usage.to_owned();
+        for alias in page.get_visible_aliases() {
+            let name = format!("{} {}", command.get_name(), page.get_name());
+            let short = format!("{} {alias}", command.get_name());
+            synopsis.push('\n');
+            synopsis.push_str(&usage.replacen(&name, &short, 1));
+        }
+        let man = clap_mangen::Man::new(page.override_usage(synopsis));
         let mut roff = Vec::new();
         man.render(&mut roff)?;
         let roff = String::from_utf8(roff).map_err(io::Error::other)?;
@@ -95,7 +109,7 @@ fn finish_page(roff: &str, title: &str) -> String {
 
 /// One script per shell, under the file name clap_complete gives it.
 fn write_completions(command: &mut clap::Command, dir: &Path) -> io::Result<()> {
-    if dir.exists() {
+    if dir.exists() && !dir.is_symlink() {
         fs::remove_dir_all(dir)?;
     }
     fs::create_dir_all(dir)?;
@@ -144,7 +158,7 @@ mod tests {
     /// changed option needs `just manpages` and the result committed.
     #[test]
     fn committed_pages_and_completions_are_up_to_date() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = cli_root();
         let out = std::env::temp_dir().join(format!("rars-manpages-{}", std::process::id()));
         let mut command = rars_cli::command();
         command.build();

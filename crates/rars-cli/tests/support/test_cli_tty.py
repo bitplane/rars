@@ -8,7 +8,6 @@ import signal
 import subprocess
 import sys
 import time
-import tempfile
 import termios
 
 
@@ -92,28 +91,27 @@ assert sys.stdin.readline() == 'terminal-secret\\n'
     assert b"terminal-secret" not in output, "harness sent input before echo was disabled"
 
 
-def progress_suite(binary, root):
-    with tempfile.TemporaryDirectory(prefix="cli-progress-", dir=root / "target") as name:
-        directory = Path(name)
-        source = directory / "input"
-        source.write_bytes(b"payload" * 100)
-        for version in ["rar15", "rar50"]:
-            archive = directory / f"{version}.rar"
-            code, output, _ = run_terminal(binary, ["--threads", "1", "--progress", "always", "add", "--format", version, "--store", str(archive), str(source)])
-            assert code == 0, (code, output)
-            assert archive.is_file()
-            result = subprocess.run([binary, "--threads", "1", "test", str(archive)], capture_output=True, timeout=15)
-            assert result.returncode == 0, result.stderr
+def progress_suite(binary, directory):
+    source = directory / "input"
+    source.write_bytes(b"payload" * 100)
+    for version in ["rar15", "rar50"]:
+        archive = directory / f"{version}.rar"
+        code, output, _ = run_terminal(binary, ["--threads", "1", "--progress", "always", "add", "--format", version, "--store", str(archive), str(source)])
+        assert code == 0, (code, output)
+        assert archive.is_file()
+        result = subprocess.run([binary, "--threads", "1", "test", str(archive)], capture_output=True, timeout=15)
+        assert result.returncode == 0, result.stderr
     print("terminal progress creation and verification passed")
 
 
 def main():
     binary = os.path.abspath(sys.argv[1])
-    root = Path(__file__).resolve().parent.parent
-    if len(sys.argv) > 2 and sys.argv[2] == "progress":
-        progress_suite(binary, root)
+    suite, directory = sys.argv[2:]
+    if suite == "progress":
+        progress_suite(binary, Path(directory))
         return
-    fixtures = root / "crates/rars/tests/fixtures/rar15_40/encrypted"
+    assert suite == "password"
+    fixtures = Path(directory)
     prompt_readiness_regression()
     header = fixtures / "header_rar300_password.rar"
     prompted(binary, header, b"password", 0)

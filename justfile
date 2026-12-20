@@ -35,9 +35,8 @@ npm:
     ./scripts/build-npm.sh
     node scripts/test-npm-package.js
 
-# Regenerate the rars man pages in man/ and the shell completions in
-# completions/ from its clap definition, after changing a command or option.
-# Commit what changes: CI fails if they differ. man/unrars.1 is written by hand.
+# Regenerate the man pages and shell completions in crates/rars-cli.
+# Commit the changes. CI checks generated files. man/unrars.1 is hand-written.
 manpages:
     cargo run -p rars-manpages --locked
 

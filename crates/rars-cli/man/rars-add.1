@@ -4,7 +4,9 @@
 .SH NAME
 rars\-add \- Create an archive, or add to one that exists
 .SH SYNOPSIS
-\fBrars add\fR [\fB\-p\fR|\fB\-\-password\fR] [\fB\-\-threads\fR] [\fB\-\-password\-file\fR] [\fB\-\-progress\fR] [\fB\-\-format\fR] [\fB\-\-store\fR] [\fB\-\-level\fR] [\fB\-\-dict\-size\fR] [\fB\-\-memory\-limit\fR] [\fB\-\-max\-memory\fR] [\fB\-\-temp\-dir\fR] [\fB\-\-solid\fR] [\fB\-\-encrypt\-headers\fR] [\fB\-\-quick\-open\fR] [\fB\-\-blake2sp\fR] [\fB\-\-comment\fR] [\fB\-\-archive\-name\fR] [\fB\-\-file\-comment\fR] [\fB\-\-recovery\-percent\fR] [\fB\-\-volume\-size\fR] [\fB\-\-delta\-filter\fR] [\fB\-\-e8\-filter\fR] [\fB\-\-e8e9\-filter\fR] [\fB\-\-itanium\-filter\fR] [\fB\-\-rgb\-filter\fR] [\fB\-\-audio\-filter\fR] [\fB\-\-arm\-filter\fR] [\fB\-\-auto\-filter\fR] [\fB\-\-no\-filter\fR] [\fB\-\-ppmd\fR] [\fB\-C\fR|\fB\-\-base\-dir\fR] [\fB\-T\fR|\fB\-\-files\-from\fR] [\fB\-\-archive\-prefix\fR] [\fB\-\-legacy\-name\-encoding\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] <\fIARCHIVE\fR> [\fIFILE\fR] 
+\fBrars add\fR [OPTIONS] <ARCHIVE> [FILE]...
+.br
+rars a [OPTIONS] <ARCHIVE> [FILE]...
 .SH DESCRIPTION
 Create an archive, or add to one that exists
 .PP
@@ -171,4 +173,4 @@ Print version
 Archive to create, or to add to if it exists
 .TP
 [\fIFILE\fR]
-Files (and directories) to add to the archive
+Files and directories to add (at least one unless \-\-files\-from is given)
