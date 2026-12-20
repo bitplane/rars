@@ -777,3 +777,38 @@ jobs:
             dist/*.zip
             dist/*.whl
             dist/*.tgz
+
+  dispatch-packages:
+    name: Trigger downstream package updates
+    needs: [verify-tag, publish-github-release]
+    if: >-
+      !cancelled()
+      && needs.publish-github-release.result == 'success'
+      && !contains(needs.verify-tag.outputs.version, '-')
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - name: Create packaging app token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        with:
+          client-id: ${{ vars.PACKAGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PACKAGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: homebrew-tap,scoop-bucket,aur
+          permission-actions: write
+
+      - name: Dispatch stable release checks
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          status=0
+          for target in homebrew-tap:brew.yml scoop-bucket:rars.yml aur:rars-cli.yml; do
+            repo="${target%:*}"
+            workflow="${target#*:}"
+            if ! gh api --method POST "repos/$GITHUB_REPOSITORY_OWNER/$repo/actions/workflows/$workflow/dispatches" -f ref=main; then
+              echo "::error::Failed to dispatch $repo/$workflow"
+              status=1
+            fi
+          done
+          exit "$status"
