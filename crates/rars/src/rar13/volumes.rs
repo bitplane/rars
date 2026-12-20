@@ -146,36 +146,12 @@ fn extract_split_walk(
                     "RAR 1.3 split entry unpacked size changed",
                 ));
             }
-            let actual = checksum.finish();
-            if actual != last.header.file_crc {
-                return Err(Error::CrcMismatch {
-                    expected: last.header.file_crc,
-                    actual,
-                });
-            }
+            last.check_checksum(checksum.finish())?;
             options.check_cancelled()
         })
         .map_err(|error| first.entry_error("extracting", error))
         .map_err(|error| walk.failure.take().unwrap_or(error))?;
     Ok(writer)
-}
-
-fn packed_reader<'a>(
-    chain: LazyChain<'a>,
-    encrypted: bool,
-    password: Option<&[u8]>,
-) -> Result<PackedReader<'a>> {
-    if !encrypted {
-        return Ok(PackedReader::Plain(chain));
-    }
-    crate::crypto::require_encryption()?;
-    let password = password.ok_or(Error::NeedPassword)?;
-    // RAR 1.402 encrypts the logical packed stream continuously across
-    // split volumes; restarting the cipher at each part corrupts it.
-    Ok(PackedReader::Encrypted(Rar13DecryptReader::new(
-        chain,
-        Rar13Cipher::for_password(password)?,
-    )))
 }
 
 /// RAR 1.3 split members, for the shared [`SplitWalk`](crate::volume_extract::SplitWalk).

@@ -714,15 +714,8 @@ impl Archive {
         path: impl AsRef<Path>,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
-        options.check_cancelled()?;
         let path = path.as_ref();
-        let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
-        let scan_len = len.min(SFX_SCAN_LIMIT as u64) as usize;
-        let mut scan = vec![0; scan_len];
-        file.read_exact(&mut scan)?;
-        options.check_cancelled()?;
-        let sig = find_archive_start(&scan, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
+        let (mut file, len, sig) = crate::open_archive_path(path, &options)?;
         if sig.family != ArchiveFamily::Rar50Plus {
             return Err(Error::UnsupportedSignature);
         }
@@ -1091,19 +1084,7 @@ impl Archive {
                 // gone from the walk. Find its chunks in the raw bytes, as for
                 // an archive that doesn't parse.
                 Err(_) if self.truncation.is_some() && self.sfx_offset == 0 => {
-                    let bytes = self.read_range(0..self.source_len()?)?;
-                    let options = crate::recovery::rar5::InlineRepairOptions {
-                        password,
-                        control: control.clone(),
-                        record_range: None,
-                    };
-                    let (data, report) =
-                        crate::recovery::rar5::repair_inline_recovery_archive_with_report(
-                            &bytes, &options,
-                        )?;
-                    control.finish(control.write_all(writer, &data).map_err(Error::from))?;
-                    control.check()?;
-                    return Ok(report);
+                    return self.repair_whole_recovery_to(writer, password, None, &control);
                 }
                 Err(error) => return Err(error),
             };
@@ -1127,19 +1108,35 @@ impl Archive {
             {
                 return Ok(report);
             }
-            let bytes = self.read_range(0..self.source_len()?)?;
-            let options = crate::recovery::rar5::InlineRepairOptions {
+            self.repair_whole_recovery_to(
+                writer,
                 password,
-                control: control.clone(),
-                record_range: Some(recovery.block.data_range.clone()),
-            };
-            let (data, report) = crate::recovery::rar5::repair_inline_recovery_archive_with_report(
-                &bytes, &options,
-            )?;
-            control.finish(control.write_all(writer, &data).map_err(Error::from))?;
-            control.check()?;
-            Ok(report)
+                Some(recovery.block.data_range.clone()),
+                &control,
+            )
         }
+    }
+
+    /// Repairs the archive read whole, as an archive that does not parse is.
+    #[cfg(feature = "recovery")]
+    fn repair_whole_recovery_to(
+        &self,
+        writer: &mut dyn Write,
+        password: Option<&[u8]>,
+        record_range: Option<Range<usize>>,
+        control: &crate::read_control::ReadControl,
+    ) -> Result<crate::RecoveryRepairReport> {
+        let bytes = self.read_range(0..self.source_len()?)?;
+        let options = crate::recovery::rar5::InlineRepairOptions {
+            password,
+            control: control.clone(),
+            record_range,
+        };
+        let (data, report) =
+            crate::recovery::rar5::repair_inline_recovery_archive_with_report(&bytes, &options)?;
+        control.finish(control.write_all(writer, &data).map_err(Error::from))?;
+        control.check()?;
+        Ok(report)
     }
 
     #[cfg(feature = "recovery")]
@@ -1190,21 +1187,17 @@ impl Archive {
                 control,
             )?;
 
-        self.copy_repair_range(0..prefix_start, writer, control)?;
-        let mut cursor = 0usize;
+        let read = |range| self.read_range(range);
+        copy_source_range(&read, 0..prefix_start, writer, control)?;
+        write_repaired_prefix(
+            &read,
+            prefix_start..prefix_end,
+            &repaired_shards,
+            writer,
+            control,
+        )?;
+        copy_source_range(&read, prefix_end..source_len, writer, control)?;
         let data_repaired = !repaired_shards.is_empty();
-        for (range, data) in repaired_shards {
-            control.check()?;
-            self.copy_repair_range(
-                prefix_start + cursor..prefix_start + range.start,
-                writer,
-                control,
-            )?;
-            control.finish(control.write_all(writer, &data).map_err(Error::from))?;
-            cursor = range.end;
-        }
-        self.copy_repair_range(prefix_start + cursor..prefix_end, writer, control)?;
-        self.copy_repair_range(prefix_end..source_len, writer, control)?;
         control.check()?;
         Ok(crate::RecoveryRepairReport {
             changed: data_repaired,
@@ -1285,16 +1278,6 @@ impl Archive {
         }
         Ok(true)
     }
-
-    #[cfg(feature = "recovery")]
-    fn copy_repair_range(
-        &self,
-        range: Range<usize>,
-        writer: &mut dyn Write,
-        control: &crate::read_control::ReadControl,
-    ) -> Result<()> {
-        copy_source_range(&|range| self.read_range(range), range, writer, control)
-    }
 }
 
 /// Reads a byte range of an archive being repaired.
@@ -1314,6 +1297,26 @@ fn copy_source_range(
         control.finish(control.write_all(writer, &data).map_err(Error::from))?;
     }
     control.check()
+}
+
+/// Copies `prefix` from `read`, with each of `shards`, placed relative to the
+/// prefix's start, in place of the bytes it repairs.
+#[cfg(feature = "recovery")]
+fn write_repaired_prefix(
+    read: SourceRead<'_>,
+    prefix: Range<usize>,
+    shards: &[(Range<usize>, Vec<u8>)],
+    writer: &mut dyn Write,
+    control: &crate::read_control::ReadControl,
+) -> Result<()> {
+    let mut cursor = prefix.start;
+    for (range, bytes) in shards {
+        control.check()?;
+        copy_source_range(read, cursor..prefix.start + range.start, writer, control)?;
+        control.finish(control.write_all(writer, bytes).map_err(Error::from))?;
+        cursor = prefix.start + range.end;
+    }
+    copy_source_range(read, cursor..prefix.end, writer, control)
 }
 
 /// A failed read during repair, kept as the error it was.
@@ -1356,14 +1359,7 @@ fn stream_record_repair(
     let rebuild =
         !complete && recovery::record_rebuild_admitted(layout.plan, protected as u64, len as u64);
 
-    let mut cursor = 0usize;
-    for (range, bytes) in &repaired {
-        control.check()?;
-        copy_source_range(read, cursor..range.start, writer, control)?;
-        control.finish(control.write_all(writer, bytes).map_err(Error::from))?;
-        cursor = range.end;
-    }
-    copy_source_range(read, cursor..protected, writer, control)?;
+    write_repaired_prefix(read, 0..protected, &repaired, writer, control)?;
     if rebuild {
         copy_source_range(read, protected..record.start, writer, control)?;
         let mut body = RepairedPrefix {
@@ -1776,8 +1772,7 @@ pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Sen
         // Published only if it parses, as the in-memory repair returns only then.
         crate::ArchiveReader::read_path_with_options(&written, options)?;
         control.check()?;
-        std::fs::rename(&written, path)?;
-        pending.path = None;
+        pending.publish(path)?;
         Ok(report)
     }
 }
@@ -2473,10 +2468,6 @@ fn attach_file_crypto(
     }
     #[cfg(feature = "encryption")]
     {
-        if !cfg!(feature = "encryption") {
-            return Ok(());
-        }
-
         // Called once for each freshly parsed file or service header.
         if !file.encrypted {
             return Ok(());
@@ -2484,7 +2475,17 @@ fn attach_file_crypto(
         let Some(password) = password else {
             return Ok(());
         };
-        let encryption = file.encryption.as_ref().ok_or(Error::InvalidHeader(
+        file.crypto = Some(file.derive_crypto(password, key_cache)?);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "encryption")]
+impl FileHeader {
+    /// Derives the member's keys from `password` and checks them against its
+    /// password check value.
+    fn derive_crypto(&self, password: &[u8], key_cache: &KeyCache) -> Result<FileCryptoState> {
+        let encryption = self.encryption.as_ref().ok_or(Error::InvalidHeader(
             "RAR 5 encrypted file is missing encryption record",
         ))?;
         if encryption.version != 0 {
@@ -2498,11 +2499,10 @@ fn attach_file_crypto(
             keys.check_password(&check_value)
                 .map_err(map_rar50_crypto_error)?;
         }
-        file.crypto = Some(FileCryptoState {
+        Ok(FileCryptoState {
             keys,
             iv: encryption.iv,
-        });
-        Ok(())
+        })
     }
 }
 

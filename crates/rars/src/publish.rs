@@ -42,12 +42,7 @@ pub fn write_file(destination: &Path, bytes: &[u8]) -> crate::Result<()> {
     // Closed before the rename, which Windows refuses on an open file.
     drop(output);
     // Dropping `pending` removes the new file unless the rename took it.
-    fs::rename(
-        pending.path.as_ref().expect("a new pending file"),
-        destination,
-    )?;
-    pending.path = None;
-    Ok(())
+    pending.publish(destination)
 }
 
 /// Syncs the closed file at `staged` if renaming it onto `destination`
