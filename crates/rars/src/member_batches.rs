@@ -85,7 +85,7 @@ impl<M> Decoded<M> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode(
         meta: M,
-        name: &[u8],
+        name: impl Fn(&M) -> &[u8],
         verification: bool,
         budget: &mut crate::output_limit::OutputBudget,
         allowance: &crate::codec::workspace::Allowance,
@@ -94,11 +94,11 @@ impl<M> Decoded<M> {
         decode: impl FnOnce(&mut dyn Write) -> Result<()>,
     ) -> Result<Self> {
         if verification {
-            budget.run(name, std::io::sink(), |writer| decode(writer))?;
+            budget.run(name(&meta), std::io::sink(), |writer| decode(writer))?;
             return Ok(Self::Opened(meta));
         }
         let mut data = spares.take(usize::try_from(size).unwrap_or(usize::MAX), allowance);
-        budget.run(name, &mut data, |writer| decode(writer))?;
+        budget.run(name(&meta), &mut data, |writer| decode(writer))?;
         Ok(Self::File { meta, data })
     }
 }
@@ -475,7 +475,7 @@ enum Written<M> {
 /// before it has settled, so the caller sees each link once the members
 /// before it are verified and before any member after it is opened, as in
 /// sequential extraction.
-fn write_on_workers<F: Family>(
+fn write_on_workers<F: Sequential>(
     family: &F,
     members: &[(&F::File, u64)],
     run: &Run<'_>,
@@ -598,20 +598,28 @@ pub(crate) trait Family: Sync {
         }
     }
     /// What decoded results not yet published may hold together.
-    fn capacity(&self, options: &crate::ArchiveReadOptions<'_>) -> u64;
+    fn capacity(&self, _options: &crate::ArchiveReadOptions<'_>) -> u64 {
+        LEGACY_BATCH_BYTES
+    }
     fn plan(&self, file: &Self::File, run: &Run<'_>) -> Plan;
     /// What a member holds while it decodes, for workspace admission.
     fn hint(&self, file: &Self::File, run: &Run<'_>) -> u64;
     /// Admitted only once every member before it has settled, and made as it is.
-    fn is_link(&self, file: &Self::File, run: &Run<'_>) -> bool;
+    fn is_link(&self, _file: &Self::File, _run: &Run<'_>) -> bool {
+        false
+    }
     fn link(
         &self,
-        file: &Self::File,
-        run: &Run<'_>,
-        open: &mut OpenOn<'_, Self::Meta>,
-        links: Links<'_>,
-    ) -> Result<()>;
+        _file: &Self::File,
+        _run: &Run<'_>,
+        _open: &mut OpenOn<'_, Self::Meta>,
+        _links: Links<'_>,
+    ) -> Result<()> {
+        unreachable!("only a member is_link takes is linked")
+    }
     fn meta(&self, file: &Self::File) -> Self::Meta;
+    /// The bytes a member decodes to.
+    fn unpacked_size(file: &Self::File) -> u64;
     fn name(meta: &Self::Meta) -> &[u8];
     /// What sequential extraction checks before it opens a member's output.
     fn check(
@@ -622,20 +630,69 @@ pub(crate) trait Family: Sync {
         links: LinkMode,
         options: &crate::ArchiveReadOptions<'_>,
     ) -> Result<()>;
-    /// Writes and closes a member's output on its worker.
+    /// Writes and closes a member's output on its worker, through a session
+    /// of its own. Members reach workers only when they decode independently,
+    /// so the session never carries a solid chain.
     fn write(
         &self,
         file: &Self::File,
         meta: &Self::Meta,
         writer: Box<dyn Write + Send>,
         run: &Run<'_>,
-    ) -> Result<()>;
+    ) -> Result<()>
+    where
+        Self: Sequential + Sized,
+    {
+        let options = run.options;
+        options.check_cancelled()?;
+        if Self::is_directory(meta) {
+            return Ok(());
+        }
+        let mut budget = crate::output_limit::OutputBudget::new(options);
+        budget.control.share_vm_work(&run.publication);
+        let mut session = self.session(&options, &run.allowance, &budget.control);
+        budget.run_verified(Self::name(meta), writer, |writer| {
+            self.decode_into(file, &mut session, writer)
+        })?;
+        options.check_cancelled()
+    }
+    /// Decodes a member on its worker, through a session of its own.
     fn decode(
         &self,
         file: &Self::File,
         run: &Run<'_>,
         allowance: &crate::codec::workspace::Allowance,
-    ) -> Result<Decoded<Self::Meta>>;
+    ) -> Result<Decoded<Self::Meta>>
+    where
+        Self: Sequential + Sized,
+    {
+        let options = run.options;
+        options.check_cancelled()?;
+        // Split members are planned inline, never onto a worker.
+        let meta = self.meta(file);
+        if Self::is_directory(&meta) {
+            return Ok(Decoded::Opened(meta));
+        }
+        let mut budget = crate::output_limit::OutputBudget::new(options);
+        // Members on workers draw custom VM program work from one budget for
+        // the whole extraction, as sequential extraction does.
+        budget.control.share_vm_work(&run.publication);
+        self.check(file, &meta, &budget, run.links, &options)?;
+        let mut session = self.session(&options, allowance, &budget.control);
+        Decoded::decode(
+            meta,
+            Self::name,
+            run.verification,
+            &mut budget,
+            allowance,
+            &run.spares,
+            Self::unpacked_size(file),
+            |writer| {
+                self.decode_into(file, &mut session, writer)?;
+                options.check_cancelled()
+            },
+        )
+    }
     fn publish(
         &self,
         _: &Self::File,
@@ -660,7 +717,12 @@ pub(crate) trait Family: Sync {
         run: &Run<'_>,
         open: &mut OpenOn<'_, Self::Meta>,
         links: Links<'_>,
-    ) -> Result<()>;
+    ) -> Result<()>
+    where
+        Self: Sequential + Sized,
+    {
+        inline(self, file, run, open, links)
+    }
     fn member(file: &Self::File) -> crate::ArchiveMember;
     /// A member's details as every family reports them.
     fn common(meta: &Self::Meta) -> crate::ExtractedEntryMeta;
@@ -680,6 +742,38 @@ pub(crate) fn legacy_plan(split: bool, directory: bool, size: u64, run: &Run<'_>
     } else {
         Plan::Batch(size)
     }
+}
+
+/// [`Family::hint`] for the legacy families: a stored member is held whole
+/// unless `streamed` to a sink or an opened output, and a compressed one
+/// holds its output, capped at `streamed_cap` when streamed, a packed window
+/// and its decoder's `window`.
+pub(crate) fn legacy_hint(
+    directory: bool,
+    stored: bool,
+    size: u64,
+    packed: u64,
+    streamed: bool,
+    streamed_cap: u64,
+    window: u64,
+) -> u64 {
+    if directory || (streamed && stored) {
+        return 0;
+    }
+    if stored {
+        return size;
+    }
+    let output = if streamed {
+        size.min(streamed_cap)
+    } else {
+        size
+    };
+    // Packed input is read through a fixed window, not whole.
+    let packed = packed.min(crate::codec::packed_window::PACKED_WINDOW as u64);
+    output
+        .saturating_add(packed)
+        .saturating_add(window)
+        .saturating_add(8192)
 }
 
 /// Whether members decode in one session in archive order rather than independently.
@@ -703,7 +797,7 @@ pub(crate) enum Settles {
 }
 
 /// Extracts `files`, which decode independently, side by side; with `settling`, outputs open on the workers where they can.
-pub(crate) fn extract_parallel<'f, F: Family>(
+pub(crate) fn extract_parallel<'f, F: Sequential>(
     family: &F,
     files: impl IntoIterator<Item = &'f F::File>,
     options: crate::ArchiveReadOptions<'_>,
@@ -1237,7 +1331,7 @@ mod tests {
             let mut budget = crate::output_limit::OutputBudget::new(options);
             let decoded = Decoded::decode(
                 (),
-                b"member",
+                |_| b"member",
                 false,
                 &mut budget,
                 &Allowance::default(),
