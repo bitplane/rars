@@ -485,11 +485,9 @@ struct ArchiveWriter<'a> {
     patches: bool,
 }
 
-impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
+impl<'a> crate::legacy_write::Windowed<'a> for ArchiveWriter<'a> {
     type Member = Member<'a>;
     type Coded = EncodedMember<'a>;
-    type Writing = ();
-    type Chain = Unpack15Encoder;
 
     // The coder is serial, so members behind a streaming one code beside it.
     const STREAMS_ALONE: bool = false;
@@ -505,6 +503,69 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
     fn is_copied(member: &'a Member<'a>) -> bool {
         member.copied.is_some()
     }
+
+    fn admission(
+        &self,
+        member: &'a Member<'a>,
+        behind_stream: bool,
+        work: &WorkTracker<'_>,
+    ) -> Result<crate::legacy_write::Admission> {
+        work.check()?;
+        let unpacked_size = measure(member)? as u64;
+        let compresses = self.coding.compresses();
+        let large = compresses
+            && unpacked_size > self.stream_above
+            && member.bytes.source().is_some()
+            && member.copied.is_none();
+        // The coder is serial, so a large member behind one that streams is
+        // packed into a spool on the pool, beside it, rather than wait to
+        // stream in turn. A spool quota fails rather than waits, so under
+        // one each large member streams.
+        let streams = large && (!behind_stream || self.resources.max_spool_bytes().is_some());
+        let charge = if member.file_attr & 0x10 != 0 {
+            None
+        } else if member.copied.is_some() {
+            Some(WRITE_WORKSPACE)
+        } else if large {
+            Some(streamed_workspace())
+        } else {
+            Some(member_workspace(unpacked_size, compresses))
+        };
+        Ok(crate::legacy_write::Admission {
+            unpacked_size,
+            streams,
+            charge,
+        })
+    }
+
+    fn code(
+        &self,
+        member: &'a Member<'a>,
+        _unpacked_size: u64,
+        permit: Option<crate::streaming::MemoryPermit>,
+        work: &WorkTracker<'_>,
+    ) -> Result<EncodedMember<'a>> {
+        encode_member(
+            member,
+            self.options,
+            &self.coding,
+            self.encode_options,
+            None,
+            self.resources,
+            work,
+            self.stream_above,
+            self.patches,
+            None,
+            permit,
+        )
+        .map(|encoded| encoded.expect("only a member that streams goes in place"))
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
+    }
+}
+
+impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
+    type Writing = ();
+    type Chain = Unpack15Encoder;
 
     fn encrypts(&self, members: &'a [Member<'a>]) -> bool {
         members.iter().any(|member| member.password.is_some())
@@ -594,64 +655,6 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
 
     fn write_end(&self, _: &mut (), _: &mut CancellableOutput<'_, '_>) -> Result<()> {
         Ok(())
-    }
-
-    fn admission(
-        &self,
-        member: &'a Member<'a>,
-        behind_stream: bool,
-        work: &WorkTracker<'_>,
-    ) -> Result<crate::legacy_write::Admission> {
-        work.check()?;
-        let unpacked_size = measure(member)? as u64;
-        let compresses = self.coding.compresses();
-        let large = compresses
-            && unpacked_size > self.stream_above
-            && member.bytes.source().is_some()
-            && member.copied.is_none();
-        // The coder is serial, so a large member behind one that streams is
-        // packed into a spool on the pool, beside it, rather than wait to
-        // stream in turn. A spool quota fails rather than waits, so under
-        // one each large member streams.
-        let streams = large && (!behind_stream || self.resources.max_spool_bytes().is_some());
-        let charge = if member.file_attr & 0x10 != 0 {
-            None
-        } else if member.copied.is_some() {
-            Some(WRITE_WORKSPACE)
-        } else if large {
-            Some(streamed_workspace())
-        } else {
-            Some(member_workspace(unpacked_size, compresses))
-        };
-        Ok(crate::legacy_write::Admission {
-            unpacked_size,
-            streams,
-            charge,
-        })
-    }
-
-    fn code(
-        &self,
-        member: &'a Member<'a>,
-        _unpacked_size: u64,
-        permit: Option<crate::streaming::MemoryPermit>,
-        work: &WorkTracker<'_>,
-    ) -> Result<EncodedMember<'a>> {
-        encode_member(
-            member,
-            self.options,
-            &self.coding,
-            self.encode_options,
-            None,
-            self.resources,
-            work,
-            self.stream_above,
-            self.patches,
-            None,
-            permit,
-        )
-        .map(|encoded| encoded.expect("only a member that streams goes in place"))
-        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
     }
 
     fn write(
