@@ -47,6 +47,19 @@ impl<C> PendingArchive<C> {
             file,
         ))
     }
+
+    /// Renames the file over `destination`. On failure it is still removed
+    /// when this is dropped.
+    pub(crate) fn publish(&mut self, destination: &Path) -> Result<()> {
+        fs::rename(
+            self.path
+                .as_ref()
+                .expect("the pending archive is not yet published"),
+            destination,
+        )?;
+        self.path = None;
+        Ok(())
+    }
 }
 
 impl<C> Drop for PendingArchive<C> {

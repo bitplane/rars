@@ -639,15 +639,8 @@ impl Archive {
         path: impl AsRef<Path>,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
-        options.check_cancelled()?;
         let path = path.as_ref();
-        let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
-        let scan_len = len.min(SFX_SCAN_LIMIT as u64) as usize;
-        let mut scan = vec![0; scan_len];
-        file.read_exact(&mut scan)?;
-        options.check_cancelled()?;
-        let sig = find_archive_start(&scan, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
+        let (file, len, sig) = crate::open_archive_path(path, &options)?;
         if sig.family != ArchiveFamily::Rar13 {
             return Err(Error::UnsupportedSignature);
         }
@@ -1160,7 +1153,10 @@ impl Entry {
     }
 
     pub fn verify_checksum(&self, data: &[u8]) -> Result<()> {
-        let actual = file_checksum(data);
+        self.check_checksum(file_checksum(data))
+    }
+
+    fn check_checksum(&self, actual: u16) -> Result<()> {
         if actual == self.header.file_crc {
             Ok(())
         } else {
@@ -1169,6 +1165,15 @@ impl Entry {
                 actual,
             })
         }
+    }
+
+    fn packed_reader<'a>(
+        &self,
+        archive: &'a Archive,
+        password: Option<&[u8]>,
+    ) -> Result<PackedReader<'a>> {
+        let source = LazyChain::single(archive.range_reader(self.packed_range.clone())?);
+        packed_reader(source, self.is_encrypted(), password)
     }
 
     pub fn metadata(&self) -> ExtractedEntryMeta {
@@ -1190,17 +1195,7 @@ impl Entry {
         if self.is_empty_without_key(password) {
             return Ok(());
         }
-        let source = LazyChain::single(archive.range_reader(self.packed_range.clone())?);
-        let mut reader = if self.is_encrypted() {
-            crate::crypto::require_encryption()?;
-            let password = password.ok_or(Error::NeedPassword)?;
-            PackedReader::Encrypted(Rar13DecryptReader::new(
-                source,
-                Rar13Cipher::for_password(password)?,
-            ))
-        } else {
-            PackedReader::Plain(source)
-        };
+        let mut reader = self.packed_reader(archive, password)?;
         let mut checksum = Rar13Checksum::new();
         crate::stored_copy::copy(
             &mut reader,
@@ -1211,15 +1206,7 @@ impl Entry {
             allowance,
         )?;
         checksum.verify_stored_length(self.header.unp_size)?;
-        let actual = checksum.finish();
-        if actual == self.header.file_crc {
-            Ok(())
-        } else {
-            Err(Error::CrcMismatch {
-                expected: self.header.file_crc,
-                actual,
-            })
-        }
+        self.check_checksum(checksum.finish())
     }
 
     fn write_compressed_to(
@@ -1238,19 +1225,7 @@ impl Entry {
             inner: out,
             checksum: &mut checksum,
         };
-        let mut packed = if self.is_encrypted() {
-            crate::crypto::require_encryption()?;
-            let password = password.ok_or(Error::NeedPassword)?;
-            let source = LazyChain::single(archive.range_reader(self.packed_range.clone())?);
-            PackedReader::Encrypted(Rar13DecryptReader::new(
-                source,
-                Rar13Cipher::for_password(password)?,
-            ))
-        } else {
-            PackedReader::Plain(LazyChain::single(
-                archive.range_reader(self.packed_range.clone())?,
-            ))
-        };
+        let mut packed = self.packed_reader(archive, password)?;
         unpack15.decode_member_from_reader(
             &mut packed,
             self.header.unp_size as usize,
@@ -1258,15 +1233,7 @@ impl Entry {
             self.cut_short,
             &mut checksum_writer,
         )?;
-        let actual = checksum.finish();
-        if actual == self.header.file_crc {
-            Ok(())
-        } else {
-            Err(Error::CrcMismatch {
-                expected: self.header.file_crc,
-                actual,
-            })
-        }
+        self.check_checksum(checksum.finish())
     }
 
     pub fn write_to(
@@ -1415,6 +1382,24 @@ impl Read for PackedReader<'_> {
             Self::Encrypted(reader) => reader.read(out),
         }
     }
+}
+
+fn packed_reader<'a>(
+    chain: LazyChain<'a>,
+    encrypted: bool,
+    password: Option<&[u8]>,
+) -> Result<PackedReader<'a>> {
+    if !encrypted {
+        return Ok(PackedReader::Plain(chain));
+    }
+    crate::crypto::require_encryption()?;
+    let password = password.ok_or(Error::NeedPassword)?;
+    // RAR 1.402 encrypts the logical packed stream continuously across
+    // split volumes; restarting the cipher at each part corrupts it.
+    Ok(PackedReader::Encrypted(Rar13DecryptReader::new(
+        chain,
+        Rar13Cipher::for_password(password)?,
+    )))
 }
 
 pub fn file_checksum(input: &[u8]) -> u16 {

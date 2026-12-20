@@ -47,13 +47,8 @@ enum Evidence {
 
 impl PasswordProbe {
     pub fn read_path(path: impl AsRef<Path>, options: ArchiveReadOptions<'_>) -> Result<Self> {
-        options.check_cancelled()?;
         let path = path.as_ref();
-        let mut file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
-        let signature =
-            crate::read_archive_signature(&mut file, len.min(SFX_SCAN_LIMIT as u64) as usize)?
-                .ok_or(Error::UnsupportedSignature)?;
+        let (mut file, len, signature) = crate::open_archive_path(path, &options)?;
         let available = (len - signature.offset as u64).min(HEADER_PREFIX_LEN as u64) as usize;
         let prefix = crate::io_util::read_exact_at(&mut file, signature.offset, available)?;
         let at_volume_end = signature.offset as u64 + available as u64 == len;

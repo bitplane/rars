@@ -152,21 +152,8 @@ impl FileHeader {
                     .map(|crypto| crypto.keys.clone())
                     .ok_or(Error::NeedPassword);
             };
-            let encryption = self.encryption.as_ref().ok_or(Error::InvalidHeader(
-                "RAR 5 encrypted file is missing encryption record",
-            ))?;
-            if encryption.version != 0 {
-                return Err(Error::UnsupportedFeature {
-                    version: crate::version::ArchiveVersion::Rar50,
-                    feature: "RAR 5 unknown file encryption version",
-                });
-            }
-            let keys = key_cache.rar50(password, encryption.salt, encryption.kdf_count)?;
-            if let Some(check_value) = encryption.check_value {
-                keys.check_password(&check_value)
-                    .map_err(super::map_rar50_crypto_error)?;
-            }
-            Ok(keys)
+            self.derive_crypto(password, key_cache)
+                .map(|crypto| crypto.keys)
         }
     }
 
@@ -320,43 +307,13 @@ impl FileHeader {
         data: &[u8],
         keys: Option<&Rar50Keys>,
     ) -> Result<()> {
-        if let Some(expected) = self
-            .data_crc32
-            .filter(|_| !self.blake2sp_supersedes_crc32())
-        {
-            let actual = crc32(data);
-            let actual = if self.uses_hash_mac() {
-                let keys = keys.ok_or(Error::InvalidHeader(
-                    "RAR 5 encrypted hash MAC needs encryption keys",
-                ))?;
-                keys.checked_crc_mac(actual)?
-            } else {
-                actual
-            };
-            if actual != expected {
-                return Err(Error::Crc32Mismatch { expected, actual });
-            }
-        }
-
+        self.check_crc32(|| crc32(data), keys)?;
         let Some(hash) = &self.hash else {
             return Ok(());
         };
         match hash.hash_type {
             0 if hash.data.len() == 32 => {
-                let actual = blake2sp::hash(data);
-                let actual = if self.uses_hash_mac() {
-                    let keys = keys.ok_or(Error::InvalidHeader(
-                        "RAR 5 encrypted hash MAC needs encryption keys",
-                    ))?;
-                    keys.checked_hash_mac(actual)?
-                } else {
-                    actual
-                };
-                if constant_time_eq(&hash.data, &actual) {
-                    Ok(())
-                } else {
-                    Err(Error::HashMismatch { hash_type: 0 })
-                }
+                self.check_blake2sp(&hash.data, blake2sp::hash(data), keys)
             }
             0 => Err(Error::InvalidHeader(
                 "RAR 5 BLAKE2sp hash record has invalid length",
@@ -371,37 +328,55 @@ impl FileHeader {
         hash: Option<([u8; 32], blake2sp::Hasher)>,
         keys: Option<&Rar50Keys>,
     ) -> Result<()> {
-        if let Some(expected) = self
+        self.check_crc32(|| crc.finish(), keys)?;
+        match hash {
+            Some((expected, hasher)) => self.check_blake2sp(&expected, hasher.finalize(), keys),
+            None => Ok(()),
+        }
+    }
+
+    /// Checks the stored CRC32 unless a BLAKE2sp hash supersedes it.
+    fn check_crc32(&self, actual: impl FnOnce() -> u32, keys: Option<&Rar50Keys>) -> Result<()> {
+        let Some(expected) = self
             .data_crc32
             .filter(|_| !self.blake2sp_supersedes_crc32())
-        {
-            let actual = if self.uses_hash_mac() {
-                let keys = keys.ok_or(Error::InvalidHeader(
-                    "RAR 5 encrypted hash MAC needs encryption keys",
-                ))?;
-                keys.checked_crc_mac(crc.finish())?
-            } else {
-                crc.finish()
-            };
-            if actual != expected {
-                return Err(Error::Crc32Mismatch { expected, actual });
-            }
+        else {
+            return Ok(());
+        };
+        let mut actual = actual();
+        if let Some(keys) = self.hash_mac_keys(keys)? {
+            actual = keys.checked_crc_mac(actual)?;
         }
-
-        if let Some((expected, hasher)) = hash {
-            let actual = if self.uses_hash_mac() {
-                let keys = keys.ok_or(Error::InvalidHeader(
-                    "RAR 5 encrypted hash MAC needs encryption keys",
-                ))?;
-                keys.checked_hash_mac(hasher.finalize())?
-            } else {
-                hasher.finalize()
-            };
-            if !constant_time_eq(&expected, &actual) {
-                return Err(Error::HashMismatch { hash_type: 0 });
-            }
+        if actual != expected {
+            return Err(Error::Crc32Mismatch { expected, actual });
         }
         Ok(())
+    }
+
+    fn check_blake2sp(
+        &self,
+        expected: &[u8],
+        mut actual: [u8; 32],
+        keys: Option<&Rar50Keys>,
+    ) -> Result<()> {
+        if let Some(keys) = self.hash_mac_keys(keys)? {
+            actual = keys.checked_hash_mac(actual)?;
+        }
+        if !constant_time_eq(expected, &actual) {
+            return Err(Error::HashMismatch { hash_type: 0 });
+        }
+        Ok(())
+    }
+
+    /// The keys that turn this member's checksums into MACs, or `None` when
+    /// it stores them plain.
+    fn hash_mac_keys<'k>(&self, keys: Option<&'k Rar50Keys>) -> Result<Option<&'k Rar50Keys>> {
+        if !self.uses_hash_mac() {
+            return Ok(None);
+        }
+        keys.map(Some).ok_or(Error::InvalidHeader(
+            "RAR 5 encrypted hash MAC needs encryption keys",
+        ))
     }
 
     /// Modification time in Unix seconds, using extraction's established

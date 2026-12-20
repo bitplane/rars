@@ -1871,8 +1871,7 @@ impl Archive {
             crate::publish::sync_if_replacing(&output, path)?;
             drop(output);
             control.check()?;
-            std::fs::rename(pending.path.as_ref().unwrap(), path)?;
-            pending.path = None;
+            pending.publish(path)?;
             Ok(report)
         }
     }
@@ -2060,8 +2059,7 @@ impl RecoveryRepairResult {
             crate::publish::sync_if_replacing(&output, path)?;
         }
         control.check()?;
-        std::fs::rename(pending.path.as_ref().unwrap(), path)?;
-        pending.path = None;
+        pending.publish(path)?;
         Ok(())
     }
 }
@@ -2207,13 +2205,8 @@ impl ArchiveReader {
         options: ArchiveReadOptions<'_>,
         key_cache: Arc<crate::key_cache::KeyCache>,
     ) -> Result<Archive> {
-        options.check_cancelled()?;
         let path = path.as_ref();
-        let mut file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
-        let signature = read_archive_signature(&mut file, len.min(SFX_SCAN_LIMIT as u64) as usize)?;
-        options.check_cancelled()?;
-        let signature = signature.ok_or(Error::UnsupportedSignature)?;
+        let (_, _, signature) = open_archive_path(path, &options)?;
         parse_source::parse(
             signature,
             parse_source::ParseSource::Path(path),
@@ -2221,6 +2214,20 @@ impl ArchiveReader {
             key_cache,
         )
     }
+}
+
+/// Opens `path` and finds where its archive starts, within the SFX scan limit.
+/// Returns the file and its length too.
+pub(crate) fn open_archive_path(
+    path: &Path,
+    options: &ArchiveReadOptions<'_>,
+) -> Result<(std::fs::File, u64, ArchiveSignature)> {
+    options.check_cancelled()?;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let signature = read_archive_signature(&mut file, len.min(SFX_SCAN_LIMIT as u64) as usize)?;
+    options.check_cancelled()?;
+    Ok((file, len, signature.ok_or(Error::UnsupportedSignature)?))
 }
 
 fn read_archive_signature(

@@ -1693,8 +1693,7 @@ impl Builder {
             crate::publish::sync_if_replacing(&output, path)?;
         }
         check_cancelled(progress.map(ProgressReporter))?;
-        fs::rename(pending.path.as_ref().unwrap(), path)?;
-        pending.path = None;
+        pending.publish(path)?;
         Ok(())
     }
 

@@ -2933,6 +2933,14 @@ impl Write for ChecksumSink {
 /// A member ready to be sliced across volumes.
 struct VolumeMember<'a> {
     name: &'a [u8],
+    fields: MemberFields,
+    payload_len: u64,
+    source: FragmentSource,
+}
+
+/// What every fragment header of a member repeats, besides its name and length.
+#[derive(Clone, Copy)]
+struct MemberFields {
     is_directory: bool,
     mtime: Option<u32>,
     mtime_nanoseconds: Option<u32>,
@@ -2943,10 +2951,32 @@ struct VolumeMember<'a> {
     crc32: u32,
     hash: Option<[u8; 32]>,
     compression_info: u64,
-    payload_len: u64,
-    source: FragmentSource,
     /// Encryption record for the file header, when the payload is encrypted.
     encryption: Option<([u8; 16], [u8; 16], [u8; 12])>,
+}
+
+impl MemberFields {
+    fn new(
+        entry: &ArchiveEntry,
+        unpacked_size: u64,
+        crc32: u32,
+        hash: Option<[u8; 32]>,
+        compression_info: u64,
+    ) -> Self {
+        Self {
+            is_directory: entry.is_directory,
+            mtime: entry.mtime,
+            mtime_nanoseconds: entry.mtime_nanoseconds,
+            file_times: entry.file_times,
+            attributes: entry.attributes,
+            host_os: entry.host_os,
+            unpacked_size,
+            crc32,
+            hash,
+            compression_info,
+            encryption: None,
+        }
+    }
 }
 
 struct MemberProgress<'a, 'p> {
@@ -3201,27 +3231,18 @@ fn prepare_volume_member<'a>(
     };
     let mut volume_member = VolumeMember {
         name: &entry.name,
-        is_directory: entry.is_directory,
-        mtime: entry.mtime,
-        mtime_nanoseconds: entry.mtime_nanoseconds,
-        file_times: entry.file_times,
-        attributes: entry.attributes,
-        host_os: entry.host_os,
-        unpacked_size: member.input_size,
-        crc32,
-        hash,
-        compression_info,
+        fields: MemberFields::new(entry, member.input_size, crc32, hash, compression_info),
         payload_len: plain_len,
         source: plain,
-        encryption: None,
     };
     if let Some(password) = entry.password.as_deref() {
         let (salt, keys) = write_keys.for_password(password)?;
         let iv = iv.expect("an IV is drawn for every member with a password");
-        volume_member.crc32 = keys.checked_crc_mac(crc32)?;
-        volume_member.hash = hash.map(|hash| keys.checked_hash_mac(hash)).transpose()?;
+        let fields = &mut volume_member.fields;
+        fields.crc32 = keys.checked_crc_mac(crc32)?;
+        fields.hash = hash.map(|hash| keys.checked_hash_mac(hash)).transpose()?;
         volume_member.payload_len = padded_to_cipher_block(plain_len)?;
-        volume_member.encryption = Some((salt, iv, keys.checked_password_record()?));
+        fields.encryption = Some((salt, iv, keys.checked_password_record()?));
         volume_member.source = FragmentSource::Encrypted(Box::new(Enciphered::new(
             volume_member.source,
             plain_len,
@@ -3396,17 +3417,7 @@ struct Tail {
 /// cut it again.
 struct HeldFragment {
     name: Vec<u8>,
-    is_directory: bool,
-    mtime: Option<u32>,
-    mtime_nanoseconds: Option<u32>,
-    file_times: Option<crate::file_times::TimeRecord>,
-    attributes: u64,
-    host_os: u64,
-    unpacked_size: u64,
-    crc32: u32,
-    hash: Option<[u8; 32]>,
-    compression_info: u64,
-    encryption: Option<([u8; 16], [u8; 16], [u8; 12])>,
+    fields: MemberFields,
     cut: Cut,
     /// Where its payload starts in the tail.
     payload_at: usize,
@@ -3416,17 +3427,7 @@ impl HeldFragment {
     fn new(member: &VolumeMember, cut: Cut, payload_at: u64) -> Self {
         Self {
             name: member.name.to_vec(),
-            is_directory: member.is_directory,
-            mtime: member.mtime,
-            mtime_nanoseconds: member.mtime_nanoseconds,
-            file_times: member.file_times,
-            attributes: member.attributes,
-            host_os: member.host_os,
-            unpacked_size: member.unpacked_size,
-            crc32: member.crc32,
-            hash: member.hash,
-            compression_info: member.compression_info,
-            encryption: member.encryption,
+            fields: member.fields,
             cut,
             payload_at: payload_at as usize,
         }
@@ -3438,22 +3439,12 @@ impl HeldFragment {
         bytes.extend_from_slice(&tail[self.payload_at..self.payload_at + self.cut.len as usize])?;
         Ok(VolumeMember {
             name: &self.name,
-            is_directory: self.is_directory,
-            mtime: self.mtime,
-            mtime_nanoseconds: self.mtime_nanoseconds,
-            file_times: self.file_times,
-            attributes: self.attributes,
-            host_os: self.host_os,
-            unpacked_size: self.unpacked_size,
-            crc32: self.crc32,
-            hash: self.hash,
-            compression_info: self.compression_info,
+            fields: self.fields,
             payload_len: self.cut.start + self.cut.len,
             source: FragmentSource::Held {
                 bytes,
                 base: self.cut.start,
             },
-            encryption: self.encryption,
         })
     }
 }
@@ -4228,36 +4219,33 @@ impl<'a> VolumeInPlace<'a> {
         resources: &WriterResources,
     ) -> Result<Self> {
         let compress = &plan.compress;
+        let compression_info = super::filter_policy::compression_info(
+            compress.algorithm_version,
+            compress.method,
+            compress.dictionary_size,
+            solid_continuation,
+        )?;
         let mut member = VolumeMember {
             name: &entry.name,
-            is_directory: entry.is_directory,
-            mtime: entry.mtime,
-            mtime_nanoseconds: entry.mtime_nanoseconds,
-            file_times: entry.file_times,
-            attributes: entry.attributes,
-            host_os: entry.host_os,
-            unpacked_size: input_size,
             // Placeholders of the checksums' widths size every header.
-            crc32: 0,
-            hash: compress.blake2sp.then_some([0; 32]),
-            compression_info: super::filter_policy::compression_info(
-                compress.algorithm_version,
-                compress.method,
-                compress.dictionary_size,
-                solid_continuation,
-            )?,
+            fields: MemberFields::new(
+                entry,
+                input_size,
+                0,
+                compress.blake2sp.then_some([0; 32]),
+                compression_info,
+            ),
             payload_len: 0,
             source: FragmentSource::Held {
                 bytes: Bytes::new(resources),
                 base: 0,
             },
-            encryption: None,
         };
         let (keys, cipher) = match entry.password.as_deref() {
             Some(password) => {
                 let (salt, keys) = write_keys.for_password(password)?;
                 let iv = iv.expect("an IV is drawn for every member with a password");
-                member.encryption = Some((salt, iv, keys.checked_password_record()?));
+                member.fields.encryption = Some((salt, iv, keys.checked_password_record()?));
                 let cipher = OutgoingCipher::new(&keys, iv, resources)?;
                 (Some(keys), Some(cipher))
             }
@@ -4290,7 +4278,7 @@ impl<'a> VolumeInPlace<'a> {
     /// Bytes that reach the size of a member that may be stored are not cut:
     /// it will be stored over them.
     fn take(&mut self, bytes: &[u8], writer: &mut VolumeWriter) -> Result<()> {
-        let size = self.cutter.member.unpacked_size;
+        let size = self.cutter.member.fields.unpacked_size;
         let taken = self.taken + bytes.len() as u64;
         if self.may_store && taken >= size {
             self.taken = size;
@@ -4346,7 +4334,7 @@ impl<'a> VolumeInPlace<'a> {
         };
         let member = &mut self.cutter.member;
         member.payload_len = payload_len;
-        (member.crc32, member.hash) = match &self.keys {
+        (member.fields.crc32, member.fields.hash) = match &self.keys {
             Some(keys) => (
                 keys.checked_crc_mac(closed.crc32)?,
                 closed
@@ -4449,7 +4437,7 @@ impl Cutter<'_> {
             direct,
             settled,
             written: 0,
-            checksums: ChecksumSink::new(self.member.hash.is_some()),
+            checksums: ChecksumSink::new(self.member.fields.hash.is_some()),
             held: Bytes::new(writer.resources),
         });
         Ok(())
@@ -4710,7 +4698,7 @@ fn write_fragment(
     .len() as u64;
     let header_at = output.stream_position()?;
     output.write_all(&vec![0; header_len as usize])?;
-    let blake2sp = member.hash.is_some();
+    let blake2sp = member.fields.hash.is_some();
     let emitted = member.source.emit_range(
         cut.start,
         cut.len,
@@ -4723,8 +4711,8 @@ fn write_fragment(
     // A member hashed on its copy has its checksums only now, for the
     // header of its last fragment.
     if let Some(copied) = emitted.member {
-        member.crc32 = copied.crc32;
-        member.hash = copied.hash;
+        member.fields.crc32 = copied.crc32;
+        member.fields.hash = copied.hash;
     }
     let header = fragment_header(
         member,
@@ -4795,26 +4783,27 @@ fn fragment_header(
     resources: &WriterResources,
 ) -> Result<Bytes> {
     let split_after = fragment.is_some();
+    let fields = &member.fields;
     let mut extra = Bytes::new(resources);
-    if let Some((salt, iv, check_value)) = member.encryption {
+    if let Some((salt, iv, check_value)) = fields.encryption {
         write_file_encryption_record(&mut extra, salt, iv, check_value, !split_after)?;
     }
-    if let Some(hash) = fragment.map_or(member.hash, |f| f.hash) {
+    if let Some(hash) = fragment.map_or(fields.hash, |f| f.hash) {
         write_hash_record_with_value(&mut extra, hash)?;
     }
-    super::headers::write_mtime_record(&mut extra, member.mtime, member.mtime_nanoseconds)?;
-    if let Some(times) = member.file_times {
+    super::headers::write_mtime_record(&mut extra, fields.mtime, fields.mtime_nanoseconds)?;
+    if let Some(times) = fields.file_times {
         write_extra_record(&mut extra, super::super::FHEXTRA_HTIME, &times.encode()?)?;
     }
     let specific = file_specific(
         member.name,
-        member.unpacked_size,
-        fragment.map_or(member.crc32, |f| f.crc32),
-        member.attributes,
-        member.mtime.filter(|_| member.mtime_nanoseconds.is_none()),
-        member.compression_info,
-        member.host_os,
-        member.is_directory,
+        fields.unpacked_size,
+        fragment.map_or(fields.crc32, |f| f.crc32),
+        fields.attributes,
+        fields.mtime.filter(|_| fields.mtime_nanoseconds.is_none()),
+        fields.compression_info,
+        fields.host_os,
+        fields.is_directory,
         resources,
     )?;
 
