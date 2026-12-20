@@ -786,7 +786,8 @@ jobs:
       && needs.publish-github-release.result == 'success'
       && !contains(needs.verify-tag.outputs.version, '-')
     runs-on: ubuntu-latest
-    environment: release
+    # Publication already passed release review. Only the dispatch app lives here.
+    environment: packaging
     steps:
       - name: Create packaging app token
         id: app
