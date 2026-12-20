@@ -1137,6 +1137,10 @@ impl member_batches::Family for Archive {
         file.metadata()
     }
 
+    fn unpacked_size(file: &FileHeader) -> u64 {
+        file.unpacked_size
+    }
+
     fn name(meta: &ExtractedEntryMeta) -> &[u8] {
         &meta.name
     }
@@ -1206,16 +1210,6 @@ impl member_batches::Family for Archive {
                 |_, _| Ok(false),
             ),
         }
-    }
-
-    fn inline(
-        &self,
-        file: &FileHeader,
-        run: &member_batches::Run<'_>,
-        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        links: Links<'_>,
-    ) -> Result<()> {
-        member_batches::inline(self, file, run, open, links)
     }
 
     fn member(file: &FileHeader) -> crate::ArchiveMember {
@@ -1360,21 +1354,15 @@ fn write_opened_entry(
         return Ok(());
     }
     let mut budget = crate::output_limit::OutputBudget::new(options);
-    let mut session =
-        DecoderSession::with_allowance(options.password, buffered_decode_limit, allowance);
-    session.decoder.read_control = budget.control.clone();
-    session.start_on(&run.spares, file);
-    // As for a buffered worker in `decode_parallel_entry`: the output is
-    // written from the decoded copy, so the dictionary need not keep it.
-    let history = if !allowance.is_limited()
-        && !archive.main.is_solid()
-        && !file.is_stored()
-        && !file.should_stream_decode(buffered_decode_limit)
-    {
-        HistoryRetention::DiscardIndependent
-    } else {
-        HistoryRetention::Retain
-    };
+    let (mut session, history) = worker_session(
+        archive,
+        file,
+        options,
+        buffered_decode_limit,
+        allowance,
+        &budget,
+        &run.spares,
+    );
     let written = budget.run_verified(&file.name, writer, |writer| {
         session.write_file_to_with_history(archive, file, writer, history)
     });
@@ -1412,14 +1400,48 @@ fn decode_parallel_entry(
         return Ok(ParallelExtractedEntry::Opened(meta));
     }
     options.check_cancelled()?;
+    let (mut session, history) = worker_session(
+        archive,
+        file,
+        options,
+        buffered_decode_limit,
+        allowance,
+        &budget,
+        spares,
+    );
+    let decoded = ParallelExtractedEntry::decode(
+        meta,
+        |meta| &meta.name,
+        verification,
+        &mut budget,
+        allowance,
+        spares,
+        file.unpacked_size,
+        |writer| session.write_file_to_with_history(archive, file, writer, history),
+    );
+    session.finish_on();
+    decoded
+}
+
+/// A session for `file` decoded alone on a worker, and the history it keeps.
+fn worker_session<'a>(
+    archive: &Archive,
+    file: &FileHeader,
+    options: crate::ArchiveReadOptions<'a>,
+    buffered_decode_limit: u64,
+    allowance: &Allowance,
+    budget: &crate::output_limit::OutputBudget,
+    spares: &'a Spares,
+) -> (DecoderSession<'a>, HistoryRetention) {
     let mut session =
         DecoderSession::with_allowance(options.password, buffered_decode_limit, allowance);
     session.decoder.read_control = budget.control.clone();
     session.scratch = options.rar50_scratch;
     session.start_on(spares, file);
-    // Only a disposable buffered worker can omit the final dictionary copy.
-    // Compression metadata is still validated at its original decode boundary;
-    // ReaderState also forces retention for solid and limited decoding.
+    // Only a disposable buffered worker can omit the final dictionary copy:
+    // its output is written from the decoded copy. Compression metadata is
+    // still validated at its original decode boundary; ReaderState also
+    // forces retention for solid and limited decoding.
     let history = if !allowance.is_limited()
         && !archive.main.is_solid()
         && !file.is_split_before()
@@ -1432,18 +1454,7 @@ fn decode_parallel_entry(
     } else {
         HistoryRetention::Retain
     };
-    let decoded = ParallelExtractedEntry::decode(
-        meta,
-        &file.name,
-        verification,
-        &mut budget,
-        allowance,
-        spares,
-        file.unpacked_size,
-        |writer| session.write_file_to_with_history(archive, file, writer, history),
-    );
-    session.finish_on();
-    decoded
+    (session, history)
 }
 
 /// Archive comments have never had their checksum checked; member comments always have.

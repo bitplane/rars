@@ -323,10 +323,6 @@ impl member_batches::Family for Archive {
         self.main.is_solid()
     }
 
-    fn capacity(&self, _: &crate::ArchiveReadOptions<'_>) -> u64 {
-        member_batches::LEGACY_BATCH_BYTES
-    }
-
     fn plan(&self, entry: &Entry, run: &member_batches::Run<'_>) -> member_batches::Plan {
         member_batches::legacy_plan(
             entry.is_split_before() || entry.is_split_after(),
@@ -337,44 +333,23 @@ impl member_batches::Family for Archive {
     }
 
     fn hint(&self, entry: &Entry, run: &member_batches::Run<'_>) -> u64 {
-        let streamed = run.verification || run.on_workers;
-        let size = u64::from(entry.header.unp_size);
-        if entry.is_directory() || (streamed && entry.is_stored()) {
-            return 0;
-        }
-        if entry.is_stored() {
-            return size;
-        }
-        let output = if streamed {
-            size.min(DECODER_WINDOW)
-        } else {
-            size
-        };
-        // Packed input is read through a fixed window, not whole.
-        let packed = u64::from(entry.header.pack_size)
-            .min(crate::codec::packed_window::PACKED_WINDOW as u64);
-        output
-            .saturating_add(packed)
-            .saturating_add(DECODER_WINDOW)
-            .saturating_add(8192)
-    }
-
-    fn is_link(&self, _: &Entry, _: &member_batches::Run<'_>) -> bool {
-        false
-    }
-
-    fn link(
-        &self,
-        _: &Entry,
-        _: &member_batches::Run<'_>,
-        _: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        _: crate::extraction_links::Links<'_>,
-    ) -> Result<()> {
-        unreachable!("RAR 1.3 has no links")
+        member_batches::legacy_hint(
+            entry.is_directory(),
+            entry.is_stored(),
+            u64::from(entry.header.unp_size),
+            u64::from(entry.header.pack_size),
+            run.verification || run.on_workers,
+            DECODER_WINDOW,
+            DECODER_WINDOW,
+        )
     }
 
     fn meta(&self, entry: &Entry) -> ExtractedEntryMeta {
         entry.metadata()
+    }
+
+    fn unpacked_size(entry: &Entry) -> u64 {
+        u64::from(entry.header.unp_size)
     }
 
     fn name(meta: &ExtractedEntryMeta) -> &[u8] {
@@ -393,69 +368,6 @@ impl member_batches::Family for Archive {
             return Ok(());
         }
         budget.check(u64::from(entry.header.unp_size), &meta.name)
-    }
-
-    fn write(
-        &self,
-        entry: &Entry,
-        meta: &ExtractedEntryMeta,
-        writer: Box<dyn Write + Send>,
-        run: &member_batches::Run<'_>,
-    ) -> Result<()> {
-        let options = run.options;
-        options.check_cancelled()?;
-        if meta.is_directory {
-            return Ok(());
-        }
-        let mut budget = crate::output_limit::OutputBudget::new(options);
-        let mut decoder = Decoder15::with_allowance(&run.allowance);
-        decoder.read_control = budget.control.clone();
-        budget.run_verified(&meta.name, writer, |mut writer| {
-            self.decode_entry(entry, options.password, &mut decoder, false, &mut writer)
-        })?;
-        options.check_cancelled()
-    }
-
-    fn decode(
-        &self,
-        entry: &Entry,
-        run: &member_batches::Run<'_>,
-        allowance: &Allowance,
-    ) -> Result<member_batches::Decoded<ExtractedEntryMeta>> {
-        let options = run.options;
-        options.check_cancelled()?;
-        // Split entries are planned inline, never onto a worker.
-        let meta = entry.metadata();
-        if meta.is_directory {
-            return Ok(member_batches::Decoded::Opened(meta));
-        }
-        let mut budget = crate::output_limit::OutputBudget::new(options);
-        budget.check(u64::from(entry.header.unp_size), &meta.name)?;
-        let mut decoder = Decoder15::with_allowance(allowance);
-        decoder.read_control = budget.control.clone();
-        member_batches::Decoded::decode(
-            meta,
-            &entry.name,
-            run.verification,
-            &mut budget,
-            allowance,
-            &run.spares,
-            u64::from(entry.header.unp_size),
-            |mut writer| {
-                self.decode_entry(entry, options.password, &mut decoder, false, &mut writer)?;
-                options.check_cancelled()
-            },
-        )
-    }
-
-    fn inline(
-        &self,
-        entry: &Entry,
-        run: &member_batches::Run<'_>,
-        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        links: crate::extraction_links::Links<'_>,
-    ) -> Result<()> {
-        member_batches::inline(self, entry, run, open, links)
     }
 
     fn member(entry: &Entry) -> crate::ArchiveMember {

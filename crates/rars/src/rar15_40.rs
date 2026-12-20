@@ -1956,10 +1956,6 @@ impl member_batches::Family for Archive {
         self.main.is_solid() || self.files().any(|file| file.is_solid())
     }
 
-    fn capacity(&self, _: &crate::ArchiveReadOptions<'_>) -> u64 {
-        member_batches::LEGACY_BATCH_BYTES
-    }
-
     fn plan(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> Plan {
         member_batches::legacy_plan(
             file.is_split_before() || file.is_split_after(),
@@ -1969,8 +1965,18 @@ impl member_batches::Family for Archive {
         )
     }
 
+    // Verification keeps no output, so it holds the packed input and at most
+    // a 4 MiB window.
     fn hint(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> u64 {
-        parallel_hint(file, run.verification || run.on_workers)
+        member_batches::legacy_hint(
+            file.is_directory(),
+            file.is_stored(),
+            file.unp_size,
+            file.pack_size,
+            run.verification || run.on_workers,
+            4 * 1024 * 1024,
+            if file.unp_ver == 15 { 65536 } else { 0 },
+        )
     }
 
     fn is_link(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> bool {
@@ -1990,11 +1996,15 @@ impl member_batches::Family for Archive {
         links: Links<'_>,
     ) -> Result<()> {
         // The target is the member's data, decoded here before any later member opens.
-        self.inline(file, run, open, links)
+        member_batches::inline(self, file, run, open, links)
     }
 
     fn meta(&self, file: &FileHeader) -> ExtractedEntryMeta {
         file.metadata()
+    }
+
+    fn unpacked_size(file: &FileHeader) -> u64 {
+        file.unp_size
     }
 
     fn name(meta: &ExtractedEntryMeta) -> &[u8] {
@@ -2016,44 +2026,6 @@ impl member_batches::Family for Archive {
         check_legacy_size(meta, file.unp_size, links)
     }
 
-    fn write(
-        &self,
-        file: &FileHeader,
-        meta: &ExtractedEntryMeta,
-        writer: Box<dyn Write + Send>,
-        run: &member_batches::Run<'_>,
-    ) -> Result<()> {
-        let options = run.options;
-        options.check_cancelled()?;
-        if meta.is_directory {
-            return Ok(());
-        }
-        let mut budget = crate::output_limit::OutputBudget::new(options);
-        budget.control.share_vm_work(&run.publication);
-        let mut session = DecoderSession::with_allowance(false, options.password, &run.allowance);
-        session.read_control = budget.control.clone();
-        budget.run_verified(&file.name, writer, |writer| {
-            decode_member_into(
-                self,
-                file,
-                options.password,
-                &mut session,
-                &run.allowance,
-                writer,
-            )
-        })?;
-        options.check_cancelled()
-    }
-
-    fn decode(
-        &self,
-        file: &FileHeader,
-        run: &member_batches::Run<'_>,
-        allowance: &Allowance,
-    ) -> Result<ParallelExtractedEntry> {
-        decode_parallel_entry(self, file, run, allowance)
-    }
-
     fn publish(
         &self,
         _: &FileHeader,
@@ -2070,16 +2042,6 @@ impl member_batches::Family for Archive {
             |meta| &meta.name,
             |meta, data| divert_legacy_link(meta, data, &mut links, &run.publication),
         )
-    }
-
-    fn inline(
-        &self,
-        file: &FileHeader,
-        run: &member_batches::Run<'_>,
-        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
-        links: Links<'_>,
-    ) -> Result<()> {
-        member_batches::inline(self, file, run, open, links)
     }
 
     fn member(file: &FileHeader) -> crate::ArchiveMember {
@@ -2186,75 +2148,7 @@ impl member_batches::Sequential for Archive {
     }
 }
 
-/// Workspace admission hint for one worker. Verification keeps no output, so
-/// it holds the packed input and at most a 4 MiB window.
-fn parallel_hint(file: &FileHeader, verification: bool) -> u64 {
-    if file.is_directory() || (verification && file.is_stored()) {
-        return 0;
-    }
-    if file.is_stored() {
-        return file.unp_size;
-    }
-    let output = if verification {
-        file.unp_size.min(4 * 1024 * 1024)
-    } else {
-        file.unp_size
-    };
-    // Packed input is read through a fixed window, not whole.
-    let packed = file
-        .pack_size
-        .min(crate::codec::packed_window::PACKED_WINDOW as u64);
-    output
-        .saturating_add(packed)
-        .saturating_add(if file.unp_ver == 15 { 65536 } else { 0 })
-        .saturating_add(8192)
-}
-
 type ParallelExtractedEntry = member_batches::Decoded<ExtractedEntryMeta>;
-
-fn decode_parallel_entry(
-    archive: &Archive,
-    file: &FileHeader,
-    run: &member_batches::Run<'_>,
-    allowance: &Allowance,
-) -> Result<ParallelExtractedEntry> {
-    let options = run.options;
-    options.check_cancelled()?;
-    let password = options.password;
-    let mut budget = crate::output_limit::OutputBudget::new(options);
-    // Members on workers draw custom VM program work from one budget for
-    // the whole extraction, as sequential extraction does.
-    budget.control.share_vm_work(&run.publication);
-    // Split members are planned inline, never onto a worker.
-    let meta = file.metadata();
-    if meta.is_directory {
-        return Ok(ParallelExtractedEntry::Opened(meta));
-    }
-    budget.check(file.unp_size, &file.name)?;
-    check_legacy_size(&meta, file.unp_size, run.links)?;
-    let mut session = DecoderSession::with_allowance(false, password, allowance);
-    session.read_control = budget.control.clone();
-    ParallelExtractedEntry::decode(
-        meta,
-        &file.name,
-        run.verification,
-        &mut budget,
-        allowance,
-        &run.spares,
-        file.unp_size,
-        |mut writer| {
-            decode_member_into(
-                archive,
-                file,
-                password,
-                &mut session,
-                allowance,
-                &mut writer,
-            )?;
-            options.check_cancelled()
-        },
-    )
-}
 
 /// Decodes one member's payload, stored or compressed, into `writer`.
 fn decode_member_into(
