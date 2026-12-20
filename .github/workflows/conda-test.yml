@@ -1,0 +1,35 @@
+name: Conda package tests
+on:
+  push:
+    branches: [ci/conda-0.13.5]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            config: win64
+          - os: macos-15
+            config: osx_arm64
+          - os: ubuntu-24.04-arm
+            config: linux_aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: bitplane/staged-recipes
+          ref: 57c843cc2ce57068925467caf5fa182a71ee5b29
+          persist-credentials: false
+      - uses: mamba-org/setup-micromamba@add3a49764cedee8ee24e82dfde87f5bc2914462
+        with:
+          environment-name: tools
+          create-args: rattler-build=0.81.0
+          init-shell: none
+      - name: Build and test both packages
+        shell: bash
+        run: |
+          micromamba run -n tools rattler-build build -r recipes/rars/recipe.yaml -m .ci_support/${{ matrix.config }}.yaml --variant rust_compiler=rust --variant python=3.12 --output-dir "$RUNNER_TEMP/out"
