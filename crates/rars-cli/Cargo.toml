@@ -18,6 +18,21 @@ workspace = true
 [package.metadata.docs.rs]
 all-features = true
 
+[package.metadata.binstall.overrides.'cfg(target_os = "linux")']
+pkg-url = "{ repo }/releases/download/v{ version }/rars-{ version }-linux-{ target-arch }-musl.tar.gz"
+bin-dir = "rars-{ version }-linux-{ target-arch }-musl/{ bin }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.'cfg(target_os = "macos")']
+pkg-url = "{ repo }/releases/download/v{ version }/rars-{ version }-macos-universal.tar.gz"
+bin-dir = "rars-{ version }-macos-universal/{ bin }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.'cfg(all(target_os = "windows", target_arch = "x86_64"))']
+pkg-url = "{ repo }/releases/download/v{ version }/rars-{ version }-windows-x86_64-msvc.zip"
+bin-dir = "rars-{ version }-windows-x86_64-msvc/{ bin }.exe"
+pkg-fmt = "zip"
+
 [lib]
 name = "rars_cli"
 path = "src/lib.rs"
