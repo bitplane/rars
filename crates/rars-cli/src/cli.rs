@@ -375,7 +375,7 @@ pub(crate) struct AddArgs {
     /// Archive to create, or to add to if it exists
     #[arg(value_name = "ARCHIVE")]
     pub archive: std::path::PathBuf,
-    /// Files (and directories) to add to the archive
+    /// Files and directories to add (at least one unless --files-from is given)
     #[arg(value_name = "FILE", required_unless_present = "files_from")]
     pub files: Vec<std::path::PathBuf>,
 }
@@ -635,7 +635,7 @@ pub(crate) struct DeleteArgs {
     /// Archive to delete from
     #[arg(value_name = "ARCHIVE")]
     pub archive: std::path::PathBuf,
-    /// Members to delete, as named in the archive
+    /// Member names to delete (at least one unless --files-from is given)
     #[arg(value_name = "NAME", required_unless_present = "files_from")]
     pub names: Vec<std::path::PathBuf>,
 }

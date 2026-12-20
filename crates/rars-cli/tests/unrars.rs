@@ -1847,7 +1847,17 @@ fn details_note_an_sfx() {
     }
 
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures/rar13");
-    let output = unrars(&fixture, &["l", "-idc", "SFXSRC.EXE"]);
+    // The published library excludes the self-extractor executable.
+    let output = if fixture.join("SFXSRC.EXE").try_exists().unwrap() {
+        unrars(&fixture, &["l", "-idc", "SFXSRC.EXE"])
+    } else {
+        let mut builder = Builder::new(ArchiveVersion::Rar14);
+        builder
+            .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+        write_sfx(&dir, "plain.exe", &builder.to_bytes().unwrap());
+        unrars(&dir, &["l", "-idc", "plain.exe"])
+    };
     let text = stdout(&output);
     assert!(text.contains("\nDetails: RAR 1.4, SFX\n"), "{text}");
 }

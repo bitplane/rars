@@ -2830,10 +2830,17 @@ fn stdin_password_read_errors_are_reported_for_both_flags() {
 #[cfg(unix)]
 #[test]
 fn password_prompts_use_real_controlling_terminals() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test_cli_tty.py");
+    run_tty_test("password", &fixture_rar15_40("encrypted"));
+}
+
+#[cfg(unix)]
+fn run_tty_test(suite: &str, directory: &Path) {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/test_cli_tty.py");
     let output = Command::new("python3")
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_rars"))
+        .arg(suite)
+        .arg(directory)
         .output()
         .unwrap();
     assert!(
@@ -3011,19 +3018,7 @@ fn add_accepts_equals_flags_and_double_dash_input() {
 #[cfg(unix)]
 #[test]
 fn add_progress_renders_on_real_terminals() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test_cli_tty.py");
-    let output = Command::new("python3")
-        .arg(script)
-        .arg(env!("CARGO_BIN_EXE_rars"))
-        .arg("progress")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        stdout(&output),
-        stderr(&output)
-    );
+    run_tty_test("progress", &scratch("tty-progress"));
 }
 
 #[test]

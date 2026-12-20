@@ -514,17 +514,21 @@ Commands
   e       Extract into the destination, without paths
   t       Test archive files
   p       Print files to stdout
-  l, v    List archive contents (lb, vb: bare names)
+  l, v    List archive contents (v includes packed size, ratio and checksum)
+  lb, vb  List bare member names
+  lt, vt  List technical details for each member
+  lta, vta  Include service blocks in the technical listing
 
 Switches
+  -?      Show this help
   -o+     Overwrite existing files
   -o-     Keep existing files
   -or     Rename extracted files that would overwrite
-  -y      Overwrite existing files unless -o- was given
+  -y      Overwrite existing files unless -o- or -or was given
   -p<pwd> Use this password; -p- for none; -p alone to be asked
   -kb     Keep broken extracted files
   -ver    Extract older file versions too
-  -v      List every volume of a set (l, v)
+  -v      List volumes starting at the named volume
   -vp     Ask before each later volume, and wait for the answer on stdin
   -x<f>   Exclude files matching <f>; -x@<list> for a list of masks
   -n<f>   Include only files matching <f>; -n@<list> for a list of masks
@@ -547,8 +551,8 @@ Switches
   --      End of switches
 
 Switches that filter by time, size, attributes or freshness (-ta, -tb, -tn,
--to, -sl, -sm, -e, -f, -u), change names (-cl, -cu) or allow absolute paths
-(-ad1, -ad2, -ep1 to -ep4) are refused. Other unrar switches
+-to, -sl, -sm, -e+, -e<number>, -f, -u), change names (-cl, -cu) or change
+paths (-ad1, -ad2, -ep1 to -ep4) are refused. Other unrar switches
 are accepted and ignored.
 ",
         banner()

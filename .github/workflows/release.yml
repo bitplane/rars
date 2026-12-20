@@ -192,6 +192,7 @@ jobs:
         with:
           python-version: "3.10"
 
+      - run: ./scripts/release-gate.sh --package-only
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
 
