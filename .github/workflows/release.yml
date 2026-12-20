@@ -445,30 +445,31 @@ jobs:
         if: matrix.target != 'universal2-apple-darwin'
         shell: bash
         run: |
-          cargo build --release --locked -p rars-cli --bin ${{ env.BIN_NAME }} --target ${{ matrix.target }}
+          cargo build --release --locked -p rars-cli --bins --target ${{ matrix.target }}
 
-      # ---- macOS: build twice, lipo into one universal binary. ----
+      # ---- macOS: build both architectures for each CLI. ----
       - name: Build (macOS universal)
         if: matrix.target == 'universal2-apple-darwin'
         run: |
-          cargo build --release --locked -p rars-cli --bin ${{ env.BIN_NAME }} --target x86_64-apple-darwin
-          cargo build --release --locked -p rars-cli --bin ${{ env.BIN_NAME }} --target aarch64-apple-darwin
+          cargo build --release --locked -p rars-cli --bins --target x86_64-apple-darwin
+          cargo build --release --locked -p rars-cli --bins --target aarch64-apple-darwin
           mkdir -p target/universal2-apple-darwin/release
-          lipo -create \
-            target/x86_64-apple-darwin/release/${{ env.BIN_NAME }} \
-            target/aarch64-apple-darwin/release/${{ env.BIN_NAME }} \
-            -output target/universal2-apple-darwin/release/${{ env.BIN_NAME }}
-          file target/universal2-apple-darwin/release/${{ env.BIN_NAME }}
+          for bin in rars unrars; do
+            lipo -create \
+              "target/x86_64-apple-darwin/release/$bin" \
+              "target/aarch64-apple-darwin/release/$bin" \
+              -output "target/universal2-apple-darwin/release/$bin"
+            lipo "target/universal2-apple-darwin/release/$bin" -verify_arch x86_64 arm64
+          done
 
-      # ---- Stage the binary into a release dir alongside COPYING etc. ----
+      # ---- Stage the native release archives. ----
       - name: Stage release files (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           STAGE="${{ env.BIN_NAME }}-${{ needs.verify-tag.outputs.version }}-${{ matrix.label }}"
           mkdir -p "dist/$STAGE"
-          cp "target/${{ matrix.target }}/release/${{ env.BIN_NAME }}" "dist/$STAGE/"
-          cp COPYING "dist/$STAGE/"
+          cp target/${{ matrix.target }}/release/{rars,unrars} COPYING "dist/$STAGE/"
           if [ -f README.md ]; then cp README.md "dist/$STAGE/"; fi
           tar -C dist -czf "dist/$STAGE.tar.gz" "$STAGE"
           ls -la dist/
@@ -479,7 +480,8 @@ jobs:
         run: |
           $stage = "$env:BIN_NAME-${{ needs.verify-tag.outputs.version }}-${{ matrix.label }}"
           New-Item -ItemType Directory -Path "dist\$stage" | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\$env:BIN_NAME.exe" "dist\$stage\"
+          $release = "target\${{ matrix.target }}\release"
+          Copy-Item "$release\rars.exe", "$release\unrars.exe" -Destination "dist\$stage"
           Copy-Item COPYING "dist\$stage\"
           if (Test-Path README.md) { Copy-Item README.md "dist\$stage\" }
           Compress-Archive -Path "dist\$stage" -DestinationPath "dist\$stage.zip"
