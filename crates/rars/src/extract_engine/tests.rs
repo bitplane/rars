@@ -1,4 +1,9 @@
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+))]
 use super::staged::StagedFile;
 use super::staged::{checked_output_path, open_output_writer};
 use super::*;
@@ -105,7 +110,12 @@ fn kept_unverified_outputs_stay_in_place_when_a_run_stops() {
 /// Staged files are created with their member's permission bits. Each
 /// ends with exactly those bits, whether the umask kept them, so that
 /// nothing changes them after, or cleared some, so that they are set.
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+))]
 #[test]
 fn staged_files_end_with_their_members_mode_whatever_the_umask_clears() {
     use std::io::Write;
@@ -559,7 +569,12 @@ fn redirection_fixture() -> (
     (file.metadata(), file.redirection.clone().unwrap())
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+))]
 #[test]
 fn rar50_mapped_names_are_resolved_once_for_files_and_redirections() {
     use std::ffi::OsStr;

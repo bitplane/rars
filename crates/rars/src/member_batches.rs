@@ -1233,7 +1233,8 @@ mod tests {
         let spares = Spares::default();
         let control = ReadControl::default();
         let mut first_output = None;
-        for member in [b"first".as_slice(), b"second"] {
+        // A larger second member could reallocate even when the buffer was reused.
+        for member in [b"first".as_slice(), b"next"] {
             let mut budget = crate::output_limit::OutputBudget::new(options);
             let decoded = Decoded::decode(
                 (),

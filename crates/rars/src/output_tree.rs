@@ -21,7 +21,8 @@ pub enum TreeEntry {
 pub const AVAILABLE: bool = cfg!(any(
     target_vendor = "apple",
     target_os = "linux",
-    target_os = "android"
+    target_os = "android",
+    target_os = "freebsd"
 ));
 
 /// A file [`FileDir::open_in_place`] opened to write over.
@@ -121,17 +122,32 @@ impl std::io::Write for DeferredFile {
     }
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+))]
 pub use imp::{file_identity, FileDir, OutputTree};
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+)))]
 pub use unsupported::{file_identity, FileDir, OutputTree};
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+))]
 mod imp {
     use super::*;
     use crate::Error;
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, Timespec, Timestamps};
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, Timespec, Timestamps};
     use rustix::io::Errno;
     use std::collections::HashSet;
     use std::ffi::{OsStr, OsString};
@@ -227,7 +243,9 @@ mod imp {
             let file =
                 rustix::fs::openat(self.0.as_fd(), name, flags, Mode::from_raw_mode(mode as _))
                     .map_err(|error| match error {
-                        Errno::LOOP | Errno::NXIO => crate::output_staging::refused_in_place(),
+                        Errno::LOOP | Errno::MLINK | Errno::NXIO => {
+                            crate::output_staging::refused_in_place()
+                        }
                         error => error.into(),
                     })?;
             let stat = rustix::fs::fstat(&file)?;
@@ -665,26 +683,45 @@ mod imp {
             let from = self.0.as_fd();
             let (into, _) = to.dir(&to_parts, true)?.expect("created parents exist");
             let fell_back = std::cell::Cell::new(false);
-            let renamed = |to_name: &OsStr, flags: RenameFlags| -> std::io::Result<()> {
-                rustix::fs::renameat_with(from, name, into, to_name, flags).map_err(|error| {
+            let publish = |to_name: &OsStr| -> std::io::Result<()> {
+                let result = if overwrite == OverwritePolicy::Always {
+                    rustix::fs::renameat(from, name, into, to_name)
+                } else {
+                    #[cfg(target_os = "freebsd")]
+                    // rustix has no RENAME_NOREPLACE on FreeBSD. A link claims the
+                    // destination atomically while both directories stay open.
+                    {
+                        rustix::fs::linkat(from, name, into, to_name, AtFlags::empty())
+                    }
+                    #[cfg(not(target_os = "freebsd"))]
+                    {
+                        rustix::fs::renameat_with(
+                            from,
+                            name,
+                            into,
+                            to_name,
+                            rustix::fs::RenameFlags::NOREPLACE,
+                        )
+                    }
+                };
+                result.map_err(|error| {
                     let error = std::io::Error::from(error);
-                    fell_back.set(fell_back.get() || unsupported(&error));
+                    fell_back.set(unsupported(&error));
                     error
-                })
+                })?;
+                #[cfg(target_os = "freebsd")]
+                if overwrite != OverwritePolicy::Always {
+                    rustix::fs::unlinkat(from, name, AtFlags::empty())?;
+                }
+                Ok(())
             };
             let result = match overwrite {
-                OverwritePolicy::Never => renamed(to_name, RenameFlags::NOREPLACE)
-                    .map(|()| destination.to_path_buf())
-                    .map_err(Error::from),
-                OverwritePolicy::Always => renamed(to_name, RenameFlags::empty())
+                OverwritePolicy::Never | OverwritePolicy::Always => publish(to_name)
                     .map(|()| destination.to_path_buf())
                     .map_err(Error::from),
                 OverwritePolicy::Rename => renames
                     .claim(destination, |candidate| {
-                        renamed(
-                            candidate.file_name().expect("output path has a name"),
-                            RenameFlags::NOREPLACE,
-                        )
+                        publish(candidate.file_name().expect("output path has a name"))
                     })
                     .map(|(published, ())| published),
             };
@@ -697,7 +734,12 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+)))]
 mod unsupported {
     use super::*;
     use std::ffi::OsStr;
@@ -815,7 +857,12 @@ mod unsupported {
 
 #[cfg(all(
     test,
-    any(target_vendor = "apple", target_os = "linux", target_os = "android")
+    any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd"
+    )
 ))]
 mod tests {
     use super::*;
@@ -996,6 +1043,18 @@ mod tests {
             Err(crate::Error::Io(error)) if error.kind == std::io::ErrorKind::AlreadyExists
         ));
         assert_eq!(fs::read(root.join("a/b/file")).unwrap(), b"0");
+
+        assert_eq!(files.entry(OsStr::new("0")).unwrap(), TreeEntry::Missing);
+        assert!(matches!(
+            files.entry(OsStr::new("1")).unwrap(),
+            TreeEntry::Other(_)
+        ));
+        assert_eq!(
+            publish(&mut tree, "4", "a/b/file", OverwritePolicy::Rename).unwrap(),
+            Some(root.join("a/b/file(1)"))
+        );
+        assert_eq!(fs::read(root.join("a/b/file(1)")).unwrap(), b"4");
+        assert_eq!(files.entry(OsStr::new("4")).unwrap(), TreeEntry::Missing);
 
         // A symlink planted mid-extraction where a directory goes is refused.
         std::os::unix::fs::symlink(&outside, root.join("c")).unwrap();
