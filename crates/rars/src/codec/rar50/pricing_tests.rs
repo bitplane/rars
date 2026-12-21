@@ -191,7 +191,6 @@ fn prepared_pricing_preserves_all_paths_and_remembered_state() {
                             &matches.starts,
                             &matches.commits,
                             result.slices(),
-                            &mut reaches,
                         );
                         // Distance memory is scratch, settled only at the
                         // positions the parse prices from, so compare the paths.

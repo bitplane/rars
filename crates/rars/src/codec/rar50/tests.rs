@@ -3601,7 +3601,6 @@ fn optimal_long_match_commitment_prunes_shorter_candidate_endpoints() {
     let runs = [(4, 1), (NICE_MATCH_LENGTH as u32, 2)];
     let mut starts = vec![2; span + 1];
     starts[0] = 0;
-    let mut reaches = [(0, 0, 0); 8];
 
     price_optimal_paths(
         &combined,
@@ -3619,7 +3618,6 @@ fn optimal_long_match_commitment_prunes_shorter_candidate_endpoints() {
             arrive_reps: &mut arrive_reps,
             arrive_last_length: &mut arrive_last_length,
         },
-        &mut reaches,
     );
 
     assert_eq!(price[4], UNREACHED);

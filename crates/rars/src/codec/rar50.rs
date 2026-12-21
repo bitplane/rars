@@ -10,6 +10,8 @@ mod block_ops;
 mod blocks_ahead;
 #[cfg(feature = "write")]
 mod encoder;
+#[cfg(feature = "write")]
+mod lanes;
 #[cfg(all(
     feature = "parallel",
     not(all(target_arch = "wasm32", target_os = "unknown"))
