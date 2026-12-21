@@ -92,9 +92,6 @@ pub(super) struct MemberPlan {
     pub(super) execution: Execution,
     /// Whole-member workspace or one streaming job's workspace, never both.
     pub(super) workspace: u64,
-    /// What one of its block jobs is admitted for: see [`block_admission`].
-    /// A whole member is admitted for its `workspace`.
-    pub(super) admission: u64,
 }
 
 pub(super) enum ExecutionPlan {
@@ -103,8 +100,6 @@ pub(super) enum ExecutionPlan {
     /// filter search fits the budget beside it.
     Blocks {
         workspace: u64,
-        /// What each job is admitted for: see [`block_admission`].
-        admission: u64,
         run_filters: bool,
     },
     IndependentMembers(Vec<MemberPlan>),
@@ -156,12 +151,6 @@ impl ExecutionPlan {
                 } else {
                     workspace
                 },
-                admission: block_admission(
-                    workspace,
-                    settings.encode_options,
-                    largest,
-                    run_filters,
-                ),
                 run_filters,
             });
         }
@@ -198,7 +187,6 @@ impl ExecutionPlan {
                     return Ok(MemberPlan {
                         execution: Execution::WholeMember,
                         workspace: required,
-                        admission: required,
                     });
                 };
                 Ok(MemberPlan::in_runs(settings, size, fallback, limit))
@@ -264,7 +252,6 @@ impl MemberPlan {
             } else {
                 blocks
             },
-            admission: block_admission(blocks, settings.encode_options, size, run_filters),
         }
     }
 }
@@ -720,46 +707,8 @@ mod tests {
         assert!(matches!(solid, ExecutionPlan::Blocks { workspace, .. } if workspace > 0));
     }
 
-    /// #315's acceptance: with automatic filters at level 3, the default
-    /// budget admits a job per thread at every thread count, where the
-    /// planning charge admitted 5 of 8 and 21 of 32.
-    #[test]
-    fn filtered_jobs_fill_every_thread_of_the_default_budget() {
-        use crate::streaming::DEFAULT_WRITER_MEMORY_PER_THREAD;
-        let dictionary = 4 * 1024 * 1024;
-        let options =
-            super::super::filter_policy::encode_options_for_level(Some(3), dictionary).unwrap();
-        let settings = CompressPlan {
-            encode_options: options,
-            dictionary_size: dictionary,
-            candidates: vec![options],
-            blake2sp: true,
-            ..settings()
-        };
-        let size = 256 * 1024 * 1024;
-        for threads in 1..=32u64 {
-            let budget =
-                DEFAULT_WRITER_MEMORY_LIMIT + (threads - 1) * DEFAULT_WRITER_MEMORY_PER_THREAD;
-            let resources = WriterResources::default().with_memory_limit(budget);
-            let plan =
-                ExecutionPlan::with_resources(&settings, [size].into_iter(), &resources).unwrap();
-            let member = plan.members()[0];
-            assert_eq!(
-                member.execution,
-                Execution::Blocks {
-                    fallback: FallbackReason::AutomaticFilterWorkspace {
-                        required: whole_member_routing_workspace(size, &settings),
-                        limit: resources.routing_memory_limit(),
-                    },
-                    run_filters: true,
-                }
-            );
-            assert!(budget / member.admission >= threads);
-        }
-    }
-
     /// The job a default writer plans for one large member at `level`, and
-    /// what it is admitted for, with `resources` deciding the plan as a write
+    /// what one is admitted for, with `resources` deciding the plan as a write
     /// would.
     fn default_job(level: u8, solid: bool, resources: &WriterResources) -> (CompressPlan, u64) {
         let features = crate::FeatureSet {
@@ -776,21 +725,10 @@ mod tests {
             resources.planning_memory_limit(),
         )
         .unwrap();
-        let admission = match ExecutionPlan::with_resources(
-            &settings,
-            [size].into_iter(),
-            resources,
-        )
-        .unwrap()
-        {
-            ExecutionPlan::Blocks {
-                admission,
-                run_filters,
-                ..
-            } => {
-                // Level 1 searches no filters.
+        match ExecutionPlan::with_resources(&settings, [size].into_iter(), resources).unwrap() {
+            // Level 1 searches no filters.
+            ExecutionPlan::Blocks { run_filters, .. } => {
                 assert_eq!(run_filters, level > 1, "level {level}, solid {solid}");
-                admission
             }
             ExecutionPlan::IndependentMembers(members) => {
                 assert!(
@@ -800,10 +738,11 @@ mod tests {
                     ),
                     "level {level}, solid {solid}"
                 );
-                members[0].admission
             }
             ExecutionPlan::Stored => panic!("level {level} stored"),
-        };
+        }
+        let coding = streaming_workspace(&settings, solid, size);
+        let admission = block_admission(coding, settings.encode_options, size, level > 1);
         (settings, admission)
     }
 

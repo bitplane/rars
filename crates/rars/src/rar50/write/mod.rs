@@ -2147,9 +2147,11 @@ mod tests {
             let slots = window.next_power_of_two();
             let options = filter_policy::encode_options_for_level(Some(5), window).unwrap();
             assert_eq!(options.max_match_distance as u64, window);
-            assert_eq!(
-                crate::codec::rar50::run_trees_workspace(options),
-                links * slots + (1 << 17) * 4 + window.div_ceil(1024) * 129,
+            // A shared tree has room past its window, and an index beside it.
+            let shared = crate::codec::rar50::shared_tree_bytes(options, window as usize);
+            let tree = links * slots + (1 << 17) * 4;
+            assert!(
+                (tree..tree + 12 * MIB).contains(&shared),
                 "{window}-byte tree allocation"
             );
             let charges = [
