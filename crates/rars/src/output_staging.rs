@@ -362,7 +362,12 @@ pub fn open_in_place(
 
 fn replace_in_place(path: &Path) -> std::io::Result<File> {
     // O_NONBLOCK fails a FIFO with no reader instead of waiting for one.
-    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd"
+    ))]
     {
         use rustix::fs::{Mode, OFlags};
         use rustix::io::Errno;
@@ -377,7 +382,7 @@ fn replace_in_place(path: &Path) -> std::io::Result<File> {
                 Mode::from_raw_mode(0o666),
             )
             .map_err(|error| match error {
-                Errno::LOOP | Errno::NXIO => refused_in_place(),
+                Errno::LOOP | Errno::MLINK | Errno::NXIO => refused_in_place(),
                 error => error.into(),
             })?,
         );
@@ -391,7 +396,12 @@ fn replace_in_place(path: &Path) -> std::io::Result<File> {
     }
     #[cfg(all(
         unix,
-        not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))
+        not(any(
+            target_vendor = "apple",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd"
+        ))
     ))]
     {
         let mut options = fs::OpenOptions::new();

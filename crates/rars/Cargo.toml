@@ -69,7 +69,7 @@ getrandom = { workspace = true, optional = true, features = ["wasm_js"] }
 # platforms rustix is built for (`output_tree::AVAILABLE`) it supplies the flags
 # and errno constants. Elsewhere on Unix libc still must, so it is kept there
 # unconditionally; on those platforms `write` turning it on too changes nothing.
-[target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))))'.dependencies]
+[target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd"))))'.dependencies]
 libc.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -86,8 +86,8 @@ chrono.workspace = true
 [target.'cfg(any(unix, windows))'.dependencies]
 memmap2.workspace = true
 
-# Publishes a staged output with one rename that refuses an existing destination.
-[target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))'.dependencies]
+# Walk and publish relative to open directory descriptors.
+[target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies]
 rustix.workspace = true
 
 [[test]]

@@ -319,7 +319,12 @@ fn staged_files_keep_their_times_unless_times_are_left_alone() {
     }
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+))]
 fn plant_next_staged(outputs: &DirExtraction<'_>) {
     let engine = &outputs.engine;
     let (_, files) = engine
@@ -329,7 +334,12 @@ fn plant_next_staged(outputs: &DirExtraction<'_>) {
     fs::write(files.join(engine.staged_count.to_string()), b"planted").unwrap();
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+))]
 #[test]
 fn a_staged_file_that_cant_be_created_fails_its_write_not_its_open() {
     for threads in THREADS {
@@ -359,7 +369,12 @@ fn a_staged_file_that_cant_be_created_fails_its_write_not_its_open() {
     }
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd"
+))]
 #[test]
 fn an_empty_member_whose_staged_file_cant_be_created_fails_to_publish_saying_so() {
     for threads in THREADS {
