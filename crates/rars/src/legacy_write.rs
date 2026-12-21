@@ -6,24 +6,51 @@ use crate::write_progress::{ProgressReporter, WorkTracker};
 use crate::write_stream::{CallerOutput, CancellableOutput, MemberBytes};
 use crate::{WriteOperation, WriteProgress};
 
-/// What a family's writer does around and to each member. The driver checks
-/// the settings, writes what goes ahead of the members, codes a solid run in
-/// order and other members on the pool, and closes the archive; this says how.
+/// How the windowed driver lets a family's members in and codes them.
 ///
 /// Each member's method reports its own errors against the member, so the
 /// stage named in them stays the family's.
-pub(crate) trait LegacyWriter<'a>: Sync {
+pub(crate) trait Windowed<'a>: Sync {
     type Member: Sync + 'a;
     /// A member coded on the pool, waiting to be written.
     type Coded: Send;
-    /// What writing a member changes, such as the keys drawn so far.
-    type Writing: Default;
-    /// What a solid run carries from one member to the next.
-    type Chain;
 
     /// Whether a member that streams spreads its coding across the pool, so
     /// nothing is let in behind it until it is written.
     const STREAMS_ALONE: bool;
+
+    fn name(member: &'a Self::Member) -> &'a [u8];
+    fn bytes(member: &'a Self::Member) -> &'a MemberBytes<'a>;
+    /// Whether its packed data is copied from another archive, not coded.
+    fn is_copied(member: &'a Self::Member) -> bool;
+
+    /// Measures a member, says whether it streams, and what letting it in
+    /// costs. `behind_stream` says a member that streams is waiting ahead of
+    /// it to be written.
+    fn admission(
+        &self,
+        member: &'a Self::Member,
+        behind_stream: bool,
+        work: &WorkTracker<'_>,
+    ) -> Result<Admission>;
+    /// Codes a member that neither streams nor is copied, on the pool.
+    fn code(
+        &self,
+        member: &'a Self::Member,
+        unpacked_size: u64,
+        permit: Option<MemoryPermit>,
+        work: &WorkTracker<'_>,
+    ) -> Result<Self::Coded>;
+}
+
+/// What a family's writer does around and to each member. The driver checks
+/// the settings, writes what goes ahead of the members, codes a solid run in
+/// order and other members on the pool, and closes the archive; this says how.
+pub(crate) trait LegacyWriter<'a>: Windowed<'a> {
+    /// What writing a member changes, such as the keys drawn so far.
+    type Writing: Default;
+    /// What a solid run carries from one member to the next.
+    type Chain;
 
     /// Whether writing `members` needs encryption built in.
     fn encrypts(&self, members: &'a [Self::Member]) -> bool;
@@ -66,28 +93,6 @@ pub(crate) trait LegacyWriter<'a>: Sync {
         output: &mut CancellableOutput<'_, '_>,
     ) -> Result<()>;
 
-    fn name(member: &'a Self::Member) -> &'a [u8];
-    fn bytes(member: &'a Self::Member) -> &'a MemberBytes<'a>;
-    /// Whether its packed data is copied from another archive, not coded.
-    fn is_copied(member: &'a Self::Member) -> bool;
-
-    /// Measures a member, says whether it streams, and what letting it in
-    /// costs. `behind_stream` says a member that streams is waiting ahead of
-    /// it to be written.
-    fn admission(
-        &self,
-        member: &'a Self::Member,
-        behind_stream: bool,
-        work: &WorkTracker<'_>,
-    ) -> Result<Admission>;
-    /// Codes a member that neither streams nor is copied, on the pool.
-    fn code(
-        &self,
-        member: &'a Self::Member,
-        unpacked_size: u64,
-        permit: Option<MemoryPermit>,
-        work: &WorkTracker<'_>,
-    ) -> Result<Self::Coded>;
     fn write(
         &self,
         writing: &mut Self::Writing,
@@ -168,14 +173,26 @@ pub(crate) fn write_archive<'a, W: LegacyWriter<'a>>(
                 work.entry_finished(index, members.len(), W::name(member), unpacked_size);
             }
         }
-        None => write_windowed(
-            &family,
-            &mut writing,
-            members,
-            resources,
-            &work,
-            &mut output,
-        )?,
+        None => {
+            write_windowed(
+                &family,
+                members,
+                resources,
+                &work,
+                |_, member, prepared| match prepared {
+                    Prepared::Coded(coded) => {
+                        family.write(&mut writing, &mut output, member, coded, &work)
+                    }
+                    Prepared::Copied(permit) => {
+                        let _held = permit;
+                        family.write_copied(&mut writing, &mut output, member, &work)
+                    }
+                    Prepared::Streams(permit) => {
+                        family.stream(&mut writing, &mut output, member, permit, &work)
+                    }
+                },
+            )?
+        }
     }
     family.write_end(&mut writing, &mut output)?;
     work.finish_operation()?;
@@ -191,7 +208,7 @@ pub(crate) struct Admission {
 }
 
 /// A member of a window, ready to write.
-enum Prepared<C> {
+pub(crate) enum Prepared<C> {
     Coded(C),
     /// Coded as it is written, with the charge it was let in with.
     Streams(Option<MemoryPermit>),
@@ -209,8 +226,8 @@ pub(crate) fn preparation_window<'a, 'b: 'a>(
         .fold(crate::parallel::sliding_window(), usize::min)
 }
 
-/// Codes `members` a window at a time on the pool and writes them in order as
-/// each one lands.
+/// Codes `members` a window at a time on the pool and hands each to `write`,
+/// with its index, in order as it lands.
 ///
 /// Each member is charged as it is let into a window, in order, and keeps the
 /// charge until it is written: a coded member holds its packed form until
@@ -218,13 +235,12 @@ pub(crate) fn preparation_window<'a, 'b: 'a>(
 /// member that opens a window waits for room; any other is turned away when
 /// there is none, which closes the window, since the room it needs may be held
 /// by the members ahead of it.
-fn write_windowed<'a, W: LegacyWriter<'a>>(
+pub(crate) fn write_windowed<'a, W: Windowed<'a>>(
     family: &W,
-    writing: &mut W::Writing,
     members: &'a [W::Member],
     resources: &WriterResources,
     work: &WorkTracker<'_>,
-    output: &mut CancellableOutput<'_, '_>,
+    mut write: impl FnMut(usize, &'a W::Member, Prepared<W::Coded>) -> Result<()>,
 ) -> Result<()> {
     let window = preparation_window(members.iter().map(W::bytes));
     // Members let in to stream and not yet written.
@@ -264,17 +280,10 @@ fn write_windowed<'a, W: LegacyWriter<'a>>(
             Ok((admission.unpacked_size, prepared))
         },
         |member, (unpacked_size, prepared)| {
-            match prepared {
-                Prepared::Coded(coded) => family.write(writing, output, member, coded, work)?,
-                Prepared::Copied(permit) => {
-                    let _held = permit;
-                    family.write_copied(writing, output, member, work)?;
-                }
-                Prepared::Streams(permit) => {
-                    streaming.set(streaming.get() - 1);
-                    family.stream(writing, output, member, permit, work)?;
-                }
+            if matches!(prepared, Prepared::Streams(_)) {
+                streaming.set(streaming.get() - 1);
             }
+            write(written, member, prepared)?;
             W::bytes(member).release();
             work.entry_finished(written, members.len(), W::name(member), unpacked_size);
             written += 1;
@@ -369,9 +378,10 @@ mod tests {
         ]
     }
 
-    /// Writes `members` with the family's streaming writer on a pool of
-    /// `threads`, and returns the entry events it reported.
-    fn events(target: ArchiveVersion, solid: bool, threads: usize) -> Vec<Seen> {
+    /// Writes `members` with the family's streaming writer, into a volume set
+    /// if `volumes`, on a pool of `threads`, and returns the entry events it
+    /// reported.
+    fn events(target: ArchiveVersion, solid: bool, volumes: bool, threads: usize) -> Vec<Seen> {
         let members = members();
         let seen = Mutex::new(Vec::new());
         let report = |event: WriteProgressEvent<'_>| {
@@ -440,15 +450,30 @@ mod tests {
                         .with_file_attr(if *dir { 0x10 } else { 0x20 })
                     })
                     .collect();
-                crate::rar15_40::write_streaming_archive_to(
-                    &entries,
-                    crate::rar15_40::WriterOptions::new(target, features),
-                    MemberCoding::Compressed,
-                    None,
-                    &resources,
-                    Some(&report),
-                    &mut out,
-                )
+                let options = crate::rar15_40::WriterOptions::new(target, features);
+                if volumes {
+                    let mut sink = crate::volume_sink::CollectedVolumes::new();
+                    #[allow(deprecated)]
+                    crate::rar15_40::write_volumes_to(
+                        &entries,
+                        options,
+                        MemberCoding::Compressed,
+                        64 * 1024,
+                        &mut sink,
+                        &resources,
+                        Some(&report),
+                    )
+                } else {
+                    crate::rar15_40::write_streaming_archive_to(
+                        &entries,
+                        options,
+                        MemberCoding::Compressed,
+                        None,
+                        &resources,
+                        Some(&report),
+                        &mut out,
+                    )
+                }
             }
             .unwrap();
         };
@@ -472,12 +497,20 @@ mod tests {
             .into_iter()
             .map(|(name, data, _)| (name.as_bytes().to_vec(), data.len() as u64))
             .collect();
-        // One target per family: the events come from the shared writer.
-        for target in [ArchiveVersion::Rar14, ArchiveVersion::Rar29] {
+        // One target per family, and a volume set: the events come from the
+        // shared writer.
+        let writers = [
+            (ArchiveVersion::Rar14, false),
+            (ArchiveVersion::Rar29, false),
+            (ArchiveVersion::Rar29, true),
+        ];
+        for (target, volumes) in writers {
             for solid in [false, true] {
                 for threads in [1, 2, 4] {
-                    let seen = events(target, solid, threads);
-                    let case = format!("{target:?}, solid {solid}, {threads} threads: {seen:?}");
+                    let seen = events(target, solid, volumes, threads);
+                    let case = format!(
+                        "{target:?}, volumes {volumes}, solid {solid}, {threads} threads: {seen:?}"
+                    );
                     let started: Vec<_> = seen
                         .iter()
                         .filter_map(|event| match event {

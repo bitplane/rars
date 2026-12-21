@@ -784,15 +784,80 @@ struct SolidRun {
     has_member: bool,
 }
 
-impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
+impl<'a> crate::legacy_write::Windowed<'a> for ArchiveWriter<'a> {
     type Member = Member<'a>;
     type Coded = EncodedMember<'a>;
-    type Writing = DataKeys;
-    type Chain = SolidRun;
 
     // A streamed member spreads its coding across the pool when nothing else
     // runs.
     const STREAMS_ALONE: bool = true;
+
+    fn name(member: &'a Member<'a>) -> &'a [u8] {
+        member.name
+    }
+
+    fn bytes(member: &'a Member<'a>) -> &'a MemberBytes<'a> {
+        &member.bytes
+    }
+
+    fn is_copied(member: &'a Member<'a>) -> bool {
+        member.copied.is_some()
+    }
+
+    fn admission(
+        &self,
+        member: &'a Member<'a>,
+        _: bool,
+        progress: &WorkTracker<'_>,
+    ) -> Result<crate::legacy_write::Admission> {
+        admission(
+            member,
+            self.options,
+            &self.coding,
+            self.stream_above,
+            progress,
+        )
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
+    }
+
+    fn code(
+        &self,
+        member: &'a Member<'a>,
+        unpacked_size: u64,
+        mut held: Option<MemoryPermit>,
+        progress: &WorkTracker<'_>,
+    ) -> Result<EncodedMember<'a>> {
+        let prepare = || {
+            // A member its samples say will not compress is stored the way
+            // `--store` stores it, never loaded.
+            let coding = if samples_say_store(member, self.options, &self.coding, None, progress)? {
+                if let Some(permit) = &mut held {
+                    permit.shrink_to(WRITE_WORKSPACE);
+                }
+                &MemberCoding::Stored
+            } else {
+                &self.coding
+            };
+            encode_measured(
+                member,
+                self.options,
+                coding,
+                &mut None,
+                unpacked_size,
+                self.patches,
+                held,
+                self.resources,
+                progress,
+            )
+        };
+        prepare()
+            .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
+    }
+}
+
+impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
+    type Writing = DataKeys;
+    type Chain = SolidRun;
 
     fn encrypts(&self, members: &'a [Member<'a>]) -> bool {
         self.explicit_header_password.is_some()
@@ -1046,68 +1111,6 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
         Ok(())
     }
 
-    fn name(member: &'a Member<'a>) -> &'a [u8] {
-        member.name
-    }
-
-    fn bytes(member: &'a Member<'a>) -> &'a MemberBytes<'a> {
-        &member.bytes
-    }
-
-    fn is_copied(member: &'a Member<'a>) -> bool {
-        member.copied.is_some()
-    }
-
-    fn admission(
-        &self,
-        member: &'a Member<'a>,
-        _: bool,
-        progress: &WorkTracker<'_>,
-    ) -> Result<crate::legacy_write::Admission> {
-        admission(
-            member,
-            self.options,
-            &self.coding,
-            self.stream_above,
-            progress,
-        )
-        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
-    }
-
-    fn code(
-        &self,
-        member: &'a Member<'a>,
-        unpacked_size: u64,
-        mut held: Option<MemoryPermit>,
-        progress: &WorkTracker<'_>,
-    ) -> Result<EncodedMember<'a>> {
-        let prepare = || {
-            // A member its samples say will not compress is stored the way
-            // `--store` stores it, never loaded.
-            let coding = if samples_say_store(member, self.options, &self.coding, None, progress)? {
-                if let Some(permit) = &mut held {
-                    permit.shrink_to(WRITE_WORKSPACE);
-                }
-                &MemberCoding::Stored
-            } else {
-                &self.coding
-            };
-            encode_measured(
-                member,
-                self.options,
-                coding,
-                &mut None,
-                unpacked_size,
-                self.patches,
-                held,
-                self.resources,
-                progress,
-            )
-        };
-        prepare()
-            .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
-    }
-
     fn write(
         &self,
         data_keys: &mut DataKeys,
@@ -1207,34 +1210,6 @@ fn admission(
         streams,
         charge,
     })
-}
-
-/// A member let into a volume set's window: its size if it is coded whole,
-/// `None` if it streams, and the charge it holds until it is packed.
-struct Admitted {
-    unpacked_size: Option<u64>,
-    permit: Option<MemoryPermit>,
-}
-
-/// [`admission`], charged: `None` when the window has no room for it.
-fn admit_to_window(
-    member: &Member<'_>,
-    options: WriterOptions,
-    coding: &MemberCoding,
-    stream_above: Option<u64>,
-    resources: &WriterResources,
-    progress: &WorkTracker<'_>,
-    opens: bool,
-) -> Result<Option<Admitted>> {
-    let admission = admission(member, options, coding, stream_above, progress)?;
-    let Some(permit) = crate::legacy_write::charge(resources, progress, admission.charge, opens)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(Admitted {
-        unpacked_size: (!admission.streams).then_some(admission.unpacked_size),
-        permit,
-    }))
 }
 
 /// Encodes one member, choosing an engine and a filter independently.
