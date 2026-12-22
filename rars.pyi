@@ -22,6 +22,8 @@ __all__ = [
     "WriterResources",
     "RepairReport",
     "RepairResult",
+    "RepairedVolume",
+    "VolumeRepairResult",
     "PasswordCheck",
     "Truncation",
     "TruncatedBlock",
@@ -30,10 +32,12 @@ __all__ = [
     "HeaderDamage",
     "HeaderDamageKind",
     "Symlinks",
+    "VolumeRepairState",
     "check_password",
     "is_rarfile",
     "is_rarfile_sfx",
     "repair",
+    "repair_volumes",
     "Error",
     "BadRarFile",
     "BadPassword",
@@ -146,6 +150,16 @@ class Symlinks(str, Enum):
     """Every one as stored; nothing is written through one, a later member replaces it with a directory."""
     SKIP = "skip"
     """None, without a warning."""
+
+class VolumeRepairState(str, Enum):
+    """What `repair_volumes` did about one volume."""
+    def __new__(cls, value: str) -> Self: ...
+    REBUILT = "rebuilt"
+    """It was missing or damaged, and is built from the others."""
+    INTACT = "intact"
+    """It is the one given, and passed a check."""
+    UNCHECKED = "unchecked"
+    """It is the one given, and nothing in the set can verify it; RAR 3 only."""
 
 
 class Error(Exception):
@@ -664,6 +678,24 @@ class RepairResult:
     def report(self) -> RepairReport: ...
 
 @final
+class RepairedVolume:
+    @property
+    def name(self) -> str: ...
+    @property
+    def state(self) -> VolumeRepairState: ...
+    @property
+    def data(self) -> bytes | None: ...
+
+@final
+class VolumeRepairResult:
+    @property
+    def volumes(self) -> list[RepairedVolume]:
+        """Every volume of the set, in order."""
+    @property
+    def damaged_recovery(self) -> list[int]:
+        """The recovery volumes too damaged to use, by their place in `sources`."""
+
+@final
 class PasswordCheck:
     @property
     def correct(self) -> _Password | None: ...
@@ -741,3 +773,29 @@ def repair(
     options: ReadOptions | None = None,
     cancellation: CancellationToken | None = None,
 ) -> RepairResult: ...
+def repair_volumes(
+    sources: Iterable[_Source],
+    *,
+    output: _StrPath | None = None,
+    overwrite: bool = False,
+    cancellation: CancellationToken | None = None,
+) -> VolumeRepairResult:
+    """Rebuild the missing and damaged volumes of a set from its recovery volumes
+    (`.rev` files), RAR 3 or RAR 5.
+
+    `sources` are the set's files in any order, volumes and recovery volumes alike.
+    A path, or a file object's `name`, tells where a RAR 3 volume belongs; without
+    one its headers are asked, unless they are encrypted. RAR 3 recovery volumes
+    named like `set_4_2_1.rev` can't be used without their name. RAR 5 volumes are
+    recognised by checksum. The whole set is held in memory.
+
+    The volumes are named after the first one given with a name, or
+    `repaired.part1.rar` and on. With `output`, a directory made if need be, they
+    are written there and `data` is None. An existing file is refused, before
+    anything is written, unless `overwrite=True`; that also removes the volumes a
+    longer set there had past them.
+
+    A recovery volume too damaged to use is left out and listed in
+    `damaged_recovery`. Raises, with nothing written, when too much is missing or
+    damaged to rebuild; the message names the recovery volumes left out. Cancelling
+    takes effect between files, not while volumes are rebuilt."""

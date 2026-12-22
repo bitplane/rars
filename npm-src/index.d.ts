@@ -7,7 +7,7 @@ export type RarData = string | RarInput;
 export type RarName = string | Uint8Array;
 
 export interface RarProgress {
-  operation: "open" | "read" | "readMany" | "readComment" | "readMemberComment" | "readLink" | "checkPassword" | "extract" | "test" | "build" | "buildVolumes" | "writeTo" | "repair" | "rewritePlan";
+  operation: "open" | "read" | "readMany" | "readComment" | "readMemberComment" | "readLink" | "checkPassword" | "extract" | "test" | "build" | "buildVolumes" | "writeTo" | "repair" | "repairVolumes" | "rewritePlan";
   /** Python's ProgressPhase names, plus "repairing". */
   phase: "reading" | "extracting" | "testing" | "staging" | "compressing" | "protecting" | "writing" | "repairing";
   /**
@@ -145,6 +145,27 @@ export interface RepairResult {
   /** Undefined when `repair()` wrote it to `output`. */
   data?: Uint8Array;
   report: RepairReport;
+}
+
+/** One volume of the set `repairVolumes()` repaired. */
+export interface RepairedVolume {
+  /** Its file name, after the first volume given with one, or `repaired.part1.rar` and on. */
+  name: string;
+  /**
+   * "rebuilt": it was missing or damaged, and is built from the others. "intact": it is the
+   * one given, and passed a check. "unchecked": it is the one given, and nothing in the set
+   * can verify it; RAR 3 only.
+   */
+  state: "rebuilt" | "intact" | "unchecked";
+  /** Undefined when `repairVolumes()` wrote it to `output`. */
+  data?: Uint8Array;
+}
+
+export interface VolumeRepairResult {
+  /** Every volume of the set, in order. */
+  volumes: RepairedVolume[];
+  /** The recovery volumes too damaged to use, by their place in `inputs`. */
+  damagedRecovery: number[];
 }
 
 export interface RarWriterOptions {
@@ -331,6 +352,20 @@ export function checkPassword(
   options?: OpenOptions,
 ): Promise<PasswordCheck>;
 export function repair(input: RarInput, options?: OperationOptions): Promise<RepairResult>;
+/**
+ * Rebuilds the missing and damaged volumes of a set from its recovery volumes (`.rev`
+ * files), RAR 3 or RAR 5. `inputs` are the set's files in any order, volumes and recovery
+ * volumes alike, all held in memory. A recovery volume too damaged to use is left out, and
+ * named in the error when too much is missing without it.
+ *
+ * A `File`'s name tells where a RAR 3 volume belongs; without one its headers are asked,
+ * unless they are encrypted. RAR 3 recovery volumes named like `set_4_2_1.rev` can't be
+ * used without their name. RAR 5 volumes are recognised by checksum.
+ */
+export function repairVolumes(
+  inputs: readonly RarInput[],
+  options?: Omit<OperationOptions, "password">,
+): Promise<VolumeRepairResult>;
 /** Whether the input starts with a RAR signature. */
 export function isRarFile(input: RarInput): Promise<boolean>;
 /** Whether a RAR archive starts in the input, at its start or behind a self-extractor stub. */

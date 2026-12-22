@@ -22,7 +22,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const commonjs = require(path.join(here, "..", "npm"));
 const esm = await import(pathToFileURL(path.join(here, "..", "npm", "node", "index.js")));
-const { RarArchive, RarWriter, RarError, repair, isRarFile, isRarFileSfx, checkPassword, version, archiveVersions } = esm;
+const { RarArchive, RarWriter, RarError, repair, repairVolumes, isRarFile, isRarFileSfx, checkPassword, version, archiveVersions } = esm;
 
 let passed = 0;
 async function check(name, body) {
@@ -246,6 +246,79 @@ await check("repair restores damaged bytes", async () => {
     await assert.rejects(repair(damaged, { output }),
       (error) => error.code === "IO" && error.details.systemCode === "EEXIST");
     assert.equal((await repair(damaged, { output, overwrite: true })).data, undefined);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+await check("repairVolumes rebuilds a missing volume of either format", async () => {
+  const fixtures = path.join(here, "..", "crates", "rars", "tests", "fixtures");
+  const directory = await mkdtemp(path.join(os.tmpdir(), "rars-repair-volumes-"));
+  try {
+    for (const [prefix, total, rev, state] of [
+      ["rar50/multivol_rev", 5, "part1", "intact"],
+      ["rar15_40/rar300/rev_newstyle", 4, "part1", "intact"],
+      ["rar15_40/rar300/rev_oldstyle", 4, "part4_2_1", "unchecked"],
+    ]) {
+      const file = (part, extension) => path.join(fixtures, `${prefix}.${part}.${extension}`);
+      const parts = Array.from({ length: total }, (_, index) => `part${index + 1}`);
+      const volumes = await Promise.all(parts.map(async (part) => new Uint8Array(await readFile(file(part, "rar")))));
+      const given = [file(rev, "rev"), ...parts.filter((part) => part !== "part2").map((part) => file(part, "rar"))];
+      const states = parts.map((part) => part === "part2" ? "rebuilt" : state);
+      const names = parts.map((part) => `${path.basename(prefix)}.${part}.rar`);
+
+      const repaired = await repairVolumes(given);
+      assert.deepEqual(repaired, {
+        volumes: parts.map((_, index) => ({ name: names[index], state: states[index], data: volumes[index] })),
+        damagedRecovery: [],
+      });
+
+      const output = path.join(directory, path.basename(prefix));
+      const written = await repairVolumes(given, { output });
+      assert.deepEqual(written.volumes.map((volume) => [volume.name, volume.state, volume.data]),
+        names.map((name, index) => [name, states[index], undefined]));
+      for (const [index, name] of names.entries()) {
+        assert.deepEqual(new Uint8Array(await readFile(path.join(output, name))), volumes[index]);
+      }
+      // One existing volume refuses the set, and the rest are not written.
+      for (const name of names.slice(0, -1)) await rm(path.join(output, name));
+      await writeFile(path.join(output, names.at(-1)), "precious");
+      await assert.rejects(repairVolumes(given, { output }),
+        (error) => error.code === "IO" && error.details.systemCode === "EEXIST");
+      assert.deepEqual(await readdir(output), [names.at(-1)]);
+      assert.equal(await readFile(path.join(output, names.at(-1)), "utf8"), "precious");
+      await repairVolumes(given, { output, overwrite: true });
+      assert.deepEqual((await readdir(output)).sort(), names);
+      assert.deepEqual(new Uint8Array(await readFile(path.join(output, names.at(-1)))), volumes.at(-1));
+
+      // Bytes have no name, so a set needs content that says what each file is.
+      const bytes = await Promise.all(given.map((name) => readFile(name)));
+      if (state === "intact") {
+        assert.deepEqual((await repairVolumes(bytes)).volumes.map((volume) => [volume.name, volume.data]),
+          volumes.map((data, index) => [`repaired.part${index + 1}.rar`, data]));
+      } else {
+        await assert.rejects(repairVolumes(bytes), (error) => error.code === "INVALID_OPTION");
+        const files = bytes.map((data, index) => new File([data], path.basename(given[index])));
+        assert.deepEqual(await repairVolumes(files), repaired);
+      }
+      await assert.rejects(repairVolumes(given.slice(0, 2)), RarError);
+      if (state !== "intact") continue;
+      const flipped = Uint8Array.from(bytes[0]);
+      flipped[flipped.length - 100] ^= 1;
+      for (const damaged of [flipped, new Uint8Array(flipped.length)]) {
+        const rev = new File([damaged], "damaged.rev");
+        assert.deepEqual(await repairVolumes([given[0], rev, ...given.slice(1)]),
+          { ...repaired, damagedRecovery: [1] });
+        await assert.rejects(repairVolumes([given[0], rev, ...given.slice(2)]),
+          (error) => error instanceof RarError && error.message.includes("damaged.rev"));
+      }
+    }
+    const bad = path.join(directory, "bad.rev");
+    await writeFile(bad, "not a recovery volume");
+    await assert.rejects(repairVolumes([bad]),
+      (error) => error.code === "INVALID_ARCHIVE" && error.message.includes("bad.rev"));
+    await assert.rejects(repairVolumes(bad), TypeError);
+    await assert.rejects(repair([bad, bad]), /repairVolumes/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

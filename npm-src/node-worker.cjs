@@ -373,6 +373,8 @@ startWorker({
   baseName: (file) => path.basename(file),
   siblings: async (file) => fs.readdir(path.dirname(file)).catch(() => []),
   sibling: (file, name) => path.join(path.dirname(file), name),
+  within: (directory, name) => path.join(directory, name),
+  makeDirectory: (directory) => fs.mkdir(directory, { recursive: true }),
   async readPrefix(file, limit) {
     const handle = await fs.open(file, "r");
     try {

@@ -119,6 +119,12 @@ class Symlinks(str, enum.Enum):
     SKIP = 'skip'
 
 
+class VolumeRepairState(str, enum.Enum):
+    REBUILT = 'rebuilt'
+    INTACT = 'intact'
+    UNCHECKED = 'unchecked'
+
+
 ENUMS = (
     ArchiveVersion,
     ArchiveFamily,
@@ -129,6 +135,7 @@ ENUMS = (
     MissingPart,
     HeaderDamageKind,
     Symlinks,
+    VolumeRepairState,
 )
 for cls in ENUMS:
     cls.__str__ = str.__str__
@@ -143,6 +150,7 @@ static ATTRIBUTE_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static TRUNCATED_BLOCK: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static MISSING_PART: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static HEADER_DAMAGE_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static VOLUME_REPAIR_STATE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 fn enum_member<'py>(
     py: Python<'py>,
@@ -214,6 +222,56 @@ struct RepairResult {
     data: Option<Vec<u8>>,
     #[pyo3(get)]
     report: RepairReport,
+}
+
+/// One volume of a set `repair_volumes` repaired.
+#[pyclass(frozen, module = "rars")]
+struct RepairedVolume {
+    #[pyo3(get)]
+    name: String,
+    state: rars_rs::VolumeRepairState,
+    /// None when `repair_volumes(output=)` wrote it to a file.
+    #[pyo3(get)]
+    data: Option<Vec<u8>>,
+}
+
+#[pymethods]
+impl RepairedVolume {
+    #[getter]
+    fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        enum_member(
+            py,
+            &VOLUME_REPAIR_STATE,
+            "VolumeRepairState",
+            self.state.name(),
+        )
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RepairedVolume(name={:?}, state={:?})",
+            self.name,
+            self.state.name()
+        )
+    }
+}
+
+#[pyclass(frozen, module = "rars")]
+struct VolumeRepairResult {
+    volumes: Vec<Py<RepairedVolume>>,
+    #[pyo3(get)]
+    damaged_recovery: Vec<usize>,
+}
+
+#[pymethods]
+impl VolumeRepairResult {
+    #[getter]
+    fn volumes(&self, py: Python<'_>) -> Vec<Py<RepairedVolume>> {
+        self.volumes
+            .iter()
+            .map(|volume| volume.clone_ref(py))
+            .collect()
+    }
 }
 
 /// Where an archive's file ends early. Every member listed is whole.
@@ -3908,6 +3966,133 @@ fn repair_core(
     .map_err(map_error)
 }
 
+/// Rebuilds the missing and damaged volumes of a set from its recovery volumes
+/// (`.rev` files), RAR 3 or RAR 5. `sources` are the set's files in any order,
+/// each a path, bytes-like object or binary file object; volumes too damaged to
+/// use count as missing. The whole set is held in memory.
+///
+/// Returns every volume of the set in order, and which of `sources` are recovery
+/// volumes too damaged to use. With `output=`, a directory, the volumes are
+/// written there under their names and `data` is None. An existing file is
+/// refused, before anything is written, unless `overwrite=True`, which also
+/// removes the volumes a longer set there had past them.
+#[pyfunction]
+#[pyo3(signature = (sources, *, output = None, overwrite = false, cancellation = None))]
+fn repair_volumes(
+    py: Python<'_>,
+    sources: &Bound<'_, PyAny>,
+    output: Option<&Bound<'_, PyAny>>,
+    overwrite: bool,
+    cancellation: Option<&CancellationToken>,
+) -> PyResult<VolumeRepairResult> {
+    let output = output.map(|output| py_path_buf(py, output)).transpose()?;
+    if sources.is_instance_of::<PyString>()
+        || is_file_object(sources)?
+        || py_bytes_like(sources)?.is_some()
+    {
+        return Err(PyTypeError::new_err(
+            "sources must be an iterable of paths, bytes-like or file objects, one for each file of the set",
+        ));
+    }
+    let mut repair = rars_rs::VolumeRepair::new();
+    for source in sources.try_iter()? {
+        check_python_cancellation(cancellation)?;
+        let source = source?;
+        let input = archive_input(&source, cancellation.map(|token| &token.inner))?;
+        let name = match &input {
+            ArchiveInput::Path(path) => Some(path.clone()),
+            // A file opened by descriptor has a number for a name.
+            _ => source
+                .getattr("name")
+                .ok()
+                .and_then(|name| name.extract::<PathBuf>().ok()),
+        };
+        py.detach(|| {
+            let data = match input {
+                ArchiveInput::Bytes(bytes) => Ok(bytes),
+                ArchiveInput::Path(path) => fs::read(path),
+                ArchiveInput::Reader(mut reader) => {
+                    let mut bytes = Vec::new();
+                    io::Seek::seek(&mut reader, io::SeekFrom::Start(0))
+                        .and_then(|_| io::Read::read_to_end(&mut reader, &mut bytes))
+                        .map(|_| bytes)
+                }
+            };
+            data.map_err(rars_rs::Error::from)
+                .and_then(|data| repair.add(name.as_deref(), data))
+                .map_err(|error| match &name {
+                    Some(name) => map_error_with(error, &format!(": '{}'", name.display())),
+                    None => map_error(error),
+                })
+        })?;
+    }
+
+    let names = (0..repair.volume_count().map_err(map_error)?)
+        .map(|index| repair.volume_name(index))
+        .collect::<rars_rs::Result<Vec<_>>>()
+        .map_err(map_error)?;
+    let mut leftovers = Vec::new();
+    if let Some(output) = &output {
+        for name in &names {
+            refuse_existing(&output.join(name), overwrite)?;
+        }
+        if overwrite {
+            leftovers = py
+                .detach(|| {
+                    rars_rs::old_volumes::leftover_volumes(
+                        |index| Some(output.join(repair.volume_name(index).ok()?)),
+                        names.len(),
+                        None,
+                    )
+                })
+                .map_err(map_error)?;
+        }
+    }
+    check_python_cancellation(cancellation)?;
+    let mut volumes = Vec::with_capacity(names.len());
+    py.detach(|| {
+        repair.repair_to(|volume| {
+            if cancellation.is_some_and(|token| token.inner.is_cancelled()) {
+                return Err(rars_rs::Error::Cancelled);
+            }
+            let name = names[volume.index].clone();
+            let data = match &output {
+                Some(output) => {
+                    fs::create_dir_all(output)?;
+                    let path = output.join(&name);
+                    // Rebuilding takes long enough for a file to appear meanwhile.
+                    refuse_existing(&path, overwrite).map_err(io::Error::other)?;
+                    rars_rs::publish::write_file(&path, volume.data)?;
+                    None
+                }
+                None => Some(volume.data.to_vec()),
+            };
+            volumes.push(RepairedVolume {
+                name,
+                state: volume.state,
+                data,
+            });
+            Ok(())
+        })?;
+        for path in &leftovers {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    })
+    .map_err(map_error)?;
+    Ok(VolumeRepairResult {
+        volumes: volumes
+            .into_iter()
+            .map(|volume| Py::new(py, volume))
+            .collect::<PyResult<_>>()?,
+        damaged_recovery: repair
+            .damaged_recovery()
+            .iter()
+            .map(|&(index, _)| index)
+            .collect(),
+    })
+}
+
 #[pymodule]
 fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RarFile>()?;
@@ -3919,6 +4104,8 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<WriterResources>()?;
     m.add_class::<RepairReport>()?;
     m.add_class::<RepairResult>()?;
+    m.add_class::<RepairedVolume>()?;
+    m.add_class::<VolumeRepairResult>()?;
     m.add_class::<PasswordCheck>()?;
     m.add_class::<Truncation>()?;
     m.add_class::<IncompleteMember>()?;
@@ -3927,6 +4114,7 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(is_rarfile, m)?)?;
     m.add_function(wrap_pyfunction!(is_rarfile_sfx, m)?)?;
     m.add_function(wrap_pyfunction!(repair, m)?)?;
+    m.add_function(wrap_pyfunction!(repair_volumes, m)?)?;
     // Set rather than added, so it stays out of `__all__` and the package.
     m.setattr("_unrars_main", wrap_pyfunction!(unrars::unrars_main, m)?)?;
     let error = py.get_type::<Error>();
@@ -3982,6 +4170,7 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "MissingPart",
         "HeaderDamageKind",
         "Symlinks",
+        "VolumeRepairState",
     ] {
         m.add(name, enums.getattr(name)?)?;
     }

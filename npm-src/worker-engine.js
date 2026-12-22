@@ -267,7 +267,7 @@ const PHASES = {
   open: "reading", read: "reading", readMany: "reading", readComment: "reading",
   readMemberComment: "reading", readLink: "reading", extract: "extracting",
   test: "testing", build: "compressing", buildVolumes: "compressing", writeTo: "compressing",
-  repair: "repairing", probe: "reading", checkPassword: "testing", rewritePlan: "reading",
+  repair: "repairing", repairVolumes: "repairing", probe: "reading", checkPassword: "testing", rewritePlan: "reading",
 };
 
 // Bytes the call produced, where its result is bytes.
@@ -277,7 +277,39 @@ function producedBytes(result) {
     return result.reduce((sum, part) => sum + part.length, 0);
   }
   if (result?.data instanceof Uint8Array) return result.data.length;
+  if (result?.volumes) return result.volumes.reduce((sum, volume) => sum + (volume.data?.length ?? 0), 0);
   return 0;
+}
+
+async function repairVolumes(wasm, { sources, names, output, overwrite }, platform) {
+  const repair = new wasm.VolumeRepair();
+  try {
+    for (const [index, source] of sources.entries()) {
+      const file = source?.kind === "path" ? source.path : names[index];
+      const name = source?.kind === "path" ? platform.baseName(file) : file;
+      const bytes = await sourceBytes(source, platform);
+      try {
+        repair.add(name, bytes);
+      } catch (error) {
+        if (file !== undefined && typeof error?.message === "string") error.message += `: ${file}`;
+        throw error;
+      }
+    }
+    const damagedRecovery = Array.from(repair.damagedRecovery());
+    if (output === undefined) return { volumes: repair.repair(), damagedRecovery };
+    // An existing file is refused before the work, not after it.
+    const paths = repair.names().map((name) => platform.within(output, name));
+    if (!overwrite) for (const file of paths) await platform.refuseExisting(file);
+    const volumes = repair.repair();
+    await platform.makeDirectory(output);
+    for (const [index, volume] of volumes.entries()) {
+      await platform.writeAtomic(paths[index], volume.data, overwrite);
+      volume.data = undefined;
+    }
+    return { volumes, damagedRecovery };
+  } finally {
+    repair.free();
+  }
 }
 
 export function startWorker(port, wasm, platform) {
@@ -403,6 +435,8 @@ export function startWorker(port, wasm, platform) {
           await platform.writeAtomic(payload.output, result.data, payload.overwrite);
           result.data = undefined;
         }
+      } else if (operation === "repairVolumes") {
+        result = await repairVolumes(wasm, payload, platform);
       } else if (operation === "rewritePlan") {
         const builder = await rewriteBuilder(wasm, payload.rewrite, platform);
         try {
@@ -432,6 +466,8 @@ export function startWorker(port, wasm, platform) {
       if (result instanceof Uint8Array) transfers.push(result.buffer);
       else if (Array.isArray(result)) {
         for (const value of result) if (value instanceof Uint8Array) transfers.push(value.buffer);
+      } else if (result?.volumes) {
+        for (const { data } of result.volumes) if (data) transfers.push(data.buffer);
       }
       port.post({ id, result }, transfers);
     } catch (error) {
