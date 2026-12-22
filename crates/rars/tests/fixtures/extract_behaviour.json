@@ -340,6 +340,20 @@
       }
     },
     {
+      "name": "times before 1970 and after 2106 are restored",
+      "members": [
+        { "directory": "d", "mtime": -315521755 },
+        { "file": "d/early.txt", "data": "a", "mtime": -315521755 },
+        { "file": "d/late.txt", "data": "b", "mtime": 7258215845 }
+      ],
+      "options": {},
+      "tree": {
+        "d": { "directory": true, "mtime": -315521755 },
+        "d/early.txt": { "data": "a", "mtime": -315521755 },
+        "d/late.txt": { "data": "b", "mtime": 7258215845 }
+      }
+    },
+    {
       "name": "file and directory modes are restored",
       "unix": true,
       "members": [

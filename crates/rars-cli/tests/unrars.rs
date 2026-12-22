@@ -4142,3 +4142,41 @@ fn rar3_extended_times_are_listed_as_unrar_lists_them() {
     let text = stdout(&unrars(&dir, &["l", "-idc", "times.rar"]));
     assert!(text.contains("  2026-12-04 00:24  a.txt\n"), "{text}");
 }
+
+#[test]
+fn times_before_1970_and_after_2106_are_listed_and_restored() {
+    let dir = scratch::case("unrars-wide-times");
+    let times = [("a.txt", -301_233_600), ("b.txt", 7_272_417_600)];
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    for (name, seconds) in times {
+        let time = Some(rars::Timestamp::from_unix_seconds(seconds));
+        builder
+            .add_bytes(name.into(), b"hello\n".to_vec(), time, None)
+            .unwrap();
+    }
+    fs::write(dir.join("wide.rar"), builder.to_bytes().unwrap()).unwrap();
+
+    // Noon in the middle of June, so the zone moves neither the month nor the ten days.
+    for command in ["l", "v"] {
+        let text = stdout(&unrars(&dir, &[command, "-idc", "wide.rar"]));
+        assert!(text.contains("  1960-06-1"), "{text}");
+        assert!(text.contains("  2200-06-1"), "{text}");
+    }
+    let text = stdout(&unrars(&dir, &["lt", "-idc", "wide.rar"]));
+    assert!(text.contains(" mtime: 1960-06-1"), "{text}");
+    assert!(text.contains(" mtime: 2200-06-1"), "{text}");
+
+    let output = unrars(&dir, &["x", "-idc", "wide.rar", "out/"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    for (name, seconds) in times {
+        let modified = fs::metadata(dir.join("out").join(name))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            rars::Timestamp::try_from(modified).unwrap(),
+            rars::Timestamp::from_unix_seconds(seconds),
+            "{name}"
+        );
+    }
+}

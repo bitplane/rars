@@ -1575,9 +1575,7 @@ fn calendar_time(
 
 /// A time as `lt` shows it: local calendar fields and nanoseconds.
 fn technical_time(time: rars::Timestamp) -> Option<String> {
-    let seconds = u32::try_from(time.unix_seconds()).ok()?;
-    let (year, month, day, hour, minute, second) =
-        rars::StoredTimestamp::UnixSeconds(seconds).local_calendar_fields()?;
+    let (year, month, day, hour, minute, second) = time.local_calendar_fields()?;
     let nanoseconds = time.nanoseconds();
     Some(format!(
         "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02},{nanoseconds:09}"

@@ -218,7 +218,10 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
     }
   }
   function setTime(file, mtime) {
-    if (restoreTimes && mtime !== undefined) fsSync.utimesSync(file, mtime, mtime);
+    if (!restoreTimes || mtime === undefined) return;
+    // utimesSync takes a negative number for the current time, but not a Date before 1970.
+    const time = mtime < 0 ? new Date(mtime * 1000) : mtime;
+    fsSync.utimesSync(file, time, time);
   }
   function publish(temporary, target) {
     if (overwrite === true) {

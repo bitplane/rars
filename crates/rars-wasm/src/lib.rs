@@ -2300,14 +2300,22 @@ fn opt_timestamp(options: &JsValue, key: &str) -> Result<Option<rars_rs::Timesta
     let Some(seconds) = opt_number(options, key)? else {
         return Ok(None);
     };
-    let nanoseconds = (seconds * 1e9).round();
-    if !nanoseconds.is_finite() || nanoseconds.abs() >= 1e36 {
+    if !seconds.is_finite() || seconds.abs() >= 1e19 {
         return Err(binding_error(
             "INVALID_OPTION",
             &format!("{key} must be Unix seconds"),
         ));
     }
-    rars_rs::Timestamp::from_unix_nanoseconds(nanoseconds as i128)
+    let whole = seconds.floor();
+    // Split first: a double can't hold the nanoseconds of a far-off time. Outside
+    // 1970 to 2106 a time is stored in steps of 100 nanoseconds.
+    let step = if (0.0..=f64::from(u32::MAX)).contains(&whole) {
+        1.0
+    } else {
+        100.0
+    };
+    let nanoseconds = ((seconds - whole) * 1e9 / step).round() * step;
+    rars_rs::Timestamp::from_unix_nanoseconds(whole as i128 * 1_000_000_000 + nanoseconds as i128)
         .map(Some)
         .ok_or_else(|| binding_error("INVALID_OPTION", &format!("{key} is out of range")))
 }

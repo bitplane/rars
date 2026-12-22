@@ -135,6 +135,7 @@ fn extract_split_walk(
         name: first.name.clone(),
         file_time: first.modification_time(),
         mtime_refinement: first.modification_time_refinement(),
+        filetime: first.modification_filetime(),
         attr: first.attributes,
         host_os: first.host_os,
         is_directory: false,

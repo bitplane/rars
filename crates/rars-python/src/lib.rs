@@ -1218,7 +1218,8 @@ impl RarInfo {
                         .collect::<PyResult<Vec<_>>>()?,
                 )?));
             }
-            Some(stored) => stored.calendar_fields(),
+            // Windows' localtime refuses times before 1970.
+            Some(stored) => stored.local_calendar_fields(),
         };
         fields.map(|fields| fields.into_pyobject(py)).transpose()
     }

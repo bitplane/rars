@@ -19,6 +19,9 @@ pub enum StoredTimestamp {
     DosLocal(u32),
     /// Absolute whole seconds since the Unix epoch.
     UnixSeconds(u32),
+    /// Absolute Windows FILETIME, in 100-nanosecond ticks since 1601: how a
+    /// RAR5 time outside the range of [`Self::UnixSeconds`] is given.
+    Filetime(u64),
 }
 
 impl StoredTimestamp {
@@ -32,7 +35,7 @@ impl StoredTimestamp {
     /// Calendar fields `(year, month, day, hour, minute, second)` for display.
     ///
     /// DOS values expose the stored wall-clock fields without timezone
-    /// conversion; Unix values use UTC. Refinements are not applied. For
+    /// conversion; absolute values use UTC. Refinements are not applied. For
     /// compatibility with Python date tuples, a zero DOS month or day returns
     /// `None`; other field values are exposed without validation.
     /// Use [`crate::ArchiveMemberMeta::modification_time`] to obtain an instant
@@ -40,6 +43,7 @@ impl StoredTimestamp {
     pub fn calendar_fields(self) -> Option<(u16, u8, u8, u8, u8, u8)> {
         match self {
             Self::UnixSeconds(seconds) => Some(unix_datetime(seconds)),
+            Self::Filetime(ticks) => calendar(filetime_unix_seconds(ticks)),
             Self::DosLocal(raw) => {
                 let year = 1980 + ((raw >> 25) & 0x7f) as u16;
                 let month = ((raw >> 21) & 0x0f) as u8;
@@ -53,18 +57,30 @@ impl StoredTimestamp {
     }
 
     /// Calendar fields as [`Self::calendar_fields`] gives them, but in the
-    /// local time zone: a Unix time is shifted by the zone's offset at that
-    /// instant, and DOS fields, already local, are left as they are.
+    /// local time zone: an absolute time is shifted by the zone's offset at
+    /// that instant, and DOS fields, already local, are left as they are.
     pub fn local_calendar_fields(self) -> Option<(u16, u8, u8, u8, u8, u8)> {
-        match self {
-            Self::UnixSeconds(seconds) => {
-                let instant = i64::from(seconds);
-                let local = instant + i64::from(LocalZone::current().offset_at(instant));
-                Some(unix_datetime(u32::try_from(local).ok()?))
-            }
-            Self::DosLocal(_) => self.calendar_fields(),
-        }
+        let instant = match self {
+            Self::UnixSeconds(seconds) => i64::from(seconds),
+            Self::Filetime(ticks) => filetime_unix_seconds(ticks),
+            Self::DosLocal(_) => return self.calendar_fields(),
+        };
+        crate::Timestamp::from_unix_seconds(instant).local_calendar_fields()
     }
+}
+
+impl crate::Timestamp {
+    /// Calendar fields `(year, month, day, hour, minute, second)` for display,
+    /// in the local time zone. `None` outside years 0 to 65535.
+    pub fn local_calendar_fields(self) -> Option<(u16, u8, u8, u8, u8, u8)> {
+        let instant = self.unix_seconds();
+        calendar(instant.checked_add(i64::from(LocalZone::current().offset_at(instant)))?)
+    }
+}
+
+/// Whole Unix seconds, rounded down, of a FILETIME.
+fn filetime_unix_seconds(ticks: u64) -> i64 {
+    (ticks / FILETIME_TICKS_PER_SECOND) as i64 - FILETIME_UNIX_EPOCH_SECONDS as i64
 }
 
 const FILETIME_UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
@@ -87,16 +103,24 @@ pub fn format_filetime_utc(filetime: u64) -> String {
 
 /// UTC calendar fields for a RAR5 whole-second timestamp, including Unix epoch.
 pub fn unix_datetime(seconds: u32) -> (u16, u8, u8, u8, u8, u8) {
-    let (year, month, day) = civil_from_days(i64::from(seconds / 86_400));
-    let within_day = seconds % 86_400;
-    (
-        year as u16,
+    calendar(i64::from(seconds)).expect("32-bit Unix seconds end in 2106")
+}
+
+/// The calendar fields of `seconds` since 1970, in whichever zone they count.
+/// `None` for a year that doesn't fit its field.
+fn calendar(seconds: i64) -> Option<(u16, u8, u8, u8, u8, u8)> {
+    // An `i32` of days keeps the year within `civil_from_days`.
+    let days = i32::try_from(seconds.div_euclid(86_400)).ok()?;
+    let (year, month, day) = civil_from_days(i64::from(days));
+    let within_day = seconds.rem_euclid(86_400);
+    Some((
+        u16::try_from(year).ok()?,
         month as u8,
         day as u8,
         (within_day / 3600) as u8,
         ((within_day % 3600) / 60) as u8,
         (within_day % 60) as u8,
-    )
+    ))
 }
 
 /// `time` as the DOS timestamp RAR 1.3–4.x store: local wall-clock fields
@@ -122,6 +146,11 @@ pub(crate) fn stored_to_unix(
     }
     extracted_system_time(family, Some(raw), refinement)
         .and_then(|time| crate::Timestamp::try_from(time).ok())
+}
+
+/// A FILETIME in Unix time.
+pub(crate) fn filetime_to_unix(ticks: u64) -> Option<crate::Timestamp> {
+    crate::file_times::RecordTime::WindowsFiletime(ticks).timestamp()
 }
 
 /// Converts a present stored timestamp without treating Unix epoch as missing.
@@ -211,9 +240,8 @@ fn try_format_filetime_utc(filetime: u64) -> Option<String> {
 }
 
 fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u32, u32) {
-    // All callers derive days from nonnegative Unix durations.
     let z = days_since_unix_epoch + 719_468;
-    let era = z / 146_097;
+    let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
     let y = yoe + era * 400;
@@ -307,6 +335,29 @@ mod tests {
             super::format_filetime_utc(u64::MAX),
             "60056-05-28T05:36:10Z"
         );
+    }
+
+    #[test]
+    fn filetime_calendar_fields_reach_its_whole_range() {
+        let ticks = |unix: i64| (unix + 11_644_473_600) as u64 * 10_000_000;
+        for (stored, expected) in [
+            (0, (1601, 1, 1, 0, 0, 0)),
+            (ticks(-315_521_755), (1960, 1, 2, 3, 4, 5)),
+            (ticks(0) - 1, (1969, 12, 31, 23, 59, 59)),
+            (ticks(7_258_215_845), (2200, 1, 2, 3, 4, 5)),
+            (u64::MAX, (60056, 5, 28, 5, 36, 10)),
+        ] {
+            assert_eq!(
+                StoredTimestamp::Filetime(stored).calendar_fields(),
+                Some(expected)
+            );
+        }
+        for seconds in [i64::MIN, -62_167_305_600, 1_i64 << 41, i64::MAX] {
+            assert_eq!(
+                crate::Timestamp::from_unix_seconds(seconds).local_calendar_fields(),
+                None
+            );
+        }
     }
 
     #[test]

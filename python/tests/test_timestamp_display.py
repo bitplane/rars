@@ -1,5 +1,6 @@
+import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import rars
@@ -23,6 +24,21 @@ def test_rar5_times_are_unix_and_date_time_is_local(seconds, expected):
     assert info.mtime == seconds
     assert info.date_time == time.localtime(seconds)[:6]
     assert time.gmtime(seconds)[:6] == expected
+
+
+@pytest.mark.parametrize("mtime_ns", [-315_521_755_000_000_100, 7_258_215_845_123_456_700])
+def test_rar5_times_past_32_bits_have_a_date_time(mtime_ns):
+    builder = rars.RarBuilder(level=0)
+    builder.add_bytes(b"time", "file")
+    builder.set_times("file", mtime_ns=mtime_ns)
+    info = rars.RarFile(builder.to_bytes()).getinfo("file")
+    assert info.mtime_ns == mtime_ns
+    local = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=mtime_ns // 10**9)
+    # Windows' own conversions stop short of these dates.
+    if sys.platform != "win32":
+        local = local.astimezone()
+        assert info.date_time == local.timetuple()[:6]
+    assert info.date_time[0] == local.year
 
 
 def test_legacy_date_time_keeps_stored_wall_clock_fields():

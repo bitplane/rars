@@ -827,6 +827,8 @@ pub struct ArchiveMemberMeta {
     pub(crate) file_time: Option<u32>,
     /// Odd-second and subsecond detail, kept separate from the raw time field.
     pub(crate) mtime_refinement: Option<TimeRefinement>,
+    /// A RAR5 time `file_time` can't hold, which is then `None`.
+    pub(crate) filetime: Option<u64>,
     /// File attributes widened to a common integer type.
     pub file_attr: u64,
     /// Host OS discriminator when present in the archive format.
@@ -854,18 +856,21 @@ impl ArchiveMemberMeta {
     /// Stored modification time with its encoding attached, before refinements.
     ///
     /// Legacy DOS values remain local wall-clock fields; RAR5 values are Unix
-    /// seconds, including the existing extended-time fallback. This accessor
+    /// seconds, including the existing extended-time fallback, or a FILETIME
+    /// where Unix seconds don't reach. This accessor
     /// does not validate or reinterpret the raw value. Absence stays `None`,
     /// and odd-second/subsecond detail remains in `mtime_refinement`.
     pub fn stored_modification_time(&self) -> Option<StoredTimestamp> {
         self.file_time
             .map(|raw| StoredTimestamp::from_family(self.family, raw))
+            .or(self.filetime.map(StoredTimestamp::Filetime))
     }
 
     /// Modification time in Unix time. Legacy DOS values use the same local
     /// zone and refinement policy as CLI extraction; RAR5 values are absolute.
     pub fn modification_time(&self) -> Option<Timestamp> {
         timestamp::stored_to_unix(self.family, self.file_time, self.mtime_refinement)
+            .or_else(|| timestamp::filetime_to_unix(self.filetime?))
     }
 
     /// How to interpret this member's attributes, using the archive family's
@@ -1935,6 +1940,7 @@ fn rar13_member(entry: &rar13::Entry) -> ArchiveMember {
             unpacked_size: u64::from(entry.header.unp_size),
             file_time: Some(entry.header.file_time),
             mtime_refinement: None,
+            filetime: None,
             file_attr: u64::from(entry.header.file_attr),
             host_os: None,
             is_directory: entry.is_directory(),
@@ -1962,6 +1968,7 @@ fn rar15_40_member(file: &rar15_40::FileHeader) -> ArchiveMember {
             unpacked_size: file.unp_size,
             file_time: Some(file.file_time),
             mtime_refinement: file.mtime_refinement(),
+            filetime: None,
             file_attr: u64::from(file.attr),
             host_os: Some(u64::from(file.host_os)),
             is_directory: file.is_directory(),
@@ -1993,6 +2000,7 @@ fn rar50_member(file: &rar50::FileHeader) -> ArchiveMember {
             unpacked_size: file.unpacked_size,
             file_time: file.modification_time(),
             mtime_refinement: file.modification_time_refinement(),
+            filetime: file.modification_filetime(),
             file_attr: file.attributes,
             host_os: Some(file.host_os),
             is_directory: file.is_directory(),
@@ -2668,7 +2676,8 @@ pub fn rar50_meta(meta: &rar50::ExtractedEntryMeta) -> ExtractedEntryMeta {
             ArchiveFamily::Rar50Plus,
             meta.file_time,
             meta.mtime_refinement,
-        ),
+        )
+        .or_else(|| timestamp::filetime_to_unix(meta.filetime?)),
         file_attr: meta.attr,
         attr_source: AttrSource::rar50(meta.host_os),
         is_directory: meta.is_directory,

@@ -249,6 +249,7 @@ pub struct FileHeader {
     pub attributes: u64,
     pub mtime: Option<u32>,
     /// Modification time from the `FHEXTRA_HTIME` record, in Unix seconds.
+    /// `None` when it doesn't fit them; `file_times` has it then.
     ///
     /// Separate from `mtime`, which is the optional base-header field. Modern
     /// WinRAR writes the time here and leaves that field out: 39 of the 40
@@ -436,6 +437,9 @@ pub struct ExtractedEntryMeta {
     /// Unix modification time in seconds; absence is distinct from epoch.
     pub file_time: Option<u32>,
     pub mtime_refinement: Option<crate::TimeRefinement>,
+    /// The modification time as a Windows FILETIME, when it is outside the
+    /// range of `file_time`, which is then `None`.
+    pub filetime: Option<u64>,
     pub attr: u64,
     pub host_os: u64,
     pub is_directory: bool,
