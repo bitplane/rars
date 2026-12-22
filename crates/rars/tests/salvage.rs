@@ -323,11 +323,66 @@ fn shift_rar50_declared_size(bytes: &mut [u8], block: &rars::rar50::BlockHeader,
         size >>= 7;
     }
     assert_eq!(size, 0, "the new size needs more bytes");
+    reseal_rar50(bytes, block);
+}
+
+/// Recomputes the header CRC of an edited RAR 5 block.
+fn reseal_rar50(bytes: &mut [u8], block: &rars::rar50::BlockHeader) {
     let mut end = block.offset + 4;
     let header_size = read_vint(bytes, &mut end);
     let end = end + usize::try_from(header_size).unwrap();
     let crc = rars::crc32::crc32(&bytes[block.offset + 4..end]);
     bytes[block.offset..block.offset + 4].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Flips a bit of the CRC32 that the last part of `name` declares, which
+/// leaves its data intact.
+fn spoil_split_crc(volumes: &mut [Vec<u8>], name: &[u8]) {
+    let last = volumes.iter_mut().rev().find_map(|bytes| {
+        let Archive::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
+            unreachable!("a RAR 5 volume");
+        };
+        let file = archive.files().find(|file| file.name == name)?.clone();
+        assert!(file.is_split_before(), "{name:?} is not split");
+        Some((bytes, file))
+    });
+    let (bytes, file) = last.unwrap();
+    let header = file.block.offset..file.block.data_range.start;
+    let crc = file.data_crc32.unwrap().to_le_bytes();
+    let at = bytes[header.clone()]
+        .windows(4)
+        .position(|window| window == crc)
+        .unwrap();
+    bytes[header.start + at] ^= 1;
+    reseal_rar50(bytes, &file.block);
+}
+
+#[test]
+fn a_failed_split_member_leaves_its_history_to_the_solid_members_after_it() {
+    let expected = members();
+    let mut volumes = Builder::new(ArchiveVersion::Rar50)
+        .solid(true)
+        .volume_size(Some(3000));
+    for (name, data) in &expected {
+        volumes
+            .add_bytes(name.clone(), data.clone(), None, None)
+            .unwrap();
+    }
+    let mut volumes = volumes.build_volumes(None).unwrap();
+    spoil_split_crc(&mut volumes, b"m1.txt");
+    let volumes: Vec<Archive> = volumes
+        .into_iter()
+        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
+        .collect();
+    for (case, limit) in [("buffered", 1 << 20), ("streamed", 100)] {
+        let failures = Failures::default();
+        let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
+        let options = ArchiveReadOptions::new()
+            .with_max_rar50_buffered_member_bytes(limit)
+            .with_member_error_handler(&handler);
+        rars::test_volumes_with_options(&volumes, options).unwrap();
+        assert_eq!(failures.names(), [b"m1.txt"], "{case}");
+    }
 }
 
 /// Reads `archive`, whose member 2 has had its declared size moved by `delta`,

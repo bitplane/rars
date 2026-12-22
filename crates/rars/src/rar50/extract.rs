@@ -1645,8 +1645,6 @@ impl<'a> DecoderSession<'a> {
         file: &FileHeader,
         writer: &mut dyn Write,
     ) -> Result<()> {
-        // Read just the solid flag here; full header validation stays in decode.
-        let mut streaming_decoder = self.decoder.take_for_stream(file.is_solid());
         let (mut packed, keys) = file
             .packed_reader_with_allowance(
                 archive,
@@ -1655,6 +1653,8 @@ impl<'a> DecoderSession<'a> {
                 &self.allowance,
             )
             .map_err(|error| file.entry_error("reading", error))?;
+        // Read just the solid flag here; full header validation stays in decode.
+        let mut streaming_decoder = self.decoder.take_for_stream(file.is_solid());
         let result = file.stream_packed_with_crc_policy::<true>(
             &mut packed,
             keys.as_ref(),
