@@ -55,9 +55,6 @@ use stdout::say;
 use time::format_filetime_utc;
 use volumes::{refuse_existing_set, sort_volume_paths, split_at_gaps};
 
-const RAR50_STRUCTURAL_RR_WARNING: &str =
-    "warning: RAR 5 recovery writer emits validation-ready RR metadata; WinRAR recovery layout matching is not expected";
-
 #[doc(hidden)]
 pub fn rars_main() {
     let cli = cli::parse();
@@ -1736,9 +1733,6 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         resources = resources.with_temp_dir(directory);
     }
     let rar50 = family == rars::ArchiveFamily::Rar50Plus;
-    if rar50 && recovery_percent.is_some() {
-        eprintln!("{RAR50_STRUCTURAL_RR_WARNING}");
-    }
     // The writer's progress events carry the byte totals from here on.
     progress.spinner(match (volume_size.is_some() && !rar50, compress) {
         (true, true) => "Compressing volumes",

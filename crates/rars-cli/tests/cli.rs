@@ -3590,8 +3590,6 @@ struct CreateCase<'a> {
     password: Option<&'static str>,
     /// The fewest archives `rars a` must write: more than one means a volume set.
     volumes: usize,
-    /// Substrings `rars a` must print to stderr.
-    create_stderr: &'static [&'static str],
     /// Substrings `info -v` must print, all of them. `info` gets the password
     /// when headers are encrypted, and otherwise only with `info_with_password`.
     info: &'static [&'static str],
@@ -3637,7 +3635,6 @@ const ROW: CreateCase<'static> = CreateCase {
     files: &[],
     password: None,
     volumes: 1,
-    create_stderr: &[],
     info: &[],
     info_any: &[],
     info_on: InfoOn::WholeSet,
@@ -3703,13 +3700,11 @@ fn run_create_case(case: &CreateCase<'_>) {
         "{name}: create failed: {}",
         stderr(&create)
     );
-    for expected in case.create_stderr {
-        assert!(
-            stderr(&create).contains(expected),
-            "{name}: create stderr lacks {expected:?}: {}",
-            stderr(&create)
-        );
-    }
+    assert!(
+        !stderr(&create).contains("warning"),
+        "{name}: create warned: {}",
+        stderr(&create)
+    );
 
     let volumes = created_volumes(&archive);
     if case.volumes == 1 {
@@ -4265,7 +4260,6 @@ fn creates_rar50_archives_that_can_be_tested() {
             name: "rar50-recovery",
             flags: &["--format", "rar50", "--store", "--recovery-percent", "8"],
             files: &[("payload.txt", || b"rar50 recovery cli payload\n".to_vec())],
-            create_stderr: &["validation-ready RR metadata"],
             info: &["rar50 main: flags=0x0008", "service: RR"],
             ..ROW
         },
@@ -4275,7 +4269,6 @@ fn creates_rar50_archives_that_can_be_tested() {
             files: &[("payload.txt", || {
                 b"rar50 compressed recovery cli payload repeated repeated repeated\n".to_vec()
             })],
-            create_stderr: &["validation-ready RR metadata"],
             info: &["rar50 main: flags=0x0008", "service: RR"],
             ..ROW
         },
@@ -4286,7 +4279,6 @@ fn creates_rar50_archives_that_can_be_tested() {
                 b"rar50 encrypted recovery cli payload\n".to_vec()
             })],
             password: Some("pass"),
-            create_stderr: &["validation-ready RR metadata"],
             info: &["service: RR"],
             needs_password: &[TEST],
             ..ROW
@@ -4298,7 +4290,6 @@ fn creates_rar50_archives_that_can_be_tested() {
                 b"rar50 encrypted compressed recovery cli payload repeated repeated\n".to_vec()
             })],
             password: Some("pass"),
-            create_stderr: &["validation-ready RR metadata"],
             info: &["service: RR"],
             ..ROW
         },
@@ -4316,7 +4307,6 @@ fn creates_rar50_archives_that_can_be_tested() {
                 b"rar50 header encrypted recovery cli payload\n".to_vec()
             })],
             password: Some("pass"),
-            create_stderr: &["validation-ready RR metadata"],
             info: &["rar50 main: flags=0x0008", "service: RR"],
             needs_password: &[INFO],
             ..ROW
@@ -4335,7 +4325,6 @@ fn creates_rar50_archives_that_can_be_tested() {
                     .to_vec()
             })],
             password: Some("pass"),
-            create_stderr: &["validation-ready RR metadata"],
             needs_password: &[INFO],
             ..ROW
         },
@@ -4539,7 +4528,6 @@ fn creates_rar50_multivolume_archives_that_can_be_tested() {
             ],
             files: &[("payload.txt", || deterministic_noise(8000))],
             volumes: 2,
-            create_stderr: &["validation-ready RR metadata"],
             info: &["service: RR"],
             info_on: InfoOn::FirstVolume,
             ..ROW
