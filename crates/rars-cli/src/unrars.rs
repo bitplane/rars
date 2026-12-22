@@ -11,7 +11,7 @@ use crate::stdout::{
 };
 use crate::stdout::{write as write_stdout, BROKEN_PIPE};
 use crate::{display_text, interrupt, lock};
-use rars::extract_engine::{Arriving, ExtractEngine};
+use rars::extract_engine::{Arriving, ExtractEngine, OutputKind, Uncreated};
 use rars::output_links::Settled;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ErrorKind};
 use std::borrow::Cow;
@@ -627,6 +627,8 @@ struct Tally {
     aborted: bool,
     /// Files named as archives that unrar finds no archive in.
     refused: usize,
+    /// The errors of archives none of whose files could be created.
+    uncreated: usize,
     /// Archives unrar has nothing to work on in, for a main header it can't
     /// read or a missing volume before them.
     unreadable: usize,
@@ -760,13 +762,13 @@ fn run(invocation: &Invocation) -> i32 {
     if tally.aborted {
         return tally.code;
     }
-    // unrar counts a bad archive as an error only once another archive
-    // had something to work on.
+    // unrar counts a bad archive, or files it couldn't create, as errors only
+    // once another archive had something to work on.
     let errors = tally.errors
         + if listing || tally.worked == 0 {
             0
         } else {
-            tally.refused
+            tally.refused + tally.uncreated
         };
     // `p` keeps stdout for the members' data, and unrar doesn't count
     // errors there.
@@ -779,7 +781,8 @@ fn run(invocation: &Invocation) -> i32 {
         }
     };
     if tally.code != OK {
-        if tally.worked == 0 && (tally.refused > 0 || (tally.unreadable > 0 && !listing)) {
+        let unreadable = tally.unreadable + tally.uncreated;
+        if tally.worked == 0 && (tally.refused > 0 || (unreadable > 0 && !listing)) {
             no_files(out);
         }
         return tally.code;
@@ -2399,12 +2402,12 @@ fn run_members(
             .unwrap_or_else(PoisonError::into_inner),
     );
     let header_errors = header_errors.into_inner();
-    let member_errors = failures.count.into_inner();
+    let member_errors = failures.errors.count.load(Ordering::Relaxed);
     tally.errors += header_errors + member_errors;
     if header_errors > 0 {
         tally.fail(CHECKSUM);
     }
-    tally.fail(*lock(&failures.code));
+    tally.fail(*lock(&failures.errors.code));
     match result {
         Ok(Extracted { all_kept }) => {
             let later = truncated
@@ -2419,8 +2422,12 @@ fn run_members(
             if truncated {
                 tally.fail(WARNING);
             }
-            if wanted.matched.into_inner() > 0 && !all_kept {
-                tally.worked += 1;
+            let uncreated = failures.errors.uncreated.load(Ordering::Relaxed);
+            if wanted.matched.into_inner() > uncreated {
+                tally.worked += usize::from(!all_kept);
+            } else if uncreated > 0 {
+                tally.errors -= member_errors;
+                tally.uncreated += member_errors;
             }
         }
         Err(_) if stdin_closed.into_inner() => tally.abort(out, ""),
@@ -2446,12 +2453,7 @@ fn run_members(
                 .unwrap_or_else(PoisonError::into_inner);
             tally.fail(match uncreated {
                 Some(line) => {
-                    out.error(&format!("{line}\n{}", io_reason(&error)));
-                    if matches!(error.root_cause(), rars::Error::Io(io)
-                        if io.kind == std::io::ErrorKind::IsADirectory)
-                    {
-                        out.error("Directory with such name already exists");
-                    }
+                    out.error(&format!("{line}\n{}", uncreated_reason(&error)));
                     CREATE
                 }
                 None => report_failure(out, archive, path, &error),
@@ -2531,13 +2533,32 @@ struct Failures<'r> {
     /// The set's first volume, to name the others by.
     archive: &'r Archive,
     path: &'r Path,
-    count: AtomicUsize,
-    /// The exit code they give, as [`exit_code`] settles it.
-    code: Mutex<i32>,
+    errors: Arc<Errors>,
+    /// The member being read couldn't be created, which is all unrar says of it.
+    uncreatable: AtomicBool,
     /// One of our own callbacks failed, and its error ends the run.
     callback_failed: AtomicBool,
     /// unrar's line for the output the run ended on, if it couldn't be created.
     uncreated: Mutex<Option<String>>,
+}
+
+/// The errors of a run's members, also those publishing finds on its own thread.
+#[derive(Default)]
+struct Errors {
+    count: AtomicUsize,
+    /// The exit code they give, as [`exit_code`] settles it.
+    code: Mutex<i32>,
+    /// Files and directories that couldn't be created.
+    uncreated: AtomicUsize,
+}
+
+impl Errors {
+    /// Counts an error that gives the run `code`.
+    fn count(&self, code: i32) {
+        let mut settled = lock(&self.code);
+        *settled = exit_code(*settled, code);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// What to do about a member that failed.
@@ -2556,8 +2577,8 @@ impl<'r> Failures<'r> {
             wanted,
             archive,
             path,
-            count: AtomicUsize::new(0),
-            code: Mutex::new(OK),
+            errors: Arc::default(),
+            uncreatable: AtomicBool::new(false),
             callback_failed: AtomicBool::new(false),
             uncreated: Mutex::new(None),
         }
@@ -2568,6 +2589,9 @@ impl<'r> Failures<'r> {
         // Reading the archive or writing the output failing ends the run.
         if self.callback_failed.load(Ordering::Relaxed) || error.kind() == ErrorKind::Io {
             return Failure::Abort;
+        }
+        if self.uncreatable.swap(false, Ordering::Relaxed) {
+            return Failure::Unwanted;
         }
         if !self
             .wanted
@@ -2584,15 +2608,8 @@ impl<'r> Failures<'r> {
             member.meta.is_encrypted,
             error,
         );
-        self.count(code);
+        self.errors.count(code);
         Failure::Report(line)
-    }
-
-    /// Counts an error that gives the run `code`.
-    fn count(&self, code: i32) {
-        let mut settled = lock(&self.code);
-        *settled = exit_code(*settled, code);
-        self.count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Notes that one of our callbacks failed, so its error is not gone past.
@@ -2665,7 +2682,21 @@ where
             out.error(&format!(
                 "Cannot create {nameless}\nIs a directory\nDirectory with such name already exists"
             ));
-            failures.count(CREATE);
+            failures.errors.count(CREATE);
+        }
+    }));
+    let errors = Arc::clone(&failures.errors);
+    let outputs = Outputs {
+        destination: destination.clone(),
+        family: archive.family(),
+        flat: invocation.command == (Command::Extract { flat: true }),
+    };
+    state.go_past_uncreated(Arc::new(move |uncreated| {
+        let (lines, code) = outputs.uncreated_lines(uncreated);
+        out.error(&lines);
+        errors.count(code);
+        if matches!(uncreated.kind, OutputKind::File | OutputKind::Directory) {
+            errors.uncreated.fetch_add(1, Ordering::Relaxed);
         }
     }));
     if invocation.keep_broken {
@@ -2699,7 +2730,10 @@ where
     }));
     // Goes past a failed member. `-kb` keeps what was read of it; otherwise
     // its output is dropped as it settles.
+    let wait_for_published = state.publish_waiter();
     let handler = |member: &rars::ArchiveMember, error: &rars::Error| {
+        // An earlier member that can't be created is reported first.
+        wait_for_published();
         let line = match failures.fail(member, error) {
             Failure::Abort => return Ok(rars::ExtractionErrorAction::Abort),
             Failure::Unwanted => return Ok(rars::ExtractionErrorAction::Continue),
@@ -2711,15 +2745,16 @@ where
     };
     // A link opens nothing to settle, but has a line.
     let verified = || {
+        failures.uncreatable.store(false, Ordering::Relaxed);
         progress.settle();
         Ok(())
     };
     let state = Mutex::new(state);
-    let made = Mutex::new(MadeDirectories::new(
-        destination.clone(),
-        archive.family(),
-        invocation.command == (Command::Extract { flat: true }),
-    ));
+    let made = Mutex::new(MadeDirectories::new(Outputs {
+        destination: destination.clone(),
+        family: archive.family(),
+        flat: invocation.command == (Command::Extract { flat: true }),
+    }));
     // Starts the line of a member whose output has just opened, if it has
     // one, after those of the directories `missing` made on the way.
     let opened = |state: &ExtractEngine<'_>,
@@ -2799,7 +2834,10 @@ where
             };
             let missing = lock(&made).missing(&written);
             let before = state.opened();
+            let unopened = state.unopened();
             let writer = failures.creating(&made, Some(&*written), state.open_settled(&written))?;
+            let uncreatable = state.unopened() > unopened;
+            failures.uncreatable.store(uncreatable, Ordering::Relaxed);
             opened(&state, before, &meta.name, false, missing);
             Ok(Box::new(Counted {
                 writer,
@@ -2853,7 +2891,7 @@ where
                      trustworthy source use -ola to extract it anyway.",
                     display_name(&meta.name, Backslash::of_extracted(archive.family(), meta)),
                 ));
-                failures.count(WARNING);
+                failures.errors.count(WARNING);
             }
             Ok(())
         },
@@ -2903,9 +2941,7 @@ where
 /// in `Creating` lines of their own, outermost first, as it makes them:
 /// the destination too, but none that was there before.
 struct MadeDirectories {
-    destination: PathBuf,
-    family: rars::ArchiveFamily,
-    flat: bool,
+    outputs: Outputs,
     /// The destination and the directories leading to it that weren't
     /// there at the start, outermost first, until an output opens.
     missing: Vec<PathBuf>,
@@ -2914,8 +2950,9 @@ struct MadeDirectories {
 }
 
 impl MadeDirectories {
-    fn new(destination: PathBuf, family: rars::ArchiveFamily, flat: bool) -> Self {
-        let mut missing: Vec<PathBuf> = destination
+    fn new(outputs: Outputs) -> Self {
+        let mut missing: Vec<PathBuf> = outputs
+            .destination
             .ancestors()
             .take_while(|dir| {
                 !dir.as_os_str().is_empty() && std::fs::symlink_metadata(dir).is_err()
@@ -2924,9 +2961,7 @@ impl MadeDirectories {
             .collect();
         missing.reverse();
         Self {
-            destination,
-            family,
-            flat,
+            outputs,
             missing,
             known: HashSet::new(),
         }
@@ -2937,19 +2972,19 @@ impl MadeDirectories {
     /// each with how many components of the member's name lie below it.
     /// Asked before the output opens, since in place that makes them.
     fn missing(&self, meta: &rars::ExtractedEntryMeta) -> Vec<(PathBuf, usize)> {
-        if self.flat {
+        if self.outputs.flat {
             return Vec::new();
         }
         let Ok(Some((_, relative))) = rars::extract_engine::member_output_path(
             meta,
-            self.family,
+            self.outputs.family,
             None,
             rars::filename::NameRules::host(),
         ) else {
             return Vec::new();
         };
         let depth = relative.components().count();
-        let mut path = self.destination.clone();
+        let mut path = self.outputs.destination.clone();
         let mut missing = Vec::new();
         for (index, part) in relative.components().enumerate() {
             let below = depth - index - 1;
@@ -3002,8 +3037,40 @@ impl MadeDirectories {
             (Some(name), _) => rars::ExtractedEntryMeta::new(name.to_vec(), None, 0, false),
             (None, member) => member?.clone(),
         };
-        let (_, relative) = rars::extract_engine::member_output_path(
+        self.outputs.uncreated(
             &meta,
+            if meta.is_directory {
+                OutputKind::Directory
+            } else {
+                OutputKind::File
+            },
+        )
+    }
+
+    /// `member` without its last `levels` components.
+    fn parent<'m>(&self, member: &'m [u8], levels: usize) -> &'m [u8] {
+        let rar5 = self.outputs.family == rars::ArchiveFamily::Rar50Plus;
+        let separator = |byte: &u8| *byte == b'/' || (!rar5 && *byte == b'\\');
+        let mut end = member.len();
+        for _ in 0..levels {
+            end = member[..end].iter().rposition(separator).unwrap_or(0);
+        }
+        &member[..end]
+    }
+}
+
+/// Where a run's outputs go.
+struct Outputs {
+    destination: PathBuf,
+    family: rars::ArchiveFamily,
+    flat: bool,
+}
+
+impl Outputs {
+    /// How unrar says it couldn't create a member's output.
+    fn uncreated(&self, meta: &rars::ExtractedEntryMeta, kind: OutputKind) -> Option<String> {
+        let (_, relative) = rars::extract_engine::member_output_path(
+            meta,
             self.family,
             None,
             rars::filename::NameRules::host(),
@@ -3015,20 +3082,55 @@ impl MadeDirectories {
             relative
         };
         let shown = shown_output(&meta.name, &self.destination.join(relative));
-        let kind = if meta.is_directory { "directory " } else { "" };
+        let kind = match kind {
+            OutputKind::File | OutputKind::Copy => "",
+            OutputKind::Directory => "directory ",
+            OutputKind::Symlink => "symbolic link ",
+            OutputKind::HardLink => "hard link ",
+        };
         Some(format!("Cannot create {kind}{shown}"))
     }
 
-    /// `member` without its last `levels` components.
-    fn parent<'m>(&self, member: &'m [u8], levels: usize) -> &'m [u8] {
-        let rar5 = self.family == rars::ArchiveFamily::Rar50Plus;
-        let separator = |byte: &u8| *byte == b'/' || (!rar5 && *byte == b'\\');
-        let mut end = member.len();
-        for _ in 0..levels {
-            end = member[..end].iter().rposition(separator).unwrap_or(0);
+    /// What unrar says about an output it couldn't create, and the exit code it gives.
+    fn uncreated_lines(&self, uncreated: &Uncreated<'_>) -> (String, i32) {
+        let Uncreated { meta, kind, error } = *uncreated;
+        let member = || {
+            let name = display_name(&meta.name, Backslash::of_extracted(self.family, meta));
+            format!("Cannot create {name}")
+        };
+        // Our refusal of a name or a path through a link.
+        if error.kind() == ErrorKind::UnsafePath {
+            return (member(), CREATE);
         }
-        &member[..end]
+        let line = self.uncreated(meta, kind).unwrap_or_else(member);
+        // What a link names wasn't extracted.
+        let no_source = matches!(error.root_cause(), rars::Error::InvalidHeader(_));
+        let (reason, code) = match kind {
+            OutputKind::Symlink => return (line, CREATE),
+            OutputKind::HardLink if no_source => (
+                "You need to unpack the link target first".to_string(),
+                CREATE,
+            ),
+            OutputKind::Copy if no_source => (
+                "You need to unpack the entire archive to create file reference entries."
+                    .to_string(),
+                MISSING_VOLUME,
+            ),
+            _ => (uncreated_reason(error), CREATE),
+        };
+        (format!("{line}\n{reason}"), code)
     }
+}
+
+/// Why an output couldn't be created, as unrar says it.
+fn uncreated_reason(error: &rars::Error) -> String {
+    let mut reason = io_reason(error);
+    if matches!(error.root_cause(), rars::Error::Io(io)
+        if io.kind == std::io::ErrorKind::IsADirectory)
+    {
+        reason.push_str("\nDirectory with such name already exists");
+    }
+    reason
 }
 
 /// A member as it is written: without the `-ap` path.

@@ -371,7 +371,7 @@ pub(crate) fn copy_verified_output(source: &Path, destination: &Path) -> std::io
         options.mode(copied.mode() & 0o777 | 0o200);
     }
     let mut output = options.open(destination)?;
-    std::io::copy(&mut input, &mut output)?;
+    std::io::copy(&mut input, &mut output).map_err(Error::writing)?;
     crate::motw::carry(source, destination);
     // A mount that can't set these still holds the file.
     if let Ok(modified) = copied.modified() {

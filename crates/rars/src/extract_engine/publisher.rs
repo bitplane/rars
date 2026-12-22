@@ -62,6 +62,26 @@ pub(crate) struct Unpublished {
 
 pub type PublishReport = dyn FnMut(&ExtractedOutput) + Send;
 
+/// An output that couldn't be created.
+pub struct Uncreated<'u> {
+    pub meta: &'u crate::ExtractedEntryMeta,
+    pub kind: OutputKind,
+    pub error: &'u crate::Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputKind {
+    File,
+    /// A file made from an earlier member's.
+    Copy,
+    Directory,
+    /// A symlink or junction.
+    Symlink,
+    HardLink,
+}
+
+pub type UncreatedReport = dyn Fn(&Uncreated<'_>) + Send + Sync;
+
 /// What publishing changes, and opening reads: see [`Publisher::state`].
 pub(crate) struct PublishState {
     out_dir: PathBuf,
@@ -98,6 +118,8 @@ pub(crate) struct PublishState {
     directory_times: Vec<(PathBuf, std::time::SystemTime)>,
     /// Told about each output once it is verified and in place.
     on_published: Option<Box<PublishReport>>,
+    /// Told about each output that couldn't be created, which publishing goes past.
+    past_uncreated: Option<Arc<UncreatedReport>>,
 }
 
 impl PublishState {
@@ -122,7 +144,41 @@ impl PublishState {
             in_place_modes: HashMap::new(),
             directory_times: Vec::new(),
             on_published: None,
+            past_uncreated: None,
         }
+    }
+
+    /// Goes past an output that couldn't be created where that is asked for,
+    /// leaving nothing of it for a later link to find.
+    fn go_past(&mut self, output: &Unpublished, error: crate::Error) -> crate::Result<()> {
+        let Some(report) = &self.past_uncreated else {
+            return Err(error);
+        };
+        if error.is_write_failure() {
+            return Err(error);
+        }
+        report(&Uncreated {
+            meta: &output.output.meta,
+            kind: if output.output.meta.is_directory {
+                OutputKind::Directory
+            } else if output.symlink {
+                OutputKind::Symlink
+            } else if output.hardlink_target.is_some() {
+                OutputKind::HardLink
+            } else if output.redirection {
+                OutputKind::Copy
+            } else {
+                OutputKind::File
+            },
+            error: &error,
+        });
+        if let Some(created) = &mut self.created_paths {
+            created.retain(|_, path| *path != output.staged);
+        }
+        if !self.in_place {
+            let _ = fs::remove_file(&output.staged);
+        }
+        Ok(())
     }
 
     pub(crate) fn set_aliases_allowed(&mut self, allowed: bool) {
@@ -552,12 +608,15 @@ impl PublishStep for PublishState {
     type Job = Unpublished;
 
     fn publish(&mut self, mut next: Unpublished) -> crate::Result<()> {
-        self.publish_one(&mut next).map_err(|error| match error {
-            crate::Error::UnsafePath(_) | crate::Error::Io(_) => {
-                error.unpublished(&next.output.meta.name)
-            }
-            other => other,
-        })?;
+        if let Err(error) = self.publish_one(&mut next) {
+            let error = match error {
+                crate::Error::UnsafePath(_) | crate::Error::Io(_) => {
+                    error.unpublished(&next.output.meta.name)
+                }
+                other => other,
+            };
+            return self.go_past(&next, error);
+        }
         if next.symlink {
             self.symlinks.insert(next.output.path.clone());
         } else if !self.symlinks.is_empty() {
@@ -662,6 +721,15 @@ impl Publisher {
 
     pub(crate) fn report_to(&mut self, report: Box<PublishReport>) {
         self.state().on_published = Some(report);
+    }
+
+    pub(crate) fn go_past_uncreated(&mut self, report: Arc<UncreatedReport>) {
+        self.state().past_uncreated = Some(report);
+    }
+
+    /// Whether the last failure was of an output queued earlier.
+    pub(crate) fn failed(&self) -> bool {
+        self.failure_given
     }
 
     pub(crate) fn len(&self) -> usize {

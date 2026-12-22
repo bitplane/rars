@@ -715,7 +715,8 @@ pub fn create_link_output(
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, copy_mode);
             #[cfg(not(unix))]
             let _ = copy_mode;
-            std::io::copy(&mut input, &mut options.open(out_path)?)?;
+            let mut output = options.open(out_path)?;
+            std::io::copy(&mut input, &mut output).map_err(Error::writing)?;
             Ok(MadeLink::Copy)
         }
     };

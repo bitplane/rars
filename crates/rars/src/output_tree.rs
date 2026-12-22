@@ -25,6 +25,63 @@ pub const AVAILABLE: bool = cfg!(any(
     target_os = "freebsd"
 ));
 
+/// Says why nothing can be created at `destination`, as far as looking tells:
+/// what is there, or the directory it would be made in. Follows symlinks, so
+/// the way there must have been checked for them. Finds nothing where no
+/// [`OutputTree`] opens.
+pub(crate) fn check_creatable(
+    destination: &Path,
+    directory: bool,
+    link: bool,
+    in_place: bool,
+    overwrite: OverwritePolicy,
+) -> std::io::Result<()> {
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd"
+    ))]
+    {
+        use rustix::fs::{access, Access};
+        use rustix::io::Errno;
+        use std::fs;
+        use std::io::ErrorKind;
+        match fs::symlink_metadata(destination) {
+            Ok(found) if directory && found.is_dir() => return Ok(()),
+            Ok(_) if directory => return Err(Errno::EXIST.into()),
+            Ok(_) if overwrite == OverwritePolicy::Never => return Ok(()),
+            Ok(found) if overwrite == OverwritePolicy::Always => {
+                // A link replaces a directory that turns out empty.
+                if found.is_dir() && !link {
+                    return Err(Errno::ISDIR.into());
+                }
+                if in_place && found.is_file() {
+                    return Ok(());
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        for dir in destination.ancestors().skip(1) {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            match fs::metadata(dir) {
+                Ok(found) if !found.is_dir() => return Err(Errno::NOTDIR.into()),
+                Ok(_) => return Ok(access(dir, Access::WRITE_OK | Access::EXEC_OK)?),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    let _ = (destination, directory, link, in_place, overwrite);
+    Ok(())
+}
+
 /// A file [`FileDir::open_in_place`] opened to write over.
 pub struct InPlaceFile {
     pub file: std::fs::File,

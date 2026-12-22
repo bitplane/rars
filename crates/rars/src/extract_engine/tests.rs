@@ -1814,3 +1814,72 @@ fn a_hard_link_to_a_symlink_is_checked_where_it_ends_up() {
         }
     }
 }
+
+/// What stands in an output's way once its data is read is found as it is
+/// published, and the run goes past it only where that was asked for.
+#[test]
+fn an_output_that_cannot_be_published_is_gone_past_where_asked() {
+    for threads in [1, 2, 8] {
+        let _cap = crate::parallel::ThreadCap::set(Some(threads));
+        for past in [false, true] {
+            let root = scratch(&format!("past-uncreated-{threads}-{past}"));
+            let reported = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut state = ExtractEngine::new(
+                &root,
+                OverwritePolicy::Always,
+                false,
+                false,
+                ArchiveFamily::Rar50Plus,
+            );
+            if past {
+                let reported = std::sync::Arc::clone(&reported);
+                state.go_past_uncreated(std::sync::Arc::new(move |uncreated| {
+                    let name = uncreated.meta.name.clone();
+                    reported.lock().unwrap().push((name, uncreated.kind));
+                }));
+            }
+            let meta = |name: &str| {
+                ExtractedEntryMeta::new(name.as_bytes().to_vec(), None, 0o100600, false)
+                    .with_attr_source(crate::AttrSource::Unix)
+            };
+            let hard_link = crate::ExtractedLink::HardLink { target: b"taken" };
+            write_verified(&mut state, &meta("a"), b"a");
+            let mut writer = state.open_settled(&meta("taken")).unwrap();
+            std::io::Write::write_all(&mut writer, b"data").unwrap();
+            drop(writer);
+            fs::create_dir(root.join("taken")).unwrap();
+            fs::write(root.join("taken/mine"), b"mine").unwrap();
+            let settled = state.settle(true).and_then(|_| state.queued_failure());
+            assert_eq!(settled.is_ok(), past, "{threads}: {settled:?}");
+            if !past {
+                continue;
+            }
+            // What was staged for it is not there to link to.
+            state.create_link(&meta("hard"), hard_link).unwrap();
+            write_verified(&mut state, &meta("z"), b"z");
+            state.publish().unwrap();
+            assert_eq!(
+                *reported.lock().unwrap(),
+                [
+                    (b"taken".to_vec(), OutputKind::File),
+                    (b"hard".to_vec(), OutputKind::HardLink),
+                ],
+                "{threads}"
+            );
+            assert_eq!(fs::read(root.join("a")).unwrap(), b"a");
+            assert_eq!(fs::read(root.join("z")).unwrap(), b"z");
+            assert_eq!(fs::read(root.join("taken/mine")).unwrap(), b"mine");
+            assert!(!root.join("hard").exists());
+        }
+    }
+}
+
+#[test]
+fn a_failed_write_is_told_from_a_failed_create_by_where_it_arose() {
+    let full = || std::io::Error::from(std::io::ErrorKind::StorageFull);
+    let writing = Error::from(Error::writing(full())).at_entry(b"a".to_vec(), "extracting");
+    let creating = Error::from(full()).at_entry(b"a".to_vec(), "extracting");
+    assert!(writing.is_write_failure());
+    assert!(!creating.is_write_failure());
+    assert_eq!(writing, creating);
+}

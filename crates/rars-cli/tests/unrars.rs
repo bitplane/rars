@@ -2024,8 +2024,7 @@ fn a_skipped_link_is_reported_as_unrar_reports_it() {
     assert!(text.ends_with("\nTotal errors: 1\n"), "{text}");
 }
 
-/// unrar names the output it can't create, and exits 9. It goes on to the
-/// members after it, where `unrars` stops.
+/// unrar names the output it can't create, and exits 9.
 #[cfg(unix)]
 #[test]
 fn an_output_that_cannot_be_created_is_named() {
@@ -2049,7 +2048,12 @@ fn an_output_that_cannot_be_created_is_named() {
         let output = unrars(&dir, args);
         assert_eq!(output.status.code(), Some(9), "{args:?}");
         assert_eq!(stderr(&output).trim(), line, "{args:?}");
-        assert!(stdout(&output).contains("Total errors: 1"), "{args:?}");
+        let text = stdout(&output);
+        assert!(text.contains("No files to extract"), "{args:?}: {text}");
+        assert!(!text.contains(" OK"), "{args:?}: {text}");
+        let quiet = unrars(&dir, &[args, &["-inul"]].concat());
+        assert_eq!(quiet.status.code(), Some(9), "{args:?}");
+        assert_eq!(stdout(&quiet) + &stderr(&quiet), "", "{args:?}");
     };
     for switches in [&["-y"][..], &["-y", "-kb"]] {
         for (command, archive, out, shown, reason) in [
@@ -2078,12 +2082,273 @@ fn an_output_that_cannot_be_created_is_named() {
             check(&args, &format!("Cannot create {shown}\n{reason}"));
         }
     }
-    // Staged, the file's own place is found taken only as it is published.
     fs::create_dir_all(dir.join("taken/d/a.txt")).unwrap();
     check(
         &["x", "-y", "a.rar", "taken/"],
         "Cannot create taken/d/a.txt\nIs a directory\nDirectory with such name already exists",
     );
+}
+
+/// What `unrars` leaves under `out/` and prints, at 1, 2 and more threads
+/// alike, with `prepare` run on an empty `out/` before each.
+#[cfg(unix)]
+fn unrars_at_any_thread_count(
+    dir: &Path,
+    args: &[&str],
+    prepare: &dyn Fn(&Path),
+) -> (Option<i32>, String, String, Vec<String>) {
+    let runs = ["1", "2", "8"].map(|threads| {
+        let out = dir.join("out");
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir(&out).unwrap();
+        prepare(&out);
+        let output = Command::new(env!("CARGO_BIN_EXE_unrars"))
+            .current_dir(dir)
+            .env("RAYON_NUM_THREADS", threads)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            stdout(&output),
+            stderr(&output),
+            files_under(&out),
+        )
+    });
+    let [one, two, many] = runs;
+    assert_eq!(one, two, "{args:?}");
+    assert_eq!(one, many, "{args:?}");
+    one
+}
+
+/// Issue #1336: the members after one that can't be created are extracted,
+/// also where a solid stream needs its data.
+#[cfg(unix)]
+#[test]
+fn an_output_that_cannot_be_created_does_not_stop_the_run() {
+    let dir = scratch::case("unrars-past-uncreated");
+    let text = |name: &str| format!("{name} says hello there, hello again\n").repeat(200);
+    let prepare = |out: &Path| {
+        fs::create_dir(out.join("taken")).unwrap();
+        fs::write(out.join("taken/mine"), b"mine").unwrap();
+        fs::write(out.join("under"), b"mine").unwrap();
+    };
+    let taken = "Is a directory\nDirectory with such name already exists\n";
+    for version in [
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        for solid in [false, true] {
+            let mut builder = Builder::new(version).solid(solid);
+            for name in ["a.txt", "taken", "under/b.txt", "z.txt"] {
+                builder
+                    .add_bytes(name.into(), text(name).into_bytes(), None, None)
+                    .unwrap();
+            }
+            builder.write_to_path(&dir.join("a.rar"), None).unwrap();
+            for keep in ["-o+", "-kb"] {
+                let case = format!("{version:?} solid={solid} {keep}");
+                let args = ["x", "-idp", "-y", keep, "a.rar", "out/"];
+                let (code, shown, errors, files) =
+                    unrars_at_any_thread_count(&dir, &args, &prepare);
+                assert_eq!(code, Some(9), "{case}: {errors}");
+                assert_eq!(
+                    errors,
+                    format!(
+                        "Cannot create out/taken\n{taken}\
+                         Cannot create out/under/b.txt\nNot a directory\n"
+                    ),
+                    "{case}"
+                );
+                assert!(shown.contains("Total errors: 2"), "{case}: {shown}");
+                assert_eq!(shown.matches(" OK").count(), 2, "{case}: {shown}");
+                assert_eq!(files, ["a.txt", "taken/mine", "under", "z.txt"], "{case}");
+                for name in ["a.txt", "z.txt"] {
+                    let read = fs::read(dir.join("out").join(name)).unwrap();
+                    assert_eq!(read, text(name).into_bytes(), "{case}: {name}");
+                }
+
+                let args = ["e", "-idp", "-y", keep, "a.rar", "out/"];
+                let (code, _, errors, files) = unrars_at_any_thread_count(&dir, &args, &prepare);
+                assert_eq!(code, Some(9), "{case}: {errors}");
+                assert_eq!(
+                    errors,
+                    format!("Cannot create out/taken\n{taken}"),
+                    "{case}"
+                );
+                assert_eq!(
+                    files,
+                    ["a.txt", "b.txt", "taken/mine", "under", "z.txt"],
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// A member of a set that can't be created is read past, volume after volume,
+/// and says nothing more of itself if one is missing.
+#[cfg(unix)]
+#[test]
+fn a_split_member_that_cannot_be_created_does_not_stop_the_set() {
+    let dir = scratch::case("unrars-past-uncreated-split");
+    write_set(&dir);
+    let prepare = |out: &Path| fs::create_dir(out.join("big.bin")).unwrap();
+    let uncreated =
+        "Cannot create out/big.bin\nIs a directory\nDirectory with such name already exists\n";
+    for keep in ["-o+", "-kb"] {
+        let args = ["x", "-idp", "-y", keep, "set.part1.rar", "out/"];
+        let (code, shown, errors, files) = unrars_at_any_thread_count(&dir, &args, &prepare);
+        assert_eq!((code, errors.as_str()), (Some(9), uncreated), "{keep}");
+        assert!(!shown.contains("big.bin"), "{keep}: {shown}");
+        assert!(shown.contains("Total errors: 1"), "{keep}: {shown}");
+        assert_eq!(files, ["a.txt", "z.txt"], "{keep}");
+    }
+    fs::remove_file(dir.join("set.part2.rar")).unwrap();
+    for keep in ["-o+", "-kb"] {
+        let args = ["x", "-idp", "-y", keep, "set.part1.rar", "out/"];
+        let (code, _, errors, files) = unrars_at_any_thread_count(&dir, &args, &prepare);
+        assert_eq!(code, Some(6), "{keep}: {errors}");
+        assert_eq!(
+            errors,
+            format!("{uncreated}Cannot find volume set.part2.rar\n"),
+            "{keep}"
+        );
+        assert_eq!(files, ["a.txt"], "{keep}");
+    }
+}
+
+/// Directories and links that can't be created are gone past too, and so are
+/// links to a file that wasn't.
+#[cfg(unix)]
+#[test]
+fn a_directory_or_link_that_cannot_be_created_does_not_stop_the_run() {
+    let dir = scratch::case("unrars-past-uncreated-links");
+    let mut builder = Builder::new(ArchiveVersion::Rar50);
+    builder
+        .add_directory(b"under/d".to_vec(), None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"z.txt".to_vec(), b"last\n".to_vec(), None, None)
+        .unwrap();
+    builder.write_to_path(&dir.join("d.rar"), None).unwrap();
+    rar5_by_hand(
+        &dir.join("h.rar"),
+        &[
+            (b"taken", b"data", b"", 0),
+            (b"under/l", b"", b"\x05\x01\x00\x05z.txt", 0),
+            (b"hard", b"", b"\x05\x04\x00\x05taken", 0),
+            (b"copy", b"", b"\x05\x05\x00\x05taken", 0),
+            (b"z.txt", b"last\n", b"", 0),
+        ],
+    );
+    for keep in ["-o+", "-kb"] {
+        let (code, _, errors, files) =
+            unrars_at_any_thread_count(&dir, &["x", "-idp", "-y", keep, "d.rar", "out/"], &|out| {
+                fs::write(out.join("under"), b"mine").unwrap()
+            });
+        assert_eq!(code, Some(9), "{keep}: {errors}");
+        assert_eq!(
+            errors, "Cannot create directory out/under/d\nNot a directory\n",
+            "{keep}"
+        );
+        assert_eq!(files, ["under", "z.txt"], "{keep}");
+
+        let (code, _, errors, files) =
+            unrars_at_any_thread_count(&dir, &["x", "-idp", "-y", keep, "h.rar", "out/"], &|out| {
+                fs::create_dir(out.join("taken")).unwrap();
+                fs::write(out.join("under"), b"mine").unwrap();
+            });
+        assert_eq!(code, Some(6), "{keep}: {errors}");
+        assert_eq!(
+            errors,
+            "Cannot create out/taken\nIs a directory\nDirectory with such name already exists\n\
+             Cannot create symbolic link out/under/l\n\
+             Cannot create hard link out/hard\nYou need to unpack the link target first\n\
+             Cannot create out/copy\nYou need to unpack the entire archive to create file \
+             reference entries.\n",
+            "{keep}"
+        );
+        assert_eq!(files, ["under", "z.txt"], "{keep}");
+    }
+}
+
+/// The last error gives the exit code, as unrar has it, and damage in a
+/// member that can't be created isn't one of its own.
+#[cfg(unix)]
+#[test]
+fn uncreated_outputs_and_damage_are_counted_in_archive_order() {
+    let dir = scratch::case("unrars-uncreated-order");
+    let uncreated =
+        "Cannot create out/taken\nIs a directory\nDirectory with such name already exists\n";
+    let damaged = "bad                  - checksum error\n";
+    for (names, code, errors) in [
+        (["taken", "bad", "z"], 3, format!("{uncreated}{damaged}")),
+        (["bad", "taken", "z"], 9, format!("{damaged}{uncreated}")),
+    ] {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        for name in names {
+            let data = format!("{name} data").into_bytes();
+            builder.add_bytes(name.into(), data, None, None).unwrap();
+        }
+        let mut bytes = builder.to_bytes().unwrap();
+        for data in [&b"bad data"[..], b"taken data"] {
+            let at = bytes
+                .windows(data.len())
+                .position(|window| window == data)
+                .unwrap();
+            bytes[at] ^= 1;
+        }
+        fs::write(dir.join("a.rar"), bytes).unwrap();
+        let (got, shown, stderr, files) =
+            unrars_at_any_thread_count(&dir, &["x", "-idp", "-o+", "a.rar", "out/"], &|out| {
+                fs::create_dir(out.join("taken")).unwrap()
+            });
+        assert_eq!((got, stderr), (Some(code), errors), "{names:?}");
+        assert!(shown.contains("Total errors: 2"), "{names:?}: {shown}");
+        assert_eq!(files, ["z"], "{names:?}");
+    }
+}
+
+/// An output that was created and then can't be written, as on a full disk,
+/// still ends the run.
+#[cfg(unix)]
+#[test]
+fn a_write_that_fails_partway_ends_the_run() {
+    let dir = scratch::case("unrars-write-fails");
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    for (name, data) in [
+        ("a", b"a".to_vec()),
+        ("big", vec![7; 200_000]),
+        ("z", b"z".to_vec()),
+    ] {
+        builder.add_bytes(name.into(), data, None, None).unwrap();
+    }
+    builder.write_to_path(&dir.join("a.rar"), None).unwrap();
+    for keep in ["-o+", "-kb"] {
+        let _ = fs::remove_dir_all(dir.join("out"));
+        // Ignoring the signal, a write past the limit fails instead.
+        let output = Command::new("sh")
+            .current_dir(&*dir)
+            .args([
+                "-c",
+                "trap '' XFSZ; ulimit -f 40; exec \"$0\" \"$@\"",
+                env!("CARGO_BIN_EXE_unrars"),
+                "x",
+                "-idp",
+                "-y",
+                keep,
+                "a.rar",
+                "out/",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{keep}: {output:?}");
+        assert!(stderr(&output).contains("'big'"), "{keep}: {output:?}");
+        assert!(dir.join("out/a").exists(), "{keep}");
+        assert!(!dir.join("out/z").exists(), "{keep}");
+    }
 }
 
 /// unrar tries to create the destination itself for a member with no name,

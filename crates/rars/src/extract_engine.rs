@@ -14,7 +14,7 @@ pub use dir::{
     extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
     Stopped,
 };
-pub use publisher::{Ended, PublishReport};
+pub use publisher::{Ended, OutputKind, PublishReport, Uncreated, UncreatedReport};
 use publisher::{InPlace, Pending, Publisher, Staged, Unpublished};
 use staged::open_output_writer;
 pub use staged::{restore_output_metadata, ExtractedOutput};
@@ -149,6 +149,10 @@ pub struct ExtractEngine<'a> {
     /// Members outside this set are decoded but not written.
     selected: Option<Box<Selection<'a>>>,
     warn: Option<Box<Warn<'a>>>,
+    /// See [`Self::go_past_uncreated`].
+    past_uncreated: Option<std::sync::Arc<UncreatedReport>>,
+    /// Members gone past as they opened.
+    unopened: usize,
     exists_hint: &'static str,
     /// A directory member with no time keeps the one already there.
     keep_directory_time: bool,
@@ -221,6 +225,8 @@ impl<'a> ExtractEngine<'a> {
             kept_existing: 0,
             selected: None,
             warn: None,
+            past_uncreated: None,
+            unopened: 0,
             exists_hint: "",
             keep_directory_time: true,
             refuse_decoded_repeats: false,
@@ -313,6 +319,68 @@ impl<'a> ExtractEngine<'a> {
 
     pub fn warn_to(&mut self, warn: Box<Warn<'a>>) {
         self.warn = Some(warn);
+    }
+
+    /// Tells `report` about each output that can't be created and goes on,
+    /// decoding a file into nothing so a solid stream stays in step. What can
+    /// be told by looking is told before the member's data is read; anything
+    /// else as it is published, perhaps on another thread, which may be after
+    /// [`Self::report_to`] and later members' opens. Reports come in archive order.
+    ///
+    /// Failing to write the data of an output that was created still ends the run.
+    pub fn go_past_uncreated(&mut self, report: std::sync::Arc<UncreatedReport>) {
+        self.publisher.go_past_uncreated(report.clone());
+        self.past_uncreated = Some(report);
+    }
+
+    /// Members [`Self::go_past_uncreated`] went past before their data was read.
+    pub fn unopened(&self) -> usize {
+        self.unopened
+    }
+
+    /// Goes past a member that can't be opened, if that is asked for and the
+    /// failure is its own.
+    fn go_past(
+        &mut self,
+        meta: &crate::ExtractedEntryMeta,
+        kind: OutputKind,
+        error: crate::Error,
+    ) -> crate::Result<()> {
+        let Some(report) = self.past_uncreated.clone() else {
+            return Err(error);
+        };
+        if self.publisher.failed() || error.is_write_failure() {
+            return Err(error);
+        }
+        // Those queued before it report first.
+        self.queued_failure()?;
+        report(&Uncreated {
+            meta,
+            kind,
+            error: &error,
+        });
+        self.unopened += 1;
+        Ok(())
+    }
+
+    /// Fails for a member [`Self::go_past_uncreated`] can go past without
+    /// reading its data first.
+    fn check_creatable(
+        &self,
+        destination: &Path,
+        directory: bool,
+        link: bool,
+    ) -> crate::Result<()> {
+        if self.past_uncreated.is_some() {
+            crate::output_tree::check_creatable(
+                destination,
+                directory,
+                link,
+                self.in_place,
+                self.overwrite,
+            )?;
+        }
+        Ok(())
     }
 
     /// Members outside `selected` are decoded but not written.
@@ -419,7 +487,17 @@ impl<'a> ExtractEngine<'a> {
         meta: &crate::ExtractedEntryMeta,
     ) -> crate::Result<Box<dyn Write + Send>> {
         let outputs = self.opened();
-        let opened = self.open_entry(meta);
+        let kind = if meta.is_directory {
+            OutputKind::Directory
+        } else {
+            OutputKind::File
+        };
+        let opened = match self.open_entry(meta) {
+            Err(error) => self
+                .go_past(meta, kind, error)
+                .map(|()| Box::new(std::io::sink()) as Box<dyn Write + Send>),
+            opened => opened,
+        };
         self.unsettled.push_back(match &opened {
             Ok(_) if self.opened() > outputs => Opened::Output,
             Ok(_) => Opened::Nothing {
@@ -541,6 +619,7 @@ impl<'a> ExtractEngine<'a> {
         if existing == Some(TreeEntry::Symlink) {
             check_symlink_at_destination(meta.is_directory, self.overwrite).map_err(refuse)?;
         }
+        self.check_creatable(&destination, meta.is_directory, false)?;
         self.claim_flat_name(&relative, &meta.name)?;
         self.reserve_output_path(&destination, &meta.name)?;
         // Staged, the members before this one may not be published yet: the
@@ -658,6 +737,20 @@ impl<'a> ExtractEngine<'a> {
         meta: &crate::ExtractedEntryMeta,
         link: crate::ExtractedLink<'_>,
     ) -> crate::Result<()> {
+        let kind = match link {
+            crate::ExtractedLink::HardLink { .. } => OutputKind::HardLink,
+            crate::ExtractedLink::FileCopy { .. } => OutputKind::Copy,
+            _ => OutputKind::Symlink,
+        };
+        self.stage_link(meta, link)
+            .or_else(|error| self.go_past(meta, kind, error))
+    }
+
+    fn stage_link(
+        &mut self,
+        meta: &crate::ExtractedEntryMeta,
+        link: crate::ExtractedLink<'_>,
+    ) -> crate::Result<()> {
         if !self.unsettled.is_empty() {
             return Err(crate::Error::InvalidArgument(
                 "a link was reported before the members ahead of it settled",
@@ -732,6 +825,7 @@ impl<'a> ExtractEngine<'a> {
                 "hard link or file copy target is a symbolic link left out",
             ));
         }
+        self.check_creatable(&destination, false, true)?;
         self.claim_flat_name(&relative, &meta.name)?;
         self.reserve_output_path(&destination, &meta.name)?;
         let existing = symlink.then_some(TreeEntry::Symlink);
@@ -1078,7 +1172,7 @@ impl<'a> ExtractEngine<'a> {
         }
         if self.staging_at.is_none() {
             let staging = ExtractionStaging::new(self.out_dir)?;
-            self.staging_at = Some(staging.root.clone());
+            let staging_at = staging.root.clone();
             if let Some(out_tree) = self.publisher.state().tree()? {
                 self.staging_tree = OutputTree::open(&staging.root)?;
                 if let Some(staging_tree) = &self.staging_tree {
@@ -1088,6 +1182,8 @@ impl<'a> ExtractEngine<'a> {
             }
             let by_descriptor = self.staging_tree.is_some();
             self.publisher.state().start_staging(staging, by_descriptor);
+            // Last, so a later member tries again after one this failed for.
+            self.staging_at = Some(staging_at);
         }
         // The output tree refused the storage on its walk to the destination.
         let resolvable = match existing {
