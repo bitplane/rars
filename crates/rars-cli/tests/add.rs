@@ -253,6 +253,33 @@ fn adding_to_an_encrypted_archive_needs_its_password() {
     );
 }
 
+/// An archive keeps its format, so another `--format` would be refused too.
+#[test]
+fn adding_suggests_no_other_format_for_an_unsupported_flag() {
+    let root = scratch::case("add-unsupported");
+    inputs(&root);
+    let archive = root.join("out.rar");
+    let add = |flags: &[&str]| {
+        rars()
+            .current_dir(root.join("src"))
+            .arg("a")
+            .args(flags)
+            .arg(&archive)
+            .arg("one.txt")
+            .output()
+            .unwrap()
+    };
+    succeeded(add(&["--format", "rar40"]));
+    let output = add(&["--quick-open"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--quick-open is not supported by --format rar"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("; use"), "{stderr}");
+}
+
 #[test]
 fn an_archive_with_encrypted_headers_keeps_its_comment_hidden() {
     for format in ["rar29", "rar40", "rar50"] {

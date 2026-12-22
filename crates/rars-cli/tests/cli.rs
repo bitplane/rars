@@ -6392,6 +6392,16 @@ const REJECTED_COMBINATIONS: &[(&[&str], &str)] = &[
         "error: --temp-dir is not supported by --format rar15 (in a volume set); use --format rar14, \
          --format rar50 or --format rar70",
     ),
+    // No format writes this filter in a volume set, so none is offered.
+    (
+        &["--format", "rar50", "--rgb-filter", "3", "--volume-size", "1m"],
+        "error: --rgb-filter is not supported by --format rar50",
+    ),
+    (
+        &["--format", "rar14", "--dict-size", "8m"],
+        "error: --dict-size is not supported by --format rar14; use --format rar50 \
+         or --format rar70",
+    ),
     // Two filters have to be reported as the conflict they are. Asking which
     // one the format supports has no answer, and the two checks rank the flags
     // differently, so the format check would name a flag it never looked at.

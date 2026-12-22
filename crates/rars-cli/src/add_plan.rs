@@ -102,6 +102,66 @@ pub(crate) fn asked_filter_kind(filters: &AskedFilters) -> Option<FilterKind> {
     }
 }
 
+/// Everything the command line asks of the archive, to say which formats can
+/// write it.
+pub(crate) struct Request {
+    pub(crate) shape: PlanShape,
+    pub(crate) filters: AskedFilters,
+    pub(crate) options: Vec<WriterOption>,
+    pub(crate) dictionary_size: Option<u64>,
+    /// Adding to an archive that exists, which keeps its format whatever
+    /// `--format` says.
+    pub(crate) format_is_fixed: bool,
+}
+
+impl Request {
+    fn asks(&self, option: WriterOption) -> bool {
+        self.options.contains(&option)
+    }
+
+    /// Whether `target` can write the whole request. The capability table
+    /// answers for one option at a time; the rest are rules between two.
+    fn is_accepted_by(&self, target: ArchiveVersion) -> bool {
+        let modern = target.family() == rars::ArchiveFamily::Rar50Plus;
+        let named_filter = asked_filter_kind(&self.filters);
+        self.options
+            .iter()
+            .all(|&option| rars::supports(target, option, self.shape))
+            && self
+                .dictionary_size
+                .is_none_or(|size| rars::write_plan::validate_dictionary_size(target, size).is_ok())
+            && named_filter.is_none_or(|kind| kind.is_supported_by(target))
+            && reject_filter_with_solid(
+                target,
+                &self.filters,
+                self.asks(WriterOption::Feature(Feature::Solid)),
+            )
+            .is_ok()
+            && (modern
+                || !self.asks(WriterOption::FileComment)
+                || !self.asks(WriterOption::Feature(Feature::HeaderEncryption)))
+            // The filter search measures candidates through LZ.
+            && !(self.asks(WriterOption::CompressionMethod)
+                && self.asks(WriterOption::Filter)
+                && named_filter.is_none())
+    }
+
+    /// The formats that would have taken the whole request, in `--format`
+    /// spelling. Only formats `--format` actually accepts are offered.
+    fn alternatives(&self, refused: ArchiveVersion) -> String {
+        if self.format_is_fixed {
+            return String::new();
+        }
+        format_list(
+            ArchiveVersion::ALL
+                .into_iter()
+                .filter(|&target| self.is_accepted_by(target))
+                .collect(),
+            refused,
+        )
+    }
+}
+
 /// Refuses a filter this format has no way to encode.
 ///
 /// Separate from the option table because every filtering format has filters;
@@ -109,18 +169,18 @@ pub(crate) fn asked_filter_kind(filters: &AskedFilters) -> Option<FilterKind> {
 /// than nested, so the suggestion is worth making.
 pub(crate) fn reject_unsupported_filter(
     target: ArchiveVersion,
-    filters: &AskedFilters,
+    request: &Request,
 ) -> Result<(), CliError> {
-    let Some(kind) = asked_filter_kind(filters) else {
+    let Some(kind) = asked_filter_kind(&request.filters) else {
         return Ok(());
     };
     if kind.is_supported_by(target) {
         return Ok(());
     }
-    let names = format_list(rars::formats_supporting_filter(kind), target);
     Err(CliError::usage(format!(
-        "{} is not supported by --format {target}{names}",
-        flag_for(WriterOption::Filter, filters),
+        "{} is not supported by --format {target}{}",
+        flag_for(WriterOption::Filter, &request.filters),
+        request.alternatives(target),
     )))
 }
 
@@ -182,15 +242,6 @@ pub(crate) fn reject_filter_with_solid(
     )))
 }
 
-/// Formats the user could have asked for instead, in `--format` spelling.
-///
-/// Computed from the library rather than written down, so a writer that gains a
-/// feature does not leave a stale suggestion behind. Only formats `--format`
-/// actually accepts are offered.
-fn alternatives(option: WriterOption, shape: PlanShape, exclude: ArchiveVersion) -> String {
-    format_list(rars::formats_supporting(option, shape), exclude)
-}
-
 fn format_list(targets: Vec<ArchiveVersion>, exclude: ArchiveVersion) -> String {
     let names: Vec<_> = targets
         .into_iter()
@@ -213,11 +264,7 @@ fn format_list(targets: Vec<ArchiveVersion>, exclude: ArchiveVersion) -> String 
 ///
 /// Anything that is not a refusal passes through: those already say what went
 /// wrong in terms the user can see, like a missing file or a bad password.
-pub(crate) fn map_write_error(
-    error: rars::Error,
-    shape: PlanShape,
-    filters: &AskedFilters,
-) -> CliError {
+pub(crate) fn map_write_error(error: rars::Error, request: &Request) -> CliError {
     match error {
         rars::Error::UnsupportedWriterOption {
             target,
@@ -225,9 +272,9 @@ pub(crate) fn map_write_error(
             because,
         } => CliError::usage(format!(
             "{} is not supported by --format {target}{}{}",
-            flag_for(option, filters),
+            flag_for(option, &request.filters),
             because.map(|why| format!(" ({why})")).unwrap_or_default(),
-            alternatives(option, shape, target),
+            request.alternatives(target),
         )),
         other => CliError::general(other.to_string()),
     }
@@ -240,12 +287,11 @@ pub(crate) fn map_write_error(
 /// before the reading, not after it.
 pub(crate) fn reject_unsupported(
     target: ArchiveVersion,
-    shape: PlanShape,
-    filters: &AskedFilters,
-    asked: &[(WriterOption, bool)],
+    request: &Request,
 ) -> Result<(), CliError> {
-    for &(option, wanted) in asked {
-        if wanted && !rars::supports(target, option, shape) {
+    let shape = request.shape;
+    for &option in &request.options {
+        if !rars::supports(target, option, shape) {
             // Several options are refused only once the archive is split, so
             // "not supported by --format rar50" on its own would read as a gap
             // in the format rather than a reason to drop --volume-size.
@@ -257,8 +303,7 @@ pub(crate) fn reject_unsupported(
                     option,
                     because,
                 },
-                shape,
-                filters,
+                request,
             ));
         }
     }
@@ -275,6 +320,23 @@ fn without_volumes(shape: PlanShape) -> PlanShape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(options: &[WriterOption]) -> Request {
+        Request {
+            shape: PlanShape::new(),
+            filters: AskedFilters::default(),
+            options: options.to_vec(),
+            dictionary_size: None,
+            format_is_fixed: false,
+        }
+    }
+
+    fn with_filters(filters: AskedFilters) -> Request {
+        Request {
+            filters,
+            ..request(&[WriterOption::Filter])
+        }
+    }
 
     #[test]
     fn flags_filters_and_conflicts_have_actionable_messages() {
@@ -391,8 +453,8 @@ mod tests {
                 .to_string()
                 .starts_with("--delta-filter")
         );
-        assert!(reject_unsupported_filter(ArchiveVersion::Rar50, &none).is_ok());
-        assert!(reject_unsupported_filter(ArchiveVersion::Rar50, &delta).is_ok());
+        assert!(reject_unsupported_filter(ArchiveVersion::Rar50, &with_filters(none)).is_ok());
+        assert!(reject_unsupported_filter(ArchiveVersion::Rar50, &with_filters(delta)).is_ok());
     }
 
     #[test]
@@ -419,11 +481,7 @@ mod tests {
         for (option, flag) in WriterOption::ALL.into_iter().zip(flags) {
             assert_eq!(flag_for(option, &AskedFilters::default()), flag);
         }
-        let error = map_write_error(
-            rars::Error::InvalidHeader("broken"),
-            PlanShape::new(),
-            &AskedFilters::default(),
-        );
+        let error = map_write_error(rars::Error::InvalidHeader("broken"), &request(&[]));
         assert_eq!(error.exit_code(), 1);
         assert_eq!(
             error.to_string(),
@@ -447,12 +505,10 @@ mod tests {
             .volumes(true);
         let error = reject_unsupported(
             ArchiveVersion::Rar50,
-            shape,
-            &AskedFilters::default(),
-            &[
-                (WriterOption::FileComment, false),
-                (WriterOption::ArchiveMetadata, true),
-            ],
+            &Request {
+                shape,
+                ..request(&[WriterOption::ArchiveMetadata])
+            },
         )
         .unwrap_err();
         assert_eq!(error.exit_code(), 2);
@@ -466,7 +522,8 @@ mod tests {
             rgb: true,
             ..AskedFilters::default()
         };
-        let error = reject_unsupported_filter(ArchiveVersion::Rar50, &filters).unwrap_err();
+        let error =
+            reject_unsupported_filter(ArchiveVersion::Rar50, &with_filters(filters)).unwrap_err();
         assert_eq!(
             error.to_string(),
             "--rgb-filter is not supported by --format rar50; \
@@ -478,9 +535,7 @@ mod tests {
     fn a_refusal_offers_only_formats_the_argument_accepts() {
         let error = reject_unsupported(
             ArchiveVersion::Rar15,
-            PlanShape::new(),
-            &AskedFilters::default(),
-            &[(WriterOption::Feature(Feature::HeaderEncryption), true)],
+            &request(&[WriterOption::Feature(Feature::HeaderEncryption)]),
         )
         .unwrap_err();
         assert_eq!(
@@ -493,17 +548,127 @@ mod tests {
         assert!(!error.to_string().contains("rar13"));
     }
 
+    /// Every pair of flags on every format.
+    #[test]
+    fn a_refusal_offers_exactly_the_formats_that_take_the_same_flags() {
+        const FLAGS: &[&[&str]] = &[
+            &["--solid"],
+            &["--encrypt-headers", "--password", "secret"],
+            &["--quick-open"],
+            &["--blake2sp"],
+            &["--store"],
+            &["--ppmd"],
+            &["--dict-size", "64k"],
+            &["--dict-size", "8m"],
+            &["--delta-filter", "1"],
+            &["--e8-filter"],
+            &["--rgb-filter", "3"],
+            &["--arm-filter"],
+            &["--auto-filter"],
+            &["--recovery-percent", "5"],
+            &["--comment", "note"],
+            &["--file-comment", "note"],
+            &["--archive-name", "name"],
+            &["--password", "secret"],
+            &["--memory-limit", "256m"],
+            &["--max-memory", "1g"],
+            &["--temp-dir", "."],
+        ];
+        // Fewer, as each part of a set is synced to disk: those that some
+        // formats refuse only in a set, and those that rule formats out.
+        const VOLUME_FLAGS: &[&[&str]] = &[
+            &["--encrypt-headers", "--password", "secret"],
+            &["--ppmd"],
+            &["--dict-size", "8m"],
+            &["--delta-filter", "1"],
+            &["--rgb-filter", "3"],
+            &["--recovery-percent", "5"],
+            &["--comment", "note"],
+            &["--password", "secret"],
+            &["--temp-dir", "."],
+        ];
+        let formats: Vec<_> = ArchiveVersion::ALL
+            .into_iter()
+            .filter(|&format| TargetFormat::from_archive_version(format).is_some())
+            .collect();
+        let dir = crate::scratch::case("format-suggestions");
+        let source = dir.join("payload.txt");
+        std::fs::write(&source, b"payload that compresses a little\n".repeat(8)).unwrap();
+        let archive = dir.join("out.rar");
+        let add = |format: ArchiveVersion, flags: &[&str]| {
+            let _ = std::fs::remove_file(&archive);
+            let format = format.to_string();
+            let cli = <crate::cli::Cli as clap::Parser>::try_parse_from(
+                ["rars", "a", "--format", &format]
+                    .iter()
+                    .chain(flags)
+                    .map(std::ffi::OsString::from)
+                    .chain([archive.clone().into(), source.clone().into()]),
+            )
+            .ok()?;
+            let crate::cli::Command::Add(args) = cli.command else {
+                unreachable!()
+            };
+            let progress = crate::CliProgress::new(crate::cli::ProgressMode::Never);
+            Some(crate::cmd_add(args, progress).map_err(|error| error.to_string()))
+        };
+
+        let mut suggestions = 0;
+        for (flag_sets, volumes) in [(FLAGS, &[][..]), (VOLUME_FLAGS, &["--volume-size", "4k"])] {
+            for (index, first) in flag_sets.iter().enumerate() {
+                for second in &flag_sets[index..] {
+                    let mut flags = first.to_vec();
+                    if second != first {
+                        flags.extend_from_slice(second);
+                    }
+                    flags.extend_from_slice(volumes);
+                    // A pair clap refuses has no format to suggest.
+                    let Some(results) = formats
+                        .iter()
+                        .map(|&format| add(format, &flags))
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    let accepting = || {
+                        formats
+                            .iter()
+                            .zip(&results)
+                            .filter(|(_, result)| result.is_ok())
+                            .map(|(&format, _)| format)
+                            .collect()
+                    };
+                    for (&format, result) in formats.iter().zip(&results) {
+                        let Err(message) = result else { continue };
+                        let named = message.contains("is not supported by --format");
+                        let offered = message.find("; use ").map_or("", |at| &message[at..]);
+                        if named {
+                            assert_eq!(
+                                offered,
+                                format_list(accepting(), format),
+                                "{format} {flags:?}: {message}"
+                            );
+                            suggestions += usize::from(!offered.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(suggestions > 100, "{suggestions}");
+    }
+
     #[test]
     fn what_the_format_can_do_is_not_refused() {
         assert!(reject_unsupported(
             ArchiveVersion::Rar50,
-            PlanShape::new().compressed(true),
-            &AskedFilters::default(),
-            &[
-                (WriterOption::Feature(Feature::Solid), true),
-                (WriterOption::RecoveryRecord, true),
-                (WriterOption::ArchiveMetadata, true),
-            ],
+            &Request {
+                shape: PlanShape::new().compressed(true),
+                ..request(&[
+                    WriterOption::Feature(Feature::Solid),
+                    WriterOption::RecoveryRecord,
+                    WriterOption::ArchiveMetadata,
+                ])
+            },
         )
         .is_ok());
     }

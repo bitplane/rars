@@ -448,6 +448,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dictionary_sizes_are_told_apart_by_format() {
+        use ArchiveVersion::*;
+        for (size, formats) in [
+            (64 << 10, vec![Rar15, Rar20, Rar29, Rar30, Rar40]),
+            (
+                4 << 20,
+                vec![Rar15, Rar20, Rar29, Rar30, Rar40, Rar50, Rar70],
+            ),
+            (8 << 20, vec![Rar50, Rar70]),
+            (3 << 20, vec![Rar70]),
+            (100_000, vec![]),
+            (8 << 30, vec![Rar70]),
+        ] {
+            let accepting: Vec<_> = ArchiveVersion::ALL
+                .into_iter()
+                .filter(|&target| validate_dictionary_size(target, size).is_ok())
+                .collect();
+            assert_eq!(accepting, formats, "{size}");
+        }
+    }
+
     /// The format-support cells of `docs/writer-limits.md`, pinned so a
     /// writer that gains or loses one has to update the table too.
     #[test]

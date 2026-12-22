@@ -1497,70 +1497,73 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         .compressed(compress)
         .volumes(volume_size.is_some())
         .filtered(asked_filters.count() > 0 || auto_filter);
-    add_plan::reject_unsupported(
-        target,
+    let options = [
+        (rars::WriterOption::Feature(rars::Feature::Solid), solid),
+        (
+            rars::WriterOption::Feature(rars::Feature::HeaderEncryption),
+            header_encryption,
+        ),
+        (
+            rars::WriterOption::Feature(rars::Feature::QuickOpen),
+            quick_open,
+        ),
+        (
+            rars::WriterOption::Feature(rars::Feature::Blake2sp),
+            blake2sp,
+        ),
+        (
+            rars::WriterOption::DictionarySize,
+            dictionary_size.is_some(),
+        ),
+        (
+            rars::WriterOption::Filter,
+            asked_filters.count() > 0 || auto_filter,
+        ),
+        (rars::WriterOption::CompressionMethod, ppmd),
+        (
+            rars::WriterOption::RecoveryRecord,
+            recovery_percent.is_some(),
+        ),
+        (rars::WriterOption::VolumeSize, volume_size.is_some()),
+        (
+            rars::WriterOption::ArchiveComment,
+            archive_comment.is_some(),
+        ),
+        (rars::WriterOption::FileComment, file_comment.is_some()),
+        (rars::WriterOption::ArchiveMetadata, archive_name.is_some()),
+        (rars::WriterOption::Password, password.is_some()),
+        (rars::WriterOption::MemoryLimit, memory_limit.is_some()),
+        (rars::WriterOption::MaxMemory, max_memory.is_some()),
+        (rars::WriterOption::TempDir, temp_dir.is_some()),
+    ];
+    let request = add_plan::Request {
         shape,
-        &asked_filters,
-        &[
-            (rars::WriterOption::Feature(rars::Feature::Solid), solid),
-            (
-                rars::WriterOption::Feature(rars::Feature::HeaderEncryption),
-                header_encryption,
-            ),
-            (
-                rars::WriterOption::Feature(rars::Feature::QuickOpen),
-                quick_open,
-            ),
-            (
-                rars::WriterOption::Feature(rars::Feature::Blake2sp),
-                blake2sp,
-            ),
-            (
-                rars::WriterOption::DictionarySize,
-                dictionary_size.is_some(),
-            ),
-            (
-                rars::WriterOption::Filter,
-                asked_filters.count() > 0 || auto_filter,
-            ),
-            (rars::WriterOption::CompressionMethod, ppmd),
-            (
-                rars::WriterOption::RecoveryRecord,
-                recovery_percent.is_some(),
-            ),
-            (rars::WriterOption::VolumeSize, volume_size.is_some()),
-            (
-                rars::WriterOption::ArchiveComment,
-                archive_comment.is_some(),
-            ),
-            (rars::WriterOption::FileComment, file_comment.is_some()),
-            (rars::WriterOption::ArchiveMetadata, archive_name.is_some()),
-            (rars::WriterOption::Password, password.is_some()),
-            (rars::WriterOption::MemoryLimit, memory_limit.is_some()),
-            (rars::WriterOption::MaxMemory, max_memory.is_some()),
-            (rars::WriterOption::TempDir, temp_dir.is_some()),
-        ],
-    )?;
-    if let Some(size) = dictionary_size {
-        rars::write_plan::validate_dictionary_size(target, size as u64)
-            .map_err(|error| CliError::usage(error.to_string()))?;
-    }
-    // Before anything that asks which filter was requested: with two of them
-    // asked for, "which one" has no answer, and the two helpers rank them
-    // differently, so the format check would name a flag it had not looked at.
+        filters: asked_filters,
+        options: options
+            .into_iter()
+            .filter_map(|(option, wanted)| wanted.then_some(option))
+            .collect(),
+        dictionary_size: dictionary_size.map(|size| size as u64),
+        format_is_fixed: appending,
+    };
+    // What no format can do comes first, so that a refusal by one format can
+    // name others that will take the same flags.
     add_plan::reject_multiple_filters(&asked_filters)?;
-    add_plan::reject_unsupported_filter(target, &asked_filters)?;
-    add_plan::reject_filter_with_solid(target, &asked_filters, solid)?;
     if store {
         add_plan::reject_coding_without_compression(&asked_filters, auto_filter, ppmd)?;
     }
-    // A cross-flag rule rather than a capability: every format that encrypts
-    // headers needs the key to do it with.
     if header_encryption && password.is_none() {
         return Err(CliError::usage(
             "--encrypt-headers needs a --password to encrypt them with",
         ));
     }
+    add_plan::reject_unsupported(target, &request)?;
+    if let Some(size) = request.dictionary_size {
+        rars::write_plan::validate_dictionary_size(target, size)
+            .map_err(|error| CliError::usage(error.to_string()))?;
+    }
+    add_plan::reject_unsupported_filter(target, &request)?;
+    add_plan::reject_filter_with_solid(target, &asked_filters, solid)?;
     let family = target.family();
     // The RAR 1.3 writer splits a single packed payload, so its sets hold one member.
     let rar13_volumes = family == rars::ArchiveFamily::Rar13 && volume_size.is_some();
@@ -1698,7 +1701,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
             |builder, path| builder.write_to_path_with_resources(path, &resources, Some(&progress)),
             |error| match error {
                 rars::Error::UnsupportedWriterOption { .. } => {
-                    add_plan::map_write_error(error, shape, &asked_filters)
+                    add_plan::map_write_error(error, &request)
                 }
                 other => other.into(),
             },
@@ -1727,7 +1730,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         written?;
         progress.finish("Archive written");
     } else {
-        written.map_err(|error| add_plan::map_write_error(error, shape, &asked_filters))?;
+        written.map_err(|error| add_plan::map_write_error(error, &request))?;
         progress.finish("100%");
     }
     eprintln!("created {}", archive_path.display());
