@@ -29,7 +29,7 @@ def main() -> None:
         "[project] version",
     )
     # cargo-release touches only the workspace's own lockfile. CI checks the
-    # reader consumer's and the fuzz targets' with --locked.
+    # reader consumer's with --locked.
     for lockfile in ("scripts/reader-consumer/Cargo.lock", "fuzz/Cargo.lock", "uv.lock"):
         replace_once(
             root / lockfile,

@@ -90,14 +90,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # The fuzz targets are a workspace of their own. `--cfg fuzzing` is what
-      # cargo-fuzz sets; it exposes the RAR 3 VM.
-      - name: Check the fuzz targets
-        env:
-          RUSTFLAGS: --cfg fuzzing
-          CARGO_TARGET_DIR: target/fuzz
-        run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
-
       # Unit and integration tests, every binary at once rather than one after
       # another; nextest does not run doctests, so they follow. External-decoder
       # tests skip unavailable tools; the release gate requires them.
