@@ -40,6 +40,24 @@ async function refuseExisting(target) {
   throw alreadyExists(target);
 }
 
+// Gives `source` the name `target` as well, only where nothing is, so a file that appears
+// meanwhile survives: EEXIST. A filesystem without hard links gets an exclusive copy, which
+// keeps that guarantee, and carries the times itself as copying doesn't. Returns whether it linked.
+function linkOrCopy(source, target) {
+  const fsSync = require("node:fs");
+  try {
+    fsSync.linkSync(source, target);
+    return true;
+  } catch (error) {
+    if (error.code === "EEXIST") throw error;
+  }
+  fsSync.copyFileSync(source, target, fsSync.constants.COPYFILE_EXCL);
+  const { atimeMs, mtimeMs } = fsSync.statSync(source);
+  // Published already, so a mount that refuses to set times doesn't fail it.
+  try { fsSync.utimesSync(target, atimeMs / 1000, mtimeMs / 1000); } catch {}
+  return false;
+}
+
 async function writeAtomic(target, bytes, overwrite) {
   if (!overwrite) await refuseExisting(target);
   const temporary = `${target}.rars-${process.pid}-${Date.now()}.tmp`;
@@ -49,15 +67,10 @@ async function writeAtomic(target, bytes, overwrite) {
       await fs.rename(temporary, target);
       return;
     }
-    // A hard link publishes only where nothing is, so a file that appears meanwhile survives.
     try {
-      await fs.link(temporary, target);
+      linkOrCopy(temporary, target);
     } catch (error) {
-      if (error.code === "EEXIST") throw alreadyExists(target);
-      // Filesystems without hard links: an exclusive copy keeps the guarantee.
-      await fs.copyFile(temporary, target, fs.constants.COPYFILE_EXCL).catch((copyError) => {
-        throw copyError.code === "EEXIST" ? alreadyExists(target) : copyError;
-      });
+      throw error.code === "EEXIST" ? alreadyExists(target) : error;
     }
     await fs.unlink(temporary);
   } catch (error) {
@@ -154,9 +167,15 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
         throw Object.assign(new Error(`${entry.path} links to ${to}, which was not extracted`),
           { code: "INVALID_ARCHIVE" });
       }
-      return place(target, (file) => kind === "hardlink"
-        ? fsSync.linkSync(source, file)
-        : fsSync.copyFileSync(source, file, fsSync.constants.COPYFILE_EXCL));
+      if (kind === "copy") {
+        return place(target, (file) => fsSync.copyFileSync(source, file, fsSync.constants.COPYFILE_EXCL));
+      }
+      let linked;
+      const placed = place(target, (file) => { linked = linkOrCopy(source, file); });
+      // A copy standing in for the link still waits for the mode its source waits for.
+      const late = linked ? undefined : lateModes.find(([file]) => file === source);
+      if (late !== undefined) lateModes.push([placed, late[1]]);
+      return placed;
     }
     // A junction is a directory link; elsewhere than Windows it is made as a symlink.
     const type = process.platform === "win32" ? (kind === "junction" ? "junction" : directory ? "dir" : "file")
@@ -190,7 +209,7 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
       fsSync.renameSync(temporary, target);
       return target;
     }
-    const placed = claim(target, (candidate) => fsSync.linkSync(temporary, candidate));
+    const placed = claim(target, (candidate) => linkOrCopy(temporary, candidate));
     fsSync.unlinkSync(temporary);
     return placed;
   }

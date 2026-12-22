@@ -2,11 +2,12 @@
 // Codec output is controlled, so these regressions need no WASM rebuild.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { toCommonJs } from "./npm-cjs.mjs";
+import { HARD_LINK, redirect } from "./npm-test-headers.mjs";
 
 const sources = new URL("../npm-src/", import.meta.url);
 // The built engine, whose volume naming the stub below forwards to.
@@ -206,6 +207,57 @@ try {
     assert.equal(await readFile(attempts, "utf8"), "40");
   }
   console.log("npm Node repeated renames resume from the last number taken");
+
+  for (const code of ["EPERM", "ENOTSUP"]) {
+    const unlinked = path.join(temporary, `no-links-${code}`);
+    const node = await stageNodeAdapter(unlinked, `
+      {
+        const fail = () => { throw Object.assign(new Error("no hard links here"),
+          { code: ${JSON.stringify(code)}, errno: -1, syscall: "link" }); };
+        require("node:fs").linkSync = fail;
+        require("node:fs/promises").link = async () => fail();
+      }
+      ${await readFile(new URL("node-worker.cjs", sources), "utf8")}
+    `);
+    await writeFile(path.join(node, "wasm", "rars_wasm.js"),
+      `module.exports = require(${JSON.stringify(fileURLToPath(builtWasm))});\n`);
+    const { RarArchive, RarWriter: Writer } = await import(pathToFileURL(path.join(node, "index.js")));
+    const mtime = new Date("2024-05-06T07:08:10Z");
+    const built = path.join(unlinked, "built.rar");
+    await new Writer({ level: 0 })
+      .add("run.sh", "run", { mtime, mode: 0o100750 })
+      .addSymlink("linked.sh", "run.sh")
+      .add("hidden.txt", "hidden", { mtime, mode: 0o100200 })
+      .addSymlink("linked.txt", "hidden.txt")
+      .writeTo(built);
+    const bytes = ["linked.sh", "linked.txt"].reduce(
+      (data, name) => redirect(data, name, HARD_LINK), await readFile(built));
+    const archive = await RarArchive.open(bytes);
+    const out = path.join(unlinked, "out");
+    const names = ["run.sh", "linked.sh", "hidden.txt", "linked.txt"];
+    assert.deepEqual(await archive.extractAll(out), names.map((name) => path.join(out, name)), code);
+    assert.deepEqual((await readdir(out)).sort(), [...names].sort(), "no temporary file is left");
+    for (const [name, mode] of [["run.sh", 0o750], ["linked.sh", 0o750], ["hidden.txt", 0o200], ["linked.txt", 0o200]]) {
+      const info = await stat(path.join(out, name));
+      assert.equal(info.mtime.valueOf(), mtime.valueOf(), name);
+      if (process.platform !== "win32") assert.equal(info.mode & 0o777, mode, name);
+    }
+    assert.equal(await readFile(path.join(out, "linked.sh"), "utf8"), "run");
+
+    await writeFile(path.join(out, "run.sh"), "precious");
+    const exists = (error) => error.code === "IO" && error.details.systemCode === "EEXIST";
+    await assert.rejects(archive.extractAll(out), exists);
+    await assert.rejects(new Writer().add("a.txt", "a").writeTo(built), exists);
+    assert.equal(await readFile(path.join(out, "run.sh"), "utf8"), "precious");
+    assert.deepEqual((await readdir(out)).sort(), [...names].sort(), "a refusal leaves no temporary file");
+    const members = ["run.sh", "linked.sh"];
+    assert.deepEqual(await archive.extractAll(out, { members, overwrite: "rename" }),
+      ["run(1).sh", "linked(1).sh"].map((name) => path.join(out, name)));
+    assert.deepEqual(await archive.extractAll(out, { members, overwrite: true }),
+      members.map((name) => path.join(out, name)));
+    assert.equal(await readFile(path.join(out, "linked.sh"), "utf8"), "run");
+  }
+  console.log("npm Node extraction and output work without hard links");
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }
