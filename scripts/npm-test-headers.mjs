@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 
+export const JUNCTION = 3;
 export const HARD_LINK = 4;
 export const FILE_COPY = 5;
 

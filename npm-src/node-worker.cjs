@@ -175,6 +175,9 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
   const outputPaths = new Set();
   // Symlinks and junctions this call made, by output path.
   const madeLinks = new Set();
+  // Junctions this call made, by path in lower case. Windows reads their target back as
+  // absolute, but the containment check needs it as it was given.
+  const junctions = new Map();
   const fsSync = require("node:fs");
   const under = (relative) => path.join(root, ...relative.split("/"));
   // A path written again is listed once, as last written.
@@ -233,7 +236,11 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
     // A junction is a directory link; elsewhere than Windows it is made as a symlink.
     const type = process.platform === "win32" ? (kind === "junction" ? "junction" : directory ? "dir" : "file")
       : undefined;
-    return place(target, (file) => fsSync.symlinkSync(to.split("/").join(path.sep), file, type));
+    const placed = place(target, (file) => fsSync.symlinkSync(to.split("/").join(path.sep), file, type));
+    if (type === "junction") {
+      junctions.set(placed.toLowerCase(), { given: to, absolute: fsSync.readlinkSync(placed) });
+    }
+    return placed;
   }
   // As unrar does, a link this call made gives way to a directory when a later member is
   // stored under it, so nothing is ever written through one.
@@ -367,7 +374,13 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
       if (file === undefined) return undefined;
       try {
         if (!fsSync.lstatSync(file).isSymbolicLink()) return undefined;
-        return fsSync.readlinkSync(file).split(path.sep).join("/");
+        const target = fsSync.readlinkSync(file);
+        const made = junctions.get(file.toLowerCase());
+        if (made?.absolute === target) return made.given;
+        const slashed = target.split(path.sep).join("/");
+        // The engine has no drives and would take C: for a name, so it gets an absolute path.
+        const rooted = process.platform === "win32" && path.win32.parse(target).root !== "";
+        return rooted ? `/${slashed}` : slashed;
       } catch (error) {
         if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
         throw error;
