@@ -571,6 +571,13 @@ jobs:
       - uses: pypa/cibuildwheel@v4.4.0
         env:
           CIBW_ARCHS: ${{ matrix.archs }}
+          # v0.13.6's copy of this test sorts names wrongly where the file system
+          # ignores case, so its macOS wheel can't be built with it.
+          CIBW_TEST_COMMAND_MACOS: >-
+            pytest -q python/tests
+            ${{ env.RELEASE_REF == 'v0.13.6'
+            && '--deselect "python/tests/test_repair_volumes.py::test_a_set_in_any_case_is_repaired_in_place[part1 PART3 part4 PART5]"'
+            || '' }}
         with:
           output-dir: dist
 

@@ -118,7 +118,7 @@ def test_a_set_in_any_case_is_repaired_in_place(tmp_path, parts):
     names = sorted(path.name for path in tmp_path.iterdir())
     if (tmp_path / expected[0].lower()).exists():
         # The file system ignores case, and may keep the old one.
-        assert [name.lower() for name in names] == [name.lower() for name in expected]
+        assert sorted(name.lower() for name in names) == [name.lower() for name in expected]
     else:
         assert names == expected
     for part, name in enumerate(expected, 1):
