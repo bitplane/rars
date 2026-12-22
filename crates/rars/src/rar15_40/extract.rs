@@ -81,9 +81,13 @@ impl CodecState {
         out: &mut impl Write,
         verify: impl Fn(Decoded) -> Result<()>,
     ) -> Result<()> {
-        let mut decoded = match self.decode_counted(packed, file, solid, password, out) {
+        let mut crc = Crc32::new();
+        let mut decoded = match self.decode_counted(packed, file, solid, password, out, &mut crc) {
             Ok(decoded) => decoded,
-            Err(error) => return Err(self.past_declared(file, false).unwrap_or(error)),
+            Err(error) => {
+                let crc = crc.finish();
+                return Err(self.past_declared(file, false, crc).unwrap_or(error));
+            }
         };
         let ended_early = decoded.ended_early.is_some();
         if let Self::Unpack20(decoder) = self {
@@ -93,13 +97,14 @@ impl CodecState {
             decoded = decoded.with_more(decoder.held_back(None));
             decoder.keep_whole(out)?;
         }
+        let crc = decoded.crc;
         let result = verify(decoded);
         if result.is_err() && !ended_early {
             // The member reached its declared size and is still wrong. A
             // solid successor starts where this member's packed data ends,
             // which may be further on, if the size is what is wrong.
             let ran_past = self.run_on(packed);
-            if let Some(error) = self.past_declared(file, ran_past) {
+            if let Some(error) = self.past_declared(file, ran_past, crc) {
                 return Err(error);
             }
         }
@@ -109,14 +114,16 @@ impl CodecState {
     /// Under salvage, the error for a member whose stream went on past its
     /// declared size, which is all it delivered. RAR 2.9 knows by its
     /// end-of-file marker; RAR 1.5 and 2.0 by a run-on that ends cleanly.
-    fn past_declared(&self, file: &FileHeader, ran_on: bool) -> Option<Error> {
+    /// `crc` is the checksum of what it delivered.
+    fn past_declared(&self, file: &FileHeader, ran_on: bool, crc: u32) -> Option<Error> {
         let ran_past = match self {
             Self::Unpack29(decoder) => decoder.ran_past(),
             Self::Unpack15(_) | Self::Unpack20(_) => ran_on,
         };
         // The noise a wrong password gives can end like that by chance, so an
-        // encrypted split member keeps the error that says so.
-        let noise = file.is_split_after() && file.is_encrypted();
+        // encrypted member keeps the error that says so, unless what it
+        // delivered matches its checksum. A split member's is in a later header.
+        let noise = file.is_encrypted() && (file.is_split_after() || crc != file.file_crc);
         (ran_past && !noise && self.read_control().salvage()).then_some(
             Error::MemberRanPastDeclaredSize {
                 declared: file.unp_size,
@@ -185,7 +192,9 @@ impl CodecState {
             Err(error)
         }
     }
-    /// Decodes `file`, taking the CRC and length of its output.
+
+    /// Decodes `file`, taking the length of its output, and its CRC in `crc`,
+    /// which also has that of what a failed member delivered.
     fn decode_counted(
         &mut self,
         input: &mut PackedReader<'_>,
@@ -193,15 +202,15 @@ impl CodecState {
         solid: bool,
         password: Option<&[u8]>,
         out: &mut impl Write,
+        crc: &mut Crc32,
     ) -> Result<Decoded> {
-        let mut crc = Crc32::new();
         let mut counted = CountingWriter {
             inner: out,
             written: 0,
         };
         let mut crc_writer = CrcWriter {
             inner: &mut counted,
-            crc: &mut crc,
+            crc: &mut *crc,
         };
         let ended_early = self.decode_to(input, file, solid, password, &mut crc_writer)?;
         Ok(Decoded {
