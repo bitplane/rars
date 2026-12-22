@@ -3,7 +3,10 @@ mod publisher;
 mod staged;
 mod volumes;
 
-use crate::output_links::{create_link_output, link_source_path};
+use crate::output_links::{
+    create_link_output, hard_linked_symlink_stays_inside, link_source_path, Filesystem,
+    OutputTree as _,
+};
 use crate::output_staging::{check_symlink_at_destination, refused_output};
 use crate::output_staging::{ExtractionStaging, FileIdentity, OverwritePolicy};
 use crate::output_tree::{OutputTree, TreeEntry};
@@ -699,6 +702,15 @@ impl<'a> ExtractEngine<'a> {
             ),
             None => None,
         };
+        let target = match target {
+            Some(target)
+                if matches!(link, crate::ExtractedLink::HardLink { .. })
+                    && self.symlink_would_leave(&relative, &target)? =>
+            {
+                None
+            }
+            target => target,
+        };
         let Some(target) = target else {
             self.warn(Warning::SkippedLink {
                 name: &name,
@@ -805,6 +817,28 @@ impl<'a> ExtractEngine<'a> {
         // The library reports a link once every member before it has settled.
         self.settled = self.unpublished.len();
         Ok(())
+    }
+
+    /// Whether a hard link at `relative` to the member stored as `target` would be
+    /// a symlink that is to be left out there.
+    fn symlink_would_leave(&mut self, relative: &Path, target: &Path) -> crate::Result<bool> {
+        if self.every_link {
+            return Ok(false);
+        }
+        let mut publisher = self.publisher.link_state();
+        let (created_paths, _) = publisher.link_paths(&self.unpublished);
+        let Some(source) = created_paths.get(target) else {
+            return Ok(false);
+        };
+        let Some(points_at) = Filesystem.read_link(source)? else {
+            return Ok(false);
+        };
+        Ok(!hard_linked_symlink_stays_inside(
+            &Filesystem,
+            self.out_dir,
+            relative,
+            &points_at,
+        )?)
     }
 
     /// Whether a member has no name to write it under, as when its header's

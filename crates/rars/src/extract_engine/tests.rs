@@ -1752,3 +1752,65 @@ fn members_opening_in_parallel_publish_on_the_calling_thread() {
         assert_eq!(fs::read(root.join("file.txt")).unwrap(), b"data");
     }
 }
+
+/// A hard link to a symlink is that symlink, followed from another directory.
+#[cfg(unix)]
+#[test]
+fn a_hard_link_to_a_symlink_is_checked_where_it_ends_up() {
+    let meta = |name: &str, modified| {
+        let modified = Some(crate::Timestamp::from_unix_seconds(modified));
+        ExtractedEntryMeta::new(name.as_bytes().to_vec(), modified, 0o100600, false)
+            .with_attr_source(crate::AttrSource::Unix)
+    };
+    for in_place in [false, true] {
+        for overwrite in [
+            OverwritePolicy::Never,
+            OverwritePolicy::Always,
+            OverwritePolicy::Rename,
+        ] {
+            for policy in [crate::SymlinkPolicy::Inside, crate::SymlinkPolicy::All] {
+                let context = format!("in_place={in_place} {overwrite:?} {policy:?}");
+                let root = scratch("hard-linked-symlink");
+                let out = root.join("out");
+                fs::create_dir(&out).unwrap();
+                let mut state =
+                    ExtractEngine::new(&out, overwrite, in_place, false, ArchiveFamily::Rar50Plus);
+                state.symlinks(policy);
+                write_verified(&mut state, &meta("x", 1_000_000_000), b"x");
+                let symlink = crate::ExtractedLink::Symlink {
+                    target: b"../../x",
+                    directory: false,
+                };
+                state.create_link(&meta("d/e/l", 0), symlink).unwrap();
+                for (name, target) in [
+                    ("q/r/deep", "d/e/l"),
+                    ("up", "d/e/l"),
+                    ("chain", "q/r/deep"),
+                ] {
+                    let link = crate::ExtractedLink::HardLink {
+                        target: target.as_bytes(),
+                    };
+                    state.create_link(&meta(name, 1_500_000_000), link).unwrap();
+                }
+                let copy = crate::ExtractedLink::FileCopy { target: b"d/e/l" };
+                state.create_link(&meta("copy", 0), copy).unwrap();
+                let outputs = state.publish().unwrap();
+                restore_output_metadata(&outputs).unwrap();
+
+                let points_at = |name: &str| fs::read_link(out.join(name)).ok();
+                let stored = Some(std::path::PathBuf::from("../../x"));
+                assert_eq!(points_at("q/r/deep"), stored, "{context}");
+                let outside = if policy == crate::SymlinkPolicy::All {
+                    stored
+                } else {
+                    None
+                };
+                for name in ["up", "chain"] {
+                    assert_eq!(points_at(name), outside, "{context} {name}");
+                }
+                assert_eq!(fs::read(out.join("copy")).unwrap(), b"x", "{context}");
+                assert!(points_at("copy").is_none(), "{context}");
+            }
+        }
+    }
+}

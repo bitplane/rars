@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { renamed } from "./npm-test-headers.mjs";
+import { HARD_LINK, redirect, renamed } from "./npm-test-headers.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const { RarArchive, RarWriter } = await import(
@@ -119,6 +119,15 @@ try {
         }
       }
     }
+  });
+
+  await check("a hard link to its own name in another case keeps the file", async () => {
+    const writer = new RarWriter({ version: "rar50", level: 0 }).add("A", "data").addSymlink("a", "A");
+    const out = fresh();
+    await (await RarArchive.open(redirect(await writer.bytes(), "a", HARD_LINK))).extractAll(out, { overwrite: true });
+    // One file on a disk that ignores case, two links elsewhere.
+    assert.equal(await readFile(path.join(out, "A"), "utf8"), "data");
+    assert.equal(await readFile(path.join(out, "a"), "utf8"), "data");
   });
 
   await check("a read empties only the entry that failed, not another of its name", async () => {

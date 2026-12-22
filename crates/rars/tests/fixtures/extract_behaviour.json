@@ -341,6 +341,79 @@
       "tree": { "a.txt": { "data": "a", "links": 2 }, "h.txt": { "data": "a", "links": 2 } }
     },
     {
+      "name": "a hard link to a symlink is left out where that leads out of the directory",
+      "unix": true,
+      "members": [
+        { "file": "x", "data": "x" },
+        { "symlink": "d/e/l", "target": "../../x" },
+        { "hardlink": "q/r/deep", "target": "d/e/l" },
+        { "hardlink": "up", "target": "d/e/l" },
+        { "hardlink": "chain", "target": "q/r/deep" }
+      ],
+      "options": {},
+      "tree": {
+        "x": "x",
+        "d": { "directory": true },
+        "d/e": { "directory": true },
+        "d/e/l": { "symlink": "../../x" },
+        "q": { "directory": true },
+        "q/r": { "directory": true },
+        "q/r/deep": { "symlink": "../../x" }
+      }
+    },
+    {
+      "name": "a hard link to a renamed symlink is left out where that leads out of the directory",
+      "unix": true,
+      "existing": { "d/l": "old" },
+      "members": [
+        { "symlink": "d/l", "target": "../x" },
+        { "hardlink": "up", "target": "d/l" }
+      ],
+      "options": { "overwrite": "rename" },
+      "tree": { "d": { "directory": true }, "d/l": "old", "d/l(1)": { "symlink": "../x" } }
+    },
+    {
+      "name": "a hard link to a symlink is made wherever it leads under all",
+      "unix": true,
+      "members": [
+        { "symlink": "d/l", "target": "../x" },
+        { "hardlink": "up", "target": "d/l" }
+      ],
+      "options": { "symlinks": "all" },
+      "tree": {
+        "d": { "directory": true },
+        "d/l": { "symlink": "../x" },
+        "up": { "symlink": "../x" }
+      }
+    },
+    {
+      "name": "a hard link to a symlink left out fails under skip",
+      "unix": true,
+      "members": [
+        { "symlink": "d/l", "target": "../x" },
+        { "hardlink": "up", "target": "d/l" }
+      ],
+      "options": { "symlinks": "skip" },
+      "tree": {},
+      "error": "any"
+    },
+    {
+      "name": "a copy of a symlink is a copy of the file it leads to",
+      "unix": true,
+      "members": [
+        { "file": "x", "data": "x" },
+        { "symlink": "d/l", "target": "../x" },
+        { "copy": "up", "target": "d/l" }
+      ],
+      "options": {},
+      "tree": {
+        "x": { "data": "x", "links": 1 },
+        "d": { "directory": true },
+        "d/l": { "symlink": "../x" },
+        "up": { "data": "x", "links": 1 }
+      }
+    },
+    {
       "name": "a copy is a file of its own",
       "unix": true,
       "members": [

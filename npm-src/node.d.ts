@@ -83,7 +83,8 @@ export class RarArchive {
    * sets the Unix modes the archive records, a directory's less the umask, and 0o444 on a
    * DOS read-only file; off Windows only. Links are written too, as `symlinks` says, after
    * unrar's -ol, -ola and -ol-: "inside" (the default) skips one that could lead outside
-   * `directory` with an `UnsafeLinkWarning` process warning; "all" makes every one as
+   * `directory` with an `UnsafeLinkWarning` process warning, and a hard link to a symlink
+   * that could from where the hard link is; "all" makes every one as
    * stored; "skip" leaves symlinks and junctions out, without a warning, and a hard link or
    * copy to one fails as its own member. Nothing is written through a link: a later member stored under one this
    * call made replaces it with a directory, and one stored under a link that was there before

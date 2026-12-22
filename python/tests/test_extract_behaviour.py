@@ -13,6 +13,7 @@ TABLE = Path(__file__).resolve().parents[2] / "crates/rars/tests/fixtures/extrac
 CASES = json.loads(TABLE.read_text())["cases"]
 # "io" is any other filesystem error: which errno a file and directory clash gives is the OS's choice.
 ERRORS = {
+    "any": Exception,
     "exists": FileExistsError,
     "invalid": rars.BadRarFile,
     "io": OSError,

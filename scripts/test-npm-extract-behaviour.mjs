@@ -12,6 +12,7 @@ const table = path.join(here, "..", "crates", "rars", "tests", "fixtures", "extr
 const { cases } = JSON.parse(await readFile(table, "utf8"));
 // "io" is any other filesystem error: which errno a file and directory clash gives is the OS's choice.
 const errors = {
+  any: () => true,
   exists: (error) => error.code === "IO" && error.details?.systemCode === "EEXIST",
   invalid: (error) => error.code === "INVALID_ARCHIVE",
   io: (error) => error.code === "IO",

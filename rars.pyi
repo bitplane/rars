@@ -485,7 +485,7 @@ class RarFile:
         never followed. Members that repeat a name are likewise refused, the last kept, or
         numbered.
         `symlinks` chooses which symlinks and junctions are made, `"inside"` by default; see
-        `Symlinks`.
+        `Symlinks`. A hard link to a symlink is checked as a symlink stored there would be.
         `mark_of_the_web` chooses what of the archive's Mark of the Web each extracted file
         carries on Windows: `"zone"` (the default) its zone alone, `"everything"` the whole
         stream, `"off"` none; on macOS, the first two carry its quarantine. The `rars` and

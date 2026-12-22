@@ -58,7 +58,8 @@ pub struct ExtractDirOptions<'a> {
 #[non_exhaustive]
 pub enum SymlinkPolicy {
     /// Those whose target stays inside the directory; the rest are left out and
-    /// listed in [`ExtractedDir::skipped_links`]. RAR's default and `-ol`.
+    /// listed in [`ExtractedDir::skipped_links`]. RAR's default and `-ol`. A hard
+    /// link to one is the same symlink, checked again from where it ends up.
     #[default]
     Inside,
     /// Every one, as stored, wherever it leads, as `-ola` does. Extraction
