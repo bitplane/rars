@@ -21,6 +21,7 @@ pub(crate) fn open_output_writer(
     out_dir: &Path,
     relative: &Path,
     directory: bool,
+    mode: u32,
     overwrite: OverwritePolicy,
     renames: &mut crate::output_staging::RenameCounters,
 ) -> crate::Result<(PathBuf, Box<dyn std::io::Write + Send>)> {
@@ -37,7 +38,8 @@ pub(crate) fn open_output_writer(
             .expect("validated output path has a parent"),
     )?;
     out_path = checked()?;
-    let (out_path, file) = crate::output_staging::open_in_place(&out_path, overwrite, renames)?;
+    let (out_path, file) =
+        crate::output_staging::open_in_place(&out_path, mode, overwrite, renames)?;
     Ok((out_path, Box::new(file)))
 }
 

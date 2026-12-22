@@ -1727,7 +1727,8 @@ impl RarFile {
     /// directory needn't be writable. A file a failed or cut-off member was
     /// writing is removed, as a staged one is, even where it replaced an
     /// existing file. An existing link or special file at a
-    /// destination is still refused.
+    /// destination is still refused, but on Windows a file with other hard
+    /// links isn't: writing it changes them all.
     ///
     /// `overwrite` is `False` to refuse an existing file, `True` to replace it,
     /// or `"rename"` to write beside it as `name(N).ext`. `flatten=True` writes
