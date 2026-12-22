@@ -219,15 +219,11 @@ pub(crate) fn refuse_wrong_password(
 }
 
 fn prompt_password_if_tty() -> CliResult<Option<Password>> {
-    if !should_prompt_password(std::io::stdin().is_terminal()) {
+    if !std::io::stdin().is_terminal() {
         return Ok(None);
     }
     let line = rpassword::prompt_password("password: ")?;
     Ok(Some(trim_password_line(Zeroizing::new(line.into_bytes()))))
-}
-
-pub(crate) fn should_prompt_password(stdin_is_terminal: bool) -> bool {
-    stdin_is_terminal
 }
 
 pub(crate) fn error_needs_password(error: &Error) -> bool {
@@ -301,8 +297,6 @@ mod tests {
         assert_eq!(error.exit_code(), 1);
         assert!(error.to_string().contains("failed to read password file"));
         assert!(error.to_string().contains(&missing.display().to_string()));
-        assert!(should_prompt_password(true));
-        assert!(!should_prompt_password(false));
     }
 
     #[test]

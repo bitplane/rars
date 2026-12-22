@@ -4458,8 +4458,10 @@ fn creates_rar50_multivolume_archives_that_can_be_tested() {
             files: &[("payload.txt", noise_1500)],
             volumes: 2,
             extra: Some(|created| {
-                let create = stdout(&created.create);
-                assert!(create.contains("created"), "{create}");
+                assert!(created.create.stdout.is_empty());
+                let create = stderr(&created.create);
+                let count = format!("created {} volumes:", created.volumes.len());
+                assert!(create.contains(&count), "{create}");
                 assert!(create.contains("created.part01.rar"), "{create}");
                 assert!(create.contains("created.part02.rar"), "{create}");
                 // The first volume alone finds the rest.
