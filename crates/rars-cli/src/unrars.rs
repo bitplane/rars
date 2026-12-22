@@ -6,6 +6,10 @@
 
 use crate::output::{restore_output_metadata, ExtractedOutput, OverwritePolicy};
 use crate::password::{error_is_password_class, Password};
+use crate::stdout::{
+    self, check as check_stdout, closed as stdout_closed, note_error as note_stdout_error,
+};
+use crate::stdout::{write as write_stdout, BROKEN_PIPE};
 use crate::{display_text, interrupt, lock};
 use rars::extract_engine::{Arriving, ExtractEngine};
 use rars::output_links::Settled;
@@ -48,7 +52,7 @@ pub fn unrars_main() {
 /// `unrars` command runs through this.
 #[doc(hidden)]
 pub fn unrars_run(args: impl IntoIterator<Item = OsString>) -> i32 {
-    STDOUT_CLOSED.store(false, Ordering::Relaxed);
+    stdout::reset();
     let code = match parse(args) {
         Ok(Some(invocation)) => run(&invocation),
         Ok(None) => {
@@ -76,35 +80,6 @@ pub fn unrars_run(args: impl IntoIterator<Item = OsString>) -> i32 {
     code
 }
 
-/// The status unrar ends with when the reader of its stdout goes away: it
-/// dies of SIGPIPE, which a shell reports as 128 + 13. Raising the signal
-/// needs `unsafe`, so this exits with the number instead.
-const BROKEN_PIPE: i32 = 141;
-
-/// Set once whatever reads stdout has closed it. The run then writes
-/// nothing more, to stdout or stderr, and stops.
-static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
-
-fn stdout_closed() -> bool {
-    STDOUT_CLOSED.load(Ordering::Relaxed)
-}
-
-fn note_stdout_error(error: &std::io::Error) {
-    if error.kind() == std::io::ErrorKind::BrokenPipe {
-        STDOUT_CLOSED.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Writes to stdout, noting a closed pipe rather than panicking as `print!` does.
-fn write_stdout(text: std::fmt::Arguments<'_>) {
-    if stdout_closed() {
-        return;
-    }
-    if let Err(error) = std::io::stdout().lock().write_fmt(text) {
-        note_stdout_error(&error);
-    }
-}
-
 /// Writes to stderr, quietly once stdout is gone, and never panicking.
 fn write_stderr(text: std::fmt::Arguments<'_>) {
     if !stdout_closed() {
@@ -128,14 +103,6 @@ impl Write for PrintedMember {
     fn flush(&mut self) -> std::io::Result<()> {
         std::io::stdout().flush().inspect_err(note_stdout_error)
     }
-}
-
-/// Fails a member's open once stdout is gone, so the run stops there.
-fn check_stdout() -> rars::Result<()> {
-    if stdout_closed() {
-        return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
