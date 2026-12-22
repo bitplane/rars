@@ -624,8 +624,14 @@ fn code_lz_block(
 ) -> Result<BitWriter> {
     // Matches do not depend on prices, so every pass shares one search. A
     // fixed table is never re-parsed, so its greedy pass searches as it goes.
-    let matches = (options.optimal_parse && fixed_table.is_none())
-        .then(|| collect_match_lists(window, start, window.len(), options));
+    let matches = if options.optimal_parse && fixed_table.is_none() {
+        if progress.as_deref_mut().is_some_and(|report| !report(0)) {
+            return Err(Error::Cancelled);
+        }
+        Some(collect_match_lists(window, start, window.len(), options))
+    } else {
+        None
+    };
     let tokens = encode_tokens_with_progress(
         window,
         start,
@@ -1370,6 +1376,9 @@ fn encode_tokens_with_progress(
     mut progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Vec<EncodeToken>> {
     if let (Some(cost_model), Some(matches)) = (cost_model, matches) {
+        if progress.is_some_and(|report| !report(combined.len() - start)) {
+            return Err(Error::Cancelled);
+        }
         return Ok(encode_tokens_optimal(
             combined,
             start,

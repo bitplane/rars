@@ -740,6 +740,36 @@ fn encoder_checks_cancellation_during_refinement() {
 }
 
 #[test]
+fn the_optimal_parse_checks_cancellation_before_its_search_and_each_pass() {
+    let input = b"ABCDABCDABCD";
+    let encode = |stop: usize| {
+        let mut reports = Vec::new();
+        let result = super::unpack20_encode_auto_with_options_and_progress(
+            input,
+            EncodeOptions::default()
+                .with_try_audio(false)
+                .with_optimal_parse(true),
+            &mut |at| {
+                reports.push(at);
+                reports.len() < stop
+            },
+        );
+        (result, reports)
+    };
+    let (whole, reports) = encode(usize::MAX);
+    assert!(whole.is_ok());
+    assert_eq!(reports[0], 0);
+    // The first pass and the member end there, and a re-parse starts there.
+    let at_end = reports.iter().filter(|&&at| at == input.len()).count();
+    assert!(at_end > 2, "{reports:?}");
+    for stop in 1..=reports.len() {
+        let (result, seen) = encode(stop);
+        assert_eq!(result, Err(Error::Cancelled), "{stop}");
+        assert_eq!(seen, reports[..stop]);
+    }
+}
+
+#[test]
 fn encoder_rejects_matches_beyond_the_configured_distance() {
     let input = b"abcXYabc";
     let mut finder = super::Rar20MatchFinder::new(input.len());
