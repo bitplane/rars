@@ -511,7 +511,28 @@ fn safe_symlink_target(
     let Ok(text) = native_str(&target) else {
         return Ok(None);
     };
-    let Some(steps) = path_steps(Path::new(text)) else {
+    contained_target(tree, root, relative, Path::new(text))
+}
+
+/// Whether the symlink pointing at `target` still can't leave `root` once a hard
+/// link gives it the name `relative` too: it is then followed from there.
+pub fn hard_linked_symlink_stays_inside(
+    tree: &dyn OutputTree,
+    root: &Path,
+    relative: &Path,
+    target: &Path,
+) -> std::io::Result<bool> {
+    Ok(contained_target(tree, root, relative, target)?.is_some())
+}
+
+/// `target` as a symlink at `relative` is given it, or `None` if it could leave `root`.
+fn contained_target(
+    tree: &dyn OutputTree,
+    root: &Path,
+    relative: &Path,
+    target: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let Some(steps) = path_steps(target) else {
         return Ok(None);
     };
     if steps.is_empty() {

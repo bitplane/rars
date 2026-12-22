@@ -40,6 +40,21 @@ async function refuseExisting(target) {
   throw alreadyExists(target);
 }
 
+// Whether two paths name one directory entry, as `A` and `a` do on a disk that ignores case.
+// Two hard links to one file are two entries.
+function sameEntry(left, right) {
+  if (left === right) return true;
+  const fsSync = require("node:fs");
+  const look = (file) => fsSync.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const [a, b] = [look(left), look(right)];
+  if (a === undefined || b === undefined || a.ino !== b.ino || a.dev !== b.dev) return false;
+  const [from, to] = [left, right].map((file) => fsSync.realpathSync.native(path.dirname(file)));
+  if (from !== to) return false;
+  const [first, second] = [path.basename(left), path.basename(right)];
+  const names = first === second ? [] : fsSync.readdirSync(to);
+  return !(names.includes(first) && names.includes(second));
+}
+
 // Gives `source` the name `target` as well, only where nothing is, so a file that appears
 // meanwhile survives: EEXIST. A filesystem without hard links gets an exclusive copy, which
 // keeps that guarantee, and carries the times itself as copying doesn't. Returns whether it linked.
@@ -204,7 +219,7 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
           { code: "INVALID_ARCHIVE" });
       }
       // A repeat of the member it names: replacing that would lose the data.
-      if (overwrite === true && source === target) return target;
+      if (overwrite === true && sameEntry(source, target)) return target;
       if (kind === "copy") {
         return place(target, (file) => fsSync.copyFileSync(source, file, fsSync.constants.COPYFILE_EXCL));
       }
@@ -346,9 +361,10 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
       }
     },
     // The engine's question for its containment check: the target of the link already at
-    // this relative path, or undefined.
-    readLink(relative) {
-      const file = under(relative);
+    // this relative path, or undefined. With `stored`, of the one made for that stored path.
+    readLink(relative, stored) {
+      const file = stored ? created.get(relative) : under(relative);
+      if (file === undefined) return undefined;
       try {
         if (!fsSync.lstatSync(file).isSymbolicLink()) return undefined;
         return fsSync.readlinkSync(file).split(path.sep).join("/");

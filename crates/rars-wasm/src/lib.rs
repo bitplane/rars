@@ -1190,6 +1190,26 @@ impl RarFile {
                     }
                     target => target,
                 };
+                let target = match (target, link) {
+                    (Some(target), ExtractedLink::HardLink { .. })
+                        if symlinks != SymlinkPolicy::All =>
+                    {
+                        // Linked to a symlink, it is that symlink in another directory.
+                        let inside = match tree.read_created_link(&target)? {
+                            Some(points_at) => {
+                                rars_rs::output_links::hard_linked_symlink_stays_inside(
+                                    &tree,
+                                    std::path::Path::new(""),
+                                    std::path::Path::new(&path),
+                                    &points_at,
+                                )?
+                            }
+                            None => true,
+                        };
+                        inside.then_some(target)
+                    }
+                    (target, _) => target,
+                };
                 // A kind this build doesn't know is skipped like an unsafe one.
                 let kind = match link {
                     ExtractedLink::Symlink { directory, .. }
@@ -1693,13 +1713,31 @@ impl rars_rs::old_volumes::SetFolder for JsFolder {
 /// The output directory as the Node worker sees it, for the link containment check.
 struct JsTree(js_sys::Function);
 
-impl rars_rs::output_links::OutputTree for JsTree {
-    fn read_link(&self, path: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+impl JsTree {
+    fn ask(
+        &self,
+        path: &std::path::Path,
+        stored: bool,
+    ) -> std::io::Result<Option<std::path::PathBuf>> {
         let answer = self
             .0
-            .call1(&JsValue::NULL, &slash_path(path).into())
+            .call2(&JsValue::NULL, &slash_path(path).into(), &stored.into())
             .map_err(|_| std::io::Error::other("reading a link in the output directory failed"))?;
         Ok(answer.as_string().map(std::path::PathBuf::from))
+    }
+
+    /// The target of the symlink made for the member stored as `stored`, wherever it was put.
+    fn read_created_link(
+        &self,
+        stored: &std::path::Path,
+    ) -> std::io::Result<Option<std::path::PathBuf>> {
+        self.ask(stored, true)
+    }
+}
+
+impl rars_rs::output_links::OutputTree for JsTree {
+    fn read_link(&self, path: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+        self.ask(path, false)
     }
 }
 
