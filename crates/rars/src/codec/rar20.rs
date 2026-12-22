@@ -709,6 +709,12 @@ impl Reader20State {
         self.base_offset + self.output.len()
     }
 
+    /// The most output a member decoded next may declare: what the solid
+    /// stream before it leaves of the position range.
+    pub(crate) fn output_room(&self) -> usize {
+        usize::MAX - self.current_pos()
+    }
+
     fn raw_range(&self, start: usize, end: usize) -> &[u8] {
         // Callers take the range before trimming the completed member.
         let rel_start = start - self.base_offset;
