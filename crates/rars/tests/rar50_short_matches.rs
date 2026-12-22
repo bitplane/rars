@@ -1,8 +1,7 @@
 #![cfg(all(feature = "write", feature = "parallel"))]
 
-//! The shortest-path levels write matches of two and three bytes, which each
-//! block looks up in what comes just before it. Where a run's window starts
-//! turns on the threads there are, and the archive must not.
+//! Blocks look matches up in windows whose start and length turn on the threads
+//! and the memory there are, and the archive must not.
 
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, WriterOptions};
 use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
@@ -27,7 +26,32 @@ fn records(size: usize, seed: u64) -> Vec<u8> {
     data
 }
 
+/// Slowly moving 16-bit samples of two channels, which a delta filter suits.
+fn samples(size: usize) -> Vec<u8> {
+    let noise = records(size / 4, 9);
+    let mut at = [900i16, -4000];
+    (noise.iter().enumerate())
+        .flat_map(|(index, &byte)| {
+            let channel = &mut at[index % 2];
+            *channel = channel.wrapping_add(i16::from(byte & 63) - 29);
+            channel.to_le_bytes()
+        })
+        .chain(noise.iter().copied())
+        .collect()
+}
+
 fn write(members: &[(&'static str, Vec<u8>)], level: u8, solid: bool, threads: usize) -> Vec<u8> {
+    write_within(members, level, solid, threads, 128 * 1024, 4 << 30)
+}
+
+fn write_within(
+    members: &[(&'static str, Vec<u8>)],
+    level: u8,
+    solid: bool,
+    threads: usize,
+    dictionary: u64,
+    memory: u64,
+) -> Vec<u8> {
     let entries: Vec<_> = members
         .iter()
         .map(|(name, data)| ArchiveEntry::new(*name, EntrySource::from_bytes(data.clone())))
@@ -44,9 +68,9 @@ fn write(members: &[(&'static str, Vec<u8>)], level: u8, solid: bool, threads: u
             &entries,
             WriterOptions::new(ArchiveVersion::Rar50, features)
                 .with_compression_level(level)
-                .with_dictionary_size(128 * 1024),
+                .with_dictionary_size(dictionary),
             ArchiveExtras::default(),
-            &WriterResources::new(4 << 30),
+            &WriterResources::new(memory),
             None,
             &mut bytes,
         )
@@ -73,6 +97,43 @@ fn short_matches_are_the_same_at_any_thread_count() {
         for (name, data) in &members {
             let read = archive.read_member(name.as_bytes(), None).unwrap().unwrap();
             assert!(read == *data, "level {level}, solid {solid}: {name}");
+        }
+    }
+}
+
+#[test]
+fn the_fast_levels_write_the_same_at_any_thread_count_and_budget() {
+    // Long enough to be coded in runs, some of them filtered.
+    let mut mixed = records(1_200_000, 3);
+    mixed.extend(samples(1_800_000));
+    mixed.extend(records(1_300_003, 3));
+    let members = [
+        ("mixed.dat", mixed),
+        ("small.dat", records(70_000, 4)),
+        ("samples.dat", samples(300_000)),
+    ];
+    let cases = [
+        (1, false, 2 << 20),
+        (1, true, 1 << 20),
+        (2, false, 128 * 1024),
+        (2, false, 2 << 20),
+        (2, true, 1 << 20),
+    ];
+    for (level, solid, dictionary) in cases {
+        let write =
+            |threads, memory| write_within(&members, level, solid, threads, dictionary, memory);
+        let case = format!("level {level}, solid {solid}, dictionary {dictionary}");
+        let alone = write(1, 4 << 30);
+        for (threads, memory) in [(2, 4 << 30), (8, 4 << 30), (8, 110 << 20)] {
+            assert!(
+                write(threads, memory) == alone,
+                "{case}: {threads} threads and {memory} bytes changed the archive"
+            );
+        }
+        let archive = ArchiveReader::read(&alone).unwrap();
+        for (name, data) in &members {
+            let read = archive.read_member(name.as_bytes(), None).unwrap().unwrap();
+            assert!(read == *data, "{case}: {name}");
         }
     }
 }

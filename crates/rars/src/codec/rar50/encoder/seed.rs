@@ -1,17 +1,7 @@
 //! The first tokens of a block the optimal parse prices more than once.
 
-use super::short_matches::THREE_REACH;
+use super::short_matches::{longest_repeat, SHORT_BLOCK, THREE_REACH};
 use super::*;
-
-/// The least bytes in a block whose seed takes matches of two and three bytes
-/// at all. In a smaller one the codes they need can cost more than they save,
-/// and the passes after take them only where they are worth an unused symbol's
-/// price.
-pub(super) const SHORT_SEED_BLOCK: usize = 16 * 1024;
-
-/// How far back the seed takes two and three bytes from. The format reaches
-/// further, at a price near that of as many literals.
-const SHORT_SEED_REACH: [u32; 2] = [32, 512];
 
 /// How many bytes further a match has to reach to be worth coding its distance
 /// over again, or a literal before it.
@@ -48,7 +38,7 @@ pub(super) fn seed_tokens(
             .filter(|&(length, distance)| length >= 4 + usize::from(distance > THREE_REACH))
     };
     let mut short_matches =
-        (end - start >= SHORT_SEED_BLOCK).then(|| ShortMatches::new(combined, start));
+        (end - start >= SHORT_BLOCK).then(|| ShortMatches::new(combined, start));
     let shortest = if short_matches.is_some() { 2 } else { 4 };
 
     tokens.clear();
@@ -94,13 +84,8 @@ pub(super) fn seed_tokens(
                 let better_next = longest(pos + 1).is_some_and(|(next, _)| next > fresh.0);
                 taken = (!better_next).then_some(fresh);
             } else if let (None, Some(finder)) = (taken, &mut short_matches) {
-                let word = u32::from_le_bytes(combined[pos..pos + 4].try_into().unwrap());
-                let [two, three] = finder.at(combined, pos, word, max_distance);
-                if (1..=SHORT_SEED_REACH[1]).contains(&three) && outreaches_last(3) {
-                    taken = Some((3, three as usize));
-                } else if (1..=SHORT_SEED_REACH[0]).contains(&two) && outreaches_last(2) {
-                    taken = Some((2, two as usize));
-                }
+                taken = (finder.near(combined, pos, max_distance))
+                    .filter(|&(length, _)| outreaches_last(length));
             }
         }
         match taken {
@@ -116,34 +101,4 @@ pub(super) fn seed_tokens(
         }
     }
     Ok(())
-}
-
-/// The longest match at `pos` of the four remembered distances, however short,
-/// and which distance has it. `room` is at least four bytes.
-#[inline(always)]
-fn longest_repeat(
-    combined: &[u8],
-    pos: usize,
-    state: &EncoderMatchState,
-    max_distance: usize,
-    room: usize,
-) -> Option<(usize, usize)> {
-    let word = |at: usize| u32::from_le_bytes(combined[at..at + 4].try_into().unwrap());
-    let here = word(pos);
-    let mut best = None;
-    for distance in state.reps {
-        if distance == 0 || distance > max_distance {
-            continue;
-        }
-        let differing = word(pos - distance) ^ here;
-        let length = if differing == 0 {
-            4 + match_length(combined, pos + 4, distance, room - 4)
-        } else {
-            differing.trailing_zeros() as usize / 8
-        };
-        if best.is_none_or(|(longest, _)| length > longest) {
-            best = Some((length, distance));
-        }
-    }
-    best
 }

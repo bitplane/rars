@@ -1,4 +1,4 @@
-use super::seed::SHORT_SEED_BLOCK;
+use super::short_matches::SHORT_BLOCK;
 use super::short_matches::{ShortMatches, THREE_REACH, TWO_REACH};
 use super::*;
 
@@ -243,8 +243,8 @@ fn seed_tokens_can_all_be_coded_and_stand_for_their_block() {
             (0, 3),
             (0, 1000),
             (4000, data.len()),
-            (4000, 4000 + SHORT_SEED_BLOCK),
-            (4000, 4000 + SHORT_SEED_BLOCK - 1),
+            (4000, 4000 + SHORT_BLOCK),
+            (4000, 4000 + SHORT_BLOCK - 1),
         ] {
             if end > data.len() {
                 continue;
@@ -258,7 +258,7 @@ fn seed_tokens_can_all_be_coded_and_stand_for_their_block() {
             assert!(replay(&data[..start], &tokens) == data[start..end]);
             // Counting them codes every match.
             let short = short_tokens(&tokens, DISTANCE_TABLE_SIZE_50);
-            if end - start < SHORT_SEED_BLOCK {
+            if end - start < SHORT_BLOCK {
                 assert_eq!(short, [[0; 2]; 2], "a small block takes no short matches");
             }
         }
@@ -268,7 +268,7 @@ fn seed_tokens_can_all_be_coded_and_stand_for_their_block() {
 #[test]
 fn the_seed_of_a_block_large_enough_takes_short_matches() {
     let options = EncodeOptions::new(8).with_optimal_parse(true);
-    let data = [integers(SHORT_SEED_BLOCK), noise(4, 100_000, 24)].concat();
+    let data = [integers(SHORT_BLOCK), noise(4, 100_000, 24)].concat();
     let matches = OptimalCollector::new(&data, 0, options)
         .collect(&data, 0..data.len(), options)
         .unwrap();
@@ -307,4 +307,68 @@ fn the_seed_changes_to_the_distance_records_keep_to() {
         "{:?}",
         &settled[..8]
     );
+}
+
+/// A member is linked a stretch at a time where its caller has not linked it.
+#[test]
+fn blocks_parse_alike_over_their_own_links_and_the_whole_windows() {
+    let mut data = Vec::new();
+    for index in 0..60_000u32 {
+        data.extend_from_slice(&(index.wrapping_mul(2_654_435_761) >> 21).to_le_bytes());
+        data.extend_from_slice([&b"left "[..], b"right ", b"up\n"][index as usize % 3]);
+    }
+    for (candidates, greedy) in [(4, true), (8, false)] {
+        let options = EncodeOptions::new(candidates)
+            .with_greedy(greedy)
+            .with_lazy_matching(!greedy)
+            .with_max_match_distance(100_000);
+        let allowance = Allowance::default();
+        let links = ChainLinks::build(&data, 0..data.len(), 100_000, &allowance).unwrap();
+        for start in [0, 65_536, 262_144] {
+            let block = start..start + 65_536;
+            let parse = |search| {
+                encode_lz_block_in_window(
+                    &data,
+                    block.clone(),
+                    search,
+                    0,
+                    &[],
+                    options,
+                    false,
+                    None,
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                parse(MemberSearch::Fresh),
+                parse(MemberSearch::Lazy(&links)),
+                "greedy {greedy}, from {start}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_member_linked_in_stretches_matches_back_into_the_one_before() {
+    let mut state = 5u32;
+    let half: Vec<u8> = (0..800_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let data = [&half[..], &half].concat();
+    for greedy in [true, false] {
+        let options = EncodeOptions::new(8)
+            .with_greedy(greedy)
+            .with_max_match_distance(1 << 20);
+        assert!(data.len() > linked_stretch(options));
+        let packed = encode_lz_member_with_options(&data, 0, options).unwrap();
+        // The copy costs next to nothing.
+        assert!(
+            packed.len() < half.len() * 21 / 20,
+            "greedy {greedy}: {} bytes",
+            packed.len()
+        );
+    }
 }

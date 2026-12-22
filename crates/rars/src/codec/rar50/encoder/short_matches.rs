@@ -6,11 +6,21 @@
 //! the stack and a core's own cache, rather than ask the match finder.
 
 use super::match_finder::mix;
+use super::{match_length, EncodeOptions, EncoderMatchState};
+use std::ops::Range;
 
 /// How far back a two-byte match can be.
 pub(super) const TWO_REACH: usize = 0x100;
 /// How far back a three-byte match can be.
 pub(super) const THREE_REACH: usize = 0x2000;
+
+/// How far back the parses that do not price their matches take a two-byte and
+/// a three-byte match.
+const NEAR_REACH: [u32; 2] = [32, 512];
+
+/// The least bytes in a block such a parse takes them in. In a smaller one the
+/// codes they need can cost more than they save.
+pub(super) const SHORT_BLOCK: usize = 16 * 1024;
 
 const TWO_BITS: u32 = 12;
 const THREE_BITS: u32 = 14;
@@ -94,4 +104,91 @@ impl ShortMatches {
             check(three, THREE_REACH, 0xff_ffff),
         ]
     }
+
+    /// The length and distance of a match at `pos` near enough to take without
+    /// knowing what it costs. Four bytes from `pos` must be readable.
+    #[inline(always)]
+    pub(super) fn near(&mut self, input: &[u8], pos: usize, most: usize) -> Option<(usize, usize)> {
+        let word = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap());
+        let [two, three] = self.at(input, pos, word, most);
+        if (1..=NEAR_REACH[1]).contains(&three) {
+            Some((3, three as usize))
+        } else if (1..=NEAR_REACH[0]).contains(&two) {
+            Some((2, two as usize))
+        } else {
+            None
+        }
+    }
+}
+
+/// The matches under four bytes of the lazy and greedy parses, for positions
+/// where they find no longer one.
+pub(super) struct ShortSearch {
+    /// Whether the block is long enough for any, and the parse takes matches.
+    on: bool,
+    fresh: Option<ShortMatches>,
+}
+
+impl ShortSearch {
+    /// With `fresh`, also finds them at distances that are not remembered.
+    pub(super) fn new(
+        input: &[u8],
+        block: &Range<usize>,
+        options: EncodeOptions,
+        fresh: bool,
+    ) -> Self {
+        let on = block.len() >= SHORT_BLOCK && options.max_match_candidates != 0;
+        Self {
+            on,
+            fresh: (on && fresh).then(|| ShortMatches::new(input, block.start)),
+        }
+    }
+
+    /// The match to take at `pos`, `room` bytes before the block's end.
+    #[inline(always)]
+    pub(super) fn at(
+        &mut self,
+        input: &[u8],
+        pos: usize,
+        room: usize,
+        state: &EncoderMatchState,
+        max_distance: usize,
+    ) -> Option<(usize, usize)> {
+        if !self.on || room < 4 {
+            return None;
+        }
+        longest_repeat(input, pos, state, max_distance, room)
+            .filter(|&(length, _)| length >= 2)
+            .or_else(|| self.fresh.as_mut()?.near(input, pos, max_distance))
+    }
+}
+
+/// The longest match at `pos` of the four remembered distances, however short,
+/// and which distance has it. `room` is at least four bytes.
+#[inline(always)]
+pub(super) fn longest_repeat(
+    combined: &[u8],
+    pos: usize,
+    state: &EncoderMatchState,
+    max_distance: usize,
+    room: usize,
+) -> Option<(usize, usize)> {
+    let word = |at: usize| u32::from_le_bytes(combined[at..at + 4].try_into().unwrap());
+    let here = word(pos);
+    let mut best = None;
+    for distance in state.reps {
+        if distance == 0 || distance > max_distance {
+            continue;
+        }
+        let differing = word(pos - distance) ^ here;
+        let length = if differing == 0 {
+            4 + match_length(combined, pos + 4, distance, room - 4)
+        } else {
+            differing.trailing_zeros() as usize / 8
+        };
+        if best.is_none_or(|(longest, _)| length > longest) {
+            best = Some((length, distance));
+        }
+    }
+    best
 }

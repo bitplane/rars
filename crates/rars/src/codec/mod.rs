@@ -7,6 +7,8 @@ mod bit_writer;
 pub(crate) mod byte_stats;
 mod cached_bits;
 mod canonical;
+#[cfg(feature = "write")]
+pub(crate) mod chain_links;
 pub(crate) mod fast;
 pub mod filters;
 #[cfg(any(test, feature = "write"))]

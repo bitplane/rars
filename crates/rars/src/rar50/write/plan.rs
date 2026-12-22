@@ -311,7 +311,7 @@ fn streaming_workspace(settings: &CompressPlan, include_candidates: bool, input:
 pub(super) fn lazy_streaming_workspace(options: EncodeOptions, input: u64) -> u64 {
     let run = input.min(super::compress::run_size_for_distance(options.max_match_distance) as u64);
     let history = input.min(options.max_match_distance as u64);
-    let window = history.saturating_add(run);
+    let window = history.saturating_add(run).min(input);
     let block = run.min(crate::codec::rar50::MAX_LZ_BLOCK_SIZE as u64) as usize;
     crate::codec::rar50::lazy_parse_workspace(
         options,
