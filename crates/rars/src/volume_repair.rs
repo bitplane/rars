@@ -146,9 +146,10 @@ impl VolumeRepair {
     }
 
     /// A file name for volume `index` of the repaired set, following the name
-    /// of the first volume added with one: `set.part2.rar` or `set.r00`. They
-    /// are `repaired.part1.rar` and on when it does not name a volume. An
-    /// index past the last volume gives the name a longer set goes on with.
+    /// of the first volume added with one, in its case too: `set.part2.rar`,
+    /// `SET.PART2.RAR` or `set.r00`. They are `repaired.part1.rar` and on when
+    /// it does not name a volume. An index past the last volume gives the name
+    /// a longer set goes on with.
     ///
     /// Fails without a usable recovery volume, as the volume count sets the
     /// width of part numbers.
@@ -281,20 +282,20 @@ fn repaired_name(given: Option<&Path>, index: usize, total: usize) -> String {
     };
     let path = Path::new(given);
     match volume_name::parse(path).filter(|name| !name.self_extracting) {
-        // Lower case throughout, unlike the `.RAR` the writers keep.
         Some(name) if name.naming == VolumeNaming::Part => {
             let width = name.width.max(total.to_string().len());
-            format!(
-                "{}.part{:0width$}.rar",
-                &given[..name.base.len()],
-                index + 1
-            )
+            let (stem, extension) = given.split_at(given.len() - ".rar".len());
+            let tag = &stem[..name.base.len() + ".part".len()];
+            format!("{tag}{:0width$}{extension}", index + 1)
         }
         Some(_) => {
             let first = if given.to_ascii_lowercase().ends_with(".rar") {
                 path.to_path_buf()
             } else {
-                path.with_extension("rar")
+                let upper = given.rsplit('.').next().is_some_and(|extension| {
+                    extension.starts_with(|c: char| c.is_ascii_uppercase())
+                });
+                path.with_extension(if upper { "RAR" } else { "rar" })
             };
             volume_name::old_style(&first, index)
                 .and_then(|name| name.into_os_string().into_string().ok())
@@ -311,7 +312,11 @@ mod tests {
     #[test]
     fn repaired_names_preserve_part_width_and_use_safe_fallbacks() {
         for (input, index, count, expected) in [
-            ("dir/Set.PART009.RAR", 1, 1200, "Set.part0002.rar"),
+            ("dir/Set.PART009.RAR", 1, 1200, "Set.PART0002.RAR"),
+            ("SET.Part1.rar", 1, 2, "SET.Part2.rar"),
+            ("SET.RAR", 1, 3, "SET.R00"),
+            ("SET.R01", 0, 3, "SET.RAR"),
+            ("SET.R01", 2, 3, "SET.R01"),
             ("set.partx.rar", 1, 2, "set.partx.r00"),
             ("set.part.rar", 0, 2, "set.part.rar"),
             ("set.part1.bin", 0, 2, "repaired.part1.rar"),

@@ -119,6 +119,7 @@ pub fn leftover_volumes(
         |index| for_writing(first, naming, index, total),
         total,
         password.as_deref(),
+        &Default::default(),
     )
 }
 
@@ -1640,8 +1641,9 @@ impl JsFolder {
         name: impl Fn(usize) -> Option<std::path::PathBuf>,
         total: usize,
         password: Option<&[u8]>,
+        given: &std::collections::HashSet<String>,
     ) -> Result<Vec<String>, JsValue> {
-        rars_rs::old_volumes::leftover_volumes_in(self, name, total, password)
+        rars_rs::old_volumes::leftover_volumes_in(self, name, total, password, given)
             .map(|paths| {
                 paths
                     .iter()
@@ -2379,16 +2381,19 @@ impl VolumeRepair {
     }
 
     /// The volumes an older, longer set would leave past the repaired one, as
-    /// `leftoverVolumes` finds them.
+    /// `leftoverVolumes` finds them, and those it replaces under another case of
+    /// their names. `given` is what `identify` returns for the files added.
     pub fn leftovers(
         &self,
+        given: Vec<String>,
         files: Vec<String>,
         identify: js_sys::Function,
         read: js_sys::Function,
     ) -> Result<Vec<String>, JsValue> {
         let total = self.inner.volume_count().map_err(js_error)?;
         let name = |index| self.inner.volume_name(index).ok().map(Into::into);
-        JsFolder::new(files, identify, read).leftovers(name, total, None)
+        let given = given.into_iter().collect();
+        JsFolder::new(files, identify, read).leftovers(name, total, None, &given)
     }
 
     /// The recovery volumes too damaged to use, by their place among the files added.

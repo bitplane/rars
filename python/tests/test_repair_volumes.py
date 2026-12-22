@@ -103,6 +103,28 @@ def test_overwrite_removes_the_rest_of_a_longer_set(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("parts", ["PART1 PART3 PART4 PART5", "part1 PART3 part4 PART5"])
+def test_a_set_in_any_case_is_repaired_in_place(tmp_path, parts):
+    prefix, total, rev, _ = SETS["rar 5"]
+    given = [tmp_path / "SET.PART1.REV"]
+    given[0].write_bytes((FIXTURES / f"{prefix}.{rev}.rev").read_bytes())
+    for part in parts.split():
+        given.append(tmp_path / f"SET.{part}.rar")
+        given[-1].write_bytes((FIXTURES / f"{prefix}.{part.lower()}.rar").read_bytes())
+    rars.repair_volumes(given, output=tmp_path, overwrite=True)
+    given[0].unlink()
+    tag = parts[:4]
+    expected = [f"SET.{tag}{part}.rar" for part in range(1, total + 1)]
+    names = sorted(path.name for path in tmp_path.iterdir())
+    if (tmp_path / expected[0].lower()).exists():
+        # The file system ignores case, and may keep the old one.
+        assert [name.lower() for name in names] == [name.lower() for name in expected]
+    else:
+        assert names == expected
+    for part, name in enumerate(expected, 1):
+        assert (tmp_path / name).read_bytes() == (FIXTURES / f"{prefix}.part{part}.rar").read_bytes()
+
+
 @pytest.mark.parametrize("missing_part2", ["rar 5", "rar 4"], indirect=True)
 @pytest.mark.parametrize("damage", ["flipped", "wrecked"])
 def test_a_damaged_recovery_volume_is_left_out(tmp_path, missing_part2, damage):

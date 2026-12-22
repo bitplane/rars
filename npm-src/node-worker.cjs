@@ -58,21 +58,24 @@ function linkOrCopy(source, target) {
   return false;
 }
 
+// The same for every name of one file, or undefined when nothing has the name.
+function identify(file) {
+  const fsSync = require("node:fs");
+  const quiet = { bigint: true, throwIfNoEntry: false };
+  let found = fsSync.lstatSync(file, quiet);
+  if (found === undefined) return undefined;
+  // A link that leads nowhere is still there.
+  try { found = fsSync.statSync(file, quiet) ?? found; } catch {}
+  return `${found.dev}:${found.ino}`;
+}
+
 // What the core asks of the folder a volume set goes into, to find what an older, longer
 // set leaves past the new one: the names in it, which file a name is, and a file's bytes.
 async function setFolder(directory) {
   const fsSync = require("node:fs");
-  const quiet = { bigint: true, throwIfNoEntry: false };
   return [
     await fs.readdir(directory).catch(() => []),
-    (name) => {
-      const file = path.join(directory, name);
-      let found = fsSync.lstatSync(file, quiet);
-      if (found === undefined) return undefined;
-      // A link that leads nowhere is still there.
-      try { found = fsSync.statSync(file, quiet) ?? found; } catch {}
-      return `${found.dev}:${found.ino}`;
-    },
+    (name) => identify(path.join(directory, name)),
     (name) => new Uint8Array(fsSync.readFileSync(path.join(directory, name))),
   ];
 }
@@ -434,6 +437,7 @@ startWorker({
   writeAtomic,
   refuseExisting,
   extractor,
+  identify,
   setFolder,
   remove: (file) => fs.rm(file, { force: true }),
   nextVolume,

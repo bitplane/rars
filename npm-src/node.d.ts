@@ -179,7 +179,8 @@ export function repair(
  * With `output`, a directory made if need be, the volumes are written there under their
  * `name` and `data` is undefined; an existing file is refused, before anything is written,
  * unless `overwrite: true`, which also removes the volumes a longer set there had past them,
- * as `writeTo()` does.
+ * as `writeTo()` does, and those of `inputs` given as paths that the new ones replace under
+ * another case of their names.
  */
 export function repairVolumes(
   inputs: readonly NodeRarInput[],
