@@ -549,7 +549,11 @@ class RarBuilder:
         preserve: bool = True,
         staging_dir: _StrPath | None = None,
         max_staged_bytes: int | None = None,
-    ) -> RarBuilder: ...
+    ) -> RarBuilder:
+        """A builder holding `source`'s members, to edit and write again.
+
+        `password` reads the source; without one, a `RarFile` source's own is used. With
+        `preserve`, encrypted members are written under the same password."""
     def add(self, path: _StrPath, arcname: _NewName | None = None) -> None: ...
     def add_directory(
         self,
