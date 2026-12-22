@@ -297,11 +297,11 @@ pub fn read_volume_members_at(
 /// Missing members, directories and RAR 5 redirections without a data area
 /// return `None`. Members up to
 /// the last selected one are visited. Unselected ones are skipped, except in a
-/// solid set or when split across volumes, where they are decoded and
-/// verified, and discarded output counts against shared quotas. Each payload is
-/// decoded once. Copies returned for repeated indices do not consume
-/// additional logical output quota. No result buffers escape on failure, unless
-/// a handler carries on past it, as in [`Archive::read_members_at_with_options`].
+/// solid set, where they are decoded and verified, and discarded output counts
+/// against shared quotas. Each payload is decoded once. Copies returned for
+/// repeated indices do not consume additional logical output quota. No result
+/// buffers escape on failure, unless a handler carries on past it, as in
+/// [`Archive::read_members_at_with_options`].
 pub fn read_volume_members_at_with_options(
     archives: &[Archive],
     indices: &[usize],
@@ -328,8 +328,7 @@ pub fn read_volume_members_at_with_options(
                 return Ok(crate::ExtractionDecision::Extract(writer));
             }
         }
-        let carried = (solid || meta.is_split_after) && meta.has_payload();
-        Ok(if carried {
+        Ok(if solid && meta.has_payload() {
             crate::ExtractionDecision::Extract(Box::new(std::io::sink()))
         } else {
             crate::ExtractionDecision::Skip

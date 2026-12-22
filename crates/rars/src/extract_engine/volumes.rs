@@ -106,7 +106,7 @@ pub fn walk_volumes(
 }
 
 /// [`walk_volumes`] for the members in `selected`, as [`OpenMember`] counts them. The rest are
-/// skipped, or decoded into a sink where solid history or a split member needs them. The walk stops
+/// skipped, or decoded into a sink where solid history needs them. The walk stops
 /// once the last chosen member verifies, without asking `later` for volumes past it.
 pub fn walk_selected_volumes(
     set: VolumeSet<'_>,
@@ -150,9 +150,8 @@ fn walk_selected(
         let chosen = selected.contains(&index);
         emitting.set(chosen);
         if !chosen {
-            // Solid history and a split member's later volumes are read regardless.
-            let carried = (solid || meta.is_split_after) && !meta.is_directory;
-            return Ok(if carried && !meta.is_redirection {
+            // Solid history is read regardless.
+            return Ok(if solid && !meta.is_directory && !meta.is_redirection {
                 ExtractionDecision::Extract(Box::new(std::io::sink()))
             } else {
                 ExtractionDecision::Skip

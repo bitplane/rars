@@ -427,9 +427,10 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                 || F::member(file),
                 solid,
             )? {
-                // A split member's later volumes are walked whether or not it is wanted.
+                // The next member is in the volume this one ends in.
                 Some(ExtractionDecision::Skip) if F::is_split_after(file) => {
-                    Some(Box::new(std::io::sink()) as Box<dyn Write>)
+                    resume = Some(pass_split(feed)?);
+                    break;
                 }
                 Some(ExtractionDecision::Skip) => continue,
                 Some(ExtractionDecision::Stop) => return Ok(()),
@@ -539,6 +540,25 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
         }
     }
     options.check_cancelled()
+}
+
+/// The volume holding the end of a split member, whose data is left unread.
+fn pass_split<F: VolumeFamily>(feed: &mut VolumeFeed<'_, '_, F>) -> crate::Result<F> {
+    loop {
+        let missing = feed.missing_next();
+        let volume = feed.next_part()?.ok_or(missing)?;
+        let files = volume.files();
+        let Some(&file) = files.first() else {
+            continue;
+        };
+        let more = F::is_split_after(file);
+        if !F::split_before(file) || (more && files.len() != 1) {
+            return Err(crate::Error::InvalidHeader(F::INTERRUPTED));
+        }
+        if !more {
+            return Ok(volume);
+        }
+    }
 }
 
 /// Yields a split member's packed fragments, fetching later volumes on demand.
