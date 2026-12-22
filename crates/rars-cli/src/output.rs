@@ -1,3 +1,4 @@
+use crate::progress::ReadProgress;
 use rars::{Archive as DetectedArchive, ExtractedEntryMeta};
 use std::path::Path;
 
@@ -16,14 +17,19 @@ pub(crate) fn print_ok_name(name: &[u8], is_directory: bool) {
     );
 }
 
-pub(crate) fn print_engine_warnings(engine: &mut rars::extract_engine::ExtractEngine<'_>) {
-    engine.warn_to(Box::new(|warning| match warning {
-        rars::extract_engine::Warning::Unnamed => {
-            eprintln!("warning: skipping a member with no name");
-        }
-        rars::extract_engine::Warning::SkippedLink { name, target, .. } => {
-            eprintln!("{}", skipped_link_warning(name, target));
-        }
+pub(crate) fn print_engine_warnings<'a>(
+    engine: &mut rars::extract_engine::ExtractEngine<'a>,
+    progress: &'a ReadProgress,
+) {
+    engine.warn_to(Box::new(move |warning| {
+        progress.suspend(|| match warning {
+            rars::extract_engine::Warning::Unnamed => {
+                eprintln!("warning: skipping a member with no name");
+            }
+            rars::extract_engine::Warning::SkippedLink { name, target, .. } => {
+                eprintln!("{}", skipped_link_warning(name, target));
+            }
+        })
     }));
 }
 

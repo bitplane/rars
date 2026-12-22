@@ -1,7 +1,7 @@
 use crate::cli::ProgressMode;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use rars::{WriteOperation, WriteProgress, WriteProgressEvent};
-use std::io::IsTerminal;
+use rars::{Archive, WriteOperation, WriteProgress, WriteProgressEvent};
+use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -67,6 +67,17 @@ impl CliProgress {
         }
     }
 
+    /// For the commands that read archives: on stderr, `auto` leaves only
+    /// their warnings unless someone is watching.
+    pub(crate) fn for_reading(mode: ProgressMode) -> Self {
+        match mode {
+            ProgressMode::Auto if !std::io::stderr().is_terminal() => {
+                Self::new(ProgressMode::Never)
+            }
+            mode => Self::new(mode),
+        }
+    }
+
     pub(crate) fn spinner(&self, message: impl Into<String>) {
         let message = message.into();
         self.set_plain_state(true, &message);
@@ -128,15 +139,25 @@ impl CliProgress {
         self.set_plain_state(false, &message);
         self.determinate.store(false, Ordering::Relaxed);
         match self.mode {
-            RenderMode::Terminal => {
-                self.bar.disable_steady_tick();
-                self.bar.finish_and_clear();
-            }
+            RenderMode::Terminal => self.clear_bar(),
             RenderMode::Milestones | RenderMode::Periodic => {
                 eprintln!("progress: {message}");
             }
             RenderMode::Hidden => {}
         }
+    }
+
+    /// Takes the bar off the terminal, before a prompt or a line of output.
+    pub(crate) fn clear(&self) {
+        self.set_plain_state(false, "");
+        if self.mode == RenderMode::Terminal {
+            self.clear_bar();
+        }
+    }
+
+    fn clear_bar(&self) {
+        self.bar.disable_steady_tick();
+        self.bar.finish_and_clear();
     }
 
     fn set_plain_state(&self, active: bool, message: &str) {
@@ -174,6 +195,190 @@ impl CliProgress {
             state.last_percent = threshold;
             eprintln!("progress: {threshold}% {}", state.message);
         }
+    }
+}
+
+/// The progress of `x` and `test`, in unpacked bytes.
+pub(crate) struct ReadProgress {
+    cli: CliProgress,
+    state: Mutex<ReadState>,
+}
+
+#[derive(Default)]
+struct ReadState {
+    verb: &'static str,
+    completed: u64,
+    total: u64,
+    /// Each member and the bytes there are before it, in archive order.
+    members: Vec<(Vec<u8>, u64)>,
+    /// The first of `members` not reached yet.
+    next: usize,
+}
+
+impl ReadProgress {
+    pub(crate) fn new(mode: ProgressMode) -> Arc<Self> {
+        Arc::new(Self {
+            cli: CliProgress::for_reading(mode),
+            state: Mutex::default(),
+        })
+    }
+
+    fn hidden(&self) -> bool {
+        self.cli.mode == RenderMode::Hidden
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReadState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Starts on the members of `archives`, one archive or a set's volumes.
+    pub(crate) fn begin(&self, verb: &'static str, archives: &[Archive]) {
+        if self.hidden() {
+            return;
+        }
+        let mut members = Vec::new();
+        let mut total = 0u64;
+        for member in archives.iter().flat_map(Archive::members) {
+            // Only a split member's last part is sure to record its whole size.
+            if member.meta.is_split_after {
+                continue;
+            }
+            let size = if member.meta.has_payload() {
+                member.meta.unpacked_size
+            } else {
+                0
+            };
+            members.push((member.meta.name, total));
+            total = total.saturating_add(size);
+        }
+        *self.lock() = ReadState {
+            verb,
+            total,
+            members,
+            ..ReadState::default()
+        };
+        self.cli.spinner(format!("{verb} archive"));
+        if total > 0 {
+            self.cli.work_bar(format!("{verb} archive"), total);
+            if self.cli.mode == RenderMode::Terminal {
+                // The time still passes while one large member is read.
+                self.cli.bar.enable_steady_tick(Duration::from_millis(250));
+            }
+        }
+    }
+
+    /// `test` has come to `name`. It hands over no bytes to count, so it moves
+    /// a whole member at a time.
+    pub(crate) fn reached(&self, name: &[u8]) {
+        if self.hidden() {
+            return;
+        }
+        let mut state = self.lock();
+        let next = state.next;
+        let found = state.members[next..]
+            .iter()
+            .position(|(member, _)| member == name);
+        if let Some(found) = found {
+            state.completed = state.members[next + found].1;
+            state.next = next + found + 1;
+        }
+        self.started(&state, name);
+        self.show(&state);
+    }
+
+    /// Counts what is written to a member's output.
+    pub(crate) fn counted(
+        self: &Arc<Self>,
+        name: &[u8],
+        writer: Box<dyn Write + Send>,
+    ) -> Box<dyn Write + Send> {
+        if self.hidden() {
+            return writer;
+        }
+        self.started(&self.lock(), name);
+        Box::new(Counted {
+            writer,
+            progress: Arc::clone(self),
+            pending: 0,
+        })
+    }
+
+    fn started(&self, state: &ReadState, name: &[u8]) {
+        self.cli.set_message(format!(
+            "{}: {}",
+            state.verb,
+            crate::display_bytes_lossy(name)
+        ));
+    }
+
+    fn advance(&self, bytes: u64) {
+        let mut state = self.lock();
+        state.completed = state.completed.saturating_add(bytes).min(state.total);
+        self.show(&state);
+    }
+
+    fn show(&self, state: &ReadState) {
+        if self.cli.mode == RenderMode::Terminal {
+            self.cli.bar.set_position(state.completed);
+        } else {
+            self.cli.report_plain_percent(state.completed, state.total);
+        }
+    }
+
+    /// Runs `print` with the bar off the terminal, so its lines stay whole.
+    pub(crate) fn suspend<T>(&self, print: impl FnOnce() -> T) -> T {
+        if self.cli.mode == RenderMode::Terminal {
+            self.cli.bar.suspend(print)
+        } else {
+            print()
+        }
+    }
+
+    pub(crate) fn finish(&self) {
+        if self.hidden() {
+            return;
+        }
+        let verb = self.lock().verb;
+        self.cli.finish(format!("{verb} complete"));
+    }
+}
+
+/// Hands counts over a mebibyte at a time, so that a decoder's writes don't
+/// each take the lock.
+struct Counted {
+    writer: Box<dyn Write + Send>,
+    progress: Arc<ReadProgress>,
+    pending: u64,
+}
+
+impl Counted {
+    const BATCH: u64 = 1 << 20;
+
+    fn hand_over(&mut self) {
+        self.progress.advance(std::mem::take(&mut self.pending));
+    }
+}
+
+impl Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.writer.write(bytes)?;
+        self.pending += written as u64;
+        if self.pending >= Self::BATCH {
+            self.hand_over();
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.hand_over();
     }
 }
 
@@ -334,6 +539,59 @@ mod tests {
         assert_eq!(progress.plain.0.lock().unwrap().last_percent, 10);
         progress.report_plain_percent(u64::MAX, 1);
         assert_eq!(progress.plain.0.lock().unwrap().last_percent, 100);
+    }
+
+    fn read_progress(archive: &Archive) -> Arc<ReadProgress> {
+        let mut cli = CliProgress::new(ProgressMode::Never);
+        cli.mode = RenderMode::Terminal;
+        let progress = Arc::new(ReadProgress {
+            cli,
+            state: Mutex::default(),
+        });
+        progress.begin("Reading", std::slice::from_ref(archive));
+        progress
+    }
+
+    #[test]
+    fn reading_counts_unpacked_bytes_or_whole_members() {
+        let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar50);
+        builder.add_directory(b"dir".to_vec(), None, None).unwrap();
+        for (name, len) in [("a", 3 << 20), ("b", 0), ("a", 1 << 20)] {
+            builder = builder.allow_duplicate_names(true);
+            builder
+                .add_bytes(name.into(), vec![0; len], None, None)
+                .unwrap();
+        }
+        let archive = rars::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+
+        let progress = read_progress(&archive);
+        let bar = &progress.cli.bar;
+        assert_eq!(bar.length(), Some(4 << 20));
+        let mut output = progress.counted(b"a\x1b", Box::new(std::io::sink()));
+        assert_eq!(bar.message(), "Reading: a\\u{1b}");
+        output.write_all(&[0; 1000]).unwrap();
+        assert_eq!(bar.position(), 0);
+        output.write_all(&[0; 1 << 20]).unwrap();
+        assert_eq!(bar.position(), 1000 + (1 << 20));
+        output.write_all(&[0; 10]).unwrap();
+        drop(output);
+        assert_eq!(bar.position(), 1010 + (1 << 20));
+        progress.finish();
+        assert!(bar.is_finished());
+
+        let progress = read_progress(&archive);
+        let bar = &progress.cli.bar;
+        for (name, position) in [
+            ("dir", 0),
+            ("a", 0),
+            // Not one of the archive's, so nothing is known of its place.
+            ("other", 0),
+            ("b", 3 << 20),
+            ("a", 3 << 20),
+        ] {
+            progress.reached(name.as_bytes());
+            assert_eq!(bar.position(), position, "{name}");
+        }
     }
 
     #[test]

@@ -3354,6 +3354,67 @@ fn add_progress_modes_are_plain_when_stderr_is_captured() {
 }
 
 #[test]
+fn reading_commands_report_progress_only_when_asked_off_a_terminal() {
+    let dir = scratch("read-progress-modes");
+    let (first, second) = (dir.join("first.bin"), dir.join("second.bin"));
+    fs::write(&first, vec![b'x'; 3 << 20]).unwrap();
+    fs::write(&second, vec![b'y'; 1 << 20]).unwrap();
+    for (format, volumes) in [("rar29", false), ("rar50", false), ("rar50", true)] {
+        let root = dir.join(format!("{format}-{volumes}"));
+        fs::create_dir(&root).unwrap();
+        let mut add = rars();
+        add.args([
+            "a",
+            "--format",
+            format,
+            "--store",
+            "--recovery-percent",
+            "5",
+        ]);
+        let archive = if volumes {
+            add.args(["--volume-size", "1m"]);
+            root.join("set.part01.rar")
+        } else {
+            root.join("set.rar")
+        };
+        run(add.arg(root.join("set.rar")).args([&first, &second]));
+        for mode in ["auto", "never", "always"] {
+            let command = |name: &str| {
+                let mut command = rars();
+                command.args(["--progress", mode, name]).arg(&archive);
+                command
+            };
+            let test = run(&mut command("test"));
+            assert_eq!(stdout(&test), "OK first.bin\nOK second.bin\n");
+            let extract = run(command("x").arg(root.join(mode)));
+            assert_eq!(stdout(&extract), "x first.bin\nx second.bin\n");
+            let mut outputs = vec![("Testing", test), ("Extracting", extract)];
+            if !volumes {
+                let repaired = root.join(format!("{mode}.rar"));
+                outputs.push(("Repairing", run(command("repair").arg(repaired))));
+            }
+            for (verb, output) in outputs {
+                let text = stderr(&output);
+                if mode != "always" {
+                    assert!(!text.contains("progress:"), "{verb} {mode}: {text}");
+                    continue;
+                }
+                assert!(
+                    text.contains(&format!("progress: {verb} archive\n")),
+                    "{text}"
+                );
+                assert!(text.contains(" complete\n"), "{text}");
+                if verb != "Repairing" {
+                    // Three of the four mebibytes are the first member's.
+                    assert!(text.contains(&format!("progress: 70% {verb}: ")), "{text}");
+                }
+                assert!(!text.contains(['\x1b', '\r', '\x08']), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
 fn rar50_add_uses_rar5_host_os_values() {
     let dir = scratch("rar50-host-os");
     let source = dir.join("foo.txt");

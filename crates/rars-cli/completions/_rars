@@ -16,7 +16,9 @@ _rars() {
     local context curcontext="$curcontext" state line
     _arguments "${_arguments_options[@]}" : \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
@@ -48,12 +50,14 @@ _arguments "${_arguments_options[@]}" : \
 '--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \
 '-v[Show all raw block/header fields (the developer-style dump)]' \
 '--verbose[Show all raw block/header fields (the developer-style dump)]' \
-'-h[Print help]' \
-'--help[Print help]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
 '--version[Print version]' \
 '*::paths -- One or more archive paths:_files' \
@@ -77,10 +81,12 @@ _arguments "${_arguments_options[@]}" : \
 '--rar50-scratch-bytes=[Maximum temporary bytes for RAR5 scratch decoding]:SIZE:_default' \
 '--rar50-filter-memory-limit=[Maximum workspace per RAR5 scratch filter]:SIZE:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \
-'-h[Print help]' \
-'--help[Print help]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
 '--version[Print version]' \
 '*::paths -- Archive path (first volume of a multi-part set), optionally followed by sibling parts:_files' \
@@ -113,7 +119,9 @@ skip\:"None"))' \
 zone\:"The security zone alone, leaving out the download URLs"
 everything\:"The whole Zone.Identifier stream, download URLs included"))' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \
 '--in-place[Write each file at its destination instead of staging it; a failed or cut-off member'\''s file is removed]' \
 '--keep-broken[Keep a damaged member'\''s file with what could be read of it, like unrar -kb; implies --in-place]' \
@@ -153,7 +161,9 @@ skip\:"None"))' \
 zone\:"The security zone alone, leaving out the download URLs"
 everything\:"The whole Zone.Identifier stream, download URLs included"))' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \
 '--in-place[Write each file at its destination instead of staging it; a failed or cut-off member'\''s file is removed]' \
 '--keep-broken[Keep a damaged member'\''s file with what could be read of it, like unrar -kb; implies --in-place]' \
@@ -172,7 +182,9 @@ _arguments "${_arguments_options[@]}" : \
 '--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--overwrite[Replace the repaired archive or volumes if they exist, instead of refusing]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
@@ -207,7 +219,9 @@ _arguments "${_arguments_options[@]}" : \
 '--archive-prefix=[Store every input under this directory in the archive, like rar -ap]:DIR:_files' \
 '--legacy-name-encoding=[Code page of the existing archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--store[Store files without compression (equivalent to --level 0)]' \
 '--solid[Use solid compression (treats inputs as one continuous stream)]' \
 '--encrypt-headers[Encrypt archive headers (RAR 3.x/4.x and RAR 5+) (requires --password)]' \
@@ -255,7 +269,9 @@ _arguments "${_arguments_options[@]}" : \
 '--archive-prefix=[Store every input under this directory in the archive, like rar -ap]:DIR:_files' \
 '--legacy-name-encoding=[Code page of the existing archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--store[Store files without compression (equivalent to --level 0)]' \
 '--solid[Use solid compression (treats inputs as one continuous stream)]' \
 '--encrypt-headers[Encrypt archive headers (RAR 3.x/4.x and RAR 5+) (requires --password)]' \
@@ -287,7 +303,9 @@ _arguments "${_arguments_options[@]}" : \
 '--files-from=[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
 '--legacy-name-encoding=[Code page of the archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
@@ -306,7 +324,9 @@ _arguments "${_arguments_options[@]}" : \
 '--files-from=[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
 '--legacy-name-encoding=[Code page of the archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \

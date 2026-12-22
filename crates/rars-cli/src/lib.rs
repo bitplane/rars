@@ -33,7 +33,7 @@ use password::{
     for_each_archive_prompting, parse_archives_prompting, password_bytes,
     read_archive_path_prompting_with_options, refuse_wrong_password, resolve_password, Password,
 };
-use progress::CliProgress;
+use progress::{CliProgress, ReadProgress};
 use rars::extract_engine::ExtractEngine;
 use rars::filename::LegacyNameEncoding;
 use rars::output_links::Settled;
@@ -45,10 +45,10 @@ use rars::{
 };
 use repair::cmd_repair;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use time::format_filetime_utc;
 use volumes::{discover_sibling_volumes, refuse_existing_set, sort_volume_paths, split_at_gaps};
 
@@ -86,9 +86,9 @@ fn run() -> CliResult<()> {
     configure_threads(cli.threads)?;
     match cli.command {
         Command::Info(args) => cmd_info(args),
-        Command::Test(args) => cmd_test(args),
-        Command::Extract(args) => cmd_extract(args),
-        Command::Repair(args) => cmd_repair(args),
+        Command::Test(args) => cmd_test(args, &ReadProgress::new(cli.progress)),
+        Command::Extract(args) => cmd_extract(args, &ReadProgress::new(cli.progress)),
+        Command::Repair(args) => cmd_repair(args, CliProgress::for_reading(cli.progress)),
         Command::Add(args) => cmd_add(args, CliProgress::new(cli.progress)),
         Command::Delete(args) => delete::cmd_delete(args, CliProgress::new(cli.progress)),
     }
@@ -563,7 +563,7 @@ fn info_rar50_verbose(archive: &rars::rar50::Archive, comment: Option<&[u8]>) ->
     Ok(())
 }
 
-fn cmd_test(args: TestArgs) -> CliResult<()> {
+fn cmd_test(args: TestArgs, progress: &Arc<ReadProgress>) -> CliResult<()> {
     let scratch = args.read_options.scratch();
     let mut password = resolve_password_args(&args.password)?;
     let paths = volume_set_paths(args.paths);
@@ -591,6 +591,7 @@ fn cmd_test(args: TestArgs) -> CliResult<()> {
             &mut password,
             &args.read_options,
             scratch.as_ref(),
+            progress,
         )?;
     }
     passed_over.password_result(&paths)?;
@@ -673,6 +674,7 @@ impl PassedOver {
 /// with no error for it.
 struct DamagedMembers<'p> {
     path: &'p Path,
+    progress: &'p Arc<ReadProgress>,
     count: AtomicUsize,
     /// Members that need the password no one gave.
     locked: AtomicUsize,
@@ -689,10 +691,11 @@ struct DamagedMembers<'p> {
 }
 
 impl<'p> DamagedMembers<'p> {
-    fn new(path: &'p Path) -> Self {
+    fn new(path: &'p Path, progress: &'p Arc<ReadProgress>) -> Self {
         Self {
             keep_broken: None,
             path,
+            progress,
             count: AtomicUsize::new(0),
             locked: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
@@ -715,11 +718,13 @@ impl<'p> DamagedMembers<'p> {
         }
         if matches!(error.root_cause(), rars::Error::MemberEndedEarly { .. }) {
             // Only `test` asks for this: the member is whole, its size is wrong.
-            print_ok_name(&member.meta.name, false);
-            eprintln!(
-                "{}",
-                damaged_member_warning(self.path, &member.meta.name, error, "")
-            );
+            self.progress.suspend(|| {
+                print_ok_name(&member.meta.name, false);
+                eprintln!(
+                    "{}",
+                    damaged_member_warning(self.path, &member.meta.name, error, "")
+                );
+            });
             return Ok(rars::ExtractionErrorAction::Continue);
         }
         let password_class = error_is_password_class(error);
@@ -729,19 +734,15 @@ impl<'p> DamagedMembers<'p> {
                 .is_some_and(|kept| kept.keep(&member.meta.name))
         {
             // Its output stays, and is finished like a verified member's.
-            eprintln!(
-                "{}",
-                kept_broken_warning(self.path, &member.meta.name, error)
-            );
+            let warning = kept_broken_warning(self.path, &member.meta.name, error);
+            self.progress.suspend(|| eprintln!("{warning}"));
             self.count.fetch_add(1, Ordering::Relaxed);
             return Ok(rars::ExtractionErrorAction::Continue);
         }
         // A publish that failed after its member settled is told of at a later one.
         let name = failed_entry_name(error).unwrap_or(&member.meta.name);
-        eprintln!(
-            "{}",
-            damaged_member_warning(self.path, name, error, &retry_hint(error))
-        );
+        let warning = damaged_member_warning(self.path, name, error, &retry_hint(error));
+        self.progress.suspend(|| eprintln!("{warning}"));
         let count = match error.kind() {
             rars::ErrorKind::PasswordRequired => &self.locked,
             rars::ErrorKind::BadPassword => &self.refused,
@@ -755,8 +756,11 @@ impl<'p> DamagedMembers<'p> {
     /// still checked, but reported, since `x` has no name to write it under.
     fn testing(&self, meta: &rars::ExtractedEntryMeta) {
         self.settle(None);
+        self.progress.reached(&meta.name);
         if meta.name.is_empty() {
-            eprintln!("warning: {}: a member has no name", self.path.display());
+            self.progress.suspend(|| {
+                eprintln!("warning: {}: a member has no name", self.path.display());
+            });
             self.unnamed.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -767,7 +771,12 @@ impl<'p> DamagedMembers<'p> {
     fn settle(&self, failed: Option<&[u8]>) {
         if let Some(entry) = lock(&self.testing).take() {
             if failed != Some(entry.name.as_slice()) {
-                print_ok_entry(&entry);
+                // Redrawing the bar for each line would slow a redirected listing.
+                if std::io::stdout().is_terminal() {
+                    self.progress.suspend(|| print_ok_entry(&entry));
+                } else {
+                    print_ok_entry(&entry);
+                }
             }
         }
     }
@@ -873,8 +882,9 @@ fn test_volume_run(
     password: &mut Option<Password>,
     read_options: &cli::ReadOptionsArgs,
     scratch: Option<&rars::Rar50Scratch>,
+    progress: &Arc<ReadProgress>,
 ) -> CliResult<PassedOver> {
-    let damaged = DamagedMembers::new(&paths[0]);
+    let damaged = DamagedMembers::new(&paths[0], progress);
     let handler = |member: &rars::ArchiveMember, error: &rars::Error| damaged.handle(member, error);
     let tested = |meta: &rars::ExtractedEntryMeta| {
         damaged.testing(meta);
@@ -882,6 +892,7 @@ fn test_volume_run(
     };
     ensure_password_for_archives_extract(archives, password)?;
     refuse_wrong_password(paths, archives, password_bytes(password), read_options)?;
+    progress.begin("Testing", archives);
     if let [archive] = archives {
         let options = read_options
             .options(password_bytes(password), scratch)
@@ -914,6 +925,7 @@ fn test_volume_run(
         })?;
     }
     damaged.settle(None);
+    progress.finish();
     let mut passed_over = damaged.passed_over();
     passed_over += test_archive_comment(&paths[0], &archives[0], password, read_options, scratch)?;
     Ok(passed_over)
@@ -1024,7 +1036,7 @@ fn incomplete_set_result(gaps: usize, skipped: usize) -> CliResult<()> {
     )))
 }
 
-fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
+fn cmd_extract(mut args: ExtractArgs, progress: &Arc<ReadProgress>) -> CliResult<()> {
     // Kept files are written where they belong, with what was read of them.
     args.read_options.salvage = args.keep_broken;
     let in_place = args.in_place || args.keep_broken;
@@ -1062,7 +1074,7 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
         .map(DetectedArchive::family)
         .ok_or("no archive parts provided")?;
     let mut engine = ExtractEngine::new(&out_dir, overwrite, in_place, args.flatten, family);
-    output::print_engine_warnings(&mut engine);
+    output::print_engine_warnings(&mut engine, progress);
     if args.ignore_attributes {
         engine.ignore_modes();
     }
@@ -1083,9 +1095,10 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
         skipped += skip_incomplete_members(&paths[run.clone()], &mut archives[run.clone()]);
     }
     let mut passed_over = PassedOver::default();
+    progress.begin("Extracting", &archives);
     for run in runs {
         let (paths, archives) = (&paths[run.clone()], &archives[run]);
-        let mut damaged = DamagedMembers::new(&paths[0]);
+        let mut damaged = DamagedMembers::new(&paths[0], progress);
         damaged.keep_broken = args.keep_broken.then_some(&kept);
         let handler =
             |member: &rars::ArchiveMember, error: &rars::Error| damaged.handle(member, error);
@@ -1097,7 +1110,7 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
             .inspect_err(|_| {
                 // Keep verified predecessors; retain the extraction error if publication fails.
                 if let Err(failure) = engine.publish_verified_and_wait() {
-                    eprintln!("warning: {failure}");
+                    progress.suspend(|| eprintln!("warning: {failure}"));
                 }
             })
             .map_err(|err| {
@@ -1137,6 +1150,7 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
             out_dir.display()
         ))
     })?;
+    progress.finish();
     // Buffered, so the listing is a few writes rather than one per entry.
     let listed =
         |err: std::io::Error| CliError::general(format!("failed to list extracted entries: {err}"));
@@ -1188,7 +1202,9 @@ impl rars::extract_engine::Outputs for RunOutputs<'_, '_, '_> {
             Some(kept) => kept.open(self.engine, meta),
             None => self.engine.open_settled(meta),
         };
-        self.damaged.callback(opened)
+        let progress = self.damaged.progress;
+        let counted = opened.map(|writer| progress.counted(&meta.name, writer));
+        self.damaged.callback(counted)
     }
 
     fn settle(&mut self, outcome: Settled) -> rars::Result<()> {
@@ -1884,6 +1900,10 @@ pub(crate) fn resolve_password_args(args: &PasswordArgs) -> CliResult<Option<Pas
 
 #[cfg(test)]
 mod tests {
+    fn hidden_progress() -> std::sync::Arc<super::ReadProgress> {
+        super::ReadProgress::new(super::cli::ProgressMode::Never)
+    }
+
     #[test]
     fn single_thread_workers_run_on_the_caller_and_drain_panicking_jobs() {
         const CHILD: &str = "RARS_INLINE_POOL_TEST_CHILD";
@@ -1988,7 +2008,7 @@ mod tests {
             &[super::DetectedArchive::Rar50Plus(archive)],
             super::ArchiveReadOptions::new(),
             &mut engine,
-            &super::DamagedMembers::new(&root),
+            &super::DamagedMembers::new(&root, &hidden_progress()),
         )
         .unwrap();
         engine.publish().unwrap();
@@ -2020,7 +2040,7 @@ mod tests {
             &[super::DetectedArchive::Rar50Plus(archive)],
             super::ArchiveReadOptions::new(),
             &mut engine,
-            &super::DamagedMembers::new(&root),
+            &super::DamagedMembers::new(&root, &hidden_progress()),
         )
         .is_err());
         assert_eq!(
@@ -2047,7 +2067,7 @@ mod tests {
             &[super::DetectedArchive::Rar15To40(archive)],
             options,
             &mut engine,
-            &super::DamagedMembers::new(&root),
+            &super::DamagedMembers::new(&root, &hidden_progress()),
         )
         .unwrap();
         engine.publish().unwrap();

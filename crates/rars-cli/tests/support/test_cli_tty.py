@@ -14,7 +14,8 @@ import termios
 def run_terminal(binary, arguments, password=None):
     pid, master = pty.fork()
     if pid == 0:
-        os.execv(binary, [binary, *arguments])
+        # CI has no TERM, and a terminal without one gets no progress bar.
+        os.execve(binary, [binary, *arguments], {**os.environ, "TERM": "xterm"})
     output = bytearray()
     sent = False
     status = None
@@ -101,6 +102,14 @@ def progress_suite(binary, directory):
         assert archive.is_file()
         result = subprocess.run([binary, "--threads", "1", "test", str(archive)], capture_output=True, timeout=15)
         assert result.returncode == 0, result.stderr
+        # Bar and output share the terminal, and must not share lines.
+        for arguments, expected in [(["test"], b"OK input"), (["x", str(directory / f"{version}-out")], b"x input")]:
+            command, *rest = arguments
+            code, output, _ = run_terminal(binary, ["--threads", "1", command, str(archive), *rest])
+            assert code == 0, (code, output)
+            assert b"\x1b[" in output, output
+            lines = [line.rpartition(b"\x1b[2K")[2].rpartition(b"\r")[2] for line in output.split(b"\r\n")]
+            assert expected in lines, output
     print("terminal progress creation and verification passed")
 
 

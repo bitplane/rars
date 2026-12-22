@@ -1,5 +1,6 @@
 use crate::cli::RepairArgs;
 use crate::password::{classify_rars_error, with_password_prompt};
+use crate::progress::CliProgress;
 use crate::volumes::{
     infer_part_index, parse_rar3_rev_volume, path_has_extension, refuse_existing,
     refuse_existing_set,
@@ -12,26 +13,32 @@ use rars::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn cmd_repair(args: RepairArgs) -> CliResult<()> {
+pub(crate) fn cmd_repair(args: RepairArgs, progress: CliProgress) -> CliResult<()> {
     let mut password = resolve_password_args(&args.password)?;
     let paths = args.paths;
     if paths.len() > 2 {
         if password.is_some() {
             return Err("REV repair does not use archive passwords".into());
         }
-        return cmd_repair_volumes(&paths, args.overwrite);
+        progress.spinner("Repairing volumes");
+        cmd_repair_volumes(&paths, args.overwrite, &progress)?;
+        progress.finish("Repair complete");
+        return Ok(());
     }
     if !args.overwrite {
         refuse_existing(&paths[1])?;
     }
     let report = with_password_prompt(&mut password, |password| {
+        progress.spinner("Repairing archive");
         rars::ArchiveReader::repair_path_to_path_with_options(
             &paths[0],
             &paths[1],
             rars::ArchiveReadOptions::with_optional_password(password),
         )
+        .inspect_err(|_| progress.clear())
     })?
     .map_err(|error| repair_error(&paths[0], error))?;
+    progress.finish("Repair complete");
     print_repair_report(&paths[1], report);
     Ok(())
 }
@@ -68,17 +75,17 @@ fn print_repair_report(path: &Path, report: rars::RecoveryRepairReport) {
     }
 }
 
-fn cmd_repair_volumes(paths: &[PathBuf], overwrite: bool) -> CliResult<()> {
+fn cmd_repair_volumes(paths: &[PathBuf], overwrite: bool, progress: &CliProgress) -> CliResult<()> {
     let input_paths = &paths[..paths.len() - 1];
     for path in input_paths {
         if path_has_extension(path, "rev") {
             let bytes = fs::read(path)?;
             if rars::rar50::Rev5Volume::parse(&bytes).is_ok() {
-                return cmd_repair_rev5(paths, overwrite);
+                return cmd_repair_rev5(paths, overwrite, progress);
             }
         }
     }
-    cmd_repair_rev3(paths, overwrite)
+    cmd_repair_rev3(paths, overwrite, progress)
 }
 
 /// Checks the names a repair of `total` volumes writes, before it writes any.
@@ -113,7 +120,7 @@ fn remove_leftovers(leftovers: &[PathBuf]) -> CliResult<()> {
     Ok(())
 }
 
-fn cmd_repair_rev5(paths: &[PathBuf], overwrite: bool) -> CliResult<()> {
+fn cmd_repair_rev5(paths: &[PathBuf], overwrite: bool, progress: &CliProgress) -> CliResult<()> {
     // Invariant: cmd_repair dispatches here only after checking at least two paths.
     let out_dir = PathBuf::from(paths.last().expect("outdir"));
     fs::create_dir_all(&out_dir)?;
@@ -158,6 +165,7 @@ fn cmd_repair_rev5(paths: &[PathBuf], overwrite: bool) -> CliResult<()> {
         overwrite,
     )?;
     rars::rar50::repair_rev5_volumes_to(&slots, &recovery, |index, bytes| {
+        progress.clear();
         let path =
             repaired_volume_path(&out_dir, &data_inputs, index, usize::from(first.data_count));
         rars::publish::write_file(&path, bytes)?;
@@ -173,7 +181,7 @@ fn cmd_repair_rev5(paths: &[PathBuf], overwrite: bool) -> CliResult<()> {
     remove_leftovers(&leftovers)
 }
 
-fn cmd_repair_rev3(paths: &[PathBuf], overwrite: bool) -> CliResult<()> {
+fn cmd_repair_rev3(paths: &[PathBuf], overwrite: bool, progress: &CliProgress) -> CliResult<()> {
     // Invariant: cmd_repair dispatches here only after checking at least two paths.
     let out_dir = PathBuf::from(paths.last().expect("outdir"));
     fs::create_dir_all(&out_dir)?;
@@ -226,6 +234,7 @@ fn cmd_repair_rev3(paths: &[PathBuf], overwrite: bool) -> CliResult<()> {
         recovery_count,
         &recovery,
         |index, state, bytes| {
+            progress.clear();
             let path = repaired_volume_path(&out_dir, &data_inputs, index, data_count);
             rars::publish::write_file(&path, bytes)?;
             let path = path.display();
@@ -284,6 +293,10 @@ fn repaired_volume_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cmd_repair(args: RepairArgs) -> CliResult<()> {
+        super::cmd_repair(args, CliProgress::new(crate::cli::ProgressMode::Never))
+    }
 
     const RAR50_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 

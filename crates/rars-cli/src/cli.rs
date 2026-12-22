@@ -19,7 +19,7 @@ pub(crate) struct Cli {
     /// Worker threads for parallel compression and extraction (default: all available cores)
     #[arg(long, value_name = "N", global = true, value_parser = crate::parse_thread_count)]
     pub threads: Option<usize>,
-    /// Progress reporting mode for long-running operations
+    /// When to report progress on stderr; info has none to report
     #[arg(long, value_enum, default_value_t = ProgressMode::Auto, global = true)]
     pub progress: ProgressMode,
     #[command(subcommand)]
@@ -28,8 +28,11 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum ProgressMode {
+    /// On a terminal; add and delete also report milestones elsewhere
     Auto,
+    /// On a terminal or not
     Always,
+    /// Not at all
     Never,
 }
 
