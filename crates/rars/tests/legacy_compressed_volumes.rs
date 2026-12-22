@@ -2,6 +2,8 @@
 
 #[cfg(feature = "encryption")]
 use crate::data;
+#[cfg(feature = "encryption")]
+use crate::golden;
 use crate::sinks;
 #[cfg(feature = "encryption")]
 use rars::rar15_40::write_compressed_volumes;
@@ -51,15 +53,10 @@ fn features(solid: bool, header_encryption: bool) -> FeatureSet {
     features
 }
 
-/// Lengths and CRCs of what the writer produced while it collected every
-/// volume, one line per case, in `tests/fixtures/golden`.
-///
-/// Every set carries a producer record naming the library version, so a version
-/// bump changes these. The release hook regenerates them with the RAR 5
-/// fixtures: `RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_compressed_volumes::`.
+/// Lengths and CRCs of each set, one line per case.
 #[test]
 #[cfg(feature = "encryption")]
-fn compressed_volumes_match_the_collecting_writer_byte_for_byte() {
+fn compressed_volumes_match_the_golden_fingerprints() {
     let data = data();
     let noise = noise();
     let plain = FeatureSet::store_only();
@@ -97,27 +94,11 @@ fn compressed_volumes_match_the_collecting_writer_byte_for_byte() {
         ));
     }
 
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/golden/legacy_compressed_volumes.txt");
-    if std::env::var_os("RARS_BLESS_GOLDEN").is_some() {
-        std::fs::write(&path, &produced).expect("write golden fixture");
-        return;
-    }
-    let expected = std::fs::read_to_string(&path).unwrap_or_else(|error| {
-        panic!(
-            "missing golden fixture {}: {error}\n\
-             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_compressed_volumes::",
-            path.display()
-        )
-    });
-    for (expected, produced) in expected.lines().zip(produced.lines()) {
-        assert_eq!(
-            produced, expected,
-            "if this change is intentional, regenerate with \
-             RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_compressed_volumes::"
-        );
-    }
-    assert_eq!(expected.lines().count(), produced.lines().count());
+    golden::assert_lines(
+        "legacy_compressed_volumes.txt",
+        "legacy_compressed_volumes",
+        &produced,
+    );
 }
 
 #[derive(Default)]

@@ -8,6 +8,9 @@
 mod data;
 #[path = "support/fixtures.rs"]
 mod fixtures;
+#[cfg(feature = "write")]
+#[path = "support/golden.rs"]
+mod golden;
 #[path = "support/scratch.rs"]
 mod scratch;
 #[path = "support/sinks.rs"]
@@ -142,4 +145,51 @@ fn every_test_file_is_built() {
         unbuilt.is_empty(),
         "add these to tests/integration.rs as modules, or as [[test]] targets in Cargo.toml: {unbuilt:?}"
     );
+}
+
+// A name that no longer matches is silent: a renamed slow test goes back into
+// every pull request, and a removed one stays on the list.
+#[test]
+fn every_test_kept_out_of_pull_requests_exists() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The published crate carries this test but not the workspace around it.
+    let Ok(config) = std::fs::read_to_string(repo.join(".config/nextest.toml")) else {
+        return;
+    };
+    let mut listed = 0;
+    let mut missing = Vec::new();
+    for entry in config.split("(binary_id(").skip(1) {
+        let (binary, rest) = entry.split_once(") & test(=").expect("one test per entry");
+        let test = rest.split_once(')').expect("a closed test name").0;
+        listed += 1;
+        let mut path: Vec<_> = test.split("::").collect();
+        let name = path.pop().unwrap();
+        let (package, target) = binary.split_once("::").unwrap_or((binary, ""));
+        let package = repo.join("crates").join(package);
+        // A library module's file can be named by a `#[path]`, so any will do.
+        let source = match target {
+            "" => package.join("src"),
+            "integration" => package.join(format!("tests/{}.rs", path.join("/"))),
+            _ => package.join(format!("tests/{target}.rs")),
+        };
+        if !defines_test(&source, name) {
+            missing.push(format!("{binary} {test}"));
+        }
+    }
+    assert!(listed > 0, "found no tests in .config/nextest.toml");
+    assert!(
+        missing.is_empty(),
+        "remove or rename these in .config/nextest.toml: {missing:#?}"
+    );
+}
+
+/// Whether the source file at `path`, or one below it, has a function `name`.
+fn defines_test(path: &std::path::Path, name: &str) -> bool {
+    if path.is_dir() {
+        return std::fs::read_dir(path)
+            .unwrap()
+            .any(|entry| defines_test(&entry.unwrap().path(), name));
+    }
+    path.extension().is_some_and(|ext| ext == "rs")
+        && std::fs::read_to_string(path).is_ok_and(|source| source.contains(&format!("fn {name}(")))
 }

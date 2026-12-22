@@ -12,11 +12,9 @@
 [profile.pr]
 default-filter = """
 not (
-    (binary_id(rars) & test(=codec::match_finder::tests::a_seed_tree_hands_each_run_the_tree_it_would_have_seeded)) |
     (binary_id(rars) & test(=codec::ppmd::tests::decodes_what_the_writer_encodes_through_restarts_and_glue)) |
     (binary_id(rars) & test(=codec::ppmd::tests::the_writer_codes_exactly_what_the_previous_model_did)) |
     (binary_id(rars) & test(=codec::rar29::encoder::tests::ppmd_members_code_to_the_bytes_before_the_search_ran_ahead)) |
-    (binary_id(rars) & test(=codec::rar50::encoder::runs_seeded_together_code_as_runs_seeded_alone)) |
     (binary_id(rars) & test(=codec::rar50::encoder::tests::no_member_packs_past_the_most_its_size_allows)) |
     (binary_id(rars) & test(=legacy_write::tests::every_legacy_writer_reports_each_member_in_order)) |
     (binary_id(rars) & test(=rar13::write::tests::independent_members_code_alike_on_any_thread_count)) |
@@ -41,8 +39,6 @@ not (
     (binary_id(rars) & test(=rar15_40::write::tests::piece_searches_side_by_side_stream_the_archive_one_thread_writes)) |
     (binary_id(rars) & test(=rar15_40::write::tests::rar29_charges_ppmd_models_only_to_members_that_build_one)) |
     (binary_id(rars) & test(=rar15_40::write::tests::rar29_text_packs_no_larger_a_level_up_in_chains_forced_and_streamed)) |
-    (binary_id(rars) & test(=rar50::write::compress::tests::a_tail_cut_from_its_run_codes_what_the_run_coded_it_as)) |
-    (binary_id(rars) & test(=rar50::write::compress::tests::joined_runs_code_the_bytes_their_runs_code_alone)) |
     (binary_id(rars) & test(=rar50::write::compress::tests::noise_in_runs_codes_alike_on_any_thread_count)) |
     (binary_id(rars) & test(=rar50::write::compress::tests::runs_shorter_than_the_dictionary_code_alike_on_any_thread_count)) |
     (binary_id(rars) & test(=rar50::write::compress::tests::solid_runs_code_alike_on_any_thread_count)) |

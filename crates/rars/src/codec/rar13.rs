@@ -164,40 +164,13 @@ pub(crate) struct Reader15State {
     tail: Option<Boxed<Reader15State>>,
     #[cfg(all(test, feature = "write"))]
     token_stats: DecodeTokenStats,
-    #[cfg(all(test, feature = "write"))]
-    old_distance_events: Vec<OldDistanceEvent>,
 }
 
 #[cfg(all(test, feature = "write"))]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 struct DecodeTokenStats {
-    literals: u64,
-    st_literals: u64,
     st_matches: u64,
-    st_match_bytes: u64,
     short_matches: u64,
-    short_match_bytes: u64,
-    repeat_matches: u64,
-    repeat_match_bytes: u64,
-    old_distance_matches: u64,
-    old_distance_match_bytes: u64,
-    old_distance_codes: [u64; 4],
-    old_distance_near: u64,
-    old_distance_far: u64,
-    long_near_matches: u64,
-    long_near_match_bytes: u64,
-    long_far_matches: u64,
-    long_far_match_bytes: u64,
-}
-
-#[cfg(all(test, feature = "write"))]
-#[derive(Clone, Copy, Debug)]
-struct OldDistanceEvent {
-    output_position: usize,
-    short_code: u32,
-    distance: u32,
-    length: u32,
-    max_dist3: u32,
 }
 
 impl Reader15State {
@@ -251,8 +224,6 @@ impl Reader15State {
             tail: None,
             #[cfg(all(test, feature = "write"))]
             token_stats: DecodeTokenStats::default(),
-            #[cfg(all(test, feature = "write"))]
-            old_distance_events: Vec::new(),
         };
         decoder.reset_non_solid();
         Ok(decoder)
@@ -302,8 +273,6 @@ impl Reader15State {
             tail: None,
             #[cfg(all(test, feature = "write"))]
             token_stats: self.token_stats,
-            #[cfg(all(test, feature = "write"))]
-            old_distance_events: self.old_distance_events.clone(),
         })
     }
     pub fn decode_member(
@@ -598,11 +567,6 @@ impl Reader15State {
         if self.l_count == 2 {
             self.bits.add_bits(1);
             if bit_field >= 0x8000 {
-                #[cfg(all(test, feature = "write"))]
-                {
-                    self.token_stats.repeat_matches += 1;
-                    self.token_stats.repeat_match_bytes += u64::from(self.last_length);
-                }
                 self.copy_string(self.last_dist, self.last_length)?;
                 return Ok(());
             }
@@ -640,11 +604,6 @@ impl Reader15State {
         if length >= 9 {
             if length == 9 {
                 self.l_count += 1;
-                #[cfg(all(test, feature = "write"))]
-                {
-                    self.token_stats.repeat_matches += 1;
-                    self.token_stats.repeat_match_bytes += u64::from(self.last_length);
-                }
                 self.copy_string(self.last_dist, self.last_length)?;
                 return Ok(());
             }
@@ -658,7 +617,6 @@ impl Reader15State {
                 #[cfg(all(test, feature = "write"))]
                 {
                     self.token_stats.short_matches += 1;
-                    self.token_stats.short_match_bytes += u64::from(length);
                 }
                 self.copy_string(distance, length)?;
                 return Ok(());
@@ -681,24 +639,6 @@ impl Reader15State {
             }
 
             self.remember_match(distance, length);
-            #[cfg(all(test, feature = "write"))]
-            {
-                self.old_distance_events.push(OldDistanceEvent {
-                    output_position: self.output_written,
-                    short_code: save_length,
-                    distance,
-                    length,
-                    max_dist3: self.max_dist3,
-                });
-                self.token_stats.old_distance_matches += 1;
-                self.token_stats.old_distance_match_bytes += u64::from(length);
-                self.token_stats.old_distance_codes[(save_length - 10) as usize] += 1;
-                if distance <= 256 {
-                    self.token_stats.old_distance_near += 1;
-                } else {
-                    self.token_stats.old_distance_far += 1;
-                }
-            }
             self.copy_string(distance, length)?;
             return Ok(());
         }
@@ -721,7 +661,6 @@ impl Reader15State {
         #[cfg(all(test, feature = "write"))]
         {
             self.token_stats.short_matches += 1;
-            self.token_stats.short_match_bytes += u64::from(length);
         }
         self.copy_string(distance, length)
     }
@@ -812,14 +751,6 @@ impl Reader15State {
         }
 
         self.remember_match(distance, length);
-        #[cfg(all(test, feature = "write"))]
-        if distance <= 256 {
-            self.token_stats.long_near_matches += 1;
-            self.token_stats.long_near_match_bytes += u64::from(length);
-        } else {
-            self.token_stats.long_far_matches += 1;
-            self.token_stats.long_far_match_bytes += u64::from(length);
-        }
         self.copy_string(distance, length)
     }
 
@@ -859,7 +790,6 @@ impl Reader15State {
                 #[cfg(all(test, feature = "write"))]
                 {
                     self.token_stats.st_matches += 1;
-                    self.token_stats.st_match_bytes += u64::from(length);
                 }
                 self.copy_string(distance, length)?;
                 return Ok(());
@@ -881,12 +811,6 @@ impl Reader15State {
         }
 
         let byte = (self.ch_set[byte_place as usize] >> 8) as u8;
-        #[cfg(all(test, feature = "write"))]
-        if self.st_mode {
-            self.token_stats.st_literals += 1;
-        } else {
-            self.token_stats.literals += 1;
-        }
         if self.output_written < self.target {
             self.put_byte(byte)?;
         } else {

@@ -720,34 +720,6 @@ fn simulate_decode_num(
     )
 }
 
-#[test]
-fn probe_rar15_solid() {
-    let Ok(dir) = std::env::var("RARS_PROBE_DIR") else {
-        return;
-    };
-    let options = EncodeOptions::new().with_lazy_matching(false);
-    let mut names: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    names.sort();
-    let mut enc = Unpack15Encoder::with_options(options);
-    let mut dec = Unpack15::new();
-    for path in &names {
-        let data = std::fs::read(path).unwrap();
-        let packed = enc.encode_member(&data).unwrap();
-        match dec.decode_member(&packed, data.len(), true) {
-            Ok(out) if out == data => println!("{:?} solid OK", path.file_name().unwrap()),
-            Ok(out) => println!(
-                "{:?} solid WRONG at {:?}",
-                path.file_name().unwrap(),
-                out.iter().zip(data.iter()).position(|(a, b)| a != b)
-            ),
-            Err(e) => println!("{:?} solid ERROR {e:?}", path.file_name().unwrap()),
-        }
-    }
-}
-
 fn brute_decode_num_bit_cost(
     target: u32,
     start_pos: u32,
@@ -1092,60 +1064,6 @@ fn encoder_selects_and_round_trips_a_near_long_lz_match() {
 
     let packed = unpack15_encode(&input).unwrap();
     assert_eq!(unpack15_decode(&packed, input.len()).unwrap(), input);
-}
-
-/// Ad-hoc token census for comparing equivalent RAR 1.4 archives.
-///
-/// Run with a platform-path-separated list of archive paths in
-/// `RARS_RAR14_TOKEN_ARCHIVES` and `--ignored --nocapture`.
-#[test]
-#[ignore = "requires RARS_RAR14_TOKEN_ARCHIVES"]
-fn report_rar14_token_census() {
-    let paths =
-        std::env::var_os("RARS_RAR14_TOKEN_ARCHIVES").expect("set RARS_RAR14_TOKEN_ARCHIVES");
-    for path in std::env::split_paths(&paths) {
-        let bytes = std::fs::read(&path).unwrap();
-        let archive = crate::rar13::Archive::parse(&bytes).unwrap();
-        let mut decoder = Unpack15::new();
-        println!("{}", path.display());
-        for entry in &archive.entries {
-            if entry.is_stored() || entry.is_directory() {
-                continue;
-            }
-            decoder.state.token_stats = super::DecodeTokenStats::default();
-            decoder.state.old_distance_events.clear();
-            decoder
-                .decode_member(
-                    entry.packed_data(&archive).unwrap(),
-                    entry.header.unp_size as usize,
-                    entry.header.flags & 0x10 != 0,
-                )
-                .unwrap();
-            if decoder.state.token_stats.old_distance_matches != 0 {
-                println!(
-                    "  {}: {:?}",
-                    String::from_utf8_lossy(&entry.name),
-                    decoder.state.token_stats
-                );
-                if let Ok(from) = std::env::var("RARS_RAR14_EVENT_FROM") {
-                    let from: usize = from.parse().unwrap();
-                    for event in decoder.state.old_distance_events.iter().filter(|event| {
-                        event.output_position >= from
-                            && event.output_position < from.saturating_add(500)
-                    }) {
-                        println!(
-                            "    pos={} code={} distance={} length={} max_dist3={}",
-                            event.output_position,
-                            event.short_code,
-                            event.distance,
-                            event.length,
-                            event.max_dist3
-                        );
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[test]
