@@ -13,6 +13,7 @@ use crate::key_cache::KeyCache;
 use crate::password_check::PasswordVerdict;
 use crate::resync::{salvage_skips, salvage_stops, Resync, SIZES_PAST_END};
 pub(crate) use crate::source::ArchiveSource;
+use crate::timestamp::{FILETIME_TICKS_PER_SECOND, FILETIME_UNIX_EPOCH_SECONDS};
 use crate::truncation::{TruncatedBlock, Truncation};
 use crate::version::ArchiveFamily;
 use std::fs::File;
@@ -2340,8 +2341,10 @@ fn parse_htime_mtime(
         (seconds, nanos)
     } else {
         let ticks = u64::from_le_bytes(data.get(at..at + 8)?.try_into().expect("eight-byte slice"));
-        let seconds = u32::try_from((ticks / 10_000_000).checked_sub(11_644_473_600)?).ok()?;
-        (seconds, Some(((ticks % 10_000_000) * 100) as u32))
+        let seconds =
+            (ticks / FILETIME_TICKS_PER_SECOND).checked_sub(FILETIME_UNIX_EPOCH_SECONDS)?;
+        let nanos = ((ticks % FILETIME_TICKS_PER_SECOND) * 100) as u32;
+        (u32::try_from(seconds).ok()?, Some(nanos))
     };
     Some((
         seconds,

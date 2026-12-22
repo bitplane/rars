@@ -1,6 +1,4 @@
-use super::volumes::{
-    walk_selected_volumes, walk_volumes, Segment, VolumeSelection, VolumeSet, Volumes,
-};
+use super::volumes::{walk_selected_volumes, walk_volumes, Segment, VolumeSet, Volumes};
 use super::{restore_output_metadata, ExtractEngine, Warning};
 use crate::extract_dir::{ExtractedDir, SkippedLink};
 use crate::member_batches::Settles;
@@ -246,15 +244,15 @@ pub fn extract_volumes(
     })
 }
 
-/// [`extract_volumes`] for the members `select` chooses.
+/// [`extract_volumes`] for the members in `selected`.
 pub fn extract_selected_volumes(
     set: VolumeSet<'_>,
     read: crate::ArchiveReadOptions<'_>,
-    select: &VolumeSelection<'_>,
+    selected: &HashSet<usize>,
     outputs: &Mutex<impl Outputs + Send>,
 ) -> crate::Result<()> {
     settle_volumes(read, outputs, |read, open, link| {
-        walk_selected_volumes(set, read, select, &mut |_, meta| open(meta), link)
+        walk_selected_volumes(set, read, selected, &mut |_, meta| open(meta), link)
     })
 }
 

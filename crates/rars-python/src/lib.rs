@@ -3,7 +3,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyByteArray, PyBytes, PyList, PyModule, PyString, PyTuple, PyType};
 use pyo3::{create_exception, PyErr};
-use rars_rs::extract_engine::{Arriving, VolumeSelection, VolumeSet};
+use rars_rs::extract_engine::{Arriving, VolumeSet};
 use rars_rs::extract_engine::{DirExtraction, DirMode, Outputs, Stopped};
 use rars_rs::filename::LegacyNameEncoding;
 use rars_rs::output_links::Settled;
@@ -1310,31 +1310,16 @@ struct RarFile {
 
 struct SetListing {
     infos: Vec<RarInfo>,
-    places: Vec<Place>,
-    names: OnceLock<MemberNames>,
-}
-
-#[derive(Clone, Copy)]
-struct Place {
     /// Metadata calls reopen the member's own volume, which numbers its members from 0.
-    index_in_volume: usize,
-    /// Reads of the member stop pulling volumes here; None until its last part is listed.
-    last_volume: Option<usize>,
+    indices_in_volume: Vec<usize>,
+    names: OnceLock<MemberNames>,
 }
 
 impl SetListing {
     fn new(infos: Vec<RarInfo>) -> Self {
-        let places = infos
-            .iter()
-            .enumerate()
-            .map(|(index_in_volume, info)| Place {
-                index_in_volume,
-                last_volume: (!info.is_split_after).then_some(0),
-            })
-            .collect();
         Self {
+            indices_in_volume: (0..infos.len()).collect(),
             infos,
-            places,
             names: OnceLock::new(),
         }
     }
@@ -2549,29 +2534,7 @@ impl RarFile {
                 })
             })
         })?;
-        Ok((Cow::Owned(archive), listing.places[index].index_in_volume))
-    }
-
-    /// A later member's end comes from the listing; a first-volume member's is found while reading.
-    fn selection<'s>(&self, selected: &'s HashSet<usize>) -> VolumeSelection<'s> {
-        let mut selection = VolumeSelection {
-            members: selected,
-            last_volume: None,
-        };
-        let Some(&last) = selected.iter().max() else {
-            return selection;
-        };
-        let listing = match self.first.infos.get(last) {
-            Some(_) => &self.first,
-            None => match self.whole.get() {
-                Some(whole) => whole,
-                None => return selection,
-            },
-        };
-        selection.last_volume = listing.places[last]
-            .last_volume
-            .filter(|&volume| volume > 0);
-        selection
+        Ok((Cow::Owned(archive), listing.indices_in_volume[index]))
     }
 
     /// One pass over the set, so solid history and split members decode once.
@@ -2621,10 +2584,7 @@ impl RarFile {
             };
             let result = match selected {
                 Some(selected) => rars_rs::extract_engine::extract_selected_volumes(
-                    set,
-                    options,
-                    &self.selection(selected),
-                    &outputs,
+                    set, options, selected, &outputs,
                 ),
                 None => rars_rs::extract_engine::extract_volumes(set, options, &outputs),
             };
@@ -2676,7 +2636,7 @@ impl RarFile {
                     later: &mut *volumes,
                 }),
                 options,
-                &self.selection(&selected),
+                &selected,
                 &mut |index, meta| {
                     if meta.is_directory {
                         return Ok(Box::new(io::sink()));
@@ -4887,7 +4847,7 @@ fn list_later_volumes(
         return Err(in_volume(fold.volumes(), rars_rs::Error::MissingVolume));
     }
     let mut infos = Vec::with_capacity(fold.members().len());
-    let mut places = Vec::with_capacity(fold.members().len());
+    let mut indices_in_volume = Vec::with_capacity(fold.members().len());
     for (member_index, (member, place)) in fold.members().iter().zip(fold.places()).enumerate() {
         let split = place.last_volume != Some(place.first_volume);
         let info = match listing.infos.get(member_index) {
@@ -4912,14 +4872,11 @@ fn list_later_volumes(
             }
         };
         infos.push(info);
-        places.push(Place {
-            index_in_volume: place.index_in_volume,
-            last_volume: place.last_volume,
-        });
+        indices_in_volume.push(place.index_in_volume);
     }
     Ok(SetListing {
         infos,
-        places,
+        indices_in_volume,
         names: OnceLock::new(),
     })
 }

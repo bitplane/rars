@@ -1,5 +1,6 @@
 //! Format-neutral times, RAR5's own time record, and legacy extended times.
 
+use crate::timestamp::{FILETIME_TICKS_PER_SECOND, FILETIME_UNIX_EPOCH_SECONDS};
 use crate::{Error, Result};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -137,6 +138,9 @@ pub enum RecordTime {
     WindowsFiletime(u64),
 }
 
+const FILETIME_UNIX_EPOCH: i128 =
+    FILETIME_UNIX_EPOCH_SECONDS as i128 * FILETIME_TICKS_PER_SECOND as i128;
+
 impl RecordTime {
     pub fn unix_nanoseconds(self) -> i128 {
         match self {
@@ -144,7 +148,7 @@ impl RecordTime {
                 seconds,
                 nanoseconds,
             } => i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds),
-            Self::WindowsFiletime(ticks) => (i128::from(ticks) - 116_444_736_000_000_000) * 100,
+            Self::WindowsFiletime(ticks) => (i128::from(ticks) - FILETIME_UNIX_EPOCH) * 100,
         }
     }
 }
@@ -197,7 +201,7 @@ impl TimeRecord {
                         ));
                     }
                     let ticks = (value / 100)
-                        .checked_add(116_444_736_000_000_000)
+                        .checked_add(FILETIME_UNIX_EPOCH)
                         .and_then(|ticks| u64::try_from(ticks).ok())
                         .ok_or(Error::InvalidArgument("timestamp exceeds FILETIME range"))?;
                     RecordTime::WindowsFiletime(ticks)

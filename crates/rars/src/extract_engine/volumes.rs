@@ -89,14 +89,6 @@ impl Volumes for VolumeSet<'_> {
     }
 }
 
-/// Members chosen by index, as [`OpenMember`] counts them, for [`walk_selected_volumes`].
-#[derive(Debug, Clone)]
-pub struct VolumeSelection<'a> {
-    pub members: &'a HashSet<usize>,
-    /// Unused: the walk ends where the last chosen member does.
-    pub last_volume: Option<usize>,
-}
-
 /// Extracts a volume set in one pass, so solid history and split members decode once.
 pub fn walk_volumes(
     set: impl Volumes,
@@ -113,13 +105,13 @@ pub fn walk_volumes(
     set.walk(read, &mut open, &mut link)
 }
 
-/// [`walk_volumes`] for the members `select` chooses. The rest are skipped, or decoded into a sink
-/// where solid history or a split member needs them. The walk stops once the last chosen member
-/// verifies, without asking `later` for volumes past it.
+/// [`walk_volumes`] for the members in `selected`, as [`OpenMember`] counts them. The rest are
+/// skipped, or decoded into a sink where solid history or a split member needs them. The walk stops
+/// once the last chosen member verifies, without asking `later` for volumes past it.
 pub fn walk_selected_volumes(
     set: VolumeSet<'_>,
     read: ArchiveReadOptions<'_>,
-    select: &VolumeSelection<'_>,
+    selected: &HashSet<usize>,
     open: &mut OpenMember<'_>,
     link: &mut MakeLink<'_>,
 ) -> Result<()> {
@@ -129,10 +121,10 @@ pub fn walk_selected_volumes(
                 .split_first()
                 .ok_or(Error::InvalidHeader("volume set is empty"))?;
             let mut later = rest.iter().cloned().map(Ok);
-            walk_selected(first, &mut later, read, select, open, link)
+            walk_selected(first, &mut later, read, selected, open, link)
         }
         VolumeSet::Arriving(Arriving { first, later }) => {
-            walk_selected(first, later, read, select, open, link)
+            walk_selected(first, later, read, selected, open, link)
         }
     }
 }
@@ -141,11 +133,10 @@ fn walk_selected(
     first: &Archive,
     volumes: &mut LaterVolumes<'_>,
     read: ArchiveReadOptions<'_>,
-    select: &VolumeSelection<'_>,
+    selected: &HashSet<usize>,
     open: &mut OpenMember<'_>,
     link: &mut MakeLink<'_>,
 ) -> Result<()> {
-    let selected = select.members;
     let Some(&last) = selected.iter().max() else {
         return Ok(());
     };

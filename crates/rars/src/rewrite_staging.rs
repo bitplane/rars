@@ -170,22 +170,7 @@ impl Archive {
         progress: Option<Arc<dyn crate::WriteProgress>>,
         consume: impl FnOnce(Vec<EntrySource>) -> Result<T>,
     ) -> Result<T> {
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        {
-            pipeline::run(self, &[], indices, options, staging, progress, consume)
-        }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        {
-            consume(native::stage(
-                self,
-                &[],
-                indices,
-                options,
-                staging,
-                progress,
-                None,
-            )?)
-        }
+        self.with_rewrite_sources_from_volumes(&[], indices, options, staging, progress, consume)
     }
 
     /// Verify and stage selected payloads in one archive-order extraction pass.
@@ -389,11 +374,7 @@ mod native {
         };
         let mut required = 0u64;
         let mut found = 0;
-        let solid = match archive {
-            Archive::Rar13(a) => a.main.is_solid(),
-            Archive::Rar15To40(a) => a.main.is_solid(),
-            Archive::Rar50Plus(a) => a.main.is_solid(),
-        };
+        let solid = archive.is_solid();
         let mut total = 0u64;
         let mut entries = 0;
         let members = archive.rewrite_members(later_volumes)?;

@@ -108,20 +108,6 @@ pub fn never_created() -> std::io::Error {
     std::io::Error::other("the staged file could not be created")
 }
 
-impl std::io::Write for DeferredFile {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.file()?.write(buf)
-    }
-
-    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        self.file()?.write_all(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file()?.flush()
-    }
-}
-
 #[cfg(any(
     target_vendor = "apple",
     target_os = "linux",
@@ -641,14 +627,6 @@ mod imp {
                 self.walk(&parts, true)?.expect("created directories exist");
             Ok((FileDir(Arc::clone(directory)), *identity))
         }
-
-        /// Creates a new file at `relative`, and any missing parents. An
-        /// existing entry of any kind fails with `AlreadyExists`.
-        pub fn create_file(&mut self, relative: &Path) -> crate::Result<std::fs::File> {
-            let (parts, name) = split(relative)?;
-            let (parent, _) = self.dir(&parts, true)?.expect("created parents exist");
-            Ok(create_file_at(parent, name, 0o666)?)
-        }
     }
 
     impl FileDir {
@@ -870,10 +848,6 @@ mod unsupported {
         pub fn parent_dir(&mut self, _relative: &Path) -> crate::Result<(FileDir, FileIdentity)> {
             match self.0 {}
         }
-
-        pub fn create_file(&mut self, _relative: &Path) -> crate::Result<std::fs::File> {
-            match self.0 {}
-        }
     }
 }
 
@@ -922,25 +896,30 @@ mod tests {
                 ))
             )
         };
+        let create = |tree: &mut OutputTree, path: &str| {
+            let path = Path::new(path);
+            let (dir, _) = tree.parent_dir(path)?;
+            crate::Result::Ok(dir.create_file(path.file_name().unwrap(), 0o666)?)
+        };
         assert_eq!(tree.lstat(Path::new("link")).unwrap(), TreeEntry::Symlink);
         assert!(crosses(tree.lstat(Path::new("link/file")).map(drop)));
-        assert!(crosses(tree.create_file(Path::new("link/file")).map(drop)));
+        assert!(crosses(create(&mut tree, "link/file").map(drop)));
         assert!(crosses(tree.create_dirs(Path::new("link/dir")).map(drop)));
         assert!(matches!(
-            tree.create_file(Path::new("storage/file")),
+            create(&mut tree, "storage/file"),
             Err(crate::Error::InvalidHeader(
                 "archive path conflicts with extraction storage"
             ))
         ));
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 
-        tree.create_file(Path::new("a/b/file")).unwrap();
+        create(&mut tree, "a/b/file").unwrap();
         assert!(matches!(
             tree.lstat(Path::new("a/b/file")).unwrap(),
             TreeEntry::Other(_)
         ));
         assert!(matches!(
-            tree.create_file(Path::new("a/b/file")),
+            create(&mut tree, "a/b/file"),
             Err(crate::Error::Io(error)) if error.kind == std::io::ErrorKind::AlreadyExists
         ));
         assert_eq!(

@@ -21,8 +21,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 pub use volumes::{
-    walk_selected_volumes, walk_volumes, Arriving, LaterVolumes, OpenMember, VolumeSelection,
-    VolumeSet, Volumes,
+    walk_selected_volumes, walk_volumes, Arriving, LaterVolumes, OpenMember, VolumeSet, Volumes,
 };
 
 pub type Selection<'a> = dyn Fn(&crate::ExtractedEntryMeta) -> bool + Send + 'a;

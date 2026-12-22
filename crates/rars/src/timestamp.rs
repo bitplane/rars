@@ -83,8 +83,8 @@ fn filetime_unix_seconds(ticks: u64) -> i64 {
     (ticks / FILETIME_TICKS_PER_SECOND) as i64 - FILETIME_UNIX_EPOCH_SECONDS as i64
 }
 
-const FILETIME_UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
-const FILETIME_TICKS_PER_SECOND: u64 = 10_000_000;
+pub(crate) const FILETIME_UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
+pub(crate) const FILETIME_TICKS_PER_SECOND: u64 = 10_000_000;
 
 pub fn current_filetime() -> u64 {
     let duration = SystemTime::now()

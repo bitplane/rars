@@ -5,7 +5,7 @@
 //! facade assembled by `scripts/build-npm.sh`; wasm-bindgen classes are not
 //! exposed from the npm package.
 
-use rars_rs::extract_engine::{walk_selected_volumes, walk_volumes, VolumeSelection, VolumeSet};
+use rars_rs::extract_engine::{walk_selected_volumes, walk_volumes, VolumeSet};
 use rars_rs::filename::LegacyNameEncoding;
 use rars_rs::{ArchiveVersion, Builder};
 use wasm_bindgen::prelude::*;
@@ -1203,10 +1203,7 @@ impl RarFile {
                             later: &mut *later,
                         }),
                         options,
-                        &VolumeSelection {
-                            members,
-                            last_volume: None,
-                        },
+                        members,
                         &mut |_, meta| open(meta),
                         &mut link,
                     )

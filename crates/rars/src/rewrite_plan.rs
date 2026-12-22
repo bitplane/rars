@@ -1,7 +1,7 @@
 //! A builder that writes an existing archive again, for bindings to edit before writing.
 
 use crate::builder::CopiedData;
-use crate::extract_engine::{walk_selected_volumes, Arriving, VolumeSelection, VolumeSet};
+use crate::extract_engine::{walk_selected_volumes, Arriving, VolumeSet};
 use crate::output_links::is_legacy_symlink_member;
 use crate::{
     filename, Archive, ArchiveFamily, ArchiveMemberDetail, ArchiveReadOptions, ArchiveVersion,
@@ -111,18 +111,7 @@ impl Archive {
                 Some(name) => name,
                 None => info.name.clone(),
             };
-            let unix_type = info.file_attr & 0o170000;
-            let unsupported_type = attr_source == AttrSource::Unix
-                && !matches!(unix_type, 0 | 0o100000)
-                && !(info.is_directory && unix_type == 0o040000);
-            let reparse_point = attr_source == AttrSource::Dos && info.file_attr & 0x400 != 0;
-            if link.is_none()
-                && !symlink_mode
-                && (info.is_redirection
-                    || unsupported_type
-                    || reparse_point
-                    || (info.is_directory && info.unpacked_size != 0))
-            {
+            if link.is_none() && !symlink_mode && crate::rewrite::special_entry(&info) {
                 return Err(Error::UnrewritableEntry { name: info.name });
             }
             let mode = (attr_source == AttrSource::Unix).then_some(if legacy_preservation {
@@ -213,10 +202,7 @@ impl Archive {
                 member_errors: None,
                 ..options
             },
-            &VolumeSelection {
-                members: &selected,
-                last_volume: None,
-            },
+            &selected,
             &mut |_, _| unreachable!("only links are selected"),
             &mut |_, link| {
                 targets.push(link.target().to_vec());

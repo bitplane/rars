@@ -3,7 +3,7 @@
 use crate::sinks;
 use sinks::SyncCapture;
 
-use rars::extract_engine::{walk_selected_volumes, walk_volumes, VolumeSelection, VolumeSet};
+use rars::extract_engine::{walk_selected_volumes, walk_volumes, VolumeSet};
 use rars::output_links::{extract_settled, settle_in_order, Select, Settled};
 use rars::{
     ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ExtractionErrorAction,
@@ -127,10 +127,7 @@ fn run_with(source: Source<'_>, options: ArchiveReadOptions<'_>, case: Case<'_>)
                     Some(members) => walk_selected_volumes(
                         VolumeSet::Opened(volumes),
                         read,
-                        &VolumeSelection {
-                            members,
-                            last_volume: None,
-                        },
+                        members,
                         &mut open,
                         link,
                     ),
