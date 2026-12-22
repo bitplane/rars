@@ -77,10 +77,9 @@ fn the_shortest_path_round_trips_and_never_codes_larger_than_the_lazy_parse() {
         ("tiny", b"abcabcabcabd".to_vec()),
     ];
     for (name, data) in samples {
-        let plain = unpack29_encode_literals_with_options(&data, lazy()).unwrap();
+        let plain = unpack29_encode_with_options(&data, lazy()).unwrap();
         let parsed =
-            unpack29_encode_literals_with_options(&data, lazy().with_optimal_parse_passes(2))
-                .unwrap();
+            unpack29_encode_with_options(&data, lazy().with_optimal_parse_passes(2)).unwrap();
         assert_eq!(
             unpack29_decode(&parsed, data.len()).unwrap(),
             data,
@@ -98,9 +97,8 @@ fn the_shortest_path_round_trips_and_never_codes_larger_than_the_lazy_parse() {
 #[test]
 fn the_shortest_path_wins_on_code_shaped_bytes() {
     let data = binary_like(200_000, 3);
-    let plain = unpack29_encode_literals_with_options(&data, lazy()).unwrap();
-    let parsed =
-        unpack29_encode_literals_with_options(&data, lazy().with_optimal_parse_passes(2)).unwrap();
+    let plain = unpack29_encode_with_options(&data, lazy()).unwrap();
+    let parsed = unpack29_encode_with_options(&data, lazy().with_optimal_parse_passes(2)).unwrap();
     assert!(
         parsed.len() * 100 < plain.len() * 99,
         "shortest path {} bytes, lazy {}",
@@ -117,10 +115,9 @@ fn a_block_wider_than_one_parse_keeps_the_lazy_parse() {
     let unblocked = EncodeOptions::new(64)
         .with_lazy_matching(true)
         .with_max_match_distance(1 << 20);
-    let plain = unpack29_encode_literals_with_options(&data, unblocked).unwrap();
+    let plain = unpack29_encode_with_options(&data, unblocked).unwrap();
     let parsed =
-        unpack29_encode_literals_with_options(&data, unblocked.with_optimal_parse_passes(2))
-            .unwrap();
+        unpack29_encode_with_options(&data, unblocked.with_optimal_parse_passes(2)).unwrap();
     assert_eq!(parsed, plain);
 }
 

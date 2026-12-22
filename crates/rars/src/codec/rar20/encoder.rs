@@ -19,15 +19,31 @@ type Rar20MatchFinder = match_finder::MatchFinder<3>;
 /// Takes packed bytes and how far into the member they reach; a break stops the coding.
 pub(crate) type PackedOut<'a> = &'a mut dyn FnMut(&[u8], usize) -> Result<ControlFlow<()>>;
 
-pub fn unpack20_encode_literals(input: &[u8]) -> Result<Vec<u8>> {
-    unpack20_encode_literals_with_options(input, EncodeOptions::default())
+pub fn unpack20_encode(input: &[u8]) -> Result<Vec<u8>> {
+    unpack20_encode_with_options(input, EncodeOptions::default())
 }
 
+pub fn unpack20_encode_with_options(input: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {
+    encode_member(input, &[], None, options, false, None)
+}
+
+#[deprecated(
+    since = "0.13.6",
+    note = "renamed unpack20_encode; leaves the public API in 0.14.0"
+)]
+pub fn unpack20_encode_literals(input: &[u8]) -> Result<Vec<u8>> {
+    unpack20_encode(input)
+}
+
+#[deprecated(
+    since = "0.13.6",
+    note = "renamed unpack20_encode_with_options; leaves the public API in 0.14.0"
+)]
 pub fn unpack20_encode_literals_with_options(
     input: &[u8],
     options: EncodeOptions,
 ) -> Result<Vec<u8>> {
-    encode_member(input, &[], None, options, false, None)
+    unpack20_encode_with_options(input, options)
 }
 
 pub fn unpack20_encode_auto(input: &[u8]) -> Result<Vec<u8>> {

@@ -2365,7 +2365,7 @@ fn rar20_writer_uses_audio_block_for_pcm_like_payload_when_smaller() {
         payload.extend_from_slice(&left.to_le_bytes());
         payload.extend_from_slice(&right.to_le_bytes());
     }
-    let lz_packed = rars::codec::rar20::unpack20_encode_literals(&payload).unwrap();
+    let lz_packed = rars::codec::rar20::unpack20_encode(&payload).unwrap();
     let entries = [FileEntry {
         name: b"rar20-audio.wav",
         data: &payload,
@@ -2393,7 +2393,7 @@ fn rar20_writer_uses_audio_block_for_synthetic_speech_fixture() {
     let source_archive = Archive::parse(&source).unwrap();
     let source_entries = collect_extract(&source_archive).unwrap();
     let payload = &source_entries[0].data;
-    let lz_packed = rars::codec::rar20::unpack20_encode_literals(payload).unwrap();
+    let lz_packed = rars::codec::rar20::unpack20_encode(payload).unwrap();
     let entries = [FileEntry {
         name: b"SyntheticSpeech.wav",
         data: payload,
@@ -2584,7 +2584,7 @@ fn writes_solid_compressed_rar29_rar30_and_rar40_archives_that_reader_extracts()
         assert_eq!(files.len(), 2);
         assert!(!files[0].is_solid());
         assert!(files[1].is_solid());
-        let independent_lz = rars::codec::rar29::unpack29_encode_literals(entries[1].data).unwrap();
+        let independent_lz = rars::codec::rar29::unpack29_encode(entries[1].data).unwrap();
         assert!(files[1].pack_size < independent_lz.len() as u64);
 
         let extracted = collect_extract(&archive).unwrap();
@@ -3183,7 +3183,7 @@ fn auto_filtered_rar29_writer_chooses_ppmd_for_text_when_smaller() {
             format!("line {index:04}: alpha beta gamma alpha beta gamma\n").as_bytes(),
         );
     }
-    let lz_packed = rars::codec::rar29::unpack29_encode_literals(&payload).unwrap();
+    let lz_packed = rars::codec::rar29::unpack29_encode(&payload).unwrap();
     let ppmd_packed = rars::codec::rar29::unpack29_encode_ppmd(&payload, RAR29_DICTIONARY).unwrap();
     assert!(
         ppmd_packed.len() < lz_packed.len(),
@@ -3263,7 +3263,7 @@ fn auto_filtered_rar29_writer_improves_x86_relative_calls() {
         ..ENTRY
     }];
 
-    let plain_packed = rars::codec::rar29::unpack29_encode_literals(&payload).unwrap();
+    let plain_packed = rars::codec::rar29::unpack29_encode(&payload).unwrap();
     let auto = write_rar29_compressed_archive_with_filter_policy(
         &entries,
         WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only()),
@@ -3588,9 +3588,7 @@ fn rar29_family_writer_middle_levels_use_lz_filter_policy_without_ppmd() {
         ArchiveVersion::Rar30,
         ArchiveVersion::Rar40,
     ] {
-        let plain_lz_size = rars::codec::rar29::unpack29_encode_literals(&payload)
-            .unwrap()
-            .len() as u64;
+        let plain_lz_size = rars::codec::rar29::unpack29_encode(&payload).unwrap().len() as u64;
 
         for (level, expected_method) in [(1, 0x31), (2, 0x32), (3, 0x33), (4, 0x34)] {
             let bytes = write_compressed_archive(

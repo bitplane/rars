@@ -4526,12 +4526,12 @@ mod tests {
             (
                 20,
                 0x31,
-                crate::codec::rar20::unpack20_encode_literals(text).unwrap(),
+                crate::codec::rar20::unpack20_encode(text).unwrap(),
             ),
             (
                 26,
                 0x31,
-                crate::codec::rar20::unpack20_encode_literals(text).unwrap(),
+                crate::codec::rar20::unpack20_encode(text).unwrap(),
             ),
         ] {
             let mut block = block_header_with(0);

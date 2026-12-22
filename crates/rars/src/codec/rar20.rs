@@ -6,9 +6,12 @@ pub(crate) use encoder::{
 };
 #[cfg(feature = "write")]
 pub use encoder::{
-    unpack20_encode_auto, unpack20_encode_auto_with_options, unpack20_encode_literals,
-    unpack20_encode_literals_with_options, EncodeOptions, Unpack20Encoder,
+    unpack20_encode, unpack20_encode_auto, unpack20_encode_auto_with_options,
+    unpack20_encode_with_options, EncodeOptions, Unpack20Encoder,
 };
+#[cfg(feature = "write")]
+#[allow(deprecated)]
+pub use encoder::{unpack20_encode_literals, unpack20_encode_literals_with_options};
 
 #[cfg(test)]
 mod bit_lookup_tests;

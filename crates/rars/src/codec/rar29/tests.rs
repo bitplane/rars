@@ -276,7 +276,7 @@ fn ppmd_progress_covers_entry_filtered_preprocessing_and_completion() {
 fn lz_progress_can_cancel_its_final_report() {
     let input = b"RAR29 final LZ progress boundary\n".repeat(400);
     let mut completions = 0;
-    let result = super::unpack29_encode_literals_with_options_and_progress(
+    let result = super::unpack29_encode_with_options_and_progress(
         &input,
         EncodeOptions::default(),
         &mut |position| {
@@ -298,7 +298,7 @@ use super::{audio_decode_with_control, itanium_decode_with_control, rgb_decode_w
 fn cancellation_interrupts_lz_and_ppmd_after_non_solid_reset() {
     let data = b"cancellable legacy symbols ".repeat(16384);
     for (ppmd, packed) in [
-        (false, unpack29_encode_literals(&data).unwrap()),
+        (false, unpack29_encode(&data).unwrap()),
         (true, unpack29_encode_ppmd_literals(&data).unwrap()),
     ] {
         let token = crate::ReadCancellation::new();
@@ -385,17 +385,16 @@ use super::{
     apply_standard_filter, audio_encode, best_match, best_ppmd_match, canonical_codes,
     encode_level_tokens_against, encode_ppmd_hybrid, encode_table_level_tokens,
     encode_tokens_with_progress, encoded_filter_records_at, itanium_decode, itanium_encode,
-    lazy_match_decision, level_code_lengths, split_large_filter, unpack29_decode,
-    unpack29_encode_literals, unpack29_encode_ppmd, unpack29_encode_ppmd_literals,
-    unpack29_encode_ppmd_with_filter, BitReader, BitWriter, ChainEngine, EncodeOptions,
-    EncodeToken, EncoderMatchState, Error, Huffman, LevelToken, MatchCandidate,
-    OwnedVmFilterRecord, PpmdEncodeToken, PpmdEncoder, Rar29MatchFinder, Result, StandardFilter,
-    Unpack29Encoder, VmFilter, VmProgram, VmProgramKind, DEFAULT_MATCH_DISTANCE, LENGTH_COUNT,
-    LOW_OFFSET_COUNT, MAIN_COUNT, MAX_ENCODER_MATCH_LENGTH, MAX_HISTORY, MAX_MATCH_CANDIDATES,
-    MAX_VM_AUDIO_FILTER_BLOCK_SIZE, MAX_VM_BLOCK_SIZE, MAX_VM_DELTA_FILTER_BLOCK_SIZE,
-    MAX_VM_FILTER_BLOCK_SIZE, OFFSET_COUNT, PPMD_DICTIONARY_MB, PPMD_ESC, PPMD_ORDER,
-    RAR3_AUDIO_FILTER_BYTECODE, RAR3_DELTA_FILTER_BYTECODE, RAR3_ITANIUM_FILTER_BYTECODE,
-    RAR3_RGB_FILTER_BYTECODE, STREAM_CHUNK, TABLE_COUNT,
+    lazy_match_decision, level_code_lengths, split_large_filter, unpack29_decode, unpack29_encode,
+    unpack29_encode_ppmd, unpack29_encode_ppmd_literals, unpack29_encode_ppmd_with_filter,
+    BitReader, BitWriter, ChainEngine, EncodeOptions, EncodeToken, EncoderMatchState, Error,
+    Huffman, LevelToken, MatchCandidate, OwnedVmFilterRecord, PpmdEncodeToken, PpmdEncoder,
+    Rar29MatchFinder, Result, StandardFilter, Unpack29Encoder, VmFilter, VmProgram, VmProgramKind,
+    DEFAULT_MATCH_DISTANCE, LENGTH_COUNT, LOW_OFFSET_COUNT, MAIN_COUNT, MAX_ENCODER_MATCH_LENGTH,
+    MAX_HISTORY, MAX_MATCH_CANDIDATES, MAX_VM_AUDIO_FILTER_BLOCK_SIZE, MAX_VM_BLOCK_SIZE,
+    MAX_VM_DELTA_FILTER_BLOCK_SIZE, MAX_VM_FILTER_BLOCK_SIZE, OFFSET_COUNT, PPMD_DICTIONARY_MB,
+    PPMD_ESC, PPMD_ORDER, RAR3_AUDIO_FILTER_BYTECODE, RAR3_DELTA_FILTER_BYTECODE,
+    RAR3_ITANIUM_FILTER_BYTECODE, RAR3_RGB_FILTER_BYTECODE, STREAM_CHUNK, TABLE_COUNT,
 };
 
 /// A flat code charges the same for every symbol in play. The keep-tables
@@ -1086,7 +1085,7 @@ fn unused_auxiliary_huffman_tables_may_be_empty() {
 fn an_lz_member_ends_with_a_new_file_marker() {
     let input = b"RAR 2.9 terminator check, with repeated text to force a match: \
 RAR 2.9 terminator check\n";
-    let packed = unpack29_encode_literals(input).unwrap();
+    let packed = unpack29_encode(input).unwrap();
 
     assert_eq!(unpack29_decode(&packed, input.len()).unwrap(), input);
 }
@@ -1094,7 +1093,7 @@ RAR 2.9 terminator check\n";
 #[test]
 fn rejects_a_final_lz_marker_that_promises_a_missing_table() {
     let input = b"RAR 2.9 missing final table check\n".repeat(8);
-    let mut packed = unpack29_encode_literals(&input).unwrap();
+    let mut packed = unpack29_encode(&input).unwrap();
     let last_nonzero = packed.iter().rposition(|&byte| byte != 0).unwrap();
     let final_one = 1 << packed[last_nonzero].trailing_zeros();
     let preceding_bit = final_one << 1;
@@ -1161,7 +1160,7 @@ fn rejects_a_new_file_marker_before_the_declared_member_size() {
 #[test]
 fn rejects_an_lz_literal_after_the_declared_member_size() {
     let input = b"literal-only RAR 2.9 member";
-    let packed = unpack29_encode_literals(input).unwrap();
+    let packed = unpack29_encode(input).unwrap();
 
     assert!(matches!(
         unpack29_decode(&packed, input.len() - 1),
@@ -1924,7 +1923,7 @@ fn history_trimming_discards_stale_filters_and_keeps_future_filters() {
 #[test]
 fn solid_ppmd_match_rejects_distance_beyond_retained_history() {
     let input = vec![b'Z'; MAX_HISTORY + 64];
-    let packed = unpack29_encode_literals(&input).unwrap();
+    let packed = unpack29_encode(&input).unwrap();
     let mut decoder = Unpack29::new();
     decoder
         .decode_non_solid_member_to(&packed, input.len(), &mut std::io::sink())
@@ -3311,7 +3310,7 @@ fn decode_with_raw_standard_filter(
 #[test]
 fn encoder_emits_rar29_offset_one_matches_for_repeated_bytes() {
     let input = b"Z".repeat(1024);
-    let packed = unpack29_encode_literals(&input).unwrap();
+    let packed = unpack29_encode(&input).unwrap();
 
     assert!(packed.len() < input.len() / 4);
     assert_eq!(unpack29_decode(&packed, input.len()).unwrap(), input);
@@ -3326,7 +3325,7 @@ fn encoder_finds_rar29_matches_beyond_near_offsets() {
     input.extend_from_slice(phrase);
     input.extend_from_slice(phrase);
     let tokens = encode_tokens(&input, &[], EncodeOptions::default());
-    let packed = unpack29_encode_literals(&input).unwrap();
+    let packed = unpack29_encode(&input).unwrap();
 
     assert!(tokens.iter().any(|token| matches!(
         token,
@@ -3715,7 +3714,7 @@ fn encoder_refuses_more_filters_than_a_reader_queues() {
 fn solid_encoder_emits_rar29_matches_against_previous_member_history() {
     let first = b"solid rar29 shared phrase alpha beta gamma ".repeat(4);
     let second = b"solid rar29 shared phrase alpha beta gamma ".repeat(2);
-    let independent = unpack29_encode_literals(&second).unwrap();
+    let independent = unpack29_encode(&second).unwrap();
     let mut encoder = Unpack29Encoder::new();
     let first_packed = encoder.encode_member(&first).unwrap();
     let second_packed = encoder.encode_member(&second).unwrap();
@@ -3816,7 +3815,7 @@ fn member_output_entry_points_report_the_same_truncation() {
 
 #[test]
 fn member_output_entry_points_share_empty_member_handling() {
-    let packed = unpack29_encode_literals(b"").unwrap();
+    let packed = unpack29_encode(b"").unwrap();
 
     assert!(Unpack29::new()
         .decode_member(&packed, 0)
@@ -4832,11 +4831,7 @@ fn reader_decoding_holds_a_bounded_window_of_packed_input() {
     // Nibbles keep PPMd contexts small; byte noise scans 256 entries per symbol.
     let nibbles: Vec<u8> = noise(5, 9 << 19).iter().map(|byte| byte & 0x0f).collect();
     for (engine, input, packed) in [
-        (
-            "lz",
-            &noise_bytes,
-            unpack29_encode_literals(&noise_bytes).unwrap(),
-        ),
+        ("lz", &noise_bytes, unpack29_encode(&noise_bytes).unwrap()),
         ("ppmd", &nibbles, order_two_ppmd_literals(&nibbles)),
     ] {
         assert!(
@@ -4926,7 +4921,7 @@ fn solid_reader_decoding_carries_the_same_state_as_slice_decoding() {
 fn reader_decoding_holds_its_history_at_the_window_size() {
     // Growing a 4 MiB history by doubling would need 12 MiB at the copy.
     let input = noise(9, 6 << 20);
-    let packed = unpack29_encode_literals(&input).unwrap();
+    let packed = unpack29_encode(&input).unwrap();
     let budget = crate::codec::workspace::Allowance::limited(8 << 20);
     let mut state = super::Reader29State::with_allowance(&budget);
     let mut out = Vec::new();
@@ -5135,7 +5130,7 @@ fn long_key_parses_code_the_same_at_every_thread_count_and_cut() {
         assert!(encode(None) == one, "eight threads, {options:?}");
 
         let mut streamed = Vec::new();
-        let flow = super::unpack29_encode_literals_streamed(
+        let flow = super::unpack29_encode_streamed(
             &mut &input[..],
             input.len(),
             options,
@@ -5509,7 +5504,7 @@ fn a_member_read_in_segments_codes_to_the_in_memory_bytes() {
         .with_block_size(4096);
     let mut streamed = Vec::new();
     let mut blocks = 0;
-    let flow = super::unpack29_encode_literals_streamed(
+    let flow = super::unpack29_encode_streamed(
         &mut &input[..],
         input.len(),
         options,
@@ -5533,7 +5528,7 @@ fn a_streamed_member_stops_at_the_block_its_sink_refuses() {
     let input = mixed_member(64 * 1024);
     let options = EncodeOptions::new(8).with_block_size(4096);
     let mut blocks = 0;
-    let flow = super::unpack29_encode_literals_streamed(
+    let flow = super::unpack29_encode_streamed(
         &mut &input[..],
         input.len(),
         options,
@@ -5664,7 +5659,7 @@ fn a_member_filtered_a_segment_at_a_time_codes_to_the_in_memory_bytes() {
         .with_block_size(16 * 1024);
     let mut chosen = Vec::new();
     let mut streamed = Vec::new();
-    let flow = super::unpack29_encode_literals_streamed(
+    let flow = super::unpack29_encode_streamed(
         &mut &input[..],
         input.len(),
         options,

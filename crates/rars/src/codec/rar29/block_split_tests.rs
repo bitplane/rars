@@ -159,9 +159,8 @@ fn cut_blocks_round_trip_and_never_code_larger() {
     for (name, data) in samples {
         for passes in [0, 2] {
             let options = lazy().with_optimal_parse_passes(passes);
-            let whole = unpack29_encode_literals_with_options(&data, options).unwrap();
-            let cut = unpack29_encode_literals_with_options(&data, options.with_split_blocks(true))
-                .unwrap();
+            let whole = unpack29_encode_with_options(&data, options).unwrap();
+            let cut = unpack29_encode_with_options(&data, options.with_split_blocks(true)).unwrap();
             assert_eq!(
                 unpack29_decode(&cut, data.len()).unwrap(),
                 data,
@@ -176,8 +175,8 @@ fn cut_blocks_round_trip_and_never_code_larger() {
         }
     }
     let data = changing(200_000);
-    let whole = unpack29_encode_literals_with_options(&data, lazy()).unwrap();
-    let cut = unpack29_encode_literals_with_options(&data, lazy().with_split_blocks(true)).unwrap();
+    let whole = unpack29_encode_with_options(&data, lazy()).unwrap();
+    let cut = unpack29_encode_with_options(&data, lazy().with_split_blocks(true)).unwrap();
     assert!(cut.len() < whole.len());
 }
 
@@ -186,7 +185,7 @@ fn a_member_read_in_segments_is_cut_as_it_is_in_memory() {
     let data = changing(300_000);
     let options = lazy().with_split_blocks(true).with_optimal_parse_passes(1);
     let mut streamed = Vec::new();
-    let flow = unpack29_encode_literals_streamed(
+    let flow = unpack29_encode_streamed(
         &mut &data[..],
         data.len(),
         options,
@@ -201,7 +200,7 @@ fn a_member_read_in_segments_is_cut_as_it_is_in_memory() {
     assert_eq!(flow, ControlFlow::Continue(()));
     assert_eq!(
         streamed,
-        unpack29_encode_literals_with_options(&data, options).unwrap()
+        unpack29_encode_with_options(&data, options).unwrap()
     );
 }
 

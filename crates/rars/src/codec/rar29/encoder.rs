@@ -298,23 +298,39 @@ const RAR3_AUDIO_FILTER_BYTECODE: &[u8] = &[
     0x26, 0xcc, 0x64, 0x8a, 0x62, 0x71, 0xa2, 0xb8,
 ];
 
-pub fn unpack29_encode_literals(input: &[u8]) -> Result<Vec<u8>> {
+pub fn unpack29_encode(input: &[u8]) -> Result<Vec<u8>> {
     encode_member(input, &[])
 }
 
-pub fn unpack29_encode_literals_with_options(
-    input: &[u8],
-    options: EncodeOptions,
-) -> Result<Vec<u8>> {
+pub fn unpack29_encode_with_options(input: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {
     encode_member_with_options(input, &[], options)
 }
 
-pub(crate) fn unpack29_encode_literals_with_options_and_progress(
+pub(crate) fn unpack29_encode_with_options_and_progress(
     input: &[u8],
     options: EncodeOptions,
     progress: &mut dyn FnMut(usize) -> bool,
 ) -> Result<Vec<u8>> {
     encode_member_with_options_and_progress(input, &[], options, &mut [0; TABLE_COUNT], progress)
+}
+
+#[deprecated(
+    since = "0.13.6",
+    note = "renamed unpack29_encode; leaves the public API in 0.14.0"
+)]
+pub fn unpack29_encode_literals(input: &[u8]) -> Result<Vec<u8>> {
+    unpack29_encode(input)
+}
+
+#[deprecated(
+    since = "0.13.6",
+    note = "renamed unpack29_encode_with_options; leaves the public API in 0.14.0"
+)]
+pub fn unpack29_encode_literals_with_options(
+    input: &[u8],
+    options: EncodeOptions,
+) -> Result<Vec<u8>> {
+    unpack29_encode_with_options(input, options)
 }
 
 pub fn unpack29_encode_ppmd_literals(input: &[u8]) -> Result<Vec<u8>> {
@@ -1464,9 +1480,9 @@ pub(crate) type PackedOut<'a> = &'a mut dyn FnMut(&[u8], usize) -> Result<Contro
 pub(crate) type SegmentFilters<'a> =
     &'a mut dyn FnMut(&[u8], usize) -> Result<Vec<crate::FilterSpec>>;
 
-/// The bytes of [`unpack29_encode_literals_with_options`], or with `filters` of [`Unpack29Encoder::encode_member_with_filters`], without holding the member.
+/// The bytes of [`unpack29_encode_with_options`], or with `filters` of [`Unpack29Encoder::encode_member_with_filters`], without holding the member.
 #[cfg(test)]
-pub(crate) fn unpack29_encode_literals_streamed(
+pub(crate) fn unpack29_encode_streamed(
     input: &mut dyn Read,
     len: usize,
     options: EncodeOptions,

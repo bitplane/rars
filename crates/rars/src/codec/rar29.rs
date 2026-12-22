@@ -4,18 +4,21 @@ mod encoder;
 pub(crate) use encoder::{
     chain_member_workspace, filtered_members, member_encode_workspace, named_filter_segments,
     order0_entropy, ppmd_either_way_codings, ppmd_search_workspace, side_encode_workspace,
-    streamed_ppmd_workspace, unpack29_encode_literals_with_options_and_progress,
-    unpack29_encode_ppmd_with_progress, PpmdModelSize, StreamedLzWorkspace,
+    streamed_ppmd_workspace, unpack29_encode_ppmd_with_progress,
+    unpack29_encode_with_options_and_progress, PpmdModelSize, StreamedLzWorkspace,
     MAX_VM_DELTA_FILTER_BLOCK_SIZE, OPTIMAL_PARSE_WORKSPACE, PPMD_MODEL_BYTES,
 };
 #[cfg(all(test, feature = "write"))]
 pub(crate) use encoder::{encode_member_with_custom_filters, COUNTDOWN_VM_PROGRAM};
 #[cfg(feature = "write")]
 pub use encoder::{
-    unpack29_encode_literals, unpack29_encode_literals_with_options, unpack29_encode_ppmd,
-    unpack29_encode_ppmd_literals, unpack29_encode_ppmd_with_filter, ChainEngine, EncodeOptions,
+    unpack29_encode, unpack29_encode_ppmd, unpack29_encode_ppmd_literals,
+    unpack29_encode_ppmd_with_filter, unpack29_encode_with_options, ChainEngine, EncodeOptions,
     Unpack29Encoder,
 };
+#[cfg(feature = "write")]
+#[allow(deprecated)]
+pub use encoder::{unpack29_encode_literals, unpack29_encode_literals_with_options};
 
 mod standard_filters;
 #[cfg(all(test, feature = "write"))]
