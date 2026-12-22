@@ -276,8 +276,13 @@ export class RarArchive {
    * `onMemberError` can't be combined with a member in a later volume of a set.
    */
   readMany(members: Iterable<RarEntry | RarName>, options?: ReadOptions & MemberErrorOptions): Promise<Uint8Array[]>;
-  /** The archive comment, or undefined when there is none; rejects with the reason when it can't be read. */
+  /**
+   * The archive comment, or undefined when there is none; rejects with the reason when it can't be
+   * read. Only a RAR 1.5-4 comment's checksum is checked, so a damaged RAR 5 one can come back
+   * altered.
+   */
   readComment(options?: ReadOptions): Promise<Uint8Array | undefined>;
+  /** Reads every member and checks it. The archive comment isn't tested. */
   test(options?: ReadOptions & MemberErrorOptions): Promise<void>;
   close(): void;
 }

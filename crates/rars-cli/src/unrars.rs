@@ -872,15 +872,17 @@ fn run_archive(
         }
     }
     let path = path.as_path();
+    // The archive comment, then the first volume's line, come before any
+    // password prompt for a member, as unrar prints them.
+    let comment_failed = invocation.command != Command::List(ListStyle::Bare)
+        && report_comment(
+            invocation,
+            out,
+            path,
+            &archive,
+            password.as_deref().map(Vec::as_slice),
+        );
     if !listing {
-        // The archive comment, then the first volume's line, come before
-        // any password prompt for a member, as unrar prints them.
-        if matches!(invocation.command, Command::Extract { .. } | Command::Test) {
-            let given = password.as_deref().map(Vec::as_slice);
-            if let Some(comment) = comment_text(path, &archive, given) {
-                out.info(&format!("\nArchive comment:\n{comment}"));
-            }
-        }
         announce(out, invocation.command, path);
     }
     if may_ask && !listing && password.is_none() {
@@ -922,6 +924,13 @@ fn run_archive(
             tally,
             read,
         ),
+    }
+    // Last, as a wrong password for a member sets unrar's exit code over the
+    // damaged comment it has already reported.
+    if comment_failed {
+        // A listing doesn't count its errors.
+        tally.errors += usize::from(!listing);
+        tally.fail(CHECKSUM);
     }
 }
 
@@ -1202,7 +1211,7 @@ impl Totals {
 }
 
 /// Lists an archive and, with `-v`, each later volume of its set in turn,
-/// then their grand total. The archive comment comes first.
+/// then their grand total.
 fn list_volumes(
     invocation: &Invocation,
     out: Out,
@@ -1212,11 +1221,6 @@ fn list_volumes(
     style: ListStyle,
     tally: &mut Tally,
 ) {
-    if style != ListStyle::Bare {
-        if let Some(comment) = comment_text(path, &archive, password) {
-            out.print(format_args!("\nArchive comment:\n{comment}\n"));
-        }
-    }
     let mut totals = Totals::default();
     let mut listed = 0;
     let mut next = Some((path.to_path_buf(), archive.clone()));
@@ -1272,22 +1276,68 @@ fn list_volumes(
     }
 }
 
+/// Shows the archive comment, which `p` only checks, or says it is corrupt.
+/// Returns whether that counts as an error.
+fn report_comment(
+    invocation: &Invocation,
+    out: Out,
+    path: &Path,
+    archive: &Archive,
+    password: Option<&[u8]>,
+) -> bool {
+    let error = match comment_text(path, archive, password) {
+        Ok(comment) => {
+            match (invocation.command, comment) {
+                (Command::Print, _) | (_, None) => {}
+                (Command::List(_), Some(comment)) => {
+                    out.print(format_args!("\nArchive comment:\n{comment}\n"));
+                }
+                (_, Some(comment)) => out.info(&format!("\nArchive comment:\n{comment}")),
+            }
+            return false;
+        }
+        Err(error) => error,
+    };
+    // unrar calls a comment it has no password for corrupt too, but counts no
+    // error for it, unless `-p-` said there is none.
+    let counted =
+        error.kind() != ErrorKind::PasswordRequired || invocation.password == PasswordSwitch::Never;
+    // A comment from before RAR 3 is part of the main header, not a block.
+    let in_header = matches!(
+        archive,
+        Archive::Rar15To40(archive)
+            if archive.blocks.iter().any(|block| matches!(block, rars::rar15_40::Block::Comment(_)))
+    );
+    if counted && !in_header {
+        out.error("\nERROR: Corrupt CMT data block\nThe archive comment is corrupt");
+    } else {
+        out.error("\nThe archive comment is corrupt");
+    }
+    counted
+}
+
 /// The archive comment as unrar shows it: control codes as they are, except
 /// escape, which shows as `'\033'`, and the C1 controls, which show as `?`,
 /// so the comment can't drive a terminal.
-fn comment_text(path: &Path, archive: &Archive, password: Option<&[u8]>) -> Option<String> {
+fn comment_text(
+    path: &Path,
+    archive: &Archive,
+    password: Option<&[u8]>,
+) -> rars::Result<Option<String>> {
     let comment = match archive.family() {
         // unrar takes nothing, the comment included, from a RAR 1.3 main
         // header it calls corrupt.
-        rars::ArchiveFamily::Rar13 if !archive.header_damage().is_empty() => return None,
-        rars::ArchiveFamily::Rar13 => {
-            let (bytes, _) = read_window(path, archive.sfx_offset() as u64, RAR13_REACH)?;
-            rar13_comment(&bytes)?
-        }
+        rars::ArchiveFamily::Rar13 if !archive.header_damage().is_empty() => None,
+        rars::ArchiveFamily::Rar13 => read_window(path, archive.sfx_offset() as u64, RAR13_REACH)
+            .and_then(|(bytes, _)| rar13_comment(&bytes)),
         _ => {
             let options = ArchiveReadOptions::with_optional_password(password);
-            archive.comment_with_options(options).ok()??
+            archive.test_comment_with_options(options)?;
+            archive.comment_with_options(options)?
         }
+    };
+    let Some(comment) = comment else {
+        return Ok(None);
     };
     let text = match archive.family() {
         // unrar shows a RAR 5 comment up to its first byte that isn't UTF-8.
@@ -1297,7 +1347,7 @@ fn comment_text(path: &Path, archive: &Archive, password: Option<&[u8]>) -> Opti
             .map_or_else(String::new, |chunk| chunk.valid().to_string()),
         family => utf16_comment(family, &comment).unwrap_or_else(|| unrar_text(&comment, true)),
     };
-    Some(shown_comment(&text))
+    Ok(Some(shown_comment(&text)))
 }
 
 /// Escape as unrar shows it, and C1 controls (U+0080–U+009F) as `?`: some

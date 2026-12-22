@@ -2766,6 +2766,127 @@ fn comments_show_as_unrar_shows_them() {
     );
 }
 
+/// A damaged archive comment is reported in unrar's words before the members,
+/// and fails the run after them. Only a bare listing doesn't read it.
+#[test]
+fn a_corrupt_comment_fails_the_run() {
+    let dir = scratch::case("unrars-corrupt-comment");
+    const COMMENT: &[u8] = b"a comment to damage\n";
+    let cmt = "\nERROR: Corrupt CMT data block\nThe archive comment is corrupt\n";
+    // What the comment's data follows. Before RAR 3 it is in the main header,
+    // stored here, and later in a block named CMT.
+    for (version, before, message) in [
+        (
+            ArchiveVersion::Rar20,
+            &COMMENT[..2],
+            "\nThe archive comment is corrupt\n",
+        ),
+        (ArchiveVersion::Rar29, b"CMT", cmt),
+        (ArchiveVersion::Rar50, b"CMT", cmt),
+    ] {
+        let path = dir.join("c.rar");
+        let mut builder = Builder::new(version)
+            .store(true)
+            .comment(Some(COMMENT.to_vec()));
+        builder
+            .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+        builder.write_to_path(&path, None).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        let found = bytes.windows(before.len()).position(|at| at == before);
+        bytes[found.unwrap() + before.len() + 5] ^= 1;
+        fs::write(&path, bytes).unwrap();
+
+        for args in [
+            &["t", "-idc", "c.rar"][..],
+            &["x", "-idc", "-o+", "c.rar", "out/"],
+            &["p", "c.rar"],
+            &["l", "-idc", "c.rar"],
+            &["vt", "-idc", "c.rar"],
+        ] {
+            let output = unrars(&dir, args);
+            let case = format!("{version:?} {args:?}");
+            assert_eq!(output.status.code(), Some(3), "{case}");
+            assert_eq!(stderr(&output), message, "{case}");
+            let text = stdout(&output);
+            assert!(!text.contains("Archive comment"), "{case}: {text}");
+            assert!(!text.contains("All OK"), "{case}: {text}");
+            assert_eq!(
+                text.contains("Total errors: 1\n"),
+                matches!(args[0], "t" | "x"),
+                "{case}: {text}"
+            );
+        }
+        let output = unrars(&dir, &["t", "-inul", "c.rar"]);
+        assert_eq!(output.status.code(), Some(3), "{version:?}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        let output = unrars(&dir, &["lb", "c.rar"]);
+        assert_eq!(output.status.code(), Some(0), "{version:?}");
+        assert_eq!(stdout(&output), "a.txt\n");
+    }
+}
+
+/// A RAR 2.9 archive whose comment is encrypted, before a member that isn't.
+fn write_encrypted_comment(path: &Path, comment: &[u8], password: &[u8]) {
+    let bytes = rars::rar15_40::write_stored_archive(
+        &[
+            (b"CMT".as_slice(), comment, Some(password)),
+            (b"a.txt", b"hello\n", None),
+        ]
+        .map(|(name, data, password)| rars::rar15_40::StoredEntry {
+            name,
+            data,
+            file_time: 0,
+            file_attr: 0,
+            host_os: 3,
+            password,
+            file_comment: None,
+        }),
+        rars::rar15_40::WriterOptions::new(ArchiveVersion::Rar29, rars::FeatureSet::store_only()),
+    );
+    let mut bytes = bytes.unwrap();
+    // A comment's service block has the layout of a file block.
+    let archive = rars::rar15_40::Archive::parse(&bytes).unwrap();
+    let block = archive.files().find(|file| file.name == b"CMT").unwrap();
+    let block = block.block.offset;
+    assert_eq!(bytes[block + 2], 0x74);
+    bytes[block + 2] = 0x7a;
+    let size = usize::from(u16::from_le_bytes([bytes[block + 5], bytes[block + 6]]));
+    let crc = rars::crc32::crc32(&bytes[block + 2..block + size]) as u16;
+    bytes[block..block + 2].copy_from_slice(&crc.to_le_bytes());
+    fs::write(path, bytes).unwrap();
+}
+
+/// unrar calls an encrypted comment corrupt without the right password, and
+/// counts that as an error only if it was given a password or `-p-`.
+#[test]
+fn an_encrypted_comment_needs_its_password() {
+    let dir = scratch::case("unrars-encrypted-comment");
+    write_encrypted_comment(&dir.join("c.rar"), b"a note\n", b"secret");
+    let locked = "\nThe archive comment is corrupt\n";
+    let wrong = "\nERROR: Corrupt CMT data block\nThe archive comment is corrupt\n";
+    for command in ["t", "l"] {
+        for (password, code, message) in [
+            (None, 0, locked),
+            (Some("-p-"), 3, wrong),
+            (Some("-pwrong"), 3, wrong),
+            (Some("-psecret"), 0, ""),
+        ] {
+            let mut args = vec![command, "-idc"];
+            args.extend(password);
+            args.push("c.rar");
+            let output = unrars(&dir, &args);
+            assert_eq!(output.status.code(), Some(code), "{args:?}");
+            assert_eq!(stderr(&output), message, "{args:?}");
+            assert_eq!(
+                stdout(&output).starts_with("\nArchive comment:\na note\n"),
+                message.is_empty(),
+                "{args:?}"
+            );
+        }
+    }
+}
+
 /// `-o-` and `-o+` over existing files and repeated paths, in a RAR 2.9
 /// archive and volume set, print and leave the same at every thread count.
 #[test]

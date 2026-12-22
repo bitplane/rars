@@ -479,7 +479,8 @@ class RarFile:
         """`on_member_error` carries on past each member that fails, calling it with the
         error, whose `member` names it; raise from it to stop. An I/O error still raises.
         So does a wrong password, unless it is known to open something else: any member of
-        a RAR 5 archive, or the headers or an earlier member of an older one."""
+        a RAR 5 archive, or the headers or an earlier member of an older one. The archive
+        comment isn't tested."""
     @property
     def truncation(self) -> Truncation | None:
         """Where the file ends early, or None. With `salvage=True`, the first volume read that does."""
@@ -490,14 +491,17 @@ class RarFile:
     def header_damage(self) -> list[HeaderDamage]:
         """The damaged headers `salvage=True` read past, in file order; empty without it."""
     @property
-    def comment(self) -> bytes | None: ...
+    def comment(self) -> bytes | None:
+        """The archive comment, as `read_comment` returns it."""
     def read_comment(
         self,
         *,
         password: _Password | None = None,
         options: ReadOptions | None = None,
         cancellation: CancellationToken | None = None,
-    ) -> bytes | None: ...
+    ) -> bytes | None:
+        """The archive comment. Only a RAR 1.5-4 comment's checksum is checked, so a damaged
+        RAR 5 one can come back altered."""
     @property
     def needs_password(self) -> bool: ...
     def member_comment(
