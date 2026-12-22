@@ -186,6 +186,32 @@ fn every_test_kept_out_of_pull_requests_exists() {
     );
 }
 
+#[test]
+fn every_test_the_writer_limits_name_exists() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The published crate carries this test but not the workspace around it.
+    let Ok(doc) = std::fs::read_to_string(repo.join("docs/writer-limits.md")) else {
+        return;
+    };
+    // Every other name in backticks has a character a function's can't have,
+    // or no underscore.
+    let mut names: Vec<_> = doc
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|name| name.contains('_'))
+        .filter(|name| name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    assert!(!names.is_empty(), "found no tests in docs/writer-limits.md");
+    names.retain(|name| !defines_test(&repo.join("crates"), name));
+    assert!(
+        names.is_empty(),
+        "docs/writer-limits.md names tests that don't exist: {names:#?}"
+    );
+}
+
 /// Whether the source file at `path`, or one below it, has a function `name`.
 fn defines_test(path: &std::path::Path, name: &str) -> bool {
     if path.is_dir() {
