@@ -21,7 +21,7 @@ use super::{
 };
 use crate::codec::noise::{NoiseScan, Stride, StrideVerdicts, BYTE_RUN};
 use crate::codec::workspace::{Allowance, Buffer};
-use crate::codec::Result;
+use crate::codec::{Error, Result};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -46,6 +46,10 @@ pub(crate) struct Chunk<'a> {
     pub(crate) max_distance: usize,
     pub(crate) cut: Cut,
 }
+
+/// How many positions a share passes, its own or not, before it asks again
+/// whether to stop.
+const POLL_STEP: usize = 32 * 1024;
 
 impl Chunk<'_> {
     /// Where the positions with four bytes after them end.
@@ -260,18 +264,22 @@ impl TreeMatchFinder {
     /// Searches the positions of `chunk` that fall to `share`, reporting as
     /// [`Self::matches`] does, after [`Self::open_chunk`]. A chunk may be no
     /// longer than the tree has room for ([`Self::room`]).
+    ///
+    /// Once `stopped` says so the search ends as cancelled, and the tree is
+    /// of no more use.
     pub(crate) fn search_share(
         &self,
         chunk: &Chunk<'_>,
         split: &Split,
         share: usize,
         allowance: &Allowance,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<ShareRuns> {
         let manner = Manner {
             far: Interleaved::worthwhile(self, chunk),
             trails: Trail::worthwhile(chunk),
         };
-        self.search_share_as(manner, chunk, split, share, allowance)
+        self.search_share_as(manner, chunk, split, share, allowance, stopped)
     }
 
     fn search_share_as(
@@ -281,14 +289,19 @@ impl TreeMatchFinder {
         split: &Split,
         share: usize,
         allowance: &Allowance,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<ShareRuns> {
         // One descent at a time keeps to the window's own slots.
         debug_assert!(
             (split.shares() == 1 && manner.far.is_none()) || chunk.positions.len() <= self.room()
         );
         match &self.son {
-            Links::Wide(son) => self.search_share_in(son, manner, chunk, split, share, allowance),
-            Links::Narrow(son) => self.search_share_in(son, manner, chunk, split, share, allowance),
+            Links::Wide(son) => {
+                self.search_share_in(son, manner, chunk, split, share, allowance, stopped)
+            }
+            Links::Narrow(son) => {
+                self.search_share_in(son, manner, chunk, split, share, allowance, stopped)
+            }
         }
     }
 
@@ -305,6 +318,7 @@ impl TreeMatchFinder {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_share_in<S: Son>(
         &self,
         son: &S,
@@ -313,6 +327,7 @@ impl TreeMatchFinder {
         split: &Split,
         share: usize,
         allowance: &Allowance,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<ShareRuns> {
         let input = chunk.input;
         let (low, most) = split.shares.owned_products(share);
@@ -364,6 +379,7 @@ impl TreeMatchFinder {
         let end = chunk.end();
         let whole = [chunk.positions.end];
         let mut from = start;
+        let mut poll_at = start;
         for &to in chunk.blocks.unwrap_or(&whole) {
             if let Some(interleaved) = &mut interleaved {
                 interleaved.finish(self, son, chunk, &mut report)?;
@@ -371,6 +387,12 @@ impl TreeMatchFinder {
             report.runs.mark_block();
             let to = to.min(end);
             while from < to {
+                if from >= poll_at {
+                    if stopped() {
+                        return Err(Error::Cancelled);
+                    }
+                    poll_at = from + POLL_STEP;
+                }
                 let block = from;
                 // Up to where the stride of noise verdicts ends, which blocks
                 // need not line up with.

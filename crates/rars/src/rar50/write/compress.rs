@@ -3169,6 +3169,7 @@ fn code_on_shared_tree(
         matches,
         &plan.block_coding(&allowance),
         &|bytes| progress.advance(bytes as u64),
+        &|| progress.is_cancelled(),
     )?;
     drop(runs);
     if tree.is_some() {

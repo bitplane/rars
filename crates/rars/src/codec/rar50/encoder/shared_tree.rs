@@ -179,6 +179,7 @@ struct Group<'a> {
     failure: Mutex<Option<Error>>,
     failed: AtomicBool,
     block_done: &'a (dyn Fn(usize) -> bool + Sync),
+    cancelled: &'a (dyn Fn() -> bool + Sync),
 }
 
 /// Each run's coded blocks, and the tree the last one hands on.
@@ -188,7 +189,9 @@ type CodedRuns = (Vec<Buffer<Buffer<u8>>>, Option<HandedTree>);
 ///
 /// `handed` is the tree the run before the first handed on, and with
 /// `hand_on` the last run hands one on where it can. `matches` is what the
-/// runs' matches may hold, from [`least_shared_matches`] up.
+/// runs' matches may hold, from [`least_shared_matches`] up. `block_done` is
+/// told each block's length and says whether to go on; the searches between
+/// blocks ask `cancelled`.
 pub(crate) fn code_runs_on_shared_tree(
     runs: &[TreeRun<'_>],
     handed: Option<HandedTree>,
@@ -196,6 +199,7 @@ pub(crate) fn code_runs_on_shared_tree(
     matches: u64,
     coding: &BlockCoding<'_>,
     block_done: &(dyn Fn(usize) -> bool + Sync),
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<CodedRuns> {
     let BlockCoding {
         options, allowance, ..
@@ -250,6 +254,7 @@ pub(crate) fn code_runs_on_shared_tree(
         failure: Mutex::default(),
         failed: AtomicBool::new(false),
         block_done,
+        cancelled,
     };
     crate::parallel::scope(|scope| group.advance(scope));
     if let Some(error) = group.failure.into_inner().expect("no task panicked") {
@@ -386,11 +391,14 @@ impl Group<'_> {
     }
 
     fn fail(&self, error: Error) {
+        let mut failure = self.failure.lock().expect("no task panicked");
+        failure.get_or_insert(error);
+        // Only now, as the searches this stops fail as cancelled.
         self.failed.store(true, Ordering::Relaxed);
-        self.failure
-            .lock()
-            .expect("no task panicked")
-            .get_or_insert(error);
+    }
+
+    fn stopped(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) || (self.cancelled)()
     }
 
     /// Starts whatever can start: blocks ready to be priced, and the search
@@ -481,7 +489,7 @@ impl Group<'_> {
         if let Some(share) = searched.shares.get(task) {
             let runs = self
                 .tree
-                .search_share(&chunk, &searched.split, task, allowance)?;
+                .search_share(&chunk, &searched.split, task, allowance, &|| self.stopped())?;
             let set = share.set(runs);
             debug_assert!(set.is_ok(), "a share is searched once");
             return Ok(());

@@ -275,6 +275,41 @@ fn streaming_reports_progress_through_the_member_and_can_be_cancelled() {
     assert!(matches!(cancelled, Err(Error::Cancelled)));
 }
 
+/// The blocks of a batch see a refusal while they are coded, side by side or
+/// not: none is handed on, and each asks once more at most.
+#[test]
+fn a_refusal_stops_the_blocks_being_coded() {
+    const BLOCKS: usize = 8;
+    let data = text(BLOCKS * BLOCK, 12);
+    let run = |options: EncodeOptions, threads: usize| {
+        let mut asked = 0;
+        let cancelled = encode_streamed(
+            &mut &data[..],
+            data.len(),
+            &[],
+            None,
+            options,
+            false,
+            &mut |_| {
+                asked += 1;
+                asked < 2
+            },
+            &mut |_, _| panic!("a block was handed on"),
+            BLOCK,
+        );
+        assert!(matches!(cancelled, Err(Error::Cancelled)), "{options:?}");
+        assert!((2..2 + BLOCKS).contains(&asked), "{asked} at {threads}");
+    };
+    for options in levels() {
+        #[cfg(feature = "parallel")]
+        for threads in [1, 2, 8] {
+            crate::parallel::private_pool(threads).install(|| run(options, threads));
+        }
+        #[cfg(not(feature = "parallel"))]
+        run(options, 1);
+    }
+}
+
 #[test]
 fn an_audio_block_with_fewer_channels_starts_again_at_the_first() {
     // Ends with the third channel next, which a two-channel block lacks.

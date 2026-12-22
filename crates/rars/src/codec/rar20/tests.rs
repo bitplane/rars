@@ -1052,8 +1052,9 @@ fn optimal_parser_skips_an_out_of_format_fresh_match() {
     let lengths = [0u8; super::TABLE_COUNT];
     let prices = CostModel::new(&lengths);
 
-    let matches = super::collect_match_lists(&input, start, end, options);
-    let tokens = super::encode_tokens_optimal(&input, start, end, &matches, &prices);
+    let matches = super::collect_match_lists(&input, start, end, options, &mut || true).unwrap();
+    let tokens =
+        super::encode_tokens_optimal(&input, start, end, &matches, &prices, &mut || true).unwrap();
     assert_eq!(tokens.len(), 5);
     assert!(tokens
         .iter()
@@ -1067,8 +1068,11 @@ fn optimal_parser_covers_a_long_repeat_with_full_length_matches() {
     let lengths = [0u8; super::TABLE_COUNT];
     let prices = CostModel::new(&lengths);
 
-    let matches = super::collect_match_lists(&input, 0, input.len(), options);
-    let tokens = super::encode_tokens_optimal(&input, 0, input.len(), &matches, &prices);
+    let matches =
+        super::collect_match_lists(&input, 0, input.len(), options, &mut || true).unwrap();
+    let tokens =
+        super::encode_tokens_optimal(&input, 0, input.len(), &matches, &prices, &mut || true)
+            .unwrap();
     let mut decoded = Vec::new();
     for token in &tokens {
         match *token {
@@ -2009,4 +2013,39 @@ fn the_pre_table_codes_common_levels_shorter() {
         .map(|&len| 1u32 << (15 - len))
         .sum();
     assert_eq!(kraft, 1 << 15, "{lengths:?} leaves part of the code unused");
+}
+
+/// A search and a priced parse each ask on the way whether to go on, and end
+/// there when they are not to.
+#[test]
+fn a_search_and_a_parse_stop_part_way() {
+    let input: Vec<u8> = b"abcdefg"
+        .iter()
+        .cycle()
+        .take(3 * super::POLL_STEP)
+        .copied()
+        .collect();
+    let options = EncodeOptions::new(4).with_optimal_parse(true);
+    let lengths = [0u8; super::TABLE_COUNT];
+    let prices = CostModel::new(&lengths);
+    let end = input.len();
+
+    let mut asked = 0;
+    let mut second = || {
+        asked += 1;
+        asked < 2
+    };
+    let searched = super::collect_match_lists(&input, 0, end, options, &mut second);
+    assert!(matches!(searched, Err(Error::Cancelled)));
+    assert_eq!(asked, 2);
+
+    let matches = super::collect_match_lists(&input, 0, end, options, &mut || true).unwrap();
+    let mut asked = 0;
+    let mut second = || {
+        asked += 1;
+        asked < 2
+    };
+    let parsed = super::encode_tokens_optimal(&input, 0, end, &matches, &prices, &mut second);
+    assert!(matches!(parsed, Err(Error::Cancelled)));
+    assert_eq!(asked, 2);
 }
