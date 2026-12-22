@@ -247,6 +247,82 @@ fn decode_member_from_reader_rejects_a_truncated_payload() {
     }
 }
 
+/// Decodes `packed`, which holds `data`, with a larger declared size, and ends
+/// it where it held `data`, as its checksum would.
+fn decode_short(decoder: &mut Unpack20, packed: &[u8], data: &[u8]) {
+    let mut out = Vec::new();
+    assert_eq!(
+        decoder.decode_member_holding_back(&mut &*packed, data.len() + 100, &mut out),
+        Err(Error::InvalidData("RAR 2.0 bitstream is truncated"))
+    );
+    let rest = data
+        .strip_prefix(&out[..])
+        .expect("only data before the padding");
+    let end = (0..decoder.ends()).find(|&end| decoder.held_back(Some(end)) == rest);
+    let end = end.unwrap_or_else(|| panic!("{} bytes have no end", data.len()));
+    decoder.end_at(end, &mut out).unwrap();
+    assert!(out == data);
+}
+
+/// `A` is the all-zero code here, so a member that ends in it, or in `B`, has
+/// several places it may end at, or one.
+#[test]
+fn the_padding_of_a_member_shorter_than_declared_is_not_decoded() {
+    let mut tables = [0; super::TABLE_COUNT];
+    tables[usize::from(b'A')] = 1;
+    tables[usize::from(b'B')] = 2;
+    tables[269] = 2;
+    // One literal at a time, bursts of them, and either side of a flush.
+    for len in (4..40).chain([700, 262_130, 262_200]) {
+        for last in *b"AB" {
+            let mut data = vec![b'A'; len];
+            for at in (0..len).step_by(3) {
+                data[at] = b'B';
+            }
+            data[len - 1] = last;
+            let tokens: Vec<_> = data
+                .iter()
+                .map(|&byte| EncodeToken::Literal(byte))
+                .collect();
+            let mut bits = BitWriter::default();
+            super::write_lz_block(&mut bits, &tokens, true, None, &tables, false).unwrap();
+            let mut decoder = Unpack20::new();
+            decode_short(&mut decoder, &bits.finish(), &data);
+            // AABAAAB under the same tables: a solid successor carries on
+            // inside the block.
+            let mut out = Vec::new();
+            decoder
+                .decode_member_from_reader(&mut &[0b0010_0001, 0][..], 7, &mut out)
+                .unwrap();
+            assert_eq!(out, b"AABAAAB", "{len}");
+            assert_eq!(decoder.current_pos(), len + 7);
+        }
+    }
+}
+
+/// An audio member's predictors go back with its output.
+#[test]
+fn the_padding_of_a_short_audio_member_leaves_its_predictors_alone() {
+    let input = interleaved_pcm_like_payload();
+    for len in input.len() - 40..input.len() {
+        let data = &input[..len];
+        let packed = super::encode_audio_member(data, 4).unwrap();
+        let mut short = Unpack20::new();
+        decode_short(&mut short, &packed, data);
+        let mut exact = Unpack20::new();
+        exact
+            .decode_member_from_reader(&mut &*packed, len, &mut Vec::new())
+            .unwrap();
+        assert_eq!(short.cur_channel, exact.cur_channel, "{len}");
+        assert_eq!(short.channel_delta, exact.channel_delta, "{len}");
+        assert_eq!(
+            format!("{:?}", short.audio),
+            format!("{:?}", exact.audio),
+            "{len}"
+        );
+    }
+}
+
 #[test]
 fn decode_member_from_reader_accepts_an_empty_member() {
     let mut decoder = Unpack20::new();

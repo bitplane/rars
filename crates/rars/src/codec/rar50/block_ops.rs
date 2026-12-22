@@ -799,6 +799,7 @@ impl BlockOps {
                         .written
                         .checked_add(filter.start)
                         .ok_or(Error::InvalidData("RAR 5 filter start overflows"))?;
+                    filter.check_within(output_size)?;
                     out.flat.filters.try_push(filter)?;
                 }
                 REPEAT_CHECK => {

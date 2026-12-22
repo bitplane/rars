@@ -64,17 +64,41 @@ impl CodecState {
         let mut packed = file
             .packed_reader_with_allowance(archive, password, allowance)
             .map_err(|error| file.map_encrypted_payload_error(password, error))?;
-        let decoded = match self.decode_split_to(&mut packed, file, solid, password, out) {
+        self.decode_verified(&mut packed, file, solid, password, out, |decoded| {
+            file.decoded_result(decoded, password)
+        })
+    }
+
+    /// Decodes `file` and has `verify` weigh the result, which for a split
+    /// member takes its last header. A member that fails leaves the state a
+    /// solid successor starts from, as far as its packed data gives it.
+    fn decode_verified(
+        &mut self,
+        packed: &mut PackedReader<'_>,
+        file: &FileHeader,
+        solid: bool,
+        password: Option<&[u8]>,
+        out: &mut impl Write,
+        verify: impl Fn(Decoded) -> Result<()>,
+    ) -> Result<()> {
+        let mut decoded = match self.decode_counted(packed, file, solid, password, out) {
             Ok(decoded) => decoded,
             Err(error) => return Err(self.past_declared(file, false).unwrap_or(error)),
         };
         let ended_early = decoded.ended_early.is_some();
-        let result = file.decoded_result(decoded, password);
+        if let Self::Unpack20(decoder) = self {
+            if let Some(result) = end_short(decoder, &decoded, out, &verify)? {
+                return result;
+            }
+            decoded = decoded.with_more(decoder.held_back(None));
+            decoder.keep_whole(out)?;
+        }
+        let result = verify(decoded);
         if result.is_err() && !ended_early {
             // The member reached its declared size and is still wrong. A
             // solid successor starts where this member's packed data ends,
             // which may be further on, if the size is what is wrong.
-            let ran_past = self.run_on(&mut packed);
+            let ran_past = self.run_on(packed);
             if let Some(error) = self.past_declared(file, ran_past) {
                 return Err(error);
             }
@@ -90,9 +114,14 @@ impl CodecState {
             Self::Unpack29(decoder) => decoder.ran_past(),
             Self::Unpack15(_) | Self::Unpack20(_) => ran_on,
         };
-        (ran_past && self.read_control().salvage()).then_some(Error::MemberRanPastDeclaredSize {
-            declared: file.unp_size,
-        })
+        // The noise a wrong password gives can end like that by chance, so an
+        // encrypted split member keeps the error that says so.
+        let noise = file.is_split_after() && file.is_encrypted();
+        (ran_past && !noise && self.read_control().salvage()).then_some(
+            Error::MemberRanPastDeclaredSize {
+                declared: file.unp_size,
+            },
+        )
     }
 
     /// Decodes the rest of a failed member's packed data into the window
@@ -136,7 +165,7 @@ impl CodecState {
                     || (file.is_split_after() && decoder.read_control.salvage());
                 decoder.decode_member_from_reader(input, target, solid, out)
             }
-            Self::Unpack20(decoder) => decoder.decode_member_from_reader(input, target, out),
+            Self::Unpack20(decoder) => decoder.decode_member_holding_back(input, target, out),
             Self::Unpack29(decoder) => {
                 if solid {
                     decoder.decode_member_from_reader(input, target, out)
@@ -156,8 +185,8 @@ impl CodecState {
             Err(error)
         }
     }
-    /// Returns the output's CRC; a split member's last header holds the one to check it against.
-    fn decode_split_to(
+    /// Decodes `file`, taking the CRC and length of its output.
+    fn decode_counted(
         &mut self,
         input: &mut PackedReader<'_>,
         file: &FileHeader,
@@ -192,6 +221,36 @@ impl CodecState {
     }
 }
 
+/// Ends a RAR 2.0 member short of all that decoded, where `verify` accepts it
+/// there and not whole, and returns what `verify` said. Its declared size is
+/// too large then, and the rest was decoded from its padding.
+fn end_short(
+    decoder: &mut Reader20State,
+    decoded: &Decoded,
+    out: &mut impl Write,
+    verify: &impl Fn(Decoded) -> Result<()>,
+) -> Result<Option<Result<()>>> {
+    let fits = |result: &Result<()>| matches!(result, Ok(()) | Err(Error::MemberEndedEarly { .. }));
+    if decoder.ends() == 0
+        || decoded.ended_early.is_none()
+            && fits(&verify(decoded.with_more(decoder.held_back(None))))
+    {
+        return Ok(None);
+    }
+    for index in 0..decoder.ends() {
+        let mut short = decoded.with_more(decoder.held_back(Some(index)));
+        short
+            .ended_early
+            .get_or_insert(Error::from(crate::codec::RAR20_ENDED_EARLY));
+        let result = verify(short);
+        if fits(&result) {
+            decoder.end_at(index, out)?;
+            return Ok(Some(result));
+        }
+    }
+    Ok(None)
+}
+
 /// Counts what passes through, for a stream that ends before its declared size.
 struct CountingWriter<'a, W: Write + ?Sized> {
     inner: &'a mut W,
@@ -217,6 +276,19 @@ pub(super) struct Decoded {
     len: u64,
     ended_early: Option<Error>,
     control: crate::read_control::ReadControl,
+}
+
+impl Decoded {
+    /// As if the member had gone on with `bytes`.
+    fn with_more(&self, bytes: &[u8]) -> Self {
+        let len = bytes.len() as u64;
+        Self {
+            crc: crate::crc32::crc32_combine(self.crc, crate::crc32::crc32(bytes), len),
+            len: self.len + len,
+            ended_early: self.ended_early.clone(),
+            control: self.control.clone(),
+        }
+    }
 }
 
 impl FileHeader {
@@ -303,19 +375,20 @@ impl<'a> DecoderSession<'a> {
         }
     }
 
-    fn decode_split_to(
+    /// Streams a split member, whose last header `verify` checks it against.
+    fn write_split_to(
         &mut self,
         input: &mut PackedReader<'_>,
         first: &FileHeader,
         out: &mut impl Write,
-    ) -> Result<Decoded> {
+        verify: impl Fn(Decoded) -> Result<()>,
+    ) -> Result<()> {
         let solid = self.file_is_solid(first);
         let password = self.password;
-        let decoded = self
-            .codec_for(first)?
-            .decode_split_to(input, first, solid, password, out)?;
+        self.codec_for(first)?
+            .decode_verified(input, first, solid, password, out, verify)?;
         self.decoded_files += 1;
-        Ok(decoded)
+        Ok(())
     }
 
     /// Decode compressed recovery data into a charged buffer.

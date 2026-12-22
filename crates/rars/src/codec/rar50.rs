@@ -1146,7 +1146,11 @@ impl ReaderState {
                             }
                         }
                         256 if mode.uses_lz() => {
-                            filters.try_push(read_filter(&mut bits, output.len())?)?;
+                            let filter = read_filter(&mut bits, output.len())?;
+                            if mode.applies_filters() {
+                                filter.check_within(output_size)?;
+                            }
+                            filters.try_push(filter)?;
                         }
                         257 if mode.uses_lz() => {
                             if self.last_length != 0 {
@@ -2157,13 +2161,7 @@ impl StreamingOutput {
         filter: PendingFilter,
         filters: &mut Option<&mut dyn FnMut(PendingFilter) -> std::result::Result<(), E>>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
-        if filter
-            .start
-            .checked_add(filter.length)
-            .is_none_or(|end| end > self.output_limit)
-        {
-            return Err(Error::InvalidData("RAR 5 filter range exceeds output").into());
-        }
+        filter.check_within(self.output_limit)?;
         match filters.as_mut() {
             Some(filters) => {
                 if self.stage.pass_through {
@@ -2869,6 +2867,22 @@ pub(crate) struct PendingFilter {
     pub(crate) length: usize,
     pub(crate) filter_type: FilterType,
     pub(crate) channels: usize,
+}
+
+impl PendingFilter {
+    /// Refuses a filter that reaches past the declared size. Every decoder
+    /// does this where it reads the record, so a damaged member stops at the
+    /// same byte with the same error however it is decoded.
+    fn check_within(&self, output_size: usize) -> Result<()> {
+        if self
+            .start
+            .checked_add(self.length)
+            .is_none_or(|end| end > output_size)
+        {
+            return Err(Error::InvalidData("RAR 5 filter range exceeds output"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

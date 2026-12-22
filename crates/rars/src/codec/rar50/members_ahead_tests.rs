@@ -366,6 +366,31 @@ fn a_damaged_member_mid_chain_fails_as_the_serial_decoder_does() {
     }
 }
 
+/// The filter ends past the declared size, which the replay finds at its record.
+#[test]
+fn a_filter_past_the_declared_size_fails_as_the_serial_decoder_does() {
+    let data = prose(60_000, 23);
+    let stream = Unpack50Encoder::new()
+        .encode_member_with_filters(
+            &data,
+            0,
+            &[FilterSpec::range(FilterKind::E8, 40_000..60_000)],
+        )
+        .unwrap();
+    let whole = |size| Member {
+        stream: stream.clone(),
+        size,
+        solid: false,
+    };
+    let (outcomes, claimed) = assert_ahead_matches_serial(&[whole(60_000), whole(59_000)]);
+    assert_eq!(claimed, [0, 1]);
+    assert_eq!(outcomes[0].output.as_ref(), Ok(&data));
+    assert_eq!(
+        outcomes[1].output.as_ref().unwrap_err(),
+        "InvalidData(\"RAR 5 filter range exceeds output\")"
+    );
+}
+
 #[test]
 fn claims_follow_the_order_members_were_offered_in() {
     let (head, _) = member(&[table_block(b'A', &[0x12], true)]);

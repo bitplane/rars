@@ -842,10 +842,41 @@ fn damage_anywhere_in_a_rar50_last_block_is_delivered_alike_on_every_path() {
     }
 }
 
-/// Lowers RAR 1.5-4 member `index`'s declared size to `size`, and reseals
+/// A filter that reaches past the declared size stops the member at its
+/// record, so every path fails it alike and delivers the same bytes.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn a_rar50_filter_past_the_declared_size_is_delivered_alike_on_every_path() {
+    let text = &members(150_000)[0].1;
+    let code = e8_code(text, 50_000);
+    let mut bytes = e8_filtered(&code, Some(text.len()), 3);
+    declare_rar50_size(&mut bytes, 0, code.len() as u64 - 100);
+    let mut first: Option<Vec<u8>> = None;
+    for &path in RAR50_PATHS {
+        let (_, outputs, failed) = salvage_on(&bytes, path, 1024);
+        assert_eq!(failed.len(), 1, "{path:?}");
+        assert!(
+            failed[0].1.contains("filter range exceeds output"),
+            "{path:?}: {failed:?}"
+        );
+        let delivered = output(&outputs, b"code.bin");
+        assert!(
+            !delivered.is_empty() && code.starts_with(delivered),
+            "{path:?}"
+        );
+        let first = first.get_or_insert_with(|| delivered.to_vec());
+        assert!(first == delivered, "{path:?}: {} bytes", delivered.len());
+    }
+}
+
+/// Lowers RAR 1.3-4 member `index`'s declared size to `size`, and reseals
 /// its header.
 fn declare_legacy_size(bytes: &mut [u8], index: usize, size: u32) {
     let (header, _) = member_ranges(bytes, index);
+    if matches!(ArchiveReader::read(bytes).unwrap(), Archive::Rar13(_)) {
+        bytes[header.start + 4..header.start + 8].copy_from_slice(&size.to_le_bytes());
+        return;
+    }
     bytes[header.start + 11..header.start + 15].copy_from_slice(&size.to_le_bytes());
     reseal(bytes, header.start, false);
 }
@@ -870,15 +901,16 @@ fn build_rar29(method: Rar29Method, solid: bool, members: &[(Vec<u8>, Vec<u8>)])
     write_compressed_archive(&entries, options).unwrap()
 }
 
-/// RAR 1.5 to 2.9 report a stream that runs past its declared size as RAR 5
+/// RAR 1.3 to 2.9 report a stream that runs past its declared size as RAR 5
 /// does, under salvage only. RAR 2.9 knows it by the end-of-file marker that
-/// doesn't follow the last byte; RAR 1.5 and 2.0, which have none, by the
+/// doesn't follow the last byte; RAR 1.3 to 2.0, which have none, by the
 /// rest of the packed data decoding on cleanly. Either way the declared bytes
 /// are delivered and a solid successor reads whole.
 #[test]
 fn a_legacy_member_that_runs_past_its_declared_size_is_reported_as_such() {
     let members = members(6000);
     let cases = [
+        ("RAR 1.3", ArchiveVersion::Rar13, None),
         ("RAR 1.5", ArchiveVersion::Rar15, None),
         ("RAR 2.0", ArchiveVersion::Rar20, None),
         ("RAR 2.9 LZ", ArchiveVersion::Rar29, Some(Rar29Method::Lz)),
@@ -905,10 +937,10 @@ fn a_legacy_member_that_runs_past_its_declared_size_is_reported_as_such() {
             extract(&archive, strict).unwrap();
             let failed = failures.take();
             assert_eq!(failed.len(), 1, "{case}: {failed:?}");
-            let expected = if version == ArchiveVersion::Rar29 {
-                "has trailing data"
-            } else {
-                "Crc32Mismatch"
+            let expected = match version {
+                ArchiveVersion::Rar29 => "has trailing data",
+                ArchiveVersion::Rar13 => "CrcMismatch",
+                _ => "Crc32Mismatch",
             };
             assert!(failed[0].1.contains(expected), "{case}: {failed:?}");
 
@@ -1070,6 +1102,167 @@ fn a_rar13_member_the_file_ends_partway_through_delivers_what_is_there() {
             }
         }
     }
+}
+
+/// A split member recovers from a wrong declared size as a whole one does,
+/// though only its last header can say that it failed.
+#[test]
+fn a_split_legacy_member_that_runs_past_its_declared_size_leaves_the_next_in_step() {
+    let all = members(6000);
+    let passwords: &[Option<&[u8]>] = if cfg!(feature = "encryption") {
+        &[None, Some(b"secret")]
+    } else {
+        &[None]
+    };
+    for version in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+    ] {
+        // The RAR 1.3 writer puts one member in a set.
+        let members = match version {
+            ArchiveVersion::Rar13 => &all[2..=2],
+            _ => &all[..],
+        };
+        // Nor does it encrypt one. RAR 2.0 fills an encrypted member up to 16
+        // bytes, and that is not known from more of its stream.
+        let passwords = match version {
+            ArchiveVersion::Rar13 | ArchiveVersion::Rar20 => &passwords[..1],
+            _ => passwords,
+        };
+        for &password in passwords {
+            let mut builder = Builder::new(version)
+                .solid(true)
+                .password(password.map(<[u8]>::to_vec))
+                .volume_size(Some(900));
+            for (name, data) in members {
+                builder
+                    .add_bytes(name.clone(), data.clone(), None, None)
+                    .unwrap();
+            }
+            let whole = builder.build_volumes(None).unwrap();
+            // At 1000, whole volumes are left over; at 5990, a few bytes are.
+            for declared in [1000, 5990] {
+                let case = format!("{version:?} encrypted={} {declared}", password.is_some());
+                let mut volumes = whole.clone();
+                assert!(declare_size_in_set(&mut volumes, b"m2.txt", declared) > 2);
+                for salvage in [false, true] {
+                    let (outputs, failed) = extract_set(&volumes, password, salvage);
+                    let failed: Vec<_> = failed
+                        .iter()
+                        .map(|(name, error)| (name.as_slice(), error.contains("MemberRanPast")))
+                        .collect();
+                    // An encrypted one may as well have had a wrong password.
+                    let said = salvage && password.is_none();
+                    assert_eq!(failed, [(b"m2.txt".as_slice(), said)], "{case}");
+                    let kept = &all[2].1[..declared as usize];
+                    assert_eq!(output(&outputs, b"m2.txt"), kept, "{case}");
+                    for (name, data) in members.iter().filter(|(name, _)| name != b"m2.txt") {
+                        assert_eq!(output(&outputs, name), data, "{case}: {name:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a wrong password decrypts to is noise, and some of it ends as cleanly
+/// as a member that ran past its declared size does.
+#[test]
+#[cfg(feature = "encryption")]
+fn a_split_legacy_member_under_a_wrong_password_is_reported_as_that() {
+    for version in [
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+    ] {
+        let mut builder = Builder::new(version)
+            .password(Some(b"secret".to_vec()))
+            .volume_size(Some(300));
+        let (name, data) = &members(3000)[0];
+        builder
+            .add_bytes(name.clone(), data.clone(), None, None)
+            .unwrap();
+        let volumes = builder.build_volumes(None).unwrap();
+        for wrong in 0..100 {
+            let wrong = format!("wrong{wrong}");
+            for salvage in [false, true] {
+                let (_, failed) = extract_set(&volumes, Some(wrong.as_bytes()), salvage);
+                assert_eq!(failed.len(), 1, "{version:?} {wrong}");
+                assert!(
+                    failed[0].1.contains("WrongPasswordOrCorruptData"),
+                    "{version:?} {wrong} salvage={salvage}: {failed:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Declares `size` in every header of `name`, and returns how many there are.
+fn declare_size_in_set(volumes: &mut [Vec<u8>], name: &[u8], size: u32) -> usize {
+    let mut found = 0;
+    for bytes in volumes {
+        let names: Vec<_> = match ArchiveReader::read(bytes).unwrap() {
+            Archive::Rar13(archive) => archive.entries.iter().map(|e| e.name.clone()).collect(),
+            Archive::Rar15To40(archive) => archive.files().map(|f| f.name.clone()).collect(),
+            _ => unreachable!("a RAR 1.3-4 archive"),
+        };
+        if let Some(index) = names.iter().position(|seen| seen == name) {
+            declare_legacy_size(bytes, index, size);
+            found += 1;
+        }
+    }
+    found
+}
+
+/// Extracts a volume set, carrying on past failed members.
+fn extract_set(
+    volumes: &[Vec<u8>],
+    password: Option<&[u8]>,
+    salvage: bool,
+) -> (Outputs, Vec<(Vec<u8>, String)>) {
+    let failures = Failures::default();
+    let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
+    let options = ArchiveReadOptions::with_optional_password(password)
+        .with_salvage(salvage)
+        .with_member_error_handler(&handler);
+    let archives: Vec<_> = volumes
+        .iter()
+        .map(|bytes| ArchiveReader::read_with_options(bytes, options).unwrap())
+        .collect();
+    let outputs = Mutex::new(Vec::new());
+    rars::extract_volumes_to_with_options(&archives, options, |meta| {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        outputs
+            .lock()
+            .unwrap()
+            .push((meta.name.clone(), Arc::clone(&buffer)));
+        Ok(Box::new(SyncCapture(buffer)) as Box<dyn Write>)
+    })
+    .unwrap();
+    let outputs = outputs.into_inner().unwrap().into_iter();
+    let outputs = outputs
+        .map(|(name, buffer)| (name, buffer.lock().unwrap().clone()))
+        .collect();
+    (outputs, failures.take())
+}
+
+/// RAR 1.3's checksum is 16 bits and hardly notices zeros, so a stream that
+/// ends before its declared size fails whatever it says, unlike RAR 1.5's.
+/// The member is still delivered, and the next one starts in step.
+#[test]
+fn a_rar13_member_whose_stream_ends_before_its_declared_size_fails() {
+    let members = members(6000);
+    let mut bytes = build(ArchiveVersion::Rar13, true, &members);
+    declare_legacy_size(&mut bytes, 2, 6100);
+    let (_, outputs, failed) = salvage(&bytes, None);
+    let [(name, error)] = &failed[..] else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(name, b"m2.txt");
+    assert!(error.contains("ended before its declared size"), "{error}");
+    assert!(outputs == members);
 }
 
 /// Where each member's block header starts.

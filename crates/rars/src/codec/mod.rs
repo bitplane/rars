@@ -116,9 +116,9 @@ impl From<std::io::Error> for Error {
     }
 }
 
-/// A RAR 1.5 stream that runs out of packed data before its declared size.
+/// A RAR 1.3 to 1.5 stream that runs out of packed data before its declared size.
 pub(crate) const RAR15_ENDED_EARLY: Error =
-    Error::InvalidData("RAR 1.5 member ended before its declared size");
+    Error::InvalidData("RAR 1.3-1.5 member ended before its declared size");
 /// A RAR 2.0 stream that runs out of packed data before its declared size.
 pub(crate) const RAR20_ENDED_EARLY: Error = Error::InvalidData("RAR 2.0 bitstream is truncated");
 /// A RAR 2.9 stream that reaches its end-of-file marker before its declared

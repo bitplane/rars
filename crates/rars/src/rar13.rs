@@ -482,6 +482,44 @@ impl Decoder15 {
         state.input_cut = input_cut;
         state.decode_member_from_reader(input, output_size, solid, out)
     }
+
+    /// Decodes a member and has `verify` weigh its checksum. A member that
+    /// reaches its declared size and fails is decoded on to the end of its
+    /// packed data, where a solid successor starts, as in RAR 1.5.
+    ///
+    /// Unlike there, a stream that ends before the declared size fails even
+    /// if the checksum matches what it held. This one is 16 bits, and zeros
+    /// at the end barely touch it: a member cut within a run of them can match.
+    fn decode_verified(
+        &mut self,
+        input: &mut PackedReader<'_>,
+        entry: &Entry,
+        solid: bool,
+        input_cut: bool,
+        out: &mut impl Write,
+        verify: impl FnOnce(Rar13Checksum) -> Result<()>,
+    ) -> Result<()> {
+        let mut checksum = Rar13Checksum::new();
+        let mut out = Rar13ChecksumWriter {
+            inner: out,
+            checksum: &mut checksum,
+        };
+        let declared = entry.header.unp_size;
+        self.decode_member_from_reader(input, declared as usize, solid, input_cut, &mut out)?;
+        let result = verify(checksum);
+        if result.is_err() {
+            let state = self.state.as_mut().expect("the member was decoded by it");
+            let ran_past = state.run_on(input);
+            // The noise a wrong password gives can end like that by chance,
+            // so an encrypted member keeps the error that says so.
+            if ran_past && !entry.is_encrypted() && self.read_control.salvage() {
+                return Err(Error::MemberRanPastDeclaredSize {
+                    declared: u64::from(declared),
+                });
+            }
+        }
+        result
+    }
 }
 impl Decoder15 {
     fn new() -> Self {
@@ -1150,20 +1188,10 @@ impl Entry {
         if self.is_stored() || self.is_empty_without_key(password) {
             return self.write_stored_to(archive, password, out, &unpack15.allowance);
         }
-        let mut checksum = Rar13Checksum::new();
-        let mut checksum_writer = Rar13ChecksumWriter {
-            inner: out,
-            checksum: &mut checksum,
-        };
         let mut packed = self.packed_reader(archive, password)?;
-        unpack15.decode_member_from_reader(
-            &mut packed,
-            self.header.unp_size as usize,
-            solid,
-            self.cut_short,
-            &mut checksum_writer,
-        )?;
-        self.check_checksum(checksum.finish())
+        unpack15.decode_verified(&mut packed, self, solid, self.cut_short, out, |checksum| {
+            self.check_checksum(checksum.finish())
+        })
     }
 
     pub fn write_to(

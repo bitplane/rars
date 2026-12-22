@@ -4,7 +4,8 @@ use crate::output_limit::OutputBudget;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::stored_copy::CopyError;
 use crate::volume_extract::{
-    check_decoded_size, settle_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
+    check_decoded_size, settle_split, LazyChain, SharedWalk, SplitFailure, SplitFormat, VolumeEnd,
+    VolumeFeed,
 };
 use std::ops::Range;
 
@@ -157,30 +158,28 @@ fn extract_split_walk(
                         None => error,
                     });
                 }
-                let decoded = {
-                    let salvage = walk.options.salvage;
+                let result = {
+                    let shared = SharedWalk::new(walk);
+                    let mut fragments = &shared;
                     let mut reader = packed_reader(
-                        LazyChain::new(&mut *walk, first_reader),
+                        LazyChain::new(&mut fragments, first_reader),
                         first,
                         password,
                         &volume.key_cache,
                         &allowance,
                         salvage,
                     )?;
-                    session.decode_split_to(&mut reader, first, &mut writer)
+                    session.write_split_to(&mut reader, first, &mut writer, |decoded| {
+                        let last = shared.last_header()?;
+                        if lazy {
+                            // Decoded to its stream's end-of-file marker.
+                            return check_decoded_size(last.unp_size, Some(decoded.len))
+                                .and_then(|()| last.crc_result(decoded.crc, password));
+                        }
+                        last.decoded_result(decoded, password)
+                    })
                 };
-                let decoded = decoded
-                    .map_err(|error| first.entry_error("extracting", walk.explain(error)))?;
-                let last = walk
-                    .finish()
-                    .map_err(|error| first.entry_error("extracting", error))?;
-                if lazy {
-                    // Decoded to its stream's end-of-file marker.
-                    return check_decoded_size(last.unp_size, Some(decoded.len))
-                        .and_then(|()| last.crc_result(decoded.crc, password))
-                        .map_err(|error| first.entry_error("extracting", walk.explain(error)));
-                }
-                last.decoded_result(decoded, password).map_err(|error| {
+                result.map_err(|error| {
                     let error = match error {
                         // The member's own CRC matched, whatever its fragments' say.
                         Error::MemberEndedEarly { .. } => error,

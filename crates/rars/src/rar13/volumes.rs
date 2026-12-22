@@ -2,7 +2,7 @@ use super::*;
 use crate::output_limit::OutputBudget;
 use crate::source::RangeReader;
 use crate::volume_extract::{
-    settle_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
+    settle_split, LazyChain, SharedWalk, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
 };
 
 impl crate::volume_extract::VolumeFamily for Archive {
@@ -102,46 +102,46 @@ fn extract_split_walk(
     options.check_cancelled()?;
     budget
         .run(&meta.name, &mut writer, |mut writer| {
-            let mut checksum = Rar13Checksum::new();
-            {
-                let mut reader = packed_reader(
-                    LazyChain::new(&mut *walk, first_reader),
-                    first.is_encrypted(),
-                    options.password,
-                )?;
-                if first.header.method == METHOD_STORE {
-                    crate::stored_copy::copy(
-                        &mut reader,
-                        u64::from(first.header.unp_size),
-                        false,
-                        &mut |chunk: &[u8]| checksum.update(chunk),
-                        &mut writer,
-                        &unpack15.allowance,
-                    )?;
-                    checksum.verify_stored_length(first.header.unp_size)?;
-                } else {
-                    let mut checksum_writer = Rar13ChecksumWriter {
-                        inner: &mut writer,
-                        checksum: &mut checksum,
-                    };
-                    // Salvaging, a missing volume ends the input, so the
-                    // last step may have run on past the bytes there are.
-                    unpack15.decode_member_from_reader(
-                        &mut reader,
-                        first.header.unp_size as usize,
-                        solid,
-                        options.salvage,
-                        &mut checksum_writer,
-                    )?;
+            let shared = SharedWalk::new(walk);
+            let mut fragments = &shared;
+            let mut reader = packed_reader(
+                LazyChain::new(&mut fragments, first_reader),
+                first.is_encrypted(),
+                options.password,
+            )?;
+            let verify = |checksum: Rar13Checksum| {
+                let last = shared.last_header()?;
+                if last.header.unp_size != first.header.unp_size {
+                    return Err(Error::InvalidHeader(
+                        "RAR 1.3 split entry unpacked size changed",
+                    ));
                 }
+                last.check_checksum(checksum.finish())
+            };
+            if first.header.method == METHOD_STORE {
+                let mut checksum = Rar13Checksum::new();
+                crate::stored_copy::copy(
+                    &mut reader,
+                    u64::from(first.header.unp_size),
+                    false,
+                    &mut |chunk: &[u8]| checksum.update(chunk),
+                    &mut writer,
+                    &unpack15.allowance,
+                )?;
+                checksum.verify_stored_length(first.header.unp_size)?;
+                verify(checksum)?;
+            } else {
+                // Salvaging, a missing volume ends the input, so the
+                // last step may have run on past the bytes there are.
+                unpack15.decode_verified(
+                    &mut reader,
+                    first,
+                    solid,
+                    options.salvage,
+                    &mut writer,
+                    verify,
+                )?;
             }
-            let last = walk.finish()?;
-            if last.header.unp_size != first.header.unp_size {
-                return Err(Error::InvalidHeader(
-                    "RAR 1.3 split entry unpacked size changed",
-                ));
-            }
-            last.check_checksum(checksum.finish())?;
             options.check_cancelled()
         })
         .map_err(|error| first.entry_error("extracting", error))

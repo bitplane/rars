@@ -2,6 +2,7 @@
 //! Reading past damage with a member error handler: a corrupt member, and a
 //! file cut short through a member or its header.
 
+use crate::fixtures::fixture;
 use crate::scratch;
 use crate::sinks;
 use crate::vint;
@@ -702,6 +703,21 @@ fn a_solid_member_whose_declared_size_is_wrong_leaves_the_rest_readable() {
             let case = format!("{version:?} declared size {delta:+}");
             check_shifted_member_two(&case, &archive, &expected, delta);
         }
+    }
+}
+
+/// The bits that pad a RAR 2.0 stream's last byte can read as symbols, which
+/// a member that declares too large a size has room for.
+#[test]
+fn rar20_padding_is_not_decoded_for_a_declared_size_that_is_too_large() {
+    for name in ["AUDIO.RAR", "AUTOREJ.RAR", "BIGLZ.RAR", "SOLID.RAR"] {
+        let bytes = std::fs::read(fixture(format!("rar15_40/rar250/{name}"))).unwrap();
+        let options = ArchiveReadOptions::new();
+        let expected = extract(&ArchiveReader::read(&bytes).unwrap(), options).unwrap();
+        let mut shifted = bytes;
+        shift_declared_size(&mut shifted, 0, 100);
+        let outputs = extract(&ArchiveReader::read(&shifted).unwrap(), options).unwrap();
+        assert!(outputs == expected, "{name}");
     }
 }
 
