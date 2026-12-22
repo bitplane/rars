@@ -77,6 +77,18 @@ pub fn drop_incomplete_members(volumes: &mut [Archive]) -> Vec<IncompleteMember>
     incomplete
 }
 
+/// Removes the fragment `volume` starts with, if it continues a member from the
+/// volume before, and returns whether that member goes on into the next volume.
+/// For a set read from a later volume, as its volumes arrive: while this returns
+/// true, the next volume starts with more of the same member.
+pub fn drop_leading_fragment(volume: &mut Archive) -> bool {
+    let (Some(first), _) = split_ends(volume) else {
+        return false;
+    };
+    remove_file(volume, End::First);
+    first.after
+}
+
 #[derive(Debug, Clone, Copy)]
 enum End {
     First,

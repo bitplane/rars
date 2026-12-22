@@ -10,8 +10,9 @@ use sinks::CollectByName;
 
 use rars::rar15_40::{write_volumes_to, CollectedVolumes, EntrySource, StreamingEntry};
 use rars::{
-    drop_incomplete_members, extract_volumes_to_with_options, Archive, ArchiveReadOptions,
-    ArchiveReader, ArchiveVersion, Builder, FeatureSet, MemberCoding, MissingPart, WriterResources,
+    drop_incomplete_members, drop_leading_fragment, extract_volumes_to_with_options, Archive,
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, FeatureSet, MemberCoding,
+    MissingPart, WriterResources,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -191,6 +192,14 @@ fn sets_with_a_volume_missing_read_every_whole_member_and_name_the_split_ones() 
             split.sort_by_key(|(name, volume, _)| (*volume, name.clone()));
             assert_eq!(reported, split, "{case}");
             assert_eq!(extract(&archives).unwrap(), whole, "{case}");
+            if run.end == count {
+                // Dropping the fragments volume by volume comes to the same.
+                let mut arriving = parse(&volumes[run.clone()]);
+                let _ = arriving
+                    .iter_mut()
+                    .any(|volume| !drop_leading_fragment(volume));
+                assert_eq!(extract(&arriving).unwrap(), whole, "{case}");
+            }
             if archives.len() > 1 {
                 let mut tested = Vec::new();
                 rars::test_volumes_with_options_and_callback(

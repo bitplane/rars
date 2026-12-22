@@ -1282,6 +1282,78 @@ fn a_later_volume_starting_with_a_whole_member_is_read_from_there() {
     panic!("no size puts the second member at the start of a volume");
 }
 
+/// Issue #1311: with the volume before the named one missing, the member
+/// that starts there is passed over and the rest of the set is read.
+#[test]
+fn a_member_that_starts_in_a_missing_volume_is_passed_over() {
+    const WARNING: &str =
+        "\nWARNING: You need to start extraction from a previous volume to unpack big.bin\n";
+    // Nothing of the lost member, which a solid set could refer back to.
+    let more = noise(29_000).split_off(20_000);
+    for (version, solid) in [
+        (ArchiveVersion::Rar50, false),
+        (ArchiveVersion::Rar50, true),
+        (ArchiveVersion::Rar29, false),
+        (ArchiveVersion::Rar29, true),
+    ] {
+        let case = format!("{version:?} solid={solid}");
+        let dir = scratch::case("unrars-cut-start");
+        let mut builder = Builder::new(version).solid(solid);
+        for (name, data) in [
+            (&b"big.bin"[..], noise(20_000)),
+            (b"mid.txt", b"middle".to_vec()),
+            (b"more.bin", more.clone()),
+            (b"z.txt", b"last".to_vec()),
+        ] {
+            builder.add_bytes(name.to_vec(), data, None, None).unwrap();
+        }
+        let volumes = builder.volume_size(Some(4096)).build_volumes(None).unwrap();
+        let name = |index: usize| match (version, index) {
+            (ArchiveVersion::Rar50, _) => format!("set.part{}.rar", index + 1),
+            (_, 0) => "set.rar".to_string(),
+            _ => format!("set.r{:02}", index - 1),
+        };
+        for (index, bytes) in volumes.iter().enumerate() {
+            fs::write(dir.join(name(index)), bytes).unwrap();
+        }
+        fs::remove_file(dir.join(name(1))).unwrap();
+        // More of the member follows in the volume after this one.
+        let named = name(2);
+        let third = rars::ArchiveReader::read_path(dir.join(&named)).unwrap();
+        assert!(third.members().next().unwrap().meta.is_split_after);
+
+        for command in ["x", "e"] {
+            let out = format!("{command}/");
+            let output = unrars(&dir, &[command, &named, &out]);
+            assert_eq!(output.status.code(), Some(6), "{case} {command}");
+            assert_eq!(stderr(&output), WARNING, "{case} {command}");
+            assert!(stdout(&output).ends_with("Total errors: 1\n"), "{case}");
+            assert_eq!(
+                files_under(&dir.join(command)),
+                ["mid.txt", "more.bin", "z.txt"],
+                "{case} {command}"
+            );
+            assert_eq!(
+                fs::read(dir.join(command).join("more.bin")).unwrap(),
+                more,
+                "{case} {command}"
+            );
+        }
+        let output = unrars(&dir, &["t", &named]);
+        assert_eq!(output.status.code(), Some(6), "{case}");
+        assert_eq!(stderr(&output), WARNING, "{case}");
+        let output = unrars(&dir, &["p", "-inul", &named, "mid.txt", "big.bin"]);
+        assert_eq!(output.status.code(), Some(6), "{case}");
+        assert_eq!(output.stdout, b"middle", "{case}");
+        // Nothing is missing that the run wants.
+        let output = unrars(&dir, &["t", &named, "z.txt"]);
+        assert_eq!(output.status.code(), Some(0), "{case}: {}", stderr(&output));
+        let output = unrars(&dir, &["t", &named, "big.bin"]);
+        assert_eq!(output.status.code(), Some(6), "{case}");
+        assert!(stdout(&output).ends_with("No files to extract\n"), "{case}");
+    }
+}
+
 /// Issue #566: `l -v` lists each volume in turn, then a grand total, and
 /// the Details line gives the volume's number.
 #[test]

@@ -660,8 +660,8 @@ struct Tally {
     aborted: bool,
     /// Files named as archives that unrar finds no archive in.
     refused: usize,
-    /// Archives whose main header unrar can't read, so it has nothing in
-    /// them to work on.
+    /// Archives unrar has nothing to work on in, for a main header it can't
+    /// read or a missing volume before them.
     unreadable: usize,
     /// The run reads more than one archive, so a listing passes over files
     /// that aren't archives without a word.
@@ -929,8 +929,27 @@ fn run_archive(
     if !listing {
         announce(out, invocation.command, path);
     }
+    // Without the volume before, unrar passes over the member this one starts
+    // inside, and goes on with the rest.
+    let cut = (!listing && archive.is_volume())
+        .then(|| archive.members().next())
+        .flatten()
+        .map(|member| member.meta)
+        .filter(|meta| meta.is_split_before);
+    let cut_goes_on = cut.as_ref().is_some_and(|meta| meta.is_split_after);
+    let passed = usize::from(cut.is_some());
+    let cut = cut.filter(|meta| invocation.selects(&meta.name, Backslash::of_meta(meta)));
+    if let Some(meta) = &cut {
+        out.error(&format!(
+            "\nWARNING: You need to start extraction from a previous volume to unpack {}",
+            display_name(&meta.name, Backslash::of_meta(meta))
+        ));
+        tally.fail(MISSING_VOLUME);
+    }
     if may_ask && !listing && password.is_none() {
-        let locked = archive.members().find(|member| {
+        // With no other member here, its password is the one the rest need.
+        let skipped = if cut_goes_on { 0 } else { passed };
+        let locked = archive.members().skip(skipped).find(|member| {
             member.meta.is_encrypted
                 && invocation.selects(&member.meta.name, Backslash::of_meta(&member.meta))
         });
@@ -953,21 +972,34 @@ fn run_archive(
             }
         }
     }
+    if passed > 0 {
+        rars::drop_leading_fragment(&mut archive);
+    }
     match invocation.command {
         Command::List(style) => {
             let password = password.as_deref().map(Vec::as_slice);
             list_volumes(invocation, out, path, archive, password, style, tally);
             tally.worked += 1;
         }
-        _ => run_members(
-            invocation,
-            out,
-            path,
-            &archive,
-            password.as_deref().map(Vec::as_slice),
-            tally,
-            read,
-        ),
+        _ => {
+            let worked = tally.worked;
+            run_members(
+                invocation,
+                out,
+                path,
+                &archive,
+                cut_goes_on,
+                password.as_deref().map(Vec::as_slice),
+                tally,
+                read,
+            );
+            // unrar doesn't count the warning where it had nothing else to do.
+            if cut.is_some() && tally.worked > worked {
+                tally.errors += 1;
+            } else if cut.is_some() {
+                tally.unreadable += 1;
+            }
+        }
     }
 }
 
@@ -2286,11 +2318,14 @@ fn later_volume(archive: &Archive, path: &Path, after: usize) -> Option<PathBuf>
 }
 
 /// Extracts, tests or prints, reading later volumes as the members reach them.
+/// With `cut_goes_on`, they start with more of a member `archive` leaves out.
+#[allow(clippy::too_many_arguments)]
 fn run_members(
     invocation: &Invocation,
     out: Out,
     path: &Path,
     archive: &Archive,
+    mut cut_goes_on: bool,
     password: Option<&[u8]>,
     tally: &mut Tally,
     read: &mut HashSet<PathBuf>,
@@ -2345,12 +2380,15 @@ fn run_members(
         volume_progress.volume_found();
         index += 1;
         announce(&next);
-        let volume = read_archive(&next, password);
+        let mut volume = read_archive(&next, password);
         if volume.as_ref().is_err_and(not_rar) {
             *lock(refused_volume) = Some(next);
             return None;
         }
         lock(read_later).push(next.clone());
+        if let (true, Ok(volume)) = (cut_goes_on, &mut volume) {
+            cut_goes_on = rars::drop_leading_fragment(volume);
+        }
         if let Ok(volume) = &volume {
             later_header_errors.fetch_add(report_header_damage(out, volume), Ordering::Relaxed);
             later_wanted.note_versions(volume);
