@@ -86,7 +86,8 @@ export class RarArchive {
    * `directory` with an `UnsafeLinkWarning` process warning; "all" makes every one as
    * stored; "skip" leaves symlinks and junctions out, without a warning, and a hard link or
    * copy to one fails as its own member. Nothing is written through a link: a later member stored under one this
-   * call made replaces it with a directory.
+   * call made replaces it with a directory, and one stored under a link that was there before
+   * is refused with `UNSAFE_ENTRY_NAME`.
    * Unlike Python by default, or `rars x --mark-of-the-web zone`, it doesn't mark the files
    * with the archive's Mark of the Web on Windows or its quarantine on macOS.
    * `volumes` gives the set's later parts as they arrive, as for `test()`.
@@ -138,7 +139,10 @@ export class RarWriter {
   /**
    * Writes the archive, or with `volumeSize` every part of the set, and returns the paths
    * written. An existing file is refused unless `overwrite: true`; a set checks every part
-   * before writing any.
+   * before writing any. With `overwrite: true`, the volumes a longer set there had past the
+   * new ones are removed too, once their headers, opened with this writer's password, show
+   * they follow on from the ones replaced; any other file that would be read as part of the
+   * new set refuses it, before anything is written.
    */
   writeTo(path: NodePath, options?: OperationOptions & { overwrite?: boolean }): Promise<readonly string[]>;
   close(): void;
@@ -174,7 +178,8 @@ export function repair(
  *
  * With `output`, a directory made if need be, the volumes are written there under their
  * `name` and `data` is undefined; an existing file is refused, before anything is written,
- * unless `overwrite: true`. Volumes a longer set there had past them are left alone.
+ * unless `overwrite: true`, which also removes the volumes a longer set there had past them,
+ * as `writeTo()` does.
  */
 export function repairVolumes(
   inputs: readonly NodeRarInput[],

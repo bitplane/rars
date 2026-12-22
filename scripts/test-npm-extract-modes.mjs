@@ -227,6 +227,40 @@ try {
     assert.equal(await exists(path.join(out, "..", "outside")), false);
   });
 
+  await check("a member under a link left by an earlier call is refused, whatever the policy", async () => {
+    const victim = fresh();
+    await mkdir(victim);
+    const out = fresh();
+    const link = await new RarWriter({ level: 0 }).addSymlink("link", victim).bytes();
+    await (await RarArchive.open(link)).extractAll(out, { symlinks: "all" });
+    const under = await RarArchive.open(await new RarWriter({ level: 0 })
+      .add("ok.txt", "ok").add("link/sub/file.txt", "under").bytes());
+    for (const overwrite of [false, true, "rename"]) {
+      const refused = await under.extractAll(out, { overwrite }).then(() => undefined, (error) => error);
+      assert.equal(refused?.code, "UNSAFE_ENTRY_NAME");
+      assert.equal(refused.message,
+        "while extracting entry 'link/sub/file.txt': unsafe archive path crosses symlink");
+      assert.equal(refused.written.length, 1);
+      assert.deepEqual(await readdir(victim), []);
+      await rm(refused.written[0]);
+    }
+    assert.equal(await readlink(path.join(out, "link")), victim);
+  });
+
+  // Elsewhere a hard link to a symlink can be one to what it points at.
+  if (process.platform === "linux") {
+    await check("a member under a hard link to a made link is refused", async () => {
+      const victim = fresh();
+      await mkdir(victim);
+      const bytes = redirect(await new RarWriter({ level: 0 })
+        .addSymlink("link", victim).addSymlink("hard", "link").add("hard/file.txt", "under").bytes(),
+      "hard", HARD_LINK);
+      await assert.rejects((await RarArchive.open(bytes)).extractAll(fresh(), { symlinks: "all" }),
+        (error) => error.code === "UNSAFE_ENTRY_NAME");
+      assert.deepEqual(await readdir(victim), []);
+    });
+  }
+
   await check("symlinks takes only its three values", async () => {
     const archive = await linksArchive(fresh());
     await assert.rejects(archive.extractAll(fresh(), { symlinks: "none" }), TypeError);

@@ -2412,7 +2412,22 @@ fn run_members(
         }
         Err(error) => {
             tally.errors += 1;
-            tally.fail(report_failure(out, archive, path, &error));
+            let uncreated = failures
+                .uncreated
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner);
+            tally.fail(match uncreated {
+                Some(line) => {
+                    out.error(&format!("{line}\n{}", io_reason(&error)));
+                    if matches!(error.root_cause(), rars::Error::Io(io)
+                        if io.kind == std::io::ErrorKind::IsADirectory)
+                    {
+                        out.error("Directory with such name already exists");
+                    }
+                    CREATE
+                }
+                None => report_failure(out, archive, path, &error),
+            });
             if let Some((member, encrypted)) = cut {
                 let member = display_name(&member, Backslash::of_name(archive, &member));
                 out.error(
@@ -2488,6 +2503,8 @@ struct Failures<'r> {
     code: AtomicI32,
     /// One of our own callbacks failed, and its error ends the run.
     callback_failed: AtomicBool,
+    /// unrar's line for the output the run ended on, if it couldn't be created.
+    uncreated: Mutex<Option<String>>,
 }
 
 /// What to do about a member that failed.
@@ -2509,6 +2526,7 @@ impl<'r> Failures<'r> {
             count: AtomicUsize::new(0),
             code: AtomicI32::new(OK),
             callback_failed: AtomicBool::new(false),
+            uncreated: Mutex::new(None),
         }
     }
 
@@ -2553,6 +2571,22 @@ impl<'r> Failures<'r> {
             self.callback_failed.store(true, Ordering::Relaxed);
         }
         result
+    }
+
+    /// [`Self::callback`] for one that creates outputs, `member`'s or one opened
+    /// before it: notes which an I/O error is about.
+    fn creating<T>(
+        &self,
+        made: &Mutex<MadeDirectories>,
+        member: Option<&rars::ExtractedEntryMeta>,
+        result: rars::Result<T>,
+    ) -> rars::Result<T> {
+        if let Err(error) = &result {
+            if error.kind() == ErrorKind::Io {
+                *lock(&self.uncreated) = lock(made).uncreated(member, error);
+            }
+        }
+        self.callback(result)
     }
 
     /// Whether a member failed before any of its data was read: a RAR 5
@@ -2729,7 +2763,7 @@ where
             };
             let missing = lock(&made).missing(&written);
             let before = state.opened();
-            let writer = failures.callback(state.open_settled(&written))?;
+            let writer = failures.creating(&made, Some(&*written), state.open_settled(&written))?;
             opened(&state, before, &meta.name, false, missing);
             Ok(Box::new(Counted {
                 writer,
@@ -2776,7 +2810,7 @@ where
             let missing = lock(&made).missing(&written);
             let before = state.opened();
             let skipped = state.skipped_links();
-            failures.callback(state.create_link(&written, link))?;
+            failures.creating(&made, Some(&*written), state.create_link(&written, link))?;
             opened(&state, before, &meta.name, true, missing);
             if state.skipped_links() > skipped {
                 out.error(&format!(
@@ -2796,7 +2830,7 @@ where
                 // Its line ends before publishing it can name a renamed output.
                 progress.settle();
             }
-            if failures.callback(lock(&state).settle(verified))? {
+            if failures.creating(&made, None, lock(&state).settle(verified))? {
                 failures.callback_failed.store(true, Ordering::Relaxed);
             }
             Ok(())
@@ -2816,14 +2850,15 @@ where
     let mut state = state
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Err(error) = result.and_then(|()| state.queued_failure()) {
+    if let Err(error) = result.and_then(|()| failures.creating(&made, None, state.queued_failure()))
+    {
         // The extraction error wins over one ending the run.
         let _ = state.abandon();
         return Err(error);
     }
     progress.settle();
     let passed_over = state.kept_existing() + question.take_kept() + state.skipped_unnamed();
-    let outputs = state.publish()?;
+    let outputs = failures.creating(&made, None, state.publish())?;
     restore_output_metadata(&outputs)?;
     Ok(Extracted {
         all_kept: passed_over > 0 && outputs.iter().all(|output| output.meta.is_directory),
@@ -2918,6 +2953,36 @@ impl MadeDirectories {
             }
         }
         lines
+    }
+
+    /// How unrar says it couldn't create the output `error` is about: that of
+    /// the member it names, or else of `member`.
+    fn uncreated(
+        &self,
+        member: Option<&rars::ExtractedEntryMeta>,
+        error: &rars::Error,
+    ) -> Option<String> {
+        let named = rars::output_staging::failed_entry_name(error);
+        let meta = match (named, member) {
+            (Some(name), Some(member)) if member.name == name => member.clone(),
+            (Some(name), _) => rars::ExtractedEntryMeta::new(name.to_vec(), None, 0, false),
+            (None, member) => member?.clone(),
+        };
+        let (_, relative) = rars::extract_engine::member_output_path(
+            &meta,
+            self.family,
+            None,
+            rars::filename::NameRules::host(),
+        )
+        .ok()??;
+        let relative = if self.flat {
+            rars::output_staging::flat_relative(&relative)
+        } else {
+            relative
+        };
+        let shown = shown_output(&meta.name, &self.destination.join(relative));
+        let kind = if meta.is_directory { "directory " } else { "" };
+        Some(format!("Cannot create {kind}{shown}"))
     }
 
     /// `member` without its last `levels` components.

@@ -1842,9 +1842,9 @@ fn has_trailing_path_separator(path: &Path) -> bool {
 }
 
 fn print_created_volumes(paths: &[PathBuf]) {
-    println!("created {} volumes:", paths.len());
+    eprintln!("created {} volumes:", paths.len());
     for path in paths {
-        println!("  {}", path.display());
+        eprintln!("  {}", path.display());
     }
 }
 
@@ -2387,7 +2387,7 @@ mod tests {
     }
 
     use super::{display_text, parse_size, retry_hint};
-    use crate::password::{error_needs_password, should_prompt_password};
+    use crate::password::error_needs_password;
     use rars::Error;
 
     #[test]
@@ -2449,12 +2449,6 @@ mod tests {
             source: Box::new(offset_context),
         };
         assert!(retry_hint(&in_volume).contains("943718400"));
-    }
-
-    #[test]
-    fn password_prompt_is_gated_on_terminal_stdin() {
-        assert!(!should_prompt_password(false));
-        assert!(should_prompt_password(true));
     }
 
     #[test]

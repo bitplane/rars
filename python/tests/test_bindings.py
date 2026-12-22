@@ -320,6 +320,21 @@ def test_file_attr_kind_reads_the_host_number_for_its_family(format):
     assert infos["dos"].file_attr_kind == rars.AttributeKind.DOS
 
 
+@pytest.mark.parametrize("format", ["rar14", "rar29", "rar50"])
+@pytest.mark.parametrize("level", [0, 3])
+def test_member_info_tells_links_and_stored_data(format, level):
+    builder = rars.RarBuilder(version=format, level=level)
+    builder.add_bytes(b"x" * 1000, "file")
+    if format != "rar14":
+        builder.add_unix_symlink("link", "file")
+    archive = rars.RarFile(builder.to_bytes())
+    file, *links = archive.infolist()
+    assert file.is_stored is (level == 0)
+    assert file.is_link is False
+    assert [info.is_link for info in links] == [True] * (format != "rar14")
+    assert [archive.readlink(info) for info in links] == [b"file"] * len(links)
+
+
 def test_writers_refuse_an_existing_file_unless_told_to_overwrite(tmp_path):
     builder = rars.RarBuilder(level=0)
     builder.add_bytes(b"payload", "file")

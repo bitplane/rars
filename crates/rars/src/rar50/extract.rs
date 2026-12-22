@@ -1153,7 +1153,12 @@ impl member_batches::Family for Archive {
         options: &crate::ArchiveReadOptions<'_>,
     ) -> Result<()> {
         file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
-        file.check_output_limit(budget)
+        file.check_output_limit(budget)?;
+        if options.password_before_open && file.encrypted {
+            file.encryption_keys_cached(options.password, &self.key_cache)
+                .map_err(|error| file.entry_error("decoding", error))?;
+        }
+        Ok(())
     }
 
     fn write(

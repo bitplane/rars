@@ -10,8 +10,53 @@ use crate::{Archive, ArchiveReadOptions, ArchiveReader, Result};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
+use std::hash::Hash;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// The folder a volume set is written in, as [`leftover_volumes_in`] sees it.
+pub trait SetFolder {
+    /// The same for every name of one file.
+    type Identity: Eq + Hash;
+
+    /// Whether anything has the name, even a symlink that leads nowhere.
+    fn exists(&self, path: &Path) -> io::Result<bool>;
+
+    /// `None` where it can't be told.
+    fn identity(&self, path: &Path) -> Option<Self::Identity>;
+
+    /// The files named as volumes of the set `volume` belongs to.
+    fn set_of(&self, volume: &Path) -> Vec<PathBuf>;
+
+    /// The volume's headers, or `None` if they can't be read.
+    fn read(&self, path: &Path, options: ArchiveReadOptions<'_>) -> Option<Archive>;
+}
+
+struct OnDisk;
+
+impl SetFolder for OnDisk {
+    type Identity = FileIdentity;
+
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn identity(&self, path: &Path) -> Option<FileIdentity> {
+        FileIdentity::of(path).ok()
+    }
+
+    fn set_of(&self, volume: &Path) -> Vec<PathBuf> {
+        volume_name::find_set(volume)
+    }
+
+    fn read(&self, path: &Path, options: ArchiveReadOptions<'_>) -> Option<Archive> {
+        ArchiveReader::read_path_with_options(path, options).ok()
+    }
+}
 
 /// The volumes of an older set that a new one of `total` volumes, named by
 /// `name`, replaces only in part, in order. The caller removes them once the
@@ -26,23 +71,29 @@ pub fn leftover_volumes(
     total: usize,
     password: Option<&[u8]>,
 ) -> Result<Vec<PathBuf>> {
+    leftover_volumes_in(&OnDisk, name, total, password)
+}
+
+/// [`leftover_volumes`] for a caller that reaches the files its own way.
+pub fn leftover_volumes_in<F: SetFolder>(
+    folder: &F,
+    name: impl Fn(usize) -> Option<PathBuf>,
+    total: usize,
+    password: Option<&[u8]>,
+) -> Result<Vec<PathBuf>> {
     let mut leftovers = Vec::new();
     let mut names: HashSet<OsString> = HashSet::new();
     let mut files = HashSet::new();
     for index in 0.. {
         let Some(path) = name(index) else { break };
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if index < total {
-                    continue;
-                }
-                break;
+        if !folder.exists(&path)? {
+            if index < total {
+                continue;
             }
-            Err(error) => return Err(error.into()),
+            break;
         }
         names.extend(path.file_name().map(OsString::from));
-        files.extend(FileIdentity::of(&path).ok());
+        files.extend(folder.identity(&path));
         if index >= total {
             leftovers.push(path);
         }
@@ -50,14 +101,14 @@ pub fn leftover_volumes(
     // The second volume's name, unlike the first's, always tells the set's.
     if let Some(second) = name(1) {
         // Any other file a reader takes for one of the set's volumes.
-        let beside = volume_name::find_set(&second).into_iter().filter(|path| {
-            fs::symlink_metadata(path).is_ok()
+        let beside = folder.set_of(&second).into_iter().filter(|path| {
+            folder.exists(path).is_ok_and(|exists| exists)
                 && !volume_name::parse(path).is_some_and(|name| name.self_extracting)
         });
         for path in beside {
             let known = path.file_name().is_some_and(|name| names.contains(name))
                 // Another case of the same name, where the file system ignores it.
-                || FileIdentity::of(&path).is_ok_and(|file| files.contains(&file));
+                || folder.identity(&path).is_some_and(|file| files.contains(&file));
             if !known {
                 return Err(unknown(&path));
             }
@@ -66,10 +117,8 @@ pub fn leftover_volumes(
     if leftovers.is_empty() {
         return Ok(leftovers);
     }
-    let read = |path: &Path| {
-        let options = ArchiveReadOptions::with_optional_password(password);
-        ArchiveReader::read_path_with_options(path, options).ok()
-    };
+    let read =
+        |path: &Path| folder.read(path, ArchiveReadOptions::with_optional_password(password));
     let mut previous = total
         .checked_sub(1)
         .and_then(&name)

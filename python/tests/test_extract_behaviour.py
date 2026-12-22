@@ -12,7 +12,12 @@ from test_extract_links import FILE_COPY, HARD_LINK, redirect
 TABLE = Path(__file__).resolve().parents[2] / "crates/rars/tests/fixtures/extract_behaviour.json"
 CASES = json.loads(TABLE.read_text())["cases"]
 # "io" is any other filesystem error: which errno a file and directory clash gives is the OS's choice.
-ERRORS = {"exists": FileExistsError, "invalid": rars.BadRarFile, "io": OSError}
+ERRORS = {
+    "exists": FileExistsError,
+    "invalid": rars.BadRarFile,
+    "io": OSError,
+    "unsafe": rars.UnsafeArchivePath,
+}
 
 
 def build(members):

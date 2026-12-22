@@ -324,6 +324,60 @@ await check("repairVolumes rebuilds a missing volume of either format", async ()
   }
 });
 
+await check("a set written over a longer one leaves none of its volumes", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "rars-leftovers-"));
+  const refusal = (file) => (error) => error instanceof RarError && error.code === "IO"
+    && error.message.includes(path.basename(file));
+  const contents = (paths) => Promise.all(paths.map((file) => readFile(file)));
+  try {
+    for (const settings of [
+      { version: "rar14" }, { version: "rar29" }, { version: "rar50" },
+      { version: "rar29", password: "secret", encryptHeaders: true },
+      { version: "rar50", password: "secret", encryptHeaders: true },
+    ]) {
+      const root = await mkdtemp(path.join(directory, "set-"));
+      const first = path.join(root, "set.rar");
+      const set = (length, options = settings) => new RarWriter({ ...options, level: 0, volumeSize: 1024 })
+        .add("a.bin", new Uint8Array(length).fill(7));
+      const long = await set(6000).writeTo(first);
+      const short = await set(1500).writeTo(first, { overwrite: true });
+      assert.ok(long.length > short.length && short.length > 1, JSON.stringify(settings));
+      assert.deepEqual((await readdir(root)).sort(), short.map((file) => path.basename(file)).sort());
+      const archive = await RarArchive.open(short[0], { password: settings.password });
+      assert.deepEqual(archive.volumePaths, short);
+      assert.equal((await archive.entries[0].bytes()).length, 1500);
+      archive.close();
+
+      // One that can't be tied to the old set refuses the new one.
+      await set(6000).writeTo(first, { overwrite: true });
+      await writeFile(long.at(-1), "notes");
+      let before = await contents(long);
+      await assert.rejects(set(1500).writeTo(first, { overwrite: true }), refusal(long.at(-1)));
+      assert.deepEqual(await contents(long), before);
+      if (settings.password === undefined) continue;
+      await set(6000).writeTo(first, { overwrite: true });
+      before = await contents(long);
+      await assert.rejects(set(1500, { version: settings.version }).writeTo(first, { overwrite: true }), RarError);
+      assert.deepEqual(await contents(long), before);
+    }
+
+    const fixtures = path.join(here, "..", "crates", "rars", "tests", "fixtures", "rar50");
+    const name = (index) => `multivol_rev.part${index}.rar`;
+    const given = [path.join(fixtures, "multivol_rev.part1.rev"),
+      ...[1, 3, 4, 5].map((index) => path.join(fixtures, name(index)))];
+    const output = await mkdtemp(path.join(directory, "repaired-"));
+    const parts = await new RarWriter({ level: 0, volumeSize: 1024 }).add("a.bin", new Uint8Array(6000)).volumes();
+    assert.ok(parts.length > 5 && parts.length < 10);
+    for (const [index, part] of parts.entries()) await writeFile(path.join(output, name(index + 1)), part);
+    await repairVolumes(given, { output, overwrite: true });
+    assert.deepEqual((await readdir(output)).sort(), [1, 2, 3, 4, 5].map(name));
+    await writeFile(path.join(output, name(6)), "notes");
+    await assert.rejects(repairVolumes(given, { output, overwrite: true }), refusal(name(6)));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 await check("checkPassword finds the right candidate and opens the archive", async () => {
   for (const encryptHeaders of [false, true]) {
     const bytes = await new RarWriter({ password: "right", encryptHeaders }).add("a.txt", HELLO).bytes();
@@ -533,6 +587,17 @@ await check("directories, links and every time round-trip", async () => {
     (error) => error instanceof RarError);
   assert.throws(() => new RarWriter().addSymlink("link", ""), TypeError);
   assert.throws(() => new RarWriter().addDirectory("a").addDirectory("a"), (error) => error.code === "DUPLICATE_ENTRY");
+});
+
+await check("entries carry the stored host and attributes", async () => {
+  // RAR 1.4 records no host and this writer gives it DOS attributes, whatever the mode.
+  for (const [format, unixHost, attr] of [["rar14", undefined, 0x20], ["rar29", 3, 0o100640], ["rar50", 1, 0o100640]]) {
+    const archive = await RarArchive.open(await new RarWriter({ version: format, level: 0 })
+      .add("unix", HELLO, { mode: 0o640 }).add("dos", HELLO).bytes());
+    assert.deepEqual(archive.entries.map((entry) => [entry.hostOs, entry.fileAttr]),
+      [[unixHost, attr], [unixHost && 0, 0x20]], format);
+    archive.close();
+  }
 });
 
 await check("member comments round-trip", async () => {

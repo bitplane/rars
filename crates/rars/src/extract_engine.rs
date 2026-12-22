@@ -600,6 +600,7 @@ impl<'a> ExtractEngine<'a> {
                     &root,
                     &staged,
                     meta.is_directory,
+                    staged::file_create_mode(meta, self.restore_modes),
                     policy,
                     self.publisher.state().renames(),
                 )

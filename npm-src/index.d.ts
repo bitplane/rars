@@ -245,6 +245,13 @@ export class RarEntry {
   readonly atime?: Date;
   readonly birthtime?: Date;
   readonly crc32?: number;
+  /**
+   * The stored host number; absent before RAR 1.5, which records none. RAR 5 numbers hosts
+   * differently from RAR 1.5 to 4.x: Windows is 0 and Unix 1, not 2 and 3.
+   */
+  readonly hostOs?: number;
+  /** The stored attributes: a Unix `st_mode` from a Unix host, DOS attribute bits from DOS or Windows. */
+  readonly fileAttr: number;
   readonly isDirectory: boolean;
   readonly isEncrypted: boolean;
   readonly isStored: boolean;

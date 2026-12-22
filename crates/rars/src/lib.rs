@@ -393,6 +393,10 @@ pub struct ArchiveReadOptions<'a> {
     pub salvage: bool,
     /// Set by [`Self::with_member_error_handler`].
     pub(crate) member_errors: Option<extraction_control::MemberErrorHandler<'a>>,
+    /// Fail a RAR 5 member the password doesn't open before its output is
+    /// opened, for callers that keep a failed member's output: opening it in
+    /// place would already have emptied the file there.
+    pub(crate) password_before_open: bool,
 }
 
 impl<'a> ArchiveReadOptions<'a> {

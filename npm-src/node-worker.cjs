@@ -58,6 +58,25 @@ function linkOrCopy(source, target) {
   return false;
 }
 
+// What the core asks of the folder a volume set goes into, to find what an older, longer
+// set leaves past the new one: the names in it, which file a name is, and a file's bytes.
+async function setFolder(directory) {
+  const fsSync = require("node:fs");
+  const quiet = { bigint: true, throwIfNoEntry: false };
+  return [
+    await fs.readdir(directory).catch(() => []),
+    (name) => {
+      const file = path.join(directory, name);
+      let found = fsSync.lstatSync(file, quiet);
+      if (found === undefined) return undefined;
+      // A link that leads nowhere is still there.
+      try { found = fsSync.statSync(file, quiet) ?? found; } catch {}
+      return `${found.dev}:${found.ino}`;
+    },
+    (name) => new Uint8Array(fsSync.readFileSync(path.join(directory, name))),
+  ];
+}
+
 let temporaries = 0;
 // A new name beside `target`. It leaves out the target's own, which can be as long as the
 // file system allows.
@@ -217,6 +236,33 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
       try { fsSync.unlinkSync(file); } catch { fsSync.rmdirSync(file); }
     }
   }
+  // Makes the directories down to `directory`, refusing a symlink or junction on the way as
+  // the core does, so a member is never written through one. Each is made alone: made with
+  // its parents, one could land beyond a link put there meanwhile.
+  function makeDirectories(entry, directory) {
+    fsSync.mkdirSync(root, { recursive: true });
+    let current = root;
+    for (const part of path.relative(root, directory).split(path.sep).filter(Boolean)) {
+      current = path.join(current, part);
+      let found = fsSync.lstatSync(current, { throwIfNoEntry: false });
+      if (found === undefined) {
+        try {
+          fsSync.mkdirSync(current);
+          continue;
+        } catch (error) {
+          if (error.code !== "EEXIST") throw error;
+          found = fsSync.lstatSync(current);
+        }
+      }
+      if (found.isSymbolicLink()) {
+        throw Object.assign(
+          new Error(`while extracting entry '${entry.stored}': unsafe archive path crosses symlink`),
+          { code: "UNSAFE_ENTRY_NAME" });
+      }
+      // Fails, as a file is in the way.
+      if (!found.isDirectory()) fsSync.mkdirSync(directory, { recursive: true });
+    }
+  }
   function setTime(file, mtime) {
     if (!restoreTimes || mtime === undefined) return;
     // utimesSync takes a negative number for the current time, but not a Date before 1970.
@@ -252,7 +298,7 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
       replaceMadeLinks(entry.path, entry.isDirectory === true);
       const mode = modes ? entry.mode : undefined;
       if (entry.link) {
-        fsSync.mkdirSync(path.dirname(target), { recursive: true });
+        makeDirectories(entry, path.dirname(target));
         const placed = link(entry, target);
         if (entry.link.kind === "symlink" || entry.link.kind === "junction") {
           madeLinks.add(path.relative(root, placed).split(path.sep).join("/"));
@@ -271,11 +317,11 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
         return;
       }
       if (entry.isDirectory) {
-        fsSync.mkdirSync(target, { recursive: true });
+        makeDirectories(entry, target);
         directories.push([target, entry.mtime, mode]);
         return;
       }
-      fsSync.mkdirSync(path.dirname(target), { recursive: true });
+      makeDirectories(entry, path.dirname(target));
       const temporary = temporaryBeside(target);
       try {
         const descriptor = fsSync.openSync(temporary, "wx");
@@ -388,13 +434,21 @@ startWorker({
   writeAtomic,
   refuseExisting,
   extractor,
+  setFolder,
+  remove: (file) => fs.rm(file, { force: true }),
   nextVolume,
   posix: process.platform !== "win32",
-  async writeVolumes(firstPath, parts, format, overwrite) {
+  async writeVolumes(firstPath, parts, format, overwrite, password) {
     // Validate the whole set before publishing any volume.
     const paths = volumePaths(firstPath, parts.length, format);
     if (!overwrite) for (const file of paths) await refuseExisting(file);
+    const directory = path.dirname(firstPath);
+    const leftovers = overwrite
+      ? wasm.leftoverVolumes(path.basename(firstPath), parts.length, format, password,
+        ...await setFolder(directory))
+      : [];
     await Promise.all(parts.map((part, index) => writeAtomic(paths[index], part, overwrite)));
+    for (const name of leftovers) await fs.rm(path.join(directory, name), { force: true });
     return paths;
   },
 });

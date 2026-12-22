@@ -1228,6 +1228,8 @@ struct RarInfo {
     #[pyo3(get)]
     is_encrypted: bool,
     #[pyo3(get)]
+    is_stored: bool,
+    #[pyo3(get)]
     is_solid: bool,
     #[pyo3(get)]
     is_split_before: bool,
@@ -1237,6 +1239,8 @@ struct RarInfo {
     #[pyo3(get)]
     file_attr: u64,
     is_directory: bool,
+    #[pyo3(get)]
+    is_link: bool,
     is_redirection: bool,
     has_payload: bool,
     /// The volume the member starts in, counting the first as 0; Python counts from 1.
@@ -1464,7 +1468,7 @@ impl RarFile {
                 .salvage = true;
         }
         let options = call_options.as_ref();
-        let password = py_password(password)?;
+        let password = py_optional_bytes(password)?;
         let volumes = stored_volumes(
             volumes,
             options.and_then(|options| options.cancellation.as_ref()),
@@ -1646,7 +1650,7 @@ impl RarFile {
         let Overwrite(overwrite) = overwrite;
         let target = self.resolve_index(py, member)?;
         let out_dir = path.unwrap_or_else(|| PathBuf::from("."));
-        let password = py_password(password)?.or_else(|| self.password.clone());
+        let password = py_optional_bytes(password)?.or_else(|| self.password.clone());
         let progress = ReadProgress::new(options, "extracting");
         let mut options = watched(
             &progress,
@@ -1683,7 +1687,7 @@ impl RarFile {
             py.detach(|| {
                 extract_archive(
                     &self.archive,
-                    Some(&target),
+                    Some(&HashSet::from([target])),
                     &out_dir,
                     options,
                     mode,
@@ -1723,7 +1727,8 @@ impl RarFile {
     /// directory needn't be writable. A file a failed or cut-off member was
     /// writing is removed, as a staged one is, even where it replaced an
     /// existing file. An existing link or special file at a
-    /// destination is still refused.
+    /// destination is still refused, but on Windows a file with other hard
+    /// links isn't: writing it changes them all.
     ///
     /// `overwrite` is `False` to refuse an existing file, `True` to replace it,
     /// or `"rename"` to write beside it as `name(N).ext`. `flatten=True` writes
@@ -1810,7 +1815,7 @@ impl RarFile {
             mark_of_the_web: mark_of_the_web.0,
         };
         let out_dir = path.unwrap_or_else(|| PathBuf::from("."));
-        let password = py_password(password)?.or_else(|| self.password.clone());
+        let password = py_optional_bytes(password)?.or_else(|| self.password.clone());
         let selected = members
             .map(|members| {
                 members
@@ -1907,7 +1912,8 @@ impl RarFile {
         self.check_open()?;
         let call_options = self.call_options(options, progress, cancellation, volumes.is_some())?;
         let options = call_options.as_ref();
-        let password = py_password(password)?.or_else(|| self.password.clone());
+        check_read_options_cancellation(options)?;
+        let password = py_optional_bytes(password)?.or_else(|| self.password.clone());
         let progress = ReadProgress::new(options, "testing");
         let mut options = watched(
             &progress,
@@ -2005,7 +2011,8 @@ impl RarFile {
         self.check_open()?;
         let call_options = self.call_options(options, None, cancellation, false)?;
         let options = call_options.as_ref();
-        let password = py_password(password)?.or_else(|| self.password.clone());
+        check_read_options_cancellation(options)?;
+        let password = py_optional_bytes(password)?.or_else(|| self.password.clone());
         py.detach(|| {
             self.archive
                 .comment_with_options(self.extraction_options(options, password.as_deref()))
@@ -2033,7 +2040,7 @@ impl RarFile {
         let options = call_options.as_ref();
         check_read_options_cancellation(options)?;
         let index = self.resolve_index(py, member)?;
-        let password = py_password(password)?.or_else(|| self.password.clone());
+        let password = py_optional_bytes(password)?.or_else(|| self.password.clone());
         let options = self.extraction_options(options, password.as_deref());
         let (archive, index) = self.member_volume(py, index, options)?;
         py.detach(|| archive.member_comment_at_with_options(index, options))
@@ -2056,7 +2063,7 @@ impl RarFile {
         let options = call_options.as_ref();
         check_read_options_cancellation(options)?;
         let index = self.resolve_index(py, member)?;
-        let password = py_password(password)?.or_else(|| self.password.clone());
+        let password = py_optional_bytes(password)?.or_else(|| self.password.clone());
         let options = self.extraction_options(options, password.as_deref());
         let (archive, index) = self.member_volume(py, index, options)?;
         let member = archive
@@ -2748,7 +2755,7 @@ impl RarFile {
                 "on_member_error can't be combined with reading a member in a later volume; testrar and extractall can carry on past those",
             ));
         }
-        let password = py_password(password)?.or_else(|| self.password.clone());
+        let password = py_optional_bytes(password)?.or_else(|| self.password.clone());
         let progress = ReadProgress::new(options, "reading");
         let mut options = watched(
             &progress,
@@ -3188,7 +3195,7 @@ impl RarBuilder {
         resources: Option<&WriterResources>,
     ) -> PyResult<Self> {
         let format = parse_version(version)?;
-        let password = py_password(password)?;
+        let password = py_optional_bytes(password)?;
         let comment = py_optional_bytes(comment)?;
         let level = u8::try_from(level)
             .ok()
@@ -3319,7 +3326,7 @@ impl RarBuilder {
                 encoding: options.map_or(archive.encoding, |options| options.encoding),
                 archive: archive.archive.clone(),
                 path: archive.path.clone(),
-                password: py_password(password)?.or_else(|| archive.password.clone()),
+                password: py_optional_bytes(password)?.or_else(|| archive.password.clone()),
                 options: ReadOptions::for_call(
                     options
                         .or(archive.options.as_ref())
@@ -3858,7 +3865,7 @@ fn check_password(
     if needs_password {
         for candidate in candidates.try_iter()? {
             let candidate = candidate?;
-            let password = py_password(Some(&candidate))?.unwrap_or_default();
+            let password = py_optional_bytes(Some(&candidate))?.unwrap_or_default();
             match py
                 .detach(|| probe.check(&password, read_options))
                 .map_err(map_error)?
@@ -3920,7 +3927,7 @@ fn repair(
     if let Some(output) = &output {
         refuse_existing(output, overwrite)?;
     }
-    let password = py_password(password)?;
+    let password = py_optional_bytes(password)?;
     let source = archive_input(source, cancellation.map(|token| &token.inner))?;
     check_python_cancellation(cancellation)?;
     py.detach(|| {
@@ -4396,19 +4403,6 @@ fn type_name(value: &Bound<'_, PyAny>) -> String {
         .map_or_else(|_| "?".into(), |name| name.to_string())
 }
 
-fn py_password(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<u8>>> {
-    match value {
-        None => Ok(None),
-        Some(value) => {
-            if let Ok(bytes) = value.extract::<Vec<u8>>() {
-                Ok(Some(bytes))
-            } else {
-                Ok(Some(value.extract::<String>()?.into_bytes()))
-            }
-        }
-    }
-}
-
 fn py_optional_bytes(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<u8>>> {
     match value {
         None => Ok(None),
@@ -4450,34 +4444,6 @@ fn check_read_options_cancellation(options: Option<&ReadOptions>) -> PyResult<()
         return Err(map_error(rars_rs::Error::Cancelled));
     }
     Ok(())
-}
-
-trait Selection {
-    fn contains_member(&self, index: usize, name: &[u8]) -> bool;
-}
-
-impl Selection for Vec<u8> {
-    fn contains_member(&self, _index: usize, name: &[u8]) -> bool {
-        self.as_slice() == name
-    }
-}
-
-impl Selection for HashSet<Vec<u8>> {
-    fn contains_member(&self, _index: usize, name: &[u8]) -> bool {
-        self.contains(name)
-    }
-}
-
-impl Selection for usize {
-    fn contains_member(&self, index: usize, _name: &[u8]) -> bool {
-        *self == index
-    }
-}
-
-impl Selection for HashSet<usize> {
-    fn contains_member(&self, index: usize, _name: &[u8]) -> bool {
-        self.contains(&index)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -4555,7 +4521,15 @@ impl<'a, 'py> FromPyObject<'a, 'py> for UnixSeconds {
             ));
         }
         let whole = seconds.floor();
-        let nanoseconds = ((seconds - whole) * 1e9).round().min(999_999_999.0) as u32;
+        // Outside 1970 to 2106 RAR 5 stores a time in steps of 100 nanoseconds,
+        // which a float that size can't name exactly.
+        let step = if (0.0..=f64::from(u32::MAX)).contains(&whole) {
+            1.0
+        } else {
+            100.0
+        };
+        let nanoseconds = ((seconds - whole) * 1e9 / step).round() * step;
+        let nanoseconds = nanoseconds.min(1e9 - step) as u32;
         Ok(Self(
             rars_rs::Timestamp::new(whole as i64, nanoseconds)
                 .ok_or_else(|| PyValueError::new_err("time is out of range"))?,
@@ -4715,9 +4689,9 @@ impl Outputs for ExtractOutputs<'_> {
     }
 }
 
-fn extract_archive<S: Selection>(
+fn extract_archive(
     archive: &rars_rs::Archive,
-    selected: Option<&S>,
+    selected: Option<&HashSet<usize>>,
     out_dir: &Path,
     options: rars_rs::ArchiveReadOptions<'_>,
     mode: OutputMode,
@@ -4741,8 +4715,8 @@ fn extract_archive<S: Selection>(
         progress,
         keep_broken,
     ));
-    let select = |index: usize, member: &rars_rs::ArchiveMember| {
-        selected.is_some_and(|selected| selected.contains_member(index, &member.meta.name))
+    let select = |index: usize, _: &rars_rs::ArchiveMember| {
+        selected.is_some_and(|selected| selected.contains(&index))
     };
     let select = selected.map(|_| &select as &rars_rs::output_links::Select<'_>);
     let result = rars_rs::extract_engine::extract_archive(archive, options, select, &outputs);
@@ -5125,6 +5099,7 @@ fn info_from_member_named(member: rars_rs::ArchiveMember, filename: String) -> R
         |time: Option<rars_rs::Timestamp>| time.map(rars_rs::Timestamp::unix_nanoseconds);
     let attr_source = member.meta.attr_source();
     let has_payload = member.meta.has_payload();
+    let is_link = member.meta.is_redirection || member.is_legacy_unix_symlink();
     RarInfo {
         member_index: 0,
         archive_identity: None,
@@ -5140,12 +5115,14 @@ fn info_from_member_named(member: rars_rs::ArchiveMember, filename: String) -> R
         host_os: member.meta.host_os,
         attr_source,
         is_encrypted: member.meta.is_encrypted,
+        is_stored: member.meta.is_stored,
         is_solid: solid,
         is_split_before: member.meta.is_split_before,
         is_split_after: member.meta.is_split_after,
         family: member.meta.family,
         file_attr: member.meta.file_attr,
         is_directory: member.meta.is_directory,
+        is_link,
         is_redirection: member.meta.is_redirection,
         has_payload,
         volume: 0,
@@ -5941,8 +5918,8 @@ mod tests {
                 .unwrap();
             let archive = rars_rs::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
             let directory = root.join(format.to_string());
-            let first = b"first".to_vec();
-            let last = b"last".to_vec();
+            let first = HashSet::from([0]);
+            let last = HashSet::from([2]);
             let paths = extract_archive(
                 &archive,
                 Some(&first),
@@ -5963,7 +5940,7 @@ mod tests {
             .unwrap()
             .paths;
             assert_eq!(paths, vec![directory.join("first")]);
-            assert_eq!(fs::read(&paths[0]).unwrap(), first.repeat(100));
+            assert_eq!(fs::read(&paths[0]).unwrap(), b"first".repeat(100));
             let error = extract_archive(
                 &archive,
                 Some(&last),
@@ -6006,7 +5983,7 @@ mod tests {
             .unwrap()
             .paths;
             assert_eq!(paths, vec![directory.join("last")]);
-            assert_eq!(fs::read(&paths[0]).unwrap(), last.repeat(100));
+            assert_eq!(fs::read(&paths[0]).unwrap(), b"last".repeat(100));
         }
     }
 

@@ -550,6 +550,7 @@ fn open_test_writer(
         out,
         &relative,
         meta.is_directory,
+        super::staged::file_create_mode(meta, true),
         overwrite,
         &mut Default::default(),
     )

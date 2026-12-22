@@ -248,10 +248,11 @@ where
         }
         Ok(action)
     };
-    let read = match caller {
+    let mut read = match caller {
         Some(_) => options.with_member_error_handler(&handler),
         None => options,
     };
+    read.password_before_open = salvage;
     let mut open = |meta: &crate::ExtractedEntryMeta| {
         let mut state = lock(&state);
         state.settle(Settled::Verified)?;

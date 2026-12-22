@@ -2595,6 +2595,20 @@ fn a_password_that_opens_some_members_reads_those_and_reports_the_rest() {
         assert!(!out.join(refused).exists());
     }
 
+    // Kept or not, no data was read for a member the password doesn't open.
+    let out = root.join("keep-broken");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("two"), b"old").unwrap();
+    let output = rars()
+        .args(["x", "--keep-broken", "--overwrite", "always"])
+        .args(["--password", "AAA"])
+        .args([&path, &out])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(fs::read(out.join("one")).unwrap(), b"one");
+    assert_eq!(fs::read(out.join("two")).unwrap(), b"old");
+
     // The member kept has to be read to be written again.
     let before = fs::read(&path).unwrap();
     let output = rars()
@@ -4458,8 +4472,10 @@ fn creates_rar50_multivolume_archives_that_can_be_tested() {
             files: &[("payload.txt", noise_1500)],
             volumes: 2,
             extra: Some(|created| {
-                let create = stdout(&created.create);
-                assert!(create.contains("created"), "{create}");
+                assert!(created.create.stdout.is_empty());
+                let create = stderr(&created.create);
+                let count = format!("created {} volumes:", created.volumes.len());
+                assert!(create.contains(&count), "{create}");
                 assert!(create.contains("created.part01.rar"), "{create}");
                 assert!(create.contains("created.part02.rar"), "{create}");
                 // The first volume alone finds the rest.

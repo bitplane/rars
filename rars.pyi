@@ -335,6 +335,12 @@ class RarInfo:
     @property
     def is_encrypted(self) -> bool: ...
     @property
+    def is_stored(self) -> bool:
+        """Whether the member's data is stored rather than compressed."""
+    @property
+    def is_link(self) -> bool:
+        """Whether the member is a link, whose target RarFile.readlink() reads."""
+    @property
     def is_solid(self) -> bool: ...
     @property
     def is_split_before(self) -> bool: ...

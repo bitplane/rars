@@ -201,6 +201,60 @@
       "tree": { "kept.txt": "kept", "l.txt": { "symlink": "kept.txt" }, "l(1).txt": "l" }
     },
     {
+      "name": "a file under a symlink already there is refused",
+      "unix": true,
+      "existing": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "members": [{ "file": "link/a.txt", "data": "a" }],
+      "options": {},
+      "tree": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "error": "unsafe"
+    },
+    {
+      "name": "a file under a symlink already there is refused under overwrite",
+      "unix": true,
+      "existing": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "members": [{ "file": "link/a.txt", "data": "a" }],
+      "options": { "overwrite": true },
+      "tree": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "error": "unsafe"
+    },
+    {
+      "name": "a file under a symlink already there is refused under rename",
+      "unix": true,
+      "existing": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "members": [{ "file": "link/a.txt", "data": "a" }],
+      "options": { "overwrite": "rename" },
+      "tree": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "error": "unsafe"
+    },
+    {
+      "name": "a directory under a symlink already there is refused",
+      "unix": true,
+      "existing": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "members": [{ "directory": "link/d/e" }],
+      "options": { "overwrite": true },
+      "tree": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "error": "unsafe"
+    },
+    {
+      "name": "a directory at a symlink already there is refused",
+      "unix": true,
+      "existing": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "members": [{ "directory": "link" }],
+      "options": { "overwrite": true },
+      "tree": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "error": "unsafe"
+    },
+    {
+      "name": "a symlink under a symlink already there is refused",
+      "unix": true,
+      "existing": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "members": [{ "symlink": "link/l", "target": "a.txt" }],
+      "options": { "overwrite": true },
+      "tree": { "inner": { "directory": true }, "link": { "symlink": "inner" } },
+      "error": "unsafe"
+    },
+    {
       "name": "a symlink replaces one already there under overwrite",
       "unix": true,
       "existing": { "kept.txt": "kept", "l.txt": { "symlink": "kept.txt" } },

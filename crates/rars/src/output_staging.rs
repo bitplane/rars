@@ -418,12 +418,15 @@ fn rename_no_replace(_source: &Path, _destination: &Path) -> std::io::Result<()>
 }
 
 /// Opens the destination itself, refusing a link or special file that writing would reach through.
+/// A new file is created with the permission bits `mode`, less what the umask clears, on Unix.
+/// On Windows a file with several hard links is not refused: std has no stable way to count them.
 pub fn open_in_place(
     path: &Path,
+    mode: u32,
     overwrite: OverwritePolicy,
     renames: &mut RenameCounters,
 ) -> crate::Result<(PathBuf, File)> {
-    let mut options = fs::OpenOptions::new();
+    let mut options = with_create_mode(mode);
     options.write(true).create_new(true);
     match overwrite {
         OverwritePolicy::Never => return Ok((path.to_path_buf(), options.open(path)?)),
@@ -435,10 +438,21 @@ pub fn open_in_place(
         // Exclusive, so a link put back meanwhile is refused, not followed.
         return Ok((path.to_path_buf(), options.open(path)?));
     }
-    Ok((path.to_path_buf(), replace_in_place(path)?))
+    Ok((path.to_path_buf(), replace_in_place(path, mode)?))
 }
 
-fn replace_in_place(path: &Path) -> std::io::Result<File> {
+/// Options that create a file with the permission bits `mode`, where there are any.
+fn with_create_mode(mode: u32) -> OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    options
+}
+
+fn replace_in_place(path: &Path, mode: u32) -> std::io::Result<File> {
     // O_NONBLOCK fails a FIFO with no reader instead of waiting for one.
     #[cfg(any(
         target_vendor = "apple",
@@ -457,7 +471,7 @@ fn replace_in_place(path: &Path) -> std::io::Result<File> {
                     | OFlags::NOFOLLOW
                     | OFlags::NONBLOCK
                     | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o666),
+                Mode::from_raw_mode(mode as _),
             )
             .map_err(|error| match error {
                 Errno::LOOP | Errno::MLINK | Errno::NXIO => refused_in_place(),
@@ -482,7 +496,7 @@ fn replace_in_place(path: &Path) -> std::io::Result<File> {
         ))
     ))]
     {
-        let mut options = fs::OpenOptions::new();
+        let mut options = with_create_mode(mode);
         options.write(true).create(true);
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let file = options
@@ -501,7 +515,7 @@ fn replace_in_place(path: &Path) -> std::io::Result<File> {
     }
     #[cfg(windows)]
     {
-        let mut options = fs::OpenOptions::new();
+        let mut options = with_create_mode(mode);
         options.write(true).create(true);
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -516,7 +530,7 @@ fn replace_in_place(path: &Path) -> std::io::Result<File> {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let mut options = fs::OpenOptions::new();
+        let mut options = with_create_mode(mode);
         options.write(true).create(true);
         let file = options.open(path)?;
         file.set_len(0)?;
@@ -672,6 +686,34 @@ mod tests {
                 Path::new("out").join(renamed)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_written_in_place_by_path_are_created_with_their_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("in-place-mode");
+        for overwrite in [
+            OverwritePolicy::Never,
+            OverwritePolicy::Rename,
+            OverwritePolicy::Always,
+        ] {
+            let path = root.join(format!("{overwrite:?}"));
+            let (_, file) =
+                open_in_place(&path, 0o600, overwrite, &mut RenameCounters::default()).unwrap();
+            let mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{overwrite:?}");
+        }
+        let link = root.join("link");
+        create_symlink(Path::new("Never"), &link, false).unwrap();
+        let (_, file) = open_in_place(
+            &link,
+            0o600,
+            OverwritePolicy::Always,
+            &mut RenameCounters::default(),
+        )
+        .unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
