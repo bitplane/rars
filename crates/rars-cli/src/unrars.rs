@@ -2756,15 +2756,15 @@ where
             )
         },
     );
-    let result = result.and_then(|()| lock(&state).queued_failure());
-    if let Err(error) = result {
-        let _ = lock(&state).publish_verified_and_wait();
+    let mut state = state
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(error) = result.and_then(|()| state.queued_failure()) {
+        // The extraction error wins over one ending the run.
+        let _ = state.abandon();
         return Err(error);
     }
     progress.settle();
-    let state = state
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let passed_over = state.kept_existing() + state.skipped_unnamed();
     let outputs = state.publish()?;
     restore_output_metadata(&outputs)?;

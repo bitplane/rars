@@ -96,9 +96,8 @@ impl<'a> DirExtraction<'a> {
     pub fn finish(mut self, result: crate::Result<()>) -> Result<ExtractedDir, Stopped> {
         let (ended, result) = match result.and_then(|()| self.engine.queued_failure()) {
             Err(error) => {
-                let ended = self.engine.abandon();
-                // The extraction error wins over one restoring what verified.
-                let _ = restore_output_metadata(&ended.published);
+                // The extraction error wins over one ending the run.
+                let (ended, _) = self.engine.abandon();
                 (ended, Err(error))
             }
             Ok(()) => {

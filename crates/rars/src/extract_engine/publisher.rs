@@ -593,10 +593,10 @@ pub(crate) struct Publisher {
 }
 
 /// What a run left on disk.
-pub(crate) struct Ended {
-    pub(crate) published: Vec<ExtractedOutput>,
+pub struct Ended {
+    pub published: Vec<ExtractedOutput>,
     /// Outputs written in place that never published.
-    pub(crate) left_in_place: Vec<PathBuf>,
+    pub left_in_place: Vec<PathBuf>,
 }
 
 impl Ended {

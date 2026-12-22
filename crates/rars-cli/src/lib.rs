@@ -1107,30 +1107,27 @@ fn cmd_extract(mut args: ExtractArgs, progress: &Arc<ReadProgress>) -> CliResult
         let result = extract_archives(archives, options, &mut engine, &damaged)
             .and_then(|()| engine.queued_failure());
         passed_over += damaged.passed_over();
-        result
-            .inspect_err(|_| {
-                // Keep verified predecessors; retain the extraction error if publication fails.
-                if let Err(failure) = engine.publish_verified_and_wait() {
-                    progress.suspend(|| eprintln!("warning: {failure}"));
+        if let Err(err) = result {
+            // Keep verified predecessors; retain the extraction error if ending the run fails.
+            if let (_, Err(failure)) = engine.abandon() {
+                progress.suspend(|| eprintln!("warning: {failure}"));
+            }
+            return Err(classify_rars_error(err, |err| {
+                if archives.len() == 1 {
+                    format!(
+                        "failed to write extracted entry to '{}': {err}{}",
+                        out_dir.display(),
+                        retry_hint(err)
+                    )
+                } else {
+                    format!(
+                        "failed to extract volume set '{}': {err}{}",
+                        display_paths(paths),
+                        retry_hint(err)
+                    )
                 }
-            })
-            .map_err(|err| {
-                classify_rars_error(err, |err| {
-                    if archives.len() == 1 {
-                        format!(
-                            "failed to write extracted entry to '{}': {err}{}",
-                            out_dir.display(),
-                            retry_hint(err)
-                        )
-                    } else {
-                        format!(
-                            "failed to extract volume set '{}': {err}{}",
-                            display_paths(paths),
-                            retry_hint(err)
-                        )
-                    }
-                })
-            })?;
+            }));
+        }
     }
     let skipped_links = engine.skipped_links();
     let skipped_unnamed = engine.skipped_unnamed();

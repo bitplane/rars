@@ -447,6 +447,61 @@ fn unix_modes_apply_without_type_bits_but_never_set_id_bits() {
     }
 }
 
+/// What came out before a failure keeps the modes and times it would have had
+/// without one: a private directory or copy must not be left open to others.
+#[test]
+fn a_failed_run_still_restores_the_modes_and_times_of_what_it_wrote() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let root = scratch::case("cli-failed-run-metadata");
+    let entries = [
+        directory("d", 0o040700).with_mtime(Some(MTIME)),
+        unix_file("d/f", 0o600),
+        link("copy", FILE_COPY, "d/f").with_attributes(0o100600),
+        unix_file("blocked", 0o600),
+    ];
+    write_entries(&root.join("a.rar"), &entries);
+    for (out, program, args) in [
+        (
+            "rars",
+            env!("CARGO_BIN_EXE_rars"),
+            &["x", "--overwrite=always", "a.rar"][..],
+        ),
+        (
+            "rars-in-place",
+            env!("CARGO_BIN_EXE_rars"),
+            &["x", "--overwrite=always", "--in-place", "a.rar"],
+        ),
+        (
+            "unrars",
+            env!("CARGO_BIN_EXE_unrars"),
+            &["x", "-o+", "a.rar"],
+        ),
+    ] {
+        // A file can't replace a directory that isn't empty.
+        fs::create_dir_all(root.join(out).join("blocked/inner")).unwrap();
+        let output = under_umask("022", program)
+            .args(args)
+            .arg(format!("{out}/"))
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{out}: {output:?}");
+        for (name, expected) in [("d", 0o700), ("d/f", 0o600), ("copy", 0o600)] {
+            assert_eq!(mode(&root.join(out).join(name)), expected, "{out}: {name}");
+        }
+        for name in ["d", "d/f"] {
+            assert_eq!(
+                fs::metadata(root.join(out).join(name))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                UNIX_EPOCH + Duration::from_secs(MTIME.into()),
+                "{out}: {name}"
+            );
+        }
+    }
+}
+
 /// `program` run by `sh` with the umask `umask`, which this process keeps.
 fn under_umask(umask: &str, program: &str) -> Command {
     let mut command = Command::new("sh");

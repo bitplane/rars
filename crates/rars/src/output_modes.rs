@@ -52,7 +52,7 @@ pub fn create_mode(meta: &ExtractedEntryMeta) -> u32 {
 /// Modes set by path once extraction ends: files first, then directories
 /// deepest first, so a parent's mode can't deny access to what is under it.
 /// A file takes its mode exactly; a directory loses what the umask clears, as
-/// unrar 7.20's do.
+/// unrar 7.20's do. One that can't be set doesn't stop the rest.
 #[derive(Debug, Default)]
 pub struct PathModes {
     files: Vec<(PathBuf, u32)>,
@@ -92,13 +92,16 @@ impl PathModes {
         let kept = self.directory_bits.unwrap_or(0o777);
         self.directories
             .sort_by_cached_key(|(path, _)| std::cmp::Reverse(path.components().count()));
-        for (path, mode) in &self.files {
-            set_mode(path, *mode)?;
+        let files = self.files.iter().map(|(path, mode)| (path, *mode));
+        let directories = self
+            .directories
+            .iter()
+            .map(|(path, mode)| (path, mode & kept));
+        let mut restored = Ok(());
+        for (path, mode) in files.chain(directories) {
+            restored = restored.and(set_mode(path, mode));
         }
-        for (path, mode) in &self.directories {
-            set_mode(path, mode & kept)?;
-        }
-        Ok(())
+        restored
     }
 }
 

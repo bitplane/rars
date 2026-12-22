@@ -684,8 +684,7 @@ pub enum MadeLink {
     Symlink,
     /// Shares its source's mode.
     HardLink,
-    /// Whether the mode it was asked for went on through its own handle.
-    Copy { mode_set: bool },
+    Copy,
 }
 
 impl MadeLink {
@@ -695,8 +694,8 @@ impl MadeLink {
     }
 }
 
-/// Returns the created path and what it is. A file copy is given
-/// `copy_mode` through its own handle.
+/// Returns the created path and what it is. A file copy is created with the
+/// permission bits `copy_mode`, less what the umask clears.
 #[allow(clippy::too_many_arguments)]
 pub fn create_link_output(
     out_dir: &Path,
@@ -706,7 +705,7 @@ pub fn create_link_output(
     overwrite: OverwritePolicy,
     created_paths: &HashMap<PathBuf, PathBuf>,
     renames: &mut RenameCounters,
-    copy_mode: Option<u32>,
+    copy_mode: u32,
 ) -> Result<(PathBuf, MadeLink)> {
     // Resolve hard-link/copy sources before touching an existing destination.
     let source = match link {
@@ -751,14 +750,14 @@ pub fn create_link_output(
         ExtractedLink::FileCopy { .. } => {
             // Open the source first, so a vanished one leaves no empty destination.
             let mut input = fs::File::open(source.expect("source checked above"))?;
-            let mut output = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(out_path)?;
-            std::io::copy(&mut input, &mut output)?;
-            let mode_set = copy_mode
-                .is_some_and(|mode| crate::output_modes::set_file_mode(&output, mode).is_ok());
-            Ok(MadeLink::Copy { mode_set })
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, copy_mode);
+            #[cfg(not(unix))]
+            let _ = copy_mode;
+            std::io::copy(&mut input, &mut options.open(out_path)?)?;
+            Ok(MadeLink::Copy)
         }
     };
     if overwrite == OverwritePolicy::Rename {

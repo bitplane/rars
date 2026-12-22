@@ -11,8 +11,8 @@ pub use dir::{
     extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
     Stopped,
 };
-pub use publisher::PublishReport;
-use publisher::{Ended, InPlace, Pending, Publisher, Staged, Unpublished};
+pub use publisher::{Ended, PublishReport};
+use publisher::{InPlace, Pending, Publisher, Staged, Unpublished};
 use staged::open_output_writer;
 pub use staged::{restore_output_metadata, ExtractedOutput};
 use std::borrow::Cow;
@@ -709,7 +709,8 @@ impl<'a> ExtractEngine<'a> {
             policy,
             created_paths,
             renames,
-            None,
+            // Owner write stays until the end: macOS stamps the copy by path.
+            staged::file_create_mode(meta, self.restore_modes) | 0o200,
         );
         if self.in_place {
             // Made by path, which can remove a directory the walks hold.
@@ -733,7 +734,7 @@ impl<'a> ExtractEngine<'a> {
         }
         drop(publisher);
         if let Some(zone) = self.zone_for(meta) {
-            if matches!(made, crate::output_links::MadeLink::Copy { .. }) {
+            if matches!(made, crate::output_links::MadeLink::Copy) {
                 crate::motw::stamp(&path, zone);
             }
         }
@@ -1188,7 +1189,7 @@ impl<'a> ExtractEngine<'a> {
 
     /// As [`Self::publish_verified`], once everything queued is in place:
     /// a run that ends early still publishes what verified, and says why it could not.
-    pub fn publish_verified_and_wait(&mut self) -> crate::Result<()> {
+    pub(crate) fn publish_verified_and_wait(&mut self) -> crate::Result<()> {
         let queued = self.publish_verified();
         self.publisher.wait_to_failure();
         queued?;
@@ -1208,9 +1209,11 @@ impl<'a> ExtractEngine<'a> {
         self.keep_unverified = true;
     }
 
-    /// After a failed run, what verified is published and returned, with what it left in place.
-    pub(crate) fn abandon(mut self) -> Ended {
-        let _ = self.publish_verified_and_wait();
+    /// Ends a failed run: publishes what verified and restores its times and
+    /// modes. Returns what the run leaves on disk, and the first failure in
+    /// ending it.
+    pub fn abandon(mut self) -> (Ended, crate::Result<()>) {
+        let published = self.publish_verified_and_wait();
         if self.in_place {
             let unsettled: Vec<_> = self
                 .unpublished
@@ -1221,14 +1224,21 @@ impl<'a> ExtractEngine<'a> {
                 self.drop_in_place(path);
             }
         }
-        self.publisher
+        let ended = self
+            .publisher
             .abandon()
-            .left_in_place(self.dropped_in_place)
+            .left_in_place(self.dropped_in_place);
+        let restored = restore_output_metadata(&ended.published).map_err(Into::into);
+        (ended, published.and(restored))
     }
 
     /// Publish the final member once the whole extraction call has succeeded.
+    /// The caller restores the outputs' times and modes, unless this fails.
     pub fn publish(self) -> crate::Result<Vec<ExtractedOutput>> {
         let (ended, published) = self.publish_reporting();
+        if published.is_err() {
+            let _ = restore_output_metadata(&ended.published);
+        }
         published.map(|()| ended.published)
     }
 

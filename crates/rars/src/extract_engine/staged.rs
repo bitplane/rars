@@ -41,6 +41,7 @@ pub(crate) fn open_output_writer(
     Ok((out_path, Box::new(file)))
 }
 
+/// Restores every output's time and mode that it can, and returns the first failure.
 pub fn restore_output_metadata(outputs: &[ExtractedOutput]) -> std::io::Result<()> {
     // Only the last of the outputs on one path is there still. One replaced by
     // a link is not restored through it, whatever name the link came by.
@@ -64,8 +65,9 @@ pub fn restore_output_metadata(outputs: &[ExtractedOutput]) -> std::io::Result<(
         times.opened(output.path.clone(), &output.meta);
     }
     times.finish();
-    times.restore()?;
-    modes.restore()
+    // Times first: setting one opens its file, which its mode can deny.
+    let times = times.restore();
+    times.and(modes.restore())
 }
 
 /// The modified time and mode a regular file can take before it is
