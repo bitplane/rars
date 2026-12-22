@@ -342,15 +342,7 @@ fn encode_table_slices(
     algorithm_version: u8,
     allowance: &Allowance,
 ) -> Result<(Buffer<u8>, usize)> {
-    let distance_size = match algorithm_version {
-        0 => DISTANCE_TABLE_SIZE_50,
-        1 => DISTANCE_TABLE_SIZE_70,
-        _ => {
-            return Err(Error::InvalidData(
-                "RAR 5 unknown compression algorithm version",
-            ))
-        }
-    };
+    let distance_size = distance_table_size(algorithm_version)?;
     if lengths.main.len() != MAIN_TABLE_SIZE
         || lengths.distance.len() != distance_size
         || lengths.align.len() != ALIGN_TABLE_SIZE
@@ -475,15 +467,7 @@ fn encode_literal_only_with_allowance(
     algorithm_version: u8,
     allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
-    let distance_size = match algorithm_version {
-        0 => DISTANCE_TABLE_SIZE_50,
-        1 => DISTANCE_TABLE_SIZE_70,
-        _ => {
-            return Err(Error::InvalidData(
-                "RAR 5 unknown compression algorithm version",
-            ))
-        }
-    };
+    let distance_size = distance_table_size(algorithm_version)?;
     let mut lengths = TableLengths {
         main: vec![0; MAIN_TABLE_SIZE],
         distance: vec![0; distance_size],
@@ -653,13 +637,7 @@ impl<'a> BlockCoding<'a> {
     }
 
     fn distance_size(&self) -> Result<usize> {
-        match self.algorithm_version {
-            0 => Ok(DISTANCE_TABLE_SIZE_50),
-            1 => Ok(DISTANCE_TABLE_SIZE_70),
-            _ => Err(Error::InvalidData(
-                "RAR 5 unknown compression algorithm version",
-            )),
-        }
+        distance_table_size(self.algorithm_version)
     }
 }
 
@@ -1912,7 +1890,7 @@ fn unfiltered_payload_bytes(options: EncodeOptions, bytes: u64) -> u64 {
     // Fifteen bits per literal, or at least four bytes per match. A match of
     // up to nine bytes has no length extras. Longer matches amortize them.
     let (distance_slot, _) = distance_slot_for_valid_match(options.max_match_distance.max(1));
-    let distance_bits = distance_slot_bit_count_valid(distance_slot) as u64;
+    let distance_bits = distance_slot_width(distance_slot) as u64;
     let mut bits_per_byte = 15u64.max((3 * 15 + distance_bits.saturating_sub(4)).div_ceil(4));
     if !options.optimal_parse {
         // The other parses take shorter matches near by without pricing them:
@@ -3050,7 +3028,7 @@ impl EncoderMatchState {
             length_extra,
             distance_slot,
             distance_extra,
-            distance_bit_count: distance_slot_bit_count_valid(distance_slot),
+            distance_bit_count: distance_slot_width(distance_slot),
         }
     }
 
@@ -3341,7 +3319,7 @@ impl OptimalMatchPrices {
             if slot >= distance_size {
                 return UNREACHED;
             }
-            let bits = distance_slot_bit_count_valid(slot);
+            let bits = distance_slot_width(slot);
             let cost = match prices {
                 None => 10 + bits,
                 Some(prices) => {
@@ -3377,7 +3355,7 @@ impl OptimalMatchPrices {
                 })
             }),
             align_masks: std::array::from_fn(|slot| {
-                if distance_slot_bit_count_valid(slot) >= 4 {
+                if distance_slot_width(slot) >= 4 {
                     -1
                 } else {
                     0
@@ -4970,14 +4948,6 @@ fn distance_slot_for_valid_match(distance: usize) -> (usize, usize) {
     let bit_count = value.ilog2() as usize - 1;
     let slot = (bit_count << 1) + 2 + ((value >> bit_count) & 1);
     (slot, value & ((1 << bit_count) - 1))
-}
-
-fn distance_slot_bit_count_valid(slot: usize) -> usize {
-    if slot < 4 {
-        0
-    } else {
-        (slot - 2) >> 1
-    }
 }
 
 fn literal_presence(data: &[u8]) -> [bool; 256] {

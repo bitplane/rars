@@ -320,14 +320,19 @@ impl ReaderTables {
     }
 }
 
-pub fn table_length_count(algorithm_version: u8) -> Result<usize> {
+fn distance_table_size(algorithm_version: u8) -> Result<usize> {
     match algorithm_version {
-        0 => Ok(MAIN_TABLE_SIZE + DISTANCE_TABLE_SIZE_50 + ALIGN_TABLE_SIZE + LENGTH_TABLE_SIZE),
-        1 => Ok(MAIN_TABLE_SIZE + DISTANCE_TABLE_SIZE_70 + ALIGN_TABLE_SIZE + LENGTH_TABLE_SIZE),
+        0 => Ok(DISTANCE_TABLE_SIZE_50),
+        1 => Ok(DISTANCE_TABLE_SIZE_70),
         _ => Err(Error::InvalidData(
             "RAR 5 unknown compression algorithm version",
         )),
     }
+}
+
+pub fn table_length_count(algorithm_version: u8) -> Result<usize> {
+    let distance_size = distance_table_size(algorithm_version)?;
+    Ok(MAIN_TABLE_SIZE + distance_size + ALIGN_TABLE_SIZE + LENGTH_TABLE_SIZE)
 }
 
 pub fn read_table_lengths(input: &[u8], algorithm_version: u8) -> Result<(TableLengths, usize)> {
@@ -397,14 +402,8 @@ fn read_table_lengths_with_allowance(
         }
     }
 
-    // table_length_count above rejects every version other than 0 and 1.
-    let distance_size = if algorithm_version == 0 {
-        DISTANCE_TABLE_SIZE_50
-    } else {
-        DISTANCE_TABLE_SIZE_70
-    };
     let distance_start = MAIN_TABLE_SIZE;
-    let align_start = distance_start + distance_size;
+    let align_start = distance_start + distance_table_size(algorithm_version)?;
     let length_start = align_start + ALIGN_TABLE_SIZE;
 
     Ok((
@@ -1186,29 +1185,7 @@ impl ReaderState {
                             )?;
                         }
                         262.. if mode.uses_lz() => {
-                            let length_slot = symbol - 262;
-                            let length_extra =
-                                bits.read_bits(length_slot_extra_bits(length_slot))?;
-                            // Main symbols end at slot 43 and read_bits limits the
-                            // extra value to this slot's declared width.
-                            let mut length = length_from_slot_parts(length_slot, length_extra);
-                            let distance_slot = tables.distance.decode(&mut bits)?;
-                            let distance_bit_count = distance_slot_bit_count(distance_slot)?;
-                            let distance_extra = if distance_bit_count >= 4 && tables.align_mode {
-                                let high = bits.read_wide_bits(distance_bit_count - 4)?;
-                                let low = tables.align.decode(&mut bits)? as u64;
-                                (high << 4) | low
-                            } else {
-                                bits.read_wide_bits(distance_bit_count)?
-                            };
-                            // distance_slot_bit_count rejected slots above 79 and
-                            // the extra value was read at exactly that width.
-                            let distance = distance_from_slot_parts(
-                                distance_slot,
-                                distance_bit_count,
-                                distance_extra,
-                            );
-                            length += length_bonus(distance);
+                            let (length, distance) = new_match(&tables, &mut bits, symbol)?;
                             self.reps.rotate_right(1);
                             self.reps[0] = distance;
                             self.last_length = length;
@@ -1614,28 +1591,7 @@ impl ReaderState {
                         output.copy_match(distance, length, sink)?;
                     }
                     262.. => {
-                        let length_slot = symbol - 262;
-                        let length_extra = bits.read_bits(length_slot_extra_bits(length_slot))?;
-                        // Main symbols end at slot 43 and read_bits limits the
-                        // extra value to this slot's declared width.
-                        let mut length = length_from_slot_parts(length_slot, length_extra);
-                        let distance_slot = tables.distance.decode(&mut bits)?;
-                        let distance_bit_count = distance_slot_bit_count(distance_slot)?;
-                        let distance_extra = if distance_bit_count >= 4 && tables.align_mode {
-                            let high = bits.read_wide_bits(distance_bit_count - 4)?;
-                            let low = tables.align.decode(&mut bits)? as u64;
-                            (high << 4) | low
-                        } else {
-                            bits.read_wide_bits(distance_bit_count)?
-                        };
-                        // distance_slot_bit_count rejected slots above 79 and
-                        // the extra value was read at exactly that width.
-                        let distance = distance_from_slot_parts(
-                            distance_slot,
-                            distance_bit_count,
-                            distance_extra,
-                        );
-                        length += length_bonus(distance);
+                        let (length, distance) = new_match(&tables, &mut bits, symbol)?;
                         self.reps.rotate_right(1);
                         self.reps[0] = distance;
                         self.last_length = length;
@@ -3144,6 +3100,34 @@ fn arm_decode_with_control(
     Ok(())
 }
 
+/// The length and distance of a match with a fresh distance, whose main
+/// `symbol` was just read.
+#[inline(always)]
+fn new_match(
+    tables: &ReaderTables,
+    bits: &mut BitReader<'_>,
+    symbol: usize,
+) -> Result<(usize, usize)> {
+    let length_slot = symbol - 262;
+    let length_extra = bits.read_bits(length_slot_extra_bits(length_slot))?;
+    // Main symbols end at slot 43 and read_bits limits the extra value to this
+    // slot's declared width.
+    let length = length_from_slot_parts(length_slot, length_extra);
+    let distance_slot = tables.distance.decode(bits)?;
+    let distance_bit_count = distance_slot_bit_count(distance_slot)?;
+    let distance_extra = if distance_bit_count >= 4 && tables.align_mode {
+        let high = bits.read_wide_bits(distance_bit_count - 4)?;
+        let low = tables.align.decode(bits)? as u64;
+        (high << 4) | low
+    } else {
+        bits.read_wide_bits(distance_bit_count)?
+    };
+    // distance_slot_bit_count rejected slots above 79 and the extra value was
+    // read at exactly that width.
+    let distance = distance_from_slot_parts(distance_slot, distance_bit_count, distance_extra);
+    Ok((length + length_bonus(distance), distance))
+}
+
 fn length_slot_extra_bits(slot: usize) -> u8 {
     if slot < 8 {
         0
@@ -3183,12 +3167,19 @@ fn length_from_slot_parts(slot: usize, extra_bits: u32) -> usize {
 }
 
 pub fn distance_slot_bit_count(slot: usize) -> Result<usize> {
+    if slot >= DISTANCE_TABLE_SIZE_70 {
+        return Err(Error::InvalidData("RAR 5 distance slot is too large"));
+    }
+    Ok(distance_slot_width(slot))
+}
+
+/// [`distance_slot_bit_count`] for a slot known to be in a table.
+#[inline(always)]
+const fn distance_slot_width(slot: usize) -> usize {
     if slot < 4 {
-        Ok(0)
-    } else if slot >= DISTANCE_TABLE_SIZE_70 {
-        Err(Error::InvalidData("RAR 5 distance slot is too large"))
+        0
     } else {
-        Ok((slot - 2) >> 1)
+        (slot - 2) >> 1
     }
 }
 
