@@ -362,25 +362,58 @@ fn compressed_and_solid_volume_sets_are_refused() {
 
 #[cfg(feature = "encryption")]
 #[test]
-fn encrypted_volume_sets_are_refused() {
-    let password = Some(b"secret".to_vec());
-    let files = legacy_stop(ArchiveVersion::Rar29, |builder| {
-        builder.store(true).password(password.clone())
+fn rar_2_0_encryption_is_refused() {
+    let files = legacy_stop(ArchiveVersion::Rar20, |builder| {
+        builder.store(true).password(Some(b"secret".to_vec()))
     });
     assert!(
         matches!(files, StopReason::FileEncryption { .. }),
         "{files:?}"
     );
-    let headers = legacy_stop(ArchiveVersion::Rar29, |builder| {
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn aes_encrypted_legacy_members_are_placed_as_ciphertext() {
+    let password = b"secret".to_vec();
+    let members: Vec<(&[u8], Vec<u8>)> = vec![
+        (b"one.bin", contents(3000, 1)),
+        (b"two.bin", contents(20, 2)),
+        (b"three.bin", contents(5000, 3)),
+    ];
+    let mut builder = Builder::new(ArchiveVersion::Rar29)
+        .store(true)
+        .password(Some(password.clone()))
+        .volume_size(Some(1500));
+    for (name, data) in &members {
         builder
-            .store(true)
-            .password(password.clone())
-            .header_encryption(true)
-    });
-    assert!(
-        matches!(headers, StopReason::HeaderEncryption { .. }),
-        "{headers:?}"
+            .add_bytes(name.to_vec(), data.clone(), None, None)
+            .unwrap();
+    }
+    let volumes = builder.build_volumes(None).unwrap();
+    let (map, ids) = map_named(
+        &volumes,
+        &old_names(volumes.len()),
+        &shuffled(pieces(&volumes, 100), 29),
     );
+    assert_eq!(map.stop(), None);
+    let packed = packed_data(&map, &ids, &volumes);
+    for (member, (name, data)) in map.members().iter().zip(&members) {
+        let Some(MemberEncryption::Rar30 { salt }) = member.encryption else {
+            panic!("{:?}", member.encryption);
+        };
+        let mut plain = packed[&member.name].clone();
+        crate::crypto::rar30::Rar30Cipher::new(&password, salt)
+            .unwrap()
+            .decrypt_in_place(&mut plain)
+            .unwrap();
+        assert_eq!(&plain[..data.len()], &data[..], "{:?}", name);
+        assert_eq!(
+            member.checksum,
+            Some(MemberChecksum::Crc32(crate::crc32::crc32(data)))
+        );
+        assert_eq!(member.checksum_mac, None);
+    }
 }
 
 #[test]

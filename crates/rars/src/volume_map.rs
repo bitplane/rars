@@ -9,6 +9,8 @@ use std::ops::Range;
 const MIN_HEADER: u64 = 7;
 // Enough of a header to find its length in either family.
 const HEADER_PREFIX: u64 = 18;
+// Enough of an encrypted header to decrypt its first block in either family.
+const ENCRYPTED_PREFIX: u64 = 32;
 // How far past an unparsed header offered bytes are held, so a header split across pieces needs no re-offer.
 const LOOKAHEAD: u64 = 4096;
 
@@ -16,11 +18,34 @@ const LOOKAHEAD: u64 = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VolumeId(usize);
 
+#[cfg(any(unix, windows))]
+impl VolumeId {
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+
+    pub(crate) fn from_index(index: usize) -> Self {
+        Self(index)
+    }
+}
+
 /// A member of the set: the volume its first part is in and where that part's header starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MemberId {
     volume: VolumeId,
     header: u64,
+}
+
+impl MemberId {
+    /// The volume its first part is in.
+    pub fn volume(&self) -> VolumeId {
+        self.volume
+    }
+
+    /// Where the header of its first part starts in that part's volume.
+    pub fn header_offset(&self) -> u64 {
+        self.header
+    }
 }
 
 /// A service block, such as a recovery record, by its volume and header offset.
@@ -34,7 +59,7 @@ pub struct ServiceId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Place {
-    /// Contents of `member`, starting `offset` bytes into it.
+    /// Packed data of `member`, starting `offset` bytes into it: its contents, or their ciphertext.
     Member { member: MemberId, offset: u64 },
     /// Data of `service`, starting `offset` bytes into it.
     Service { service: ServiceId, offset: u64 },
@@ -61,6 +86,30 @@ pub enum MemberChecksum {
     Blake2sp([u8; 32]),
 }
 
+/// How a member's packed data is encrypted. Its contents are the decrypted
+/// data cut to its size; the cipher pads the last block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MemberEncryption {
+    /// AES-256 CBC from `iv`, keyed from the password by `salt` and `kdf_count`.
+    Rar50 {
+        salt: [u8; 16],
+        kdf_count: u8,
+        iv: [u8; 16],
+        check: Option<[u8; 12]>,
+    },
+    /// AES-128 CBC, whose key and IV both come from the password and `salt`.
+    Rar30 { salt: Option<[u8; 8]> },
+}
+
+/// A RAR 5 checksum stored as an HMAC of the plain one, keyed from the password by these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChecksumMac {
+    pub salt: [u8; 16],
+    pub kdf_count: u8,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MappedMember {
@@ -70,9 +119,19 @@ pub struct MappedMember {
     pub size: u64,
     /// None until the header of its last part is known, or when none is recorded.
     pub checksum: Option<MemberChecksum>,
+    /// Set when `checksum` is keyed, as the header of its last part records.
+    pub checksum_mac: Option<ChecksumMac>,
+    /// Its packed data is ciphertext, whose plaintext `parts` and placements also count in.
+    pub encryption: Option<MemberEncryption>,
     pub is_directory: bool,
+    /// A symbolic link, junction, hard link or file copy rather than a plain file.
+    pub is_link: bool,
+    /// Its name, time and attributes, as its first part's header records them.
+    pub meta: crate::ExtractedEntryMeta,
     /// Its known parts, in order.
     pub parts: Vec<MemberPart>,
+    /// Whether the part that ends it is known, so `parts` is all of them.
+    pub ends: bool,
 }
 
 /// The run of a member's contents one volume holds.
@@ -80,10 +139,12 @@ pub struct MappedMember {
 #[non_exhaustive]
 pub struct MemberPart {
     pub volume: VolumeId,
-    /// Where the part starts in the member's contents.
+    /// Where the part's data starts in its volume.
+    pub volume_offset: u64,
+    /// Where the part starts in the member's packed data.
     pub offset: u64,
     pub len: u64,
-    /// The CRC32 of this part alone, which a split member records on every part but its last.
+    /// The CRC32 of this part's packed data alone, which a split member records on every part but its last.
     pub crc32: Option<u32>,
 }
 
@@ -106,11 +167,15 @@ pub enum StopReason {
     Solid {
         volume: VolumeId,
     },
+    /// The member whose header is at `offset` is encrypted with a RAR 1.5 or 2.0
+    /// cipher, which can't be decrypted from partway through.
     FileEncryption {
         volume: VolumeId,
         offset: u64,
         name: Vec<u8>,
     },
+    /// The volume's headers are encrypted and no key for them has been given.
+    /// [`VolumeMap::add_header_key`] lets it carry on.
     HeaderEncryption {
         volume: VolumeId,
     },
@@ -135,6 +200,123 @@ pub enum StopReason {
         volume: VolumeId,
         offset: u64,
     },
+    /// The volume's headers run to `headers` bytes, not the `size` it was given.
+    VolumeSize {
+        volume: VolumeId,
+        size: u64,
+        headers: u64,
+    },
+}
+
+/// What a volume with encrypted headers waits on, from [`VolumeMap::header_keys_needed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HeaderKeyNeed {
+    /// The key for a RAR 5 volume's headers, with the check value a password is tested against.
+    Rar50 {
+        salt: [u8; 16],
+        kdf_count: u8,
+        check: Option<[u8; 12]>,
+    },
+    /// The key for RAR 2.9 to 4 headers stored with `salt`, which may differ header to header.
+    Rar30 { salt: [u8; 8] },
+}
+
+impl HeaderKeyNeed {
+    /// The key `password` gives; a RAR 5 key whose check value fails is refused as the wrong password.
+    pub fn derive(&self, password: &[u8]) -> crate::Result<HeaderKey> {
+        self.derive_with(password, &crate::key_cache::KeyCache::default())
+    }
+
+    pub(crate) fn derive_with(
+        &self,
+        password: &[u8],
+        cache: &crate::key_cache::KeyCache,
+    ) -> crate::Result<HeaderKey> {
+        #[cfg(feature = "encryption")]
+        match *self {
+            Self::Rar50 {
+                salt,
+                kdf_count,
+                check,
+            } => {
+                let keys = cache.rar50(password, salt, kdf_count)?;
+                if let Some(check) = check {
+                    keys.check_password(&check)
+                        .map_err(rar50::map_rar50_crypto_error)?;
+                }
+                Ok(HeaderKey::Rar50 {
+                    salt,
+                    kdf_count,
+                    key: keys.key,
+                })
+            }
+            Self::Rar30 { salt } => Ok(HeaderKey::Rar30 {
+                salt,
+                cipher: Box::new(cache.rar30(password, Some(salt))?),
+            }),
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            let _ = (password, cache);
+            Err(Error::FeatureDisabled {
+                feature: "encryption",
+            })
+        }
+    }
+}
+
+/// A key for encrypted headers, made by [`HeaderKeyNeed::derive`].
+#[non_exhaustive]
+pub enum HeaderKey {
+    #[cfg(feature = "encryption")]
+    #[non_exhaustive]
+    Rar50 {
+        salt: [u8; 16],
+        kdf_count: u8,
+        key: [u8; 32],
+    },
+    #[cfg(feature = "encryption")]
+    #[non_exhaustive]
+    Rar30 {
+        salt: [u8; 8],
+        cipher: Box<crate::crypto::rar30::Rar30Cipher>,
+    },
+}
+
+impl std::fmt::Debug for HeaderKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeaderKey").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "encryption")]
+impl HeaderKey {
+    fn answers(&self, need: &HeaderKeyNeed) -> bool {
+        match (self, need) {
+            (
+                Self::Rar50 {
+                    salt, kdf_count, ..
+                },
+                HeaderKeyNeed::Rar50 {
+                    salt: wanted,
+                    kdf_count: count,
+                    ..
+                },
+            ) => salt == wanted && kdf_count == count,
+            (Self::Rar30 { salt, .. }, HeaderKeyNeed::Rar30 { salt: wanted }) => salt == wanted,
+            _ => false,
+        }
+    }
+}
+
+// How a volume's headers after its main header are stored.
+#[derive(Debug, Clone, Copy)]
+enum HeaderCrypt {
+    #[cfg(feature = "encryption")]
+    Rar50(HeaderKeyNeed),
+    #[cfg(feature = "encryption")]
+    Rar30,
 }
 
 /// Where each byte of a RAR 1.5 to 4 or RAR 5 volume set of stored members
@@ -144,14 +326,22 @@ pub enum StopReason {
 /// RAR 1.5 to 4 record a volume's position only in its end block, if at all,
 /// so until then its name hint places it, and the end block wins over the hint.
 ///
-/// Every stop but [`StopReason::HeaderChecksum`] is permanent and freezes
-/// the map: it takes in nothing more, and answers placement as it stood.
+/// Encrypted headers are read with keys the caller gives once
+/// [`header_keys_needed`](Self::header_keys_needed) asks for them.
+///
+/// Every stop but [`StopReason::HeaderChecksum`] and [`StopReason::HeaderEncryption`]
+/// is permanent and freezes the map: it takes in nothing more, and answers
+/// placement as it stood.
 #[derive(Debug, Default)]
 pub struct VolumeMap {
     volumes: Vec<Volume>,
     by_position: BTreeMap<u64, VolumeId>,
     stopped: Option<StopReason>,
+    header_keys: Vec<HeaderKey>,
 }
+
+// Each volume's unknown ranges and where its file parts start, to tell what a change placed.
+type Placements = Vec<(Vec<Range<u64>>, Vec<Option<(MemberId, u64)>>)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
@@ -174,10 +364,14 @@ struct Volume {
     ended: bool,
     // The length of the header at the cursor, when it is damaged.
     damaged: Option<u64>,
+    header_crypt: Option<HeaderCrypt>,
+    // The key the header at the cursor is encrypted with, until it is given.
+    waiting: Option<HeaderKeyNeed>,
     // The position its headers record, which no name hint overrides.
     recorded: Option<u64>,
     position: Option<u64>,
     last: bool,
+    size: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -208,7 +402,11 @@ struct FilePart {
     split_before: bool,
     split_after: bool,
     is_directory: bool,
+    is_link: bool,
+    meta: crate::ExtractedEntryMeta,
     checksum: Option<MemberChecksum>,
+    checksum_mac: Option<ChecksumMac>,
+    encryption: Option<MemberEncryption>,
     part_crc32: Option<u32>,
 }
 
@@ -232,6 +430,18 @@ impl VolumeMap {
         VolumeId(self.volumes.len() - 1)
     }
 
+    /// Says how long the volume is, so headers that run past it, or end short of it, stop the map.
+    pub fn set_size(&mut self, volume: VolumeId, size: u64) {
+        self.volumes[volume.0].size = Some(size);
+        self.check_size(volume);
+    }
+
+    /// None until the end block fixes it, since RAR records no volume length up front.
+    pub fn len(&self, volume: VolumeId) -> Option<u64> {
+        let volume = &self.volumes[volume.0];
+        volume.ended.then_some(volume.cursor)
+    }
+
     pub fn name_hint(&self, volume: VolumeId) -> Option<&str> {
         self.volumes[volume.0].name_hint.as_deref()
     }
@@ -239,6 +449,16 @@ impl VolumeMap {
     /// The volume's place in its set, counting the first as 0, once its headers or name hint say.
     pub fn position(&self, volume: VolumeId) -> Option<u64> {
         self.volumes[volume.0].position
+    }
+
+    pub fn family(&self) -> Option<crate::ArchiveFamily> {
+        self.volumes
+            .iter()
+            .find_map(|volume| volume.family)
+            .map(|family| match family {
+                Family::Rar15 => crate::ArchiveFamily::Rar15To40,
+                Family::Rar50 => crate::ArchiveFamily::Rar50Plus,
+            })
     }
 
     pub fn first_volume(&self) -> Option<VolumeId> {
@@ -257,10 +477,15 @@ impl VolumeMap {
     pub fn stop(&self) -> Option<StopReason> {
         self.stopped.clone().or_else(|| {
             self.volumes.iter().enumerate().find_map(|(index, volume)| {
-                volume.damaged.map(|_| StopReason::HeaderChecksum {
-                    volume: VolumeId(index),
-                    offset: volume.cursor,
-                })
+                let volume_id = VolumeId(index);
+                match (volume.damaged, volume.waiting) {
+                    (Some(_), _) => Some(StopReason::HeaderChecksum {
+                        volume: volume_id,
+                        offset: volume.cursor,
+                    }),
+                    (None, Some(_)) => Some(StopReason::HeaderEncryption { volume: volume_id }),
+                    (None, None) => None,
+                }
             })
         })
     }
@@ -306,10 +531,10 @@ impl VolumeMap {
         }
         let mut needed = Vec::new();
         for (index, volume) in self.volumes.iter().enumerate() {
-            if volume.ended || volume.damaged.is_some() {
+            if volume.ended || volume.damaged.is_some() || volume.waiting.is_some() {
                 continue;
             }
-            let window = volume.window();
+            let window = volume.window(&self.header_keys);
             let mut pos = window.start;
             for (&start, bytes) in volume.pending.range(..window.end) {
                 let stop = start + bytes.len() as u64;
@@ -341,11 +566,7 @@ impl VolumeMap {
         if self.stopped.is_some() || self.volumes[volume.0].ended {
             return Vec::new();
         }
-        let before: Vec<_> = self
-            .volumes
-            .iter()
-            .map(|volume| (volume.unknown(), volume.starts.clone()))
-            .collect();
+        let before = self.placements();
         {
             let target = &mut self.volumes[volume.0];
             let skip = target.cursor.saturating_sub(offset);
@@ -353,7 +574,47 @@ impl VolumeMap {
                 insert(&mut target.pending, offset + skip, &bytes[skip as usize..]);
             }
         }
+        self.progress(volume);
+        self.changed_since(before)
+    }
+
+    /// The keys volumes with encrypted headers wait on.
+    pub fn header_keys_needed(&self) -> Vec<HeaderKeyNeed> {
+        let mut needs: Vec<HeaderKeyNeed> = Vec::new();
+        for need in self.volumes.iter().filter_map(|volume| volume.waiting) {
+            if !needs.contains(&need) {
+                needs.push(need);
+            }
+        }
+        needs
+    }
+
+    /// Reads the encrypted headers waiting on `key`, and returns the ranges
+    /// whose placement changed, as [`offer`](Self::offer) does.
+    pub fn add_header_key(&mut self, key: HeaderKey) -> Vec<(VolumeId, Range<u64>)> {
+        if self.stopped.is_some() {
+            return Vec::new();
+        }
+        let before = self.placements();
+        self.header_keys.push(key);
+        for index in 0..self.volumes.len() {
+            if self.volumes[index].waiting.take().is_some() {
+                self.progress(VolumeId(index));
+            }
+        }
+        self.changed_since(before)
+    }
+
+    fn placements(&self) -> Placements {
+        self.volumes
+            .iter()
+            .map(|volume| (volume.unknown(), volume.starts.clone()))
+            .collect()
+    }
+
+    fn progress(&mut self, volume: VolumeId) {
         self.advance(volume);
+        self.check_size(volume);
         self.reorder();
         self.resolve();
         if self.stopped.is_some() {
@@ -362,13 +623,16 @@ impl VolumeMap {
             }
         } else {
             let target = &mut self.volumes[volume.0];
-            let window = target.window();
+            let window = target.window(&self.header_keys);
             let held = window.start..window.end.max(window.start + LOOKAHEAD);
             trim(
                 &mut target.pending,
                 if target.ended { window } else { held },
             );
         }
+    }
+
+    fn changed_since(&self, before: Placements) -> Vec<(VolumeId, Range<u64>)> {
         let mut changed = Vec::new();
         for (index, (unknown, starts)) in before.iter().enumerate() {
             let volume = &self.volumes[index];
@@ -410,8 +674,13 @@ impl VolumeMap {
                         name: part.name.clone(),
                         size: 0,
                         checksum: None,
+                        checksum_mac: None,
+                        encryption: part.encryption,
                         is_directory: part.is_directory,
+                        is_link: part.is_link,
+                        meta: part.meta.clone(),
                         parts: Vec::new(),
+                        ends: false,
                     });
                     members.len() - 1
                 });
@@ -421,9 +690,12 @@ impl VolumeMap {
                 }
                 if !part.split_after {
                     mapped.checksum = part.checksum;
+                    mapped.checksum_mac = part.checksum_mac;
+                    mapped.ends = true;
                 }
                 mapped.parts.push(MemberPart {
                     volume: id,
+                    volume_offset: entry.data.start,
                     offset: *offset,
                     len: entry.data.end - entry.data.start,
                     crc32: part.part_crc32,
@@ -520,16 +792,17 @@ impl VolumeMap {
                 continue;
             };
             let at = volume.cursor;
-            let Some(prefix) = contiguous(&volume.pending, at, HEADER_PREFIX) else {
-                return;
-            };
-            let len = match header_len(family, prefix) {
-                HeaderLen::Need(_) => return,
-                HeaderLen::Bad => {
+            let len = match volume.header_len(&self.header_keys) {
+                Err(need) => {
+                    volume.waiting = Some(need);
+                    return;
+                }
+                Ok(HeaderLen::Need(_)) => return,
+                Ok(HeaderLen::Bad) => {
                     volume.damaged = Some(MIN_HEADER);
                     return;
                 }
-                HeaderLen::Len(len) => len,
+                Ok(HeaderLen::Len(len)) => len,
             };
             let header = match contiguous(&volume.pending, at, len) {
                 Some(header) if header.len() as u64 == len => header.to_vec(),
@@ -543,11 +816,14 @@ impl VolumeMap {
                 return;
             };
             let expect_main = volume.headers.is_none();
-            let parsed = match family {
-                Family::Rar15 => rar15_40::parse_mapped_block(&header, offset, expect_main)
+            let parsed = match (volume.header_crypt, family) {
+                (None, Family::Rar15) => rar15_40::parse_mapped_block(&header, offset, expect_main)
                     .map(|(block, next)| (Parsed::Rar15(block), next)),
-                Family::Rar50 => rar50::parse_mapped_block(header, offset, expect_main)
+                (None, Family::Rar50) => rar50::parse_mapped_block(header, offset, expect_main)
                     .map(|(block, next)| (Parsed::Rar50(block), next)),
+                (Some(crypt), _) => {
+                    parse_encrypted(crypt, &header, offset, expect_main, &self.header_keys)
+                }
             };
             match parsed {
                 Err(Error::Crc32Mismatch { .. } | Error::CrcMismatch { .. }) => {
@@ -616,8 +892,25 @@ impl VolumeMap {
     ) -> Result<(), StopReason> {
         let volume = &mut self.volumes[id.0];
         let block = match block {
-            rar50::MappedBlock::HeaderEncryption => {
-                return Err(StopReason::HeaderEncryption { volume: id })
+            rar50::MappedBlock::HeaderEncryption {
+                salt,
+                kdf_count,
+                check,
+            } => {
+                #[cfg(feature = "encryption")]
+                {
+                    volume.header_crypt = Some(HeaderCrypt::Rar50(HeaderKeyNeed::Rar50 {
+                        salt,
+                        kdf_count,
+                        check,
+                    }));
+                    return Ok(());
+                }
+                #[cfg(not(feature = "encryption"))]
+                {
+                    let _ = (salt, kdf_count, check);
+                    return Err(StopReason::HeaderEncryption { volume: id });
+                }
             }
             rar50::MappedBlock::Main(main) => {
                 if main.is_solid() {
@@ -636,11 +929,12 @@ impl VolumeMap {
         };
         let kind = match &block {
             rar50::Block::File(file) => {
+                let encryption = rar50_encryption(file);
                 refuse(
                     id,
                     at,
                     &file.name,
-                    file.encrypted,
+                    file.encrypted && encryption.is_none(),
                     file.is_solid(),
                     file.is_stored(),
                 )?;
@@ -650,8 +944,21 @@ impl VolumeMap {
                     split_before: file.is_split_before(),
                     split_after: file.is_split_after(),
                     is_directory: file.is_directory(),
+                    is_link: file.redirection.is_some(),
+                    meta: crate::rar50_meta(&file.metadata()),
                     checksum: rar50_checksum(file),
-                    part_crc32: file.data_crc32.filter(|_| file.is_split_after()),
+                    checksum_mac: file
+                        .encryption
+                        .as_ref()
+                        .filter(|_| file.uses_hash_mac())
+                        .map(|encryption| ChecksumMac {
+                            salt: encryption.salt,
+                            kdf_count: encryption.kdf_count,
+                        }),
+                    encryption,
+                    part_crc32: file
+                        .data_crc32
+                        .filter(|_| file.is_split_after() && !file.uses_hash_mac()),
                 })
             }
             rar50::Block::Service(service) => Kind::Service(Some(service.name.clone())),
@@ -686,7 +993,12 @@ impl VolumeMap {
         let block = match block {
             rar15_40::MappedBlock::Main(main, comment) => {
                 if main.has_encrypted_headers() {
+                    #[cfg(not(feature = "encryption"))]
                     return Err(StopReason::HeaderEncryption { volume: id });
+                    #[cfg(feature = "encryption")]
+                    {
+                        volume.header_crypt = Some(HeaderCrypt::Rar30);
+                    }
                 }
                 if main.is_solid() {
                     return Err(StopReason::Solid { volume: id });
@@ -703,11 +1015,14 @@ impl VolumeMap {
         };
         let (data, kind) = match &block {
             rar15_40::Block::File(file) => {
+                // RAR 1.5 and 2.0 ciphers can't start partway through, so only AES is mapped.
+                let encryption = (file.is_encrypted() && file.unp_ver >= 29)
+                    .then_some(MemberEncryption::Rar30 { salt: file.salt });
                 refuse(
                     id,
                     at,
                     &file.name,
-                    file.is_encrypted(),
+                    file.is_encrypted() && encryption.is_none(),
                     file.is_solid(),
                     file.is_stored(),
                 )?;
@@ -718,8 +1033,16 @@ impl VolumeMap {
                     split_before: file.is_split_before(),
                     split_after: file.is_split_after(),
                     is_directory: file.is_directory(),
+                    is_link: crate::extraction_links::is_legacy_symlink(
+                        u64::from(file.host_os),
+                        u64::from(file.attr),
+                        file.is_directory(),
+                    ),
+                    meta: crate::rar15_40_meta(&file.metadata()),
                     checksum: (last_part && !file.is_directory())
                         .then_some(MemberChecksum::Crc32(file.file_crc)),
+                    checksum_mac: None,
+                    encryption,
                     part_crc32: (!last_part).then_some(file.file_crc),
                 };
                 (u64_range(&file.packed_range), Kind::File(part))
@@ -838,6 +1161,20 @@ impl VolumeMap {
         }
     }
 
+    fn check_size(&mut self, id: VolumeId) {
+        let volume = &self.volumes[id.0];
+        let Some(size) = volume.size else {
+            return;
+        };
+        if volume.cursor > size {
+            self.stop_with(StopReason::VolumeSize {
+                volume: id,
+                size,
+                headers: volume.cursor,
+            });
+        }
+    }
+
     fn stop_with(&mut self, reason: StopReason) {
         self.stopped.get_or_insert(reason);
     }
@@ -881,21 +1218,38 @@ impl Volume {
     }
 
     // Where the bytes the map waits on in this volume lie.
-    fn window(&self) -> Range<u64> {
+    fn window(&self, keys: &[HeaderKey]) -> Range<u64> {
         if self.ended {
             return self.cursor..self.cursor;
         }
-        let Some(family) = self.family else {
+        if self.family.is_none() {
             return 0..RAR50_SIGNATURE.len() as u64;
-        };
-        let len = self.damaged.unwrap_or_else(|| {
-            let prefix = contiguous(&self.pending, self.cursor, HEADER_PREFIX);
-            match header_len(family, prefix.unwrap_or_default()) {
-                HeaderLen::Len(len) | HeaderLen::Need(len) => len,
-                HeaderLen::Bad => MIN_HEADER,
-            }
+        }
+        let len = self.damaged.unwrap_or_else(|| match self.header_len(keys) {
+            Ok(HeaderLen::Len(len) | HeaderLen::Need(len)) => len,
+            Ok(HeaderLen::Bad) => MIN_HEADER,
+            Err(_) => ENCRYPTED_PREFIX,
         });
         self.cursor..self.cursor + len
+    }
+
+    // The length of the header at the cursor, or the key it is encrypted with when that is missing.
+    fn header_len(&self, keys: &[HeaderKey]) -> Result<HeaderLen, HeaderKeyNeed> {
+        let family = self.family.expect("a volume's family is read first");
+        match self
+            .header_crypt
+            .filter(|_| self.headers.is_some() || family == Family::Rar50)
+        {
+            None => Ok(header_len(
+                family,
+                contiguous(&self.pending, self.cursor, HEADER_PREFIX).unwrap_or_default(),
+            )),
+            Some(crypt) => encrypted_header_len(
+                crypt,
+                contiguous(&self.pending, self.cursor, ENCRYPTED_PREFIX).unwrap_or_default(),
+                keys,
+            ),
+        }
     }
 
     // The ranges not yet placeable, in order.
@@ -954,16 +1308,101 @@ fn header_len(family: Family, prefix: &[u8]) -> HeaderLen {
     }
 }
 
+#[cfg(feature = "encryption")]
+fn encrypted_header_len(
+    crypt: HeaderCrypt,
+    prefix: &[u8],
+    keys: &[HeaderKey],
+) -> Result<HeaderLen, HeaderKeyNeed> {
+    let need = match crypt {
+        HeaderCrypt::Rar50(need) => need,
+        HeaderCrypt::Rar30 => match prefix.get(..8) {
+            Some(salt) => HeaderKeyNeed::Rar30 {
+                salt: salt.try_into().expect("a salt"),
+            },
+            None => return Ok(HeaderLen::Need(ENCRYPTED_PREFIX)),
+        },
+    };
+    let key = keys.iter().find(|key| key.answers(&need)).ok_or(need)?;
+    Ok(match key {
+        HeaderKey::Rar50 { key, .. } => match rar50::mapped_encrypted_header_len(prefix, *key) {
+            None => HeaderLen::Need(ENCRYPTED_PREFIX),
+            Some(Ok(len)) => HeaderLen::Len(len as u64),
+            Some(Err(_)) => HeaderLen::Bad,
+        },
+        HeaderKey::Rar30 { cipher, .. } => {
+            match rar15_40::mapped_encrypted_header_len(prefix, cipher) {
+                Ok(rar15_40::MappedHeaderLen::Len(len)) => HeaderLen::Len(len as u64),
+                Ok(rar15_40::MappedHeaderLen::Need(len)) => HeaderLen::Need(len as u64),
+                Err(_) => HeaderLen::Bad,
+            }
+        }
+    })
+}
+
+#[cfg(not(feature = "encryption"))]
+fn encrypted_header_len(
+    crypt: HeaderCrypt,
+    _prefix: &[u8],
+    _keys: &[HeaderKey],
+) -> Result<HeaderLen, HeaderKeyNeed> {
+    match crypt {}
+}
+
+// Its length was found with the key, so the key is there.
+#[cfg(feature = "encryption")]
+fn parse_encrypted(
+    crypt: HeaderCrypt,
+    header: &[u8],
+    offset: usize,
+    expect_main: bool,
+    keys: &[HeaderKey],
+) -> crate::Result<(Parsed, usize)> {
+    let missing = || Error::InvalidHeader("an encrypted header's key is missing");
+    match crypt {
+        HeaderCrypt::Rar50(need) => {
+            let Some(HeaderKey::Rar50 { key, .. }) = keys.iter().find(|key| key.answers(&need))
+            else {
+                return Err(missing());
+            };
+            rar50::parse_mapped_encrypted_block(header, offset, *key, expect_main)
+                .map(|(block, next)| (Parsed::Rar50(block), next))
+        }
+        HeaderCrypt::Rar30 => {
+            let need = HeaderKeyNeed::Rar30 {
+                salt: header[..8].try_into().expect("a salt"),
+            };
+            let Some(HeaderKey::Rar30 { cipher, .. }) = keys.iter().find(|key| key.answers(&need))
+            else {
+                return Err(missing());
+            };
+            rar15_40::parse_mapped_encrypted_block(header, offset, cipher)
+                .map(|(block, next)| (Parsed::Rar15(block), next))
+        }
+    }
+}
+
+#[cfg(not(feature = "encryption"))]
+fn parse_encrypted(
+    crypt: HeaderCrypt,
+    _header: &[u8],
+    _offset: usize,
+    _expect_main: bool,
+    _keys: &[HeaderKey],
+) -> crate::Result<(Parsed, usize)> {
+    match crypt {}
+}
+
 // Why a file part stops the map, if it does.
 fn refuse(
     volume: VolumeId,
     offset: u64,
     name: &[u8],
-    encrypted: bool,
+    unmapped_cipher: bool,
     solid: bool,
     stored: bool,
 ) -> Result<(), StopReason> {
-    if encrypted {
+    if unmapped_cipher {
         return Err(StopReason::FileEncryption {
             volume,
             offset,
@@ -981,6 +1420,16 @@ fn refuse(
         });
     }
     Ok(())
+}
+
+fn rar50_encryption(file: &rar50::FileHeader) -> Option<MemberEncryption> {
+    let encryption = file.encryption.as_ref().filter(|_| file.encrypted)?;
+    (encryption.version == 0).then_some(MemberEncryption::Rar50 {
+        salt: encryption.salt,
+        kdf_count: encryption.kdf_count,
+        iv: encryption.iv,
+        check: encryption.check_value,
+    })
 }
 
 fn rar50_checksum(file: &rar50::FileHeader) -> Option<MemberChecksum> {
