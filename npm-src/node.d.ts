@@ -86,7 +86,8 @@ export class RarArchive {
    * `directory` with an `UnsafeLinkWarning` process warning; "all" makes every one as
    * stored; "skip" leaves symlinks and junctions out, without a warning, and a hard link or
    * copy to one fails as its own member. Nothing is written through a link: a later member stored under one this
-   * call made replaces it with a directory.
+   * call made replaces it with a directory, and one stored under a link that was there before
+   * is refused with `UNSAFE_ENTRY_NAME`.
    * Unlike Python by default, or `rars x --mark-of-the-web zone`, it doesn't mark the files
    * with the archive's Mark of the Web on Windows or its quarantine on macOS.
    * `volumes` gives the set's later parts as they arrive, as for `test()`.

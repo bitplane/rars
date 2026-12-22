@@ -15,6 +15,7 @@ const errors = {
   exists: (error) => error.code === "IO" && error.details?.systemCode === "EEXIST",
   invalid: (error) => error.code === "INVALID_ARCHIVE",
   io: (error) => error.code === "IO",
+  unsafe: (error) => error.code === "UNSAFE_ENTRY_NAME" && error.message.endsWith("crosses symlink"),
 };
 const placeholder = (index, name) => String.fromCharCode("q".charCodeAt(0) + index).repeat(name.length);
 
