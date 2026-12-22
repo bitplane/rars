@@ -13,6 +13,8 @@ use rars::{
     Archive, ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
     ExtractionErrorAction, FeatureSet, TruncatedBlock,
 };
+#[cfg(feature = "encryption")]
+use rars::{ErrorKind, HeaderDamageKind};
 use std::io::Write;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -253,6 +255,240 @@ fn a_file_cut_through_a_member_reads_the_members_before_it() {
                 header,
                 &dir,
             );
+        }
+    }
+}
+
+/// `members()` in an archive of `version` with encrypted headers.
+#[cfg(feature = "encryption")]
+fn build_header_encrypted(version: ArchiveVersion) -> Vec<u8> {
+    let mut builder = Builder::new(version)
+        .password(Some(b"password".to_vec()))
+        .header_encryption(true);
+    for (name, data) in members() {
+        builder.add_bytes(name, data, None, None).unwrap();
+    }
+    builder.to_bytes().unwrap()
+}
+
+/// Where each file header and the end block start, of an archive with
+/// encrypted headers.
+#[cfg(feature = "encryption")]
+fn encrypted_header_starts(bytes: &[u8]) -> Vec<usize> {
+    let options = ArchiveReadOptions::with_password(b"password");
+    match ArchiveReader::read_with_options(bytes, options).unwrap() {
+        Archive::Rar15To40(archive) => archive
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                rars::rar15_40::Block::File(file) => Some(file.block.offset),
+                rars::rar15_40::Block::End(end) => Some(end.block.offset),
+                _ => None,
+            })
+            .collect(),
+        Archive::Rar50Plus(archive) => archive
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                rars::rar50::Block::File(file) => Some(file.block.offset),
+                rars::rar50::Block::End(end) => Some(end.block.offset),
+                _ => None,
+            })
+            .collect(),
+        _ => unreachable!("a RAR 2.9-5 archive"),
+    }
+}
+
+/// Reads `bytes` from memory and from a file.
+#[cfg(feature = "encryption")]
+fn read_both(
+    bytes: &[u8],
+    path: &std::path::Path,
+    options: ArchiveReadOptions<'_>,
+) -> [rars::Result<Archive>; 2] {
+    std::fs::write(path, bytes).unwrap();
+    [
+        ArchiveReader::read_with_options(bytes, options),
+        ArchiveReader::read_path_with_options(path, options),
+    ]
+}
+
+#[cfg(feature = "encryption")]
+const HEADER_ENCRYPTED: [&str; 2] = [
+    "rar15_40/encrypted/header_rar300_password.rar",
+    "rar50/header_encrypted.rar",
+];
+
+#[test]
+#[cfg(feature = "encryption")]
+fn an_archive_cut_in_its_encrypted_end_block_reads_every_member() {
+    let dir = scratch::case("salvage-cut-encrypted-end");
+    let path = dir.join("cut.rar");
+    for name in HEADER_ENCRYPTED {
+        let bytes = std::fs::read(crate::fixtures::fixture(name)).unwrap();
+        let end = *encrypted_header_starts(&bytes).last().unwrap();
+        let right = ArchiveReadOptions::with_password(b"password");
+        let whole = ArchiveReader::read_with_options(&bytes, right).unwrap();
+        let expected = extract(&whole, right).unwrap();
+        assert_eq!(expected.len(), 1, "{name}");
+        for cut in end + 1..bytes.len() {
+            let case = format!("{name} cut at {cut} of {}", bytes.len());
+            for archive in read_both(&bytes[..cut], &path, right) {
+                let archive = archive.unwrap_or_else(|error| panic!("{case}: {error}"));
+                let truncation = archive.truncation().unwrap_or_else(|| panic!("{case}"));
+                assert_eq!(truncation.block, TruncatedBlock::Unknown, "{case}");
+                assert_eq!(truncation.offset, end as u64, "{case}");
+                assert!(truncation.started, "{case}");
+                assert!(!truncation.members_complete, "{case}");
+                assert_eq!(extract(&archive, right).unwrap(), expected, "{case}");
+            }
+            let salvage = cut % 2 == 0;
+            let wrong = ArchiveReadOptions::with_password(b"wrong").with_salvage(salvage);
+            let error = ArchiveReader::read_with_options(&bytes[..cut], wrong).expect_err(&case);
+            assert_eq!(error.kind(), ErrorKind::BadPassword, "{case}: {error}");
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn an_archive_cut_in_an_encrypted_file_header_reads_the_members_before_it() {
+    let dir = scratch::case("salvage-cut-encrypted-file");
+    let path = dir.join("cut.rar");
+    let expected = members();
+    // How much of an encrypted header holds its first whole cipher block.
+    for (version, readable) in [(ArchiveVersion::Rar29, 24), (ArchiveVersion::Rar50, 32)] {
+        let bytes = build_header_encrypted(version);
+        let starts = encrypted_header_starts(&bytes);
+        let header = starts[1];
+        for left in [1, 6, 7, 23, 24, 31, 32, 39, 40, 47] {
+            let case = format!("{version:?} with {left} bytes of the header");
+            let cut = &bytes[..header + left];
+            let failures = Failures::default();
+            let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
+            let strict = ArchiveReadOptions::with_password(b"password");
+            let lenient = strict.with_member_error_handler(&handler);
+            for archive in read_both(cut, &path, lenient) {
+                let archive = archive.unwrap_or_else(|error| panic!("{case}: {error}"));
+                let truncation = archive.truncation().unwrap_or_else(|| panic!("{case}"));
+                let block = if left < readable {
+                    TruncatedBlock::Unknown
+                } else {
+                    TruncatedBlock::Member(Vec::new())
+                };
+                assert_eq!(truncation.block, block, "{case}");
+                assert_eq!(truncation.offset, header as u64, "{case}");
+                assert_eq!(extract(&archive, lenient).unwrap(), expected[..1], "{case}");
+            }
+            // As for a plaintext header, a member known to be lost is an
+            // error unless there is a handler.
+            for archive in read_both(cut, &path, strict) {
+                match archive {
+                    Ok(archive) => {
+                        assert!(left < readable, "{case}");
+                        assert_eq!(extract(&archive, strict).unwrap(), expected[..1], "{case}");
+                    }
+                    Err(error) => {
+                        assert!(left >= readable, "{case}");
+                        assert_eq!(error.root_cause(), &Error::TooShort, "{case}");
+                    }
+                }
+            }
+            for result in read_both(cut, &path, ArchiveReadOptions::with_password(b"wrong")) {
+                let error = result.expect_err(&case);
+                assert_eq!(error.kind(), ErrorKind::BadPassword, "{case}: {error}");
+            }
+            assert!(failures.names().is_empty(), "{case}");
+        }
+    }
+}
+
+/// The first encrypted header proves the password, so without it whole an
+/// archive never opens as a truncated one.
+#[test]
+#[cfg(feature = "encryption")]
+fn an_archive_cut_in_its_first_encrypted_header_does_not_open() {
+    let dir = scratch::case("salvage-cut-encrypted-first");
+    let path = dir.join("cut.rar");
+    for name in HEADER_ENCRYPTED {
+        let bytes = std::fs::read(crate::fixtures::fixture(name)).unwrap();
+        let options = ArchiveReadOptions::with_password(b"password");
+        let archive = ArchiveReader::read_with_options(&bytes, options).unwrap();
+        // RAR 1.5-4 encrypts from the first file header on, RAR 5 from the
+        // main header, which follows a 46-byte signature and salt.
+        let (first, end) = if name.starts_with("rar50") {
+            (46, encrypted_header_starts(&bytes)[0])
+        } else {
+            (20, data_ranges(&archive)[0].start)
+        };
+        // Where each step of reading the header has just too little, and just enough.
+        let whole = end - first;
+        for left in [1, 6, 7, 23, 24, 31, 32, 40, whole - 1] {
+            if left >= whole {
+                continue;
+            }
+            let cut = first + left;
+            let case = format!("{name} cut at {cut}");
+            for password in [&b"password"[..], b"wrong"] {
+                let options = ArchiveReadOptions::with_password(password);
+                for options in [options, options.with_salvage(true)] {
+                    for result in read_both(&bytes[..cut], &path, options) {
+                        assert!(result.is_err(), "{case} salvage={}", options.salvage);
+                    }
+                }
+            }
+            let error = ArchiveReader::read(&bytes[..cut]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PasswordRequired, "{case}");
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn salvage_keeps_the_members_before_a_damaged_encrypted_header() {
+    let dir = scratch::case("salvage-damaged-encrypted-header");
+    let path = dir.join("damaged.rar");
+    let expected = members();
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let whole = build_header_encrypted(version);
+        let header = encrypted_header_starts(&whole)[2];
+        let options = ArchiveReadOptions::with_password(b"password");
+        // In the salt or IV, the first cipher block and the second.
+        for at in [0, 20, 34] {
+            let case = format!("{version:?} damaged at {at}");
+            let mut bytes = whole.clone();
+            bytes[header + at] ^= 0x10;
+            for archive in read_both(&bytes, &path, options.with_salvage(true)) {
+                let archive = archive.unwrap_or_else(|error| panic!("{case}: {error}"));
+                let damage = archive.header_damage();
+                // Damage in the first block makes the size and type random,
+                // which now and then look like a header the file cuts short.
+                let cut = archive.truncation().is_some_and(|cut| cut.started);
+                assert!(damage.len() == 1 || (at < 32 && cut), "{case}: {damage:?}");
+                if let Some(damage) = damage.first() {
+                    assert_eq!(damage.offset, header as u64, "{case}");
+                    assert!(
+                        matches!(damage.kind, HeaderDamageKind::Unreadable { .. }),
+                        "{case}: {damage:?}"
+                    );
+                }
+                let salvage = options.with_salvage(true);
+                assert_eq!(extract(&archive, salvage).unwrap(), expected[..2], "{case}");
+            }
+            if at >= 32 {
+                for result in read_both(&bytes, &path, options) {
+                    let error = result.expect_err(&case);
+                    assert_eq!(error.kind(), ErrorKind::ChecksumMismatch, "{case}: {error}");
+                }
+            }
+            for result in read_both(
+                &bytes,
+                &path,
+                ArchiveReadOptions::with_password(b"wrong").with_salvage(true),
+            ) {
+                let error = result.expect_err(&case);
+                assert_eq!(error.kind(), ErrorKind::BadPassword, "{case}: {error}");
+            }
         }
     }
 }

@@ -596,6 +596,9 @@ impl<'a> ArchiveReadOptions<'a> {
     ///   ends there ([`HeaderDamageKind::Unreadable`]). A RAR 5 main header
     ///   that doesn't parse is resynced past as well, and the archive read as
     ///   a plain one;
+    /// - an encrypted block header that fails in any way, its checksum
+    ///   included, ends the walk. The first one fails the parse even so, as a
+    ///   wrong password would look the same;
     /// - when members were lost that way, a RAR 5 member whose header is in
     ///   the quick-open block is read from that copy
     ///   ([`HeaderDamageKind::QuickOpenCopy`]). The copies are never read

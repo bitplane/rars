@@ -2986,8 +2986,8 @@ fn parse_archive_blocks(
             let parsed = match parsed {
                 // Salvage resyncs past a plaintext header that doesn't
                 // parse, or ends the walk there, keeping the members before
-                // it.
-                Err(error) if header_keys.is_none() && salvage_stops(&options, &error) => {
+                // it. The main header has proved the password by now.
+                Err(error) if salvage_stops(&options, &error) => {
                     let reason = crate::header_damage::record_reason(&error);
                     if let Some((next, _)) = resume!(pos, reason) {
                         pos = next;
@@ -3000,14 +3000,22 @@ fn parse_archive_blocks(
                     );
                     break;
                 }
-                // Only plaintext headers can be read when cut short.
-                Err(Error::TooShort) if header_keys.is_none() => {
-                    let rest = read(pos, CUT_HEADER_PEEK).map_err(|error| at_offset(error, pos))?;
+                Err(Error::TooShort) => {
+                    let (rest, left) =
+                        cut_header_rest(&mut read, pos, archive_len, header_keys.as_ref())
+                            .map_err(|error| at_offset(error, pos))?;
                     if let Some((next, _)) = resume!(pos, SIZES_PAST_END) {
                         pos = next;
                         continue;
                     }
-                    match cut_header_block(&rest, archive_len - pos) {
+                    let cut = cut_header_block(&rest, left).filter(|block| {
+                        // A cut leaves the first cipher block whole, so a type
+                        // that makes no sense there is damage.
+                        header_keys.is_none()
+                            || rest.is_empty()
+                            || *block != TruncatedBlock::Unknown
+                    });
+                    match cut {
                         // A file header: its member is lost.
                         Some(TruncatedBlock::Member(_)) if !options.salvages() => {
                             return Err(at_offset(Error::TooShort, pos))
@@ -3536,6 +3544,33 @@ fn quick_open_members(
 
 /// How many bytes [`cut_header_block`] reads to name a block cut short.
 const CUT_HEADER_PEEK: usize = 256;
+
+/// The start of the header at `pos` for [`cut_header_block`], and how many of
+/// its bytes are left: of an encrypted one, those in whole cipher blocks.
+fn cut_header_rest(
+    read: &mut impl FnMut(usize, usize) -> Result<Vec<u8>>,
+    pos: usize,
+    archive_len: usize,
+    keys: Option<&Rar50Keys>,
+) -> Result<(Vec<u8>, usize)> {
+    let left = archive_len - pos;
+    #[cfg(feature = "encryption")]
+    if let Some(keys) = keys {
+        let left = left.saturating_sub(16) & !15;
+        if left == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let iv = read_array_at(&read(pos, 16)?, &mut 0, 16)?;
+        let mut rest = read(pos + 16, left.min(CUT_HEADER_PEEK))?;
+        Rar50Cipher::new(keys.key, iv)
+            .decrypt_in_place(&mut rest)
+            .map_err(map_rar50_crypto_error)?;
+        return Ok((rest, left));
+    }
+    #[cfg(not(feature = "encryption"))]
+    let _ = keys;
+    Ok((read(pos, CUT_HEADER_PEEK)?, left))
+}
 
 /// What the block header at the start of `rest` is, when the end of the file
 /// cuts it short. `rest` holds up to [`CUT_HEADER_PEEK`] of the `remaining`
