@@ -610,6 +610,39 @@ fn a_member_with_the_wrong_password_does_not_stop_the_run() {
     assert_eq!(fs::read(dir.join("right/a.txt")).unwrap(), b"secret text\n");
 }
 
+/// As unrar does, `-kb` leaves no file for a member another password opens,
+/// and leaves one already there as it was: no data was read for it.
+#[test]
+fn keeping_broken_files_leaves_out_a_member_with_another_password() {
+    let dir = scratch::case("unrars-kb-password");
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    for (name, password) in [("a.txt", "mine"), ("d/b.txt", "other"), ("e.txt", "other")] {
+        builder
+            .add_bytes(name.into(), b"new\n".to_vec(), None, None)
+            .unwrap();
+        builder
+            .set_entry_encryption(name.as_bytes(), Some(password.into()), None)
+            .unwrap();
+    }
+    builder.write_to_path(&dir.join("mixed.rar"), None).unwrap();
+    for (password, name, fits) in [("-pmine", "mine/", true), ("-p-", "none/", false)] {
+        let out = dir.join(name);
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("e.txt"), b"old\n").unwrap();
+        let output = unrars(&dir, &["x", "-y", "-kb", password, "mixed.rar", name]);
+        assert_eq!(output.status.code(), Some(11), "{password}");
+        let mut errors = "Incorrect password for d/b.txt\nIncorrect password for e.txt".to_string();
+        if !fits {
+            errors.insert_str(0, "Incorrect password for a.txt\n");
+        }
+        assert_eq!(stderr(&output).trim(), errors, "{password}");
+        assert_eq!(out.join("a.txt").exists(), fits, "{password}");
+        assert!(!out.join("d").exists(), "{password}");
+        assert_eq!(fs::read(out.join("e.txt")).unwrap(), b"old\n", "{password}");
+        assert!(!stdout(&output).contains("d/b.txt"), "{password}");
+    }
+}
+
 /// Issue #564: without `-kb`, a member that fails its checksum is reported
 /// and left out, and the members after it are still extracted or tested.
 #[test]

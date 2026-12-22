@@ -2595,6 +2595,20 @@ fn a_password_that_opens_some_members_reads_those_and_reports_the_rest() {
         assert!(!out.join(refused).exists());
     }
 
+    // Kept or not, no data was read for a member the password doesn't open.
+    let out = root.join("keep-broken");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("two"), b"old").unwrap();
+    let output = rars()
+        .args(["x", "--keep-broken", "--overwrite", "always"])
+        .args(["--password", "AAA"])
+        .args([&path, &out])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(fs::read(out.join("one")).unwrap(), b"one");
+    assert_eq!(fs::read(out.join("two")).unwrap(), b"old");
+
     // The member kept has to be read to be written again.
     let before = fs::read(&path).unwrap();
     let output = rars()
