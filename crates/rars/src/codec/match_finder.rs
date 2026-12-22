@@ -36,7 +36,7 @@
 use super::noise::NoiseScan;
 use super::workspace::{Allowance, Buffer};
 use super::Result;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering::Relaxed};
 
 /// Sentinel for "no position" in `head`/`prev` chains.
 pub(crate) const NO_POSITION: usize = usize::MAX;
@@ -800,7 +800,7 @@ impl TreeMatchFinder {
     #[cfg(feature = "write")]
     pub(crate) fn link_bytes_per_slot(window: usize) -> usize {
         if window.max(1).next_power_of_two() <= NarrowLinks::MAX_WINDOW {
-            6
+            size_of::<NarrowSlot>()
         } else {
             2 * size_of::<u32>()
         }
@@ -829,8 +829,8 @@ impl TreeMatchFinder {
             // own insertion before any link can lead to it.
             son: if window <= NarrowLinks::MAX_WINDOW {
                 Links::Narrow(NarrowLinks(Buffer::filled_with(
-                    6 * slots,
-                    || AtomicU8::new(0),
+                    slots,
+                    NarrowSlot::default,
                     allowance,
                 )?))
             } else {
@@ -922,8 +922,8 @@ impl TreeMatchFinder {
         if newest < pos && pos - newest <= self.reach {
             let pair = self.slot(newest) << 1;
             match &self.son {
-                Links::Wide(son) => crate::simd::prefetch(son, pair),
-                Links::Narrow(son) => crate::simd::prefetch(&son.0, 3 * pair),
+                Links::Wide(son) => son.prefetch(pair),
+                Links::Narrow(son) => son.prefetch(pair),
             }
             crate::simd::prefetch(input, newest);
         }
@@ -1363,7 +1363,7 @@ impl Links {
     fn bytes_per_slot(&self) -> usize {
         match self {
             Self::Wide(_) => 2 * size_of::<u32>(),
-            Self::Narrow(_) => 6,
+            Self::Narrow(_) => size_of::<NarrowSlot>(),
         }
     }
 }
@@ -1383,6 +1383,9 @@ trait Son {
     fn hang(&self, owner: usize, index: usize, child: usize);
     /// [`Self::hang`] for a child less than a window older than `owner`.
     fn hang_near(&self, owner: usize, index: usize, child: usize);
+    /// Starts loading the slot whose first link is at `index`.
+    #[cfg(feature = "write")]
+    fn prefetch(&self, index: usize);
     /// The link at `index` as stored.
     #[cfg(feature = "write")]
     fn raw(&self, index: usize) -> u32;
@@ -1418,6 +1421,12 @@ impl Son for Buffer<AtomicU32> {
     }
 
     #[cfg(feature = "write")]
+    #[inline(always)]
+    fn prefetch(&self, index: usize) {
+        crate::simd::prefetch(self, index);
+    }
+
+    #[cfg(feature = "write")]
     fn raw(&self, index: usize) -> u32 {
         self[index].load(Relaxed)
     }
@@ -1429,11 +1438,19 @@ impl Son for Buffer<AtomicU32> {
 }
 
 /// Child links as 24-bit distances back from the node holding them, zero for
-/// none, three bytes each, low byte first. Bytes rather than a word holding
-/// parts of both of a slot's links: a descent then writes a link with three
-/// stores and no read.
+/// none.
 #[derive(Debug)]
-struct NarrowLinks(Buffer<AtomicU8>);
+struct NarrowLinks(Buffer<NarrowSlot>);
+
+/// A slot's two links: the low 16 bits of each, then the high eight. No part
+/// holds bits of both, so a descent writes one link without reading the other.
+#[derive(Debug, Default)]
+struct NarrowSlot {
+    low: [AtomicU16; 2],
+    high: [AtomicU8; 2],
+}
+
+const _: () = assert!(size_of::<NarrowSlot>() == 6);
 
 impl NarrowLinks {
     /// Distances below this fit; it is also the largest window, since a
@@ -1442,18 +1459,15 @@ impl NarrowLinks {
 
     #[inline(always)]
     fn stored(&self, index: usize) -> usize {
-        let bytes = &self.0[3 * index..3 * index + 3];
-        usize::from(bytes[0].load(Relaxed))
-            | usize::from(bytes[1].load(Relaxed)) << 8
-            | usize::from(bytes[2].load(Relaxed)) << 16
+        let (slot, side) = (&self.0[index >> 1], index & 1);
+        usize::from(slot.low[side].load(Relaxed)) | usize::from(slot.high[side].load(Relaxed)) << 16
     }
 
     #[inline(always)]
     fn store(&self, index: usize, distance: usize) {
-        let bytes = &self.0[3 * index..3 * index + 3];
-        bytes[0].store(distance as u8, Relaxed);
-        bytes[1].store((distance >> 8) as u8, Relaxed);
-        bytes[2].store((distance >> 16) as u8, Relaxed);
+        let (slot, side) = (&self.0[index >> 1], index & 1);
+        slot.low[side].store(distance as u16, Relaxed);
+        slot.high[side].store((distance >> 16) as u8, Relaxed);
     }
 }
 
@@ -1493,6 +1507,12 @@ impl Son for NarrowLinks {
     fn hang_near(&self, owner: usize, index: usize, child: usize) {
         debug_assert!(child < owner && owner - child < Self::MAX_WINDOW);
         self.store(index, owner - child);
+    }
+
+    #[cfg(feature = "write")]
+    #[inline(always)]
+    fn prefetch(&self, index: usize) {
+        crate::simd::prefetch(&self.0, index >> 1);
     }
 
     #[cfg(feature = "write")]
@@ -1586,6 +1606,11 @@ impl<S: Son> Son for Journaled<'_, S> {
     fn hang_near(&self, owner: usize, index: usize, child: usize) {
         self.log(index);
         self.son.hang_near(owner, index, child);
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, index: usize) {
+        self.son.prefetch(index);
     }
 
     fn raw(&self, index: usize) -> u32 {
