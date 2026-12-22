@@ -170,7 +170,7 @@ pub(super) fn should_store_compressed_payload(
 /// four chain candidates, the quick rung. Level 3, the default, runs the
 /// shortest-path parse over eight candidates, gives up early where matches
 /// stay short ([`tree_impatience_for_level`]) and judges filters by
-/// statistics, which packs within about 3% of rar's default. Level 4 searches
+/// statistics, which packs within about 2% of rar's default. Level 4 searches
 /// four times as deep and trial-encodes its filters. Level 5 is the smallest
 /// this writer packs: past 128 candidates the time grows faster than the
 /// output shrinks, so its 16 MiB window and longer parse

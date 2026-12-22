@@ -1,5 +1,32 @@
 use super::*;
 
+/// What the parse prices a match of two or three bytes at, where the format
+/// can code one.
+fn short_cost(
+    prepared: &OptimalMatchPrices,
+    state: &EncoderMatchState,
+    length: usize,
+    distance: usize,
+) -> Option<i32> {
+    let slot = state
+        .reps
+        .iter()
+        .position(|&rep| rep == distance && rep != 0);
+    let reach = [short_matches::TWO_REACH, short_matches::THREE_REACH][length - 2];
+    if slot.is_none() && (distance == 0 || distance > reach) {
+        return None;
+    }
+    let (cost, at) = prepared.short(
+        length,
+        slot.map_or(0, |slot| 1 << slot),
+        RecentDistances(state.reps.map(|rep| rep as u32)),
+        state.last_length as u32,
+        if slot.is_none() { distance as u32 } else { 0 },
+    );
+    assert_eq!(at as usize, distance);
+    Some(cost)
+}
+
 #[test]
 fn prepared_run_prices_preserve_every_length_and_distance_boundary() {
     let distances = [0, 1, 3, 4, 5, 256, 257, 8192, 8193, 262144, 262145, 1 << 22];
@@ -12,6 +39,14 @@ fn prepared_run_prices_preserve_every_length_and_distance_boundary() {
         EncoderMatchState {
             reps: [3, 3, 7, 3],
             last_length: 4,
+        },
+        EncoderMatchState {
+            reps: [256, 5, 8192, 1],
+            last_length: 2,
+        },
+        EncoderMatchState {
+            reps: [8193, 4, 3, 256],
+            last_length: 3,
         },
     ];
     for seed in [0, 1, 7] {
@@ -49,8 +84,13 @@ fn prepared_run_prices_preserve_every_length_and_distance_boundary() {
                             }
                             .ok()
                             .map(|cost| cost as i32);
+                            let actual = if (2..4).contains(&length) {
+                                short_cost(&prepared, &state, length, distance)
+                            } else {
+                                run.as_ref().and_then(|run| run.cost(length))
+                            };
                             assert_eq!(
-                                run.as_ref().and_then(|run| run.cost(length)),
+                                actual,
                                 expected,
                                 "seed={seed}, actual={}, state={state:?}, distance={distance}, length={length}, table={distance_size}",
                                 prices.is_some(),
@@ -325,6 +365,50 @@ fn ring_state_allocation_refusal_and_cancellation_release_every_owner() {
     assert_eq!(allowance.used(), 0);
 }
 
+/// Offers the matches of two and three bytes at `pos` the way the reference
+/// parsers offer longer ones: one distance after another, each at the price
+/// its token has. Which distances there are is [`ShortMatches`]'s to say, and
+/// its own tests'.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reference_offer_short(
+    combined: &[u8],
+    pos: usize,
+    index: usize,
+    max_distance: usize,
+    distance_size: usize,
+    prices: Option<&TokenPrices<'_>>,
+    state: EncoderMatchState,
+    fresh: [u32; 2],
+    workspace: &mut OptimalSlices<'_>,
+) {
+    let here = workspace.price[index];
+    for (length, fresh) in [2, 3].into_iter().zip(fresh) {
+        for distance in state.reps.into_iter().chain([fresh as usize]) {
+            if distance == 0
+                || distance > max_distance
+                || combined[pos..pos + length] != combined[pos - distance..pos - distance + length]
+            {
+                continue;
+            }
+            let cost = match prices {
+                Some(prices) => prices.match_cost(&state, length, distance, distance_size),
+                None => estimated_match_cost(&state, length, distance, distance_size),
+            };
+            let Ok(cost) = cost else { continue };
+            let target = index + length;
+            if here + (cost as i32) < workspace.price[target] {
+                workspace.price[target] = here + cost as i32;
+                workspace.arrive_length[target] = length as u32;
+                workspace.arrive_distance[target] = distance as u32;
+                let mut next = state;
+                next.remember(length, distance);
+                workspace.arrive_reps[target] = next.reps.map(|distance| distance as u32);
+                workspace.arrive_last_length[target] = next.last_length as u32;
+            }
+        }
+    }
+}
+
 // Independent pre-hoisting implementation retained for differential checks.
 #[allow(clippy::too_many_arguments)]
 fn reference_price_optimal_paths(
@@ -351,6 +435,8 @@ fn reference_price_optimal_paths(
     // The first position past a match the parse committed to. Nothing is
     // priced from the positions before it. See [`NICE_MATCH_LENGTH`].
     let mut committed_through = 0usize;
+    let mut short_matches = ShortMatches::new(combined, start);
+    let short = prices.is_some() || span >= GUESSED_SHORT_BLOCK;
 
     for index in 0..span {
         let pos = start + index;
@@ -429,6 +515,29 @@ fn reference_price_optimal_paths(
             .map(|&(_, end, _)| end)
             .max()
             .filter(|&length| length >= NICE_MATCH_LENGTH);
+        if short {
+            let word = u32::from_le_bytes(combined[pos..pos + 4].try_into().unwrap());
+            let fresh = short_matches.at(combined, pos, word, max_distance);
+            if committed_reach.is_none() {
+                reference_offer_short(
+                    combined,
+                    pos,
+                    index,
+                    max_distance,
+                    distance_size,
+                    prices,
+                    state,
+                    fresh,
+                    &mut OptimalSlices {
+                        price,
+                        arrive_length,
+                        arrive_distance,
+                        arrive_reps,
+                        arrive_last_length,
+                    },
+                );
+            }
+        }
         for &(run_start, run_end, distance) in reaches.iter() {
             let mut length = run_start.max(4);
             if let Some(committed) = committed_reach {

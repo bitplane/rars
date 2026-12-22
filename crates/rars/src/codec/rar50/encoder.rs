@@ -12,18 +12,21 @@ use crate::codec::lazy_parse::{self, MatchCandidate};
 #[cfg(test)]
 use std::io::Write;
 
-/// Matches shorter than 4 bytes are never emitted, so candidate positions are
-/// chained by a hash of their first 4 bytes.
+/// No finder looks for matches shorter than 4 bytes, so candidate positions are
+/// chained by a hash of their first 4 bytes. The shortest-path parse finds
+/// shorter ones itself ([`ShortMatches`]).
 type Rar50MatchFinder = match_finder::MatchFinder<4>;
 
 type Rar50TreeMatchFinder = match_finder::TreeMatchFinder;
 use match_finder::shared::StretchLinks;
 
 mod shared_tree;
+mod short_matches;
 pub(crate) use shared_tree::{
     ample_shared_matches, code_runs_on_shared_tree, least_shared_matches, shared_tree_bytes,
     TreeRun,
 };
+use short_matches::ShortMatches;
 
 #[cfg(test)]
 fn test_match_finder(window: usize) -> Rar50MatchFinder {
@@ -2017,7 +2020,12 @@ fn unfiltered_payload_bytes(options: EncodeOptions, bytes: u64) -> u64 {
     // up to nine bytes has no length extras. Longer matches amortize them.
     let (distance_slot, _) = distance_slot_for_valid_match(options.max_match_distance.max(1));
     let distance_bits = distance_slot_bit_count_valid(distance_slot) as u64;
-    let bits_per_byte = 15u64.max((3 * 15 + distance_bits.saturating_sub(4)).div_ceil(4));
+    let mut bits_per_byte = 15u64.max((3 * 15 + distance_bits.saturating_sub(4)).div_ceil(4));
+    if options.optimal_parse {
+        // Two bytes at a fresh distance spend more on each: three codes, and
+        // the two bits of the distance that no code covers.
+        bits_per_byte = bits_per_byte.max((3 * 15 + 2u64).div_ceil(2));
+    }
     bytes.saturating_mul(bits_per_byte).div_ceil(8)
 }
 
@@ -3714,6 +3722,22 @@ impl OptimalWorkspace {
 /// floor and nine is what real blocks measure.
 const ESTIMATED_LITERAL_COST: i32 = 9;
 
+/// What the first pass's guess adds to a match of two or three bytes at a
+/// remembered distance. Few passes follow it, and one that finds tables built
+/// for more of these than pay keeps to them: guessed at the price of longer
+/// matches, they cost arrays of small integers more than they save.
+const GUESSED_SHORT_REPEAT: usize = 6;
+
+/// The same for one at a fresh distance, which would otherwise be guessed to
+/// cost less than literals that a block's own table codes in fewer bits.
+const GUESSED_SHORT_FRESH: usize = 4;
+
+/// The least bytes in a block whose first pass takes matches of two and three
+/// bytes at all. In a smaller one the codes they need can cost more than they
+/// save, and the passes after the first take them only where they are worth an
+/// unused symbol's price.
+const GUESSED_SHORT_BLOCK: usize = 16 * 1024;
+
 /// The price of a position no path has reached yet. Prices are signed so the
 /// parse compares them with plain signed vector compares. A path costs at most
 /// 15 bits a byte, which keeps every price of a block of up to
@@ -3801,6 +3825,10 @@ impl TokenPrices<'_> {
 struct OptimalMatchPrices {
     /// What a fresh distance's match length costs, by encoded length.
     new_lengths: LengthCosts,
+    /// What the length of a fresh match of two and of three bytes costs, by the
+    /// distance's length bonus. Longer matches can be coded as those lengths
+    /// too, and the first pass prices them apart.
+    short_fresh_lengths: [[i32; 2]; 2],
     /// `new_lengths` for the [`RELAX_GROUP`] shortest lengths, four and up, by
     /// the distance's length bonus. A length the bonus leaves too short to
     /// code costs [`UNREACHED`].
@@ -3810,6 +3838,9 @@ struct OptimalMatchPrices {
     /// What a remembered distance's match length costs, by length.
     repeat_lengths: LengthCosts,
     repeats: [i32; 4],
+    /// Which slot of each set of them costs least, the first of those that
+    /// cost the same, and four for none.
+    cheapest_repeats: [u8; 16],
     last_repeat: i32,
     /// What each literal costs.
     literals: [i32; 256],
@@ -3882,8 +3913,24 @@ impl OptimalMatchPrices {
                 TokenPrices::code(prices.lengths.main[262 + slot])
             })
         });
-        let repeat_lengths = length_costs(|slot| {
+        let mut repeat_lengths = length_costs(|slot| {
             prices.map_or(0, |prices| TokenPrices::code(prices.lengths.length[slot]))
+        });
+        // Within two bytes' reach the distance has no length bonus. Within
+        // three's it may have one, of a byte.
+        let mut short_fresh_lengths = [[new_lengths[2], new_lengths[3]], [0, new_lengths[2]]]
+            .map(|costs| costs.map(i32::from));
+        if prices.is_none() {
+            repeat_lengths[2] += GUESSED_SHORT_REPEAT as u8;
+            repeat_lengths[3] += GUESSED_SHORT_REPEAT as u8;
+            for cost in short_fresh_lengths.as_flattened_mut() {
+                *cost += GUESSED_SHORT_FRESH as i32;
+            }
+        }
+        let repeats: [i32; 4] = std::array::from_fn(|index| {
+            prices.map_or(5, |prices| {
+                TokenPrices::code(prices.lengths.main[258 + index]) as i32
+            })
         });
         Self {
             literals: std::array::from_fn(|byte| {
@@ -3915,12 +3962,15 @@ impl OptimalMatchPrices {
                 })
             }),
             new_lengths,
+            short_fresh_lengths,
             short_repeat_lengths: std::array::from_fn(|lane| i32::from(repeat_lengths[lane + 4])),
             repeat_lengths,
-            repeats: std::array::from_fn(|index| {
-                prices.map_or(5, |prices| {
-                    TokenPrices::code(prices.lengths.main[258 + index]) as i32
-                })
+            repeats,
+            cheapest_repeats: std::array::from_fn(|set| {
+                (0..4)
+                    .filter(|slot| set >> slot & 1 != 0)
+                    .min_by_key(|&slot| repeats[slot])
+                    .unwrap_or(4) as u8
             }),
             last_repeat: prices.map_or(2, |prices| {
                 TokenPrices::code(prices.lengths.main[257]) as i32
@@ -3948,6 +3998,41 @@ impl OptimalMatchPrices {
             bonus,
             short_costs: &self.short_new_lengths[bonus],
         }
+    }
+
+    /// The cheapest way to code a match of two or three bytes at one of the
+    /// remembered distances whose bits are set in `repeats`, or at `fresh`
+    /// where that is not zero, and the distance it is at.
+    #[inline(always)]
+    fn short(
+        &self,
+        length: usize,
+        repeats: usize,
+        recent: RecentDistances,
+        last_length: u32,
+        fresh: u32,
+    ) -> (i32, u32) {
+        // The remembered last length is coded on its own, for its own price.
+        let again = repeats & 1 != 0 && last_length as usize == length;
+        let slot = usize::from(self.cheapest_repeats[repeats & !usize::from(again) & 15]);
+        let mut best = match recent.0.get(slot) {
+            Some(&distance) => (
+                self.repeats[slot] + i32::from(self.repeat_lengths[length]),
+                distance,
+            ),
+            None => (UNREACHED, 0),
+        };
+        if again && self.last_repeat <= best.0 {
+            best = (self.last_repeat, recent.0[0]);
+        }
+        if fresh != 0 {
+            let run = self.fresh(recent, 0, fresh);
+            let price = run.base + self.short_fresh_lengths[run.bonus][length - 2];
+            if price < best.0 {
+                best = (price, fresh);
+            }
+        }
+        best
     }
 
     /// The prices of a run of matches at the remembered distance `slot`.
@@ -4466,6 +4551,8 @@ fn price_optimal_paths_with_state<const RING: bool>(
     let mut known_distance = 0usize;
     let mut known_end = 0usize;
     let mut near = NearArrivals::none();
+    let mut short_matches = (prices.is_some() || span >= GUESSED_SHORT_BLOCK)
+        .then(|| ShortMatches::new(combined, start));
     let mut paths = Arrivals {
         price,
         length: arrive_length,
@@ -4520,18 +4607,26 @@ fn price_optimal_paths_with_state<const RING: bool>(
         // found. The collector only reports a candidate that beats the longest
         // found so far, so these have to be asked for separately.
         //
-        // Only matches of at least four bytes reach the price graph, and few
-        // remembered distances have one. All four are asked at once, since
-        // which of them answers is not something a branch can predict.
+        // Few remembered distances have a match of four bytes. All of them are
+        // asked at once, since which of them answers is not something a
+        // branch can predict.
         let word = |at: usize| u32::from_le_bytes(combined[at..at + 4].try_into().unwrap());
         let here_word = word(pos);
         let mut matching = 0u32;
+        let mut two_repeats = 0usize;
+        let mut three_repeats = 0usize;
         for (slot, &repeat) in recent.0.iter().enumerate() {
             let repeat = repeat as usize;
             let usable = repeat.wrapping_sub(1) < max_distance;
             let back = if usable { repeat } else { 0 };
-            matching |= u32::from(usable & (word(pos - back) == here_word)) << slot;
+            let differing = word(pos - back) ^ here_word;
+            matching |= u32::from(usable & (differing == 0)) << slot;
+            two_repeats |= usize::from(usable & (differing & 0xffff == 0)) << slot;
+            three_repeats |= usize::from(usable & (differing & 0xff_ffff == 0)) << slot;
         }
+        let near_short = short_matches
+            .as_mut()
+            .map(|finder| finder.at(combined, pos, here_word, max_distance));
         let mut repeat_lengths = [0usize; 4];
         let mut farthest = 0usize;
         let mut unmeasured = matching;
@@ -4577,6 +4672,23 @@ fn price_optimal_paths_with_state<const RING: bool>(
             .last()
             .map_or(0, |&(length, _)| (length as usize).min(max_length));
         farthest = farthest.max(longest);
+        if let Some([near_two, near_three]) = near_short.filter(|_| farthest < nice) {
+            let mut relax = |length: usize, repeats: usize, fresh: u32| {
+                if repeats == 0 && fresh == 0 {
+                    return;
+                }
+                let (price, distance) =
+                    match_prices.short(length, repeats, recent, last_length, fresh);
+                let target = index + length;
+                if here + price < paths.price[target] {
+                    paths.price[target] = here + price;
+                    paths.length[target] = length as u32;
+                    paths.distance[target] = distance;
+                }
+            };
+            relax(2, two_repeats, near_two);
+            relax(3, three_repeats, near_three);
+        }
         if farthest < 4 {
             continue;
         }
@@ -4774,8 +4886,10 @@ fn price_optimal_tokens<T: From<EncodeToken>, const BOUNDED: bool>(
     let found = matches.borrow();
     if found.runs.is_empty() {
         // Every parse starts with empty distance memory. Without a collected
-        // match, literals cannot introduce a remembered distance, so they are
-        // the only path through this block under any set of table prices.
+        // match only a short one could be the first, and a block with nothing
+        // longer to offer is noise, where the few it holds do not pay for
+        // their codes. So literals are the only path taken through it, under
+        // any set of table prices.
         tokens.clear();
         tokens.reserve_total_capacity(span)?;
         for &byte in &combined[block] {
@@ -5273,9 +5387,8 @@ fn optimal_tokens_for_matches<'a>(
     let mut lengths =
         table_lengths_with_allowance(tokens, initial_filters, distance_size, allowance)?;
     let mut best_bits = token_stream_bits(tokens, initial_filters, &lengths, distance_size)?;
-    // Without a collected match, every pass starts with no remembered
-    // distance and can only produce the same literals. Keep the first
-    // tables and stream validation before skipping the equal reparse.
+    // Without a collected match, every pass produces the same literals. Keep
+    // the first tables and stream validation before skipping the equal reparse.
     let passes = if matches.runs.is_empty() {
         1
     } else {
@@ -5474,7 +5587,9 @@ fn estimated_match_cost(
         .any(|&repeat_distance| repeat_distance == distance && repeat_distance != 0)
     {
         let (length_slot, _) = length_slot_for_match(length)?;
-        return Ok(5 + usize::from(length_slot_extra_bits(length_slot)));
+        return Ok(5
+            + usize::from(length_slot_extra_bits(length_slot))
+            + if length < 4 { GUESSED_SHORT_REPEAT } else { 0 });
     }
 
     let (distance_slot, _) = distance_slot_for_match(distance, distance_size)?;
@@ -5484,7 +5599,8 @@ fn estimated_match_cost(
     let (length_slot, _) = length_slot_for_match(encoded_length)?;
     Ok(10
         + usize::from(length_slot_extra_bits(length_slot))
-        + distance_slot_bit_count(distance_slot)?)
+        + distance_slot_bit_count(distance_slot)?
+        + if length < 4 { GUESSED_SHORT_FRESH } else { 0 })
 }
 
 fn length_slot_for_match(length: usize) -> Result<(usize, usize)> {
@@ -5748,3 +5864,7 @@ mod one_pass_tests;
 #[cfg(test)]
 #[path = "literal_pricing_tests.rs"]
 mod literal_pricing_tests;
+
+#[cfg(test)]
+#[path = "short_match_tests.rs"]
+mod short_match_tests;

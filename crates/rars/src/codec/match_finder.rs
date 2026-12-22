@@ -67,7 +67,7 @@ fn resolve(newest: usize, link: u32) -> usize {
 const MIX: u32 = 0x9E37_79B1;
 
 /// The multiplicative mix every finder hashes with.
-fn mix(value: u32, bits: u32) -> usize {
+pub(super) fn mix(value: u32, bits: u32) -> usize {
     (value.wrapping_mul(MIX) >> (32 - bits)) as usize
 }
 
