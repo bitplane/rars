@@ -5008,8 +5008,11 @@ fn map_open_error(error: rars_rs::Error) -> PyErr {
 
 /// The errno Python picks an `OSError` subclass by, such as `FileExistsError`.
 fn io_errno(error: &rars_rs::Error) -> Option<i32> {
-    let rars_rs::Error::Io(io_error) = error.root_cause() else {
-        return None;
+    let io_error = match error.root_cause() {
+        rars_rs::Error::Io(io_error) => io_error,
+        // It takes its kind from the repair's error, so its errno too.
+        rars_rs::Error::RepairFallbackFailed { repair, .. } => return io_errno(repair),
+        _ => return None,
     };
     io_error
         .source()
@@ -5148,6 +5151,19 @@ fn typed_error_unnamed(error: rars_rs::Error, message: String) -> PyErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_repair_keeps_the_errno_of_its_cause() {
+        let full = rars_rs::Error::from(io::Error::from_raw_os_error(libc::ENOSPC));
+        let recovery = rars_rs::recovery::rar5::Error::from(full);
+        let repair = rars_rs::Error::from(recovery);
+        assert_eq!(io_errno(&repair), Some(libc::ENOSPC));
+        let fallback = rars_rs::Error::RepairFallbackFailed {
+            parse: Box::new(rars_rs::Error::TooShort),
+            repair: Box::new(repair),
+        };
+        assert_eq!(io_errno(&fallback), Some(libc::ENOSPC));
+    }
 
     fn encrypted_set() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -1404,8 +1404,7 @@ pub(crate) fn repair_inline_recovery_archive_with_report(
         let mut read_options = crate::ArchiveReadOptions::with_optional_password(options.password);
         read_options.cancellation = control.cancellation();
         let (whole, tail) = repaired.split_at(record_end);
-        let end = crate::rar50::recovery_end_header(whole, tail, read_options)
-            .map_err(map_recovery_end_error)?;
+        let end = crate::rar50::recovery_end_header(whole, tail, read_options)?;
         if let Some(end) = end {
             repaired.truncate(record_end);
             repaired.extend_from_slice(&end);
@@ -1422,14 +1421,6 @@ pub(crate) fn repair_inline_recovery_archive_with_report(
     };
     check_repair(control)?;
     Ok((repaired, report))
-}
-
-fn map_recovery_end_error(error: crate::Error) -> Error {
-    if error.kind() == crate::ErrorKind::Cancelled {
-        Error::Cancelled
-    } else {
-        Error::BadRecoveryChunk
-    }
 }
 
 /// Rebuilds the whole recovery record from the repaired prefix, replacing
@@ -2621,10 +2612,7 @@ mod tests {
                 &allowance,
             )
             .unwrap_err();
-            assert!(matches!(
-                error,
-                Error::Io(std::io::ErrorKind::UnexpectedEof)
-            ));
+            assert_eq!(io_kind(&error), Some(std::io::ErrorKind::UnexpectedEof));
             assert_eq!(allowance.used(), 0);
             let error = streamed_recovery_with_allowance(
                 &mut Cursor::new(&data),
@@ -2638,7 +2626,7 @@ mod tests {
                 &allowance,
             )
             .unwrap_err();
-            assert!(matches!(error, Error::Io(std::io::ErrorKind::BrokenPipe)));
+            assert_eq!(io_kind(&error), Some(std::io::ErrorKind::BrokenPipe));
             assert_eq!(allowance.used(), 0);
             let mut output = Vec::new();
             streamed_recovery_with_allowance(
@@ -2705,7 +2693,7 @@ mod tests {
                 &allowance,
             )
             .unwrap_err();
-            assert_eq!(error, Error::Io(std::io::ErrorKind::BrokenPipe));
+            assert_eq!(io_kind(&error), Some(std::io::ErrorKind::BrokenPipe));
             assert_eq!(sink.written, plan.header_size as usize);
             assert_eq!(allowance.used(), 0);
         }
@@ -2749,7 +2737,7 @@ mod tests {
             1,
         )
         .unwrap_err();
-        assert_eq!(error, Error::Io(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(io_kind(&error), Some(std::io::ErrorKind::BrokenPipe));
         assert_eq!(sink.0, plan.header_size as usize);
     }
 
@@ -2794,7 +2782,7 @@ mod tests {
             &allowance,
         )
         .unwrap_err();
-        assert_eq!(error, Error::Io(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(io_kind(&error), Some(std::io::ErrorKind::BrokenPipe));
         assert!(output.is_empty());
         assert_eq!(allowance.used(), 0);
     }
@@ -2854,7 +2842,7 @@ mod tests {
                 &allowance,
             )
             .unwrap_err();
-            assert_eq!(error, Error::Io(std::io::ErrorKind::PermissionDenied));
+            assert_eq!(io_kind(&error), Some(std::io::ErrorKind::PermissionDenied));
             assert_eq!(scratch.reads == 0, fail_initial_seek);
             assert!(output.is_empty());
             assert_eq!(allowance.used(), 0);
@@ -2898,7 +2886,7 @@ mod tests {
                 &allowance,
             )
             .unwrap_err();
-            assert_eq!(error, Error::Io(std::io::ErrorKind::PermissionDenied));
+            assert_eq!(io_kind(&error), Some(std::io::ErrorKind::PermissionDenied));
             assert!(output.is_empty());
             assert_eq!(allowance.used(), 0);
         }
@@ -4526,10 +4514,8 @@ mod tests {
         let prefix = b"not a RAR archive";
         let mut archive = prefix.to_vec();
         archive.extend_from_slice(&build_structural_inline_recovery_data(prefix, 10).unwrap());
-        assert_eq!(
-            repair_inline_recovery_archive(&archive),
-            Err(Error::BadRecoveryChunk)
-        );
+        let error = crate::Error::from(repair_inline_recovery_archive(&archive).unwrap_err());
+        assert!(matches!(error, crate::Error::Crc32Mismatch { .. }));
 
         let options = super::InlineRepairOptions {
             record_range: Some(0..0),
@@ -4541,15 +4527,30 @@ mod tests {
         );
     }
 
+    fn io_kind(error: &Error) -> Option<std::io::ErrorKind> {
+        match crate::Error::from(error.clone()) {
+            crate::Error::Io(error) => Some(error.kind),
+            _ => None,
+        }
+    }
+
     #[test]
-    fn rar5_end_header_errors_preserve_cancellation() {
+    fn rar5_repair_errors_keep_their_cause() {
+        for error in [
+            crate::Error::NeedPassword,
+            crate::Error::WrongPasswordOrCorruptData,
+            crate::Error::from(std::io::Error::from_raw_os_error(5)),
+        ] {
+            let kept = Error::from(error.clone());
+            assert_eq!(kept, Error::TypedIo(Box::new(error.clone())));
+            assert_eq!(crate::Error::from(kept), error);
+        }
+        assert_eq!(Error::from(crate::Error::Cancelled), Error::Cancelled);
+        // Wrapped to pass through a reader, and found again behind it.
+        let wrapped = std::io::Error::other(crate::Error::NeedPassword);
         assert_eq!(
-            super::map_recovery_end_error(crate::Error::Cancelled),
-            Error::Cancelled
-        );
-        assert_eq!(
-            super::map_recovery_end_error(crate::Error::WrongPasswordOrCorruptData),
-            Error::BadRecoveryChunk
+            Error::from(wrapped),
+            Error::from(crate::Error::NeedPassword)
         );
     }
 

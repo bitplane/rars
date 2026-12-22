@@ -5711,6 +5711,30 @@ fn repair_reports_rebuilt_recovery_and_end_records() {
 }
 
 #[test]
+fn repair_asks_for_the_password_a_missing_encrypted_end_takes() {
+    let dir = scratch("repair-encrypted-end-password");
+    let original = fs::read(fixture_rar50("rar723_unix_hp_qo_rr.rar")).unwrap();
+    let input = dir.join("cut.rar");
+    let repaired = dir.join("repaired.rar");
+    fs::write(&input, &original[..original.len() - 32]).unwrap();
+    for (password, message) in [
+        (&[][..], "a password is required"),
+        (&["--password", "wrong"], "wrong password"),
+    ] {
+        let mut command = rars();
+        command
+            .arg("repair")
+            .args(password)
+            .arg(&input)
+            .arg(&repaired);
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+        assert!(stderr(&output).contains(message), "{}", stderr(&output));
+        assert!(!repaired.exists());
+    }
+}
+
+#[test]
 fn repairs_rar250_protect_head_archive() {
     let dir = scratch("repair-rar250-protect-head");
     let archive = dir.join("damaged.rar");

@@ -1240,8 +1240,7 @@ impl Archive {
                     // prefix_start + prefix_len equals admitted prefix_end.
                     let start = prefix_start + range.start;
                     let end = prefix_start + range.end;
-                    self.read_range(start..end)
-                        .map_err(|_| crate::recovery::rar5::Error::BadRecoveryChunk)
+                    self.read_range(start..end).map_err(Into::into)
                 },
                 control,
             )?;
@@ -1398,15 +1397,6 @@ fn write_repaired_prefix(
     copy_source_range(read, cursor..prefix.end, writer, control)
 }
 
-/// A failed read during repair, kept as the error it was.
-#[cfg(feature = "recovery")]
-fn recovery_read_error(error: Error) -> crate::recovery::rar5::Error {
-    match error.kind() {
-        crate::ErrorKind::Cancelled => crate::recovery::rar5::Error::Cancelled,
-        _ => crate::recovery::rar5::Error::TypedIo(Box::new(error)),
-    }
-}
-
 /// Writes the `len`-byte archive `read` serves, repaired against the record
 /// `layout` places in it: damaged shards of the protected prefix repaired,
 /// and a record that lost chunks rebuilt where admitted. Streams as
@@ -1430,7 +1420,7 @@ fn stream_record_repair(
     let repaired = recovery::repair_inline_recovery_prefix_shards_with_control(
         protected,
         &layout.recovery_data,
-        |range| read(range).map_err(recovery_read_error),
+        |range| read(range).map_err(Into::into),
         control,
     )?;
     let data_repaired = !repaired.is_empty();
@@ -1493,9 +1483,7 @@ struct RepairedPrefix<'a> {
 #[cfg(feature = "recovery")]
 impl std::io::Read for RepairedPrefix<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.control
-            .check()
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        self.control.check().map_err(std::io::Error::other)?;
         if self.pos >= self.len || buffer.is_empty() {
             return Ok(0);
         }
@@ -1511,8 +1499,8 @@ impl std::io::Read for RepairedPrefix<'_> {
             _ => {
                 let until = next.map_or(self.len, |(range, _)| range.start);
                 let count = want.min(until - self.pos);
-                let bytes = (self.read)(self.pos..self.pos + count)
-                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+                let bytes =
+                    (self.read)(self.pos..self.pos + count).map_err(std::io::Error::other)?;
                 buffer[..count].copy_from_slice(&bytes);
                 count
             }
@@ -1824,11 +1812,8 @@ pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Sen
             return Err(Error::UnsupportedSignature);
         }
         let read = |range| source.read_range(range);
-        let layout = recovery::record_layout(
-            &|range| read(range).map_err(recovery_read_error),
-            len,
-            &control,
-        )?;
+        let layout =
+            recovery::record_layout(&|range| read(range).map_err(Into::into), len, &control)?;
         // The whole-archive repair refuses these too.
         if layout.protected_size > len || layout.record.start < layout.protected_size {
             return Err(recovery::Error::BadRecoveryChunk.into());
