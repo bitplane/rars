@@ -145,6 +145,7 @@ fn display_bytes_lossy(bytes: &[u8]) -> String {
 fn cmd_info(args: InfoArgs) -> CliResult<()> {
     let scratch = args.read_options.scratch();
     let mut password = resolve_password_args(&args.password)?;
+    let mut unread_comment = None;
     for_each_archive_prompting(
         &args.paths,
         &mut password,
@@ -169,15 +170,19 @@ fn cmd_info(args: InfoArgs) -> CliResult<()> {
             if options.legacy_name_encoding == Some(LegacyNameEncoding::Detect) {
                 options.legacy_name_encoding = archive.detect_legacy_name_encoding();
             }
+            let comment = info_comment(path, &archive, options, &mut unread_comment);
+            let comment = comment.as_deref();
             if !args.verbose {
-                return info_terse(path, &archive, options);
+                return info_terse(&archive, comment, options);
             }
             match archive {
-                DetectedArchive::Rar13(archive) => info_rar13_verbose(path, &archive, options)?,
-                DetectedArchive::Rar15To40(archive) => {
-                    info_rar15_40_verbose(path, &archive, options)?
+                DetectedArchive::Rar13(archive) => {
+                    info_rar13_verbose(path, &archive, comment, options)?
                 }
-                DetectedArchive::Rar50Plus(archive) => info_rar50_verbose(path, &archive, options)?,
+                DetectedArchive::Rar15To40(archive) => {
+                    info_rar15_40_verbose(path, &archive, comment, options)?
+                }
+                DetectedArchive::Rar50Plus(archive) => info_rar50_verbose(&archive, comment)?,
                 _ => {
                     return Err(CliError::general(format!(
                         "archive family {family:?} is not handled by info output"
@@ -186,7 +191,8 @@ fn cmd_info(args: InfoArgs) -> CliResult<()> {
             }
             Ok(())
         },
-    )
+    )?;
+    unread_comment.map_or(Ok(()), Err)
 }
 
 fn print_terse_header(path: &str, archive: &DetectedArchive) {
@@ -273,23 +279,46 @@ fn display_legacy_name(
     )?))
 }
 
-/// `info` shows a RAR 5 comment whatever its checksum says, then warns if
-/// it is wrong.
-fn warn_damaged_rar50_comment(
+/// The archive comment for `info` to show. One that is damaged or can't be
+/// read is a warning, so the rest still shows; a RAR 5 one shows whatever its
+/// checksum says. `unread` takes the error to end with if something other
+/// than damage kept it from being read, a password over anything else.
+fn info_comment(
     path: &str,
-    archive: &rars::rar50::Archive,
+    archive: &DetectedArchive,
     options: ArchiveReadOptions<'_>,
-) {
-    if let Err(err) = archive.test_archive_comment_with_options(options) {
-        eprintln!("warning: archive comment in '{path}' is damaged: {err}");
+    unread: &mut Option<CliError>,
+) -> Option<Vec<u8>> {
+    let error = match archive.comment_with_options(options) {
+        Ok(comment) => {
+            if let Err(error) = archive.test_comment_with_options(options) {
+                eprintln!("warning: archive comment in '{path}' is damaged: {error}");
+            }
+            return comment;
+        }
+        Err(error) => error,
+    };
+    eprintln!(
+        "warning: failed to decode archive comment '{path}': {error}{}",
+        retry_hint(&error)
+    );
+    let damaged = matches!(
+        error.kind(),
+        rars::ErrorKind::InvalidArchive | rars::ErrorKind::ChecksumMismatch
+    );
+    if !damaged && (unread.is_none() || error_is_password_class(&error)) {
+        *unread = Some(classify_rars_error(error, |_| {
+            format!("the archive comment in '{path}' could not be read")
+        }));
     }
+    None
 }
 
 /// The archive comment and one line per member, then what only one family has:
 /// RAR 5 archive metadata ahead, and RAR 1.5-4 subblocks or RAR 5 services after.
 fn info_terse(
-    path: &str,
     archive: &DetectedArchive,
+    comment: Option<&[u8]>,
     options: ArchiveReadOptions<'_>,
 ) -> CliResult<()> {
     if let Some(metadata) = match archive {
@@ -303,14 +332,8 @@ fn info_terse(
             println!("  Created: {}", format_filetime_utc(creation_time));
         }
     }
-    let archive_comment = archive
-        .comment_with_options(options)
-        .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?;
-    if let Some(comment) = &archive_comment {
+    if let Some(comment) = comment {
         print_comment("  ", comment);
-        if let DetectedArchive::Rar50Plus(archive) = archive {
-            warn_damaged_rar50_comment(path, archive, options);
-        }
     }
     print_entry_table(
         archive
@@ -344,7 +367,7 @@ fn info_terse(
             // The archive comment is shown above, so its service isn't listed again.
             let names: Vec<String> = archive
                 .services()
-                .filter(|service| archive_comment.is_none() || service.name != b"CMT")
+                .filter(|service| comment.is_none() || service.name != b"CMT")
                 .map(|service| service_label(&service.name))
                 .collect();
             if !names.is_empty() {
@@ -359,6 +382,7 @@ fn info_terse(
 fn info_rar13_verbose(
     path: &str,
     archive: &rars::rar13::Archive,
+    comment: Option<&[u8]>,
     options: ArchiveReadOptions<'_>,
 ) -> CliResult<()> {
     println!(
@@ -375,11 +399,9 @@ fn info_rar13_verbose(
                 ""
             }
         );
-        let comment = archive
-            .archive_comment_with_options(options)
-            .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?
-            .expect("archive comment flag checked above");
-        println!("  comment: {}", display_bytes_lossy(&comment));
+    }
+    if let Some(comment) = comment {
+        println!("  comment: {}", display_bytes_lossy(comment));
     }
     if let Some(av) = archive
         .authenticity_verification()
@@ -417,17 +439,15 @@ fn info_rar13_verbose(
 fn info_rar15_40_verbose(
     path: &str,
     archive: &rars::rar15_40::Archive,
+    comment: Option<&[u8]>,
     options: ArchiveReadOptions<'_>,
 ) -> CliResult<()> {
     println!(
         "  rar15-40 main: flags={:#06x} head_size={} sfx_offset={}",
         archive.main.flags, archive.main.head_size, archive.sfx_offset
     );
-    if let Some(comment) = archive
-        .archive_comment_with_options(options)
-        .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?
-    {
-        println!("  comment: {}", display_bytes_lossy(&comment));
+    if let Some(comment) = comment {
+        println!("  comment: {}", display_bytes_lossy(comment));
     }
     for (index, file) in archive.files().enumerate() {
         println!(
@@ -475,11 +495,7 @@ fn service_label(name: &[u8]) -> String {
     }
 }
 
-fn info_rar50_verbose(
-    path: &str,
-    archive: &rars::rar50::Archive,
-    options: ArchiveReadOptions<'_>,
-) -> CliResult<()> {
+fn info_rar50_verbose(archive: &rars::rar50::Archive, comment: Option<&[u8]>) -> CliResult<()> {
     println!(
         "  rar50 main: flags={:#06x} header_size={} sfx_offset={}",
         archive.main.archive_flags, archive.main.block.header_size, archive.sfx_offset
@@ -495,12 +511,8 @@ fn info_rar50_verbose(
             );
         }
     }
-    let archive_comment = archive
-        .archive_comment_with_options(options)
-        .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?;
-    if let Some(ref comment) = archive_comment {
+    if let Some(comment) = comment {
         println!("  comment: {}", display_bytes_lossy(comment));
-        warn_damaged_rar50_comment(path, archive, options);
     }
     for (index, file) in archive.files().enumerate() {
         let compression_info = file.decoded_compression_info().map_err(|err| {
@@ -533,7 +545,7 @@ fn info_rar50_verbose(
             );
         }
     }
-    let mut suppressed_archive_cmt = archive_comment.is_some();
+    let mut suppressed_archive_cmt = comment.is_some();
     for service in archive.services() {
         if suppressed_archive_cmt && service.name == b"CMT" {
             suppressed_archive_cmt = false;
@@ -1927,11 +1939,10 @@ mod tests {
                 .unwrap();
         assert_eq!(archive.services().count(), 2);
         assert_eq!(archive.archive_comment().unwrap(), Some(Vec::new()));
-        super::info_rar50_verbose("services.rar", &archive, super::ArchiveReadOptions::new())
-            .unwrap();
+        super::info_rar50_verbose(&archive, Some(b"")).unwrap();
         super::info_terse(
-            "services.rar",
             &rars::Archive::Rar50Plus(archive),
+            Some(b""),
             super::ArchiveReadOptions::new(),
         )
         .unwrap();
@@ -2093,11 +2104,10 @@ mod tests {
                 (flags & 1 != 0).then_some(b"name.rar".as_slice())
             );
             assert_eq!(metadata.creation_time.is_some(), flags & 2 != 0);
-            super::info_rar50_verbose("metadata.rar", &archive, super::ArchiveReadOptions::new())
-                .unwrap();
+            super::info_rar50_verbose(&archive, None).unwrap();
             super::info_terse(
-                "metadata.rar",
                 &rars::Archive::Rar50Plus(archive),
+                None,
                 super::ArchiveReadOptions::new(),
             )
             .unwrap();
@@ -2118,10 +2128,14 @@ mod tests {
             .find(|entry| entry.has_file_comment())
             .unwrap();
         entry.extra.clear();
-        let error =
-            super::info_rar13_verbose("broken13.rar", &legacy, super::ArchiveReadOptions::new())
-                .unwrap_err()
-                .to_string();
+        let error = super::info_rar13_verbose(
+            "broken13.rar",
+            &legacy,
+            None,
+            super::ArchiveReadOptions::new(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("failed to decode file comment"));
         assert!(error.contains("broken13.rar"));
 
@@ -2134,6 +2148,7 @@ mod tests {
         let error = super::info_rar13_verbose(
             "broken-av.rar",
             &authenticity,
+            None,
             super::ArchiveReadOptions::new(),
         )
         .unwrap_err()
@@ -2158,6 +2173,7 @@ mod tests {
         let error = super::info_rar15_40_verbose(
             "broken15.rar",
             &legacy15,
+            None,
             super::ArchiveReadOptions::new(),
         )
         .unwrap_err()
@@ -2179,10 +2195,9 @@ mod tests {
             })
             .unwrap();
         file.compression_info = u64::MAX;
-        let error =
-            super::info_rar50_verbose("broken50.rar", &modern, super::ArchiveReadOptions::new())
-                .unwrap_err()
-                .to_string();
+        let error = super::info_rar50_verbose(&modern, None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("failed to decode RAR 5 compression info"));
         assert!(error.contains("hello.txt"));
     }

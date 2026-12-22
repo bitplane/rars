@@ -756,8 +756,8 @@ fn a_member_with_no_name_is_skipped_and_the_solid_stream_stays_in_step() {
 }
 
 /// Issue #488: `test` checks the archive comment, and fails on a damaged one,
-/// as unrar does. A RAR 5 comment's checksum is checked too. `info` still
-/// shows a RAR 5 comment whose checksum is wrong, with a warning.
+/// as unrar does. A RAR 5 comment's checksum is checked too. `info` lists the
+/// members with a warning, and still shows a RAR 5 comment.
 #[test]
 fn test_fails_on_a_damaged_archive_comment() {
     let dir = scratch("damaged-comment");
@@ -812,12 +812,23 @@ fn test_fails_on_a_damaged_archive_comment() {
         );
         assert_eq!(stdout(&output).lines().count(), 5, "{version:?}");
 
-        if version == rars::ArchiveVersion::Rar50 {
-            let output = run(rars().arg("info").arg(&path));
-            assert!(stdout(&output).contains("a comment long enough"));
+        for verbose in [None, Some("--verbose")] {
+            let output = run(rars().arg("info").args(verbose).arg(&path));
+            let listed = stdout(&output);
             let errors = stderr(&output);
-            assert!(errors.contains("archive comment in"), "{errors}");
-            assert!(errors.contains("checksum mismatch"), "{errors}");
+            for (name, _) in salvage_members() {
+                assert!(listed.contains(&name), "{version:?}: {listed}");
+            }
+            if version == rars::ArchiveVersion::Rar50 {
+                assert!(listed.contains("a comment long enough"));
+                assert!(errors.contains("archive comment in"), "{errors}");
+                assert!(errors.contains("checksum mismatch"), "{errors}");
+            } else {
+                assert!(
+                    errors.contains("warning: failed to decode archive comment"),
+                    "{errors}"
+                );
+            }
         }
     }
 }
@@ -1389,6 +1400,70 @@ fn stored_legacy_volumes_refuse_unnameable_sets_before_writing() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(left, ["payload.bin"]);
+}
+
+/// `info` lists the members of an archive whose comment needs a password, and
+/// exits 3, whatever else it reads after it.
+#[test]
+fn info_lists_past_an_encrypted_comment() {
+    let dir = scratch("info-encrypted-comment");
+    let path = dir.join("comment.rar");
+    let entries = [
+        (
+            b"CMT".as_slice(),
+            b"a note".as_slice(),
+            Some(b"secret".as_slice()),
+        ),
+        (b"plain.txt", b"hello", None),
+    ];
+    let mut bytes = rar15_40::write_stored_archive(
+        &entries.map(|(name, data, password)| rar15_40::StoredEntry {
+            name,
+            data,
+            file_time: 0,
+            file_attr: 0,
+            host_os: 3,
+            password,
+            file_comment: None,
+        }),
+        rar15_40::WriterOptions::new(rars::ArchiveVersion::Rar29, rars::FeatureSet::store_only()),
+    )
+    .unwrap();
+    // A comment's service block has the layout of a file block.
+    let archive = rar15_40::Archive::parse(&bytes).unwrap();
+    let block = archive.files().find(|file| file.name == b"CMT").unwrap();
+    let block = block.block.offset;
+    assert_eq!(bytes[block + 2], 0x74);
+    bytes[block + 2] = 0x7a;
+    let size = usize::from(u16::from_le_bytes([bytes[block + 5], bytes[block + 6]]));
+    let crc = rars::crc32::crc32(&bytes[block + 2..block + size]) as u16;
+    bytes[block..block + 2].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+
+    let limited = fixture_rar50("with_comment.rar");
+    for verbose in [None, Some("--verbose")] {
+        for password in [None, Some("wrong")] {
+            let mut command = rars();
+            command.args(["info", "--max-member-output-bytes", "6"]);
+            command.args(verbose);
+            if let Some(password) = password {
+                command.args(["--password", password]);
+            }
+            let output = command.arg(&path).arg(&limited).output().unwrap();
+            let errors = stderr(&output);
+            assert_eq!(output.status.code(), Some(3), "{errors}");
+            assert!(errors.contains("password"), "{errors}");
+            let listed = stdout(&output);
+            assert!(listed.contains("plain.txt"), "{listed}");
+            assert!(listed.contains("hello.txt"), "{listed}");
+        }
+        let output = run(rars()
+            .args(["info", "--password", "secret"])
+            .args(verbose)
+            .arg(&path));
+        assert!(stdout(&output).to_lowercase().contains("comment: a note"));
+        assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    }
 }
 
 #[test]
