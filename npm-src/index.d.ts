@@ -151,7 +151,7 @@ export interface RarWriterOptions {
   level?: 0 | 1 | 2 | 3 | 4 | 5;
   solid?: boolean;
   password?: string | Uint8Array;
-  /** Encrypt the headers under `password` too, hiding the member names and the archive comment. */
+  /** Encrypt the headers under `password` too, hiding the member names and all comments. */
   encryptHeaders?: boolean;
   /** Store a BLAKE2sp hash of each member beside its CRC32, like rar's `-htb`. RAR 5 and later. */
   blake2sp?: boolean;

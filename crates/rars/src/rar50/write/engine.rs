@@ -635,11 +635,14 @@ fn emit_archive<'a>(
             }
             if opening.is_none() {
                 for service in &entry.services {
-                    let block =
-                        prepare_service(service, &mut write_keys, header_keys.as_ref(), resources)
-                            .map_err(|error| {
-                                member_error(error, &entry.name, "preparing service")
-                            })?;
+                    let block = prepare_service(
+                        service,
+                        header_password,
+                        &mut write_keys,
+                        header_keys.as_ref(),
+                        resources,
+                    )
+                    .map_err(|error| member_error(error, &entry.name, "preparing service"))?;
                     blocks.push(block);
                 }
             }
@@ -1393,13 +1396,17 @@ fn prepare_comment<'a>(
     }
 }
 
+/// A member's service. Like the archive comment, a file comment without a
+/// password of its own is encrypted along with the headers.
 fn prepare_service<'a>(
     service: &'a super::ServiceEntry,
+    header_password: Option<&'a [u8]>,
     write_keys: &mut WriteKeys<'a>,
     header_keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<PreparedBlock<'a>> {
-    match service.password.as_deref() {
+    let header_password = header_password.filter(|_| service.name == b"CMT");
+    match service.password.as_deref().or(header_password) {
         Some(password) => encrypted_service_block(
             &service.name,
             &service.data,

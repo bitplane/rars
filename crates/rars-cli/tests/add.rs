@@ -300,6 +300,42 @@ fn an_archive_with_encrypted_headers_keeps_its_comment_hidden() {
 }
 
 #[test]
+fn an_archive_with_encrypted_headers_keeps_its_file_comments_hidden() {
+    for format in ["rar50", "rar70"] {
+        let root = scratch::case(&format!("add-encrypted-file-comment-{format}"));
+        inputs(&root);
+        let archive = root.join("out.rar");
+        for (settings, input) in [
+            (
+                ["--format", format, "--encrypt-headers"].as_slice(),
+                "one.txt",
+            ),
+            (&[], "two.txt"),
+        ] {
+            succeeded(
+                rars()
+                    .current_dir(root.join("src"))
+                    .args(["a", "--password", "secret", "--file-comment", "file note"])
+                    .args(settings)
+                    .arg(&archive)
+                    .arg(input)
+                    .output()
+                    .unwrap(),
+            );
+        }
+        let bytes = fs::read(&archive).unwrap();
+        assert!(!bytes.windows(9).any(|part| part == b"file note"));
+        let options = rars::ArchiveReadOptions::with_password(b"secret");
+        let read = rars::ArchiveReader::read_owned_with_options(bytes, options).unwrap();
+        assert_eq!(
+            read.member_comments(Some(b"secret")).unwrap(),
+            [Some(b"file note".to_vec()), Some(b"file note".to_vec())],
+            "{format}"
+        );
+    }
+}
+
+#[test]
 fn adding_gives_the_same_bytes_at_any_thread_count() {
     // A solid archive is coded again; a non-solid one keeps its packed data.
     for (case, settings) in [

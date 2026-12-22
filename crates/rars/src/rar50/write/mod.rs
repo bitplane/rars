@@ -196,6 +196,8 @@ pub struct ServiceEntry {
     /// Service name, such as `CMT`, `ACL` or `STM`.
     pub name: Vec<u8>,
     pub data: Vec<u8>,
+    /// Encrypts the data. Without it a `CMT` record takes the header password
+    /// when headers are encrypted, and any other is stored in the clear.
     pub password: Option<Vec<u8>>,
 }
 

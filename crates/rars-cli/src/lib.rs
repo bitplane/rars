@@ -1651,7 +1651,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         for id in ids {
             builder.set_file_comment_by_id(id, Some(comment.clone()))?;
             if family == rars::ArchiveFamily::Rar50Plus && password.is_some() {
-                // The member's data is encrypted; its comment stays readable.
+                // Encrypted data leaves the comment readable; encrypted headers don't.
                 builder.set_entry_encryption_by_id(id, password.map(<[u8]>::to_vec), None)?;
             }
         }

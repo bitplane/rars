@@ -374,7 +374,7 @@ impl Builder {
     }
 
     /// Encrypt the headers as well as the data, hiding the member names and
-    /// the archive comment. Needs a password.
+    /// the archive and member comments. Needs a password.
     pub fn header_encryption(mut self, encrypt: bool) -> Self {
         self.encrypt_headers = encrypt;
         self
@@ -780,7 +780,8 @@ impl Builder {
 
     /// Set per-member encryption for RAR1.3–4.x or RAR5/7 output.
     /// Legacy output supports data passwords only, and RAR 1.3 volume sets none.
-    /// Explicit None passwords retain plaintext even when the builder has a default password.
+    /// Explicit None passwords retain plaintext even when the builder has a default password,
+    /// except that encrypted headers take the member's comment with them, under their password.
     pub fn set_entry_encryption(
         &mut self,
         name: &[u8],
