@@ -331,6 +331,82 @@ mod tests {
         }
     }
 
+    fn rar_files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rar_files(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rar") {
+                found.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn an_intact_archive_needs_no_repair() {
+        let mut paths = Vec::new();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        rar_files(&fixtures, &mut paths);
+        let mut checked = Vec::new();
+        for path in paths {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            // Its record is broken on purpose.
+            if name == "with_compressed_recovery_header_synthetic.rar" {
+                continue;
+            }
+            let input = std::fs::read(&path).unwrap();
+            let password = (name == "rar723_unix_hp_qo_rr.rar").then_some(&b"rars"[..]);
+            let options = ArchiveReadOptions::with_optional_password(password);
+            let Ok(archive) = ArchiveReader::read_with_options(&input, options) else {
+                continue;
+            };
+            if !archive.has_recovery_record() {
+                continue;
+            }
+            let repaired = repair_both_ways(&input, password).expect(&name);
+            assert!(repaired.data == input, "{name}");
+            let report = repaired.report;
+            assert!(!report.changed && !report.data_repaired, "{name}");
+            checked.push(name);
+        }
+        for name in [
+            "with_recovery.rar",
+            "with_all_services.rar",
+            "subdata_size_underflow.rar",
+            "rar723_unix_qo_rr_comment.rar",
+            "stored_recovery_5.rar",
+            "with_recovery_rar300.rar",
+        ] {
+            assert!(checked.iter().any(|checked| checked == name), "{name}");
+        }
+        #[cfg(feature = "encryption")]
+        assert!(checked
+            .iter()
+            .any(|name| name == "rar723_unix_hp_qo_rr.rar"));
+    }
+
+    #[test]
+    fn damage_to_the_last_shard_of_rars_own_records_is_repaired() {
+        for original in [
+            &include_bytes!("../tests/fixtures/rar50/with_recovery.rar")[..],
+            include_bytes!("../tests/fixtures/rar50/with_all_services.rar"),
+            include_bytes!("../tests/fixtures/rar50/rar723_unix_qo_rr_comment.rar"),
+        ] {
+            let (record, _) = record_chunks(original);
+            let field = original[record.start + 0x22..][..8].try_into().unwrap();
+            let protected = u64::from_le_bytes(field) as usize;
+            // The signature is what says this is an archive to repair.
+            for at in 8..protected {
+                let mut damaged = original.to_vec();
+                damaged[at] ^= 0x40;
+                let repaired = repair_both_ways(&damaged, None).unwrap();
+                assert!(repaired.data == original, "damage at {at}");
+                let report = repaired.report;
+                assert!(report.changed && report.data_repaired, "damage at {at}");
+            }
+        }
+    }
+
     #[test]
     fn a_missing_end_is_rebuilt_beside_other_damage() {
         let original = recoverable();

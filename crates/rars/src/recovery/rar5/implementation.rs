@@ -1051,9 +1051,26 @@ fn scaled_progress(consumed: u64, total: u64, units: u64) -> u64 {
 struct InlineRecoveryChunk {
     plan: InlineRecoveryPlan,
     protected_size: u64,
+    last_shard_len: u64,
     shard_index: usize,
     data_shard_states: Vec<u64>,
     parity: Vec<u8>,
+}
+
+impl InlineRecoveryChunk {
+    /// How many bytes after the protected prefix the last data shard takes in.
+    /// Where one shard holds an odd-sized prefix, RAR fills its last word with
+    /// the byte that follows, the first of the recovery record's own header,
+    /// and not with the zero it uses elsewhere.
+    fn overrun(&self) -> usize {
+        let last_start = (self.plan.data_shards - 1) * self.plan.group_count;
+        self.protected_size
+            .checked_sub(last_start)
+            .map_or(0, |inside| {
+                let covered = self.last_shard_len.min(self.plan.group_count);
+                covered.saturating_sub(inside) as usize
+            })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1068,13 +1085,16 @@ pub fn repair_inline_recovery_prefix(
 ) -> Result<Vec<u8>> {
     repair_inline_recovery_prefix_with_control(
         archive_prefix,
+        archive_prefix.len(),
         recovery_data,
         &crate::read_control::ReadControl::default(),
     )
 }
 
-pub(crate) fn repair_inline_recovery_prefix_with_control(
-    archive_prefix: &[u8],
+/// Repairs the first `protected_size` bytes of `archive`, and returns them.
+fn repair_inline_recovery_prefix_with_control(
+    archive: &[u8],
+    protected_size: usize,
     recovery_data: &[u8],
     control: &crate::read_control::ReadControl,
 ) -> Result<Vec<u8>> {
@@ -1083,13 +1103,14 @@ pub(crate) fn repair_inline_recovery_prefix_with_control(
     // healthy prefixes must not allocate data_shards * group_count bytes merely
     // because a recovery header describes that much capacity.
     let repaired_shards = repair_inline_recovery_prefix_shards_with_control(
-        archive_prefix.len(),
+        protected_size,
+        archive.len(),
         recovery_data,
-        |range| Ok(archive_prefix[range].to_vec()),
+        |range| Ok(archive[range].to_vec()),
         control,
     )?;
     check_repair(control)?;
-    let mut repaired = archive_prefix.to_vec();
+    let mut repaired = archive[..protected_size].to_vec();
     for (range, shard) in repaired_shards {
         check_repair(control)?;
         repaired[range].copy_from_slice(&shard);
@@ -1123,14 +1144,20 @@ where
 {
     repair_inline_recovery_prefix_shards_with_control(
         protected_size,
+        protected_size,
         recovery_data,
         read_range,
         &crate::read_control::ReadControl::default(),
     )
 }
 
+/// `read_range` can serve `readable` bytes, at least `protected_size`. Bytes
+/// after the prefix are asked for only where the record covers them. Where it
+/// does and they are out of reach, the last shard can't be checked and is
+/// solved for instead.
 pub(crate) fn repair_inline_recovery_prefix_shards_with_control<F>(
     protected_size: usize,
+    readable: usize,
     recovery_data: &[u8],
     read_range: F,
     control: &crate::read_control::ReadControl,
@@ -1140,6 +1167,7 @@ where
 {
     repair_inline_recovery_prefix_shards_with_workspace_limit(
         protected_size,
+        readable,
         recovery_data,
         read_range,
         control,
@@ -1149,6 +1177,7 @@ where
 
 fn repair_inline_recovery_prefix_shards_with_workspace_limit<F>(
     protected_size: usize,
+    readable: usize,
     recovery_data: &[u8],
     mut read_range: F,
     control: &crate::read_control::ReadControl,
@@ -1175,6 +1204,17 @@ where
     let plan = first.plan;
     let shard_len = usize::try_from(plan.group_count).map_err(|_| Error::PlanOverflow)?;
     let shard_ranges = split_prefix_shard_ranges(protected_size, plan)?;
+    let overrun = first.overrun();
+    let covered_size = protected_size
+        .checked_add(overrun)
+        .filter(|&size| size <= readable)
+        .unwrap_or(protected_size);
+    // What a shard's checksum and parity take in, which only for the last one
+    // can be more than its part of the prefix.
+    let mut covered = shard_ranges.clone();
+    if let Some(last) = covered.last_mut() {
+        last.end = covered_size;
+    }
     // Admit the largest requested range before CRC discovery asks the caller
     // to materialize it. Arbitrary additional callback allocations are outside
     // our policy; the requested byte range is bounded here.
@@ -1184,12 +1224,12 @@ where
             0,
             shard_len,
             0,
-            shard_len.min(protected_size),
+            shard_len.min(covered_size),
         )?,
         workspace_limit,
     )?;
     let mut damaged = Vec::new();
-    for (index, range) in shard_ranges.iter().enumerate() {
+    for (index, range) in covered.iter().enumerate() {
         poller.check(0).map_err(|_| Error::Cancelled)?;
         let shard = read_range(range.clone())?;
         if shard.len() != range.len() {
@@ -1217,7 +1257,7 @@ where
             damaged.len(),
             shard_len,
             output_bytes,
-            shard_len.min(protected_size),
+            shard_len.min(covered_size),
         )?,
         workspace_limit,
     )?;
@@ -1243,7 +1283,7 @@ where
         damaged_lookup[index] = true;
     }
 
-    for (data_index, range) in shard_ranges.iter().enumerate() {
+    for (data_index, range) in covered.iter().enumerate() {
         if damaged_lookup[data_index] || range.is_empty() {
             continue;
         }
@@ -1277,6 +1317,14 @@ where
         output.truncate(shard_ranges[index].len());
     }
 
+    // The damage can be in the bytes after the prefix alone.
+    if overrun != 0 && damaged.last() == Some(&(shard_ranges.len() - 1)) {
+        let range = shard_ranges[shard_ranges.len() - 1].clone();
+        if repaired.last() == Some(&read_range(range)?) {
+            damaged.pop();
+            repaired.pop();
+        }
+    }
     Ok(damaged
         .into_iter()
         .zip(repaired)
@@ -1338,7 +1386,7 @@ pub(crate) fn repair_inline_recovery_archive_with_report(
     }
     let original_prefix = &input[..protected_size];
     let repaired_prefix =
-        repair_inline_recovery_prefix_with_control(original_prefix, &recovery_data, control)?;
+        repair_inline_recovery_prefix_with_control(input, protected_size, &recovery_data, control)?;
     let data_repaired = repaired_prefix != original_prefix;
     let mut indices = chunks
         .iter()
@@ -1892,6 +1940,7 @@ fn parse_inline_recovery_chunk_with_control(
         return Err(Error::BadRecoveryChunk);
     }
 
+    let last_shard_len = u32::from_le_bytes(input[0x1e..0x22].try_into().unwrap()) as u64;
     let protected_size = u64::from_le_bytes(input[0x22..0x2a].try_into().unwrap());
     let group_count = u64::from_le_bytes(input[0x2a..0x32].try_into().unwrap());
     if !group_count.is_multiple_of(2) {
@@ -1934,6 +1983,7 @@ fn parse_inline_recovery_chunk_with_control(
     Ok(InlineRecoveryChunk {
         plan,
         protected_size,
+        last_shard_len,
         shard_index,
         data_shard_states,
         parity,
@@ -4295,6 +4345,63 @@ mod tests {
         );
     }
 
+    /// A record for the first `protected` bytes of `archive` whose last shard
+    /// takes in the bytes after them too, as RAR's own can.
+    fn overrunning_record(archive: &[u8], protected: usize, percent: u64) -> Vec<u8> {
+        let plan = plan_inline_recovery(protected as u64, percent).unwrap();
+        let covered = (plan.data_shards * plan.group_count) as usize;
+        let mut record = build_inline_recovery_data_for_plan(&archive[..covered], plan).unwrap();
+        for chunk in record.chunks_mut(plan.shard_size as usize) {
+            chunk[0x22..0x2a].copy_from_slice(&(protected as u64).to_le_bytes());
+            let crc = crc64_xz(&chunk[0x0c..]);
+            chunk[0x04..0x0c].copy_from_slice(&crc.to_le_bytes());
+        }
+        record
+    }
+
+    #[test]
+    fn rar5_repair_reads_what_the_last_shard_covers_after_the_prefix() {
+        let control = crate::read_control::ReadControl::default();
+        for protected in [129, 2049] {
+            let archive = recovery_test_bytes(protected + 16, 91);
+            let record = overrunning_record(&archive, protected, 1);
+            let repair = |archive: &[u8]| {
+                let reads = |range: std::ops::Range<usize>| Ok(archive[range].to_vec());
+                super::repair_inline_recovery_prefix_shards_with_control(
+                    protected,
+                    archive.len(),
+                    &record,
+                    reads,
+                    &control,
+                )
+            };
+            assert_eq!(repair(&archive), Ok(Vec::new()));
+            // One recovery shard repairs any one damaged shard, the last included.
+            for at in [0, protected / 2, protected - 1] {
+                let mut damaged = archive.clone();
+                damaged[at] ^= 1;
+                let repaired = repair(&damaged).unwrap();
+                let [(range, bytes)] = &repaired[..] else {
+                    panic!("{protected}, {at}: {repaired:?}");
+                };
+                assert!(range.contains(&at) && *bytes == archive[range.clone()]);
+            }
+            // Damage behind the prefix is not damage to it.
+            let mut damaged = archive.clone();
+            damaged[protected] ^= 1;
+            assert_eq!(repair(&damaged), Ok(Vec::new()));
+            // Without those bytes the last shard is solved for, not checked.
+            let prefix = &archive[..protected];
+            let mut damaged = prefix.to_vec();
+            assert_eq!(repair(prefix), Ok(Vec::new()));
+            damaged[protected - 1] ^= 1;
+            assert_eq!(
+                repair_inline_recovery_prefix(&damaged, &record).unwrap(),
+                prefix
+            );
+        }
+    }
+
     #[test]
     fn rar5_parity_encoder_rejects_invalid_shard_shapes() {
         assert_eq!(encode_parity_shards(&[], 1), Err(Error::TooManyShards));
@@ -4856,6 +4963,7 @@ mod repair_workspace_tests {
         assert_eq!(
             repair_inline_recovery_prefix_shards_with_workspace_limit(
                 prefix.len(),
+                prefix.len(),
                 &chunk,
                 unexpected_read,
                 &control,
@@ -4869,6 +4977,7 @@ mod repair_workspace_tests {
         assert_eq!(
             repair_inline_recovery_prefix_shards_with_workspace_limit(
                 prefix.len(),
+                prefix.len(),
                 &chunk,
                 |range| Ok(prefix[range].to_vec()),
                 &control,
@@ -4880,6 +4989,7 @@ mod repair_workspace_tests {
         // stop after discovery rather than reread undamaged RHS shards.
         let mut reads = 0;
         let result = repair_inline_recovery_prefix_shards_with_workspace_limit(
+            prefix.len(),
             prefix.len(),
             &chunk,
             |range| {
@@ -4898,6 +5008,7 @@ mod repair_workspace_tests {
         token.cancel();
         assert_eq!(
             repair_inline_recovery_prefix_shards_with_workspace_limit(
+                prefix.len(),
                 prefix.len(),
                 &chunk,
                 unexpected_read,

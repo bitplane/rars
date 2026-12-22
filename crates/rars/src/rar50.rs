@@ -1234,10 +1234,11 @@ impl Archive {
         let repaired_shards =
             crate::recovery::rar5::repair_inline_recovery_prefix_shards_with_control(
                 prefix_len,
+                source_len - prefix_start,
                 recovery_data,
                 |range| {
-                    // The repair helper bounds every range by prefix_len, and
-                    // prefix_start + prefix_len equals admitted prefix_end.
+                    // The repair helper bounds every range by the readable
+                    // length, which ends where the source does.
                     let start = prefix_start + range.start;
                     let end = prefix_start + range.end;
                     self.read_range(start..end).map_err(Into::into)
@@ -1419,6 +1420,7 @@ fn stream_record_repair(
     let record = layout.record.clone();
     let repaired = recovery::repair_inline_recovery_prefix_shards_with_control(
         protected,
+        len,
         &layout.recovery_data,
         |range| read(range).map_err(Into::into),
         control,
