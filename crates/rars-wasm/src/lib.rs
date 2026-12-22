@@ -1059,6 +1059,12 @@ impl RarFile {
         let archives = volumes.as_deref().unwrap_or(&self.archives);
         let family = archives[0].family();
         let encoding = options.legacy_name_encoding;
+        // The host Node runs on, which this build can't tell.
+        let rules = if posix {
+            rars_rs::filename::NameRules::ANY
+        } else {
+            rars_rs::filename::NameRules::WINDOWS
+        };
         let tree = JsTree(read_link);
         let raised: RefCell<Option<JsValue>> = RefCell::new(None);
         let skipped_symlinks: RefCell<HashSet<String>> = RefCell::default();
@@ -1093,7 +1099,7 @@ impl RarFile {
         };
         let describe =
             |meta: &rars_rs::ExtractedEntryMeta| -> rars_rs::Result<Option<(js_sys::Object, String, String)>> {
-                let Some((stored, path)) = output_paths(meta, family, encoding, flatten, posix)? else {
+                let Some((stored, path)) = output_paths(meta, family, encoding, flatten, rules)? else {
                     return Ok(None);
                 };
                 let entry = js_sys::Object::new();
@@ -1142,10 +1148,11 @@ impl RarFile {
                     link,
                     family,
                     flatten,
+                    rules,
                 )?;
                 let target = match target {
                     None if symlinks == SymlinkPolicy::All => {
-                        rars_rs::output_links::stored_symlink_target(link, family)
+                        rars_rs::output_links::stored_symlink_target(link, family, rules)
                     }
                     target => target,
                 };
@@ -1622,25 +1629,17 @@ fn slash_path(path: &std::path::Path) -> String {
 }
 
 /// The member's stored and output paths, `/`-separated, as the library's extraction maps
-/// them for the host Node runs on. They differ only when flattening. `None` when nothing is
+/// them under `rules`. They differ only when flattening. `None` when nothing is
 /// left of the name.
 fn output_paths(
     meta: &rars_rs::ExtractedEntryMeta,
     family: rars_rs::ArchiveFamily,
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
     flatten: bool,
-    posix: bool,
+    rules: rars_rs::filename::NameRules,
 ) -> rars_rs::Result<Option<(String, String)>> {
-    let Some((_, stored)) = rars_rs::extract_engine::member_output_path(
-        meta,
-        family,
-        encoding,
-        if posix {
-            rars_rs::filename::NameRules::ANY
-        } else {
-            rars_rs::filename::NameRules::WINDOWS
-        },
-    )?
+    let Some((_, stored)) =
+        rars_rs::extract_engine::member_output_path(meta, family, encoding, rules)?
     else {
         return Ok(None);
     };

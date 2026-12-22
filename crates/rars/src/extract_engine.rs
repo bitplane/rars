@@ -667,9 +667,11 @@ impl<'a> ExtractEngine<'a> {
             self.flatten,
         )? {
             Some(target) => Some(target),
-            None if self.every_link => {
-                crate::output_links::stored_symlink_target(link, self.family)
-            }
+            None if self.every_link => crate::output_links::stored_symlink_target(
+                link,
+                self.family,
+                crate::filename::NameRules::host(),
+            ),
             None => None,
         };
         let Some(target) = target else {

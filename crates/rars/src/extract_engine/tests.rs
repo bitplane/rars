@@ -25,7 +25,7 @@ fn output_relative_path(name: &[u8]) -> crate::Result<PathBuf> {
 }
 
 fn rar50_entry_name(name: &[u8], host_os: u64) -> Vec<u8> {
-    crate::output_links::rar50_native_name(name, host_os == HOST5_UNIX)
+    crate::output_links::rar50_name_bytes(name, host_os != HOST5_UNIX, cfg!(unix)).into_owned()
 }
 
 fn rar50_output_relative_path(name: &[u8], host_os: u64) -> crate::Result<PathBuf> {
