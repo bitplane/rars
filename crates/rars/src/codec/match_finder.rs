@@ -641,7 +641,16 @@ impl ChainRule for ImprovingRuns<'_> {
     }
 }
 
-/// The most runs [`TreeMatchFinder::matches`] reports for one position.
+/// The most runs [`TreeMatchFinder::matches`] reports for one position: the
+/// longest found.
+///
+/// A descent through noise lengthens its match a byte or two at a time,
+/// reporting each step, where a chain walk in recency order finds few
+/// improvements. Uncapped, two-symbol noise averaged over twelve runs a
+/// position, and a block job putting a 4 MiB dictionary of it in a tree
+/// counted 229 MiB against the 151 MiB it is charged; at eight it counts
+/// 133 MiB. On 32 MiB each of text, source and binaries at level 3 the
+/// cap moves the output by at most five bytes.
 pub(crate) const TREE_MAX_RUNS: usize = 8;
 
 /// How far one descent of a [`TreeMatchFinder`] goes: at most `nodes` nodes,
@@ -777,17 +786,6 @@ impl TreeMatchFinder {
 impl TreeMatchFinder {
     const HASH_BITS: u32 = 17;
     const MIN_MATCH: usize = 4;
-    /// The most runs one position reports: the longest found.
-    ///
-    /// A descent through noise lengthens its match a byte or two at a time,
-    /// reporting each step, where a chain walk in recency order finds few
-    /// improvements. Uncapped, two-symbol noise averaged over twelve runs a
-    /// position, and a block job putting a 4 MiB dictionary of it in a tree
-    /// counted 229 MiB against the 151 MiB it is charged; at eight it counts
-    /// 133 MiB. On 32 MiB each of text, source and binaries at level 3 the
-    /// cap moves the output by at most five bytes.
-    const MAX_RUNS: usize = TREE_MAX_RUNS;
-
     /// What the tree's heads and two links per window slot allocate.
     #[cfg(feature = "write")]
     pub(crate) fn bytes_for_window(window: usize) -> usize {
@@ -1228,49 +1226,82 @@ impl TreeMatchFinder {
         max_distance: usize,
         cut: Cut,
         lowest: usize,
-        mut out: Option<&mut Buffer<(u32, u32)>>,
+        out: Option<&mut Buffer<(u32, u32)>>,
     ) -> std::result::Result<(), crate::codec::Error> {
         // The tree collector calls this only when at least four bytes remain.
         // Unlike the chain finder, it skips near-end positions before calling.
         debug_assert!(len_limit >= Self::MIN_MATCH && pos + len_limit <= input.len());
+        let mut descent = self.start(pos, hash, len_limit, max_distance, cut, lowest);
+        let done = self.go_on::<FAST, _, _>(son, input, cut, &mut descent, &mut Runs::new(out))?;
+        debug_assert!(done, "nothing asked for a pause");
+        Ok(())
+    }
+
+    /// Puts `pos` at the root of `hash`'s tree, with everything below it
+    /// still to be hung.
+    #[inline(always)]
+    fn start(
+        &self,
+        pos: usize,
+        hash: usize,
+        len_limit: usize,
+        max_distance: usize,
+        cut: Cut,
+        lowest: usize,
+    ) -> Descent {
         // A load and a store rather than a swap, which would be a locked
         // instruction: no other thread touches this hash.
         let head = &self.head[hash];
-        let mut current = resolve(pos, head.load(Relaxed));
+        let current = resolve(pos, head.load(Relaxed));
         head.store(pos as u32, Relaxed);
-        // The two attachment points still waiting for a subtree, starting as
-        // the new position's own child slots, and the nodes they belong to.
-        // Each step down hangs the node just compared on one of them and
-        // moves that side into the node's matching child slot.
-        let mut ptr0 = (self.slot(pos) << 1) + 1;
-        let mut ptr1 = self.slot(pos) << 1;
-        let mut owner0 = pos;
-        let mut owner1 = pos;
-        // How much of the prefix is proven to match on each side of the
-        // descent. Everything below a node compares the same way the node
-        // did up to its recorded length, so bytes before the smaller of the
-        // two never need reading again.
-        let mut len0 = 0usize;
-        let mut len1 = 0usize;
-        let mut longest = Self::MIN_MATCH - 1;
-        let mut budget = cut.nodes;
-        let mut floor = pos;
-        let first = out.as_ref().map_or(0, |out| out.len());
+        let pair = self.slot(pos) << 1;
+        Descent {
+            pos,
+            len_limit,
+            max_distance,
+            lowest,
+            current,
+            floor: pos,
+            budget: cut.nodes,
+            longest: Self::MIN_MATCH - 1,
+            ptr0: pair + 1,
+            ptr1: pair,
+            owner0: pos,
+            owner1: pos,
+            len0: 0,
+            len1: 0,
+        }
+    }
+
+    /// Goes on with `descent` until it is over, or until `visitor` has it
+    /// pause and this returns false.
+    #[inline(always)]
+    fn go_on<const FAST: bool, S: Son, V: Visitor>(
+        &self,
+        son: &S,
+        input: &[u8],
+        cut: Cut,
+        descent: &mut Descent,
+        visitor: &mut V,
+    ) -> std::result::Result<bool, crate::codec::Error> {
+        // A copy, which registers can hold.
+        let mut at = *descent;
+        let (pos, len_limit) = (at.pos, at.len_limit);
         loop {
             // A candidate that does not step back is a reused slot or the
             // sentinel; one further back than the window has fallen out of it.
             // Either ends the descent, sealing both attachment points so no
             // stale link survives below them. A spent budget ends it the same
             // way, dropping whatever subtree the budget could not reach.
-            if current >= floor || current < lowest || budget == 0 {
-                son.hang(owner0, ptr0, NO_POSITION);
-                son.hang(owner1, ptr1, NO_POSITION);
-                return Ok(());
+            if at.is_over() {
+                son.hang(at.owner0, at.ptr0, NO_POSITION);
+                son.hang(at.owner1, at.ptr1, NO_POSITION);
+                return Ok(true);
             }
-            budget -= 1;
-            floor = current;
+            let current = at.current;
+            at.budget -= 1;
             let pair = self.slot(current) << 1;
-            let mut len = len0.min(len1);
+            let mut len = at.shared();
             if FAST && len_limit - len >= 8 {
                 // A word compares the first byte and the seven after it
                 // without a branch on whether the first matches.
@@ -1297,28 +1328,19 @@ impl TreeMatchFinder {
             // A node that matches no further than the bound it was entered
             // with cannot beat `longest`, which every node above it has
             // raised to its own length.
-            if len > longest {
-                if let Some(out) = out.as_deref_mut().filter(|_| pos - current <= max_distance) {
-                    let run = (len as u32, (pos - current) as u32);
-                    if out.len() - first == Self::MAX_RUNS {
-                        // Full: the shortest run gives way, and the
-                        // lengths it covered fall to the next one's
-                        // distance.
-                        out[first..].rotate_left(1);
-                        *out.last_mut().expect("a full list holds runs") = run;
-                    } else {
-                        out.push(run)?;
-                    }
+            if len > at.longest {
+                if pos - current <= at.max_distance {
+                    visitor.found((len as u32, (pos - current) as u32))?;
                 }
-                longest = len;
+                at.longest = len;
                 if len == len_limit {
                     // The node's whole comparable prefix is the new
                     // position's prefix, so the new position adopts its
                     // children and the node drops out as the farther of
                     // two interchangeable candidates.
-                    son.hang(owner1, ptr1, son.child(pos, current, pair));
-                    son.hang(owner0, ptr0, son.child(pos, current, pair + 1));
-                    return Ok(());
+                    son.hang(at.owner1, at.ptr1, son.child(pos, current, pair));
+                    son.hang(at.owner0, at.ptr0, son.child(pos, current, pair + 1));
+                    return Ok(true);
                 }
             } else if cut.impatience > 0 {
                 // The node did not lengthen the match. An impatient descent
@@ -1326,28 +1348,154 @@ impl TreeMatchFinder {
                 // hash collision, sharing fewer than four bytes, as its last.
                 // It ends as a spent budget ends it, so a tree that took in
                 // the history still holds what the parse built.
-                if longest < IMPATIENT_SHORT {
-                    budget = budget.saturating_sub(IMPATIENT_NODE - 1);
+                if at.longest < IMPATIENT_SHORT {
+                    at.budget = at.budget.saturating_sub(IMPATIENT_NODE - 1);
                 }
                 if cut.impatience > 1 && len < Self::MIN_MATCH {
-                    budget = 0;
+                    at.budget = 0;
                 }
             }
             if input[current + len] < input[pos + len] {
-                son.hang_near(owner1, ptr1, current);
-                ptr1 = pair + 1;
-                owner1 = current;
-                len1 = len;
-                current = son.next(pos, current, ptr1);
+                at.pass::<true, _>(son, current, (current, pair), len);
+                visitor.passed::<true>(current, len);
             } else {
-                son.hang_near(owner0, ptr0, current);
-                ptr0 = pair;
-                owner0 = current;
-                len0 = len;
-                current = son.next(pos, current, ptr0);
+                at.pass::<false, _>(son, current, (current, pair), len);
+                visitor.passed::<false>(current, len);
+            }
+            if visitor.pauses(pos.wrapping_sub(at.current)) && !at.is_over() {
+                *descent = at;
+                return Ok(false);
             }
         }
     }
+}
+
+/// How far a descent has got.
+#[derive(Clone, Copy, Debug, Default)]
+struct Descent {
+    pos: usize,
+    len_limit: usize,
+    max_distance: usize,
+    /// The oldest position it goes back to.
+    lowest: usize,
+    /// The node to compare next, and the one it hangs below.
+    current: usize,
+    floor: usize,
+    /// How many more nodes it may compare.
+    budget: usize,
+    longest: usize,
+    /// The two attachment points still waiting for a subtree, starting as the
+    /// new position's own child slots, and the nodes they belong to. Each
+    /// step down hangs the node just compared on one of them and moves that
+    /// side into the node's matching child slot. Nodes that compare lesser
+    /// hang from `ptr1`.
+    ptr0: usize,
+    ptr1: usize,
+    owner0: usize,
+    owner1: usize,
+    /// How much of the prefix is proven to match on each side of the descent.
+    len0: usize,
+    len1: usize,
+}
+
+impl Descent {
+    #[inline(always)]
+    fn is_over(&self) -> bool {
+        self.current >= self.floor || self.current < self.lowest || self.budget == 0
+    }
+
+    /// How many bytes everything still below is known to share with the
+    /// position. Everything below a node compares the same way the node did
+    /// up to its recorded length, so bytes before the smaller of the two
+    /// never need reading again.
+    #[inline(always)]
+    fn shared(&self) -> usize {
+        self.len0.min(self.len1)
+    }
+
+    /// Hangs `top` on its side and goes on below `last`, whose first link is
+    /// at `pair` and which shares `len` bytes with the position. The two are
+    /// one node, or the ends of a chain of them already linked.
+    #[inline(always)]
+    fn pass<const LESSER: bool, S: Son>(
+        &mut self,
+        son: &S,
+        top: usize,
+        (last, pair): (usize, usize),
+        len: usize,
+    ) {
+        // The slot of a node any older may already be another position's.
+        debug_assert!(last >= self.lowest);
+        self.floor = last;
+        if LESSER {
+            son.hang_near(self.owner1, self.ptr1, top);
+            self.ptr1 = pair + 1;
+            self.owner1 = last;
+            self.len1 = len;
+            self.current = son.next(self.pos, last, self.ptr1);
+        } else {
+            son.hang_near(self.owner0, self.ptr0, top);
+            self.ptr0 = pair;
+            self.owner0 = last;
+            self.len0 = len;
+            self.current = son.next(self.pos, last, self.ptr0);
+        }
+    }
+}
+
+/// What follows a descent down the tree.
+trait Visitor {
+    /// A match longer than any before it, as its length and distance.
+    fn found(&mut self, run: (u32, u32)) -> std::result::Result<(), crate::codec::Error>;
+
+    /// The descent went on below `node`, which shares `len` bytes with the
+    /// position and compares lesser or greater.
+    #[inline(always)]
+    fn passed<const LESSER: bool>(&mut self, _node: usize, _len: usize) {}
+
+    /// Whether to pause before a node `back` positions back.
+    #[inline(always)]
+    fn pauses(&self, _back: usize) -> bool {
+        false
+    }
+}
+
+/// The runs a position finds, where they are wanted, at most
+/// [`TREE_MAX_RUNS`] of them.
+struct Runs<'a> {
+    out: Option<&'a mut Buffer<(u32, u32)>>,
+    /// Where the position's runs start.
+    first: usize,
+}
+
+impl<'a> Runs<'a> {
+    #[inline(always)]
+    fn new(out: Option<&'a mut Buffer<(u32, u32)>>) -> Self {
+        let first = out.as_ref().map_or(0, |out| out.len());
+        Self { out, first }
+    }
+}
+
+impl Visitor for Runs<'_> {
+    #[inline(always)]
+    fn found(&mut self, run: (u32, u32)) -> std::result::Result<(), crate::codec::Error> {
+        let Some(out) = self.out.as_deref_mut() else {
+            return Ok(());
+        };
+        if out.len() - self.first == TREE_MAX_RUNS {
+            make_way(&mut out[self.first..], run);
+            return Ok(());
+        }
+        out.push(run)
+    }
+}
+
+/// Adds `run` to a full list: the shortest gives way, and the lengths it
+/// covered fall to the next one's distance.
+#[inline(always)]
+fn make_way(runs: &mut [(u32, u32)], run: (u32, u32)) {
+    runs.rotate_left(1);
+    *runs.last_mut().expect("a full list holds runs") = run;
 }
 
 /// A tree's child links, by the widest window they can serve.
@@ -1868,7 +2016,7 @@ pub(crate) mod shared;
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve, Cut, MatchFinder, TreeMatchFinder, NO_LINK, NO_POSITION};
+    use super::{resolve, Cut, MatchFinder, TreeMatchFinder, NO_LINK, NO_POSITION, TREE_MAX_RUNS};
 
     /// Four repeats of the same four bytes, so every position shares a hash and
     /// they form one chain.
@@ -2238,9 +2386,9 @@ mod tests {
         let all = tree_matches_at_every_position(&input, usize::MAX);
         let mut capped = 0;
         for (pos, runs) in all.iter().enumerate() {
-            assert!(runs.len() <= TreeMatchFinder::MAX_RUNS);
+            assert!(runs.len() <= TREE_MAX_RUNS);
             assert!(runs.windows(2).all(|pair| pair[0].0 < pair[1].0));
-            capped += usize::from(runs.len() == TreeMatchFinder::MAX_RUNS);
+            capped += usize::from(runs.len() == TREE_MAX_RUNS);
             let longest = (1..=pos)
                 .map(|distance| {
                     (0..input.len() - pos)
