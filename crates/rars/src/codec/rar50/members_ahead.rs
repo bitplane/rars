@@ -78,7 +78,12 @@ pub(crate) struct MembersAhead {
 }
 
 impl MembersAhead {
+    /// `None` when there are no workers to decode on.
     pub(crate) fn new(workers: usize, allowance: &Allowance) -> Option<Self> {
+        // Rayon reads zero threads as one per core.
+        if workers == 0 {
+            return None;
+        }
         Some(Self {
             pool: decode_pool(workers)?,
             allowance: allowance.clone(),

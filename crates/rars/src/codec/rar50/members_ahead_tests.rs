@@ -493,3 +493,8 @@ fn a_solid_chain_replays_alike_at_one_two_and_many_threads() {
         assert_eq!(ahead.claimed, [0, 1], "workers={workers}");
     }
 }
+
+#[test]
+fn no_workers_means_no_stage_and_no_pool() {
+    assert!(MembersAhead::new(0, &Allowance::default()).is_none());
+}
