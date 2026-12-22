@@ -41,6 +41,9 @@ impl<T> Boxed<T> {
             _charge: charge,
         })
     }
+    pub(crate) fn into_inner(self) -> T {
+        *self.value
+    }
 }
 impl<T> std::ops::Deref for Boxed<T> {
     type Target = T;

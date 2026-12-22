@@ -250,15 +250,19 @@ fn decode_member_from_reader_rejects_a_truncated_payload() {
 /// Decodes `packed`, which holds `data`, with a larger declared size, and ends
 /// it where it held `data`, as its checksum would.
 fn decode_short(decoder: &mut Unpack20, packed: &[u8], data: &[u8]) {
+    use crate::codec::HeldBack;
     let mut out = Vec::new();
-    assert_eq!(
-        decoder.decode_member_holding_back(&mut &*packed, data.len() + 100, &mut out),
-        Err(Error::InvalidData("RAR 2.0 bitstream is truncated"))
-    );
+    let result = decoder.decode_member_holding_back(&mut &*packed, data.len() + 100, &mut out);
+    // A long enough padding can decode as all of a declared size.
+    if result.is_ok() {
+        assert!(decoder.encrypted);
+    } else {
+        assert_eq!(result, Err(crate::codec::RAR20_ENDED_EARLY));
+    }
     let rest = data
         .strip_prefix(&out[..])
         .expect("only data before the padding");
-    let end = (0..decoder.ends()).find(|&end| decoder.held_back(Some(end)) == rest);
+    let end = (0..decoder.ends()).find(|&end| decoder.held_back(Some(end)).concat() == rest);
     let end = end.unwrap_or_else(|| panic!("{} bytes have no end", data.len()));
     decoder.end_at(end, &mut out).unwrap();
     assert!(out == data);
@@ -296,6 +300,57 @@ fn the_padding_of_a_member_shorter_than_declared_is_not_decoded() {
                 .unwrap();
             assert_eq!(out, b"AABAAAB", "{len}");
             assert_eq!(decoder.current_pos(), len + 7);
+        }
+    }
+}
+
+/// An encrypted stream is padded to a whole cipher block, and what that
+/// decodes as need not be valid. Whether the declared size is too large or too
+/// small, the checksum says where the data ended.
+#[test]
+fn an_encrypted_member_ends_before_its_cipher_padding() {
+    use crate::crc32::crc32;
+    let text = expected_text();
+    for len in (200..260).chain([text.len()]) {
+        let data = &text[..len];
+        let streams = [
+            super::unpack20_encode(data).unwrap(),
+            super::encode_audio_member(data, 2).unwrap(),
+        ];
+        for (packed, padding) in streams
+            .iter()
+            .flat_map(|packed| [(packed, 0), (packed, 0xa5)])
+        {
+            let mut padded = packed.clone();
+            padded.resize(packed.len().next_multiple_of(16), padding);
+            let mut exact = Unpack20::new();
+            exact.decode_member(packed, len).unwrap();
+            let same = |decoder: &Unpack20, case: &str| {
+                assert!(*decoder.output == *exact.output, "{len} {padding} {case}");
+                assert_eq!(decoder.old_offsets, exact.old_offsets, "{len} {padding}");
+                assert_eq!(decoder.cur_channel, exact.cur_channel, "{len} {padding}");
+                assert_eq!(
+                    format!("{:?}", decoder.audio),
+                    format!("{:?}", exact.audio),
+                    "{len} {padding} {case}"
+                );
+            };
+            let mut long = Unpack20::new();
+            long.encrypted = true;
+            decode_short(&mut long, &padded, data);
+            same(&long, "too large");
+            for declared in [len - 1, len - 60, 1] {
+                let mut short = Unpack20::new();
+                short.encrypted = true;
+                let mut input = padded.as_slice();
+                short
+                    .decode_member_from_reader(&mut input, declared, &mut Vec::new())
+                    .unwrap();
+                let rest = &data[declared..];
+                let fits = |crc, len| len == rest.len() as u64 && crc == crc32(rest);
+                assert!(short.run_on(&mut input, fits));
+                same(&short, "too small");
+            }
         }
     }
 }

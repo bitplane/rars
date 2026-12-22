@@ -1014,13 +1014,23 @@ fn a_wrong_password_is_never_reported_as_a_legacy_member_running_past_its_size()
             );
         }
 
-        // The size alone is wrong, which can't be told from a wrong password
-        // unless the checksum is that of the bytes it declares.
+        // The size alone is wrong. In RAR 1.5 and 2.0 the checksum of what
+        // follows proves the password. RAR 2.9 doesn't decode that, so there it
+        // takes a checksum of the bytes declared.
         let mut short = bytes.clone();
         declare_legacy_size(&mut short, 0, 1000);
         let error = salvage_encrypted(&short, b"right").unwrap();
+        let ran_past = matches!(
+            error.root_cause(),
+            Error::MemberRanPastDeclaredSize { declared: 1000 }
+        );
+        assert_eq!(
+            ran_past,
+            version != ArchiveVersion::Rar29,
+            "{format}: {error:?}"
+        );
         assert!(
-            matches!(error.root_cause(), Error::WrongPasswordOrCorruptData),
+            ran_past || matches!(error.root_cause(), Error::WrongPasswordOrCorruptData),
             "{format}: {error:?}"
         );
         let start = member_ranges(&short, 0).0.start;
@@ -1206,10 +1216,9 @@ fn a_split_legacy_member_that_runs_past_its_declared_size_leaves_the_next_in_ste
             ArchiveVersion::Rar13 => &all[2..=2],
             _ => &all[..],
         };
-        // Nor does it encrypt one. RAR 2.0 fills an encrypted member up to 16
-        // bytes, and that is not known from more of its stream.
+        // Nor does it encrypt one.
         let passwords = match version {
-            ArchiveVersion::Rar13 | ArchiveVersion::Rar20 => &passwords[..1],
+            ArchiveVersion::Rar13 => &passwords[..1],
             _ => passwords,
         };
         for &password in passwords {
@@ -1234,8 +1243,8 @@ fn a_split_legacy_member_that_runs_past_its_declared_size_leaves_the_next_in_ste
                         .iter()
                         .map(|(name, error)| (name.as_slice(), error.contains("MemberRanPast")))
                         .collect();
-                    // An encrypted one may as well have had a wrong password.
-                    let said = salvage && password.is_none();
+                    // An encrypted RAR 2.9 one may as well have had a wrong password.
+                    let said = salvage && (password.is_none() || version != ArchiveVersion::Rar29);
                     assert_eq!(failed, [(b"m2.txt".as_slice(), said)], "{case}");
                     let kept = &all[2].1[..declared as usize];
                     assert_eq!(output(&outputs, b"m2.txt"), kept, "{case}");

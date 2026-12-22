@@ -832,6 +832,129 @@ fn a_slice_that_ends_early_does_not_decode_its_padding() {
     }
 }
 
+/// `packed` as RAR 1.54 leaves it: noise in the bits after the last symbol,
+/// or a byte of it if there are none.
+fn with_noise(packed: &[u8], end: usize, noise: u8) -> Vec<u8> {
+    let mut noisy = packed.to_vec();
+    let left = packed.len() * 8 - end;
+    match noisy.last_mut() {
+        Some(last) if left > 0 => *last |= noise >> (8 - left),
+        _ => noisy.push(noise),
+    }
+    noisy
+}
+
+fn assert_same_state(actual: &super::Reader15State, expected: &super::Reader15State, case: &str) {
+    assert!(actual.window == expected.window, "{case}");
+    assert_eq!(actual.unp_ptr, expected.unp_ptr, "{case}");
+    assert_eq!(actual.ch_set, expected.ch_set, "{case}");
+    assert_eq!(actual.ch_set_a, expected.ch_set_a, "{case}");
+    assert_eq!(actual.ch_set_b, expected.ch_set_b, "{case}");
+    assert_eq!(actual.n_to_pl, expected.n_to_pl, "{case}");
+    assert_eq!(actual.old_dist, expected.old_dist, "{case}");
+    let scalars = |state: &super::Reader15State| {
+        [
+            state.avr_plc,
+            state.avr_plc_b,
+            state.avr_ln1,
+            state.avr_ln2,
+            state.avr_ln3,
+            state.max_dist3,
+            state.nhfb,
+            state.nlzb,
+            state.num_huf,
+            state.buf60,
+            state.last_dist,
+            state.last_length,
+        ]
+    };
+    assert_eq!(scalars(actual), scalars(expected), "{case}");
+}
+
+/// Whether the declared size is too large or too small, and whatever follows
+/// the last symbol, the checksum says where the data ended. The state goes
+/// back there too, across the end of the window as well.
+#[test]
+fn a_member_with_a_wrong_declared_size_ends_where_its_checksum_matches() {
+    use crate::codec::HeldBack;
+    use crate::crc32::crc32;
+    let first = match_heavy_payload(176, 0x10000 - 20);
+    let mut opened = Unpack15Encoder::new();
+    let first_packed = opened.encode_member(&first).unwrap();
+    let start = || {
+        let mut decoder = Unpack15::new();
+        decoder
+            .decode_member(&first_packed, first.len(), false)
+            .unwrap();
+        decoder.state
+    };
+    let text = match_heavy_payload(3, 300);
+    for len in 1..80 {
+        let data = &text[..len];
+        let packed = opened.clone_for_planning().encode_member(data).unwrap();
+        let mut exact = start();
+        exact.decode_member(&packed, len, true).unwrap();
+        for noise in [0, 0x5a, 0x81, 0xff] {
+            let noisy = with_noise(&packed, exact.bits.bit_pos, noise);
+            for extra in [1, 2, 100] {
+                let case = format!("{len} bytes, noise {noise:#x}, declared {extra} more");
+                let mut decoder = start();
+                let mut out = Vec::new();
+                let _ = decoder.decode_member_holding_back(
+                    &mut noisy.as_slice(),
+                    len + extra,
+                    true,
+                    &mut out,
+                );
+                let end = (0..decoder.ends()).find(|&end| {
+                    [&out[..], &decoder.held_back(Some(end)).concat()].concat() == data
+                });
+                let end = end.unwrap_or_else(|| panic!("{case}: no end"));
+                decoder.end_at(end, &mut out).unwrap();
+                assert!(out == data, "{case}");
+                assert_same_state(&decoder, &exact, &case);
+            }
+            for declared in [1, len / 2, len - 1] {
+                if declared == 0 || declared == len {
+                    continue;
+                }
+                let case = format!("{len} bytes, noise {noise:#x}, declared {declared}");
+                let mut decoder = start();
+                let mut input = noisy.as_slice();
+                decoder
+                    .decode_member_from_reader(&mut input, declared, true, &mut Vec::new())
+                    .unwrap();
+                let rest = &data[declared..];
+                let fits = |crc, len| len == rest.len() as u64 && crc == crc32(rest);
+                assert!(decoder.run_on(&mut input, fits), "{case}");
+                assert_same_state(&decoder, &exact, &case);
+            }
+        }
+    }
+}
+
+/// A run-on that neither matches the checksum nor ends in padding leaves the
+/// state at the declared size.
+#[test]
+fn a_run_on_that_does_not_end_cleanly_is_dropped() {
+    let data = match_heavy_payload(3, 3000);
+    let mut packed = super::unpack15_encode(&data).unwrap();
+    let start = |packed: &[u8]| {
+        let mut decoder = super::Reader15State::new();
+        let mut input = packed;
+        decoder
+            .decode_member_from_reader(&mut input, 1000, false, &mut Vec::new())
+            .unwrap();
+        decoder
+    };
+    *packed.last_mut().unwrap() = 0xff;
+    packed.push(0xff);
+    let expected = start(&packed);
+    let mut decoder = start(&packed);
+    assert!(!decoder.run_on(&mut &[][..], |_, _| false));
+    assert_same_state(&decoder, &expected, "dropped");
+}
+
 #[test]
 fn fixed_number_tables_reencode_every_decoder_prefix() {
     for (start, thresholds, ranks, maximum) in [

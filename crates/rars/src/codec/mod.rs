@@ -143,6 +143,26 @@ impl Error {
     }
 }
 
+/// A RAR 1.5 or 2.0 decoder that has decoded a member. Those streams have no
+/// end marker, and what pads their last byte can decode as more of the member,
+/// so one with a wrong declared size has several places it may end at, for its
+/// checksum to choose from. The bytes after the first are held back until then.
+pub(crate) trait HeldBack {
+    /// How many places the member may end at, short of all that decoded.
+    fn ends(&self) -> usize;
+
+    /// The bytes held back, up to end `end` or all of them, in two runs.
+    fn held_back(&self, end: Option<usize>) -> [&[u8]; 2];
+
+    /// Ends the member at `end`, and drops what the steps after it decoded.
+    fn end_at(&mut self, end: usize, out: &mut dyn std::io::Write) -> Result<()>;
+
+    /// Ends a member whose checksum matches at none of its ends, or after all
+    /// that decoded: there, unless its stream ended before its declared size
+    /// and a better guess can be made.
+    fn keep(&mut self, ended_early: bool, out: &mut dyn std::io::Write) -> Result<()>;
+}
+
 impl From<std::convert::Infallible> for Error {
     fn from(never: std::convert::Infallible) -> Self {
         match never {}

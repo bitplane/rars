@@ -13,7 +13,8 @@ mod streaming_tests;
 
 use super::packed_window::DRAINED;
 use super::workspace::{Allowance, Boxed, Buffer};
-use super::{Error, Result, RAR15_ENDED_EARLY};
+use super::{Error, HeldBack, Result, RAR15_ENDED_EARLY};
+use crate::crc32::Crc32;
 use std::io::{Read, Write};
 
 const DEC_L1: &[u16] = &[
@@ -47,6 +48,14 @@ const WINDOW_MASK: usize = WINDOW_SIZE - 1;
 /// at most a few hundred bytes, so the pending bytes never wrap onto
 /// themselves in the 64 KiB window.
 const FLUSH_PENDING_AT: usize = 0x8000;
+/// The most bits a member's stream is followed by. RAR 1.54 leaves noise in
+/// them, and a whole byte of it after a stream that fills its last one.
+const PADDING_BITS: usize = 8;
+/// A step reads at least one bit, so one may start before each padding bit
+/// and one after them all.
+const MAX_ENDS: usize = PADDING_BITS + 1;
+/// The most the steps that start in the padding write: 267 bytes each.
+const PADDING_OUTPUT: usize = PADDING_BITS * 267;
 
 const SHORT_LEN1: [u8; 16] = [1, 3, 4, 4, 5, 6, 7, 8, 8, 4, 4, 5, 6, 6, 4, 0];
 const SHORT_XOR1: [u8; 15] = [
@@ -159,11 +168,29 @@ pub(crate) struct Reader15State {
     old_dist_ptr: usize,
     last_dist: u32,
     last_length: u32,
-    /// The state from where only the zero bits padding the packed data's
-    /// last byte were left, to go back to if the member runs out there.
-    tail: Option<Boxed<Reader15State>>,
+    // Bit position to look for the padding at: where the packed window
+    // refills, then the last bits of the packed data.
+    watch_at: usize,
+    // Where the member may end, if its declared size is wrong.
+    tail: Option<Boxed<Tail>>,
     #[cfg(all(test, feature = "write"))]
     token_stats: DecodeTokenStats,
+}
+
+/// The state as the first step that may only have read padding began. Later
+/// ends are reached by taking the steps up to them again.
+struct Tail {
+    // Its window holds only the bytes those steps overwrite.
+    state: Reader15State,
+    // The output and the packed bits before each step from there on.
+    ends: [(usize, usize); MAX_ENDS],
+    len: usize,
+}
+
+impl Tail {
+    fn ends(&self) -> &[(usize, usize)] {
+        &self.ends[..self.len]
+    }
 }
 
 #[cfg(all(test, feature = "write"))]
@@ -217,6 +244,7 @@ impl Reader15State {
             old_dist_ptr: 0,
             last_dist: 0,
             last_length: 0,
+            watch_at: 0,
             tail: None,
             #[cfg(all(test, feature = "write"))]
             token_stats: DecodeTokenStats::default(),
@@ -226,14 +254,19 @@ impl Reader15State {
     }
 
     pub(crate) fn try_clone(&self) -> Result<Self> {
-        Ok(Self {
+        let window = Buffer::copied(&self.window, &self.window.allowance())?;
+        Ok(self.clone_around(window, self.bits.try_clone()?))
+    }
+
+    fn clone_around(&self, window: Buffer<u8>, bits: ReaderBits) -> Self {
+        Self {
             read_control: self.read_control.clone(),
-            bits: self.bits.try_clone()?,
+            bits,
             target: self.target,
             output_written: self.output_written,
             step_start: self.step_start,
             input_cut: self.input_cut,
-            window: Buffer::copied(&self.window, &self.window.allowance())?,
+            window,
             unp_ptr: self.unp_ptr,
             // A copy is only ever resumed after the original's output was
             // flushed, so it starts with nothing pending.
@@ -266,10 +299,11 @@ impl Reader15State {
             old_dist_ptr: self.old_dist_ptr,
             last_dist: self.last_dist,
             last_length: self.last_length,
+            watch_at: self.watch_at,
             tail: None,
             #[cfg(all(test, feature = "write"))]
             token_stats: self.token_stats,
-        })
+        }
     }
     pub fn decode_member(
         &mut self,
@@ -294,6 +328,35 @@ impl Reader15State {
     }
 
     pub fn decode_member_from_reader(
+        &mut self,
+        input: &mut impl Read,
+        target: usize,
+        solid: bool,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        let result = self.decode_member_holding_back(input, target, solid, out);
+        self.keep(result.is_err(), out)?;
+        result
+    }
+
+    /// Decodes a member, but for the bytes after the first of its
+    /// [`ends`](HeldBack::ends).
+    pub(crate) fn decode_member_holding_back(
+        &mut self,
+        input: &mut impl Read,
+        target: usize,
+        solid: bool,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        let result = self.decode_chunks(input, target, solid, out);
+        if !matches!(result, Ok(()) | Err(RAR15_ENDED_EARLY)) {
+            self.tail = None;
+            self.pending = 0;
+        }
+        result
+    }
+
+    fn decode_chunks(
         &mut self,
         input: &mut impl Read,
         target: usize,
@@ -333,7 +396,6 @@ impl Reader15State {
                         // The last step ran on past the bytes there are.
                         chunk.truncate(self.step_start.saturating_sub(chunk_start));
                     }
-                    self.roll_back_to_tail(&mut chunk, chunk_start);
                     out.write_all(&chunk).map_err(Error::from)?;
                 } else if self.read_control.salvage() {
                     // Salvage delivers what decoded before the failure.
@@ -345,34 +407,107 @@ impl Reader15State {
             out.write_all(&chunk).map_err(Error::from)?;
             chunk.clear();
         }
-        self.tail = None;
         Ok(())
     }
 
-    /// Goes back to the state kept where only padding was left, for a member
-    /// whose packed data ran out before its declared size: the steps after it
-    /// decoded the padding, and the zeros read past the end, as if they were
-    /// data. Unless the bytes they wrote have already been flushed.
-    fn roll_back_to_tail(&mut self, chunk: &mut Buffer<u8>, chunk_start: usize) {
-        let Some(mut tail) = self.tail.take() else {
-            return;
-        };
-        let Some(keep) = tail.output_written.checked_sub(chunk_start) else {
-            return;
-        };
-        chunk.truncate(keep);
-        std::mem::swap(&mut *tail, self);
-        std::mem::swap(&mut tail.bits, &mut self.bits);
+    /// A copy of the state without its packed input, and with only the window's
+    /// next `ahead` bytes to be written.
+    fn checkpoint(&self, ahead: usize) -> Result<Self> {
+        let allowance = self.window.allowance();
+        let at = self.unp_ptr & WINDOW_MASK;
+        let first = ahead.min(WINDOW_SIZE - at);
+        let mut window = Buffer::with_capacity(ahead, &allowance)?;
+        window.extend_from_slice(&self.window[at..at + first])?;
+        window.extend_from_slice(&self.window[..ahead - first])?;
+        Ok(self.clone_around(window, ReaderBits::streaming(&allowance)))
     }
 
-    /// A copy of the state without its packed input, or none if the
-    /// workspace refuses it.
-    fn checkpoint(&mut self) -> Option<Boxed<Self>> {
-        let allowance = self.window.allowance();
-        let bits = std::mem::replace(&mut self.bits, ReaderBits::streaming(&allowance));
-        let saved = Boxed::try_new(|| self.try_clone(), &allowance).ok();
-        self.bits = bits;
-        saved
+    /// Goes back to a [`checkpoint`](Self::checkpoint), since which no more
+    /// than the bytes it holds were written.
+    fn restore(&mut self, mut saved: Self) {
+        let at = saved.unp_ptr & WINDOW_MASK;
+        let first = saved.window.len().min(WINDOW_SIZE - at);
+        let (ahead, wrapped) = saved.window.split_at(first);
+        self.window[at..at + first].copy_from_slice(ahead);
+        self.window[..wrapped.len()].copy_from_slice(wrapped);
+        std::mem::swap(&mut saved.window, &mut self.window);
+        std::mem::swap(&mut saved.bits, &mut self.bits);
+        *self = saved;
+    }
+
+    /// Refills the packed window, and once it holds the end of the data looks
+    /// for the padding from there on.
+    #[cold]
+    fn watch(&mut self, src: &mut dyn Read) -> Result<()> {
+        // Bits past the end read as zeros, so the window is topped up well
+        // before a read runs short.
+        self.bits.top_up(src)?;
+        if self.bits.refill_at != DRAINED {
+            self.watch_at = self.bits.refill_at;
+            return Ok(());
+        }
+        let end = self.bits.input.len() * 8;
+        self.watch_at = end.saturating_sub(PADDING_BITS);
+        if (self.watch_at..=end).contains(&self.bits.bit_pos) {
+            self.note_end()?;
+        }
+        // A step may finish in the zeros past the end, but not start in them:
+        // that would decode bytes the packed data does not hold, and leave a
+        // solid successor out of step.
+        if self.bits.bit_pos >= end {
+            return Err(RAR15_ENDED_EARLY);
+        }
+        Ok(())
+    }
+
+    /// Keeps this place as one where the member may end. One the workspace
+    /// has no room for is not offered.
+    fn note_end(&mut self) -> Result<()> {
+        if self.tail.is_none() {
+            let allowance = self.window.allowance();
+            let tail = Boxed::try_new(
+                || {
+                    Ok::<_, Error>(Tail {
+                        state: self.checkpoint(PADDING_OUTPUT)?,
+                        ends: [(0, 0); MAX_ENDS],
+                        len: 0,
+                    })
+                },
+                &allowance,
+            );
+            self.tail = match tail {
+                Ok(tail) => Some(tail),
+                Err(Error::WorkspaceLimitExceeded(_)) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+        }
+        let end = (self.output_written, self.bits.bit_pos);
+        if let Some(tail) = self.tail.as_deref_mut() {
+            tail.ends[tail.len] = end;
+            tail.len += 1;
+        }
+        Ok(())
+    }
+
+    /// The first end with nothing but zeros after it.
+    fn zero_padded_end(&self) -> Option<usize> {
+        let ends = self.tail.as_ref()?.ends();
+        ends.iter().position(|&(_, at)| self.bits.ends_in_zeros(at))
+    }
+
+    /// Goes back to end `index`.
+    fn go_back(&mut self, index: usize) -> Result<()> {
+        let Some(tail) = self.tail.take() else {
+            return Ok(());
+        };
+        let tail = tail.into_inner();
+        self.restore(tail.state);
+        self.bits.bit_pos = tail.ends[0].1;
+        for _ in 0..index {
+            self.decode_step()?;
+        }
+        self.pending = 0;
+        Ok(())
     }
 
     /// Decodes the rest of a failed member's packed data into the window
@@ -380,35 +515,85 @@ impl Reader15State {
     /// size is short of its stream would otherwise leave a solid successor
     /// starting from the middle of it.
     ///
-    /// The run-on is kept only if it ends cleanly, where only the zero bits
-    /// that pad the last byte are left. Damage that has thrown the decoder
-    /// out of step with the stream usually ends some other way, and then the
-    /// declared size is the better guess at where the next member starts.
+    /// `fits` says whether the member's checksum matches if this many bytes
+    /// with this CRC32 follow the declared ones. If it never does, the run-on
+    /// is kept only if it ends cleanly, where only the zero bits that pad the
+    /// last byte are left. Damage that has thrown the decoder out of step with
+    /// the stream usually ends some other way, and then the declared size is
+    /// the better guess at where the next member starts.
     ///
     /// Returns whether the stream went on cleanly past the declared size.
-    pub(crate) fn run_on(&mut self, input: &mut impl Read) -> bool {
-        let saved = self.checkpoint();
+    pub(crate) fn run_on(
+        &mut self,
+        input: &mut impl Read,
+        fits: impl Fn(u32, u64) -> bool,
+    ) -> bool {
+        self.tail = None;
+        let allowance = self.window.allowance();
+        let saved = Boxed::try_new(|| self.checkpoint(WINDOW_SIZE), &allowance).ok();
+        // The last step's bytes past the declared size went to the window.
+        let overrun = if self.output_written == 0 {
+            0
+        } else {
+            (self.unp_ptr.wrapping_sub(self.prev_ptr) & WINDOW_MASK)
+                - (self.output_written - self.step_start)
+        };
+        self.pending = overrun;
+        self.pending_start = self.unp_ptr.wrapping_sub(overrun) & WINDOW_MASK;
+        self.output_written = overrun;
+        self.target = usize::MAX;
+
         let control = self.read_control.clone();
-        let src = &mut control.reader(input);
-        let mut sink = std::io::sink();
-        let mut decoded = false;
-        let clean = loop {
-            if self.bits.top_up(src).is_err() || self.bits.read_past_end() {
-                break false;
+        let mut crc = CrcSink(Crc32::new());
+        let ended = self.decode_loop_until(usize::MAX, &mut crc, &mut control.reader(input));
+        let end = match ended {
+            Err(RAR15_ENDED_EARLY) => self.end_of_run_on(overrun, crc.0, fits),
+            _ => None,
+        };
+        let went_on = match end {
+            Some((Some(end), went_on)) => self.go_back(end).is_ok() && went_on,
+            Some((None, went_on)) => went_on,
+            None => {
+                if let Some(saved) = saved {
+                    self.restore(saved.into_inner());
+                }
+                false
             }
-            if self.bits.only_zero_padding_left() {
-                break true;
-            }
-            if self.decode_step().is_err() || self.flush_output(&mut sink).is_err() {
-                break false;
-            }
-            decoded = true;
         };
         self.pending = 0;
-        if let Some(mut saved) = saved.filter(|_| !clean) {
-            std::mem::swap(&mut *saved, self);
-        }
-        clean && decoded
+        self.tail = None;
+        went_on
+    }
+
+    /// Where a run-on that began with `overrun` bytes ended, none being after
+    /// all that decoded, and whether that is past the declared size. `crc` is
+    /// of the bytes not held back.
+    fn end_of_run_on(
+        &self,
+        overrun: usize,
+        crc: Crc32,
+        fits: impl Fn(u32, u64) -> bool,
+    ) -> Option<(Option<usize>, bool)> {
+        let len = |end: Option<usize>| match (end, &self.tail) {
+            (Some(end), Some(tail)) => tail.ends[end].0,
+            _ => self.output_written,
+        };
+        let matches = |&end: &Option<usize>| {
+            let mut crc = crc;
+            for run in self.held_back(end) {
+                crc.update(run);
+            }
+            fits(crc.finish(), len(end) as u64)
+        };
+        (0..self.ends())
+            .map(Some)
+            .chain([None])
+            .find(matches)
+            .map(|end| (end, true))
+            .or_else(|| {
+                let end = self.zero_padded_end().map(Some)?;
+                Some((end, len(end) > overrun))
+            })
     }
 
     fn init_member(&mut self, target: usize, solid: bool) {
@@ -418,6 +603,9 @@ impl Reader15State {
         self.flag_buf = 0;
         self.st_mode = false;
         self.l_count = 0;
+        self.step_start = 0;
+        self.pending = 0;
+        self.watch_at = 0;
         self.tail = None;
 
         if !solid {
@@ -447,20 +635,8 @@ impl Reader15State {
         let mut poller = self.read_control.poller();
         while self.output_written < target {
             poller.check_codec(self.output_written)?;
-            // Bits past the end read as zeros, so the window must be topped
-            // up before every step, not only when a read runs short.
-            self.bits.top_up(src)?;
-            // A step may finish in those zeros, but not start in them: that
-            // would decode bytes the packed data does not hold, and leave a
-            // solid successor out of step.
-            if self.bits.exhausted() {
-                return Err(RAR15_ENDED_EARLY);
-            }
-            // From here the steps decode only zero bits: the padding, unless
-            // the member's last steps are all zeros too. Only running out
-            // before the declared size tells them apart.
-            if self.tail.is_none() && self.bits.only_zero_padding_left() {
-                self.tail = self.checkpoint();
+            if self.bits.bit_pos >= self.watch_at {
+                self.watch(src)?;
             }
             self.step_start = self.output_written;
             self.decode_step()?;
@@ -916,22 +1092,30 @@ impl Reader15State {
         self.unp_ptr = (self.unp_ptr + 1) & WINDOW_MASK;
     }
 
-    /// Hands the decoded bytes not yet written to `out`, in at most two runs
-    /// where they wrap around the window.
-    fn flush_output(&mut self, out: &mut impl Write) -> Result<()> {
-        if self.pending == 0 {
-            return Ok(());
-        }
+    /// The first `len` decoded bytes not yet written, in two runs where they
+    /// wrap around the window.
+    fn pending_runs(&self, len: usize) -> [&[u8]; 2] {
         let start = self.pending_start;
-        let end = start + self.pending;
-        self.pending = 0;
+        let end = start + len;
         if end <= WINDOW_SIZE {
-            out.write_all(&self.window[start..end])
+            [&self.window[start..end], &[]]
         } else {
-            out.write_all(&self.window[start..])
-                .and_then(|()| out.write_all(&self.window[..end - WINDOW_SIZE]))
+            [&self.window[start..], &self.window[..end - WINDOW_SIZE]]
         }
-        .map_err(Error::from)
+    }
+
+    /// Hands the decoded bytes not yet written to `out`, up to the first place
+    /// the member may end.
+    fn flush_output(&mut self, out: &mut (impl Write + ?Sized)) -> Result<()> {
+        let first = self.tail.as_ref().and_then(|tail| tail.ends().first());
+        let held = first.map_or(0, |&(first, _)| self.output_written - first);
+        let ready = self.pending.saturating_sub(held);
+        for run in self.pending_runs(ready) {
+            out.write_all(run).map_err(Error::from)?;
+        }
+        self.pending -= ready;
+        self.pending_start = (self.pending_start + ready) & WINDOW_MASK;
+        Ok(())
     }
 
     fn remember_match(&mut self, distance: u32, length: u32) {
@@ -971,6 +1155,38 @@ impl Reader15State {
     }
 }
 
+impl HeldBack for Reader15State {
+    fn ends(&self) -> usize {
+        self.tail.as_ref().map_or(0, |tail| tail.len)
+    }
+
+    fn held_back(&self, end: Option<usize>) -> [&[u8]; 2] {
+        let ends = self.tail.as_ref().map_or(&[][..], |tail| tail.ends());
+        self.pending_runs(end.map_or(self.pending, |end| ends[end].0 - ends[0].0))
+    }
+
+    fn end_at(&mut self, end: usize, out: &mut dyn Write) -> Result<()> {
+        for run in self.held_back(Some(end)) {
+            out.write_all(run).map_err(Error::from)?;
+        }
+        self.go_back(end)
+    }
+
+    fn keep(&mut self, ended_early: bool, out: &mut dyn Write) -> Result<()> {
+        if ended_early {
+            // The steps since decoded the padding, and the zeros read past the
+            // end, as if they were data.
+            let cut = self.input_cut && self.bits.read_past_end();
+            let last = self.ends().checked_sub(1).filter(|_| cut);
+            if let Some(end) = self.zero_padded_end().or(last) {
+                return self.end_at(end, out);
+            }
+        }
+        self.tail = None;
+        self.flush_output(out)
+    }
+}
+
 impl Default for Unpack15 {
     fn default() -> Self {
         Self::new()
@@ -1003,6 +1219,20 @@ fn corr_huff(char_set: &mut [u16; 256], num_to_place: &mut [u8; 256]) {
     *num_to_place = [0; 256];
     for rank in (0..=6).rev() {
         num_to_place[rank] = ((7 - rank) * 32) as u8;
+    }
+}
+
+/// Takes the CRC32 of what is written to it.
+struct CrcSink(Crc32);
+
+impl Write for CrcSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -1064,21 +1294,16 @@ impl ReaderBits {
         self.bit_pos += count;
     }
 
-    /// Whether every bit of the packed data has been read.
-    fn exhausted(&self) -> bool {
-        self.refill_at == DRAINED && self.bit_pos >= self.input.len() * 8
-    }
-
     /// Whether a step has read zeros past the end of the packed data.
     fn read_past_end(&self) -> bool {
         self.refill_at == DRAINED && self.bit_pos > self.input.len() * 8
     }
 
-    /// Whether all that is left of the packed data is the zero bits that pad
-    /// its last byte.
-    fn only_zero_padding_left(&self) -> bool {
-        let left = (self.input.len() * 8).saturating_sub(self.bit_pos);
-        self.refill_at == DRAINED && left < 8 && self.get_bits() >> (16 - left) == 0
+    /// Whether all the packed data holds from bit `at` on is the zero bits
+    /// that pad its last byte.
+    fn ends_in_zeros(&self, at: usize) -> bool {
+        let left = (self.input.len() * 8).saturating_sub(at);
+        left == 0 || left < 8 && self.input[self.input.len() - 1] << (8 - left) == 0
     }
 }
 
