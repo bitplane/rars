@@ -71,17 +71,36 @@ pub fn leftover_volumes(
     total: usize,
     password: Option<&[u8]>,
 ) -> Result<Vec<PathBuf>> {
-    leftover_volumes_in(&OnDisk, name, total, password)
+    leftover_volumes_in(&OnDisk, name, total, password, &HashSet::new())
 }
 
-/// [`leftover_volumes`] for a caller that reaches the files its own way.
+/// [`leftover_volumes`] for a set repaired from the files `given`, which may be
+/// in the folder it is written to. Those that go by another case of a name it
+/// writes, as the volumes of a set in mixed case do, are returned as well: the
+/// new set holds what they held, and a reader would find both.
+pub fn repair_leftovers<'a>(
+    name: impl Fn(usize) -> Option<PathBuf>,
+    total: usize,
+    given: impl IntoIterator<Item = &'a Path>,
+) -> Result<Vec<PathBuf>> {
+    let given = given
+        .into_iter()
+        .filter_map(|path| OnDisk.identity(path))
+        .collect();
+    leftover_volumes_in(&OnDisk, name, total, None, &given)
+}
+
+/// [`leftover_volumes`], or [`repair_leftovers`] where files are `given`, for a
+/// caller that reaches the files its own way.
 pub fn leftover_volumes_in<F: SetFolder>(
     folder: &F,
     name: impl Fn(usize) -> Option<PathBuf>,
     total: usize,
     password: Option<&[u8]>,
+    given: &HashSet<F::Identity>,
 ) -> Result<Vec<PathBuf>> {
     let mut leftovers = Vec::new();
+    let mut replaced = Vec::new();
     let mut names: HashSet<OsString> = HashSet::new();
     let mut files = HashSet::new();
     for index in 0.. {
@@ -98,6 +117,13 @@ pub fn leftover_volumes_in<F: SetFolder>(
             leftovers.push(path);
         }
     }
+    let writes_in_another_case = |path: &Path| {
+        (0..total).filter_map(&name).any(|written| {
+            let written = written.file_name().unwrap_or_default();
+            path.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(written))
+        })
+    };
     // The second volume's name, unlike the first's, always tells the set's.
     if let Some(second) = name(1) {
         // Any other file a reader takes for one of the set's volumes.
@@ -106,16 +132,21 @@ pub fn leftover_volumes_in<F: SetFolder>(
                 && !volume_name::parse(path).is_some_and(|name| name.self_extracting)
         });
         for path in beside {
-            let known = path.file_name().is_some_and(|name| names.contains(name))
-                // Another case of the same name, where the file system ignores it.
-                || folder.identity(&path).is_some_and(|file| files.contains(&file));
-            if !known {
+            let file = folder.identity(&path);
+            let is_in = |set: &HashSet<_>| file.as_ref().is_some_and(|file| set.contains(file));
+            // Another case of the same name is the same file, where the file
+            // system ignores case.
+            if path.file_name().is_some_and(|name| names.contains(name)) || is_in(&files) {
+                continue;
+            }
+            if !is_in(given) || !writes_in_another_case(&path) {
                 return Err(unknown(&path));
             }
+            replaced.push(path);
         }
     }
     if leftovers.is_empty() {
-        return Ok(leftovers);
+        return Ok(replaced);
     }
     let read =
         |path: &Path| folder.read(path, ArchiveReadOptions::with_optional_password(password));
@@ -131,6 +162,7 @@ pub fn leftover_volumes_in<F: SetFolder>(
         }
         previous = volume;
     }
+    leftovers.append(&mut replaced);
     Ok(leftovers)
 }
 

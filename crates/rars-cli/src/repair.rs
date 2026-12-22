@@ -99,7 +99,7 @@ fn cmd_repair_volumes(paths: &[PathBuf], overwrite: bool, progress: &CliProgress
         |error: Error| CliError::general(format!("failed to repair RAR volume set: {error}"));
     let total = repair.volume_count().map_err(failed)?;
     let output = |index| -> rars::Result<PathBuf> { Ok(out_dir.join(repair.volume_name(index)?)) };
-    let leftovers = check_repaired_names(output, total, overwrite)?;
+    let leftovers = check_repaired_names(output, total, input_paths, overwrite)?;
     repair
         .repair_to(|volume| {
             progress.clear();
@@ -121,18 +121,20 @@ fn cmd_repair_volumes(paths: &[PathBuf], overwrite: bool, progress: &CliProgress
 }
 
 /// Checks the names a repair of `total` volumes writes, before it writes any.
-/// Returns the volumes an older, longer set would leave past them, to remove
-/// once they are written.
+/// Returns the volumes to remove once they are written: those an older, longer
+/// set would leave past them, and the `given` ones they replace under another
+/// case of their names.
 fn check_repaired_names(
     name: impl Fn(usize) -> rars::Result<PathBuf>,
     total: usize,
+    given: &[PathBuf],
     overwrite: bool,
 ) -> CliResult<Vec<PathBuf>> {
     if overwrite {
-        return Ok(rars::old_volumes::leftover_volumes(
+        return Ok(rars::old_volumes::repair_leftovers(
             |index| name(index).ok(),
             total,
-            None,
+            given.iter().map(PathBuf::as_path),
         )?);
     }
     (0..total).try_for_each(|index| refuse_existing(&name(index)?))?;
@@ -237,6 +239,137 @@ mod tests {
             assert_ne!(fs::read(part(2)).unwrap(), b"existing");
             assert_eq!(fs::read_dir(&out).unwrap().count(), outputs);
         }
+    }
+
+    /// Copies the fixture volumes `parts` of a set to `root` as `names`, and
+    /// returns the paths a repair of the set in `root` itself is given.
+    fn copy_set(
+        root: &Path,
+        family: &str,
+        base: &str,
+        rev: (&str, &str),
+        names: &[(usize, &str)],
+    ) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for (from, to) in names
+            .iter()
+            .map(|(part, name)| (format!("{base}.part{part}.rar"), *name))
+            .chain([(rev.0.to_owned(), rev.1)])
+        {
+            paths.push(root.join(to));
+            fs::copy(fixture(family, &from), root.join(to)).unwrap();
+        }
+        paths.push(root.to_path_buf());
+        paths
+    }
+
+    #[test]
+    fn a_set_in_any_case_is_repaired_in_place_under_one_set_of_names() {
+        let new = (
+            "rar50",
+            "multivol_rev",
+            ("multivol_rev.part1.rev", "SET.PART1.REV"),
+        );
+        let old = (
+            "rar15_40",
+            "rar300/rev_oldstyle",
+            ("rar300/rev_oldstyle.part4_2_1.rev", "SET_4_2_1.REV"),
+        );
+        type Named<'a> = &'a [(usize, &'a str)];
+        let cases: [(_, Named, &[&str]); 4] = [
+            (
+                new,
+                &[
+                    (1, "SET.PART1.RAR"),
+                    (3, "SET.PART3.RAR"),
+                    (4, "SET.PART4.RAR"),
+                    (5, "SET.PART5.RAR"),
+                ],
+                &[
+                    "SET.PART1.RAR",
+                    "SET.PART2.RAR",
+                    "SET.PART3.RAR",
+                    "SET.PART4.RAR",
+                    "SET.PART5.RAR",
+                ],
+            ),
+            (
+                new,
+                &[
+                    (1, "SET.part1.rar"),
+                    (3, "SET.PART3.RAR"),
+                    (4, "SET.part4.RAR"),
+                    (5, "SET.part5.rar"),
+                ],
+                &[
+                    "SET.part1.rar",
+                    "SET.part2.rar",
+                    "SET.part3.rar",
+                    "SET.part4.rar",
+                    "SET.part5.rar",
+                ],
+            ),
+            (
+                old,
+                &[(1, "SET.RAR"), (3, "SET.R01"), (4, "SET.R02")],
+                &["SET.RAR", "SET.R00", "SET.R01", "SET.R02"],
+            ),
+            (
+                old,
+                &[(1, "SET.rar"), (3, "SET.R01"), (4, "SET.r02")],
+                &["SET.rar", "SET.r00", "SET.r01", "SET.r02"],
+            ),
+        ];
+        for ((family, base, rev), given, expected) in cases {
+            let root = crate::scratch::case("repair-any-case");
+            let paths = copy_set(&root, family, base, rev, given);
+            cmd_repair(args(paths, true)).unwrap();
+            let mut left: Vec<_> = fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            left.sort_by_key(|name| name.to_ascii_lowercase());
+            let mut names: Vec<_> = expected.iter().copied().chain([rev.1]).collect();
+            names.sort_by_key(|name| name.to_ascii_lowercase());
+            if fs::metadata(root.join(rev.1.to_ascii_lowercase())).is_ok() {
+                // The file system ignores case, and may keep the old one.
+                left.iter_mut().for_each(|name| name.make_ascii_lowercase());
+                let names: Vec<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+                assert_eq!(left, names);
+            } else {
+                assert_eq!(left, names);
+            }
+            for (index, name) in expected.iter().enumerate() {
+                let original = fixture(family, &format!("{base}.part{}.rar", index + 1));
+                assert!(
+                    fs::read(root.join(name)).unwrap() == fs::read(original).unwrap(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_in_another_case_that_was_not_given_is_refused() {
+        let root = crate::scratch::case("repair-other-case-stranger");
+        let given = [
+            (1, "set.part1.rar"),
+            (3, "set.part3.rar"),
+            (4, "set.part4.rar"),
+            (5, "set.part5.rar"),
+        ];
+        let rev = ("multivol_rev.part1.rev", "set.part1.rev");
+        let paths = copy_set(&root, "rar50", "multivol_rev", rev, &given);
+        if fs::metadata(root.join("SET.PART1.REV")).is_ok() {
+            // The file system ignores case, so there is only one file to replace.
+            return;
+        }
+        let stranger = root.join("set.PART2.RAR");
+        fs::write(&stranger, b"precious").unwrap();
+        let error = cmd_repair(args(paths, true)).unwrap_err().to_string();
+        assert!(error.contains(&stranger.display().to_string()), "{error}");
+        assert_eq!(fs::read(&stranger).unwrap(), b"precious");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 6);
     }
 
     #[test]

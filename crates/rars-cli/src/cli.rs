@@ -256,6 +256,8 @@ pub(crate) struct RepairArgs {
     ///
     /// Volumes past the last one written are removed if they clearly belong
     /// to the set being replaced; if that isn't clear, the repair is refused.
+    /// So are given volumes that the new ones replace under another case of
+    /// their names.
     #[arg(long)]
     pub overwrite: bool,
     /// Either <archive> <repaired-archive>, or <rar-parts-and-rev-files...> <outdir>

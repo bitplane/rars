@@ -799,7 +799,8 @@ def repair_volumes(
     `repaired.part1.rar` and on. With `output`, a directory made if need be, they
     are written there and `data` is None. An existing file is refused, before
     anything is written, unless `overwrite=True`; that also removes the volumes a
-    longer set there had past them.
+    longer set there had past them, and those of `sources` given as paths that the
+    new ones replace under another case of their names.
 
     A recovery volume too damaged to use is left out and listed in
     `damaged_recovery`. Raises, with nothing written, when too much is missing or

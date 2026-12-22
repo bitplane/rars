@@ -302,7 +302,9 @@ async function repairVolumes(wasm, { sources, names, output, overwrite }, platfo
     // An existing file is refused before the work, not after it.
     const paths = repair.names().map((name) => platform.within(output, name));
     if (!overwrite) for (const file of paths) await platform.refuseExisting(file);
-    const leftovers = overwrite ? repair.leftovers(...await platform.setFolder(output)) : [];
+    const given = sources.filter((source) => source?.kind === "path")
+      .map((source) => platform.identify(source.path)).filter((file) => file !== undefined);
+    const leftovers = overwrite ? repair.leftovers(given, ...await platform.setFolder(output)) : [];
     const volumes = repair.repair();
     await platform.makeDirectory(output);
     for (const [index, volume] of volumes.entries()) {

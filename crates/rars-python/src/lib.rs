@@ -4002,6 +4002,7 @@ fn repair_volumes(
         ));
     }
     let mut repair = rars_rs::VolumeRepair::new();
+    let mut given = Vec::new();
     for source in sources.try_iter()? {
         check_python_cancellation(cancellation)?;
         let source = source?;
@@ -4014,6 +4015,9 @@ fn repair_volumes(
                 .ok()
                 .and_then(|name| name.extract::<PathBuf>().ok()),
         };
+        if let ArchiveInput::Path(path) = &input {
+            given.push(path.clone());
+        }
         py.detach(|| {
             let data = match input {
                 ArchiveInput::Bytes(bytes) => Ok(bytes),
@@ -4046,10 +4050,10 @@ fn repair_volumes(
         if overwrite {
             leftovers = py
                 .detach(|| {
-                    rars_rs::old_volumes::leftover_volumes(
+                    rars_rs::old_volumes::repair_leftovers(
                         |index| Some(output.join(repair.volume_name(index).ok()?)),
                         names.len(),
-                        None,
+                        given.iter().map(PathBuf::as_path),
                     )
                 })
                 .map_err(map_error)?;

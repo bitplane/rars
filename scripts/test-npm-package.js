@@ -12,7 +12,7 @@ import "./test-npm-extract-stopped.mjs";
 import "./test-npm-extract-members.mjs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { lstat, mkdtemp, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import assert from "node:assert/strict";
@@ -313,6 +313,19 @@ await check("repairVolumes rebuilds a missing volume of either format", async ()
           (error) => error instanceof RarError && error.message.includes("damaged.rev"));
       }
     }
+    // A set in mixed case, repaired in its own folder, is left under one set of names.
+    const mixed = path.join(directory, "mixed");
+    await mkdir(mixed);
+    const own = [];
+    for (const [from, to] of [["part1.rev", "SET.PART1.REV"], ["part1.rar", "SET.part1.rar"],
+      ["part3.rar", "SET.PART3.RAR"], ["part4.rar", "SET.part4.rar"], ["part5.rar", "SET.PART5.RAR"]]) {
+      own.push(path.join(mixed, to));
+      await writeFile(own.at(-1), await readFile(path.join(fixtures, `rar50/multivol_rev.${from}`)));
+    }
+    await repairVolumes(own, { output: mixed, overwrite: true });
+    assert.deepEqual((await readdir(mixed)).map((name) => name.toLowerCase()).sort(),
+      ["set.part1.rar", "set.part1.rev", "set.part2.rar", "set.part3.rar", "set.part4.rar", "set.part5.rar"]);
+
     const bad = path.join(directory, "bad.rev");
     await writeFile(bad, "not a recovery volume");
     await assert.rejects(repairVolumes([bad]),
