@@ -13,6 +13,18 @@ use wasm_bindgen::prelude::*;
 mod member_errors;
 mod progress;
 
+/// RAR 1.3 to 4.x times are local, and only JavaScript knows the zone here. Runs
+/// as the module is instantiated.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[wasm_bindgen(start)]
+fn use_host_time_zone() {
+    rars_rs::timestamp::set_local_offset_source(|unix_seconds| {
+        let date = js_sys::Date::new(&JsValue::from_f64(unix_seconds as f64 * 1000.0));
+        // Minutes west of UTC.
+        (date.get_timezone_offset() * -60.0) as i32
+    });
+}
+
 /// The `rars` version this module was built from, so a page can report which
 /// encoder wrote an archive.
 #[wasm_bindgen(js_name = version)]

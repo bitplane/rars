@@ -4,6 +4,7 @@ import "./test-npm-api.mjs";
 import "./test-npm-errors.mjs";
 import "./test-npm-client.mjs";
 import "./test-npm-node.mjs";
+import "./test-npm-local-times.mjs";
 import "./test-npm-salvage.mjs";
 import "./test-npm-extract-modes.mjs";
 import "./test-npm-extract-behaviour.mjs";

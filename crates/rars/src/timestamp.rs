@@ -123,6 +123,15 @@ fn calendar(seconds: i64) -> Option<(u16, u8, u8, u8, u8, u8)> {
     ))
 }
 
+/// Supplies the local time zone on bare WebAssembly, which has no other way to
+/// know it: `offset_at` gives the offset in force at a Unix time, in seconds
+/// east of UTC. Without this call the zone is UTC there. The first call counts.
+#[doc(hidden)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn set_local_offset_source(offset_at: fn(i64) -> i32) {
+    crate::local_zone::set_host_offset(offset_at);
+}
+
 /// `time` as the DOS timestamp RAR 1.3–4.x store: local wall-clock fields
 /// in 2-second steps, so an odd second and any fraction round down. `None`
 /// outside 1980–2107. For callers of the per-format writers, which take
