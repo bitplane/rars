@@ -1066,7 +1066,8 @@ impl Builder {
 
     /// Sets or removes a queued member's comment. Comments follow the entry
     /// through renames and reordering; `Some(Vec::new())` is an explicit empty comment.
-    /// RAR3/4 and volume output do not support comments. Errors leave the entry unchanged.
+    /// Volume output does not support comments, nor does output before RAR 5 with
+    /// encrypted headers, which is refused when writing. Errors leave the entry unchanged.
     pub fn set_file_comment(&mut self, name: &[u8], comment: Option<Vec<u8>>) -> Result<()> {
         let id = self.entry_id(name)?;
         self.set_file_comment_by_id(id, comment)

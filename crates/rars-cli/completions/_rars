@@ -190,10 +190,10 @@ _arguments "${_arguments_options[@]}" : \
 '--dict-size=[Dictionary size (e.g. 4m, 128k; RAR 1.5+)]:SIZE:_default' \
 '--memory-limit=[Maximum total compression working memory (default\: 256m, plus 160m per thread past the first, up to a quarter of RAM or the cgroup limit on Linux)]:SIZE:_default' \
 '--max-memory=[Hard managed-allocation ceiling for RAR5/7, separate from estimated workspace]:SIZE:_default' \
-'--temp-dir=[Directory for temporary compressed payloads (RAR 5+)]:PATH:_files' \
+'--temp-dir=[Directory for temporary compressed payloads (not RAR 1.5-4.x volumes)]:PATH:_files' \
 '--comment=[Archive-level comment]:TEXT:_default' \
 '--archive-name=[Archive name to embed in archive metadata service (RAR 5+)]:NAME:_default' \
-'--file-comment=[Per-file comment (not RAR 3.x/4.x)]:TEXT:_default' \
+'--file-comment=[Per-file comment (not in volumes, nor with --encrypt-headers before RAR 5)]:TEXT:_default' \
 '--recovery-percent=[Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0-4.x volumes)]:PERCENT:_default' \
 '--volume-size=[Split archive into volumes of this size]:SIZE:_default' \
 '--delta-filter=[Delta filter with the given channel count (RAR 2.9+)]:CHANNELS:_default' \
@@ -237,10 +237,10 @@ _arguments "${_arguments_options[@]}" : \
 '--dict-size=[Dictionary size (e.g. 4m, 128k; RAR 1.5+)]:SIZE:_default' \
 '--memory-limit=[Maximum total compression working memory (default\: 256m, plus 160m per thread past the first, up to a quarter of RAM or the cgroup limit on Linux)]:SIZE:_default' \
 '--max-memory=[Hard managed-allocation ceiling for RAR5/7, separate from estimated workspace]:SIZE:_default' \
-'--temp-dir=[Directory for temporary compressed payloads (RAR 5+)]:PATH:_files' \
+'--temp-dir=[Directory for temporary compressed payloads (not RAR 1.5-4.x volumes)]:PATH:_files' \
 '--comment=[Archive-level comment]:TEXT:_default' \
 '--archive-name=[Archive name to embed in archive metadata service (RAR 5+)]:NAME:_default' \
-'--file-comment=[Per-file comment (not RAR 3.x/4.x)]:TEXT:_default' \
+'--file-comment=[Per-file comment (not in volumes, nor with --encrypt-headers before RAR 5)]:TEXT:_default' \
 '--recovery-percent=[Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0-4.x volumes)]:PERCENT:_default' \
 '--volume-size=[Split archive into volumes of this size]:SIZE:_default' \
 '--delta-filter=[Delta filter with the given channel count (RAR 2.9+)]:CHANNELS:_default' \
@@ -279,7 +279,7 @@ _arguments "${_arguments_options[@]}" : \
 '-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
-'--temp-dir=[Directory for temporary compressed payloads (RAR 5+)]:PATH:_files' \
+'--temp-dir=[Directory for temporary compressed payloads]:PATH:_files' \
 '-T+[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
 '--files-from=[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
 '--legacy-name-encoding=[Code page of the archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
@@ -298,7 +298,7 @@ _arguments "${_arguments_options[@]}" : \
 '-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
-'--temp-dir=[Directory for temporary compressed payloads (RAR 5+)]:PATH:_files' \
+'--temp-dir=[Directory for temporary compressed payloads]:PATH:_files' \
 '-T+[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
 '--files-from=[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
 '--legacy-name-encoding=[Code page of the archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \

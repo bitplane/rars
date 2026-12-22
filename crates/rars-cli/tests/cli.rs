@@ -930,7 +930,6 @@ fn test_checks_the_data_area_of_a_redirection() {
             stderr(&output)
         );
         assert!(stdout(&output).contains("OK m1.txt\n"), "solid={solid}");
-        assert!(stderr(&output).contains("redirection entry 'm1.txt'"));
 
         let data = match rars::ArchiveReader::read_path(&path).unwrap() {
             rars::Archive::Rar50Plus(archive) => {
@@ -2639,17 +2638,12 @@ fn a_refused_member_is_named_in_the_error() {
 }
 
 #[test]
-fn test_reports_directory_entries_and_redirection_warnings() {
+fn test_reports_directory_entries_and_has_no_complaint_about_links() {
     let output = run(rars().arg("test").arg(fixture_rar50("wild/symlink.rar")));
     let stdout = stdout(&output);
     let stderr = stderr(&output);
     assert!(stdout.contains("OK dir/"), "{stdout}");
-    for name in ["symlink.txt", "dirlink"] {
-        assert!(
-            stderr.contains(&format!("redirection entry '{name}' is not recreated")),
-            "{stderr}"
-        );
-    }
+    assert!(!stderr.contains("warning"), "{stderr}");
 }
 
 #[cfg(unix)]

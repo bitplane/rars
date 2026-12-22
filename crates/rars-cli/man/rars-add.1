@@ -86,7 +86,7 @@ Not available for RAR 1.3 and 1.4 volume sets, which hold a single file.
 Hard managed\-allocation ceiling for RAR5/7, separate from estimated workspace
 .TP
 \fB\-\-temp\-dir\fR \fI<PATH>\fR
-Directory for temporary compressed payloads (RAR 5+)
+Directory for temporary compressed payloads (not RAR 1.5\-4.x volumes)
 .TP
 \fB\-\-solid\fR
 Use solid compression (treats inputs as one continuous stream)
@@ -107,7 +107,7 @@ Archive\-level comment
 Archive name to embed in archive metadata service (RAR 5+)
 .TP
 \fB\-\-file\-comment\fR \fI<TEXT>\fR
-Per\-file comment (not RAR 3.x/4.x)
+Per\-file comment (not in volumes, nor with \-\-encrypt\-headers before RAR 5)
 .TP
 \fB\-\-recovery\-percent\fR \fI<PERCENT>\fR
 Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0\-4.x volumes)

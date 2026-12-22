@@ -26,8 +26,7 @@ use error::{CliError, CliResult};
 use input::add_inputs;
 use output::{
     damaged_member_warning, incomplete_member_warning, kept_broken_warning, print_ok_entry,
-    print_ok_name, restore_output_metadata, warn_archive_structure, warn_rar50_redirections,
-    OverwritePolicy,
+    print_ok_name, restore_output_metadata, warn_archive_structure, OverwritePolicy,
 };
 use password::{
     classify_rars_error, ensure_password_for_archives_extract, error_is_password_class,
@@ -867,7 +866,6 @@ fn test_volume_run(
     ensure_password_for_archives_extract(archives, password)?;
     refuse_wrong_password(paths, archives, password_bytes(password), read_options)?;
     if let [archive] = archives {
-        warn_rar50_redirections(archive);
         let options = read_options
             .options(password_bytes(password), scratch)
             .with_strict_member_sizes(true)
@@ -884,9 +882,6 @@ fn test_volume_run(
                 })
             })?;
     } else {
-        for archive in archives {
-            warn_rar50_redirections(archive);
-        }
         let options = read_options
             .options(password_bytes(password), scratch)
             .with_strict_member_sizes(true)
@@ -2349,7 +2344,6 @@ mod tests {
     }
 
     use super::{display_text, parse_size, retry_hint};
-    use crate::output::redirection_warning;
     use crate::password::{error_needs_password, should_prompt_password};
     use crate::volumes::{infer_part_index, volume_part_path};
     use rars::Error;
@@ -2453,14 +2447,6 @@ mod tests {
     fn password_prompt_is_gated_on_terminal_stdin() {
         assert!(!should_prompt_password(false));
         assert!(should_prompt_password(true));
-    }
-
-    #[test]
-    fn redirection_warning_names_unsupported_rar5_entry() {
-        let warning = redirection_warning("link");
-
-        assert!(warning.contains("RAR 5 redirection entry 'link'"));
-        assert!(warning.contains("not recreated"));
     }
 
     #[test]
