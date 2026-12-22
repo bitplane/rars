@@ -1,0 +1,41 @@
+name: macOS
+
+# Apart from CI because macOS runners are scarce: waiting for one here holds up
+# neither pull requests nor the next CI run on master. To test a branch, start
+# this workflow on it by hand.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  native-cli:
+    name: Native CLI (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      RUST_TEST_THREADS: 2
+      RAYON_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Test the CLI on the native filesystem
+        run: cargo test -p rars-cli --locked
+      # The only aarch64 runner, so the only one that runs the NEON BLAKE2s kernel.
+      - name: Test BLAKE2sp on NEON
+        run: cargo test -p rars --lib --locked --no-default-features blake2s
