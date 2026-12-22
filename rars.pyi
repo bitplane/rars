@@ -129,6 +129,13 @@ class HeaderDamageKind(str, Enum):
     """A malformed optional record was dropped and the rest of the header kept."""
     UNREADABLE = "unreadable"
     """The header doesn't parse; its member, or every member after it, is lost."""
+    RESYNCED = "resynced"
+    """The header doesn't parse; reading resumed at the next one found, and what is between is lost
+    unless a `QUICK_OPEN_COPY` gives it."""
+    QUICK_OPEN_COPY = "quick_open_copy"
+    """The member's own header is lost; it was read from its copy in the RAR 5 quick-open block."""
+    UNKNOWN = "unknown"
+    """Damage this version has no name for; `str()` of the `HeaderDamage` describes it."""
 
 class Symlinks(str, Enum):
     """Which symlinks and junctions `extract` and `extractall` make, as unrar's `-ol` switches do."""

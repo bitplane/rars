@@ -108,6 +108,9 @@ class HeaderDamageKind(str, enum.Enum):
     CHECKSUM = 'checksum'
     DROPPED_RECORD = 'dropped_record'
     UNREADABLE = 'unreadable'
+    RESYNCED = 'resynced'
+    QUICK_OPEN_COPY = 'quick_open_copy'
+    UNKNOWN = 'unknown'
 
 
 class Symlinks(str, enum.Enum):
@@ -307,7 +310,10 @@ impl HeaderDamage {
                     kind: match damage.kind {
                         Kind::Checksum { .. } => "checksum",
                         Kind::DroppedRecord { .. } => "dropped_record",
-                        _ => "unreadable",
+                        Kind::Unreadable { .. } => "unreadable",
+                        Kind::Resynced { .. } => "resynced",
+                        Kind::QuickOpenCopy { .. } => "quick_open_copy",
+                        _ => "unknown",
                     },
                     volume_index,
                     text: damage.to_string(),
