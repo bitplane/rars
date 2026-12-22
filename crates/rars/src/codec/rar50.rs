@@ -29,13 +29,12 @@ pub(crate) use encoder::adopted_trees;
 #[cfg(feature = "write")]
 pub(crate) use encoder::{
     ample_shared_matches, code_runs_on_shared_tree, encode_filtered_run, encode_owned_member,
-    filter_run_in_place, filter_streaming_blocks_in_place, filtered_owned_member,
-    filtered_run_bytes, hand_on_workspace, lazy_parse_workspace, least_shared_matches,
-    packed_index_fits, packed_most, searches_tree, shared_lazy_workspace, shared_tree_bytes,
-    single_pass_tree_workspace, streaming_blocks_handing_on, streaming_blocks_with_finder,
-    tree_link_bytes, BlockCoding, BlockSplitter, EncodeFilter, FilteredRunBlocks, HandedTree,
-    RunFinder, TreeRun, LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS, MAX_LZ_BLOCK_SIZE, PACKED_WINDOW_LIMIT,
-    TREE_HISTORY_RATIO,
+    filter_run_in_place, filter_streaming_blocks_in_place, filtered_run_bytes, hand_on_workspace,
+    lazy_parse_workspace, least_shared_matches, packed_index_fits, packed_most, searches_tree,
+    shared_lazy_workspace, shared_tree_bytes, single_pass_tree_workspace,
+    streaming_blocks_handing_on, streaming_blocks_with_finder, tree_link_bytes, BlockCoding,
+    BlockSplitter, EncodeFilter, FilteredRunBlocks, HandedTree, RunFinder, TreeRun, LZ_BLOCK_SIZE,
+    MAX_DELTA_CHANNELS, MAX_LZ_BLOCK_SIZE, PACKED_WINDOW_LIMIT, TREE_HISTORY_RATIO,
 };
 #[cfg(feature = "write")]
 pub use encoder::{

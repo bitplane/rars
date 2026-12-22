@@ -1390,14 +1390,6 @@ fn encode_member_after(
     }
 }
 
-pub(crate) fn filtered_owned_member(
-    data: &[u8],
-    filters: &[crate::FilterSpec],
-    allowance: &Allowance,
-) -> Result<Buffer<u8>> {
-    filtered_member_with_allowance(data, filters, allowance).map(|(bytes, _)| bytes)
-}
-
 fn encode_member_with_allowance(
     data: &[u8],
     history: &[u8],

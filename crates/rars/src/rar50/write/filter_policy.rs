@@ -597,6 +597,75 @@ mod dictionary_encoding_tests {
         );
     }
 
+    /// The writer cuts a filter at every 64 KiB, so a sample filtered in one
+    /// piece would price delta planes the archive won't hold.
+    #[test]
+    fn the_first_sample_is_filtered_as_the_writer_cuts_it() {
+        use crate::filter_search::OwnedSearch;
+
+        let search = Rar50OwnedSearch {
+            algorithm_version: 0,
+            file_offset: 0,
+            piece: false,
+            estimates: false,
+            allowance: Allowance::default(),
+        };
+        let data = crate::test_data::lcg(128 * 1024, 7);
+        let (first, second) = data.split_at(64 * 1024);
+        let filters = [FilterSpec::whole(FilterKind::Delta { channels: 4 })];
+        let whole = search.filtered_bytes(&data, &filters).unwrap();
+        let mut pieces = search.filtered_bytes(first, &filters).unwrap().into_vec();
+        pieces.extend_from_slice(&search.filtered_bytes(second, &filters).unwrap());
+        assert!(whole[..] == pieces);
+    }
+
+    /// A member no longer than one screen sample. Its whole search is encodes
+    /// of the member, and the total has to cover them all or the bar stands
+    /// full while the last of them run.
+    #[test]
+    fn the_walk_total_covers_a_small_members_search() {
+        // Calls to four places, a few varied instructions between them.
+        let noise = crate::test_data::lcg(100 * 1024, 11);
+        let mut code = Vec::new();
+        for noise in noise.as_chunks::<8>().0 {
+            code.extend_from_slice(&[0x48, 0x89, noise[0] | 0xc0, 0x8b, noise[1]]);
+            code.extend_from_slice(&noise[2..2 + usize::from(noise[2] & 3)]);
+            let target = 0x4000 * u32::from(noise[6] & 3);
+            let displacement = target.wrapping_sub(code.len() as u32 + 5);
+            code.push(0xe8);
+            code.extend_from_slice(&displacement.to_le_bytes());
+        }
+        code.truncate(100 * 1024);
+        for level in [4, 5] {
+            let options =
+                encode_options_for_level(Some(level), DEFAULT_RAR50_DICTIONARY_SIZE).unwrap();
+            let mut walked = 0u64;
+            let mut last = 0;
+            candidates_with_allowance(
+                &code,
+                0,
+                &FilterPolicy::Auto,
+                &[options],
+                Some(&mut |event| {
+                    match event {
+                        EncodeProgress::PassStarted => last = 0,
+                        EncodeProgress::Advanced(position) => {
+                            walked += (position - last) as u64;
+                            last = position;
+                        }
+                    }
+                    true
+                }),
+                &Allowance::default(),
+            )
+            .unwrap();
+            let member = code.len() as u64;
+            let total = filter_policy_walk_bytes(&code, &FilterPolicy::Auto, &[options]);
+            assert_eq!(total, 14 * member, "level {level}");
+            assert_eq!(walked / member, 13, "level {level}");
+        }
+    }
+
     #[test]
     fn a_filter_screen_does_not_pay_for_the_optimal_parse() {
         use crate::filter_search::OwnedSearch;
@@ -702,19 +771,7 @@ impl OwnedSearch for Rar50OwnedSearch {
         }
     }
     fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8>> {
-        if self.file_offset != 0 {
-            return Ok(crate::codec::rar50::filtered_run_bytes(
-                data,
-                filters,
-                self.file_offset,
-                &self.allowance,
-            )?);
-        }
-        Ok(crate::codec::rar50::filtered_owned_member(
-            data,
-            filters,
-            &self.allowance,
-        )?)
+        self.filtered_window(data, 0, filters)
     }
     fn filtered_window(
         &self,
