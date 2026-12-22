@@ -88,6 +88,11 @@ impl Journal {
         ))
     }
 
+    /// What tells this journal from any other, wherever it is renamed to.
+    pub(super) fn identity(&self) -> String {
+        self.salt.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     pub(super) fn path(&self) -> &Path {
         &self.path
     }

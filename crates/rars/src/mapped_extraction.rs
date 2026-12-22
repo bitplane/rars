@@ -667,14 +667,6 @@ impl Shared {
         reserve_space(file, from, to)
     }
 
-    fn temporary_path(&self, member: &MappedMember) -> PathBuf {
-        self.temporary.join(format!(
-            "{:08x}-{:x}",
-            crc32(&member.name),
-            member.id.header_offset()
-        ))
-    }
-
     fn read_volume(&self, id: VolumeId, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         let reads = self.lock().sources(id, offset, buffer.len() as u64)?;
         for (range, source) in reads {
@@ -1816,6 +1808,16 @@ impl State {
         self.volumes[id.index()].claims = waiting;
     }
 
+    // Named by its first volume's journal, which a rename or a restart keeps, so no two members share one.
+    fn temporary_path(&self, shared: &Shared, member: &MappedMember) -> PathBuf {
+        let journal = &self.volumes[member.id.volume().index()].journal;
+        shared.temporary.join(format!(
+            "{}-{:x}",
+            journal.identity(),
+            member.id.header_offset()
+        ))
+    }
+
     // The member's output file, opened under its temporary name, and created if
     // `create`; `None` once it is in place, or when it is missing and not created.
     fn output_file(
@@ -1838,7 +1840,7 @@ impl State {
                 "member data placed before its member is known",
             ));
         };
-        let path = shared.temporary_path(&self.known[*index]);
+        let path = self.temporary_path(shared, &self.known[*index]);
         let covered = covered_len(&self.known[*index]);
         let mut options = OpenOptions::new();
         options.read(true).write(true);
@@ -1972,7 +1974,7 @@ impl State {
         shared: &Shared,
         member: &MappedMember,
     ) -> crate::Result<Option<PathBuf>> {
-        let temporary = shared.temporary_path(member);
+        let temporary = self.temporary_path(shared, member);
         if member.is_link {
             return Err(Error::InvalidArgument(
                 "mapped extraction does not make links",

@@ -987,7 +987,10 @@ fn a_write_that_fails_in_an_output_reports_its_range_and_can_be_written_again() 
         map.offer(id, 0, &volumes[0]);
         map.members().remove(0)
     };
-    let blocker = extraction.shared.temporary_path(&member);
+    let blocker = extraction
+        .shared
+        .lock()
+        .temporary_path(&extraction.shared, &member);
     fs::create_dir_all(&blocker).unwrap();
 
     let error = mapped[0].write_at(0, &volumes[0]).unwrap_err();
@@ -2414,4 +2417,123 @@ fn a_reservation_that_fails_leaves_the_set_extracting_as_extractall_does() {
 
     assert!(extraction.status().complete, "{:?}", extraction.status());
     assert_eq!(tree(&set.out()), set.expected());
+}
+
+// Two names of equal CRC32, found by a birthday search over a fixed sequence.
+fn names_with_equal_crcs() -> (String, String) {
+    let mut seen = HashMap::new();
+    let mut state = 1u64;
+    loop {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let name = format!("{state:016x}.bin");
+        if let Some(other) = seen.insert(crc32(name.as_bytes()), name.clone()) {
+            return (other, name);
+        }
+    }
+}
+
+// Two members in different volumes, at one header offset, with names of equal CRC32.
+fn twin_members_set() -> Vec<Vec<u8>> {
+    let (one, two) = names_with_equal_crcs();
+    for size in 600..1200 {
+        let members = vec![
+            ("first.bin", contents(300, 1)),
+            (one.as_str(), contents(size, 2)),
+            (two.as_str(), contents(700, 3)),
+        ];
+        let volumes = build(ArchiveVersion::Rar50, &members, 1000, |builder| builder);
+        let mut map = VolumeMap::new();
+        let ids: Vec<VolumeId> = volumes.iter().map(|_| map.add_volume(None)).collect();
+        for (&id, volume) in ids.iter().zip(&volumes) {
+            map.offer(id, 0, volume);
+        }
+        let members = map.members();
+        if members[1].id.header_offset() == members[2].id.header_offset() {
+            assert_ne!(members[1].id.volume(), members[2].id.volume());
+            return volumes;
+        }
+    }
+    panic!("no size puts both headers at one offset");
+}
+
+#[test]
+fn members_with_equal_name_crcs_at_one_header_offset_keep_their_own_contents() {
+    let volumes = twin_members_set();
+    for seed in 0..6 {
+        let set = Set::new("mapped-twins", volumes.clone(), names(&volumes));
+        let (extraction, mapped) = set.open();
+        let mut order = pieces(&volumes, 100);
+        if seed > 0 {
+            order = shuffled(order, seed);
+        }
+
+        set.write(&mapped, &order);
+        let status = extraction.finish().unwrap();
+
+        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_eq!(tree(&set.out()), set.expected(), "seed {seed}");
+    }
+}
+
+#[test]
+fn a_restart_adding_volumes_in_another_order_finds_each_members_output() {
+    let volumes = twin_members_set();
+    let set = Set::new("mapped-twins-restart", volumes.clone(), names(&volumes));
+    let order = shuffled(pieces(&volumes, 100), 7);
+    let half = order.len() / 2;
+    let (extraction, mapped) = set.open();
+    set.write(&mapped, &order[..half]);
+    drop(mapped);
+    extraction.close(false).unwrap();
+
+    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let mut mapped: Vec<MappedVolume> = (0..volumes.len())
+        .rev()
+        .map(|index| {
+            extraction
+                .volume(set.path(index), None, None, None)
+                .unwrap()
+        })
+        .collect();
+    mapped.reverse();
+    let kept: u64 = received_sets(&mapped).iter().map(RangeSet::len).sum();
+    set.write_unreceived(&mapped, &order);
+    let status = extraction.finish().unwrap();
+
+    assert!(kept > 0);
+    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn a_volume_renamed_part_way_through_its_member_keeps_its_output() {
+    let volumes = rar5_set();
+    let order = pieces(&volumes, 100);
+    let half = order.len() / 2;
+    for restart in [false, true] {
+        let mut set = Set::new("mapped-rename-midway", volumes.clone(), names(&volumes));
+        let (mut extraction, mut mapped) = set.open();
+        set.write(&mapped, &order[..half]);
+        let temporary = temporaries(&set);
+        for (index, volume) in mapped.iter().enumerate() {
+            set.names[index] = format!("renamed.part{}.rar", index + 1);
+            volume.rename(set.path(index)).unwrap();
+        }
+        if restart {
+            drop(mapped);
+            extraction.close(false).unwrap();
+            (extraction, mapped) = set.open();
+            assert!(received_sets(&mapped).iter().any(|kept| !kept.is_empty()));
+        }
+
+        set.write_unreceived(&mapped, &order);
+        let status = extraction.finish().unwrap();
+
+        assert!(temporary > 0);
+        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_eq!(tree(&set.out()), set.expected(), "restart: {restart}");
+        assert_eq!(temporaries(&set), 0, "restart: {restart}");
+    }
 }
