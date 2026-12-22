@@ -1392,7 +1392,7 @@ fn finalists<S: OwnedSearch>(
 
 /// How much of the member each trial window stands for. The trial encodes one
 /// [`TRIAL_WINDOW_LEN`] window from the middle of each part this long.
-const TRIAL_SPAN: usize = 256 * 1024;
+pub(crate) const TRIAL_SPAN: usize = 256 * 1024;
 
 /// How long each trial window is.
 ///
