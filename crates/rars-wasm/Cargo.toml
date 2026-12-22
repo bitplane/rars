@@ -14,11 +14,10 @@ categories.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# The workspace forbids unsafe, and `forbid` cannot be lifted from inside a
-# module, so this crate cannot inherit it: every `#[wasm_bindgen]` export
-# expands to an `extern "C"` shim that the macro writes for us. The rest of the
-# workspace lints are repeated here so the difference stays visible and stays
-# down to that one line.
+# The workspace lints without `unsafe_code`, because every `#[wasm_bindgen]`
+# export expands to an `extern "C"` shim that the macro writes for us.
+# crates/rars/tests/unsafe_code_policy.rs looks for hand-written unsafe. The
+# `unexpected_cfgs` entry is left out too: only rars uses that cfg.
 [lints.rust]
 unused_must_use = "deny"
 
