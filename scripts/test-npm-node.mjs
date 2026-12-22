@@ -2,12 +2,12 @@
 // Codec output is controlled, so these regressions need no WASM rebuild.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { toCommonJs } from "./npm-cjs.mjs";
-import { HARD_LINK, redirect } from "./npm-test-headers.mjs";
+import { HARD_LINK, JUNCTION, redirect } from "./npm-test-headers.mjs";
 
 const sources = new URL("../npm-src/", import.meta.url);
 // The built engine, whose volume naming the stub below forwards to.
@@ -275,6 +275,67 @@ try {
   assert.deepEqual(await readdir(out), [name], "no temporary file is left");
   assert.deepEqual((await readdir(long)).sort(), [name, "out"].sort());
   console.log("npm Node output takes names as long as the file system allows");
+
+  // The worker told it runs on Windows, where a junction's target reads back as absolute.
+  // Links already there hold a Windows target as text, which a Unix file system keeps as it is.
+  if (process.platform !== "win32") {
+    const drives = path.join(temporary, "drives");
+    const windowsNode = await stageNodeAdapter(drives, `
+      {
+        const fs = require("node:fs");
+        const path = require("node:path");
+        Object.defineProperty(process, "platform", { value: "win32" });
+        const { symlinkSync, readlinkSync } = fs;
+        const junctions = new Map();
+        fs.symlinkSync = (to, file, type) => {
+          symlinkSync(to, file);
+          if (type !== "junction") return;
+          const absolute = path.resolve(path.dirname(file), to).replaceAll("/", "\\\\");
+          junctions.set(file, "C:" + absolute + "\\\\");
+        };
+        fs.readlinkSync = (file) => junctions.get(file) ?? readlinkSync(file);
+      }
+      ${await readFile(new URL("node-worker.cjs", sources), "utf8")}
+    `);
+    await writeFile(path.join(windowsNode, "wasm", "rars_wasm.js"),
+      `module.exports = require(${JSON.stringify(fileURLToPath(builtWasm))});\n`);
+    const windows = await import(pathToFileURL(path.join(windowsNode, "index.js")));
+    const unix = { RarArchive };
+    const there = (file) => lstat(file).then(() => true, () => false);
+
+    const through = await new Writer({ level: 0 }).addSymlink("link", "there/x").bytes();
+    let folders = 0;
+    const madeThrough = async (engine, target) => {
+      const root = path.join(drives, `out-${folders++}`);
+      await mkdir(root);
+      await symlink(target, path.join(root, "there"));
+      await (await engine.RarArchive.open(through)).extractAll(root);
+      return there(path.join(root, "link"));
+    };
+    for (const target of ["C:/data", "C:\\data", "c:data", "C:", "//server/share/data",
+      "\\\\server\\share\\data", "//?/C:/data", "\\\\?\\C:\\data", "/data"]) {
+      assert.equal(await madeThrough(windows, target), false, target);
+    }
+    assert.equal(await madeThrough(windows, "sub"), true);
+    for (const target of ["C:/data", "c:data", "C:"]) {
+      assert.equal(await madeThrough(unix, target), true, `${target} is a name on Unix`);
+    }
+
+    let bytes = await new Writer({ level: 0 })
+      .add("real/file.txt", "data")
+      .addSymlink("near", "real")
+      .addSymlink("sub/far", "../real")
+      .addSymlink("one", "near/file.txt")
+      .addSymlink("two", "sub/far/file.txt")
+      .bytes();
+    for (const name of ["near", "sub/far"]) bytes = redirect(bytes, name, JUNCTION);
+    const root = path.join(drives, "junctions");
+    await (await windows.RarArchive.open(bytes)).extractAll(root);
+    for (const name of ["one", "two"]) {
+      assert.equal(await readFile(path.join(root, name), "utf8"), "data", name);
+    }
+    console.log("npm Node takes an existing link to a Windows drive as leading outside");
+  }
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }
