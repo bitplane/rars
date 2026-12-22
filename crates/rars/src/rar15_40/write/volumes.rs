@@ -290,6 +290,7 @@ pub(super) fn split_members(
                     options,
                     coding,
                     &mut data_keys,
+                    reserve,
                     solid.then_some(SolidLink {
                         encoder: solid_encoder,
                         continues: solid_run_has_member,
@@ -703,30 +704,10 @@ impl<'a> VolumePacker<'a> {
             // A member with no data still needs room for its header.
             let header_fits = volume.used + self.tail_len + header_len <= self.volume_size;
             if !header_fits || (room == 0 && remaining > 0) {
-                if volume.fragments == 0 {
-                    return Err(Error::InvalidArgument(
-                        "volume size is too small to hold the volume headers",
-                    ));
-                }
-                // Readers would stop at this volume: see `boundary_reserves`.
-                if volume.ends_member && !writes_end_block(self.target) {
-                    return Err(Error::InvalidArgument(
-                        "volume size is too small to hold the end of one member and the start of the next",
-                    ));
-                }
-                self.close_volume(true)?;
+                self.close_full_volume()?;
                 continue;
             }
-            let mut len = remaining.min(room);
-            if len == remaining && remaining > 0 && room - remaining < reserve {
-                if remaining == 1 && volume.fragments == 0 {
-                    // A fresh volume would do the same again.
-                    return Err(Error::InvalidArgument(
-                        "volume size is too small to hold the end of one member and the start of the next",
-                    ));
-                }
-                len = remaining - 1;
-            }
+            let len = self.fragment_len(remaining, room, reserve)?;
             let split_after = start + len < member.packed_len;
             // The header carries the CRC of what follows it, so it goes out as
             // a placeholder and is patched once the payload has been copied.
@@ -756,6 +737,40 @@ impl<'a> VolumePacker<'a> {
             }
             self.close_volume(true)?;
         }
+    }
+
+    /// Closes the open volume because the next fragment does not fit in it.
+    fn close_full_volume(&mut self) -> Result<()> {
+        let volume = self.open.as_ref().expect("volume open");
+        if volume.fragments == 0 {
+            return Err(Error::InvalidArgument(
+                "volume size is too small to hold the volume headers",
+            ));
+        }
+        // Readers would stop at this volume: see `boundary_reserves`.
+        if volume.ends_member && !writes_end_block(self.target) {
+            return Err(Error::InvalidArgument(
+                "volume size is too small to hold the end of one member and the start of the next",
+            ));
+        }
+        self.close_volume(true)
+    }
+
+    /// How many of a member's `remaining` bytes go into the fragment about to
+    /// close in the open volume, which has `room` for them. The last byte goes
+    /// on into the next volume if it would leave less than `reserve` after it.
+    fn fragment_len(&self, remaining: u64, room: u64, reserve: u64) -> Result<u64> {
+        if remaining == 0 || remaining > room || room - remaining >= reserve {
+            return Ok(remaining.min(room));
+        }
+        let volume = self.open.as_ref().expect("volume open");
+        if remaining == 1 && volume.fragments == 0 {
+            // A fresh volume would do the same again.
+            return Err(Error::InvalidArgument(
+                "volume size is too small to hold the end of one member and the start of the next",
+            ));
+        }
+        Ok(remaining - 1)
     }
 
     /// Patches the header of the fragment just written behind it and counts it into the volume.
@@ -935,6 +950,7 @@ fn stream_member_into(
     options: WriterOptions,
     coding: &MemberCoding,
     data_keys: &mut DataKeys,
+    reserve: u64,
     solid: Option<SolidLink<'_>>,
     resources: &WriterResources,
     admitted: Option<MemoryPermit>,
@@ -963,6 +979,8 @@ fn stream_member_into(
         first_at: None,
         committed: false,
         held: Vec::new(),
+        reserve,
+        last: None,
     };
     stream_member_admitted(
         &mut out, member, options, coding, data_keys, solid, resources, admitted, progress,
@@ -985,6 +1003,11 @@ struct StreamedFragments<'p, 'a, 'm> {
     committed: bool,
     /// Opening bytes that did not fit before anything was coded to judge the member by.
     held: Vec<u8>,
+    /// The room to leave after the member's last byte: see [`boundary_reserves`].
+    reserve: u64,
+    /// A byte that would leave less than `reserve` after it, kept until it is
+    /// known whether it is the member's last.
+    last: Option<u8>,
 }
 
 impl StreamedFragments<'_, '_, '_> {
@@ -999,8 +1022,10 @@ impl StreamedFragments<'_, '_, '_> {
             };
     }
 
+    /// Payload room left in the open volume, once `last` is in it too.
     fn room(&self) -> u64 {
-        self.packer.room_after(self.header_len + self.len)
+        let last = u64::from(self.last.is_some());
+        self.packer.room_after(self.header_len + self.len + last)
     }
 
     /// Writes a placeholder header where payload fits after it, in a fresh volume if this one is full.
@@ -1013,12 +1038,7 @@ impl StreamedFragments<'_, '_, '_> {
             if self.packer.room_after(self.header_len) > 0 {
                 break;
             }
-            if self.packer.open.as_ref().expect("volume started").fragments == 0 {
-                return Err(Error::InvalidArgument(
-                    "volume size is too small to hold the volume headers",
-                ));
-            }
-            self.packer.close_volume(true)?;
+            self.packer.close_full_volume()?;
         }
         let volume = self.packer.open.as_mut().expect("volume started");
         volume.out.write_all(&vec![0; self.header_len as usize])?;
@@ -1087,6 +1107,7 @@ impl StreamedOut for StreamedFragments<'_, '_, '_> {
         self.len = 0;
         self.crc = Crc32::new();
         self.held.clear();
+        self.last = None;
         self.committed = true;
         self.set_method(0x30);
         Ok(())
@@ -1098,6 +1119,16 @@ impl StreamedOut for StreamedFragments<'_, '_, '_> {
         let held = std::mem::take(&mut self.held);
         self.write_through(&held)?;
         self.set_method(sizes.method);
+        while let Some(last) = self.last.take() {
+            let remaining = self.len + 1;
+            let room = self.len + self.room();
+            if self.packer.fragment_len(remaining, room, self.reserve)? == remaining {
+                self.put(&[last])?;
+            } else {
+                self.next_volume()?;
+                self.last = Some(last);
+            }
+        }
         let fragment = self.fragment(false);
         self.packer
             .close_fragment(&self.head, fragment, sizes.file_crc)
@@ -1105,23 +1136,31 @@ impl StreamedOut for StreamedFragments<'_, '_, '_> {
 }
 
 impl StreamedFragments<'_, '_, '_> {
-    /// Writes committed bytes, closing each volume as it fills.
-    fn write_through(&mut self, mut bytes: &[u8]) -> Result<()> {
+    /// Writes committed bytes, all but the last if it may have to go on into the next volume.
+    fn write_through(&mut self, bytes: &[u8]) -> Result<()> {
+        let Some((&end, before)) = bytes.split_last() else {
+            return Ok(());
+        };
+        if let Some(last) = self.last.take() {
+            self.put(&[last])?;
+        }
+        if self.room() >= bytes.len() as u64 + self.reserve {
+            return self.put(bytes);
+        }
+        self.put(before)?;
+        if self.room() > self.reserve {
+            return self.put(&[end]);
+        }
+        self.last = Some(end);
+        Ok(())
+    }
+
+    /// Writes bytes as they are, closing each volume as it fills.
+    fn put(&mut self, mut bytes: &[u8]) -> Result<()> {
         while !bytes.is_empty() {
             let room = self.room();
             if room == 0 {
-                if !self.committed {
-                    return Err(Error::WriterFailure(
-                        "streamed volume member split before it committed",
-                    ));
-                }
-                let fragment = self.fragment(true);
-                let crc = fragment.crc;
-                self.packer.close_fragment(&self.head, fragment, crc)?;
-                self.packer.close_volume(true)?;
-                self.continued = true;
-                self.first_at = None;
-                self.open_fragment()?;
+                self.next_volume()?;
                 continue;
             }
             let take = room.min(bytes.len() as u64) as usize;
@@ -1132,6 +1171,22 @@ impl StreamedFragments<'_, '_, '_> {
             bytes = &bytes[take..];
         }
         Ok(())
+    }
+
+    /// Ends the open fragment and its volume, and goes on in the next.
+    fn next_volume(&mut self) -> Result<()> {
+        if !self.committed {
+            return Err(Error::WriterFailure(
+                "streamed volume member split before it committed",
+            ));
+        }
+        let fragment = self.fragment(true);
+        let crc = fragment.crc;
+        self.packer.close_fragment(&self.head, fragment, crc)?;
+        self.packer.close_volume(true)?;
+        self.continued = true;
+        self.first_at = None;
+        self.open_fragment()
     }
 }
 

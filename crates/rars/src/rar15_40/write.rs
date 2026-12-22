@@ -8611,6 +8611,137 @@ mod tests {
         assert_eq!(extracted_set(&streamed, None), expected);
     }
 
+    /// Issue #1172: RAR 1.5 and 2.0 volumes have no end block, so unrar opens
+    /// the next one only when the last member in this one continues there. Our
+    /// own reader goes on either way.
+    fn old_volumes_end_mid_member_when_members_stream(options: super::WriterOptions) {
+        const ABOVE: u64 = 1000;
+        let text = word_text(3_000);
+        let noise = noise(1_500);
+        let set = |contents: &[(&str, &[u8])], volume_size, password: Option<&[u8]>, above| {
+            let (mut members, _) = counted_entries(contents);
+            for member in &mut members {
+                member.password = password.map(<[u8]>::to_vec);
+            }
+            let coding = crate::MemberCoding::Compressed;
+            super::volumes::with_commit_growth(u64::MAX, || {
+                volume_set(&members, options, coding, volume_size, above, None)
+            })
+        };
+        let encrypts = cfg!(feature = "encryption") && !options.features.solid;
+        let passwords: &[Option<&[u8]>] = match encrypts {
+            true => &[None, Some(b"password")],
+            false => &[None],
+        };
+        for (one, &password) in [&text, &noise]
+            .into_iter()
+            .flat_map(|one| passwords.iter().map(move |password| (one, password)))
+        {
+            let alone = set(&[("one", one)], 1 << 20, password, u64::MAX).unwrap();
+            let parsed =
+                crate::rar15_40::Archive::parse_with_password(&alone[0], password).unwrap();
+            let packed = parsed.files().next().unwrap().pack_size as usize;
+            let overhead = alone[0].len() - packed;
+            let streams: &[(&str, &[u8])] = &[("one", one), ("two", &noise), ("end", b"end")];
+            let small: &[(&str, &[u8])] = &[("one", one), ("nil", b""), ("two", b"two")];
+            // Room for the headers up to the next byte of data, and some over.
+            for (contents, near) in [(streams, 50), (small, 90)] {
+                let expected: Vec<_> = contents
+                    .iter()
+                    .map(|(name, data)| (name.as_bytes().to_vec(), data.to_vec()))
+                    .collect();
+                let mut held_back = 0;
+                // The first member ends in its first or its second volume, at
+                // each distance from just past the volume's end to `near` short.
+                for (parts, spare) in [1, 2]
+                    .into_iter()
+                    .flat_map(|n| (0..near / n).map(move |s| (n, s)))
+                {
+                    let volume_size = overhead + packed.div_ceil(parts) + spare - 4;
+                    let case = format!(
+                        "{:?} {password:?} {} {volume_size}",
+                        options.target, contents[1].0
+                    );
+                    let volumes = set(contents, volume_size, password, ABOVE).expect(&case);
+                    let parsed: Vec<_> = volumes
+                        .iter()
+                        .map(|volume| {
+                            crate::rar15_40::Archive::parse_with_password(volume, password).unwrap()
+                        })
+                        .collect();
+                    let (_, rest) = parsed.split_last().unwrap();
+                    for volume in rest {
+                        assert!(volume.files().last().unwrap().is_split_after(), "{case}");
+                    }
+                    assert!(volumes.iter().all(|volume| volume.len() <= volume_size));
+                    assert!(extracted_set(&volumes, password) == expected, "{case}");
+                    let whole = set(contents, volume_size, password, u64::MAX).unwrap();
+                    assert!(
+                        volumes == whole,
+                        "{case}: not the volumes written in memory"
+                    );
+
+                    let tail = parsed.iter().flat_map(|volume| volume.files());
+                    let tail = tail.filter(|file| file.name == b"one").last().unwrap();
+                    if tail.is_split_before() && tail.pack_size == 1 {
+                        held_back += 1;
+                        if held_back == 1 {
+                            unrar_reads_every_member(&volumes, password, contents, &case);
+                        }
+                    }
+                }
+                assert!(held_back > 0, "no volume was near enough its end");
+            }
+        }
+    }
+
+    /// Does nothing where unrar is not installed.
+    fn unrar_reads_every_member(
+        volumes: &[Vec<u8>],
+        password: Option<&[u8]>,
+        contents: &[(&str, &[u8])],
+        case: &str,
+    ) {
+        let dir = crate::scratch::case("streamed-old-volumes");
+        for (index, volume) in volumes.iter().enumerate() {
+            let name = match index {
+                0 => "set.rar".to_owned(),
+                index => format!("set.r{:02}", index - 1),
+            };
+            std::fs::write(dir.join(name), volume).unwrap();
+        }
+        let password = match password {
+            Some(password) => format!("-p{}", String::from_utf8_lossy(password)),
+            None => "-p-".to_owned(),
+        };
+        let Ok(output) = std::process::Command::new("unrar")
+            .args(["t", &password])
+            .arg(dir.join("set.rar"))
+            .output()
+        else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{case}: {text}");
+        for (name, _) in contents {
+            assert!(text.contains(name), "{case}: {name} is missing from {text}");
+        }
+    }
+
+    #[test]
+    fn rar15_volumes_end_mid_member_when_members_stream() {
+        for solid in [false, true] {
+            old_volumes_end_mid_member_when_members_stream(rar15(1, solid));
+        }
+    }
+
+    #[test]
+    fn rar20_volumes_end_mid_member_when_members_stream() {
+        for solid in [false, true] {
+            old_volumes_end_mid_member_when_members_stream(rar20(1, solid));
+        }
+    }
+
     #[test]
     fn an_incompressible_member_in_a_set_is_stored_with_nothing_left_over() {
         // Under the size members are sampled at, so it is coded as it goes and
