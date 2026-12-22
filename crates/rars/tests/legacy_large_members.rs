@@ -6,9 +6,9 @@ use rars::rar15_40::{
 };
 use rars::{ArchiveReader, ArchiveVersion, FeatureSet, MemberCoding, WriterResources};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom};
-use std::process::Command;
 
 use crate::scratch;
+use crate::unrar;
 
 const SIZE: u64 = (4 << 30) + 4099;
 
@@ -123,19 +123,18 @@ fn sized_round_trip(
     assert_eq!(sizes, [size], "{target}");
     archive.test(password).unwrap();
 
-    let mut unrar = Command::new("unrar");
-    unrar.arg("t");
-    unrar.arg(match password {
-        Some(password) => format!("-p{}", String::from_utf8_lossy(password)),
-        None => "-p-".to_owned(),
-    });
-    match unrar.arg(&path).output() {
-        Ok(result) => assert!(
+    if let Some(mut unrar) = unrar::command() {
+        unrar.arg("t");
+        unrar.arg(match password {
+            Some(password) => format!("-p{}", String::from_utf8_lossy(password)),
+            None => "-p-".to_owned(),
+        });
+        let result = unrar.arg(&path).output().unwrap();
+        assert!(
             result.status.success(),
             "{target}: {}",
             String::from_utf8_lossy(&result.stdout)
-        ),
-        Err(error) => eprintln!("skipping unrar check: {error}"),
+        );
     }
 }
 

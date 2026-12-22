@@ -13,6 +13,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::scratch;
+use crate::unrar;
 
 const SIZE: u64 = (4 << 30) + 4099;
 const VOLUME_SIZE: usize = 1 << 30;
@@ -288,19 +289,18 @@ fn compressed_set_round_trip(password: Option<&[u8]>, header_encryption: bool) {
     assert_eq!(sizes, [SIZE]);
     rars::test_volumes_with_options(&archives, options()).unwrap();
 
-    let mut unrar = std::process::Command::new("unrar");
-    unrar.arg("t");
-    unrar.arg(match password {
-        Some(password) => format!("-p{}", String::from_utf8_lossy(password)),
-        None => "-p-".to_owned(),
-    });
-    match unrar.arg(&sink.paths[0]).output() {
-        Ok(result) => assert!(
+    if let Some(mut unrar) = unrar::command() {
+        unrar.arg("t");
+        unrar.arg(match password {
+            Some(password) => format!("-p{}", String::from_utf8_lossy(password)),
+            None => "-p-".to_owned(),
+        });
+        let result = unrar.arg(&sink.paths[0]).output().unwrap();
+        assert!(
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stdout)
-        ),
-        Err(error) => eprintln!("skipping unrar check: {error}"),
+        );
     }
 }
 
@@ -347,16 +347,16 @@ fn an_encrypted_rar20_member_just_under_4_gib_fills_one_large_volume() {
     assert_eq!(sizes, [size]);
     rars::test_volumes_with_options(&[archive], options()).unwrap();
 
-    match std::process::Command::new("unrar")
-        .args(["t", "-psecret"])
-        .arg(&sink.paths[0])
-        .output()
-    {
-        Ok(result) => assert!(
+    if let Some(mut unrar) = unrar::command() {
+        let result = unrar
+            .args(["t", "-psecret"])
+            .arg(&sink.paths[0])
+            .output()
+            .unwrap();
+        assert!(
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stdout)
-        ),
-        Err(error) => eprintln!("skipping unrar check: {error}"),
+        );
     }
 }

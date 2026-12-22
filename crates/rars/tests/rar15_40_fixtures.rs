@@ -2,6 +2,8 @@ use crate::data;
 use crate::fixtures;
 use crate::scratch;
 use crate::sinks;
+#[cfg(feature = "write")]
+use crate::unrar;
 use crate::volume_size;
 use fixtures::fixture;
 use sinks::Capture;
@@ -7388,14 +7390,12 @@ fn local_reference_test_volumes(
         std::fs::write(dir.join(name), volume).unwrap();
     }
     let path = dir.join("archive.rar");
-    ["unrar", "rar"].into_iter().find_map(|tool| {
-        let mut command = Command::new(tool);
-        command.arg("t");
-        if let Some(password) = password {
-            command.arg(format!("-p{password}"));
-        }
-        command.arg(&path).output().ok()
-    })
+    let mut command = unrar::command()?;
+    command.arg("t");
+    if let Some(password) = password {
+        command.arg(format!("-p{password}"));
+    }
+    Some(command.arg(&path).output().unwrap())
 }
 
 #[test]

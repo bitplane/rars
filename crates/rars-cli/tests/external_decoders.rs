@@ -4,10 +4,10 @@
 //! A round trip through our own reader cannot catch a writer bug the reader
 //! shares, and every corruption rars has shipped was one of those.
 //!
-//! This runs by default and skips only when no decoder can be found. Set
-//! `RARS_REQUIRE_EXTERNAL_DECODERS=1` to turn a skip into a failure; the
-//! release gate sets it, so a runner that loses its decoders goes red instead
-//! of quietly testing nothing.
+//! This runs by default with the decoders it can find, and skips when there
+//! are none. With `RARS_REQUIRE_EXTERNAL_DECODERS=1` every format needs both
+//! unrar and 7-Zip, but for the one 7-Zip cannot read; the release gate sets
+//! it, so a runner that loses either decoder goes red.
 //!
 //! A decoder is calibrated before it is trusted: it has to test a genuine
 //! WinRAR archive of the same family first. Debian's `7zip` package ships the
@@ -171,6 +171,14 @@ enum Flavour {
     /// Roshal's reference decoder, and `rar` itself, which take the same flags.
     Unrar,
     SevenZip,
+}
+
+impl Flavour {
+    /// Whether this decoder reads `format` at all. 7-Zip does not know the RAR
+    /// 1.4 signature: it cannot open WinRAR's own `rar13/README.RAR`.
+    fn reads(self, format: &str) -> bool {
+        self == Flavour::Unrar || format != "rar14"
+    }
 }
 
 struct Decoder {
@@ -745,15 +753,20 @@ fn first_volume(directory: &Path, stem: &str) -> PathBuf {
 
 fn run_matrix(format: &str) {
     let decoders = calibrated(format);
+    if std::env::var_os("RARS_REQUIRE_EXTERNAL_DECODERS").is_some() {
+        for flavour in [Flavour::Unrar, Flavour::SevenZip] {
+            assert!(
+                !flavour.reads(format) || decoders.iter().any(|found| found.flavour == flavour),
+                "RARS_REQUIRE_EXTERNAL_DECODERS is set, but no {flavour:?} decoder here can read \
+                 {format}: install both unrar and the official 7zz from github.com/ip7z/7zip"
+            );
+        }
+    }
     if decoders.is_empty() {
         let message = format!(
             "no external decoder can read {format}: install unrar, or the official 7zz from \
              github.com/ip7z/7zip (a distribution 7zip package usually ships without the RAR \
              decompressor)"
-        );
-        assert!(
-            std::env::var_os("RARS_REQUIRE_EXTERNAL_DECODERS").is_none(),
-            "{message}"
         );
         // Straight at the process handle rather than through `eprintln!`, which
         // the test harness captures and then throws away for a test that

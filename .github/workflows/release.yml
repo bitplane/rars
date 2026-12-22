@@ -272,6 +272,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      RARS_REQUIRE_EXTERNAL_DECODERS: "1"
     steps:
       - uses: actions/checkout@v7
         with:

@@ -5,6 +5,8 @@ use crate::fixtures;
 use crate::scratch;
 use crate::sinks;
 #[cfg(feature = "write")]
+use crate::unrar;
+#[cfg(feature = "write")]
 use crate::vint;
 use crate::volume_size;
 use fixtures::fixture;
@@ -6020,18 +6022,7 @@ fn reference_test_archive(label: &str, archive: &[u8]) -> Option<std::process::O
     let path = dir.join("archive.rar");
     fs::write(&path, archive).unwrap();
 
-    let mut result = None;
-    for tool in ["unrar", "rar"] {
-        match Command::new(tool).arg("t").arg(&path).output() {
-            Ok(output) => {
-                result = Some(output);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => panic!("failed to run {tool}: {error}"),
-        }
-    }
-    result
+    Some(unrar::command()?.arg("t").arg(&path).output().unwrap())
 }
 
 /// The exact flag combination from issue #29.
@@ -6211,23 +6202,12 @@ fn reference_test_archive_with_password(
     let path = dir.join("archive.rar");
     fs::write(&path, archive).unwrap();
 
-    let mut result = None;
-    for tool in ["unrar", "rar"] {
-        match Command::new(tool)
-            .arg("t")
-            .arg(format!("-p{password}"))
-            .arg(&path)
-            .output()
-        {
-            Ok(output) => {
-                result = Some(output);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => panic!("failed to run {tool}: {error}"),
-        }
-    }
-    result
+    let output = unrar::command()?
+        .arg("t")
+        .arg(format!("-p{password}"))
+        .arg(&path)
+        .output();
+    Some(output.unwrap())
 }
 
 /// Generates deterministic incompressible bytes without holding them, so the

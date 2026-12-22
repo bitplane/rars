@@ -2,6 +2,9 @@
 mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
+#[cfg(unix)]
+#[path = "support/unrar.rs"]
+mod unrar;
 
 use process::extract;
 use rars::{ArchiveVersion, Builder};
@@ -276,15 +279,17 @@ fn legacy_link_result_matches_unrar_when_available() {
     write_archive(&archive, ArchiveVersion::Rar40, true, false, b"real.txt");
     let reference = root.join("reference");
     fs::create_dir(&reference).unwrap();
-    match std::process::Command::new("unrar")
-        .args(["x", "-idq"])
-        .arg(&archive)
-        .arg(format!("{}/", reference.display()))
-        .output()
-    {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        result => process::succeeded(result.unwrap()),
+    let Some(mut unrar) = unrar::command() else {
+        return;
     };
+    process::succeeded(
+        unrar
+            .args(["x", "-idq"])
+            .arg(&archive)
+            .arg(format!("{}/", reference.display()))
+            .output()
+            .unwrap(),
+    );
     let out = root.join("out");
     process::succeeded(extract(&archive, &out, &[]));
     assert_eq!(

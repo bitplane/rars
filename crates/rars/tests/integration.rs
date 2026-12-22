@@ -18,6 +18,9 @@ mod sinks;
 #[cfg(feature = "write")]
 #[path = "support/sources.rs"]
 mod sources;
+#[cfg(feature = "write")]
+#[path = "support/unrar.rs"]
+mod unrar;
 #[path = "support/vint.rs"]
 mod vint;
 #[path = "support/volume_size.rs"]
