@@ -213,7 +213,7 @@ fn shares_find_what_one_thread_finds() {
                             .map(|_| std::sync::OnceLock::new())
                             .collect();
                         crate::parallel::spread(split.shares(), |share| {
-                            let runs = tree.search_share_as(manner, chunk, &split, share, &allowance);
+                            let runs = tree.search_share_as(manner, chunk, &split, share, &allowance, &|| false);
                             assert!(found[share].set(runs.unwrap()).is_ok());
                         });
                         let found: Vec<_> =

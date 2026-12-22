@@ -116,6 +116,7 @@ fn code_as_they_do_alone(options: EncodeOptions) {
                         done.fetch_add(bytes, Ordering::Relaxed);
                         true
                     },
+                    &|| false,
                 )
                 .unwrap();
                 let len: usize = runs.iter().map(|run| run.range.len()).sum();
@@ -187,6 +188,7 @@ fn a_shared_tree_keeps_to_its_charge() {
                     least_shared_matches(),
                     &BlockCoding::new(0, options, allowance),
                     &|bytes| done.fetch_add(bytes, Ordering::Relaxed) + bytes < stop,
+                    &|| false,
                 )
                 .map(|(blocks, _)| blocks.iter().map(bytes).collect::<Vec<_>>())
             };
@@ -210,4 +212,41 @@ fn a_shared_tree_keeps_to_its_charge() {
             ));
         }
     });
+}
+
+/// A caller that says stop while the first chunk is searched is heeded before
+/// the search ends: every share asks once more at most, no block is coded, and
+/// nothing stays charged.
+#[test]
+fn shares_stop_inside_their_search() {
+    let window = input(CHUNK, 4);
+    let blocks = blocks(window.len());
+    for threads in [1, 2, 8] {
+        crate::parallel::private_pool(threads).install(|| {
+            const LAST: usize = 3;
+            let allowance = Allowance::limited(u64::MAX);
+            let asked = AtomicUsize::new(0);
+            let coded = code_runs_on_shared_tree(
+                &[TreeRun {
+                    window: &window,
+                    range: 0..window.len(),
+                    offset: 0,
+                    follows: false,
+                    blocks: &blocks,
+                    records: None,
+                }],
+                None,
+                true,
+                least_shared_matches(),
+                &BlockCoding::new(0, options(), &allowance),
+                &|_| panic!("a block was coded"),
+                &|| asked.fetch_add(1, Ordering::Relaxed) >= LAST,
+            );
+            assert!(matches!(coded, Err(Error::Cancelled)));
+            let asked = asked.into_inner();
+            assert!(asked > LAST);
+            assert!(asked <= LAST + threads * SHARES_PER_THREAD, "{asked}");
+            assert_eq!(allowance.used(), 0);
+        });
+    }
 }

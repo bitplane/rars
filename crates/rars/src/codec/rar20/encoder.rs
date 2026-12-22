@@ -7,6 +7,7 @@ use crate::codec::huffman::CodeTable;
 use crate::codec::lazy_parse::FoundMatch;
 use std::io::Read;
 use std::ops::ControlFlow;
+use std::sync::{Mutex, PoisonError};
 
 const MAX_ENCODER_MATCH_OFFSET: usize = MAX_HISTORY;
 
@@ -57,7 +58,7 @@ pub fn unpack20_encode_auto_with_options(input: &[u8], options: EncodeOptions) -
 pub(crate) fn unpack20_encode_auto_with_options_and_progress(
     input: &[u8],
     options: EncodeOptions,
-    progress: &mut dyn FnMut(usize) -> bool,
+    progress: &mut (dyn FnMut(usize) -> bool + Send),
 ) -> Result<Vec<u8>> {
     encode_member(input, &[], None, options, options.try_audio, Some(progress))
 }
@@ -70,7 +71,7 @@ pub(crate) fn unpack20_encode_streamed(
     input: &mut dyn Read,
     len: usize,
     options: EncodeOptions,
-    progress: &mut dyn FnMut(usize) -> bool,
+    progress: &mut (dyn FnMut(usize) -> bool + Send),
     out: PackedOut<'_>,
 ) -> Result<ControlFlow<()>> {
     let try_audio = options.try_audio;
@@ -194,7 +195,7 @@ impl Unpack20Encoder {
     pub(crate) fn encode_member_with_progress(
         &mut self,
         input: &[u8],
-        progress: &mut dyn FnMut(usize) -> bool,
+        progress: &mut (dyn FnMut(usize) -> bool + Send),
     ) -> Result<Vec<u8>> {
         self.encode_member_inner(input, Some(progress))
     }
@@ -206,7 +207,7 @@ impl Unpack20Encoder {
         &mut self,
         input: &mut dyn Read,
         len: usize,
-        progress: &mut dyn FnMut(usize) -> bool,
+        progress: &mut (dyn FnMut(usize) -> bool + Send),
         out: PackedOut<'_>,
     ) -> Result<ControlFlow<()>> {
         if len == 0 {
@@ -233,7 +234,7 @@ impl Unpack20Encoder {
     fn encode_member_inner(
         &mut self,
         input: &[u8],
-        progress: Option<&mut dyn FnMut(usize) -> bool>,
+        progress: Option<&mut (dyn FnMut(usize) -> bool + Send)>,
     ) -> Result<Vec<u8>> {
         if input.is_empty() {
             return Ok(Vec::new());
@@ -269,13 +270,17 @@ impl Unpack20Encoder {
 /// member.
 const BLOCK_SIZE: usize = 1024 * 1024;
 
+/// How many positions a search or a parse passes before it asks again whether
+/// to go on.
+const POLL_STEP: usize = 64 * 1024;
+
 fn encode_member(
     input: &[u8],
     history: &[u8],
     fixed_table: Option<FixedEncodeTable>,
     options: EncodeOptions,
     try_audio: bool,
-    progress: Option<&mut dyn FnMut(usize) -> bool>,
+    progress: Option<&mut (dyn FnMut(usize) -> bool + Send)>,
 ) -> Result<Vec<u8>> {
     encode_member_in_blocks(
         input,
@@ -294,7 +299,7 @@ fn encode_member_in_blocks(
     fixed_table: Option<FixedEncodeTable>,
     options: EncodeOptions,
     try_audio: bool,
-    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
+    mut progress: Option<&mut (dyn FnMut(usize) -> bool + Send)>,
     block_size: usize,
 ) -> Result<Vec<u8>> {
     if input.is_empty() {
@@ -453,7 +458,7 @@ fn encode_streamed(
     fixed_table: Option<FixedEncodeTable>,
     options: EncodeOptions,
     try_audio: bool,
-    progress: &mut dyn FnMut(usize) -> bool,
+    progress: &mut (dyn FnMut(usize) -> bool + Send),
     out: PackedOut<'_>,
     block_size: usize,
 ) -> Result<(ControlFlow<()>, Vec<u8>)> {
@@ -557,16 +562,17 @@ impl BlockCoder {
         }
     }
 
-    /// Workers cannot share `progress`, so blocks side by side report only as they commit.
+    /// Blocks side by side take turns to ask `progress` whether to go on, and
+    /// report how far they are only as they commit.
     fn code_lz_blocks(
         &self,
         window: &[u8],
         blocks: &[Block],
         side_by_side: bool,
-        progress: &mut dyn FnMut(usize) -> bool,
+        progress: &mut (dyn FnMut(usize) -> bool + Send),
     ) -> Result<Vec<BitWriter>> {
         let reach = self.options.max_match_distance;
-        let code = |index: usize, progress: Option<&mut dyn FnMut(usize) -> bool>| {
+        let code = |index: usize, progress: &mut dyn FnMut(usize) -> bool| {
             let Block { start, stop, more } = blocks[index];
             // A fixed table never changes, so its blocks run on without new tables.
             let ends_table = more && self.fixed_table.is_none();
@@ -579,7 +585,7 @@ impl BlockCoder {
                 self.fixed_table,
                 header,
                 ends_table,
-                progress,
+                Some(progress),
             )
         };
         let indices: Vec<usize> = (0..blocks.len()).collect();
@@ -589,11 +595,17 @@ impl BlockCoder {
                 .into_iter()
                 .map(|index| {
                     let into = blocks[index].start - first;
-                    code(index, Some(&mut |consumed| progress(into + consumed)))
+                    code(index, &mut |consumed| progress(into + consumed))
                 })
                 .collect();
         }
-        match crate::parallel::map_prefix(indices, |index| code(index, None)) {
+        let progress = Mutex::new(progress);
+        let coded = crate::parallel::map_prefix(indices, |index| {
+            code(index, &mut |_| {
+                progress.lock().unwrap_or_else(PoisonError::into_inner)(0)
+            })
+        });
+        match coded {
             (_, Some(error)) => Err(error),
             (coded, None) => Ok(coded),
         }
@@ -642,10 +654,13 @@ fn code_lz_block(
     // Matches do not depend on prices, so every pass shares one search. A
     // fixed table is never re-parsed, so its greedy pass searches as it goes.
     let matches = if options.optimal_parse && fixed_table.is_none() {
-        if progress.as_deref_mut().is_some_and(|report| !report(0)) {
-            return Err(Error::Cancelled);
-        }
-        Some(collect_match_lists(window, start, window.len(), options))
+        Some(collect_match_lists(
+            window,
+            start,
+            window.len(),
+            options,
+            &mut || progress.as_deref_mut().is_none_or(|report| report(0)),
+        )?)
     } else {
         None
     };
@@ -1096,7 +1111,8 @@ fn collect_match_lists(
     start: usize,
     end: usize,
     options: EncodeOptions,
-) -> MatchLists {
+    go_on: &mut dyn FnMut() -> bool,
+) -> Result<MatchLists> {
     let allowance = Allowance::default();
     // Slots only have to outlive the furthest match accepted.
     let window = options.max_match_distance.saturating_add(1).min(end.max(1));
@@ -1113,55 +1129,60 @@ fn collect_match_lists(
         // copy at once, half again the list's size.
         runs: Vec::with_capacity((end - start) * runs_per_position(options)),
     };
-    for pos in 0..end {
-        let max_offset = pos.min(options.max_match_distance);
-        let max_length = (end - pos).min(MAX_ENCODER_MATCH_LENGTH);
-        found.clear();
-        // Inserting into the tree is a search, so history positions search too.
-        if max_length >= 4 && candidates != 0 {
-            tree.matches(
-                input,
-                pos,
-                max_length,
-                max_offset,
-                candidates.into(),
-                &mut found,
-            )
-            .expect("unlimited match allocation");
+    for from in (0..end).step_by(POLL_STEP) {
+        if !go_on() {
+            return Err(Error::Cancelled);
         }
-        if pos >= start {
-            let before = lists.runs.len();
-            let nearest_tree = found
-                .first()
-                .map_or(usize::MAX, |&(_, offset)| offset as usize);
-            if candidates != 0 && max_length >= 3 {
-                if let Some(offset) = nearest_three_byte_match(
+        for pos in from..(from + POLL_STEP).min(end) {
+            let max_offset = pos.min(options.max_match_distance);
+            let max_length = (end - pos).min(MAX_ENCODER_MATCH_LENGTH);
+            found.clear();
+            // Inserting into the tree is a search, so history positions search too.
+            if max_length >= 4 && candidates != 0 {
+                tree.matches(
                     input,
                     pos,
-                    &chain,
-                    max_offset
-                        .min(nearest_tree - 1)
-                        .min(LONGER_FRESH_OFFSET - 1),
-                ) {
-                    lists.runs.push(FoundMatch::new(3, offset));
-                }
+                    max_length,
+                    max_offset,
+                    candidates.into(),
+                    &mut found,
+                )
+                .expect("unlimited match allocation");
             }
-            lists.runs.extend(
-                found
-                    .iter()
-                    .map(|&(length, offset)| (length as usize, offset as usize))
-                    .filter(|&(length, offset)| {
-                        offset <= MAX_ENCODER_MATCH_OFFSET
-                            && length >= 3 + match_length_adjustment(offset)
-                    })
-                    .map(|(length, offset)| FoundMatch::new(length, offset)),
-            );
-            debug_assert!(lists.runs.len() - before <= usize::from(u8::MAX));
-            lists.counts.push((lists.runs.len() - before) as u8);
+            if pos >= start {
+                let before = lists.runs.len();
+                let nearest_tree = found
+                    .first()
+                    .map_or(usize::MAX, |&(_, offset)| offset as usize);
+                if candidates != 0 && max_length >= 3 {
+                    if let Some(offset) = nearest_three_byte_match(
+                        input,
+                        pos,
+                        &chain,
+                        max_offset
+                            .min(nearest_tree - 1)
+                            .min(LONGER_FRESH_OFFSET - 1),
+                    ) {
+                        lists.runs.push(FoundMatch::new(3, offset));
+                    }
+                }
+                lists.runs.extend(
+                    found
+                        .iter()
+                        .map(|&(length, offset)| (length as usize, offset as usize))
+                        .filter(|&(length, offset)| {
+                            offset <= MAX_ENCODER_MATCH_OFFSET
+                                && length >= 3 + match_length_adjustment(offset)
+                        })
+                        .map(|(length, offset)| FoundMatch::new(length, offset)),
+                );
+                debug_assert!(lists.runs.len() - before <= usize::from(u8::MAX));
+                lists.counts.push((lists.runs.len() - before) as u8);
+            }
+            chain.insert(input, pos);
         }
-        chain.insert(input, pos);
     }
-    lists
+    Ok(lists)
 }
 
 fn nearest_three_byte_match(
@@ -1200,7 +1221,8 @@ fn encode_tokens_optimal(
     end: usize,
     matches: &MatchLists,
     cost_model: &CostModel<'_>,
-) -> Vec<EncodeToken> {
+    go_on: &mut dyn FnMut() -> bool,
+) -> Result<Vec<EncodeToken>> {
     let span = end - start;
     let mut ahead = [Reached::UNREACHED; REACHED_RING];
     // The edge chosen into each position; the walk back reads only these. The
@@ -1220,102 +1242,108 @@ fn encode_tokens_optimal(
     // A block starts with no recent offsets, which UNREACHED already holds.
     ahead[0].cost = 0;
 
-    for index in 0..span {
-        // Every position is reachable through the one-byte literal edge.
-        let runs = &matches.runs[next_run..next_run + usize::from(matches.counts[index])];
-        next_run += runs.len();
-        // Settled once read, so its slot is free for the position a ring ahead.
-        let reached = std::mem::replace(&mut ahead[index % REACHED_RING], Reached::UNREACHED);
-        if index < committed_through {
-            continue;
+    for from in (0..span).step_by(POLL_STEP) {
+        if !go_on() {
+            return Err(Error::Cancelled);
         }
-        let pos = start + index;
-        let here = reached.cost;
-        let node_reps = reached.reps.map(|offset| offset as usize);
-        let cap = (end - pos).min(MAX_ENCODER_MATCH_LENGTH);
-        let nice = NICE_MATCH_LENGTH.min(cap);
-
-        let mut relax = |next: usize, price: u64, what: EncodeToken, next_reps: [usize; 4]| {
-            // Literal, fresh, old-offset and short-match edges all end within span.
-            let node = &mut ahead[next % REACHED_RING];
-            if here + price < node.cost {
-                node.cost = here + price;
-                node.reps = next_reps.map(|offset| offset as u32);
-                steps[next] = what;
-            }
-        };
-
-        relax(
-            index + 1,
-            cost_model.literal_bits(input, pos, 1) as u64,
-            EncodeToken::Literal(input[pos]),
-            node_reps,
-        );
-
-        // Only an edge actually relaxed can be committed to.
-        let mut longest = 0usize;
-        // Shorter lengths are left to the nearer run before, assuming a nearer offset is not dearer.
-        let mut covered = 2usize;
-        for &run in runs {
-            let (reach, offset) = (run.length().min(cap), run.offset());
-            let mut pushed = node_reps;
-            push_old_offset(&mut pushed, offset);
-            let adjustment = match_length_adjustment(offset);
-            let fresh = &prices.fresh[adjustment];
-            let offset_price = prices.offsets[offset_slot_index(offset)];
-            candidate_lengths(reach, adjustment, &mut lengths);
-            for &length in lengths.iter().filter(|&&length| length > covered) {
-                if let Some(price) = fresh[length] {
-                    relax(
-                        index + length,
-                        u64::from(price + offset_price),
-                        EncodeToken::fresh(length, offset),
-                        pushed,
-                    );
-                    longest = longest.max(length);
-                }
-            }
-            covered = reach;
-        }
-
-        for (rep_index, &offset) in node_reps.iter().enumerate() {
-            let reach = match_run_length(input, pos, offset, cap);
-            if reach < 3 {
+        for index in from..(from + POLL_STEP).min(span) {
+            // Every position is reachable through the one-byte literal edge.
+            let runs = &matches.runs[next_run..next_run + usize::from(matches.counts[index])];
+            next_run += runs.len();
+            // Settled once read, so its slot is free for the position a ring ahead.
+            let reached = std::mem::replace(&mut ahead[index % REACHED_RING], Reached::UNREACHED);
+            if index < committed_through {
                 continue;
             }
-            let mut pushed = node_reps;
-            push_old_offset(&mut pushed, offset);
-            let old = &prices.old[rep_index][old_length_adjustment(offset)];
-            candidate_lengths(reach, match_length_adjustment(offset), &mut lengths);
-            for &length in &lengths {
-                if let Some(price) = old[length] {
-                    relax(
-                        index + length,
-                        u64::from(price),
-                        EncodeToken::old_offset(rep_index, length, offset),
-                        pushed,
-                    );
-                    longest = longest.max(length);
+            let pos = start + index;
+            let here = reached.cost;
+            let node_reps = reached.reps.map(|offset| offset as usize);
+            let cap = (end - pos).min(MAX_ENCODER_MATCH_LENGTH);
+            let nice = NICE_MATCH_LENGTH.min(cap);
+
+            let mut relax = |next: usize, price: u64, what: EncodeToken, next_reps: [usize; 4]| {
+                // Literal, fresh, old-offset and short-match edges all end within span.
+                let node = &mut ahead[next % REACHED_RING];
+                if here + price < node.cost {
+                    node.cost = here + price;
+                    node.reps = next_reps.map(|offset| offset as u32);
+                    steps[next] = what;
+                }
+            };
+
+            relax(
+                index + 1,
+                cost_model.literal_bits(input, pos, 1) as u64,
+                EncodeToken::Literal(input[pos]),
+                node_reps,
+            );
+
+            // Only an edge actually relaxed can be committed to.
+            let mut longest = 0usize;
+            // Shorter lengths are left to the nearer run before, assuming a nearer offset is not dearer.
+            let mut covered = 2usize;
+            for &run in runs {
+                let (reach, offset) = (run.length().min(cap), run.offset());
+                let mut pushed = node_reps;
+                push_old_offset(&mut pushed, offset);
+                let adjustment = match_length_adjustment(offset);
+                let fresh = &prices.fresh[adjustment];
+                let offset_price = prices.offsets[offset_slot_index(offset)];
+                candidate_lengths(reach, adjustment, &mut lengths);
+                for &length in lengths.iter().filter(|&&length| length > covered) {
+                    if let Some(price) = fresh[length] {
+                        relax(
+                            index + length,
+                            u64::from(price + offset_price),
+                            EncodeToken::fresh(length, offset),
+                            pushed,
+                        );
+                        longest = longest.max(length);
+                    }
+                }
+                covered = reach;
+            }
+
+            for (rep_index, &offset) in node_reps.iter().enumerate() {
+                let reach = match_run_length(input, pos, offset, cap);
+                if reach < 3 {
+                    continue;
+                }
+                let mut pushed = node_reps;
+                push_old_offset(&mut pushed, offset);
+                let old = &prices.old[rep_index][old_length_adjustment(offset)];
+                candidate_lengths(reach, match_length_adjustment(offset), &mut lengths);
+                for &length in &lengths {
+                    if let Some(price) = old[length] {
+                        relax(
+                            index + length,
+                            u64::from(price),
+                            EncodeToken::old_offset(rep_index, length, offset),
+                            pushed,
+                        );
+                        longest = longest.max(length);
+                    }
                 }
             }
-        }
 
-        pairs.advance(input, pos);
-        if let Some(SelectedMatch::ShortOffset { offset }) = pairs.nearest(input, pos, end) {
-            let slot = short_slot_index(offset);
-            let price = usize::from(cost_model.main[261 + slot]) + usize::from(SHORT_BITS[slot]);
-            let mut pushed = node_reps;
-            push_old_offset(&mut pushed, offset);
-            relax(
-                index + 2,
-                price as u64,
-                EncodeToken::short_offset(offset),
-                pushed,
-            );
-        }
+            pairs.advance(input, pos);
+            if let Some(SelectedMatch::ShortOffset { offset }) = pairs.nearest(input, pos, end) {
+                let slot = short_slot_index(offset);
+                let price =
+                    usize::from(cost_model.main[261 + slot]) + usize::from(SHORT_BITS[slot]);
+                let mut pushed = node_reps;
+                push_old_offset(&mut pushed, offset);
+                relax(
+                    index + 2,
+                    price as u64,
+                    EncodeToken::short_offset(offset),
+                    pushed,
+                );
+            }
 
-        if longest >= nice {
-            committed_through = index + longest;
+            if longest >= nice {
+                committed_through = index + longest;
+            }
         }
     }
 
@@ -1331,7 +1359,7 @@ fn encode_tokens_optimal(
     }
     steps.copy_within(first.., 0);
     steps.truncate(span + 1 - first);
-    steps
+    Ok(steps)
 }
 
 /// Positions the parse keeps cost and recent offsets for: no edge reaches further ahead.
@@ -1372,16 +1400,15 @@ fn encode_tokens_with_progress(
     mut progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Vec<EncodeToken>> {
     if let (Some(cost_model), Some(matches)) = (cost_model, matches) {
-        if progress.is_some_and(|report| !report(combined.len() - start)) {
-            return Err(Error::Cancelled);
-        }
-        return Ok(encode_tokens_optimal(
+        let span = combined.len() - start;
+        return encode_tokens_optimal(
             combined,
             start,
             combined.len(),
             matches,
             cost_model,
-        ));
+            &mut || progress.as_deref_mut().is_none_or(|report| report(span)),
+        );
     }
     let mut tokens = Vec::new();
     let mut finder = match matches {
@@ -1481,7 +1508,7 @@ fn encode_tokens_with_progress(
             {
                 return Err(Error::Cancelled);
             }
-            next_report = consumed.saturating_add(1024 * 1024);
+            next_report = consumed.saturating_add(POLL_STEP);
         }
     }
     if progress.is_some_and(|report| !report(end - start)) {

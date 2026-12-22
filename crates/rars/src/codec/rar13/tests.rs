@@ -65,6 +65,23 @@ fn final_literal_flag_crosses_into_a_terminal_flags_group() {
 }
 
 #[test]
+fn encoding_stops_part_way_when_refused() {
+    let input = [b"abcdefg".as_slice(); 32 * 1024].concat();
+    let mut asked = Vec::new();
+    let stopped = super::unpack15_encode_with_options_and_progress(
+        &input,
+        EncodeOptions::default(),
+        &mut |position| {
+            asked.push(position);
+            asked.len() < 2
+        },
+    );
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(asked.len(), 2);
+    assert!(asked[1] < input.len() / 2, "{asked:?}");
+}
+
+#[test]
 fn empty_encoder_fast_paths_skip_progress_and_nonempty_work_can_cancel() {
     assert!(
         super::unpack15_encode_with_options(&[], super::EncodeOptions::default())
