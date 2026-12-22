@@ -220,6 +220,58 @@ fn header_encryption_uses_a_shared_entry_password_without_a_builder_default() {
     );
 }
 
+/// The headers take the archive's password, never a member's, in a volume set
+/// as in a single archive.
+#[test]
+#[cfg(feature = "encryption")]
+fn encrypted_headers_take_the_archive_password() {
+    let write = |volume_size, member_password: Option<&[u8]>| {
+        let mut builder = Builder::new(ArchiveVersion::Rar50)
+            .store(true)
+            .password(Some(b"pw".to_vec()))
+            .header_encryption(true)
+            .volume_size(volume_size);
+        builder
+            .add_bytes(b"file".to_vec(), vec![7; 3000], None, None)
+            .unwrap();
+        builder
+            .set_entry_encryption(b"file", member_password.map(<[u8]>::to_vec), None)
+            .unwrap();
+        match volume_size {
+            Some(_) => builder.build_volumes(None),
+            None => builder.to_bytes().map(|bytes| vec![bytes]),
+        }
+    };
+    for volume_size in [None, Some(1024)] {
+        assert_eq!(
+            write(volume_size, Some(b"xx")).unwrap_err(),
+            rars::Error::InvalidArgument("RAR 5 header-encrypted writer needs one shared password"),
+            "{volume_size:?}"
+        );
+        for (member_password, encrypted) in [(None, false), (Some(b"pw".as_slice()), true)] {
+            let parts = write(volume_size, member_password).unwrap();
+            assert_eq!(parts.len() > 1, volume_size.is_some());
+            for part in &parts {
+                assert_eq!(
+                    ArchiveReader::read(part).unwrap_err().kind(),
+                    rars::ErrorKind::PasswordRequired
+                );
+                let archive = ArchiveReader::read_with_options(
+                    part,
+                    rars::ArchiveReadOptions::with_password(b"pw"),
+                )
+                .unwrap();
+                assert!(
+                    archive
+                        .members()
+                        .all(|member| member.meta.is_encrypted == encrypted),
+                    "{volume_size:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 #[cfg(feature = "encryption")]
 fn missing_header_password_fails_before_reading_a_source() {

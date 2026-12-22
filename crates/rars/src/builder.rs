@@ -1766,9 +1766,7 @@ impl Builder {
         rar50::write_streaming_volumes_with_progress(
             &converted.entries,
             self.rar50_options(),
-            rar50::ArchiveExtras::default()
-                .with_recovery_percent(self.recovery_percent)
-                .with_filter_policy(self.rar50_filter_policy()),
+            self.rar50_extras(),
             volume_size as u64,
             sink,
             resources,
@@ -2105,6 +2103,17 @@ impl Builder {
         }
     }
 
+    /// The archive-level options single archives and volume sets share.
+    fn rar50_extras(&self) -> rar50::ArchiveExtras<'_> {
+        let mut extras = rar50::ArchiveExtras::default()
+            .with_recovery_percent(self.recovery_percent)
+            .with_filter_policy(self.rar50_filter_policy());
+        if self.encrypt_headers {
+            extras.header_password = self.password.as_deref();
+        }
+        extras
+    }
+
     fn rar50_entries_with_resources(
         &self,
         resources: &WriterResources,
@@ -2206,9 +2215,7 @@ impl Builder {
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
-        let mut extras = rar50::ArchiveExtras::default()
-            .with_recovery_percent(self.recovery_percent)
-            .with_filter_policy(self.rar50_filter_policy());
+        let mut extras = self.rar50_extras();
         extras.metadata_record = self.archive_metadata.as_ref();
         if let Some(name) = self.archive_name.as_deref() {
             extras = extras.with_metadata(rar50::ArchiveMetadataEntry {
@@ -2217,9 +2224,6 @@ impl Builder {
             });
         }
         extras.locked = self.locked;
-        if self.encrypt_headers {
-            extras.header_password = self.password.as_deref();
-        }
         if let Some(comment) = self.comment.as_deref() {
             extras = match self.comment_password.as_deref() {
                 Some(password) => extras.with_encrypted_comment(comment, password),
