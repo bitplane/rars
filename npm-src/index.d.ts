@@ -9,7 +9,7 @@ export type RarName = string | Uint8Array;
 export interface RarProgress {
   operation: "open" | "read" | "readMany" | "readComment" | "readMemberComment" | "readLink" | "checkPassword" | "extract" | "test" | "build" | "buildVolumes" | "writeTo" | "repair" | "rewritePlan";
   /** Python's ProgressPhase names, plus "repairing". */
-  phase: "reading" | "extracting" | "testing" | "compressing" | "protecting" | "writing" | "repairing";
+  phase: "reading" | "extracting" | "testing" | "staging" | "compressing" | "protecting" | "writing" | "repairing";
   /**
    * Bytes. Writing, testing and reading from one archive report as the engine goes;
    * reading selected entries of a volume set and repairing report only start and end.
@@ -38,7 +38,8 @@ export interface ReadOptions extends OperationOptions {
    */
   legacyNameEncoding?:
     | "cp437" | "cp850" | "cp852" | "cp866" | "cp1251" | "cp1252" | "windows-1251" | "windows-1252" | "utf8" | "utf-8"
-    | "cp932" | "shift_jis" | "cp936" | "gbk" | "cp949" | "euc-kr" | "cp950" | "big5" | "detect";
+    | "cp932" | "shift_jis" | "shift-jis" | "sjis" | "windows-31j" | "cp936" | "gbk" | "cp949" | "euc-kr" | "uhc"
+    | "cp950" | "big5" | "detect" | "auto";
   maxHeaderCount?: number | bigint;
   maxHeaderBytes?: number | bigint;
   maxMemberOutputBytes?: number | bigint;
@@ -270,8 +271,10 @@ export class RarArchive {
   get(name: RarName): RarEntry | undefined;
   getAll(name: RarName): readonly RarEntry[];
   has(name: RarName): boolean;
-  /** One session and shared output budgets; request order and duplicates are retained. */
-  /** `onMemberError` can't be combined with a member in a later volume of a set. */
+  /**
+   * One session and shared output budgets; request order and duplicates are retained.
+   * `onMemberError` can't be combined with a member in a later volume of a set.
+   */
   readMany(members: Iterable<RarEntry | RarName>, options?: ReadOptions & MemberErrorOptions): Promise<Uint8Array[]>;
   /** The archive comment, or undefined when there is none; rejects with the reason when it can't be read. */
   readComment(options?: ReadOptions): Promise<Uint8Array | undefined>;

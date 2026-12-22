@@ -361,6 +361,10 @@ class RarFile:
         Otherwise reading a member it doesn't open raises it, since members can have
         different passwords; `check_password` tells beforehand whether a password fits.
 
+        The path of a set's first volume brings the later ones found beside it, unless
+        `first_volume_only=True`. A later volume's path opens that volume alone, where the
+        `rars` and `unrars` commands read the whole set.
+
         `mode` may only be `"r"`, as `RarFile` only reads; `RarBuilder` writes."""
     @property
     def legacy_name_encoding(self) -> str | None:
@@ -423,7 +427,9 @@ class RarFile:
         in_place: bool = False,
         flatten: bool = False,
         mark_of_the_web: _MarkOfTheWeb = ...,
-    ) -> Path: ...
+    ) -> Path:
+        """`overwrite`, `symlinks` and `mark_of_the_web` work as in `extractall`, with the
+        same defaults."""
     def extractall(
         self,
         path: _StrPath | None = None,
@@ -452,10 +458,14 @@ class RarFile:
         `keep_broken=True`, with `salvage=True`, keeps it under its own name, holding what
         was delivered for it, unless it failed on its password.
         `restore_modes` sets the recorded modes on Unix, and 0o444 on a DOS read-only file.
-        `symlinks` chooses which symlinks and junctions are made; see `Symlinks`.
+        `overwrite` is False (the default) to refuse an existing file, True to replace it,
+        or `"rename"` to write beside it as `name(N).ext`.
+        `symlinks` chooses which symlinks and junctions are made, `"inside"` by default; see
+        `Symlinks`.
         `mark_of_the_web` chooses what of the archive's Mark of the Web each extracted file
-        carries on Windows: its zone alone, the whole stream, or none; on macOS, the first
-        two carry its quarantine. It needs a `RarFile` opened from a path."""
+        carries on Windows: `"zone"` (the default) its zone alone, `"everything"` the whole
+        stream, `"off"` none; on macOS, the first two carry its quarantine. The `rars` and
+        `unrars` commands mark nothing unless asked. It needs a `RarFile` opened from a path."""
     def testrar(
         self,
         *,

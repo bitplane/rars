@@ -10,7 +10,10 @@ export type VolumeSource = Iterable<NodeRarInput> | AsyncIterable<NodeRarInput>;
 export type NodePath = string | URL;
 
 export class RarArchive {
-  /** With `salvage`, a first volume's path brings the later volumes found beside it until one is missing. */
+  /**
+   * A first volume's path brings the later volumes found beside it, until one is missing. A
+   * later volume's path opens that volume alone, where the `rars` command reads the whole set.
+   */
   static open(input: NodeRarInput | readonly NodeRarInput[], options?: OpenOptions): Promise<RarArchive>;
   readonly entries: readonly import("./base.js").RarEntry[];
   /** Resolved source encoding for legacy names, or null when raw bytes are used. */
@@ -70,6 +73,8 @@ export class RarArchive {
    * stored; "skip" leaves symlinks and junctions out, without a warning, and a hard link or
    * copy to one fails as its own member. Nothing is written through a link: a later member stored under one this
    * call made replaces it with a directory.
+   * Unlike Python by default, or `rars x --mark-of-the-web zone`, it doesn't mark the files
+   * with the archive's Mark of the Web on Windows or its quarantine on macOS.
    * `volumes` gives the set's later parts as they arrive, as for `test()`.
    *
    * `onMemberError` carries on past members that fail and writes none of their output; it
@@ -125,10 +130,6 @@ export class RarWriter {
   close(): void;
 }
 
-/**
- * With `output`, the repaired archive is written there and `data` is undefined; an
- * existing file is refused unless `overwrite: true`.
- */
 /** Tries candidates in order against one volume, stopping at the first proved correct. */
 export function checkPassword(
   input: NodeRarInput,
@@ -139,6 +140,10 @@ export function checkPassword(
 export function isRarFile(input: NodeRarInput): Promise<boolean>;
 /** Whether a RAR archive starts in the input, at its start or behind a self-extractor stub. */
 export function isRarFileSfx(input: NodeRarInput): Promise<boolean>;
+/**
+ * With `output`, the repaired archive is written there and `data` is undefined; an
+ * existing file is refused unless `overwrite: true`.
+ */
 export function repair(
   input: NodeRarInput,
   options?: OperationOptions & { output?: NodePath; overwrite?: boolean },
