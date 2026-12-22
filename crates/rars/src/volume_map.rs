@@ -1088,7 +1088,7 @@ impl VolumeMap {
             rar15_40::Block::End(end) => {
                 volume.ended = true;
                 // RAR 1.5 to 2.x end blocks carry neither a number nor a next-volume flag.
-                volume.last = end.volume_number.is_some() && !end.has_next_volume();
+                volume.last |= end.volume_number.is_some() && !end.has_next_volume();
                 volume.continues = end.volume_number.is_some() && end.has_next_volume();
                 if let Some(number) = end.volume_number {
                     volume.recorded = Some(u64::from(number));
