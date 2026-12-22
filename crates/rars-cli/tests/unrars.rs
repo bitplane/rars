@@ -1813,6 +1813,68 @@ fn a_skipped_link_is_reported_as_unrar_reports_it() {
     assert!(text.ends_with("\nTotal errors: 1\n"), "{text}");
 }
 
+/// unrar names the output it can't create, and exits 9. It goes on to the
+/// members after it, where `unrars` stops.
+#[cfg(unix)]
+#[test]
+fn an_output_that_cannot_be_created_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch::case("unrars-uncreated");
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    builder
+        .add_bytes(b"d/a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    fs::write(dir.join("a.rar"), builder.to_bytes().unwrap()).unwrap();
+    builder = Builder::new(ArchiveVersion::Rar50);
+    builder.add_directory(b"d".to_vec(), None, None).unwrap();
+    fs::write(dir.join("d.rar"), builder.to_bytes().unwrap()).unwrap();
+    fs::write(dir.join("file"), b"in the way").unwrap();
+    fs::create_dir(dir.join("locked")).unwrap();
+    fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    // Root writes to it all the same.
+    let locked = fs::write(dir.join("locked/probe"), b"").is_err();
+
+    let check = |args: &[&str], line: &str| {
+        let output = unrars(&dir, args);
+        assert_eq!(output.status.code(), Some(9), "{args:?}");
+        assert_eq!(stderr(&output).trim(), line, "{args:?}");
+        assert!(stdout(&output).contains("Total errors: 1"), "{args:?}");
+    };
+    for switches in [&["-y"][..], &["-y", "-kb"]] {
+        for (command, archive, out, shown, reason) in [
+            ("x", "a.rar", "file/", "file/d/a.txt", "Not a directory"),
+            ("e", "a.rar", "file/", "file/a.txt", "Not a directory"),
+            ("x", "d.rar", "file/", "directory file/d", "Not a directory"),
+            (
+                "x",
+                "a.rar",
+                "locked/",
+                "locked/d/a.txt",
+                "Permission denied",
+            ),
+            (
+                "x",
+                "a.rar",
+                "locked/in/",
+                "locked/in/d/a.txt",
+                "Permission denied",
+            ),
+        ] {
+            if !locked && out.starts_with("locked") {
+                continue;
+            }
+            let args = [&[command], switches, &[archive, out]].concat();
+            check(&args, &format!("Cannot create {shown}\n{reason}"));
+        }
+    }
+    // Staged, the file's own place is found taken only as it is published.
+    fs::create_dir_all(dir.join("taken/d/a.txt")).unwrap();
+    check(
+        &["x", "-y", "a.rar", "taken/"],
+        "Cannot create taken/d/a.txt\nIs a directory\nDirectory with such name already exists",
+    );
+}
+
 /// unrar tries to create the destination itself for a member with no name,
 /// and passes over it where there is none, or with `-o-`.
 #[test]
@@ -3181,7 +3243,8 @@ fn legacy_overwrite_switches_match_one_thread() {
                 }
                 files.sort();
                 let shown = stdout(&output).replace(&out, "OUT");
-                runs.push((threads, output.status.code(), shown, stderr(&output), files));
+                let errors = stderr(&output).replace(&out, "OUT");
+                runs.push((threads, output.status.code(), shown, errors, files));
             }
             let (_, code, shown, errors, files) = runs.remove(0);
             for run in &runs {
