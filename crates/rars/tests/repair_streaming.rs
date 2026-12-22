@@ -1,6 +1,8 @@
 #![cfg(all(feature = "write", feature = "recovery"))]
 
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
+use rars::{
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind, LimitKind,
+};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -172,4 +174,144 @@ fn the_damaged_header_fallback_leaves_the_destination_alone_when_it_fails() {
 
     assert_eq!(std::fs::read(&output).unwrap(), b"keep");
     assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
+}
+
+/// Fails with an OS error at one byte, once that byte has been read `spare` times.
+struct Unreadable {
+    input: Cursor<Vec<u8>>,
+    at: u64,
+    spare: usize,
+}
+
+impl Read for Unreadable {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let start = self.input.position();
+        if (start..start + buffer.len() as u64).contains(&self.at) {
+            if self.spare == 0 {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            self.spare -= 1;
+        }
+        self.input.read(buffer)
+    }
+}
+
+impl Seek for Unreadable {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.input.seek(from)
+    }
+}
+
+/// The OS error behind a repair's error, or behind the raw repair's in the fallback.
+fn os_error(error: &Error) -> Option<i32> {
+    match error.root_cause() {
+        Error::RepairFallbackFailed { repair, .. } => os_error(repair),
+        Error::Io(error) => error.source().downcast_ref::<io::Error>()?.raw_os_error(),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_failed_read_is_reported_as_the_os_error_it_was() {
+    let dir = crate::scratch::case("repair-read-error");
+    let out = dir.join("repaired.rar");
+    let (original, lost_chunk) = archive_with_a_lost_chunk();
+    // In data that is not damaged, so every pass reads it.
+    let at = original.len() as u64 / 2;
+    for (name, archive) in [
+        ("complete record", original.clone()),
+        ("lost chunk", lost_chunk.clone()),
+        ("damaged header", with_damaged_header(original)),
+        (
+            "damaged header and lost chunk",
+            with_damaged_header(lost_chunk),
+        ),
+    ] {
+        // Each pass over the archive in turn meets the bad byte.
+        let mut spare = 0;
+        loop {
+            let input = Unreadable {
+                input: Cursor::new(archive.clone()),
+                at,
+                spare,
+            };
+            let options = ArchiveReadOptions::new();
+            match ArchiveReader::repair_reader_to_path_with_options(input, &out, options) {
+                Ok(_) => break,
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::Io, "{name}, {spare}: {error}");
+                    assert_eq!(os_error(&error), Some(5), "{name}, {spare}: {error:?}");
+                }
+            }
+            spare += 1;
+        }
+        assert!(spare > 1, "{name}");
+    }
+}
+
+/// Fails with an OS error once it has taken `room` bytes.
+struct Full {
+    room: usize,
+}
+
+impl io::Write for Full {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.room == 0 {
+            return Err(io::Error::from_raw_os_error(28));
+        }
+        let count = bytes.len().min(self.room);
+        self.room -= count;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failed_write_is_reported_as_the_os_error_it_was() {
+    let (original, damaged) = archive_with_a_lost_chunk();
+    let record = markers(&original)[0];
+    let archive = ArchiveReader::read(&damaged).unwrap();
+    // The prefix, the rebuilt record and the end after it.
+    for room in [1000, record + 10, record + 5000, original.len() - 1] {
+        let error = archive.repair_recovery_to(&mut Full { room }).unwrap_err();
+        assert_eq!(os_error(&error), Some(28), "{room}: {error:?}");
+    }
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn a_missing_end_asks_for_the_password_it_takes() {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .password(Some(b"right".to_vec()))
+        .header_encryption(true)
+        .recovery_percent(Some(10));
+    builder
+        .add_bytes(b"file".to_vec(), vec![7; 3000], None, None)
+        .unwrap();
+    let archive = builder.to_bytes().unwrap();
+    let cut = &archive[..archive.len() - 32];
+    for (password, kind) in [
+        (None, ErrorKind::PasswordRequired),
+        (Some(&b"wrong"[..]), ErrorKind::BadPassword),
+    ] {
+        let options = ArchiveReadOptions::with_optional_password(password);
+        let error = ArchiveReader::repair_with_options(cut, options).unwrap_err();
+        assert!(matches!(error, Error::RepairFallbackFailed { .. }));
+        assert_eq!(error.kind(), kind);
+    }
+}
+
+#[test]
+fn a_limit_both_repairs_hit_keeps_its_numbers() {
+    let (original, _) = archive_with_a_lost_chunk();
+    let options = ArchiveReadOptions::new().with_max_header_bytes(40);
+    let error = ArchiveReader::repair_with_options(&original, options).unwrap_err();
+    assert!(matches!(error, Error::RepairFallbackFailed { .. }));
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    let limit = error.limit_detail().unwrap();
+    assert_eq!((limit.kind, limit.limit), (LimitKind::HeaderBytes, 40));
 }

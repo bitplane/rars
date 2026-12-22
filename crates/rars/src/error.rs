@@ -663,7 +663,8 @@ impl Error {
 
     /// Which limit refused the operation and its numbers, looking through
     /// context wrappers; None when the error isn't a limit's, or the limit
-    /// carries no numbers.
+    /// carries no numbers. For [`Error::RepairFallbackFailed`] they are the
+    /// repair error's, as its kind is.
     pub fn limit_detail(&self) -> Option<LimitDetail> {
         let detail = |kind, limit, required, used| {
             Some(LimitDetail {
@@ -752,6 +753,7 @@ impl Error {
                 limit,
                 required,
             }) => detail(LimitKind::RecoveryWorkspace, limit, required, None),
+            Self::RepairFallbackFailed { ref repair, .. } => repair.limit_detail(),
             _ => None,
         }
     }

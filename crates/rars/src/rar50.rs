@@ -59,7 +59,7 @@ const HFL_SPLIT_AFTER: u64 = 0x0010;
 /// Asks an updater to drop the block if it does not know the type. RAR sets
 /// it on its main, quick-open, recovery and end headers; it carries no data,
 /// and a rewrite that regenerates those headers loses nothing by clearing it.
-#[cfg(feature = "write")]
+#[cfg(any(feature = "write", feature = "recovery"))]
 pub(crate) const HFL_SKIP_IF_UNKNOWN: u64 = 0x0004;
 
 /// Set on the end-of-archive block of every volume that is not the last, so a
@@ -1097,17 +1097,19 @@ impl Archive {
                     &recovery_data,
                     &control,
                 )?;
+            let end = self.missing_end_header(password, &control)?;
             if available == expected || self.sfx_offset != 0 {
                 return self.repair_recovery_to_legacy(
                     writer,
                     &recovery_data,
                     available,
                     expected,
+                    end,
                     &control,
                 );
             }
             if let Some(report) =
-                self.repair_recovery_to_rebuilding(writer, &recovery_data, &control)?
+                self.repair_recovery_to_rebuilding(writer, &recovery_data, end, &control)?
             {
                 return Ok(report);
             }
@@ -1151,6 +1153,59 @@ impl Archive {
             ))
     }
 
+    /// The flags of the end-of-archive header this archive should have. A
+    /// volume that splits cleanly on an entry boundary looks like a final one;
+    /// unrar and WinRAR both walk such a set from the main header anyway.
+    #[cfg(feature = "recovery")]
+    fn expected_end_flags(&self) -> EndFlags {
+        let continues = self.files().last().is_some_and(FileHeader::is_split_after);
+        EndFlags {
+            // WinRAR sets it on service blocks and the end alike, rars on neither.
+            header: self
+                .recovery_service()
+                .map_or(0, |record| record.block.flags & HFL_SKIP_IF_UNKNOWN),
+            archive: if continues { EFL_NEXT_VOLUME } else { 0 },
+        }
+    }
+
+    /// The end-of-archive header to write, and where, when the file stops
+    /// before that header or inside it.
+    ///
+    /// `None` unless the recovery record is the last block: after any other,
+    /// more than the end can be missing.
+    #[cfg(feature = "recovery")]
+    fn missing_end_header(
+        &self,
+        password: Option<&[u8]>,
+        control: &crate::read_control::ReadControl,
+    ) -> Result<Option<(usize, Vec<u8>)>> {
+        let (Some(cut), Some(Block::Service(last))) = (&self.truncation, self.blocks.last()) else {
+            return Ok(None);
+        };
+        let at = last.block.data_range.end;
+        let source_len = self.source_len()?;
+        if !matches!(last.recovery_record(), Ok(Some(_)))
+            || !matches!(cut.block, TruncatedBlock::End | TruncatedBlock::Unknown)
+            || cut.offset != at as u64
+            || source_len - at >= ENCRYPTED_END_LEN
+        {
+            return Ok(None);
+        }
+        control.check()?;
+        let tail = self.read_range(at..source_len)?;
+        let keys = if self.main.encrypted_headers {
+            // Far more than the encryption header, which comes first.
+            let end = source_len.min(self.sfx_offset + 64 * 1024);
+            let start = self.read_range(self.sfx_offset..end)?;
+            let options = crate::ArchiveReadOptions::with_optional_password(password);
+            archive_header_keys(&archive_first_header(&start, options)?, options)?
+        } else {
+            None
+        };
+        let end = frame_end_header(self.expected_end_flags(), &tail, keys.as_ref())?;
+        Ok(end.map(|end| (at, end)))
+    }
+
     #[cfg(feature = "recovery")]
     fn repair_recovery_to_legacy(
         &self,
@@ -1158,6 +1213,7 @@ impl Archive {
         recovery_data: &[u8],
         available: u64,
         expected: u64,
+        end: Option<(usize, Vec<u8>)>,
         control: &crate::read_control::ReadControl,
     ) -> Result<crate::RecoveryRepairReport> {
         control.check()?;
@@ -1178,14 +1234,14 @@ impl Archive {
         let repaired_shards =
             crate::recovery::rar5::repair_inline_recovery_prefix_shards_with_control(
                 prefix_len,
+                source_len - prefix_start,
                 recovery_data,
                 |range| {
-                    // The repair helper bounds every range by prefix_len, and
-                    // prefix_start + prefix_len equals admitted prefix_end.
+                    // The repair helper bounds every range by the readable
+                    // length, which ends where the source does.
                     let start = prefix_start + range.start;
                     let end = prefix_start + range.end;
-                    self.read_range(start..end)
-                        .map_err(|_| crate::recovery::rar5::Error::BadRecoveryChunk)
+                    self.read_range(start..end).map_err(Into::into)
                 },
                 control,
             )?;
@@ -1199,14 +1255,14 @@ impl Archive {
             writer,
             control,
         )?;
-        copy_source_range(&read, prefix_end..source_len, writer, control)?;
+        copy_to_end(&read, prefix_end, source_len, end.as_ref(), writer, control)?;
         let data_repaired = !repaired_shards.is_empty();
         control.check()?;
         Ok(crate::RecoveryRepairReport {
-            changed: data_repaired,
+            changed: data_repaired || end.is_some(),
             data_repaired,
             recovery_record_rebuilt: false,
-            end_record_rebuilt: false,
+            end_record_rebuilt: end.is_some(),
             available_recovery_shards: Some(available),
             expected_recovery_shards: Some(expected),
         })
@@ -1226,6 +1282,7 @@ impl Archive {
         &self,
         writer: &mut dyn Write,
         stored: &[u8],
+        end: Option<(usize, Vec<u8>)>,
         control: &crate::read_control::ReadControl,
     ) -> Result<Option<crate::RecoveryRepairReport>> {
         use crate::recovery::rar5 as recovery;
@@ -1256,6 +1313,7 @@ impl Archive {
             &|range| self.read_range(range),
             source_len,
             &layout,
+            end,
             writer,
             control,
         )
@@ -1302,6 +1360,24 @@ fn copy_source_range(
     control.check()
 }
 
+/// Copies the rest of an archive of `len` bytes, with the end-of-archive header
+/// `end` in place of anything at its offset.
+#[cfg(feature = "recovery")]
+fn copy_to_end(
+    read: SourceRead<'_>,
+    start: usize,
+    len: usize,
+    end: Option<&(usize, Vec<u8>)>,
+    writer: &mut dyn Write,
+    control: &crate::read_control::ReadControl,
+) -> Result<()> {
+    let Some((at, header)) = end else {
+        return copy_source_range(read, start..len, writer, control);
+    };
+    copy_source_range(read, start..*at, writer, control)?;
+    control.finish(control.write_all(writer, header).map_err(Error::from))
+}
+
 /// Copies `prefix` from `read`, with each of `shards`, placed relative to the
 /// prefix's start, in place of the bytes it repairs.
 #[cfg(feature = "recovery")]
@@ -1322,27 +1398,20 @@ fn write_repaired_prefix(
     copy_source_range(read, cursor..prefix.end, writer, control)
 }
 
-/// A failed read during repair, kept as the error it was.
-#[cfg(feature = "recovery")]
-fn recovery_read_error(error: Error) -> crate::recovery::rar5::Error {
-    match error.kind() {
-        crate::ErrorKind::Cancelled => crate::recovery::rar5::Error::Cancelled,
-        _ => crate::recovery::rar5::Error::TypedIo(Box::new(error)),
-    }
-}
-
 /// Writes the `len`-byte archive `read` serves, repaired against the record
 /// `layout` places in it: damaged shards of the protected prefix repaired,
 /// and a record that lost chunks rebuilt where admitted. Streams as
 /// [`Archive::repair_recovery_to_legacy`] does; only the surviving chunks and
-/// a rebuilt record's parity are held. The output is what
+/// a rebuilt record's parity are held. `end` is an end-of-archive header to
+/// write at an offset, in place of what is there. The output is what
 /// [`crate::recovery::rar5::repair_inline_recovery_archive_with_report`]
-/// writes for an archive whose end-of-archive header needs no framing.
+/// writes.
 #[cfg(feature = "recovery")]
 fn stream_record_repair(
     read: SourceRead<'_>,
     len: usize,
     layout: &crate::recovery::rar5::RecordLayout,
+    end: Option<(usize, Vec<u8>)>,
     writer: &mut dyn Write,
     control: &crate::read_control::ReadControl,
 ) -> Result<crate::RecoveryRepairReport> {
@@ -1351,8 +1420,9 @@ fn stream_record_repair(
     let record = layout.record.clone();
     let repaired = recovery::repair_inline_recovery_prefix_shards_with_control(
         protected,
+        len,
         &layout.recovery_data,
-        |range| read(range).map_err(recovery_read_error),
+        |range| read(range).map_err(Into::into),
         control,
     )?;
     let data_repaired = !repaired.is_empty();
@@ -1361,6 +1431,7 @@ fn stream_record_repair(
     // repair does when its own rebuild is refused.
     let rebuild =
         !complete && recovery::record_rebuild_admitted(layout.plan, protected as u64, len as u64);
+    let end = end.filter(|_| complete || rebuild);
 
     write_repaired_prefix(read, 0..protected, &repaired, writer, control)?;
     if rebuild {
@@ -1376,16 +1447,23 @@ fn stream_record_repair(
             recovery::write_rebuilt_record(&mut body, protected as u64, layout.plan, writer);
         control.check()?;
         written?;
-        copy_source_range(read, record.end.min(len)..len, writer, control)?;
+        copy_to_end(
+            read,
+            record.end.min(len),
+            len,
+            end.as_ref(),
+            writer,
+            control,
+        )?;
     } else {
-        copy_source_range(read, protected..len, writer, control)?;
+        copy_to_end(read, protected, len, end.as_ref(), writer, control)?;
     }
     control.check()?;
     Ok(crate::RecoveryRepairReport {
-        changed: data_repaired || rebuild,
+        changed: data_repaired || rebuild || end.is_some(),
         data_repaired,
         recovery_record_rebuilt: rebuild,
-        end_record_rebuilt: false,
+        end_record_rebuilt: end.is_some(),
         available_recovery_shards: Some(layout.available),
         expected_recovery_shards: Some(layout.plan.recovery_shards),
     })
@@ -1407,9 +1485,7 @@ struct RepairedPrefix<'a> {
 #[cfg(feature = "recovery")]
 impl std::io::Read for RepairedPrefix<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.control
-            .check()
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        self.control.check().map_err(std::io::Error::other)?;
         if self.pos >= self.len || buffer.is_empty() {
             return Ok(0);
         }
@@ -1425,8 +1501,8 @@ impl std::io::Read for RepairedPrefix<'_> {
             _ => {
                 let until = next.map_or(self.len, |(range, _)| range.start);
                 let count = want.min(until - self.pos);
-                let bytes = (self.read)(self.pos..self.pos + count)
-                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+                let bytes =
+                    (self.read)(self.pos..self.pos + count).map_err(std::io::Error::other)?;
                 buffer[..count].copy_from_slice(&bytes);
                 count
             }
@@ -1710,8 +1786,8 @@ pub fn repair_inline_recovery_bytes_with_report(
 ///
 /// Neither the archive nor its repaired copy is held, only the recovery
 /// chunks and a rebuilt record's parity. An archive that ends at its recovery
-/// record, whose end-of-archive header has to be framed from the repaired
-/// bytes, is still read whole.
+/// record, or a few bytes after it, is still read whole: its end-of-archive
+/// header has to be framed from the repaired bytes.
 pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Send + 'static>(
     reader: R,
     path: &std::path::Path,
@@ -1738,11 +1814,8 @@ pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Sen
             return Err(Error::UnsupportedSignature);
         }
         let read = |range| source.read_range(range);
-        let layout = recovery::record_layout(
-            &|range| read(range).map_err(recovery_read_error),
-            len,
-            &control,
-        )?;
+        let layout =
+            recovery::record_layout(&|range| read(range).map_err(Into::into), len, &control)?;
         // The whole-archive repair refuses these too.
         if layout.protected_size > len || layout.record.start < layout.protected_size {
             return Err(recovery::Error::BadRecoveryChunk.into());
@@ -1751,8 +1824,10 @@ pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Sen
         let complete = layout.available == layout.plan.recovery_shards && layout.record.end <= len;
         let rebuild =
             !complete && recovery::record_rebuild_admitted(layout.plan, protected, len as u64);
-        let frames_end =
-            (complete && len == layout.record.end) || (rebuild && len <= layout.record.end);
+        let past_record = len.saturating_sub(layout.record.end);
+        let frames_end = (complete || rebuild)
+            && past_record < ENCRYPTED_END_LEN
+            && may_be_cut_end(&read(len - past_record..len)?);
 
         let (mut pending, mut output) = crate::pending_archive::PendingArchive::create(path)?;
         let report = if frames_end {
@@ -1764,7 +1839,7 @@ pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Sen
             )?;
             repaired.report
         } else {
-            stream_record_repair(&read, len, &layout, &mut output, &control)?
+            stream_record_repair(&read, len, &layout, None, &mut output, &control)?
         };
         crate::publish::sync_if_replacing(&output, path)?;
         drop(output);
@@ -1816,60 +1891,124 @@ pub fn repair_inline_recovery_bytes_with_options(
     }
 }
 
-/// Frames a replacement end-of-archive header for an archive that lost its
-/// own.
+/// Frames a replacement end-of-archive header for the archive in `input`,
+/// which stops where the header belongs. `tail` is what follows there; `None`
+/// when that is not such a header cut short.
 ///
 /// A volume whose last entry runs into the next part has to keep saying so,
 /// and only the parsed blocks show that, so `input` is read back here. It is
 /// the repaired archive rather than the damaged one, so the blocks it walks
-/// are the ones the caller is about to write. A volume that splits cleanly on
-/// an entry boundary is indistinguishable from a final one and loses the flag;
-/// unrar and WinRAR both walk such a set from the main header anyway.
+/// are the ones the caller is about to write.
 #[cfg(feature = "recovery")]
 pub(crate) fn recovery_end_header(
     input: &[u8],
+    tail: &[u8],
     options: crate::ArchiveReadOptions<'_>,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     options.check_cancelled()?;
-    let password = options.password;
-    let end_flags = match Archive::parse_with_options(input, options) {
-        Ok(archive)
-            if archive
-                .files()
-                .last()
-                .is_some_and(|file| file.is_split_after()) =>
-        {
-            EFL_NEXT_VOLUME
+    let flags = match Archive::parse_with_options(input, options) {
+        Ok(archive) => archive.expected_end_flags(),
+        Err(error) => {
+            recovery_end_parse_error(error)?;
+            EndFlags::default()
         }
-        Err(error) => recovery_end_parse_error(error)?,
-        _ => 0,
     };
-    let first = parse_block_header_bytes(
-        input,
-        RAR50_SIGNATURE.len(),
-        0,
-        None,
-        &mut crate::parse_budget::ParseBudget::new(options),
-    )?;
-    let keys = if first.block.header_type == HEAD_CRYPT {
-        Some(parse_archive_encryption_header(&first, password, &KeyCache::default())?.0)
-    } else {
-        None
+    let first = match archive_first_header(input, options) {
+        Ok(first) => first,
+        // What follows the record of something else is its own affair.
+        Err(_) if !tail.is_empty() => return Ok(None),
+        Err(error) => return Err(error),
     };
-    let mut specific = framing::HeaderScratch::<10>::new();
-    specific.vint(end_flags);
-    let image = framing::HeaderImage::new(HEAD_END, 0, None, &specific, &[])?;
-    let mut end = vec![0; image.image_len(keys.is_some(), 0)?];
-    image.render_into_with_iv(keys.as_ref(), None, &[], &mut end)?;
-    Ok(end)
+    let keys = archive_header_keys(&first, options)?;
+    frame_end_header(flags, tail, keys.as_ref())
+}
+
+/// The first header of the archive that starts `input`.
+#[cfg(feature = "recovery")]
+fn archive_first_header(
+    input: &[u8],
+    options: crate::ArchiveReadOptions<'_>,
+) -> Result<ParsedBlockHeader> {
+    let mut budget = crate::parse_budget::ParseBudget::new(options);
+    parse_block_header_bytes(input, RAR50_SIGNATURE.len(), 0, None, &mut budget)
+}
+
+/// The keys an archive's first header holds, if its headers are encrypted.
+#[cfg(feature = "recovery")]
+fn archive_header_keys(
+    first: &ParsedBlockHeader,
+    options: crate::ArchiveReadOptions<'_>,
+) -> Result<Option<Rar50Keys>> {
+    if first.block.header_type != HEAD_CRYPT {
+        return Ok(None);
+    }
+    parse_archive_encryption_header(first, options.password, &KeyCache::default())
+        .map(|(keys, ..)| Some(keys))
+}
+
+/// The flags an archive's other blocks suggest for its end-of-archive header.
+#[cfg(feature = "recovery")]
+#[derive(Debug, Clone, Copy, Default)]
+struct EndFlags {
+    header: u64,
+    archive: u64,
+}
+
+/// An encrypted end-of-archive header is an IV and one cipher block. A plain
+/// one is shorter.
+#[cfg(feature = "recovery")]
+const ENCRYPTED_END_LEN: usize = 32;
+
+/// Whether the bytes after the last block may be an end-of-archive header cut
+/// short: they are too few to be anything else that is whole.
+#[cfg(feature = "recovery")]
+pub(crate) fn may_be_cut_end(tail: &[u8]) -> bool {
+    let options = crate::ArchiveReadOptions::new();
+    let mut budget = crate::parse_budget::ParseBudget::new(options);
+    tail.len() < ENCRYPTED_END_LEN
+        && parse_block_header_bytes(tail, 0, 0, None, &mut budget).is_err()
+}
+
+/// The end-of-archive header that starts with `tail`, or `None` if there is
+/// none. The header holds only flags, and starts with a CRC over them, so one
+/// byte of it is enough to tell which are set; without any it gets `flags`.
+/// An IV that is still there is used again, which restores the header as it was.
+#[cfg(feature = "recovery")]
+fn frame_end_header(
+    flags: EndFlags,
+    tail: &[u8],
+    keys: Option<&Rar50Keys>,
+) -> Result<Option<Vec<u8>>> {
+    let iv: Option<[u8; 16]> = keys.and_then(|_| tail.first_chunk().copied());
+    for (header, archive) in [
+        (flags.header, flags.archive),
+        (flags.header, flags.archive ^ EFL_NEXT_VOLUME),
+        (flags.header ^ HFL_SKIP_IF_UNKNOWN, flags.archive),
+        (
+            flags.header ^ HFL_SKIP_IF_UNKNOWN,
+            flags.archive ^ EFL_NEXT_VOLUME,
+        ),
+    ] {
+        let mut specific = framing::HeaderScratch::<10>::new();
+        specific.vint(archive);
+        let image = framing::HeaderImage::new(HEAD_END, header, None, &specific, &[])?;
+        let mut end = vec![0; image.image_len(keys.is_some(), 0)?];
+        image.render_into_with_iv(keys, iv, &[], &mut end)?;
+        // Part of an IV says nothing, and no block is that short.
+        let part_of_iv = keys.is_some() && iv.is_none();
+        if tail.len() < end.len() && (part_of_iv || end.starts_with(tail)) {
+            return Ok(Some(end));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(feature = "recovery")]
-fn recovery_end_parse_error(error: Error) -> Result<u64> {
+fn recovery_end_parse_error(error: Error) -> Result<()> {
     if error.kind() == crate::ErrorKind::Cancelled {
         Err(error)
     } else {
-        Ok(0)
+        Ok(())
     }
 }
 
@@ -4550,7 +4689,7 @@ mod tests {
             Err(Error::Cancelled)
         ));
         assert!(matches!(
-            recovery_end_header(RAR50_SIGNATURE, options),
+            recovery_end_header(RAR50_SIGNATURE, &[], options),
             Err(Error::Cancelled)
         ));
         assert!(matches!(
@@ -4575,7 +4714,9 @@ mod tests {
                 archive.files().last().unwrap().is_split_after(),
                 expected != 0
             );
-            let end = recovery_end_header(bytes, crate::ArchiveReadOptions::new()).unwrap();
+            let end = recovery_end_header(bytes, &[], crate::ArchiveReadOptions::new())
+                .unwrap()
+                .unwrap();
             let parsed = parse_first_header(&end, None).unwrap();
             assert_eq!(parsed.block.header_type, HEAD_END);
             let mut reader = HeaderReader::new(&parsed.header, parsed.type_specific_range);
@@ -4583,7 +4724,7 @@ mod tests {
         }
 
         assert!(matches!(
-            recovery_end_header(RAR50_SIGNATURE, crate::ArchiveReadOptions::new()),
+            recovery_end_header(RAR50_SIGNATURE, &[], crate::ArchiveReadOptions::new()),
             Err(Error::TooShort)
         ));
     }
@@ -4595,7 +4736,7 @@ mod tests {
             recovery_end_parse_error(Error::Cancelled),
             Err(Error::Cancelled)
         ));
-        assert_eq!(recovery_end_parse_error(Error::TooShort).unwrap(), 0);
+        recovery_end_parse_error(Error::TooShort).unwrap();
     }
 
     #[test]
@@ -4605,19 +4746,20 @@ mod tests {
         #[cfg(feature = "encryption")]
         {
             assert!(matches!(
-                recovery_end_header(bytes, crate::ArchiveReadOptions::new()),
+                recovery_end_header(bytes, &[], crate::ArchiveReadOptions::new()),
                 Err(Error::NeedPassword)
             ));
             assert!(matches!(
-                recovery_end_header(bytes, crate::ArchiveReadOptions::with_password(b"wrong")),
+                recovery_end_header(
+                    bytes,
+                    &[],
+                    crate::ArchiveReadOptions::with_password(b"wrong")
+                ),
                 Err(Error::WrongPasswordOrCorruptData)
             ));
-            assert!(!recovery_end_header(
-                bytes,
-                crate::ArchiveReadOptions::with_password(b"password")
-            )
-            .unwrap()
-            .is_empty());
+            let password = crate::ArchiveReadOptions::with_password(b"password");
+            let end = recovery_end_header(bytes, &[], password).unwrap().unwrap();
+            assert_eq!(end.len(), ENCRYPTED_END_LEN);
         }
         #[cfg(not(feature = "encryption"))]
         for options in [
@@ -4625,7 +4767,7 @@ mod tests {
             crate::ArchiveReadOptions::with_password(b"wrong"),
             crate::ArchiveReadOptions::with_password(b"password"),
         ] {
-            let error = recovery_end_header(bytes, options).unwrap_err();
+            let error = recovery_end_header(bytes, &[], options).unwrap_err();
             assert!(
                 matches!(
                     error.root_cause(),

@@ -207,11 +207,12 @@ impl RSCoder8 {
     }
 }
 
-pub fn reconstruct_data_volumes(
+/// Recovery volumes by index, once the set's counts and lengths check out.
+fn recovery_shards<'a>(
     data_volumes: &[Option<&[u8]>],
     recovery_count: usize,
-    recovery_volumes: &[(usize, &[u8])],
-) -> Result<Vec<Vec<u8>>> {
+    recovery_volumes: &[(usize, &'a [u8])],
+) -> Result<Vec<Option<&'a [u8]>>> {
     if data_volumes.is_empty() || data_volumes.len() + recovery_count > MAX_PARITY {
         return Err(Error::InvalidCodewordSize);
     }
@@ -239,54 +240,65 @@ pub fn reconstruct_data_volumes(
             return Err(Error::InvalidCodewordSize);
         }
     }
+    Ok(recovery_by_index)
+}
 
-    let missing_data: Vec<_> = data_volumes
+/// Codeword positions of the data and recovery volumes that are not there.
+fn erased(data_volumes: &[Option<&[u8]>], recovery: &[Option<&[u8]>]) -> Vec<usize> {
+    data_volumes
         .iter()
+        .chain(recovery)
         .enumerate()
-        .filter_map(|(index, data)| data.is_none().then_some(index))
-        .collect();
-    if missing_data.is_empty() {
-        return Ok(data_volumes
-            .iter()
-            .map(|data| {
-                // No missing data volumes were found above.
-                let data = data.expect("every data volume is present");
-                let mut out = vec![0; shard_len];
-                out[..data.len()].copy_from_slice(data);
-                out
-            })
-            .collect());
+        .filter_map(|(position, data)| data.is_none().then_some(position))
+        .collect()
+}
+
+pub fn reconstruct_data_volumes(
+    data_volumes: &[Option<&[u8]>],
+    recovery_count: usize,
+    recovery_volumes: &[(usize, &[u8])],
+) -> Result<Vec<Vec<u8>>> {
+    let mut rebuilt =
+        rebuild_missing_volumes(data_volumes, recovery_count, recovery_volumes)?.into_iter();
+    let shard_len = recovery_volumes[0].1.len();
+    Ok(data_volumes
+        .iter()
+        .map(|data| match data {
+            Some(data) => {
+                let mut shard = vec![0; shard_len];
+                shard[..data.len()].copy_from_slice(data);
+                shard
+            }
+            None => rebuilt.next().expect("one rebuilt for each missing volume"),
+        })
+        .collect())
+}
+
+/// The missing data volumes in order, each as long as a recovery volume.
+pub(crate) fn rebuild_missing_volumes(
+    data_volumes: &[Option<&[u8]>],
+    recovery_count: usize,
+    recovery_volumes: &[(usize, &[u8])],
+) -> Result<Vec<Vec<u8>>> {
+    let recovery = recovery_shards(data_volumes, recovery_count, recovery_volumes)?;
+    let erasures = erased(data_volumes, &recovery);
+    let missing = erasures.partition_point(|&position| position < data_volumes.len());
+    if missing == 0 {
+        return Ok(Vec::new());
     }
-
-    let missing_recovery: Vec<_> = recovery_by_index
-        .iter()
-        .enumerate()
-        .filter_map(|(index, data)| data.is_none().then_some(data_volumes.len() + index))
-        .collect();
-    let mut erasures = missing_data.clone();
-    erasures.extend(missing_recovery);
     if erasures.len() > recovery_count {
         return Err(Error::TooManyErasures);
     }
 
     let coder = RSCoder8::new(recovery_count)?;
-    let mut out: Vec<Vec<u8>> = data_volumes
-        .iter()
-        .map(|data| {
-            let mut shard = vec![0; shard_len];
-            if let Some(data) = data {
-                shard[..data.len()].copy_from_slice(data);
-            }
-            shard
-        })
-        .collect();
+    let mut out = vec![vec![0; recovery_volumes[0].1.len()]; missing];
 
     // The erasures are the same at every offset, so decoding is one linear map
     // from surviving bytes to missing ones. Decoding a codeword holding a single
     // one reads off that survivor's coefficient for each missing volume.
     let surviving = data_volumes
         .iter()
-        .chain(&recovery_by_index)
+        .chain(&recovery)
         .enumerate()
         .filter_map(|(position, data)| Some((position, (*data)?)));
     let mut codeword = vec![0; data_volumes.len() + recovery_count];
@@ -294,17 +306,215 @@ pub fn reconstruct_data_volumes(
         codeword.fill(0);
         codeword[position] = 1;
         coder.correct_erasures(&mut codeword, &erasures)?;
-        for &index in &missing_data {
-            coder.accumulate_scaled(&mut out[index], source, codeword[index]);
+        for (out, &index) in out.iter_mut().zip(&erasures[..missing]) {
+            coder.accumulate_scaled(out, source, codeword[index]);
         }
     }
 
     Ok(out)
 }
 
+/// What the recovery volumes a repair has no need of say about the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpareCheck {
+    /// Every recovery volume is needed to rebuild a missing one.
+    NoSpare,
+    Agrees,
+    /// Only this volume can be wrong: a data volume, or past those a recovery volume.
+    Damaged(usize),
+    /// Something is wrong, and it is not plain what.
+    Disagrees,
+}
+
+/// Bytes at the end of a new-style recovery volume where its trailer replaces the parity.
+const TRAILER_SIZE: usize = 7;
+
+/// Two redundant symbols find one damaged volume; a third makes two that are
+/// damaged at the same offset unlikely to look like one.
+const MAX_CHECKS: usize = 3;
+
+/// Checks the volumes against the recovery volumes left over once every
+/// missing one has used up its own.
+///
+/// Dropping the erased volumes from a codeword leaves one redundant symbol
+/// for each spare recovery volume, all zero when the rest agree. A volume at
+/// position p that is wrong adds the same error to each, times one more power
+/// of p's field element every time, so the ratio between them names it.
+pub(crate) fn check_against_spares(
+    data_volumes: &[Option<&[u8]>],
+    recovery_count: usize,
+    recovery_volumes: &[(usize, &[u8])],
+) -> Result<SpareCheck> {
+    const BLOCK: usize = 64 * 1024;
+    let recovery = recovery_shards(data_volumes, recovery_count, recovery_volumes)?;
+    let erasures = erased(data_volumes, &recovery);
+    let checks = recovery_count
+        .checked_sub(erasures.len())
+        .ok_or(Error::TooManyErasures)?
+        .min(MAX_CHECKS);
+    if checks == 0 {
+        return Ok(SpareCheck::NoSpare);
+    }
+
+    let coder = RSCoder8::new(recovery_count)?;
+    let total = data_volumes.len() + recovery_count;
+    let element = |position: usize| coder.gf_exp[total - position - 1];
+    let survivors: Vec<_> = data_volumes
+        .iter()
+        .chain(&recovery)
+        .enumerate()
+        .filter_map(|(position, data)| {
+            let own = element(position);
+            let factor = erasures.iter().fold(own, |factor, &erasure| {
+                coder.mul(factor, own ^ element(erasure))
+            });
+            Some(((*data)?, own, factor))
+        })
+        .collect();
+
+    // A caller hands the overwritten parity over as zeros. Encrypted volumes
+    // end in bytes that are not zero, so there is nothing to check there.
+    let shard_len = recovery_volumes[0].1.len();
+    let body = shard_len.saturating_sub(TRAILER_SIZE);
+    let trailer = recovery_volumes
+        .iter()
+        .all(|(_, data)| data[body..].iter().all(|&byte| byte == 0));
+    let checked_len = if trailer { body } else { shard_len };
+
+    let mut rows = vec![vec![0u8; BLOCK]; checks];
+    let mut damaged = None;
+    for start in (0..checked_len).step_by(BLOCK) {
+        let end = (start + BLOCK).min(checked_len);
+        for row in &mut rows {
+            row.fill(0);
+        }
+        for &(data, own, factor) in &survivors {
+            let source = &data[start.min(data.len())..end.min(data.len())];
+            let mut factor = factor;
+            for row in &mut rows {
+                coder.accumulate_scaled(row, source, factor);
+                factor = coder.mul(factor, own);
+            }
+        }
+        for column in 0..end - start {
+            if rows.iter().all(|row| row[column] == 0) {
+                continue;
+            }
+            let explains = |position: usize| {
+                rows[0][column] != 0
+                    && rows.windows(2).all(|pair| {
+                        pair[1][column] == coder.mul(element(position), pair[0][column])
+                    })
+            };
+            let position = damaged.or_else(|| {
+                (0..total).find(|position| !erasures.contains(position) && explains(*position))
+            });
+            match position {
+                Some(position) if checks > 1 && explains(position) => damaged = Some(position),
+                _ => return Ok(SpareCheck::Disagrees),
+            }
+        }
+    }
+    Ok(damaged.map_or(SpareCheck::Agrees, SpareCheck::Damaged))
+}
+
+/// The recovery volumes RAR would write for a set, as long as its longest volume.
+#[cfg(test)]
+pub(crate) fn recovery_volumes_for(data_volumes: &[&[u8]], count: usize) -> Vec<Vec<u8>> {
+    let coder = RSCoder8::new(count).unwrap();
+    let len = data_volumes.iter().map(|data| data.len()).max().unwrap();
+    let mut out = vec![Vec::with_capacity(len); count];
+    for at in 0..len {
+        let column: Vec<u8> = data_volumes
+            .iter()
+            .map(|data| data.get(at).copied().unwrap_or(0))
+            .collect();
+        for (out, byte) in out.iter_mut().zip(coder.encode(&column)) {
+            out.push(byte);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{reconstruct_data_volumes, Error, RSCoder8};
+    use super::{
+        check_against_spares, reconstruct_data_volumes, recovery_volumes_for, Error, RSCoder8,
+        SpareCheck,
+    };
+
+    #[test]
+    fn spare_recovery_volumes_find_one_damaged_volume() {
+        let data: Vec<Vec<u8>> = (0..4usize)
+            .map(|v| {
+                (0..70_000 - v * 9)
+                    .map(|i| (i * (v + 3) + v) as u8)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+        let parity = recovery_volumes_for(&refs, 3);
+        // Damage by codeword position: the four data volumes, then the recovery ones.
+        let check = |missing: &[usize], damage: &[(usize, usize)]| {
+            let mut all = [data.clone(), parity.clone()].concat();
+            for &(position, at) in damage {
+                all[position][at] ^= 0x41;
+            }
+            let given = |position: usize| (!missing.contains(&position)).then_some(position);
+            let volumes: Vec<_> = (0..4).map(|v| given(v).map(|v| &all[v][..])).collect();
+            let recovery: Vec<_> = (0..3)
+                .filter_map(|r| given(4 + r).map(|p| (r, &all[p][..])))
+                .collect();
+            check_against_spares(&volumes, 3, &recovery)
+        };
+        for missing in [&[][..], &[0], &[2, 3], &[1, 5], &[4]] {
+            assert_eq!(check(missing, &[]), Ok(SpareCheck::Agrees), "{missing:?}");
+        }
+        assert_eq!(check(&[0, 1, 2], &[]), Ok(SpareCheck::NoSpare));
+        assert_eq!(
+            check(&[0, 1, 2, 3], &[]).unwrap_err(),
+            Error::TooManyErasures
+        );
+        for position in 0..7 {
+            // Either side of a block of the check.
+            let damage = [(position, 3), (position, 69_000)];
+            assert_eq!(check(&[], &damage), Ok(SpareCheck::Damaged(position)));
+            let absent = (position + 1) % 7;
+            assert_eq!(
+                check(&[absent], &damage),
+                Ok(SpareCheck::Damaged(position)),
+                "{position} without {absent}"
+            );
+            let absent = [absent, (position + 2) % 7];
+            assert_eq!(check(&absent, &damage), Ok(SpareCheck::Disagrees));
+        }
+        for damage in [[(0, 5), (1, 5)], [(0, 5), (1, 6)], [(2, 5), (6, 69_000)]] {
+            assert_eq!(check(&[], &damage), Ok(SpareCheck::Disagrees), "{damage:?}");
+        }
+    }
+
+    #[test]
+    fn spare_check_leaves_out_the_bytes_a_trailer_replaced() {
+        let volumes: [&[u8]; 2] = [b"encrypted to its end", b"and so is this one.."];
+        let mut parity = recovery_volumes_for(&volumes, 2);
+        for parity in &mut parity {
+            let body = parity.len() - 7;
+            parity[body..].fill(0);
+        }
+        let recovery = [(0, &parity[0][..]), (1, &parity[1][..])];
+        let volumes = volumes.map(Some);
+        assert_eq!(
+            check_against_spares(&volumes, 2, &recovery),
+            Ok(SpareCheck::Agrees)
+        );
+        // Only one of them says nothing about the format.
+        let mut other = parity[1].clone();
+        *other.last_mut().unwrap() = 1;
+        assert_eq!(
+            check_against_spares(&volumes, 2, &[(0, &parity[0]), (1, &other)]),
+            Ok(SpareCheck::Disagrees)
+        );
+    }
 
     #[test]
     fn rs8_encoder_matches_unrar_generator_shape() {

@@ -18,6 +18,7 @@ pub enum Error {
         limit: u64,
         required: u64,
     },
+    /// An I/O failure of which only the kind is known.
     Io(std::io::ErrorKind),
     /// Preserve a structured archive error from workspace admission, a reader or a sink.
     TypedIo(Box<crate::Error>),
@@ -63,9 +64,15 @@ impl std::error::Error for Error {
 
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        match error.downcast::<crate::Error>() {
-            Ok(error) => Self::TypedIo(Box::new(error)),
-            Err(error) => Self::Io(error.kind()),
+        Self::TypedIo(Box::new(error.into()))
+    }
+}
+
+impl From<crate::Error> for Error {
+    fn from(error: crate::Error) -> Self {
+        match error.kind() {
+            crate::ErrorKind::Cancelled => Self::Cancelled,
+            _ => Self::TypedIo(Box::new(error)),
         }
     }
 }
