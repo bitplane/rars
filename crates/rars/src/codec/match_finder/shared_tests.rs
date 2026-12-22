@@ -1,5 +1,5 @@
 use super::super::{resolve, Cut, Links, TreeMatchFinder, WindowIndex, NO_POSITION};
-use super::{Chunk, RunCursor, Split, StretchLinks};
+use super::{Chunk, Manner, RunCursor, Split, StretchLinks};
 use crate::codec::noise::{NoiseScan, CELL};
 use crate::codec::workspace::{Allowance, Buffer};
 use std::ops::Range;
@@ -29,6 +29,10 @@ fn input() -> Vec<u8> {
     }
     input[RUN - 700..RUN + 900].fill(0);
     input[RUN + 5000..RUN + 5300].fill(0);
+    input[RUN + 5400..RUN + 5600].fill(0);
+    // The first falls out of a window of two runs while the second passes.
+    input[5000..5060].fill(b'x');
+    input[2 * RUN + 5020..2 * RUN + 5220].fill(b'x');
     for byte in &mut input[RUN + CELL - 9000..RUN + CELL + 9000] {
         *byte = (rng.next() >> 32) as u8;
     }
@@ -106,7 +110,8 @@ fn part<'a>(
 /// what one thread finds on a tree seeded for each run, at every position:
 /// for chunks and blocks of any length, with links of either kind, whether a
 /// run takes up the tree the one before left or puts its history in again,
-/// and when the tree is counted from a later position in between.
+/// when the tree is counted from a later position in between, and in each
+/// manner of searching, which all leave the same tree.
 #[test]
 fn shares_find_what_one_thread_finds() {
     let input = input();
@@ -123,12 +128,27 @@ fn shares_find_what_one_thread_finds() {
             .iter()
             .map(|run| alone(&input, run, reach, nice, cut))
             .collect();
-        for (threads, shares, chunk, refill, rebase) in [
+        // One descent at a time, then pausing before every node, and only
+        // before a few. An impatient descent leaves no trail to follow.
+        let manners = [(None, false), (Some(0), true), (Some(30_000), false)]
+            .map(|(far, trails)| Manner { far, trails })
+            .into_iter()
+            .filter(|manner| !manner.trails || cut.impatience == 0);
+        let layouts = [
             (1, 1, 7 * 1024, false, false),
             (2, 5, 20_000, true, false),
             (8, 16, RUN, false, true),
             (8, 3, 50_000, false, false),
-        ] {
+        ];
+        let mut trees = [const { None }; 4];
+        for (manner, (layout, (threads, shares, chunk, refill, rebase))) in
+            manners.flat_map(|manner| {
+                layouts
+                    .into_iter()
+                    .enumerate()
+                    .map(move |layout| (manner, layout))
+            })
+        {
             crate::parallel::private_pool(threads).install(|| {
                 let room = chunk + nice;
                 let mut tree = TreeMatchFinder::with_room(reach, room, &allowance).unwrap();
@@ -156,7 +176,7 @@ fn shares_find_what_one_thread_finds() {
                             .map(|_| std::sync::OnceLock::new())
                             .collect();
                         crate::parallel::spread(split.shares(), |share| {
-                            let runs = tree.search_share(chunk, &split, share, &allowance);
+                            let runs = tree.search_share_as(manner, chunk, &split, share, &allowance);
                             assert!(found[share].set(runs.unwrap()).is_ok());
                         });
                         let found: Vec<_> =
@@ -208,7 +228,7 @@ fn shares_find_what_one_thread_finds() {
                                 assert_eq!(
                                     runs,
                                     &expected[pos - start][..],
-                                    "position {}, reach {reach}, {cut:?}, {shares} shares, \
+                                    "position {}, reach {reach}, {cut:?}, {manner:?}, {shares} shares, \
                                      chunks of {} at {threads} threads",
                                     base + pos,
                                     chunk.positions.len()
@@ -220,6 +240,11 @@ fn shares_find_what_one_thread_finds() {
                         from = to;
                     }
                 }
+                let expected = trees[layout].get_or_insert_with(|| tree.links());
+                assert!(
+                    tree.links() == *expected,
+                    "{cut:?} leaves another tree {manner:?} at {threads} threads"
+                );
             });
         }
     }
