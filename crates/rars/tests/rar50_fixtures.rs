@@ -1842,8 +1842,9 @@ fn rar50_password_is_clamped_to_127_characters() {
         assert_eq!(extracted[0].data, b"clamped password payload\n");
     }
 
+    let archive = Archive::parse_with_password(&bytes, Some(short.as_bytes())).unwrap();
     assert!(
-        Archive::parse_with_password(&bytes, Some(short.as_bytes())).is_err(),
+        collect_extract(&archive).is_err(),
         "126 characters must not open an archive written with 127 or more"
     );
 }

@@ -356,6 +356,10 @@ class RarFile:
         delivers a damaged member's bytes, then reports its error to `on_member_error`
         or raises it.
 
+        A wrong `password` raises `BadPassword` here only when the headers are encrypted.
+        Otherwise reading a member it doesn't open raises it, since members can have
+        different passwords; `check_password` tells beforehand whether a password fits.
+
         `mode` may only be `"r"`, as `RarFile` only reads; `RarBuilder` writes."""
     @property
     def legacy_name_encoding(self) -> str | None:
@@ -462,8 +466,9 @@ class RarFile:
         on_member_error: _MemberErrorHandler | None = None,
     ) -> None:
         """`on_member_error` carries on past each member that fails, calling it with the
-        error, whose `member` names it; raise from it to stop. A wrong password or an
-        I/O error still raises."""
+        error, whose `member` names it; raise from it to stop. An I/O error still raises.
+        So does a wrong password, unless it is known to open something else: any member of
+        a RAR 5 archive, or the headers or an earlier member of an older one."""
     @property
     def truncation(self) -> Truncation | None:
         """Where the file ends early, or None. With `salvage=True`, the first volume read that does."""
@@ -705,7 +710,9 @@ def check_password(
     *,
     options: ReadOptions | None = None,
     cancellation: CancellationToken | None = None,
-) -> PasswordCheck: ...
+) -> PasswordCheck:
+    """Tries `candidates` in order against one volume, stopping at the first proved correct.
+    One is correct only if it fits every encrypted member."""
 def repair(
     source: _Source,
     *,

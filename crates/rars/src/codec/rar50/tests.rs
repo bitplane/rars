@@ -740,7 +740,7 @@ fn token_block_budget_refusals_release_all_encoder_owners() {
                 Err(Error::WorkspaceLimitExceeded(details)) => {
                     refusals += 1;
                     assert_eq!(allowance.used(), 0);
-                    let next = details.used + details.required;
+                    let next = details.required;
                     assert!(next > limit);
                     limit = next;
                 }
@@ -1073,7 +1073,7 @@ fn production_limited_budget_covers_residual_allocation_sites() {
         match state.encode(input, 0, None, None) {
             Err(Error::WorkspaceLimitExceeded(details)) => {
                 refusals += 1;
-                let next = details.used + details.required;
+                let next = details.required;
                 assert!(next > limit);
                 limit = next;
             }

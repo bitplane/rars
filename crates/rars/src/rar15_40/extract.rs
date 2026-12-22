@@ -214,16 +214,6 @@ pub(super) struct Decoded {
     control: crate::read_control::ReadControl,
 }
 
-impl Decoded {
-    /// Passes a stream that ends early whatever the strict-sizes option says.
-    pub(super) fn lenient(self) -> Self {
-        Self {
-            control: crate::read_control::ReadControl::default(),
-            ..self
-        }
-    }
-}
-
 impl FileHeader {
     /// Checks a decoded member against its CRC. A stream that ended before
     /// its declared size passes if what it produced matches: the whole file

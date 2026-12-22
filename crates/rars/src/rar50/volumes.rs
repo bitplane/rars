@@ -347,10 +347,21 @@ impl DecoderSession<'_> {
                 }
             };
             let checked = walk.finish().map(|last| {
-                last.verify_integrity_with_keys(&data, decryptor.map(|decryptor| &decryptor.keys))
+                last.ended_early_result(
+                    &session.decoder,
+                    last.verify_integrity_with_keys(
+                        &data,
+                        decryptor.map(|decryptor| &decryptor.keys),
+                    ),
+                )
             });
             let verified = match checked {
                 Ok(Ok(())) => Ok(()),
+                // A whole member that strict sizes fail is still written.
+                Ok(Err(error @ Error::MemberEndedEarly { .. })) => {
+                    write(writer, &data)?;
+                    return Err(first.entry_error("verifying", error));
+                }
                 Ok(Err(error)) => {
                     Err(first.entry_error("verifying", walk.checksum_error().unwrap_or(error)))
                 }
@@ -372,15 +383,14 @@ impl DecoderSession<'_> {
         decryptor: Option<&SplitDecryptor>,
         writer: &mut dyn Write,
     ) -> Result<()> {
-        self.decoder.read_control.check()?;
-        let mut decoder = self.decoder.take_for_stream(first.is_solid());
-        let control = decoder.read_control.clone();
+        let control = self.decoder.read_control.clone();
+        control.check()?;
         // The last fragment's header holds the checksums; check them once it is read.
         let mut unchecked = first.clone();
         unchecked.data_crc32 = None;
         unchecked.hash = None;
         let mut sums = SplitChecksums::new(first);
-        let decoded = {
+        let (decoder, decoded) = {
             let salvage = walk.options.salvage;
             let mut packed = packed_reader(
                 LazyChain::new(&mut *walk, first_reader),
@@ -388,7 +398,8 @@ impl DecoderSession<'_> {
                 &self.allowance,
                 salvage,
             )?;
-            control.finish(unchecked.stream_packed_with_crc_policy::<true>(
+            let mut decoder = self.decoder.take_for_stream(first.is_solid());
+            let decoded = control.finish(unchecked.stream_packed_with_crc_policy::<true>(
                 &mut packed,
                 None,
                 &mut decoder,
@@ -396,10 +407,11 @@ impl DecoderSession<'_> {
                 self.scratch,
                 Some(&mut |chunk: &[u8]| sums.update(chunk)),
                 writer,
-            ))
+            ));
+            (decoder, decoded)
         };
         let size_unknown = first.known_unpacked_size().is_none();
-        decoded
+        let result = decoded
             .and_then(|()| walk.finish())
             .and_then(|last| {
                 if size_unknown {
@@ -407,8 +419,9 @@ impl DecoderSession<'_> {
                         last.unpacked_size,
                         decoder.ended_early().map(|decoded| decoded as u64),
                     )?;
+                    return sums.verify(last, decryptor);
                 }
-                sums.verify(last, decryptor)
+                last.ended_early_result(&decoder, sums.verify(last, decryptor))
             })
             .map_err(|error| match error {
                 // Sink/reader I/O and the intentional filter limit must retain their
@@ -424,10 +437,13 @@ impl DecoderSession<'_> {
                 {
                     error
                 }
+                // The member's own checksum matched, whatever its fragments' say.
+                Error::MemberEndedEarly { .. } if !size_unknown => error,
                 error => walk.checksum_error().unwrap_or(error),
-            })?;
+            });
+        // A failed member's history is kept for a caller that goes past it.
         self.decoder = decoder;
-        Ok(())
+        result
     }
 
     pub(super) fn decode_lazy_split(

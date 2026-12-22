@@ -1073,26 +1073,13 @@ fn incorrect_password(out: Out) {
 /// Reads an archive or volume, as unrar does, for whatever it still holds:
 /// past damaged headers, and up to where a cut file ends.
 ///
-/// A password that fits none of its files' password checks fails each of
-/// those files as it is reached, as with unrar, rather than the whole
-/// archive: only encrypted headers need it to be right before anything can
-/// be read.
-///
 /// An archive past an SFX stub where unrar doesn't look for one is refused
 /// as not an archive, as unrar refuses it.
 fn read_archive(path: &Path, password: Option<&[u8]>) -> rars::Result<Archive> {
-    let read = |password: Option<&[u8]>| {
-        ArchiveReader::read_path_with_options(
-            path,
-            ArchiveReadOptions::with_optional_password(password).with_salvage(true),
-        )
-    };
-    let result = match read(password) {
-        Err(error) if password.is_some() && error.kind() == ErrorKind::BadPassword => {
-            read(None).map_err(|_| error)
-        }
-        result => result,
-    };
+    let result = ArchiveReader::read_path_with_options(
+        path,
+        ArchiveReadOptions::with_optional_password(password).with_salvage(true),
+    );
     let signature = match &result {
         Ok(archive) => Some(archive.signature()),
         Err(error) if error.kind() == ErrorKind::Io || not_rar(error) => None,

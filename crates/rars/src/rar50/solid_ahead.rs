@@ -94,8 +94,8 @@ impl DecoderSession<'_> {
         }
         let workers = crate::parallel::block_decode_workers(control.decode_workers());
         match MembersAhead::new(workers, &self.allowance) {
-            Some(stage) if workers != 0 => SolidAhead::On { stage, next: 0 },
-            _ => SolidAhead::Off,
+            Some(stage) => SolidAhead::On { stage, next: 0 },
+            None => SolidAhead::Off,
         }
     }
 

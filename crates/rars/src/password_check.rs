@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Room for RAR 1.5-4's marker, largest main header and largest first encrypted header.
-const HEADER_PREFIX_LEN: usize = 7 + 65535 + 8 + 65536;
+pub(crate) const HEADER_PREFIX_LEN: usize = 7 + 65535 + 8 + 65536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordVerdict {
@@ -193,6 +193,36 @@ impl PasswordProbe {
             }
         }
     }
+}
+
+/// Whether `password` fits any encrypted member of `archives`, going by the
+/// check values RAR 5 members carry. Wrong only when it can fit none of them.
+pub fn fits_any_member(
+    archives: &[Archive],
+    password: &[u8],
+    options: ArchiveReadOptions<'_>,
+) -> Result<PasswordVerdict> {
+    let mut wrong = false;
+    let mut unchecked = false;
+    for archive in archives {
+        if !archive.members().any(|member| member.meta.is_encrypted) {
+            continue;
+        }
+        let verdict = match archive {
+            Archive::Rar50Plus(archive) => archive.password_verdict(password, &options)?,
+            _ => PasswordVerdict::Undetermined,
+        };
+        match verdict {
+            PasswordVerdict::Correct => return Ok(verdict),
+            PasswordVerdict::Wrong => wrong = true,
+            PasswordVerdict::Undetermined => unchecked = true,
+        }
+    }
+    Ok(if wrong && !unchecked {
+        PasswordVerdict::Wrong
+    } else {
+        PasswordVerdict::Undetermined
+    })
 }
 
 fn file_evidence(archive: &Archive) -> Evidence {

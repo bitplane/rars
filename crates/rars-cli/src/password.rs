@@ -1,4 +1,5 @@
 use crate::{CliError, CliResult};
+use rars::password_check::{fits_any_member, PasswordVerdict};
 use rars::read_session::ReadSession;
 use rars::{Archive as DetectedArchive, ArchiveReader, Error};
 use std::fs;
@@ -103,6 +104,12 @@ pub(crate) fn read_archive_to_rewrite(
     })?
     .map_err(|error| read_archive_cli_error(path, error))?;
     ensure_password_for_extract(&archive, password)?;
+    refuse_wrong_password(
+        &[path.to_path_buf()],
+        std::slice::from_ref(&archive),
+        password_bytes(password),
+        &Default::default(),
+    )?;
     Ok(archive)
 }
 
@@ -165,6 +172,29 @@ pub(crate) fn ensure_password_for_extract(
     password: &mut Option<Password>,
 ) -> CliResult<()> {
     ensure_password_for_archives_extract(std::slice::from_ref(archive), password)
+}
+
+/// Fails, before anything is read or written, on a password that opens no
+/// member. Only RAR 5 members can tell; one that opens some goes on to those.
+pub(crate) fn refuse_wrong_password(
+    paths: &[PathBuf],
+    archives: &[DetectedArchive],
+    password: Option<&[u8]>,
+    settings: &crate::cli::ReadOptionsArgs,
+) -> CliResult<()> {
+    let Some(password) = password else {
+        return Ok(());
+    };
+    let options = settings.options(Some(password), None);
+    // An error here is the member's own, for reading it to report.
+    if let Ok(PasswordVerdict::Wrong) = fits_any_member(archives, password, options) {
+        return Err(CliError::password(format!(
+            "failed to open archive '{}': {}",
+            crate::display_paths(paths),
+            Error::WrongPasswordOrCorruptData
+        )));
+    }
+    Ok(())
 }
 
 fn prompt_password_if_tty() -> CliResult<Option<Password>> {

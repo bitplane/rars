@@ -666,6 +666,8 @@ impl FileHeader {
         match error {
             Error::FeatureDisabled { .. }
             | Error::NeedPassword
+            | Error::WrongMemberPassword
+            | Error::CorruptEncryptedData
             | Error::UnsupportedSignature
             | Error::UnsupportedVersion(_)
             | Error::UnsupportedFeature { .. }
@@ -1941,9 +1943,36 @@ impl Archive {
     }
 }
 
+impl Archive {
+    /// Whether `password` opens the encrypted headers, which another may have
+    /// opened when the archive was read.
+    fn opens_headers(
+        &self,
+        password: &[u8],
+        options: &crate::ArchiveReadOptions<'_>,
+    ) -> Result<bool> {
+        let end = self
+            .source
+            .len()?
+            .min(self.sfx_offset + crate::password_check::HEADER_PREFIX_LEN);
+        let prefix = self.source.read_range(self.sfx_offset..end)?;
+        match first_encrypted_header_offset(&prefix)? {
+            Some(offset) => {
+                header_password_matches(&prefix, offset, password, &self.key_cache, *options)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
 impl member_batches::Family for Archive {
     type File = FileHeader;
     type Meta = ExtractedEntryMeta;
+
+    fn password_fits(&self, password: &[u8], options: &crate::ArchiveReadOptions<'_>) -> bool {
+        // Headers that can't be checked leave the password unproven.
+        self.main.has_encrypted_headers() && self.opens_headers(password, options).unwrap_or(false)
+    }
 
     fn needs_one_session(&self, _: &crate::ArchiveReadOptions<'_>) -> bool {
         self.main.is_solid() || self.files().any(|file| file.is_solid())

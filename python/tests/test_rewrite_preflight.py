@@ -311,9 +311,9 @@ def test_wrong_payload_password_preserves_existing_destination(tmp_path):
     data = archive_bytes(password="secret")
     destination = tmp_path / "existing.rar"
     destination.write_bytes(b"keep")
+    source = rars.RarFile(data, password="wrong")
     with pytest.raises(rars.BadPassword):
-        source = rars.RarFile(data, password="wrong")
-        rars.RarBuilder.from_archive(source).write(destination)
+        rars.RarBuilder.from_archive(source).write(destination, overwrite=True)
     assert destination.read_bytes() == b"keep"
     assert list(tmp_path.iterdir()) == [destination]
 

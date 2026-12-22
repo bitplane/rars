@@ -184,10 +184,14 @@ fn extract_split_walk(
                         .and_then(|()| last.crc_result(decoded.crc, password))
                         .map_err(|error| first.entry_error("extracting", walk.explain(error)));
                 }
-                // Split members pass a stream that ends early whatever the
-                // strict-sizes option says.
-                last.decoded_result(decoded.lenient(), password)
-                    .map_err(|error| first.entry_error("extracting", walk.explain(error)))
+                last.decoded_result(decoded, password).map_err(|error| {
+                    let error = match error {
+                        // The member's own CRC matched, whatever its fragments' say.
+                        Error::MemberEndedEarly { .. } => error,
+                        error => walk.explain(error),
+                    };
+                    first.entry_error("extracting", error)
+                })
             })
         },
     )

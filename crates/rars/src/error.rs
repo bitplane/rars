@@ -105,6 +105,8 @@ impl LimitKind {
 pub struct LimitDetail {
     pub kind: LimitKind,
     pub limit: u64,
+    /// The least the limit would have to be for the refused step: what it asked
+    /// for, on top of `used` where that is tracked. Later steps can need more.
     pub required: u64,
     /// What was already in use when the limit refused more, where the limit tracks it.
     pub used: Option<u64>,
@@ -297,6 +299,15 @@ pub enum Error {
     Io(IoError),
     NeedPassword,
     WrongPasswordOrCorruptData,
+    /// The password doesn't open this member, though it fits another in the
+    /// archive. Only a member error handler is given this; it stands in for
+    /// [`Self::WrongPasswordOrCorruptData`].
+    WrongMemberPassword,
+    /// An encrypted member of a RAR 1.3-4.x archive is damaged, or has another
+    /// password than the one shown to open the archive's headers or an earlier
+    /// member. Only a member error handler is given this; it stands in for
+    /// [`Self::WrongPasswordOrCorruptData`].
+    CorruptEncryptedData,
     /// The operation was cancelled by a token or progress callback.
     Cancelled,
     CrcMismatch {
@@ -464,6 +475,12 @@ impl std::fmt::Display for Error {
             Self::WrongPasswordOrCorruptData => {
                 write!(f, "wrong password or corrupt encrypted data")
             }
+            Self::WrongMemberPassword => {
+                f.write_str("wrong password for this member, though it fits others in the archive")
+            }
+            Self::CorruptEncryptedData => {
+                f.write_str("corrupt data, or encrypted with another password")
+            }
             Self::Cancelled => f.write_str("operation cancelled"),
             Self::CrcMismatch { expected, actual } => {
                 write!(
@@ -558,6 +575,38 @@ impl Error {
     pub fn contexts(&self) -> impl Iterator<Item = &Self> {
         std::iter::successors(Some(self), |error| error.context_source())
             .take_while(|error| error.context_source().is_some())
+    }
+
+    /// Swaps the root cause, keeping the context around it.
+    pub(crate) fn with_root_cause(self, root: Self) -> Self {
+        match self {
+            Self::AtArchiveOffset { offset, source } => {
+                source.with_root_cause(root).at_archive_offset(offset)
+            }
+            Self::AtEntry {
+                name,
+                operation,
+                source,
+            } => source.with_root_cause(root).at_entry(name, operation),
+            Self::InVolume { index, source } => Self::InVolume {
+                index,
+                source: Box::new(source.with_root_cause(root)),
+            },
+            _ => root,
+        }
+    }
+
+    /// Whether a member that failed with this is a reason to stop, rather
+    /// than carry on to the next: an I/O error, the caller's own output
+    /// included, or a password not known to open anything in the archive. A
+    /// [member error handler](crate::ArchiveReadOptions::with_member_error_handler)
+    /// can abort on it, as `rars` does.
+    pub fn ends_extraction(&self) -> bool {
+        match self.kind() {
+            ErrorKind::Io => true,
+            ErrorKind::BadPassword => !matches!(self.root_cause(), Self::WrongMemberPassword),
+            _ => false,
+        }
     }
 
     fn context_source(&self) -> Option<&Self> {
@@ -729,6 +778,7 @@ impl Error {
             | Self::UnrewritableEntry { .. } => ErrorKind::UnsupportedFeature,
             Self::NeedPassword => ErrorKind::PasswordRequired,
             Self::WrongPasswordOrCorruptData
+            | Self::WrongMemberPassword
             | Self::Rar50Crypto(crate::crypto::rar50::Error::BadPassword) => ErrorKind::BadPassword,
             Self::CrcMismatch { .. } | Self::Crc32Mismatch { .. } | Self::HashMismatch { .. } => {
                 ErrorKind::ChecksumMismatch
@@ -759,7 +809,11 @@ impl Error {
             Self::Cancelled | Self::Codec(crate::codec::Error::Cancelled) => ErrorKind::Cancelled,
             Self::EntryNotFound => ErrorKind::EntryNotFound,
             Self::DuplicateEntry => ErrorKind::DuplicateEntry,
-            Self::InputSymlink | Self::InvalidArgument(_) => ErrorKind::InvalidArgument,
+            Self::InputSymlink
+            | Self::InvalidArgument(_)
+            | Self::Rar30Crypto(crate::crypto::rar30::Error::NonUtf8Password) => {
+                ErrorKind::InvalidArgument
+            }
             Self::UnsafePath(_) => ErrorKind::UnsafePath,
             Self::SourceChanged(_) => ErrorKind::SourceChanged,
             Self::WriterFailure(_) => ErrorKind::WriterFailure,
@@ -772,6 +826,7 @@ impl Error {
             | Self::MemberRanPastDeclaredSize { .. }
             | Self::MemberCutShort { .. }
             | Self::SolidHistoryLost
+            | Self::CorruptEncryptedData
             | Self::Codec(_)
             | Self::Rar3Recovery(_)
             | Self::Rar5Recovery(_)
@@ -838,12 +893,18 @@ impl From<crate::crypto::rar30::Error> for Error {
 
 impl From<crate::crypto::rar50::Error> for Error {
     fn from(error: crate::crypto::rar50::Error) -> Self {
-        if error == crate::crypto::rar50::Error::FeatureDisabled {
-            return Self::FeatureDisabled {
+        use crate::crypto::rar50::Error as Crypto;
+        match error {
+            Crypto::FeatureDisabled => Self::FeatureDisabled {
                 feature: "encryption",
-            };
+            },
+            Crypto::KdfCountTooLarge => Self::UnsupportedFeature {
+                version: ArchiveVersion::Rar50,
+                feature: "RAR 5 KDF count",
+            },
+            Crypto::BadPassword => Self::WrongPasswordOrCorruptData,
+            Crypto::UnalignedInput => Self::InvalidHeader("RAR 5 AES input is not block aligned"),
         }
-        Self::Rar50Crypto(error)
     }
 }
 
@@ -1213,6 +1274,8 @@ mod tests {
         let cases = [
             (Error::NeedPassword, ErrorKind::PasswordRequired),
             (Error::WrongPasswordOrCorruptData, ErrorKind::BadPassword),
+            (Error::WrongMemberPassword, ErrorKind::BadPassword),
+            (Error::CorruptEncryptedData, ErrorKind::InvalidArchive),
             (
                 Error::Rar50Crypto(crate::crypto::rar50::Error::BadPassword),
                 ErrorKind::BadPassword,
@@ -1502,14 +1565,20 @@ mod tests {
     }
 
     #[test]
-    fn rar50_crypto_errors_remain_in_source_chain() {
-        let error = Error::from(crate::crypto::rar50::Error::UnalignedInput);
-
-        assert_eq!(error.to_string(), "RAR 5 AES input is not block aligned");
+    fn rar50_crypto_errors_convert_to_the_errors_callers_match_on() {
+        use crate::crypto::rar50::Error as Crypto;
         assert_eq!(
-            std::error::Error::source(&error).map(ToString::to_string),
-            Some("RAR 5 AES input is not block aligned".to_string())
+            Error::from(Crypto::BadPassword),
+            Error::WrongPasswordOrCorruptData
         );
+        for (error, kind) in [
+            (Crypto::KdfCountTooLarge, ErrorKind::UnsupportedFeature),
+            (Crypto::FeatureDisabled, ErrorKind::UnsupportedFeature),
+            (Crypto::BadPassword, ErrorKind::BadPassword),
+            (Crypto::UnalignedInput, ErrorKind::InvalidArchive),
+        ] {
+            assert_eq!(Error::from(error).kind(), kind);
+        }
     }
 
     #[test]
@@ -1616,18 +1685,6 @@ mod tests {
     }
 
     #[test]
-    fn rar50_crypto_errors_render_messages_through_from_conversion() {
-        assert_eq!(
-            Error::from(crate::crypto::rar50::Error::KdfCountTooLarge).to_string(),
-            "RAR 5 KDF count is too large"
-        );
-        assert_eq!(
-            Error::from(crate::crypto::rar50::Error::BadPassword).to_string(),
-            "wrong password or corrupt encrypted data"
-        );
-    }
-
-    #[test]
     fn codec_invalid_data_display_uses_inner_message() {
         assert_eq!(
             Error::from(crate::codec::Error::InvalidData("bad symbol")).to_string(),
@@ -1644,14 +1701,6 @@ mod tests {
             }
             .to_string(),
             "feature recovery repair for RAR 1.3/1.4 archives is not supported by RAR 1.3/1.4",
-        );
-    }
-
-    #[test]
-    fn rar50_crypto_unaligned_input_display_uses_named_message() {
-        assert_eq!(
-            Error::from(crate::crypto::rar50::Error::UnalignedInput).to_string(),
-            "RAR 5 AES input is not block aligned"
         );
     }
 }

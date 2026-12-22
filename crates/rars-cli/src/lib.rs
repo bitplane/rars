@@ -30,9 +30,9 @@ use output::{
     OverwritePolicy,
 };
 use password::{
-    classify_rars_error, ensure_password_for_archives_extract, ensure_password_for_extract,
-    error_is_password_class, for_each_archive_prompting, parse_archives_prompting, password_bytes,
-    read_archive_path_prompting_with_options, resolve_password, Password,
+    classify_rars_error, ensure_password_for_archives_extract, error_is_password_class,
+    for_each_archive_prompting, parse_archives_prompting, password_bytes,
+    read_archive_path_prompting_with_options, refuse_wrong_password, resolve_password, Password,
 };
 use progress::CliProgress;
 use rars::extract_engine::ExtractEngine;
@@ -151,6 +151,12 @@ fn cmd_info(args: InfoArgs) -> CliResult<()> {
         &mut password,
         &args.read_options,
         |path, archive, password| {
+            refuse_wrong_password(
+                &[path.to_path_buf()],
+                std::slice::from_ref(&archive),
+                password,
+                &args.read_options,
+            )?;
             let path_display = path.to_string_lossy();
             let path = path_display.as_ref();
             let family = archive.family();
@@ -580,12 +586,13 @@ fn cmd_test(args: TestArgs) -> CliResult<()> {
     truncated_result(&truncated)
 }
 
-/// Members a command went past: damaged, or locked without a password.
+/// Members a command went past: damaged, or locked without their password.
 /// `test` also counts members with no name, and damaged archive comments.
 #[derive(Default, Clone, Copy)]
 struct PassedOver {
     damaged: usize,
     locked: usize,
+    refused: usize,
     unnamed: usize,
     comments: usize,
     /// Damaged headers `x --keep-broken` read past.
@@ -596,6 +603,7 @@ impl std::ops::AddAssign for PassedOver {
     fn add_assign(&mut self, other: Self) {
         self.damaged += other.damaged;
         self.locked += other.locked;
+        self.refused += other.refused;
         self.unnamed += other.unnamed;
         self.comments += other.comments;
         self.headers += other.headers;
@@ -611,6 +619,12 @@ impl PassedOver {
             return Err(CliError::password(format!(
                 "a password is required for {} member(s) in '{paths}'",
                 self.locked
+            )));
+        }
+        if self.refused > 0 {
+            return Err(CliError::password(format!(
+                "the password is wrong for {} member(s) in '{paths}'",
+                self.refused
             )));
         }
         let mut problems = Vec::new();
@@ -646,6 +660,8 @@ struct DamagedMembers<'p> {
     count: AtomicUsize,
     /// Members that need the password no one gave.
     locked: AtomicUsize,
+    /// Members the password given doesn't open, though it opens others.
+    refused: AtomicUsize,
     /// Members `test` found with no name, which `x` cannot write.
     unnamed: AtomicUsize,
     /// The member `test` last started, not yet known to pass.
@@ -663,6 +679,7 @@ impl<'p> DamagedMembers<'p> {
             path,
             count: AtomicUsize::new(0),
             locked: AtomicUsize::new(0),
+            refused: AtomicUsize::new(0),
             unnamed: AtomicUsize::new(0),
             testing: Mutex::new(None),
             callback_failed: AtomicBool::new(false),
@@ -677,12 +694,7 @@ impl<'p> DamagedMembers<'p> {
     ) -> rars::Result<rars::ExtractionErrorAction> {
         self.settle(Some(&member.meta.name));
         // A wrong password, an I/O error or our own output failing ends the run.
-        if self.callback_failed.load(Ordering::Relaxed)
-            || matches!(
-                error.kind(),
-                rars::ErrorKind::BadPassword | rars::ErrorKind::Io
-            )
-        {
+        if self.callback_failed.load(Ordering::Relaxed) || error.ends_extraction() {
             return Ok(rars::ExtractionErrorAction::Abort);
         }
         if matches!(error.root_cause(), rars::Error::MemberEndedEarly { .. }) {
@@ -714,10 +726,10 @@ impl<'p> DamagedMembers<'p> {
             "{}",
             damaged_member_warning(self.path, name, error, &retry_hint(error))
         );
-        let count = if password_class {
-            &self.locked
-        } else {
-            &self.count
+        let count = match error.kind() {
+            rars::ErrorKind::PasswordRequired => &self.locked,
+            rars::ErrorKind::BadPassword => &self.refused,
+            _ => &self.count,
         };
         count.fetch_add(1, Ordering::Relaxed);
         Ok(rars::ExtractionErrorAction::Continue)
@@ -756,6 +768,7 @@ impl<'p> DamagedMembers<'p> {
         PassedOver {
             damaged: self.count.load(Ordering::Relaxed),
             locked: self.locked.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
             unnamed: self.unnamed.load(Ordering::Relaxed),
             ..PassedOver::default()
         }
@@ -851,8 +864,9 @@ fn test_volume_run(
         damaged.testing(meta);
         Ok(())
     };
+    ensure_password_for_archives_extract(archives, password)?;
+    refuse_wrong_password(paths, archives, password_bytes(password), read_options)?;
     if let [archive] = archives {
-        ensure_password_for_extract(archive, password)?;
         warn_rar50_redirections(archive);
         let options = read_options
             .options(password_bytes(password), scratch)
@@ -870,7 +884,6 @@ fn test_volume_run(
                 })
             })?;
     } else {
-        ensure_password_for_archives_extract(archives, password)?;
         for archive in archives {
             warn_rar50_redirections(archive);
         }
@@ -1026,6 +1039,12 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
     };
     let truncated = warn_truncated(&paths, &archives);
     ensure_password_for_archives_extract(&archives, &mut password)?;
+    refuse_wrong_password(
+        &paths,
+        &archives,
+        password_bytes(&password),
+        &args.read_options,
+    )?;
     let family = archives
         .first()
         .map(DetectedArchive::family)

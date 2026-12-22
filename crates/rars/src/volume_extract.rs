@@ -1,4 +1,4 @@
-use crate::extraction_control::{finish_member, finish_split_member, Resume};
+use crate::extraction_control::{finish_member, finish_split_member, PasswordProof, Resume};
 use crate::extraction_links::Links;
 use crate::member_batches::{extract_member, OpenOn, Sequential};
 use crate::output_limit::OutputBudget;
@@ -406,7 +406,11 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
     let mut budget = OutputBudget::new(options);
     let mut session = volume.session(&options, &allowance, &budget.control);
     let mut skip = feed.first_file();
+    let proof = PasswordProof::default();
     loop {
+        proof.seek(&options, options.member_errors.is_some(), |password| {
+            volume.password_fits(password, &options)
+        });
         let mut resume = None;
         let files = volume.files();
         let count = files.len();
@@ -455,6 +459,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                     &mut links,
                 ) {
                     Ok(last) => {
+                        proof.verified(&options, || F::member(file));
                         resume = Some(last);
                         break;
                     }
@@ -470,6 +475,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                             options,
                             || F::member(file),
                             solid,
+                            &proof,
                             error,
                         )?)
                     }
@@ -488,7 +494,14 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                     selected,
                     open,
                 );
-                finish_member(&mut None, options, || F::member(file), solid, result)?
+                finish_member(
+                    &mut None,
+                    options,
+                    || F::member(file),
+                    solid,
+                    &proof,
+                    result,
+                )?
             };
             match resumed {
                 Some(Resume::Fresh) => {

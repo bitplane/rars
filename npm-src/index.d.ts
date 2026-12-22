@@ -20,6 +20,11 @@ export interface RarProgress {
 }
 
 export interface OperationOptions {
+  /**
+   * A wrong one fails `open()` only when the headers are encrypted. Otherwise the calls
+   * that read a member it doesn't open fail with BAD_PASSWORD, since members can have
+   * different passwords; `checkPassword()` tells beforehand whether a password fits.
+   */
   password?: string | Uint8Array;
   signal?: AbortSignal;
   onProgress?: (progress: RarProgress) => void;
@@ -71,8 +76,9 @@ export interface MemberErrorOptions {
   /**
    * Called with each member that fails, instead of failing the call, which carries on
    * with the next. The error is the one the call would have thrown, with `member` set.
-   * A member is verified when this was never called for it. A wrong password or an I/O
-   * error still fails the call. Throwing from it fails the call with what it threw; the
+   * A member is verified when this was never called for it. An I/O error still fails the
+   * call. So does a wrong password, unless it is known to open something else: any member
+   * of a RAR 5 archive, or the headers or an earlier member of an older one. Throwing from it fails the call with what it threw; the
    * engine runs in a worker and doesn't wait for the callback, so by then it may have
    * gone on to later members. Reads return what was delivered for a failed member:
    * everything decoded before the failure under `salvage`, and nothing otherwise.
@@ -305,7 +311,10 @@ export interface PasswordCheck<Archive = RarArchive> {
   archive?: Archive;
 }
 
-/** Tries candidates in order against one volume, stopping at the first proved correct. */
+/**
+ * Tries candidates in order against one volume, stopping at the first proved correct.
+ * One is correct only if it fits every encrypted member.
+ */
 export function checkPassword(
   input: RarInput,
   candidates: Iterable<string | Uint8Array>,

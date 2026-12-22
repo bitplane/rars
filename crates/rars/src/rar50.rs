@@ -10,6 +10,7 @@ pub use crate::file_times::{RecordTime, TimeRecord};
 use crate::io_util::align16 as checked_align16;
 use crate::io_util::read_exact_at;
 use crate::key_cache::KeyCache;
+use crate::password_check::PasswordVerdict;
 use crate::resync::{salvage_skips, salvage_stops, Resync, SIZES_PAST_END};
 pub(crate) use crate::source::ArchiveSource;
 use crate::truncation::{TruncatedBlock, Truncation};
@@ -269,6 +270,8 @@ pub struct FileHeader {
     pub encrypted: bool,
     pub encryption: Option<FileEncryption>,
     crypto: Option<FileCryptoState>,
+    /// The password the archive was opened with is not this member's.
+    pub(crate) wrong_password: bool,
     /// Set by a salvaging parse on a member the file ends partway through.
     pub(crate) cut_short: bool,
     /// Set by a salvaging parse on a solid member after members of its
@@ -1992,6 +1995,7 @@ fn parse_file_header_bytes(parsed: &ParsedBlockHeader) -> Result<FileHeader> {
     )?;
     let name = reader.read_bytes(name_len)?.to_vec();
     let mut file = FileHeader {
+        wrong_password: false,
         cut_short: false,
         history_lost: false,
         version: None,
@@ -2456,6 +2460,8 @@ pub(crate) fn header_password_matches(
     }
 }
 
+/// A password that doesn't fit is left for whoever reads the member to
+/// report, as others in the archive may have been encrypted with it.
 fn attach_file_crypto(
     file: &mut FileHeader,
     password: Option<&[u8]>,
@@ -2475,8 +2481,55 @@ fn attach_file_crypto(
         let Some(password) = password else {
             return Ok(());
         };
-        file.crypto = Some(file.derive_crypto(password, key_cache)?);
+        match file.derive_crypto(password, key_cache) {
+            Ok(crypto) => file.crypto = Some(crypto),
+            Err(Error::WrongPasswordOrCorruptData) => file.wrong_password = true,
+            Err(error) => return Err(error),
+        }
         Ok(())
+    }
+}
+
+impl FileHeader {
+    /// Whether opening the archive tried a password on this member.
+    fn key_tried(&self) -> bool {
+        self.crypto.is_some() || self.wrong_password
+    }
+}
+
+impl Archive {
+    /// Whether `password` fits any encrypted file, going by their check values.
+    pub(crate) fn password_verdict(
+        &self,
+        password: &[u8],
+        options: &crate::ArchiveReadOptions<'_>,
+    ) -> Result<PasswordVerdict> {
+        let mut verdict = PasswordVerdict::Undetermined;
+        let mut unchecked = false;
+        for file in self.files().filter(|file| file.encrypted) {
+            options.check_cancelled()?;
+            let check_value = file
+                .encryption
+                .as_ref()
+                .and_then(PasswordCheckValue::of_file);
+            let Some(check_value) = check_value else {
+                unchecked = true;
+                continue;
+            };
+            if check_value.matches(password, &self.key_cache)? {
+                return Ok(PasswordVerdict::Correct);
+            }
+            if verdict == PasswordVerdict::Undetermined {
+                verdict = PasswordVerdict::Wrong;
+                #[cfg(feature = "encryption")]
+                derive_keys(self.files(), password, options, &self.key_cache)?;
+            }
+        }
+        Ok(if unchecked {
+            PasswordVerdict::Undetermined
+        } else {
+            verdict
+        })
     }
 }
 
@@ -2521,7 +2574,7 @@ fn attach_service_crypto(
     attach_file_crypto(service, password, key_cache)
 }
 
-/// Checks the first key before fanning out, so a wrong password costs one derivation.
+/// Derives the first key before fanning out, so members that share a salt cost one derivation.
 fn attach_crypto(
     blocks: &mut [Block],
     headers: &[(usize, usize)],
@@ -2533,39 +2586,45 @@ fn attach_crypto(
     for &(index, offset) in headers {
         let attached = match &mut blocks[index] {
             Block::File(file) => {
-                attach_file_crypto(file, password, key_cache).map(|()| file.crypto.is_some())
+                attach_file_crypto(file, password, key_cache).map(|()| file.key_tried())
             }
-            Block::Service(service) => attach_service_crypto(service, password, key_cache)
-                .map(|()| service.crypto.is_some()),
+            Block::Service(service) => {
+                attach_service_crypto(service, password, key_cache).map(|()| service.key_tried())
+            }
             _ => continue,
         }
         .map_err(|error| error.at_archive_offset(offset))?;
         if !warmed && attached {
             warmed = true;
             #[cfg(feature = "encryption")]
-            derive_pending_keys(blocks, options, key_cache)?;
+            if let Some(password) = password {
+                let pending = blocks.iter().filter_map(|block| match block {
+                    Block::File(file) => Some(file),
+                    Block::Service(service) if service.name != b"QO" => Some(service),
+                    _ => None,
+                });
+                derive_keys(
+                    pending.filter(|header| !header.key_tried()),
+                    password,
+                    &options,
+                    key_cache,
+                )?;
+            }
         }
     }
     Ok(())
 }
 
+/// Derives the keys of encrypted `headers` side by side, into the cache.
 #[cfg(feature = "encryption")]
-fn derive_pending_keys(
-    blocks: &[Block],
-    options: crate::ArchiveReadOptions<'_>,
+fn derive_keys<'a>(
+    headers: impl Iterator<Item = &'a FileHeader>,
+    password: &[u8],
+    options: &crate::ArchiveReadOptions<'_>,
     key_cache: &KeyCache,
 ) -> Result<()> {
-    let Some(password) = options.password else {
-        return Ok(());
-    };
-    let mut salts: Vec<_> = blocks
-        .iter()
-        .filter_map(|block| match block {
-            Block::File(file) => Some(file),
-            Block::Service(service) if service.name != b"QO" => Some(service),
-            _ => None,
-        })
-        .filter(|header| header.encrypted && header.crypto.is_none())
+    let mut salts: Vec<_> = headers
+        .filter(|header| header.encrypted)
         .filter_map(|header| header.encryption.as_ref())
         .filter(|encryption| encryption.version == 0)
         .map(|encryption| (encryption.salt, encryption.kdf_count))
@@ -2576,7 +2635,7 @@ fn derive_pending_keys(
     // No may_nest: opening never runs inside a fan-out item that can block.
     for window in salts.chunks_mut(crate::parallel::default_window()) {
         options.check_cancelled()?;
-        // Failures stay in the cache for the in-order attach to report.
+        // Failures stay in the cache for whoever asks for the key next.
         crate::parallel::for_each_mut(window, |_, &mut (salt, kdf_count)| {
             let _ = key_cache.rar50(password, salt, kdf_count);
         });
@@ -2586,19 +2645,7 @@ fn derive_pending_keys(
 
 #[cfg(feature = "encryption")]
 pub(crate) fn map_rar50_crypto_error(error: crate::crypto::rar50::Error) -> Error {
-    match error {
-        crate::crypto::rar50::Error::FeatureDisabled => Error::FeatureDisabled {
-            feature: "encryption",
-        },
-        crate::crypto::rar50::Error::KdfCountTooLarge => Error::UnsupportedFeature {
-            version: crate::version::ArchiveVersion::Rar50,
-            feature: "RAR 5 KDF count",
-        },
-        crate::crypto::rar50::Error::BadPassword => Error::WrongPasswordOrCorruptData,
-        crate::crypto::rar50::Error::UnalignedInput => {
-            Error::InvalidHeader("RAR 5 AES input is not block aligned")
-        }
-    }
+    Error::from(error)
 }
 
 fn read_array_at<const N: usize>(input: &[u8], pos: &mut usize, end: usize) -> Result<[u8; N]> {
@@ -5210,12 +5257,12 @@ mod tests {
         // WinRAR 5.21 and earlier wrote an all-zero password check, which
         // deliberately defers verification to the data checksum.
         attach_file_crypto(&mut file, Some(b"pw"), &KeyCache::default()).unwrap();
+        assert!(!file.wrong_password);
         let mut bad_check = file.clone();
+        bad_check.crypto = None;
         bad_check.encryption.as_mut().unwrap().check_value = Some([1; 12]);
-        assert!(matches!(
-            attach_file_crypto(&mut bad_check, Some(b"pw"), &KeyCache::default()),
-            Err(Error::WrongPasswordOrCorruptData)
-        ));
+        attach_file_crypto(&mut bad_check, Some(b"pw"), &KeyCache::default()).unwrap();
+        assert!(bad_check.crypto.is_none() && bad_check.wrong_password);
     }
 
     #[test]
@@ -5758,6 +5805,7 @@ mod tests {
     #[test]
     fn file_header_name_bytes_preserve_non_utf8_names() {
         let file = FileHeader {
+            wrong_password: false,
             cut_short: false,
             history_lost: false,
             version: None,
@@ -6188,35 +6236,53 @@ mod open_key_tests {
     }
 
     #[test]
-    fn a_wrong_password_reports_the_first_failing_member_in_archive_order() {
-        let right_bytes = encrypted(b"password", &["a"]);
-        let right = Archive::parse(&right_bytes).unwrap();
-        let wrong_bytes = encrypted(b"other", &["b", "c", "d", "e"]);
-        let wrong = Archive::parse(&wrong_bytes).unwrap();
-        let span = |file: &FileHeader| file.block.offset..file.block.data_range.end;
-        let first = right.files().next().unwrap();
-        let mut bytes = right_bytes[..span(first).end].to_vec();
-        let first_wrong = bytes.len();
-        for file in wrong.files() {
-            bytes.extend_from_slice(&wrong_bytes[span(file)]);
-        }
-        let end = wrong.blocks.last().unwrap();
-        let Block::End(end) = end else {
-            panic!("expected end block")
+    fn a_password_that_fits_some_members_opens_the_archive_and_reads_those() {
+        let right_bytes = encrypted(b"password", &["a", "b"]);
+        let wrong_bytes = encrypted(b"other", &["c", "d"]);
+        let members = |bytes: &[u8]| {
+            let archive = Archive::parse(bytes).unwrap();
+            let start = archive.files().next().unwrap().block.offset;
+            let end = archive.files().last().unwrap().block.data_range.end;
+            start..end
         };
-        bytes.extend_from_slice(&wrong_bytes[end.block.offset..]);
-
-        let error = Archive::parse_with_options(
-            &bytes,
-            crate::ArchiveReadOptions::with_password(b"password"),
-        )
-        .unwrap_err();
-        match error {
-            Error::AtArchiveOffset { offset, source } => {
-                assert_eq!(offset, first_wrong);
-                assert!(matches!(*source, Error::WrongPasswordOrCorruptData));
+        let (right, wrong) = (members(&right_bytes), members(&wrong_bytes));
+        for wrong_first in [false, true] {
+            let mut bytes = right_bytes[..right.start].to_vec();
+            if wrong_first {
+                bytes.extend_from_slice(&wrong_bytes[wrong.clone()]);
             }
-            other => panic!("unexpected error {other:?}"),
+            bytes.extend_from_slice(&right_bytes[right.clone()]);
+            if !wrong_first {
+                bytes.extend_from_slice(&wrong_bytes[wrong.clone()]);
+            }
+            bytes.extend_from_slice(&right_bytes[right.end..]);
+
+            let options = crate::ArchiveReadOptions::with_password(b"password");
+            let archive = Archive::parse_with_options(&bytes, options).unwrap();
+            // Read with the password again, and with the keys checked at opening.
+            for password in [Some(&b"password"[..]), None] {
+                for file in archive.files() {
+                    let mut data = Vec::new();
+                    let read = file.write_to(&archive, password, &mut data);
+                    if file.name == b"a" || file.name == b"b" {
+                        read.unwrap();
+                        assert_eq!(data, b"payload");
+                    } else {
+                        assert_eq!(
+                            read.unwrap_err().root_cause(),
+                            &Error::WrongPasswordOrCorruptData
+                        );
+                        assert!(data.is_empty());
+                    }
+                }
+            }
+            for (password, verdict) in [
+                (&b"password"[..], PasswordVerdict::Correct),
+                (b"other", PasswordVerdict::Correct),
+                (b"neither", PasswordVerdict::Wrong),
+            ] {
+                assert_eq!(archive.password_verdict(password, &options), Ok(verdict));
+            }
         }
     }
 }

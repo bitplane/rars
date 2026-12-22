@@ -323,11 +323,66 @@ fn shift_rar50_declared_size(bytes: &mut [u8], block: &rars::rar50::BlockHeader,
         size >>= 7;
     }
     assert_eq!(size, 0, "the new size needs more bytes");
+    reseal_rar50(bytes, block);
+}
+
+/// Recomputes the header CRC of an edited RAR 5 block.
+fn reseal_rar50(bytes: &mut [u8], block: &rars::rar50::BlockHeader) {
     let mut end = block.offset + 4;
     let header_size = read_vint(bytes, &mut end);
     let end = end + usize::try_from(header_size).unwrap();
     let crc = rars::crc32::crc32(&bytes[block.offset + 4..end]);
     bytes[block.offset..block.offset + 4].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Flips a bit of the CRC32 that the last part of `name` declares, which
+/// leaves its data intact.
+fn spoil_split_crc(volumes: &mut [Vec<u8>], name: &[u8]) {
+    let last = volumes.iter_mut().rev().find_map(|bytes| {
+        let Archive::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
+            unreachable!("a RAR 5 volume");
+        };
+        let file = archive.files().find(|file| file.name == name)?.clone();
+        assert!(file.is_split_before(), "{name:?} is not split");
+        Some((bytes, file))
+    });
+    let (bytes, file) = last.unwrap();
+    let header = file.block.offset..file.block.data_range.start;
+    let crc = file.data_crc32.unwrap().to_le_bytes();
+    let at = bytes[header.clone()]
+        .windows(4)
+        .position(|window| window == crc)
+        .unwrap();
+    bytes[header.start + at] ^= 1;
+    reseal_rar50(bytes, &file.block);
+}
+
+#[test]
+fn a_failed_split_member_leaves_its_history_to_the_solid_members_after_it() {
+    let expected = members();
+    let mut volumes = Builder::new(ArchiveVersion::Rar50)
+        .solid(true)
+        .volume_size(Some(3000));
+    for (name, data) in &expected {
+        volumes
+            .add_bytes(name.clone(), data.clone(), None, None)
+            .unwrap();
+    }
+    let mut volumes = volumes.build_volumes(None).unwrap();
+    spoil_split_crc(&mut volumes, b"m1.txt");
+    let volumes: Vec<Archive> = volumes
+        .into_iter()
+        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
+        .collect();
+    for (case, limit) in [("buffered", 1 << 20), ("streamed", 100)] {
+        let failures = Failures::default();
+        let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
+        let options = ArchiveReadOptions::new()
+            .with_max_rar50_buffered_member_bytes(limit)
+            .with_member_error_handler(&handler);
+        rars::test_volumes_with_options(&volumes, options).unwrap();
+        assert_eq!(failures.names(), [b"m1.txt"], "{case}");
+    }
 }
 
 /// Reads `archive`, whose member 2 has had its declared size moved by `delta`,
@@ -466,6 +521,322 @@ fn strict_sizes_report_a_member_whose_stream_ends_before_its_declared_size() {
             }
             let outputs = extract(&archive, ArchiveReadOptions::new()).unwrap();
             assert_eq!(outputs, expected, "{case}");
+        }
+    }
+}
+
+/// Takes the CRC32 field out of RAR 5 member `index`'s header.
+fn strip_rar50_crc(bytes: &mut Vec<u8>, index: usize) {
+    let Archive::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
+        unreachable!("a RAR 5 archive");
+    };
+    let file = archive.files().nth(index).unwrap();
+    let block = &file.block;
+    let crc = file.data_crc32.unwrap().to_le_bytes();
+    let at = bytes[block.header_range.clone()]
+        .windows(4)
+        .position(|window| window == crc)
+        .unwrap();
+    // Every header here is under 128 bytes, so its size is one byte.
+    assert!(bytes[block.offset + 4] < 0x80);
+    bytes[block.offset + 4] -= 4;
+    bytes[block.header_range.start] &= !0x04;
+    bytes.drain(block.header_range.start + at..block.header_range.start + at + 4);
+    reseal_rar50(bytes, block);
+}
+
+/// Volume sets hold a member that ends early to the same rule as single archives.
+#[test]
+fn a_split_member_that_ends_before_its_declared_size_is_weighed_as_a_whole_one_is() {
+    let expected = members();
+    let (name, data) = &expected[0];
+    let len = data.len() as u64;
+    for version in [
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let rar50 = version == ArchiveVersion::Rar50;
+        for checksum in [true, false] {
+            if !checksum && !rar50 {
+                continue;
+            }
+            let mut builder = Builder::new(version).volume_size(Some(1200));
+            builder
+                .add_bytes(name.clone(), data.clone(), None, None)
+                .unwrap();
+            let mut volumes = builder.build_volumes(None).unwrap();
+            assert!(volumes.len() > 1, "{version:?}");
+            for bytes in &mut volumes {
+                shift_declared_size(bytes, 0, 10);
+                if !checksum {
+                    strip_rar50_crc(bytes, 0);
+                }
+            }
+            let volumes: Vec<Archive> = volumes
+                .into_iter()
+                .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
+                .collect();
+            for (strict, limit) in [(false, 1 << 20), (false, 100), (true, 1 << 20), (true, 100)] {
+                let case = format!("{version:?} checksum={checksum} strict={strict} limit={limit}");
+                let output = Arc::new(Mutex::new(Vec::new()));
+                let options = ArchiveReadOptions::new()
+                    .with_strict_member_sizes(strict)
+                    .with_max_rar50_buffered_member_bytes(limit);
+                let result = rars::extract_volumes_to_with_options(&volumes, options, |_| {
+                    Ok(Box::new(SyncCapture(output.clone())) as Box<dyn Write>)
+                });
+                match (checksum, strict) {
+                    (true, false) => result.unwrap(),
+                    (true, true) => assert_eq!(
+                        result.unwrap_err().root_cause(),
+                        &Error::MemberEndedEarly {
+                            declared: len + 10,
+                            decoded: len,
+                        },
+                        "{case}"
+                    ),
+                    (false, _) => assert_eq!(
+                        result.unwrap_err().root_cause(),
+                        &short_in_one_archive(data),
+                        "{case}"
+                    ),
+                }
+                if checksum {
+                    assert_eq!(&*output.lock().unwrap(), data, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// What a member that ends early without a checksum fails with in a single RAR 5 archive.
+fn short_in_one_archive(data: &[u8]) -> Error {
+    let mut builder = Builder::new(ArchiveVersion::Rar50);
+    builder
+        .add_bytes(b"m0.txt".to_vec(), data.to_vec(), None, None)
+        .unwrap();
+    let mut bytes = builder.to_bytes().unwrap();
+    shift_declared_size(&mut bytes, 0, 10);
+    strip_rar50_crc(&mut bytes, 0);
+    let archive = ArchiveReader::read_owned(bytes).unwrap();
+    archive.test(None).unwrap_err().root_cause().clone()
+}
+
+/// Six stored RAR 5 members, every other one encrypted with `other`.
+#[cfg(feature = "encryption")]
+fn two_passwords(volume_size: Option<usize>) -> Vec<Archive> {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .password(Some(b"mine".to_vec()))
+        .volume_size(volume_size);
+    for index in 0..6 {
+        let name = format!("m{index}").into_bytes();
+        builder
+            .add_bytes(name.clone(), vec![index; 700], None, None)
+            .unwrap();
+        if index % 2 == 0 {
+            builder
+                .set_entry_encryption(&name, Some(b"other".to_vec()), None)
+                .unwrap();
+        }
+    }
+    let volumes = match volume_size {
+        Some(_) => builder.build_volumes(None).unwrap(),
+        None => vec![builder.to_bytes().unwrap()],
+    };
+    volumes
+        .into_iter()
+        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
+        .collect()
+}
+
+/// Issue #1193: the members a password doesn't open go to the handler, and
+/// their error says whether it opens any.
+#[test]
+#[cfg(feature = "encryption")]
+fn members_with_another_password_are_reported_one_by_one() {
+    for (case, volumes) in [
+        ("single", two_passwords(None)),
+        ("set", two_passwords(Some(1500))),
+    ] {
+        assert_eq!(volumes.len() > 1, case == "set", "{case}");
+        for threads in [1, 2, 8] {
+            for (password, failed, error) in [
+                (b"mine", [0, 2, 4].as_slice(), Error::WrongMemberPassword),
+                (b"none", [0].as_slice(), Error::WrongPasswordOrCorruptData),
+            ] {
+                let case = format!("{case} threads={threads} password={password:?}");
+                let failures = Mutex::new(Vec::new());
+                let handler = |member: &ArchiveMember, error: &Error| {
+                    failures
+                        .lock()
+                        .unwrap()
+                        .push((member.meta.name.clone(), error.root_cause().clone()));
+                    Ok(if error.ends_extraction() {
+                        ExtractionErrorAction::Abort
+                    } else {
+                        ExtractionErrorAction::Continue
+                    })
+                };
+                let options = ArchiveReadOptions::with_password(password)
+                    .with_threads(threads)
+                    .with_member_error_handler(&handler);
+                let result = match volumes.as_slice() {
+                    [archive] => archive.test_with_options(options),
+                    volumes => rars::test_volumes_with_options(volumes, options),
+                };
+                assert_eq!(result.is_ok(), failed.len() > 1, "{case}");
+                let expected: Vec<_> = failed
+                    .iter()
+                    .map(|index| (format!("m{index}").into_bytes(), error.clone()))
+                    .collect();
+                assert_eq!(failures.into_inner().unwrap(), expected, "{case}");
+            }
+        }
+    }
+}
+
+/// Five encrypted legacy members of one size, with a byte of the `damaged` one flipped.
+#[cfg(feature = "encryption")]
+fn damaged_encrypted(builder: Builder, damaged: usize, volumes: bool) -> Vec<Vec<u8>> {
+    let mut builder = builder.password(Some(b"right".to_vec()));
+    // Noise, so that a solid archive's members stay the same size too.
+    let mut state = 0x1234_5678u32;
+    for index in 0..5 {
+        let data = (0..4000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        builder
+            .add_bytes(format!("m{index}").into_bytes(), data, None, None)
+            .unwrap();
+    }
+    let mut parts = if volumes {
+        builder.volume_size(Some(3000)).build_volumes(None).unwrap()
+    } else {
+        vec![builder.to_bytes().unwrap()]
+    };
+    // The headers are small beside the members, so this is inside the member's data.
+    let total: usize = parts.iter().map(Vec::len).sum();
+    let mut at = total * (2 * damaged + 1) / 10;
+    for part in &mut parts {
+        if at < part.len() {
+            part[at] ^= 1;
+            break;
+        }
+        at -= part.len();
+    }
+    parts
+}
+
+/// Issue #1194: RAR 1.3-4 can't tell a damaged member from a wrong password,
+/// so it counts as damage once the password has opened something.
+#[test]
+#[cfg(feature = "encryption")]
+fn a_damaged_encrypted_legacy_member_is_passed_over_once_the_password_is_proven() {
+    use ArchiveVersion::{Rar14, Rar20, Rar29};
+    let run = |parts: &[Vec<u8>], password: &[u8], threads: usize| {
+        let read = ArchiveReadOptions::with_password(password);
+        let archives: Vec<_> = parts
+            .iter()
+            .map(|part| {
+                // The headers may be encrypted, with the password the members have.
+                let right = ArchiveReadOptions::with_password(b"right");
+                ArchiveReader::read_owned_with_options(part.clone(), right).unwrap()
+            })
+            .collect();
+        let failures = Mutex::new(Vec::new());
+        let handler = |member: &ArchiveMember, error: &Error| {
+            assert_eq!(
+                error.entry_context().map(|(name, _)| name),
+                Some(member.meta.name.as_slice())
+            );
+            failures.lock().unwrap().push((
+                String::from_utf8(member.meta.name.clone()).unwrap(),
+                error.root_cause().clone(),
+            ));
+            Ok(if error.ends_extraction() {
+                ExtractionErrorAction::Abort
+            } else {
+                ExtractionErrorAction::Continue
+            })
+        };
+        let options = read
+            .with_threads(threads)
+            .with_member_error_handler(&handler);
+        let result = match archives.as_slice() {
+            [archive] => archive.test_with_options(options),
+            archives => rars::test_volumes_with_options(archives, options),
+        };
+        (result, failures.into_inner().unwrap())
+    };
+    let named = |name: &str, error: Error| (name.to_string(), error);
+    for version in [Rar14, Rar20, Rar29] {
+        for (solid, volumes, headers) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            // The RAR 1.4 writer puts one member in a set.
+            if (headers && version != Rar29) || (volumes && version == Rar14) {
+                continue;
+            }
+            let builder = || {
+                Builder::new(version)
+                    .store(!solid)
+                    .solid(solid)
+                    .header_encryption(headers)
+            };
+            for threads in [1, 2, 8] {
+                let case = format!(
+                    "{version:?} solid={solid} volumes={volumes} headers={headers} threads={threads}"
+                );
+
+                let parts = damaged_encrypted(builder(), 2, volumes);
+                let (result, failures) = run(&parts, b"right", threads);
+                result.unwrap_or_else(|error| panic!("{case}: {error}"));
+                assert_eq!(failures[0].0, "m2", "{case}");
+                assert_ne!(failures[0].1.kind(), rars::ErrorKind::BadPassword, "{case}");
+                if !volumes {
+                    // A set can blame the damaged part's own checksum instead.
+                    assert_eq!(failures[0].1, Error::CorruptEncryptedData, "{case}");
+                }
+                // Noise takes nothing from the solid members before it, except
+                // the state RAR 1.4's adaptive coder carries.
+                let lost: Vec<_> = if solid && version == Rar14 {
+                    ["m3", "m4"]
+                        .map(|name| named(name, Error::CorruptEncryptedData))
+                        .into()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(failures[1..], lost, "{case}");
+
+                let unproven = vec![named("m0", Error::WrongPasswordOrCorruptData)];
+                if !volumes {
+                    let parts = damaged_encrypted(builder(), 0, volumes);
+                    let (result, failures) = run(&parts, b"right", threads);
+                    if headers {
+                        result.unwrap();
+                        let damaged = vec![named("m0", Error::CorruptEncryptedData)];
+                        assert_eq!(failures, damaged, "{case}");
+                    } else {
+                        assert_eq!(result.unwrap_err().kind(), rars::ErrorKind::BadPassword);
+                        assert_eq!(failures, unproven, "{case}");
+                    }
+                }
+
+                // Headers opened with another password prove nothing about this one.
+                let (result, failures) = run(&parts, b"wrong", threads);
+                assert_eq!(result.unwrap_err().kind(), rars::ErrorKind::BadPassword);
+                assert_eq!(failures, unproven, "{case}");
+            }
         }
     }
 }

@@ -146,11 +146,11 @@ impl FileHeader {
             // Both callers have already selected an encrypted member. Without a
             // call password, the keys checked at open stand in for it.
             let Some(password) = password else {
-                return self
-                    .crypto
-                    .as_ref()
-                    .map(|crypto| crypto.keys.clone())
-                    .ok_or(Error::NeedPassword);
+                return match &self.crypto {
+                    Some(crypto) => Ok(crypto.keys.clone()),
+                    None if self.wrong_password => Err(Error::WrongPasswordOrCorruptData),
+                    None => Err(Error::NeedPassword),
+                };
             };
             self.derive_crypto(password, key_cache)
                 .map(|crypto| crypto.keys)
@@ -475,6 +475,7 @@ impl FileHeader {
             }
         }
         let payload = FileHeader {
+            wrong_password: self.wrong_password,
             cut_short: false,
             history_lost: false,
             version: None,
@@ -1028,6 +1029,15 @@ impl Archive {
 impl member_batches::Family for Archive {
     type File = FileHeader;
     type Meta = ExtractedEntryMeta;
+
+    fn password_fits(&self, password: &[u8], options: &crate::ArchiveReadOptions<'_>) -> bool {
+        // A verdict that can't be had leaves the password unproven.
+        matches!(
+            self.password_verdict(password, options),
+            Ok(crate::password_check::PasswordVerdict::Correct)
+        )
+    }
+
     // Solid chains and the shared scratch need one session in archive order.
     fn needs_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool {
         options.rar50_scratch.is_some()
@@ -1645,8 +1655,6 @@ impl<'a> DecoderSession<'a> {
         file: &FileHeader,
         writer: &mut dyn Write,
     ) -> Result<()> {
-        // Read just the solid flag here; full header validation stays in decode.
-        let mut streaming_decoder = self.decoder.take_for_stream(file.is_solid());
         let (mut packed, keys) = file
             .packed_reader_with_allowance(
                 archive,
@@ -1655,6 +1663,8 @@ impl<'a> DecoderSession<'a> {
                 &self.allowance,
             )
             .map_err(|error| file.entry_error("reading", error))?;
+        // Read just the solid flag here; full header validation stays in decode.
+        let mut streaming_decoder = self.decoder.take_for_stream(file.is_solid());
         let result = file.stream_packed_with_crc_policy::<true>(
             &mut packed,
             keys.as_ref(),
@@ -1789,7 +1799,11 @@ fn validate_split_fragment(file: &FileHeader, password: Option<&[u8]>) -> Result
         crate::crypto::require_encryption()?;
     }
     if file.encrypted && password.is_none() && file.crypto.is_none() {
-        return Err(Error::NeedPassword);
+        return Err(if file.wrong_password {
+            Error::WrongPasswordOrCorruptData
+        } else {
+            Error::NeedPassword
+        });
     }
     Ok(())
 }
@@ -2347,6 +2361,7 @@ mod tests {
 
     fn plain_file(name: &[u8], data: &[u8], hash: Option<FileHash>) -> FileHeader {
         FileHeader {
+            wrong_password: false,
             cut_short: false,
             history_lost: false,
             version: None,
@@ -2981,6 +2996,7 @@ mod tests {
     fn constant_time_hash_comparison_keeps_hash_validation_behaviour() {
         let data = b"hash me";
         let file = FileHeader {
+            wrong_password: false,
             cut_short: false,
             history_lost: false,
             version: None,
@@ -3301,6 +3317,7 @@ mod tests {
                 rewrite_metadata_complete: true,
             },
             blocks: vec![Block::File(FileHeader {
+                wrong_password: false,
                 cut_short: false,
                 history_lost: false,
                 version: None,
@@ -3354,6 +3371,7 @@ mod tests {
 
     fn split_fragment_file(name: &[u8], hfl_flags: u64) -> FileHeader {
         FileHeader {
+            wrong_password: false,
             cut_short: false,
             history_lost: false,
             version: None,
