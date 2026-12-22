@@ -96,6 +96,33 @@ pub fn volume_names(first_name: &str, total: usize, version: &str) -> Result<Vec
         .collect()
 }
 
+/// The volumes of an older, longer set left past a new one of `total` written over it, to
+/// remove once that is written. A file that would be read as part of the new set but can't be
+/// tied to the old one is an error, thrown before anything is written.
+///
+/// `files` are the names in the folder. `identify(name)` returns a string that is the same for
+/// every name of one file, or undefined when nothing has the name, and `read(name)` a file's bytes.
+#[wasm_bindgen(js_name = leftoverVolumes)]
+pub fn leftover_volumes(
+    first_name: &str,
+    total: usize,
+    version: &str,
+    password: Option<Password>,
+    files: Vec<String>,
+    identify: js_sys::Function,
+    read: js_sys::Function,
+) -> Result<Vec<String>, JsValue> {
+    use rars_rs::volume_name::{for_writing, VolumeNaming};
+    let naming = VolumeNaming::of(parse_format(version)?);
+    let first = std::path::Path::new(first_name);
+    let password = password_bytes(password)?;
+    JsFolder::new(files, identify, read).leftovers(
+        |index| for_writing(first, naming, index, total),
+        total,
+        password.as_deref(),
+    )
+}
+
 /// The name of the first volume of the set in which `name` is a later one, from the names in
 /// its folder; undefined when it is not there, or a volume between them isn't. One that isn't
 /// named `.rar` may be some other program.
@@ -1605,6 +1632,78 @@ fn with_later_volumes<T>(
     }
 }
 
+/// The folder a volume set is written in, as the Node worker reaches it: by file name.
+struct JsFolder {
+    files: Vec<String>,
+    identify: js_sys::Function,
+    read: js_sys::Function,
+    /// What `identify` threw, raised in place of the error it caused.
+    raised: std::cell::RefCell<Option<JsValue>>,
+}
+
+impl JsFolder {
+    fn new(files: Vec<String>, identify: js_sys::Function, read: js_sys::Function) -> Self {
+        Self {
+            files,
+            identify,
+            read,
+            raised: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn leftovers(
+        &self,
+        name: impl Fn(usize) -> Option<std::path::PathBuf>,
+        total: usize,
+        password: Option<&[u8]>,
+    ) -> Result<Vec<String>, JsValue> {
+        rars_rs::old_volumes::leftover_volumes_in(self, name, total, password)
+            .map(|paths| {
+                paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect()
+            })
+            .map_err(|error| self.raised.take().unwrap_or_else(|| js_error(error)))
+    }
+
+    fn call(function: &js_sys::Function, path: &std::path::Path) -> Result<JsValue, JsValue> {
+        function.call1(&JsValue::NULL, &path.to_string_lossy().as_ref().into())
+    }
+}
+
+impl rars_rs::old_volumes::SetFolder for JsFolder {
+    type Identity = String;
+
+    fn exists(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        Self::call(&self.identify, path)
+            .map(|identity| !identity.is_undefined())
+            .map_err(|error| {
+                *self.raised.borrow_mut() = Some(error);
+                std::io::Error::other("identify raised an exception")
+            })
+    }
+
+    fn identity(&self, path: &std::path::Path) -> Option<String> {
+        Self::call(&self.identify, path).ok()?.as_string()
+    }
+
+    fn set_of(&self, volume: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let files = self.files.iter().map(Into::into);
+        rars_rs::volume_name::find_set_among(volume, files, self.identity(volume).is_some())
+    }
+
+    fn read(
+        &self,
+        path: &std::path::Path,
+        options: rars_rs::ArchiveReadOptions<'_>,
+    ) -> Option<rars_rs::Archive> {
+        let bytes = Self::call(&self.read, path).ok()?;
+        let bytes = bytes.dyn_into::<js_sys::Uint8Array>().ok()?.to_vec();
+        rars_rs::ArchiveReader::read_owned_with_options(bytes, options).ok()
+    }
+}
+
 /// The output directory as the Node worker sees it, for the link containment check.
 struct JsTree(js_sys::Function);
 
@@ -2293,6 +2392,19 @@ impl VolumeRepair {
         (0..self.inner.volume_count().map_err(js_error)?)
             .map(|index| self.inner.volume_name(index).map_err(js_error))
             .collect()
+    }
+
+    /// The volumes an older, longer set would leave past the repaired one, as
+    /// `leftoverVolumes` finds them.
+    pub fn leftovers(
+        &self,
+        files: Vec<String>,
+        identify: js_sys::Function,
+        read: js_sys::Function,
+    ) -> Result<Vec<String>, JsValue> {
+        let total = self.inner.volume_count().map_err(js_error)?;
+        let name = |index| self.inner.volume_name(index).ok().map(Into::into);
+        JsFolder::new(files, identify, read).leftovers(name, total, None)
     }
 
     /// The recovery volumes too damaged to use, by their place among the files added.

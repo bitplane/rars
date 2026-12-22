@@ -138,7 +138,10 @@ export class RarWriter {
   /**
    * Writes the archive, or with `volumeSize` every part of the set, and returns the paths
    * written. An existing file is refused unless `overwrite: true`; a set checks every part
-   * before writing any.
+   * before writing any. With `overwrite: true`, the volumes a longer set there had past the
+   * new ones are removed too, once their headers, opened with this writer's password, show
+   * they follow on from the ones replaced; any other file that would be read as part of the
+   * new set refuses it, before anything is written.
    */
   writeTo(path: NodePath, options?: OperationOptions & { overwrite?: boolean }): Promise<readonly string[]>;
   close(): void;
@@ -174,7 +177,8 @@ export function repair(
  *
  * With `output`, a directory made if need be, the volumes are written there under their
  * `name` and `data` is undefined; an existing file is refused, before anything is written,
- * unless `overwrite: true`. Volumes a longer set there had past them are left alone.
+ * unless `overwrite: true`, which also removes the volumes a longer set there had past them,
+ * as `writeTo()` does.
  */
 export function repairVolumes(
   inputs: readonly NodeRarInput[],

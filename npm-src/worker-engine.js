@@ -302,12 +302,14 @@ async function repairVolumes(wasm, { sources, names, output, overwrite }, platfo
     // An existing file is refused before the work, not after it.
     const paths = repair.names().map((name) => platform.within(output, name));
     if (!overwrite) for (const file of paths) await platform.refuseExisting(file);
+    const leftovers = overwrite ? repair.leftovers(...await platform.setFolder(output)) : [];
     const volumes = repair.repair();
     await platform.makeDirectory(output);
     for (const [index, volume] of volumes.entries()) {
       await platform.writeAtomic(paths[index], volume.data, overwrite);
       volume.data = undefined;
     }
+    for (const name of leftovers) await platform.remove(platform.within(output, name));
     return { volumes, damagedRecovery };
   } finally {
     repair.free();
@@ -457,7 +459,8 @@ export function startWorker(port, wasm, platform) {
           result = [payload.path];
         } else {
           const parts = await build(wasm, payload, platform, true, report);
-          result = await platform.writeVolumes(payload.path, parts, payload.writerOptions.version, payload.overwrite);
+          result = await platform.writeVolumes(payload.path, parts, payload.writerOptions.version, payload.overwrite,
+            payload.writerOptions.password);
         }
       } else {
         throw new Error(`unknown worker operation: ${operation}`);

@@ -58,6 +58,25 @@ function linkOrCopy(source, target) {
   return false;
 }
 
+// What the core asks of the folder a volume set goes into, to find what an older, longer
+// set leaves past the new one: the names in it, which file a name is, and a file's bytes.
+async function setFolder(directory) {
+  const fsSync = require("node:fs");
+  const quiet = { bigint: true, throwIfNoEntry: false };
+  return [
+    await fs.readdir(directory).catch(() => []),
+    (name) => {
+      const file = path.join(directory, name);
+      let found = fsSync.lstatSync(file, quiet);
+      if (found === undefined) return undefined;
+      // A link that leads nowhere is still there.
+      try { found = fsSync.statSync(file, quiet) ?? found; } catch {}
+      return `${found.dev}:${found.ino}`;
+    },
+    (name) => new Uint8Array(fsSync.readFileSync(path.join(directory, name))),
+  ];
+}
+
 let temporaries = 0;
 // A new name beside `target`. It leaves out the target's own, which can be as long as the
 // file system allows.
@@ -388,13 +407,21 @@ startWorker({
   writeAtomic,
   refuseExisting,
   extractor,
+  setFolder,
+  remove: (file) => fs.rm(file, { force: true }),
   nextVolume,
   posix: process.platform !== "win32",
-  async writeVolumes(firstPath, parts, format, overwrite) {
+  async writeVolumes(firstPath, parts, format, overwrite, password) {
     // Validate the whole set before publishing any volume.
     const paths = volumePaths(firstPath, parts.length, format);
     if (!overwrite) for (const file of paths) await refuseExisting(file);
+    const directory = path.dirname(firstPath);
+    const leftovers = overwrite
+      ? wasm.leftoverVolumes(path.basename(firstPath), parts.length, format, password,
+        ...await setFolder(directory))
+      : [];
     await Promise.all(parts.map((part, index) => writeAtomic(paths[index], part, overwrite)));
+    for (const name of leftovers) await fs.rm(path.join(directory, name), { force: true });
     return paths;
   },
 });

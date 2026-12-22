@@ -122,6 +122,20 @@ pub fn find_set(volume: &Path) -> Vec<PathBuf> {
     set.into_iter().map(|place| place.path).collect()
 }
 
+/// [`find_set`] for a caller that lists the folder itself: `files` are the names in it, and
+/// `there` is whether `volume` is one of them. A self-extracting first volume may be some other
+/// program, which is left to check.
+pub fn find_set_among(
+    volume: &Path,
+    files: impl IntoIterator<Item = OsString>,
+    there: bool,
+) -> Vec<PathBuf> {
+    named_as_set(volume, files.into_iter().collect(), there)
+        .into_iter()
+        .map(|place| place.path)
+        .collect()
+}
+
 /// The first volume of the set in which `volume` is a later one, or `None` if it is missing, or a
 /// volume between the two is, as unrar goes back only through volumes that are there. `None` too
 /// for a first volume, whose folder isn't read.
