@@ -67,7 +67,9 @@ impl Archive {
             let (comments, links, encrypted) = &mut read[set_member.volume_index];
             let at = set_member.index_in_volume;
             let comment = comments[at].take();
-            let legacy_link = links[at].take();
+            let legacy_link = links[at]
+                .take()
+                .filter(|_| crate::output_links::is_legacy_symlink_member(&set_member.member.meta));
             let comment_encrypted = encrypted[at];
             let member = set_member.member;
             let legacy_unicode_name = match &member.detail {
@@ -93,6 +95,8 @@ impl Archive {
                 .transpose()?;
             let link = member.supported_redirection().cloned();
             let retained_link = link.as_ref().map(|_| member.clone());
+            // A BeOS member with a symlink's mode is the file extraction writes.
+            let symlink_mode = member.is_legacy_unix_symlink();
             let info = member.meta;
             // A builder mode is Unix metadata, not generic archive attributes.
             // Reuse extraction's host rules: e.g. legacy host 1 is DOS, but
@@ -112,7 +116,7 @@ impl Archive {
                 && !(info.is_directory && unix_type == 0o040000);
             let reparse_point = attr_source == AttrSource::Dos && info.file_attr & 0x400 != 0;
             if link.is_none()
-                && legacy_link.is_none()
+                && !symlink_mode
                 && (info.is_redirection
                     || unsupported_type
                     || reparse_point

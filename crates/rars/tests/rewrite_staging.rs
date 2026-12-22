@@ -1553,6 +1553,15 @@ fn push_legacy_block(out: &mut Vec<u8>, kind: u8, flags: u16, fields: &[u8]) {
 /// An archive laid out as RAR 3.x writes one with `-m0`: stored files with
 /// unpacker 20, yet with extended times.
 fn rar3_stored_archive(files: &[(&[u8], &[u8])]) -> Vec<u8> {
+    // An odd-second mtime with a fraction, then ctime and atime.
+    let mut times = 0xf880u16.to_le_bytes().to_vec();
+    times.extend_from_slice(&[0x40, 0x42, 0x0f]);
+    times.extend_from_slice(&0x5022_1882u32.to_le_bytes());
+    times.extend_from_slice(&0x5d83_a870u32.to_le_bytes());
+    rar3_stored_archive_with_times(files, &times)
+}
+
+fn rar3_stored_archive_with_times(files: &[(&[u8], &[u8])], times: &[u8]) -> Vec<u8> {
     let mut out = b"Rar!\x1a\x07\x00".to_vec();
     push_legacy_block(&mut out, 0x73, 0, &[0; 6]);
     for &(name, data) in files {
@@ -1566,11 +1575,7 @@ fn rar3_stored_archive(files: &[(&[u8], &[u8])]) -> Vec<u8> {
         fields.extend_from_slice(&(name.len() as u16).to_le_bytes());
         fields.extend_from_slice(&0o100644u32.to_le_bytes());
         fields.extend_from_slice(name);
-        // An odd-second mtime with a fraction, then ctime and atime.
-        fields.extend_from_slice(&0xf880u16.to_le_bytes());
-        fields.extend_from_slice(&[0x40, 0x42, 0x0f]);
-        fields.extend_from_slice(&0x5022_1882u32.to_le_bytes());
-        fields.extend_from_slice(&0x5d83_a870u32.to_le_bytes());
+        fields.extend_from_slice(times);
         push_legacy_block(&mut out, 0x74, 0x8000 | 0x1000 | 0x0020, &fields);
         out.extend_from_slice(data);
     }
@@ -1704,6 +1709,83 @@ fn set_legacy_host(archive: &mut [u8], name: &[u8], host: u8) {
         at += size + data;
     }
     panic!("no file header named {}", String::from_utf8_lossy(name));
+}
+
+/// Rewrites a set to a single archive, in its own format to `preserve` it or else as RAR 5.
+fn rewritten(source: &rars::Archive, later: &[rars::Archive], preserve: bool) -> rars::Archive {
+    let root = scratch::case("rewrite-whole");
+    let options = ArchiveReadOptions::default();
+    let (mut builder, payloads) = source.rewrite_builder(later, options, preserve).unwrap();
+    let staging = RewriteStaging {
+        directory: root.to_path_buf(),
+        max_staged_bytes: u64::MAX,
+    };
+    let bytes = source
+        .with_rewrite_payloads(
+            later,
+            &payloads,
+            options,
+            &staging,
+            None,
+            &mut builder,
+            |builder| builder.to_bytes(),
+        )
+        .unwrap();
+    ArchiveReader::read_owned(bytes).unwrap()
+}
+
+/// Extraction makes only a Unix host's symlink mode a link.
+#[test]
+fn a_beos_member_with_a_symlinks_mode_is_rewritten_as_the_file_it_extracts_as() {
+    for solid in [false, true] {
+        let mut builder = Builder::new(ArchiveVersion::Rar29).solid(solid);
+        for name in [&b"before"[..], b"beos", b"unix"] {
+            let mode = if name == b"before" {
+                0o100644
+            } else {
+                0o120777
+            };
+            builder
+                .add_bytes(name.to_vec(), b"target".to_vec(), None, Some(mode))
+                .unwrap();
+        }
+        let mut bytes = builder.to_bytes().unwrap();
+        set_legacy_host(&mut bytes, b"beos", 5);
+        let source = ArchiveReader::read_owned(bytes).unwrap();
+
+        let converted = rewritten(&source, &[], false);
+        let members: Vec<_> = converted.members().collect();
+        assert!(!members[1].meta.is_redirection);
+        assert_eq!(members[1].meta.file_attr, 0o100777);
+        assert_eq!(
+            converted.read_member(b"beos", None).unwrap().unwrap(),
+            b"target"
+        );
+        let link = members[2].supported_redirection().unwrap();
+        assert_eq!(link.target_name, b"target");
+    }
+}
+
+/// RAR 5 has nowhere to put the fourth time a RAR 3 header can hold.
+#[test]
+fn an_archival_time_is_kept_by_a_preserving_rewrite_and_dropped_by_conversion() {
+    let mut times = 0x8008u16.to_le_bytes().to_vec();
+    times.extend_from_slice(&0x5022_1882u32.to_le_bytes());
+    let bytes = rar3_stored_archive_with_times(&[(b"file", b"data")], &times);
+    let source = ArchiveReader::read_owned(bytes).unwrap();
+    let modified = source.members().next().unwrap().meta.modification_time();
+    assert!(modified.is_some());
+    let converted = rewritten(&source, &[], false);
+    let written = member_times(&converted).pop().unwrap().1;
+    assert_eq!(written.modified, modified);
+    assert_eq!((written.created, written.accessed), (None, None));
+    let kept = rewritten(&source, &[], true);
+    let raw = |archive: &rars::Archive| {
+        let file = archive.as_rar15_40().unwrap().files().next().unwrap();
+        file.ext_time.clone()
+    };
+    assert_eq!(raw(&source), times);
+    assert_eq!(raw(&kept), times);
 }
 
 fn hosts_and_attributes(archive: &rars::Archive) -> Vec<(Vec<u8>, Option<u64>, u64)> {

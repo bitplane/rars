@@ -318,13 +318,7 @@ impl TimeRecord {
         let flags = u16::from_le_bytes(raw.get(..2).ok_or_else(invalid)?.try_into().unwrap());
         let mut at = 2;
         let mut times = [None; 3];
-        // Fourth legacy slot is archival time. It has no RAR5 counterpart.
-        if flags & 8 != 0 {
-            return Err(Error::InvalidArgument(
-                "legacy archival time has no supported RAR5 representation",
-            ));
-        }
-        for (index, slot) in times.iter_mut().enumerate() {
+        for index in 0..4 {
             let mode = (flags >> (12 - index * 4)) & 15;
             if mode & 8 == 0 {
                 continue;
@@ -346,6 +340,10 @@ impl TimeRecord {
             if ticks >= 10_000_000 {
                 return Err(invalid());
             }
+            // The fourth is the archival time, which nothing but this record can hold.
+            let Some(slot) = times.get_mut(index) else {
+                continue;
+            };
             let time = crate::timestamp::extracted_system_time(
                 crate::ArchiveFamily::Rar15To40,
                 Some(seconds),
@@ -574,17 +572,20 @@ mod tests {
     }
 
     #[test]
-    fn archival_time_is_preserved_natively_but_cannot_be_converted_to_rar5() {
+    fn archival_time_is_preserved_natively_and_dropped_by_conversion() {
         // Legacy extended-time flags place archival time in the low nibble.
         let mut raw = 0x0008u16.to_le_bytes().to_vec();
         raw.extend(0x5022_1882u32.to_le_bytes());
         validate_legacy_extended_times(&raw).unwrap();
+        assert_eq!(TimeRecord::legacy(&raw, None).unwrap(), None);
+        raw[1] |= 0x80;
+        let dos = Some(0x5022_1882);
         assert_eq!(
-            TimeRecord::legacy(&raw, None),
-            Err(Error::InvalidArgument(
-                "legacy archival time has no supported RAR5 representation"
-            ))
+            TimeRecord::legacy(&raw, dos).unwrap(),
+            TimeRecord::legacy(&0x8000u16.to_le_bytes(), dos).unwrap()
         );
+        raw.pop();
+        assert!(TimeRecord::legacy(&raw, dos).is_err());
     }
 
     #[test]
