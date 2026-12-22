@@ -11,9 +11,9 @@ use crate::codec::rar20::{
     EncodeOptions as Rar20EncodeOptions, Unpack20Encoder,
 };
 use crate::codec::rar29::{
-    named_filter_segments, unpack29_encode_literals, unpack29_encode_literals_with_options,
-    unpack29_encode_literals_with_options_and_progress, ChainEngine,
-    EncodeOptions as Rar29EncodeOptions, PpmdModelSize, Unpack29Encoder,
+    named_filter_segments, unpack29_encode, unpack29_encode_with_options,
+    unpack29_encode_with_options_and_progress, ChainEngine, EncodeOptions as Rar29EncodeOptions,
+    PpmdModelSize, Unpack29Encoder,
 };
 use crate::crc32::Crc32;
 pub use crate::filter::{FilterKind, FilterPolicy, FilterSpec};
@@ -1372,7 +1372,7 @@ fn encode_rar29_lz_member(
     progress: Option<&WorkTracker<'_>>,
 ) -> Result<EncodedPayload> {
     let compressed = with_codec_progress(progress, |report| {
-        unpack29_encode_literals_with_options_and_progress(data, options, report)
+        unpack29_encode_with_options_and_progress(data, options, report)
     })?;
     if compressed.len() >= data.len() {
         return Ok(EncodedPayload::stored());
@@ -1644,11 +1644,9 @@ impl crate::filter_search::OwnedSearch for Rar29Search {
     ) -> Result<Buffer<u8>> {
         let options = self.sample_options(data, options);
         match progress {
-            Some(progress) => {
-                unpack29_encode_literals_with_options_and_progress(data, options, progress)
-                    .map_err(map_codec_cancel)
-            }
-            None => unpack29_encode_literals_with_options(data, options).map_err(Error::from),
+            Some(progress) => unpack29_encode_with_options_and_progress(data, options, progress)
+                .map_err(map_codec_cancel),
+            None => unpack29_encode_with_options(data, options).map_err(Error::from),
         }
         .map(Buffer::from_vec)
     }
@@ -1850,7 +1848,7 @@ fn encode_rar29_auto_filtered_member_with_progress(
             )?;
             with_codec_progress(progress, |report| {
                 if filters.is_empty() {
-                    unpack29_encode_literals_with_options_and_progress(data, options, report)
+                    unpack29_encode_with_options_and_progress(data, options, report)
                 } else {
                     Unpack29Encoder::with_options(options).encode_member_with_filters_and_progress(
                         data,
@@ -1905,7 +1903,7 @@ fn encode_rar29_auto_filtered_member_with_progress(
             }
         } else {
             with_codec_progress(progress, |report| {
-                unpack29_encode_literals_with_options_and_progress(data, options, report)
+                unpack29_encode_with_options_and_progress(data, options, report)
             })?
         },
         method: lz_method,
@@ -2016,7 +2014,7 @@ fn text_trial(
         }
     };
     let lz = |options: Rar29EncodeOptions| {
-        run(&mut |report| unpack29_encode_literals_with_options_and_progress(data, options, report))
+        run(&mut |report| unpack29_encode_with_options_and_progress(data, options, report))
     };
     let screen = if exhaustive {
         options
@@ -3934,7 +3932,7 @@ fn probe_packed_len(
         ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40 => {
             // Every level asks the same question, so the probe looks at every
             // byte whichever level is writing.
-            unpack29_encode_literals_with_options_and_progress(
+            unpack29_encode_with_options_and_progress(
                 sample,
                 rar29_encode_options_for_level(Some(1))?
                     .with_skip_literal_runs(None)
@@ -5382,7 +5380,7 @@ fn encode_archive_comment(
         write_comment_header(&mut out, Some(comment))?;
         return Ok(out);
     }
-    let mut packed = unpack29_encode_literals(comment)?;
+    let mut packed = unpack29_encode(comment)?;
     // Behind encrypted headers RAR gives the comment a data salt apart from
     // the members' one.
     let mut own_keys = DataKeys::default();
@@ -10578,8 +10576,7 @@ mod tests {
         data.extend(std::iter::repeat_n(0xaa, AUTO_DELTA_EDGE_SKIP));
         let options = EncodeOptions::default();
 
-        let plain =
-            crate::codec::rar29::unpack29_encode_literals_with_options(&data, options).unwrap();
+        let plain = crate::codec::rar29::unpack29_encode_with_options(&data, options).unwrap();
         let ranged = encode_rar29_filtered_member(
             &data,
             FilterSpec::range(

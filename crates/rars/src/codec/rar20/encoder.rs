@@ -4,6 +4,7 @@ use super::super::{huffman, lz_slots, match_finder};
 use super::*;
 use crate::codec::bit_writer::BitWriter;
 use crate::codec::huffman::CodeTable;
+use crate::codec::lazy_parse::FoundMatch;
 use std::io::Read;
 use std::ops::ControlFlow;
 
@@ -18,15 +19,31 @@ type Rar20MatchFinder = match_finder::MatchFinder<3>;
 /// Takes packed bytes and how far into the member they reach; a break stops the coding.
 pub(crate) type PackedOut<'a> = &'a mut dyn FnMut(&[u8], usize) -> Result<ControlFlow<()>>;
 
-pub fn unpack20_encode_literals(input: &[u8]) -> Result<Vec<u8>> {
-    unpack20_encode_literals_with_options(input, EncodeOptions::default())
+pub fn unpack20_encode(input: &[u8]) -> Result<Vec<u8>> {
+    unpack20_encode_with_options(input, EncodeOptions::default())
 }
 
+pub fn unpack20_encode_with_options(input: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {
+    encode_member(input, &[], None, options, false, None)
+}
+
+#[deprecated(
+    since = "0.13.6",
+    note = "renamed unpack20_encode; leaves the public API in 0.14.0"
+)]
+pub fn unpack20_encode_literals(input: &[u8]) -> Result<Vec<u8>> {
+    unpack20_encode(input)
+}
+
+#[deprecated(
+    since = "0.13.6",
+    note = "renamed unpack20_encode_with_options; leaves the public API in 0.14.0"
+)]
 pub fn unpack20_encode_literals_with_options(
     input: &[u8],
     options: EncodeOptions,
 ) -> Result<Vec<u8>> {
-    encode_member(input, &[], None, options, false, None)
+    unpack20_encode_with_options(input, options)
 }
 
 pub fn unpack20_encode_auto(input: &[u8]) -> Result<Vec<u8>> {
@@ -624,8 +641,14 @@ fn code_lz_block(
 ) -> Result<BitWriter> {
     // Matches do not depend on prices, so every pass shares one search. A
     // fixed table is never re-parsed, so its greedy pass searches as it goes.
-    let matches = (options.optimal_parse && fixed_table.is_none())
-        .then(|| collect_match_lists(window, start, window.len(), options));
+    let matches = if options.optimal_parse && fixed_table.is_none() {
+        if progress.as_deref_mut().is_some_and(|report| !report(0)) {
+            return Err(Error::Cancelled);
+        }
+        Some(collect_match_lists(window, start, window.len(), options))
+    } else {
+        None
+    };
     let tokens = encode_tokens_with_progress(
         window,
         start,
@@ -1059,27 +1082,6 @@ fn runs_per_position(options: EncodeOptions) -> usize {
         .min(match_finder::TREE_MAX_RUNS)
 }
 
-/// A length and an offset in four bytes, since there is one per match found.
-#[derive(Debug, Clone, Copy)]
-struct FoundMatch(u32);
-
-impl FoundMatch {
-    const LENGTH_BITS: u32 = 9;
-
-    fn new(length: usize, offset: usize) -> Self {
-        debug_assert!(length <= MAX_ENCODER_MATCH_LENGTH && offset <= MAX_ENCODER_MATCH_OFFSET);
-        Self(((offset as u32) << Self::LENGTH_BITS) | length as u32)
-    }
-
-    fn length(self) -> usize {
-        (self.0 & ((1 << Self::LENGTH_BITS) - 1)) as usize
-    }
-
-    fn offset(self) -> usize {
-        (self.0 >> Self::LENGTH_BITS) as usize
-    }
-}
-
 /// A run reaching this far is taken without pricing the positions it covers.
 const NICE_MATCH_LENGTH: usize = MAX_ENCODER_MATCH_LENGTH;
 
@@ -1370,6 +1372,9 @@ fn encode_tokens_with_progress(
     mut progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Vec<EncodeToken>> {
     if let (Some(cost_model), Some(matches)) = (cost_model, matches) {
+        if progress.is_some_and(|report| !report(combined.len() - start)) {
+            return Err(Error::Cancelled);
+        }
         return Ok(encode_tokens_optimal(
             combined,
             start,

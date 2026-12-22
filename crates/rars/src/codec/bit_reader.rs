@@ -77,21 +77,6 @@ impl<F: BitFormat> BitReader<F> {
         Ok(())
     }
 
-    /// Adds `input` after what is left unread, dropping the bytes already read.
-    pub(super) fn append(&mut self, input: &[u8]) -> Result<()> {
-        self.compact();
-        self.input.extend_from_slice(input)
-    }
-
-    fn compact(&mut self) {
-        let bytes = self.bit_pos / 8;
-        if bytes == 0 {
-            return;
-        }
-        self.input.discard_prefix(bytes);
-        self.bit_pos -= bytes * 8;
-    }
-
     #[inline]
     pub(super) fn read_bit(&mut self) -> Result<u8> {
         let byte = *self
@@ -172,6 +157,24 @@ impl<F: BitFormat> BitReader<F> {
             .saturating_sub(bit_offset)
             .min(15);
         (peek, available)
+    }
+}
+
+#[cfg(test)]
+impl<F: BitFormat> BitReader<F> {
+    /// Adds `input` after what is left unread, dropping the bytes already read.
+    pub(super) fn append(&mut self, input: &[u8]) -> Result<()> {
+        self.compact();
+        self.input.extend_from_slice(input)
+    }
+
+    fn compact(&mut self) {
+        let bytes = self.bit_pos / 8;
+        if bytes == 0 {
+            return;
+        }
+        self.input.discard_prefix(bytes);
+        self.bit_pos -= bytes * 8;
     }
 }
 

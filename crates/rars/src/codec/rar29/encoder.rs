@@ -6,7 +6,7 @@ use super::*;
 use crate::codec::bit_writer::BitWriter;
 use crate::codec::byte_stats::{byte_counts, counts_entropy};
 use crate::codec::huffman::{level_tokens_against, CodeTable, LevelToken, LevelTokens};
-use crate::codec::lazy_parse::{self, MatchCandidate};
+use crate::codec::lazy_parse::{self, FoundMatch, MatchCandidate};
 use std::io::Read;
 use std::ops::ControlFlow;
 
@@ -16,7 +16,7 @@ const MAX_VM_FILTER_BLOCK_SIZE: usize = 128 * 1024;
 // decoders.
 pub(crate) const MAX_VM_DELTA_FILTER_BLOCK_SIZE: usize = 120_000;
 const MAX_VM_AUDIO_FILTER_BLOCK_SIZE: usize = 120_000;
-const MAX_ENCODER_MATCH_OFFSET: usize = 1024 * 1024;
+const DEFAULT_MATCH_DISTANCE: usize = 1024 * 1024;
 const MAX_ENCODER_MATCH_LENGTH: usize = 258;
 const MAX_MATCH_CANDIDATES: usize = 256;
 const MAX_PPMD_MATCH_LENGTH: usize = 255;
@@ -298,18 +298,15 @@ const RAR3_AUDIO_FILTER_BYTECODE: &[u8] = &[
     0x26, 0xcc, 0x64, 0x8a, 0x62, 0x71, 0xa2, 0xb8,
 ];
 
-pub fn unpack29_encode_literals(input: &[u8]) -> Result<Vec<u8>> {
+pub fn unpack29_encode(input: &[u8]) -> Result<Vec<u8>> {
     encode_member(input, &[])
 }
 
-pub fn unpack29_encode_literals_with_options(
-    input: &[u8],
-    options: EncodeOptions,
-) -> Result<Vec<u8>> {
+pub fn unpack29_encode_with_options(input: &[u8], options: EncodeOptions) -> Result<Vec<u8>> {
     encode_member_with_options(input, &[], options)
 }
 
-pub(crate) fn unpack29_encode_literals_with_options_and_progress(
+pub(crate) fn unpack29_encode_with_options_and_progress(
     input: &[u8],
     options: EncodeOptions,
     progress: &mut dyn FnMut(usize) -> bool,
@@ -317,8 +314,27 @@ pub(crate) fn unpack29_encode_literals_with_options_and_progress(
     encode_member_with_options_and_progress(input, &[], options, &mut [0; TABLE_COUNT], progress)
 }
 
+#[deprecated(
+    since = "0.13.6",
+    note = "renamed unpack29_encode; leaves the public API in 0.14.0"
+)]
+pub fn unpack29_encode_literals(input: &[u8]) -> Result<Vec<u8>> {
+    unpack29_encode(input)
+}
+
+#[deprecated(
+    since = "0.13.6",
+    note = "renamed unpack29_encode_with_options; leaves the public API in 0.14.0"
+)]
+pub fn unpack29_encode_literals_with_options(
+    input: &[u8],
+    options: EncodeOptions,
+) -> Result<Vec<u8>> {
+    unpack29_encode_with_options(input, options)
+}
+
 pub fn unpack29_encode_ppmd_literals(input: &[u8]) -> Result<Vec<u8>> {
-    encode_ppmd_member(input, false, None, 0)
+    encode_ppmd_block(input, false, None, 0)
 }
 
 /// One member as PPMd, filtered first when `filter` is given, starting a
@@ -363,7 +379,7 @@ pub(crate) fn unpack29_encode_ppmd_with_progress(
 /// that reaches further back than the header promises lands on whatever the
 /// decoder still happens to hold, and unrar fails the member on its checksum.
 pub fn unpack29_encode_ppmd(input: &[u8], max_match_distance: usize) -> Result<Vec<u8>> {
-    encode_ppmd_member(input, true, None, max_match_distance)
+    encode_ppmd_block(input, true, None, max_match_distance)
 }
 
 pub fn unpack29_encode_ppmd_with_filter(
@@ -383,7 +399,7 @@ fn encode_ppmd_filtered_member(
     let filters = split_large_filter(input.len(), filter)?;
     let filtered = filtered_members(input, 0, &filters)?;
     let mut declared = PpmdFilters::applied(filtered.records);
-    encode_ppmd_member(
+    encode_ppmd_block(
         &filtered.data,
         lz_escapes,
         Some(&mut declared),
@@ -466,14 +482,7 @@ fn filter_window(
             if !x86_offsets_invert(filter.kind, &range) {
                 continue;
             }
-            let filtered = filter_in_place(data, offset, filter)?;
-            group_records.push(OwnedVmFilterRecord {
-                block_start: filtered.block_start,
-                block_size: filtered.block_size,
-                init_regs: filtered.init_regs,
-                code: filtered.code,
-                global_data: Vec::new(),
-            });
+            group_records.push(filter_in_place(data, offset, filter)?);
         }
         group_records.reverse();
         records.extend(group_records);
@@ -654,15 +663,6 @@ struct OwnedVmFilterRecord {
     global_data: Vec<u8>,
 }
 
-fn encode_ppmd_member(
-    input: &[u8],
-    lz_escapes: bool,
-    filters: Option<&mut PpmdFilters>,
-    max_match_distance: usize,
-) -> Result<Vec<u8>> {
-    encode_ppmd_block(input, lz_escapes, filters, max_match_distance)
-}
-
 fn encode_ppmd_block(
     input: &[u8],
     lz_escapes: bool,
@@ -841,19 +841,12 @@ fn rar29_filter(kind: crate::FilterKind) -> Result<Rar29Filter> {
         .map_err(|_| Error::InvalidData("the RAR 2.9 family has no program for this filter"))
 }
 
-struct FilteredMember {
-    block_start: usize,
-    block_size: usize,
-    init_regs: Vec<(usize, u32)>,
-    code: &'static [u8],
-}
-
 /// In place, from `offset` on: copying the member per record made many-record members quadratic.
 fn filter_in_place(
     filtered: &mut [u8],
     offset: usize,
     filter: &crate::FilterSpec,
-) -> Result<FilteredMember> {
+) -> Result<OwnedVmFilterRecord> {
     let range = checked_filter_range(offset + filtered.len(), filter)?;
     if range.start < offset {
         return Err(Error::InvalidData("RAR 2.9 VM filter range is invalid"));
@@ -908,11 +901,12 @@ fn filter_in_place(
             (vec![(0, channels as u32)], RAR3_AUDIO_FILTER_BYTECODE)
         }
     };
-    Ok(FilteredMember {
+    Ok(OwnedVmFilterRecord {
         block_start: range.start,
         block_size: range.end - range.start,
         init_regs,
         code,
+        global_data: Vec::new(),
     })
 }
 
@@ -956,7 +950,7 @@ impl EncodeOptions {
             max_match_candidates,
             lazy_matching: false,
             lazy_lookahead: 1,
-            max_match_distance: MAX_ENCODER_MATCH_OFFSET,
+            max_match_distance: DEFAULT_MATCH_DISTANCE,
             block_size: None,
             optimal_parse_passes: 0,
             split_blocks: false,
@@ -1486,9 +1480,9 @@ pub(crate) type PackedOut<'a> = &'a mut dyn FnMut(&[u8], usize) -> Result<Contro
 pub(crate) type SegmentFilters<'a> =
     &'a mut dyn FnMut(&[u8], usize) -> Result<Vec<crate::FilterSpec>>;
 
-/// The bytes of [`unpack29_encode_literals_with_options`], or with `filters` of [`Unpack29Encoder::encode_member_with_filters`], without holding the member.
+/// The bytes of [`unpack29_encode_with_options`], or with `filters` of [`Unpack29Encoder::encode_member_with_filters`], without holding the member.
 #[cfg(test)]
-pub(crate) fn unpack29_encode_literals_streamed(
+pub(crate) fn unpack29_encode_streamed(
     input: &mut dyn Read,
     len: usize,
     options: EncodeOptions,
@@ -3658,7 +3652,7 @@ type Declare<'a> = &'a mut dyn FnMut(&mut PpmdEncoder, usize, usize) -> Result<(
 /// declared anywhere in the stream, and gives its start relative to where it
 /// is declared. Declaring every record before the first byte needs the whole
 /// member filtered first, and works only while the reader can hold every
-/// record pending at once: our decoder takes 8192, which a named filter's
+/// record pending at once: our decoder takes 8193, which a named filter's
 /// 120,000-byte records pass before a member is 1 GB. Declared as the coder
 /// reaches it, each record is applied and dropped long before the next
 /// arrives, and a member read whole codes to the bytes a streamed one does.
@@ -4153,7 +4147,7 @@ impl PpmdWalk {
         finder: &impl Candidates,
         max_match_distance: usize,
     ) -> Option<Self> {
-        let max_offset = pos.min(0x1000001).min(MAX_HISTORY).min(max_match_distance);
+        let max_offset = pos.min(MAX_HISTORY).min(max_match_distance);
         let max_length = (input.len() - pos).min(MAX_PPMD_MATCH_LENGTH);
         if max_offset < 2 || max_length < MIN_PPMD_MATCH_LENGTH {
             return None;

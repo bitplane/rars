@@ -805,8 +805,7 @@ impl CommentHeader {
                     allowance,
                 )?;
                 decoder.read_control = control;
-                let mut reader = PackedReader::Plain(LazyChain::bytes(packed));
-                decoder.decode_member_from_reader(&mut reader, target, writer)?;
+                decoder.decode_member_to(packed, target, writer)?;
             } else {
                 return Err(Error::UnsupportedCompression {
                     family: "RAR 1.5 comment",
@@ -4571,12 +4570,12 @@ mod tests {
             (
                 20,
                 0x31,
-                crate::codec::rar20::unpack20_encode_literals(text).unwrap(),
+                crate::codec::rar20::unpack20_encode(text).unwrap(),
             ),
             (
                 26,
                 0x31,
-                crate::codec::rar20::unpack20_encode_literals(text).unwrap(),
+                crate::codec::rar20::unpack20_encode(text).unwrap(),
             ),
         ] {
             let mut block = block_header_with(0);

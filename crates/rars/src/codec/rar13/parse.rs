@@ -130,21 +130,6 @@ fn price(bits: Option<usize>) -> u32 {
     bits.map_or(UNPRICED, |bits| bits as u32 * BIT)
 }
 
-/// The literal codebook the decoder picks for `avr_plc`.
-pub(super) fn literal_codebook(avr_plc: u32) -> (u32, &'static [u16], &'static [u16]) {
-    if avr_plc > 0x75ff {
-        (8, DEC_HF4, POS_HF4)
-    } else if avr_plc > 0x5dff {
-        (6, DEC_HF3, POS_HF3)
-    } else if avr_plc > 0x35ff {
-        (5, DEC_HF2, POS_HF2)
-    } else if avr_plc > 0x0dff {
-        (5, DEC_HF1, POS_HF1)
-    } else {
-        (4, DEC_HF0, POS_HF0)
-    }
-}
-
 /// The cheapest way found to a position, and the distances it remembers.
 #[derive(Clone, Copy, Debug)]
 struct Node {
@@ -318,8 +303,7 @@ impl Unpack15Encoder {
             MatchToken::OldDist(t) => {
                 self.old_dist[self.old_dist_ptr.wrapping_sub((t.short_code - 9) as usize) & 3]
                     == t.distance
-                    && old_dist_lz_length_code(t.length, t.distance, self.max_dist3, t.short_code)
-                        .is_some()
+                    && old_dist_lz_length_code(t.length, t.distance, self.max_dist3).is_some()
             }
             MatchToken::ShortLz(_) => true,
             MatchToken::LongLz(t) => long_lz_length_code_for_distance(t, self.max_dist3).is_some(),
@@ -404,11 +388,10 @@ impl Unpack15Encoder {
                 longest = longest.max(found);
                 for length in lengths(3, found) {
                     let length = length as u32;
-                    if !old_dist_lz_is_encodable(length, distance, short_code) {
+                    if !old_dist_lz_is_encodable(length, distance) {
                         continue;
                     }
-                    let Some(code) =
-                        old_dist_lz_length_code(length, distance, prices.max_dist3, short_code)
+                    let Some(code) = old_dist_lz_length_code(length, distance, prices.max_dist3)
                     else {
                         continue;
                     };

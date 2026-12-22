@@ -651,8 +651,8 @@ mod tests {
         for version in [15, 20, 29] {
             let packed = match version {
                 15 => crate::codec::rar13::unpack15_encode(plain).unwrap(),
-                20 => crate::codec::rar20::unpack20_encode_literals(plain).unwrap(),
-                _ => crate::codec::rar29::unpack29_encode_literals(plain).unwrap(),
+                20 => crate::codec::rar20::unpack20_encode(plain).unwrap(),
+                _ => crate::codec::rar29::unpack29_encode(plain).unwrap(),
             };
             for encrypted in crate::test_features::encryption_cases() {
                 let payload = packed.clone();

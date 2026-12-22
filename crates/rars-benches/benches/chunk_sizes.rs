@@ -1,6 +1,6 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rars::codec::rar29::{
-    unpack29_encode_literals, EncodeOptions as Rar29EncodeOptions, Unpack29, Unpack29Encoder,
+    unpack29_encode, EncodeOptions as Rar29EncodeOptions, Unpack29, Unpack29Encoder,
 };
 use rars::codec::rar50::{
     DecodeMode, EncodeOptions as Rar50EncodeOptions, Unpack50Decoder, Unpack50Encoder,
@@ -148,7 +148,7 @@ fn bench_literal_baseline(c: &mut Criterion) {
             |b, data| {
                 b.iter(|| {
                     black_box(
-                        unpack29_encode_literals(black_box(data))
+                        unpack29_encode(black_box(data))
                             .expect("RAR 2.9 literal compression should succeed"),
                     )
                 });

@@ -6,9 +6,12 @@ pub(crate) use encoder::{
 };
 #[cfg(feature = "write")]
 pub use encoder::{
-    unpack20_encode_auto, unpack20_encode_auto_with_options, unpack20_encode_literals,
-    unpack20_encode_literals_with_options, EncodeOptions, Unpack20Encoder,
+    unpack20_encode, unpack20_encode_auto, unpack20_encode_auto_with_options,
+    unpack20_encode_with_options, EncodeOptions, Unpack20Encoder,
 };
+#[cfg(feature = "write")]
+#[allow(deprecated)]
+pub use encoder::{unpack20_encode_literals, unpack20_encode_literals_with_options};
 
 #[cfg(test)]
 mod bit_lookup_tests;
@@ -214,34 +217,18 @@ impl Reader20State {
         })
     }
     pub fn decode_member_owned(&mut self, input: &[u8], output_size: usize) -> Result<Buffer<u8>> {
-        self.read_control.check_codec()?;
-        let start = self.current_pos();
-        let target = start
-            .checked_add(output_size)
-            .ok_or(Error::InvalidData("RAR 2.0 output size overflows"))?;
-        self.prepare_history(output_size);
-        if !input.is_empty() {
-            self.bits = BitReader::with_allowance(&self.output.allowance());
-        }
-        self.bits.append(input)?;
-        let src = &mut std::io::empty();
-        self.decode_until(target, src).map_err(truncated)?;
-        self.read_last_tables(src)?;
-        let out = Buffer::copied(self.raw_range(start, target), &self.output.allowance())?;
-        self.keep_overrun()?;
-        self.finish_history();
+        let mut out = Buffer::new(&self.output.allowance());
+        self.decode_member_to(input, output_size, &mut out)?;
         Ok(out)
     }
 
     pub fn decode_member_to(
         &mut self,
-        input: &[u8],
+        mut input: &[u8],
         output_size: usize,
         out: &mut impl Write,
     ) -> Result<()> {
-        self.read_control.check_codec()?;
-        let decoded = self.decode_member_owned(input, output_size)?;
-        out.write_all(&decoded).map_err(Error::from)
+        self.decode_member_from_reader(&mut input, output_size, out)
     }
 
     pub fn decode_member_from_reader(
@@ -870,14 +857,6 @@ impl Reader20State {
         &self.output[rel_start..rel_end]
     }
 
-    fn prepare_history(&mut self, output_size: usize) {
-        // Reclaim deferred bytes before they could cause an allocation.
-        if output_size > self.output.capacity() - self.output.len() {
-            let current = self.current_pos();
-            self.trim_history(current, current);
-        }
-    }
-
     fn finish_history(&mut self) {
         // Amortize window moves across small members using existing capacity.
         if self.output.len().saturating_sub(MAX_HISTORY) >= HISTORY_TRIM_BATCH {
@@ -969,25 +948,14 @@ impl<const LOOKUP: bool> Huffman<LOOKUP> {
             );
         }
         let (peek, available) = bits.peek15();
-        match self.state.decode_peeked_checked(
+        let (symbol, len) = self.state.decode_peeked_checked(
             peek,
             available,
             "RAR 2.0 empty Huffman table",
             "RAR 2.0 invalid Huffman code",
-        ) {
-            Ok((symbol, len)) => {
-                bits.bit_pos += len;
-                Ok(symbol)
-            }
-            Err(error) => {
-                // RAR 2.0's original bitwise decoder consumed all available
-                // bits (up to 15) on failure, except for an empty table.
-                if !self.state.is_empty() {
-                    bits.bit_pos += available;
-                }
-                Err(error)
-            }
-        }
+        )?;
+        bits.bit_pos += len;
+        Ok(symbol)
     }
 }
 

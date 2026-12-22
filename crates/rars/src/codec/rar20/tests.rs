@@ -3,7 +3,7 @@ fn reader20_workspace_refusals_release_lz_audio_input_and_checkpoints() {
     use crate::codec::workspace::assert_each_refusal;
     let data = b"resource accounting for legacy audio and LZ\n".repeat(24);
     let streams = [
-        super::unpack20_encode_literals(&data).unwrap(),
+        super::unpack20_encode(&data).unwrap(),
         super::encode_audio_member(&data, 4).unwrap(),
     ];
     for packed in streams {
@@ -71,7 +71,7 @@ fn reader_decoding_stays_in_a_workspace_that_does_not_grow_with_the_member() {
 #[test]
 fn reader20_workspace_keeps_returned_data_charged_after_decoder_drop() {
     let data = b"owned legacy result".repeat(32);
-    let packed = unpack20_encode_literals(&data).unwrap();
+    let packed = unpack20_encode(&data).unwrap();
     let ledger = super::Allowance::limited(256 * 1024);
     let mut decoder = super::Reader20State::with_allowance(&ledger);
     let output = decoder.decode_member_owned(&packed, data.len()).unwrap();
@@ -86,11 +86,11 @@ fn reader20_workspace_keeps_returned_data_charged_after_decoder_drop() {
 #[test]
 fn cancellation_interrupts_buffered_symbol_work() {
     let data = b"cancellable legacy symbols ".repeat(16384);
-    let packed = unpack20_encode_literals(&data).unwrap();
+    let packed = unpack20_encode(&data).unwrap();
     let token = crate::ReadCancellation::new();
     let mut decoder = Unpack20::new();
     decoder.read_control = crate::read_control::ReadControl::new(Some(&token));
-    decoder.read_control.cancel_after_checks(3);
+    decoder.read_control.cancel_after_checks(7);
     assert_eq!(
         decoder.decode_member(&packed, data.len()).unwrap_err(),
         Error::Cancelled
@@ -100,7 +100,7 @@ fn cancellation_interrupts_buffered_symbol_work() {
 type Unpack20 = super::Reader20State;
 use super::{
     encode_tokens_with_progress, level_code_lengths_for_used_symbols, unpack20_decode,
-    unpack20_encode_literals, BitWriter, CostModel, EncodeOptions, EncodeToken, Error, Huffman,
+    unpack20_encode, BitWriter, CostModel, EncodeOptions, EncodeToken, Error, Huffman,
     Unpack20Encoder, LEVEL_COUNT,
 };
 
@@ -356,6 +356,16 @@ fn decoder_reports_truncated_tables_and_member_payloads() {
 }
 
 #[test]
+fn a_slice_that_ends_early_writes_what_it_held() {
+    let input = expected_text();
+    let mut decoder = Unpack20::new();
+    let mut out = Vec::new();
+    let result = decoder.decode_member_to(AUTOREJ_PACKED, input.len() + 1000, &mut out);
+    assert_eq!(result, Err(crate::codec::RAR20_ENDED_EARLY));
+    assert!(out.starts_with(&input));
+}
+
+#[test]
 fn rejects_a_table_repeat_without_a_previous_level() {
     let mut bits = BitWriter::default();
     bits.write_bits(0, 2); // LZ, new tables.
@@ -374,6 +384,7 @@ fn rejects_a_table_repeat_without_a_previous_level() {
 #[test]
 fn empty_member_does_not_try_to_decode_an_absent_main_table() {
     let mut decoder = Unpack20::new();
+    decoder.in_block = true;
     assert_eq!(decoder.decode_member(&[0; 5], 0).unwrap(), b"");
 
     decoder.audio_block = true;
@@ -735,7 +746,7 @@ fn audio_encoder_round_trips_interleaved_pcm_like_payload() {
 #[test]
 fn auto_encoder_uses_audio_when_it_beats_lz() {
     let input = interleaved_pcm_like_payload();
-    let lz = unpack20_encode_literals(&input).unwrap();
+    let lz = unpack20_encode(&input).unwrap();
     let auto = super::unpack20_encode_auto(&input).unwrap();
     let decoded = unpack20_decode(&auto, input.len()).unwrap();
 
@@ -802,6 +813,36 @@ fn encoder_checks_cancellation_during_refinement() {
         Error::Cancelled
     );
     assert_eq!(calls, 3);
+}
+
+#[test]
+fn the_optimal_parse_checks_cancellation_before_its_search_and_each_pass() {
+    let input = b"ABCDABCDABCD";
+    let encode = |stop: usize| {
+        let mut reports = Vec::new();
+        let result = super::unpack20_encode_auto_with_options_and_progress(
+            input,
+            EncodeOptions::default()
+                .with_try_audio(false)
+                .with_optimal_parse(true),
+            &mut |at| {
+                reports.push(at);
+                reports.len() < stop
+            },
+        );
+        (result, reports)
+    };
+    let (whole, reports) = encode(usize::MAX);
+    assert!(whole.is_ok());
+    assert_eq!(reports[0], 0);
+    // The first pass and the member end there, and a re-parse starts there.
+    let at_end = reports.iter().filter(|&&at| at == input.len()).count();
+    assert!(at_end > 2, "{reports:?}");
+    for stop in 1..=reports.len() {
+        let (result, seen) = encode(stop);
+        assert_eq!(result, Err(Error::Cancelled), "{stop}");
+        assert_eq!(seen, reports[..stop]);
+    }
 }
 
 #[test]
@@ -906,8 +947,8 @@ fn audio_encoder_rejects_channel_counts_outside_the_format() {
 fn default_encode_options_match_legacy_entry_points() {
     let input = b"rar20 option plumbing preserves default output ".repeat(128);
     assert_eq!(
-        unpack20_encode_literals(&input).unwrap(),
-        super::unpack20_encode_literals_with_options(&input, EncodeOptions::default()).unwrap()
+        unpack20_encode(&input).unwrap(),
+        super::unpack20_encode_with_options(&input, EncodeOptions::default()).unwrap()
     );
     assert_eq!(
         super::unpack20_encode_auto(&input).unwrap(),
@@ -1046,27 +1087,21 @@ fn decodes_back_to_back_fresh_audio_blocks() {
 }
 
 #[test]
-fn audio_member_reads_trailing_table_for_next_solid_member() {
-    let mut bits = BitWriter::default();
-    write_fresh_audio_block(&mut bits, 4, /*emit_end_sentinel=*/ true);
-    write_fresh_audio_block(&mut bits, 4, /*emit_end_sentinel=*/ false);
-    let packed = bits.finish();
+fn a_member_reads_the_trailing_table_for_the_next_solid_member() {
+    let [(_, lz), (_, audio)] = TRAILING_HEADER_BLOCKS;
+    for (own, next, next_is_audio) in [(lz, audio, true), (audio, lz, false)] {
+        let mut bits = BitWriter::default();
+        own(&mut bits, 4, true);
+        next(&mut bits, 0, false);
+        let packed = bits.finish();
 
-    let mut decoder = Unpack20::new();
-    assert_eq!(decoder.decode_member(&packed, 4).unwrap(), vec![0; 4]);
-    assert_eq!(decoder.decode_member(&[], 4).unwrap(), vec![0; 4]);
-}
-
-#[test]
-fn lz_member_reads_trailing_table_for_next_solid_member() {
-    let mut bits = BitWriter::default();
-    write_fresh_lz_zero_block(&mut bits, 4, true);
-    write_fresh_lz_zero_block(&mut bits, 4, false);
-    let packed = bits.finish();
-
-    let mut decoder = Unpack20::new();
-    assert_eq!(decoder.decode_member(&packed, 4).unwrap(), vec![0; 4]);
-    assert_eq!(decoder.decode_member(&[], 4).unwrap(), vec![0; 4]);
+        let mut decoder = Unpack20::new();
+        assert_eq!(decoder.decode_member(&packed, 4).unwrap(), vec![0; 4]);
+        assert_eq!(decoder.audio_block, next_is_audio);
+        // A zero bit is one zero symbol under either table; the member has
+        // no header of its own.
+        assert_eq!(decoder.decode_member(&[0], 4).unwrap(), vec![0; 4]);
+    }
 }
 
 #[test]
@@ -1390,7 +1425,7 @@ fn write_fresh_audio_block(bits: &mut BitWriter, samples: usize, emit_end_sentin
 #[test]
 fn encoder_emits_rar20_offset_one_matches_for_repeated_bytes() {
     let input = b"A".repeat(1024);
-    let packed = unpack20_encode_literals(&input).unwrap();
+    let packed = unpack20_encode(&input).unwrap();
 
     assert!(packed.len() < input.len() / 4);
     assert_eq!(unpack20_decode(&packed, input.len()).unwrap(), input);
@@ -1400,7 +1435,7 @@ fn encoder_emits_rar20_offset_one_matches_for_repeated_bytes() {
 fn encoder_emits_rar20_repeat_last_matches_for_regular_streams() {
     let input = b"\x00\x01\x02\x03".repeat(4096);
     let tokens = encode_tokens(&input, &[], EncodeOptions::default(), None);
-    let packed = unpack20_encode_literals(&input).unwrap();
+    let packed = unpack20_encode(&input).unwrap();
 
     assert!(tokens
         .iter()
@@ -1413,7 +1448,7 @@ fn encoder_emits_rar20_repeat_last_matches_for_regular_streams() {
 fn encoder_emits_rar20_minimum_length_fresh_matches() {
     let input = b"abcabc";
     let tokens = encode_tokens(input, &[], EncodeOptions::default(), None);
-    let packed = unpack20_encode_literals(input).unwrap();
+    let packed = unpack20_encode(input).unwrap();
 
     assert!(matches!(
         tokens.as_slice(),
@@ -1434,7 +1469,7 @@ fn encoder_emits_rar20_minimum_length_fresh_matches() {
 fn encoder_emits_rar20_short_offset_matches() {
     let input = b"abab";
     let tokens = encode_tokens(input, &[], EncodeOptions::default(), None);
-    let packed = unpack20_encode_literals(input).unwrap();
+    let packed = unpack20_encode(input).unwrap();
 
     assert!(matches!(
         tokens.as_slice(),
@@ -1451,7 +1486,7 @@ fn encoder_emits_rar20_short_offset_matches() {
 fn encoder_emits_rar20_old_offset_matches() {
     let input = b"abcdabcdXYZXYZwxyzwxyz";
     let tokens = encode_tokens(input, &[], EncodeOptions::default(), None);
-    let packed = unpack20_encode_literals(input).unwrap();
+    let packed = unpack20_encode(input).unwrap();
 
     assert!(tokens
         .iter()
@@ -1468,7 +1503,7 @@ fn encoder_finds_rar20_matches_beyond_near_offsets() {
     input.extend_from_slice(phrase);
     input.extend_from_slice(phrase);
     let tokens = encode_tokens(&input, &[], EncodeOptions::default(), None);
-    let packed = unpack20_encode_literals(&input).unwrap();
+    let packed = unpack20_encode(&input).unwrap();
 
     assert!(tokens.iter().any(|token| matches!(
         token,
@@ -1486,7 +1521,7 @@ fn encoder_finds_rar20_matches_beyond_near_offsets() {
 fn solid_encoder_emits_rar20_matches_against_previous_member_history() {
     let first = b"solid rar20 shared phrase alpha beta gamma ".repeat(4);
     let second = b"solid rar20 shared phrase alpha beta gamma ".repeat(2);
-    let independent = unpack20_encode_literals(&second).unwrap();
+    let independent = unpack20_encode(&second).unwrap();
     let mut encoder = Unpack20Encoder::new();
     let first_packed = encoder.encode_member(&first).unwrap();
     let second_packed = encoder.encode_member(&second).unwrap();
@@ -1520,12 +1555,10 @@ fn the_optimal_parse_never_loses_to_the_greedy_one() {
     let greedy_options = EncodeOptions::new(256)
         .with_lazy_matching(true)
         .with_lazy_lookahead(2);
-    let greedy = super::unpack20_encode_literals_with_options(&input, greedy_options).unwrap();
-    let optimal = super::unpack20_encode_literals_with_options(
-        &input,
-        greedy_options.with_optimal_parse(true),
-    )
-    .unwrap();
+    let greedy = super::unpack20_encode_with_options(&input, greedy_options).unwrap();
+    let optimal =
+        super::unpack20_encode_with_options(&input, greedy_options.with_optimal_parse(true))
+            .unwrap();
 
     assert!(
         optimal.len() <= greedy.len(),
@@ -1568,7 +1601,7 @@ fn the_optimal_parse_decodes_whatever_it_is_given() {
             .with_lazy_matching(true)
             .with_lazy_lookahead(2)
             .with_optimal_parse(true);
-        let packed = super::unpack20_encode_literals_with_options(&input, options).unwrap();
+        let packed = super::unpack20_encode_with_options(&input, options).unwrap();
         let mut decoder = Unpack20::new();
         assert_eq!(
             decoder.decode_member(&packed, input.len()).unwrap(),
@@ -1606,7 +1639,7 @@ fn solid_encoder_matches_immediately_after_rar20_table_boundary() {
     let phrase = b"rar20 table boundary match phrase with enough bytes ";
     let first = phrase.repeat(128);
     let second = phrase.repeat(8);
-    let independent = unpack20_encode_literals(&second).unwrap();
+    let independent = unpack20_encode(&second).unwrap();
     let mut encoder = Unpack20Encoder::new();
     let first_packed = encoder.encode_member(&first).unwrap();
     let second_packed = encoder.encode_member(&second).unwrap();
@@ -1630,7 +1663,7 @@ fn solid_encoder_carries_rar20_history_across_multiple_members() {
     let first = b"rar20 multi member solid seed ".repeat(512);
     let second = b"rar20 multi member solid seed with middle tail ".repeat(128);
     let third = b"with middle tail ".repeat(64);
-    let independent = unpack20_encode_literals(&third).unwrap();
+    let independent = unpack20_encode(&third).unwrap();
     let mut encoder = Unpack20Encoder::new();
     let first_packed = encoder.encode_member(&first).unwrap();
     let second_packed = encoder.encode_member(&second).unwrap();
@@ -1655,7 +1688,7 @@ fn solid_encoder_carries_rar20_history_across_multiple_members() {
 #[test]
 fn decode_member_to_streams_decoded_payload_through_writer_sink() {
     let input = b"abcabcabcabcabcabcabcabcabcabcabcabc";
-    let packed = unpack20_encode_literals(input).unwrap();
+    let packed = unpack20_encode(input).unwrap();
 
     let mut decoder = Unpack20::new();
     let mut sink = Vec::new();
@@ -1728,7 +1761,7 @@ fn priced_parses_code_to_the_unpruned_search_bytes() {
     let fingerprints: Vec<_> = cases
         .iter()
         .map(|&(input, options)| {
-            let packed = super::unpack20_encode_literals_with_options(input, options).unwrap();
+            let packed = super::unpack20_encode_with_options(input, options).unwrap();
             assert_eq!(unpack20_decode(&packed, input.len()).unwrap(), input);
             (packed.len(), crate::crc32::crc32(&packed))
         })
@@ -1774,7 +1807,7 @@ fn level_ladder_codes_to_the_bytes_it_always_has() {
             (&random[..], options),
             (&windowed[..], options.with_max_match_distance(16 * 1024)),
         ] {
-            let packed = super::unpack20_encode_literals_with_options(input, options).unwrap();
+            let packed = super::unpack20_encode_with_options(input, options).unwrap();
             assert_eq!(unpack20_decode(&packed, input.len()).unwrap(), input);
             fingerprints.push((packed.len(), crate::crc32::crc32(&packed)));
         }
@@ -1834,7 +1867,7 @@ fn shortest_path_levels_code_to_known_bytes() {
             .with_extra_priced_passes(extra)
             .with_try_audio(false);
         for input in [&text[..], &windowed[..]] {
-            let packed = super::unpack20_encode_literals_with_options(input, options).unwrap();
+            let packed = super::unpack20_encode_with_options(input, options).unwrap();
             assert_eq!(unpack20_decode(&packed, input.len()).unwrap(), input);
             fingerprints.push((packed.len(), crate::crc32::crc32(&packed)));
         }
