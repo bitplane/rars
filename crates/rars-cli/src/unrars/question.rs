@@ -137,15 +137,19 @@ impl Question {
 
     /// A line of stdin without its end.
     fn read_line(&self) -> rars::Result<Vec<u8>> {
-        let mut line = Vec::new();
-        match std::io::stdin().lock().read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => Err(self.stop(Stopped::Closed)),
-            Ok(_) => {
+        let line = crate::interrupt::wait_for(|| {
+            let mut line = Vec::new();
+            let read = std::io::stdin().lock().read_until(b'\n', &mut line);
+            read.map(|_| line)
+        });
+        match line {
+            Some(Ok(mut line)) if !line.is_empty() => {
                 for end in *b"\n\r" {
                     line.pop_if(|last| *last == end);
                 }
                 Ok(line)
             }
+            _ => Err(self.stop(Stopped::Closed)),
         }
     }
 

@@ -177,3 +177,34 @@ def test_ctrl_c_stops_without_a_traceback(tmp_path):
         process.wait()
     assert b"Traceback" not in stderr
     assert b"KeyboardInterrupt" not in stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("stop", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_removes_what_is_staged(tmp_path, stop):
+    builder = rars.RarBuilder(level=0, volume_size=100_000)
+    builder.add_bytes(os.urandom(300_000), "big.bin")
+    builder.write(tmp_path / "set.part01.rar")
+    # -vp waits for an answer with part of the member staged.
+    process = subprocess.Popen(
+        [installed_unrars(), "x", "-vp", "set.part01.rar", "out/"],
+        cwd=tmp_path,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        asked = b""
+        while not asked.endswith(b"[Q]uit "):
+            byte = process.stderr.read(1)
+            assert byte, asked
+            asked += byte
+        assert list((tmp_path / "out").iterdir())
+        process.send_signal(stop)
+        stderr = process.stderr.read()
+        assert process.wait(timeout=60) == -stop
+    finally:
+        process.kill()
+        process.wait()
+    assert stderr == b""
+    assert not list((tmp_path / "out").iterdir())

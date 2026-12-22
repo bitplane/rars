@@ -2,7 +2,7 @@ use crate::cli::RepairArgs;
 use crate::password::{classify_rars_error, with_password_prompt};
 use crate::progress::CliProgress;
 use crate::volumes::{refuse_existing, refuse_existing_set};
-use crate::{resolve_password_args, CliError, CliResult};
+use crate::{interrupt, resolve_password_args, CliError, CliResult};
 use rars::{Error, VolumeRepair, VolumeRepairState};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,10 +24,12 @@ pub(crate) fn cmd_repair(args: RepairArgs, progress: CliProgress) -> CliResult<(
     }
     let report = with_password_prompt(&mut password, |password| {
         progress.spinner("Repairing archive");
+        let _held = interrupt::hold();
         rars::ArchiveReader::repair_path_to_path_with_options(
             &paths[0],
             &paths[1],
-            rars::ArchiveReadOptions::with_optional_password(password),
+            rars::ArchiveReadOptions::with_optional_password(password)
+                .with_cancellation(interrupt::token()),
         )
         .inspect_err(|_| progress.clear())
     })?
@@ -102,6 +104,7 @@ fn cmd_repair_volumes(paths: &[PathBuf], overwrite: bool, progress: &CliProgress
         .repair_to(|volume| {
             progress.clear();
             let path = output(volume.index)?;
+            let _held = interrupt::hold();
             rars::publish::write_file(&path, volume.data)?;
             let path = path.display();
             match volume.state {

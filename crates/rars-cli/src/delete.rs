@@ -4,6 +4,7 @@ use crate::append;
 use crate::cli::DeleteArgs;
 use crate::error::{CliError, CliResult};
 use crate::input;
+use crate::interrupt;
 use crate::password::{self, password_bytes};
 use crate::progress::CliProgress;
 use std::path::Path;
@@ -65,6 +66,7 @@ pub(crate) fn cmd_delete(args: DeleteArgs, progress: CliProgress) -> CliResult<(
         resources = resources.with_temp_dir(directory);
     }
     progress.spinner("Preparing archive");
+    let _held = interrupt::hold();
     existing.write_over(
         builder,
         password_bytes(&password),

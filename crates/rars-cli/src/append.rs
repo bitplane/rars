@@ -266,7 +266,8 @@ impl Existing {
         let written = self.archive.with_rewrite_payloads(
             &[],
             &self.payloads,
-            ArchiveReadOptions::with_optional_password(password),
+            ArchiveReadOptions::with_optional_password(password)
+                .with_cancellation(crate::interrupt::token()),
             &staging,
             None,
             &mut builder,
