@@ -25,13 +25,12 @@ use super::filter_policy::{
     within_filter_reach,
 };
 use super::FilterPolicy;
-use crate::codec::packed_chain::SharedPackedIndex;
+use crate::codec::packed_chain::{PackedMatchFinder, SharedPackedIndex};
 use crate::codec::rar50::EncodeOptions;
 use crate::codec::rar50::{
-    filter_streaming_blocks_in_place, filtered_run_cuts, run_trees_workspace, seed_chain,
-    seed_chains, seed_run_tree, streaming_blocks_handing_on, streaming_blocks_in_window,
-    streaming_blocks_with_finder, streaming_blocks_with_tree, BlockCoding, BlockSplitter,
-    EncodeFilter, HandedTree, RunFinder,
+    ample_shared_matches, code_runs_on_shared_tree, filter_streaming_blocks_in_place,
+    least_shared_matches, shared_tree_bytes, streaming_blocks_handing_on,
+    streaming_blocks_with_finder, BlockCoding, BlockSplitter, EncodeFilter, HandedTree, TreeRun,
 };
 use crate::codec::workspace::{Allowance, Buffer};
 use crate::crc32::Crc32;
@@ -114,7 +113,7 @@ fn complete_jobs<T: Send, O: Send>(
     progress: &dyn CompressionProgress,
     map: impl Fn(usize, T, &dyn CompressionProgress) -> Result<O> + Sync + Send,
 ) -> Result<Vec<O>> {
-    complete_jobs_dispatched(slots, output, resources, progress, map, |slots, run| {
+    complete_jobs_dispatched(slots, output, resources, progress, map, |slots, run, _| {
         crate::parallel::for_each_mut(slots, |index, slot| run(index, slot, None));
     })
 }
@@ -130,14 +129,14 @@ fn complete_jobs_dispatched<T: Send, O: Send>(
     resources: &WriterResources,
     progress: &dyn CompressionProgress,
     map: impl Fn(usize, T, &dyn CompressionProgress) -> Result<O> + Sync + Send,
-    dispatch: impl FnOnce(&mut [JobSlot<T, O>], &RunSlot<'_, T, O>),
+    dispatch: impl FnOnce(&mut [JobSlot<T, O>], &RunSlot<'_, T, O>, &dyn CompressionProgress),
 ) -> Result<Vec<O>> {
     let batch = BatchProgress {
         progress,
         resources,
         stopped: AtomicBool::new(false),
     };
-    dispatch(&mut slots, &|index, (job, result), failed| {
+    let run = |index: usize, (job, result): &mut JobSlot<T, O>, failed: Option<Error>| {
         if batch.is_cancelled() {
             return;
         }
@@ -149,7 +148,8 @@ fn complete_jobs_dispatched<T: Send, O: Send>(
             batch.stopped.store(true, Ordering::Release);
         }
         *result = Some(mapped);
-    });
+    };
+    dispatch(&mut slots, &run, &batch);
     // Prefer the source/codec failure over cancellation caused by that failure.
     // Scan in job order, so scheduling does not choose which error we report.
     let mut failure = None;
@@ -214,14 +214,9 @@ struct BlockJob {
     blocks: Vec<(usize, usize, bool)>,
     /// Where the run starts in its member. Only filtered runs read it.
     offset: usize,
-    /// Where one run ends and the next starts in [`Self::data`], when the job codes
-    /// several runs of its member back to back: see [`runs_per_job`]. Each
-    /// run keeps its own filter search, filters and blocks, so only the tree
-    /// it would have seeded is saved.
-    seams: Vec<usize>,
-    /// Filters ranged over [`Self::data`], each inside one run. A run with any is
-    /// coded as one filtered stream, cut where its filter records fit rather
-    /// than at `blocks`.
+    /// Filters ranged over [`Self::data`]. A run with any is coded as one
+    /// filtered stream, cut where its filter records fit rather than at
+    /// `blocks`.
     filters: Vec<crate::FilterSpec>,
     /// In a solid run, where each member's bytes lie in [`Self::data`] and how far
     /// into the member they start. A solid run can hold several members, and
@@ -233,36 +228,32 @@ struct BlockJob {
     /// The run's part of a window and index it shares with other runs of its
     /// member in the wave. `window` is empty when this is set.
     shared: Option<SharedRun>,
-    /// Where in the run the member's short tail starts, when it was joined to
-    /// the last run and is to be coded as a job of its own once the filters
-    /// are chosen ([`split_tail`]).
-    tail: Option<usize>,
-    /// Searches a tree whatever its length: a tail cut from the run before it,
-    /// which would have parsed it on that run's tree.
-    tree: bool,
-    /// Hands the tree its last run parses on to the member's next job, which
-    /// a later wave codes, so that job need not seed one.
+    /// Hands the tree it parses on to its stream's next job, which a later
+    /// wave codes, so that job need not put its history in a tree again.
     hand_on: bool,
     /// The tree the member's job before this one handed on.
     handed: Option<HandedTree>,
 }
 
-/// A run's part of its group's window, and a finder standing where the run's
-/// own would: over the group's index for a run that walks chains, or the tree
-/// a run that searches one would have seeded.
+/// A run's part of its group's window, and for a run that walks chains a
+/// finder over the group's index standing where the run's own would.
 struct SharedRun {
     window: std::sync::Arc<Buffer<u8>>,
     /// Where the run starts and ends in `window`.
     start: usize,
     end: usize,
-    /// None for a run that seeds its own tree.
-    finder: Option<RunFinder>,
+    /// None for a run that searches a tree.
+    finder: Option<PackedMatchFinder>,
     /// Where the group's packed index starts in `window`. It covers no more
     /// than the runs that walk chains reach back over.
     index_start: usize,
     /// For a filtered run, the blocks it is coded in and their records. Its
     /// part of `window` already holds the filtered bytes.
     filtered: Option<crate::codec::rar50::FilteredRunBlocks>,
+    /// Where `window` starts in the stream the run is part of.
+    offset: usize,
+    /// The run's coded blocks, once it was coded on the wave's shared tree.
+    coded: Option<Buffer<Buffer<u8>>>,
 }
 
 /// The most a shared window holds. A packed index keeps positions in 32 bits
@@ -279,8 +270,8 @@ const SHARED_WINDOW_LIMIT: usize = u32::MAX as usize / 6;
 /// The output does not change. A run joins only when its own window would
 /// have used a packed index or a tree; its window is the group's cut off where
 /// the run ends, so positions past it stay out of reach. A run that searches a
-/// tree trims the window to a dictionary before its start and seeds its tree
-/// from there, as it would its own. A run that walks chains gets a finder
+/// tree reaches no further back than a dictionary before its start, as it
+/// would in its own. A run that walks chains gets a finder
 /// standing where the run's own would. The chains then hold extra positions
 /// only from before the run's own window, which its distance floor stops at,
 /// and its distance limit works out the same: a run whose own window starts
@@ -288,45 +279,41 @@ const SHARED_WINDOW_LIMIT: usize = u32::MAX as usize / 6;
 /// carries a whole dictionary of history.
 ///
 /// A filtered run's part of the window holds its filtered bytes, which is
-/// what its own window held and what later runs' histories hold. It joins
-/// only when it has history.
+/// what its own window held and what later runs' histories hold. Unless it
+/// goes on the wave's one tree, it joins only when it has history.
 ///
 /// In a solid `chain`, the wave's runs are consecutive runs of one stream
 /// that crosses members, so they group as one. A filtered run there already
 /// holds its filtered bytes and carries its blocks' records, and joins on the
 /// same terms.
 ///
-/// Returns, for each group outside a `chain`, the trees the wave seeds for
-/// its runs before they code.
+/// With `on_shared_tree`, every run that searches a tree goes into a window
+/// here, alone or not, to be coded from the wave's one tree
+/// ([`code_on_shared_tree`]).
 fn share_member_windows(
     jobs: &mut [BlockJob],
     plan: &CompressPlan,
     chain: bool,
+    on_shared_tree: bool,
     allowance: &Allowance,
-) -> Result<Vec<TreeRuns>> {
+) -> Result<()> {
     let options = plan.encode_options;
     if !options.optimal_parse {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let dictionary = options.max_match_distance;
     let own_window = |job: &BlockJob| job.start.min(dictionary) + job.data().len();
+    let searches_tree = |job: &BlockJob| {
+        let (window, start) = (own_window(job), job.start.min(dictionary));
+        crate::codec::rar50::searches_tree(window, start, options)
+    };
     let shareable = |job: &BlockJob| {
         let plain = job.filters.is_empty() && job.records.is_none();
         let (window, start) = (own_window(job), job.start.min(dictionary));
-        (plain || start != 0)
-            && (job.tree
-                || crate::codec::rar50::searches_tree(window, start, options)
-                || crate::codec::rar50::packed_index_fits(window, start, options))
-    };
-    // A run alone in its group shares nothing, but one that seeds a tree from
-    // history is still worth a group of its own: the wave seeds it on threads
-    // its own job would leave idle.
-    let seeds_alone = |job: &BlockJob| {
-        let (window, start) = (own_window(job), job.start.min(dictionary));
-        !chain
-            && start != 0
-            && crate::parallel::threads() > 1
-            && (job.tree || crate::codec::rar50::searches_tree(window, start, options))
+        (on_shared_tree && searches_tree(job))
+            || (plain || start != 0)
+                && (searches_tree(job)
+                    || crate::codec::rar50::packed_index_fits(window, start, options))
     };
     let next_to = |before: &BlockJob, after: &BlockJob| {
         chain || before.offset + before.data().len() == after.offset
@@ -365,7 +352,8 @@ fn share_member_windows(
                 group.push(index);
                 continue;
             }
-            if group.len() > 1 || group.first().is_some_and(|&only| seeds_alone(&jobs[only])) {
+            let alone = |&only: &usize| on_shared_tree && searches_tree(&jobs[only]);
+            if group.len() > 1 || group.first().is_some_and(alone) {
                 groups.push((std::mem::take(&mut group), window_len));
             }
             group.clear();
@@ -388,70 +376,16 @@ fn share_member_windows(
                 .iter()
                 .map(|&index| slots[index].take().expect("a run joins one group"))
                 .collect();
-            (group, indices, window_len, Ok(()))
+            (group, window_len, Ok(()))
         })
         .collect();
-    crate::parallel::for_each_mut(&mut builds, |_, (group, _, window_len, result)| {
+    crate::parallel::for_each_mut(&mut builds, |_, (group, window_len, result)| {
         *result = share_group(group, *window_len, options, allowance);
     });
-    for (_, _, _, result) in builds.iter_mut() {
-        std::mem::replace(result, Ok(()))?;
+    for (_, _, result) in builds {
+        result?;
     }
-    if chain {
-        return Ok(Vec::new());
-    }
-    Ok(builds
-        .into_iter()
-        .filter_map(|(group, indices, _, _)| TreeRuns::of(&group, &indices, options))
-        .collect())
-}
-
-/// The runs of a group that search a tree and have none yet, and how the wave
-/// seeds them ([`code_seeded_wave`]).
-struct TreeRuns {
-    window: std::sync::Arc<Buffer<u8>>,
-    /// Their jobs' indexes in the wave.
-    trees: Vec<usize>,
-    /// Where each starts and ends in `window`.
-    runs: Vec<std::ops::Range<usize>>,
-    /// [`seed_chains`] over `runs`.
-    chains: Vec<std::ops::Range<usize>>,
-}
-
-impl TreeRuns {
-    /// `None` where no run of `group`, the wave's jobs at `indices`, is seeded
-    /// before its job starts.
-    fn of(group: &[&mut BlockJob], indices: &[usize], options: EncodeOptions) -> Option<Self> {
-        let trees: Vec<usize> = (0..group.len())
-            .filter(|&index| {
-                group[index]
-                    .shared
-                    .as_ref()
-                    .is_some_and(|shared| shared.finder.is_none())
-            })
-            .collect();
-        let window = std::sync::Arc::clone(&group[*trees.first()?].shared.as_ref()?.window);
-        let runs: Vec<_> = trees
-            .iter()
-            .map(|&index| {
-                let shared = group[index].shared.as_ref().expect("a shared run");
-                debug_assert!(std::sync::Arc::ptr_eq(&shared.window, &window));
-                shared.start..shared.end
-            })
-            .collect();
-        let chains = seed_chains(&window, &runs, options);
-        (!chains.is_empty()).then(|| Self {
-            window,
-            trees: trees.into_iter().map(|index| indices[index]).collect(),
-            runs,
-            chains,
-        })
-    }
-
-    /// Whether a chain of several runs is seeded from a shared tree.
-    fn shares_a_tree(&self) -> bool {
-        self.chains.iter().any(|chain| chain.len() > 1)
-    }
+    Ok(())
 }
 
 fn share_group(
@@ -462,9 +396,16 @@ fn share_group(
 ) -> Result<()> {
     let dictionary = options.max_match_distance;
     let first = &group[0];
-    let history = &first.history()[first.start.saturating_sub(dictionary)..];
-    let mut window = Buffer::with_capacity(window_len, allowance)?;
-    window.extend_from_slice(history)?;
+    let offset = first.offset - first.start.min(dictionary);
+    let alone = group.len() == 1 && first.start <= dictionary;
+    let mut window = if alone {
+        // Its own window is already the group's.
+        std::mem::replace(&mut group[0].window, Buffer::new(allowance))
+    } else {
+        let mut window = Buffer::with_capacity(window_len, allowance)?;
+        window.extend_from_slice(&first.history()[first.start.saturating_sub(dictionary)..])?;
+        window
+    };
     let mut bounds = Vec::with_capacity(group.len());
     let mut at = Vec::with_capacity(group.len());
     // Each run's history, checked against the window once the runs before it
@@ -473,18 +414,25 @@ fn share_group(
     let mut histories = Vec::with_capacity(group.len());
     for job in group.iter_mut() {
         debug_assert!(!job.history_pending);
-        let start = window.len();
-        window.extend_from_slice(job.data())?;
+        let start = if alone {
+            job.start
+        } else {
+            let start = window.len();
+            window.extend_from_slice(job.data())?;
+            start
+        };
         let end = window.len();
         // Where the run's own collector would start: at the run, never past
         // where the run's window can insert.
         at.push(start.min(end.saturating_sub(3)));
         bounds.push((start, end));
         #[cfg(debug_assertions)]
-        histories.push(Buffer::copied(
-            &job.history()[job.start.saturating_sub(dictionary)..],
-            allowance,
-        )?);
+        histories.push(if alone {
+            Buffer::copied(&window[..start], allowance)?
+        } else {
+            let history = &job.history()[job.start.saturating_sub(dictionary)..];
+            Buffer::copied(history, allowance)?
+        });
         job.window = Buffer::new(allowance);
         job.start = 0;
     }
@@ -525,14 +473,12 @@ fn share_group(
             "a grouped run's history is the window before it"
         );
     }
-    // Only the runs that walk chains want the index; a run that searches a
-    // tree seeds its own from the window.
+    // Only the runs that walk chains want the index.
     let chains: Vec<bool> = bounds
         .iter()
-        .zip(group.iter())
-        .map(|(&(start, end), job)| {
+        .map(|&(start, end)| {
             let skip = start.saturating_sub(dictionary);
-            !job.tree && !crate::codec::rar50::searches_tree(end - skip, start - skip, options)
+            !crate::codec::rar50::searches_tree(end - skip, start - skip, options)
         })
         .collect();
     let chain_at: Vec<usize> = at
@@ -553,8 +499,7 @@ fn share_group(
         let chain_at: Vec<usize> = chain_at.iter().map(|&at| at - index_start).collect();
         SharedPackedIndex::finders_over(&window[index_start..], &chain_at, allowance)?
     }
-    .into_iter()
-    .map(RunFinder::Packed);
+    .into_iter();
     let window = std::sync::Arc::new(window);
     let runs = group.iter_mut().zip(bounds).zip(chains).zip(filtered);
     for (((job, (start, end)), chain), filtered) in runs {
@@ -566,6 +511,8 @@ fn share_group(
             finder,
             index_start,
             filtered,
+            offset,
+            coded: None,
         });
     }
     Ok(())
@@ -600,13 +547,10 @@ impl BlockJob {
             history_pending,
             blocks: Vec::with_capacity(0),
             offset,
-            seams: Vec::with_capacity(0),
             filters: Vec::with_capacity(0),
             segments: Vec::with_capacity(0),
             records: None,
             shared: None,
-            tail: None,
-            tree: false,
             hand_on: false,
             handed,
         })
@@ -657,78 +601,20 @@ impl BlockJob {
         )?)
     }
 
-    /// The runs this job codes, over `len` bytes of them: its run, or its
-    /// part of a shared window once the run has gone there.
-    fn runs(&self, len: usize) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-        let mut start = 0;
-        self.seams
-            .iter()
-            .copied()
-            .chain(std::iter::once(len))
-            .map(move |end| {
-                let run = start..end;
-                start = end;
-                run
-            })
-    }
-
     /// Transforms `bytes`, the job's data, into what its encode codes, and
-    /// returns the blocks it is coded in with their records. Each run is
-    /// filtered as [`filter_run_in_place`](crate::codec::rar50::filter_run_in_place)
-    /// filters a run that is a job of its own, and a run without filters
-    /// keeps its blocks, as it does when it is a job of its own.
+    /// returns the blocks it is coded in with their records.
     fn filter_in_place(
         &self,
         bytes: &mut [u8],
         allowance: &Allowance,
     ) -> crate::codec::Result<crate::codec::rar50::FilteredRunBlocks> {
-        let last = self.blocks.last().is_some_and(|&(_, _, last)| last);
-        if self.seams.is_empty() {
-            return crate::codec::rar50::filter_run_in_place(
-                bytes,
-                &self.filters,
-                self.offset,
-                last,
-                allowance,
-            );
-        }
-        let len = bytes.len();
-        let mut ends = Buffer::new(allowance);
-        let mut records = Buffer::new(allowance);
-        for run in self.runs(len) {
-            let mut filters = Buffer::new(allowance);
-            for spec in self.filters.iter() {
-                let range = spec.range.clone().unwrap_or(0..len);
-                let (start, end) = (range.start.max(run.start), range.end.min(run.end));
-                if start < end {
-                    filters.try_push(crate::FilterSpec::range(
-                        spec.kind,
-                        start - run.start..end - run.start,
-                    ))?;
-                }
-            }
-            if filters.is_empty() {
-                for &(_, end, last) in self.blocks.iter() {
-                    if run.start < end && end <= run.end {
-                        ends.try_push((end, last))?;
-                        records.try_push(Buffer::new(allowance))?;
-                    }
-                }
-                continue;
-            }
-            let (run_ends, run_records) = crate::codec::rar50::filter_run_in_place(
-                &mut bytes[run.clone()],
-                &filters,
-                self.offset + run.start,
-                last && run.end == len,
-                allowance,
-            )?;
-            for (&(end, last), block_records) in run_ends.iter().zip(run_records) {
-                ends.try_push((run.start + end, last))?;
-                records.try_push(block_records)?;
-            }
-        }
-        Ok((ends, records))
+        crate::codec::rar50::filter_run_in_place(
+            bytes,
+            &self.filters,
+            self.offset,
+            self.blocks.last().is_some_and(|&(_, _, last)| last),
+            allowance,
+        )
     }
 }
 
@@ -745,13 +631,9 @@ pub(super) fn run_size_for_distance(distance: usize) -> usize {
 /// A run is a dictionary long up to this, as at levels 1 to 3. A larger
 /// dictionary is cut into runs of this length instead, so a 32 MiB member at
 /// level 5's 16 MiB dictionary is eight runs rather than two, and eight
-/// threads code it (#546). A run that starts a job seeds a tree from the
-/// dictionary before it, a descent per byte, so a job of one short run costs
-/// more CPU than one of a whole dictionary. [`runs_per_job`] joins the runs
-/// back up a dictionary at a time where threads or memory are short, and a
-/// job that joins runs parses straight on, so the archive does not depend on
-/// it. It is the length of one filter search, which the runs are already
-/// searched in pieces of, and a test that lowers one lowers the other.
+/// threads code it (#546). It is the length of one filter search, which the
+/// runs are already searched in pieces of, and a test that lowers one lowers
+/// the other.
 fn longest_member_run() -> usize {
     super::plan::filter_search_bytes()
 }
@@ -771,139 +653,30 @@ pub(super) fn member_run_size(plan: &CompressPlan) -> usize {
 /// Whether the rest of a member, `unread` bytes, goes into the run being read
 /// rather than a run of its own: where runs are shorter than the dictionary
 /// and that run would walk chains (see [`next_run_searches_tree`]). Joined to
-/// the run before it, the tail is parsed on the tree that run has built, at
-/// no cost in seeding.
+/// the run before it, the tail is parsed on the tree that run has built.
 fn absorbs_tail(plan: &CompressPlan, unread: u64) -> bool {
     member_run_size(plan) < run_size(plan) && !next_run_searches_tree(plan, unread)
 }
 
-/// How many of a member's runs one block job codes back to back.
+/// How many runs a wave takes, of members of `total` bytes.
 ///
-/// A run that follows another in its member seeds a tree from the dictionary
-/// before it. A job of several runs parses straight on instead, and a tree that
-/// has parsed up to a run holds what one seeded there would, so the archive is
-/// the same whatever this returns. Only how many jobs can run at once changes.
-///
-/// So runs are joined up only as far as every thread still has a job: the
-/// largest member is cut into a whole number of jobs per thread, where those
-/// jobs' windows fit the budget side by side. One thread codes a member in as
-/// few jobs as the budget allows, and a machine with more threads than runs
-/// codes every run on its own. A run that walks chains, which only a member's
-/// short last run does, still starts a job of its own.
-///
-/// Where runs are shorter than the dictionary ([`member_run_size`]), threads
-/// count only as far as the budget holds a job for each, and a job of more
-/// than a dictionary holds whole dictionaries of runs: every job seeds a
-/// dictionary of history, so one thread codes the member a dictionary a job.
-fn runs_per_job(
-    plan: &CompressPlan,
-    largest: u64,
-    admission: u64,
-    memory_limit: u64,
-    threads: usize,
-) -> usize {
-    if !plan.encode_options.optimal_parse {
-        return 1;
-    }
-    let run = member_run_size(plan) as u64;
-    let dictionary = (run_size(plan) as u64 / run).max(1);
-    // A short tail joins the run before it, so it is not a run of its own.
-    let runs = if dictionary > 1 {
-        largest / run
-    } else {
-        largest.div_ceil(run)
-    }
-    .max(1);
-    let mut threads = threads.max(1) as u64;
-    if dictionary > 1 {
-        threads = threads
-            .min(memory_limit / joined_admission(plan, admission, 1, memory_limit))
-            .max(1);
-    }
-    // A window this long is what the finders are known to hold.
-    let longest = (SHARED_WINDOW_LIMIT as u64 / run).max(1);
-    for waves in 1u64.. {
-        let jobs = threads.saturating_mul(waves);
-        let mut joined = runs.div_ceil(jobs);
-        if joined > dictionary {
-            joined -= joined % dictionary;
-        }
-        if joined <= 1 {
-            return 1;
-        }
-        if joined > longest {
-            continue;
-        }
-        let concurrent = threads.min(runs.div_ceil(joined));
-        let admitted = joined_admission(plan, admission, joined as usize, memory_limit);
-        if memory_limit / admitted >= concurrent {
-            return usize::try_from(joined).unwrap_or(1);
-        }
-    }
-    1
-}
-
-/// How many runs one job of a solid chain of `total` bytes codes back to back.
-///
-/// As for independent members ([`runs_per_job`]), a job's first run seeds a
-/// tree from the dictionary before it, which takes about as long as parsing
-/// the run, and a job of several runs parses straight on instead. A tree that
-/// has parsed up to a run holds what one seeded there would, and each run
-/// keeps its own filter search, so the archive is the same whatever this
-/// returns. Runs are joined up only as far as every thread still has a job
-/// and the jobs' windows fit the budget side by side. A chain still takes at
-/// least two waves, so its first members reach the output before its last
-/// are read, as they do one run a job. One thread keeps a run a job, since it
-/// hands each job's tree on to the next.
-fn solid_runs_per_job(
-    plan: &CompressPlan,
-    total: u64,
-    admission: u64,
-    memory_limit: u64,
-    threads: usize,
-) -> usize {
+/// One for every thread, or more on a few threads: a wave ends with threads
+/// idle while its last blocks are priced, and runs that share a tree cost it
+/// little more than their bytes. A solid chain still takes at least two waves
+/// where it can, so that its first members reach the output before its last
+/// are read.
+fn runs_per_wave(plan: &CompressPlan, total: u64, threads: usize) -> usize {
+    const FEWEST: usize = 16;
     if threads <= 1 || !plan.encode_options.optimal_parse {
-        return 1;
+        return threads;
     }
-    let run = run_size(plan) as u64;
-    let runs = total.div_ceil(run).max(1);
-    let threads = threads as u64;
-    // A window this long is what the finders are known to hold.
-    let longest = (SHARED_WINDOW_LIMIT as u64 / run).max(1);
-    for waves in 2u64.. {
-        let joined = runs.div_ceil(threads.saturating_mul(waves));
-        if joined <= 1 {
-            return 1;
-        }
-        if joined > longest {
-            continue;
-        }
-        let concurrent = threads.min(runs.div_ceil(joined));
-        // Each further run is held by the coordinator while it is read and
-        // its filters are searched, and then by the job's window.
-        let further = (joined - 1).saturating_mul(run).saturating_mul(2);
-        let admitted = admission.saturating_add(further).max(1);
-        if memory_limit / admitted >= concurrent {
-            return usize::try_from(joined).unwrap_or(1);
-        }
-    }
-    1
-}
-
-/// What a job of `joined` runs is admitted for, beside `admission` for one:
-/// each further run is held by the coordinator while it is read and its
-/// filters are searched, and then by the job's window.
-///
-/// A job no longer than a dictionary is admitted as one run of a dictionary,
-/// which is what it holds: each further run once, and the whole budget when it
-/// needs more, one job at a time.
-fn joined_admission(plan: &CompressPlan, admission: u64, joined: usize, memory_limit: u64) -> u64 {
-    let run = member_run_size(plan) as u64;
-    let further = (joined.saturating_sub(1) as u64).saturating_mul(run);
-    if (joined as u64).saturating_mul(run) <= run_size(plan) as u64 {
-        return admission.saturating_add(further).min(memory_limit).max(1);
-    }
-    admission.saturating_add(further.saturating_mul(2)).max(1)
+    let fewest = if plan.solid {
+        let runs = total.div_ceil(run_size(plan) as u64);
+        usize::try_from(runs.div_ceil(2)).map_or(FEWEST, |half| half.min(FEWEST))
+    } else {
+        FEWEST
+    };
+    threads.max(fewest)
 }
 
 /// Whether the run a member starts next, `unread` bytes from its end, would
@@ -1485,7 +1258,6 @@ fn compress_members_as_planned(
         ),
         ExecutionPlan::Blocks {
             workspace,
-            admission,
             run_filters,
         } => compress_streaming_members(
             sources,
@@ -1493,7 +1265,6 @@ fn compress_members_as_planned(
             coding,
             run_filters,
             workspace,
-            admission,
             &mut |index, packing| {
                 let input_size = integrity[index].0;
                 let handed = settle(packing, input_size, continues(index), &store);
@@ -1663,7 +1434,6 @@ fn compress_streaming_members(
     coding: &Coding<'_>,
     run_filters: bool,
     required: u64,
-    admission: u64,
     consume: &mut ConsumePacked<'_>,
 ) -> Result<()> {
     let Coding {
@@ -1677,26 +1447,13 @@ fn compress_streaming_members(
             .acquire_cancellable(required, plan.dictionary_size, &|| advance.is_cancelled())?;
         unreachable!("oversized workspace acquisition must fail");
     }
-    let batch_capacity = crate::parallel::threads();
-    let runs_per_job = if plan.solid {
-        solid_runs_per_job(
-            plan,
-            integrity
-                .iter()
-                .fold(0u64, |total, &(size, ..)| total.saturating_add(size)),
-            admission,
-            resources.memory_limit(),
-            batch_capacity,
-        )
-    } else {
-        runs_per_job(
-            plan,
-            integrity.iter().map(|&(size, ..)| size).max().unwrap_or(0),
-            admission,
-            resources.memory_limit(),
-            batch_capacity,
-        )
-    };
+    let batch_capacity = runs_per_wave(
+        plan,
+        integrity
+            .iter()
+            .fold(0u64, |total, &(size, ..)| total.saturating_add(size)),
+        crate::parallel::threads(),
+    );
 
     // One dictionary runs through solid members, so none can be stored
     // instead once its packed bytes have gone out.
@@ -1707,7 +1464,6 @@ fn compress_streaming_members(
             integrity,
             coding,
             run_filters,
-            runs_per_job,
             batch_capacity,
             &allowance,
             consume,
@@ -1718,7 +1474,6 @@ fn compress_streaming_members(
             integrity,
             coding,
             run_filters,
-            runs_per_job,
             batch_capacity,
             &allowance,
             consume,
@@ -1745,13 +1500,15 @@ fn filter_search_workspace(options: EncodeOptions, len: u64) -> u64 {
 struct WaveWorkspace {
     assembly: u64,
     filter_inputs: u64,
-    /// The largest one filter search's scratch, the least the searches hold.
-    filter_search: u64,
     /// Each piece's search, priced by its own length, for the searches of
     /// every piece in the wave side by side ([`choose_run_filters`]). A job's
     /// last piece of a run is often far shorter than the others.
     piece_searches: Vec<u64>,
     coding: u64,
+    /// The widest window of the runs coded on the wave's shared tree, or 0
+    /// where there are none. The tree, and what the runs' matches hold, are
+    /// charged for once ([`shared_tree_bytes`]).
+    tree_window: u64,
     /// A tree handed on from the wave before, held until its job codes.
     carried: u64,
 }
@@ -1759,6 +1516,7 @@ struct WaveWorkspace {
 impl WaveWorkspace {
     /// `filter_pieces` are the lengths of the pieces the job's filters are
     /// searched in, empty when it searches none.
+    #[allow(clippy::too_many_arguments)]
     fn add_job(
         mut self,
         options: EncodeOptions,
@@ -1767,6 +1525,7 @@ impl WaveWorkspace {
         block: usize,
         filter_pieces: impl IntoIterator<Item = u64>,
         tree_chunk_size: Option<usize>,
+        on_shared_tree: Option<SharedTreeJob>,
     ) -> Self {
         use crate::codec::rar50::{lazy_parse_workspace, MAX_LZ_BLOCK_SIZE};
         let cap = if tree_chunk_size.is_some() {
@@ -1793,21 +1552,19 @@ impl WaveWorkspace {
             .saturating_mul(2)
             .saturating_add(window)
             .saturating_add(history);
-        let searches = self.piece_searches.len();
         self.piece_searches.extend(
             filter_pieces
                 .into_iter()
                 .filter(|&piece| piece > 0)
                 .map(|piece| filter_search_workspace(options, piece)),
         );
-        let search = self.piece_searches[searches..]
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(0);
         // Optimal coding's window term includes room beside the finder links.
         // Lazy coding explicitly adds the window, which it owns per job.
-        let coding = if let Some(chunk) = tree_chunk_size {
+        let coding = if let Some(SharedTreeJob { opens }) = on_shared_tree {
+            // Its part of the shared window, and what it packs to.
+            let history = if opens { history } else { 0 };
+            len.saturating_add(cap).saturating_add(history)
+        } else if let Some(chunk) = tree_chunk_size {
             let scratch = crate::codec::rar50::single_pass_tree_workspace(
                 options,
                 usize::try_from(window).unwrap_or(usize::MAX),
@@ -1834,55 +1591,88 @@ impl WaveWorkspace {
         Self {
             assembly: self.assembly.saturating_add(assembly),
             filter_inputs: self.filter_inputs.saturating_add(cap),
-            filter_search: self.filter_search.saturating_add(search),
             piece_searches: self.piece_searches,
             coding: self.coding.saturating_add(coding),
+            tree_window: match on_shared_tree {
+                Some(_) => self.tree_window.max(reach),
+                None => self.tree_window,
+            },
             carried: self.carried,
         }
     }
 
-    /// `seed` is held beside the coded jobs' trees while their windows are
-    /// shared out, before any of them codes. `piece_threads` is how many
+    /// What the wave holds while its jobs code, with `matches` for the runs
+    /// on its shared tree.
+    fn coding(&self, options: EncodeOptions, matches: u64) -> u64 {
+        if self.tree_window == 0 {
+            return self.coding;
+        }
+        let window = usize::try_from(self.tree_window).unwrap_or(usize::MAX);
+        self.coding
+            .saturating_add(shared_tree_bytes(options, window))
+            .saturating_add(matches)
+    }
+
+    /// `piece_threads` is how many
     /// filter searches run at once when the wave's pieces are searched side by
     /// side, or `None` when each job searches its own in turn.
-    fn peak(&self, retained: u64, seed: u64, piece_threads: u64) -> u64 {
+    fn peak(&self, options: EncodeOptions, retained: u64, piece_threads: u64) -> u64 {
         // The largest searches, one per thread.
         let mut searches = self.piece_searches.clone();
         searches.sort_unstable_by(|a, b| b.cmp(a));
         let search = searches
             .iter()
             .take(usize::try_from(piece_threads).unwrap_or(usize::MAX))
-            .fold(0u64, |sum, &search| sum.saturating_add(search))
-            .max(self.filter_search);
+            .fold(0u64, |sum, &search| sum.saturating_add(search));
         let filters = self.filter_inputs.saturating_add(search);
         // The job a carried tree is for codes on it rather than on a tree of
         // its own, so only the phases before coding hold it besides.
         self.assembly
             .max(filters)
             .saturating_add(self.carried)
-            .max(self.coding.saturating_add(seed))
+            .max(self.coding(options, least_shared_matches()))
             .saturating_add(retained)
     }
+}
+
+/// A job whose run is coded on its wave's shared tree.
+#[derive(Clone, Copy)]
+struct SharedTreeJob {
+    /// Whether it is the first in the wave of its stream, whose history the
+    /// shared window opens with.
+    opens: bool,
 }
 
 #[derive(Default)]
 struct BlockWave {
     workspace: WaveWorkspace,
     permit: Option<crate::streaming::MemoryPermit>,
-    /// The member of the last job that seeds a tree from history, and how
-    /// many of its jobs in a row do.
-    seeding: Option<(usize, usize)>,
-    /// Whether a member has two jobs that seed trees, which may then share a
-    /// seed tree ([`seed_group_trees`]).
-    shared_seed: bool,
+    /// Whether the runs that search a tree share one. The first job decides.
+    on_shared_tree: bool,
     /// How many jobs it has admitted.
     jobs: usize,
     /// What the last admission held besides the jobs' workspace.
     retained: u64,
-    seed: u64,
 }
 
 impl BlockWave {
+    /// How a job is coded that holds up to `len` bytes behind `history`.
+    fn shared_tree_job(
+        &self,
+        plan: &CompressPlan,
+        len: u64,
+        history: u64,
+        opens: bool,
+    ) -> Option<SharedTreeJob> {
+        let options = plan.encode_options;
+        let window = usize::try_from(len.saturating_add(history)).ok()?;
+        let start = usize::try_from(history).ok()?;
+        (self.on_shared_tree && crate::codec::rar50::searches_tree(window, start, options))
+            .then_some(SharedTreeJob { opens })
+    }
+
+    /// Admits a job of up to `len` bytes behind `history`. `opens` says it is
+    /// the first in the wave of its stream.
     #[allow(clippy::too_many_arguments)]
     fn admit(
         &mut self,
@@ -1891,24 +1681,11 @@ impl BlockWave {
         len: u64,
         min_len: u64,
         history: u64,
+        opens: bool,
         retained: u64,
         resources: &WriterResources,
         advance: &dyn CompressionProgress,
-        seeding: Option<usize>,
     ) -> Result<bool> {
-        let seeding = match seeding {
-            Some(member) => Some(match self.seeding {
-                Some((last, count)) if last == member => (member, count + 1),
-                _ => (member, 1),
-            }),
-            None => self.seeding,
-        };
-        let shared_seed = self.shared_seed || seeding.is_some_and(|(_, count)| count >= 2);
-        let seed = if shared_seed {
-            run_trees_workspace(plan.encode_options)
-        } else {
-            0
-        };
         // The job is not read yet, so each of its pieces is priced as long
         // as the job allows.
         let filter_pieces = if filter_runs && plan.filter_policy == FilterPolicy::Auto {
@@ -1916,19 +1693,38 @@ impl BlockWave {
         } else {
             0
         };
-        let workspace = self.workspace.clone().add_job(
-            plan.encode_options,
-            len,
-            history,
-            crate::codec::rar50::MAX_LZ_BLOCK_SIZE,
-            (0..filter_pieces).map(|_| len.min(filter_search_bytes() as u64)),
-            single_pass_tree_chunk(plan, filter_runs, min_len, history),
-        );
-        let mut charge = workspace.peak(retained, seed, crate::parallel::threads() as u64);
-        if self.jobs == 0 {
+        let options = plan.encode_options;
+        let charge = |wave: &Self| {
+            wave.workspace
+                .clone()
+                .add_job(
+                    options,
+                    len,
+                    history,
+                    crate::codec::rar50::MAX_LZ_BLOCK_SIZE,
+                    (0..filter_pieces).map(|_| len.min(filter_search_bytes() as u64)),
+                    single_pass_tree_chunk(plan, filter_runs, min_len, history),
+                    wave.shared_tree_job(plan, len, history, opens),
+                )
+                .peak(options, retained, crate::parallel::threads() as u64)
+        };
+        let charge = if self.jobs == 0 {
+            // One thread interleaves the search with the parse for less.
+            self.on_shared_tree = options.optimal_parse && crate::parallel::threads() > 1;
+            let shared = charge(self);
+            let mut least = shared;
+            if self.on_shared_tree && shared > resources.memory_limit() {
+                // A tree of its own takes less, unless it is not its coding
+                // that takes the most.
+                self.on_shared_tree = false;
+                least = charge(self);
+                self.on_shared_tree = shared <= least;
+            }
             // A first job is admitted alone whatever it is charged.
-            charge = charge.min(resources.memory_limit());
-        }
+            least.min(resources.memory_limit())
+        } else {
+            charge(self)
+        };
         if let Some(permit) = &mut self.permit {
             if !permit.try_grow_to(charge) {
                 return Ok(false);
@@ -1940,12 +1736,30 @@ impl BlockWave {
                 &|| advance.is_cancelled(),
             )?);
         }
-        self.seeding = seeding;
-        self.shared_seed = shared_seed;
         self.jobs += 1;
         self.retained = retained;
-        self.seed = seed;
         Ok(true)
+    }
+
+    /// What the matches of the runs on the wave's shared tree may hold, once
+    /// every job is recorded: what they were admitted with, and as much more
+    /// of the budget as they can use and nothing else has taken. `None` where
+    /// the wave has no shared tree.
+    fn shared_matches(&mut self, plan: &CompressPlan) -> Option<u64> {
+        if self.workspace.tree_window == 0 {
+            return None;
+        }
+        let permit = self.permit.as_mut()?;
+        let rest = self
+            .workspace
+            .coding(plan.encode_options, 0)
+            .saturating_add(self.retained);
+        let (least, ample) = (least_shared_matches(), ample_shared_matches());
+        let mut wanted = ample;
+        while wanted > least && !permit.grow_if_free(rest.saturating_add(wanted)) {
+            wanted -= (ample - least).div_ceil(8);
+        }
+        Some(permit.bytes().saturating_sub(rest).max(least))
     }
 
     /// Opens the wave holding a tree the wave before handed on, `bytes` long,
@@ -1961,19 +1775,25 @@ impl BlockWave {
         }
     }
 
-    /// Grows the charge for the job just recorded to hand its tree on,
-    /// keeping what [`crate::codec::rar50::hand_on_workspace`] says beside
-    /// its coding. Says whether it fits.
-    fn hand_on(&mut self, plan: &CompressPlan, resources: &WriterResources) -> bool {
+    /// Grows the charge for the last job, whose window is `reach` long, to
+    /// hand its tree on, keeping what
+    /// [`crate::codec::rar50::hand_on_workspace`] says beside its coding.
+    /// Says whether it fits.
+    fn hand_on(&mut self, plan: &CompressPlan, reach: u64, resources: &WriterResources) -> bool {
         let Some(permit) = &mut self.permit else {
             return false;
         };
+        let options = plan.encode_options;
         let mut workspace = self.workspace.clone();
-        workspace.coding = workspace
-            .coding
-            .saturating_add(crate::codec::rar50::hand_on_workspace(plan.encode_options));
-        let mut charge =
-            workspace.peak(self.retained, self.seed, crate::parallel::threads() as u64);
+        if workspace.tree_window > 0 {
+            workspace.tree_window = options.max_match_distance as u64;
+        } else {
+            let reach = usize::try_from(reach).unwrap_or(usize::MAX);
+            workspace.coding = workspace
+                .coding
+                .saturating_add(crate::codec::rar50::hand_on_workspace(options, reach));
+        }
+        let mut charge = workspace.peak(options, self.retained, crate::parallel::threads() as u64);
         if self.jobs == 1 {
             charge = charge.min(resources.memory_limit());
         }
@@ -1991,54 +1811,14 @@ impl BlockWave {
         Some(permit)
     }
 
-    /// Grows the charge for the tail of the job just recorded, `len` bytes
-    /// behind `history`, to be coded as a job of its own ([`split_tail`]):
-    /// its coding beside the job's, which stays charged for the whole.
-    fn admit_tail(
+    fn record(
         &mut self,
+        job: &BlockJob,
         plan: &CompressPlan,
         filter_runs: bool,
-        member: usize,
-        len: u64,
         history: u64,
-        retained: u64,
-    ) -> bool {
-        let Some(permit) = &mut self.permit else {
-            return false;
-        };
-        let seeding = match self.seeding {
-            Some((last, count)) if last == member => (member, count + 1),
-            _ => (member, 1),
-        };
-        let shared_seed = self.shared_seed || seeding.1 >= 2;
-        let seed = if shared_seed {
-            run_trees_workspace(plan.encode_options)
-        } else {
-            0
-        };
-        let tail = WaveWorkspace::default().add_job(
-            plan.encode_options,
-            len,
-            history,
-            crate::codec::rar50::MAX_LZ_BLOCK_SIZE,
-            [],
-            single_pass_tree_chunk(plan, filter_runs, len, history),
-        );
-        let workspace = WaveWorkspace {
-            coding: self.workspace.coding.saturating_add(tail.coding),
-            ..self.workspace.clone()
-        };
-        let charge = workspace.peak(retained, seed, crate::parallel::threads() as u64);
-        if !permit.try_grow_to(charge) {
-            return false;
-        }
-        self.workspace = workspace;
-        self.seeding = Some(seeding);
-        self.shared_seed = shared_seed;
-        true
-    }
-
-    fn record(&mut self, job: &BlockJob, plan: &CompressPlan, filter_runs: bool, history: u64) {
+        opens: bool,
+    ) {
         let mut block = crate::codec::rar50::MAX_LZ_BLOCK_SIZE;
         if !plan.encode_options.optimal_parse && (plan.solid || !filter_runs) {
             let mut start = 0;
@@ -2054,15 +1834,18 @@ impl BlockWave {
                 .unwrap_or(0);
         }
         let searched = filter_runs && plan.filter_policy == FilterPolicy::Auto;
+        let len = job.data().len() as u64;
+        let on_shared_tree = self.shared_tree_job(plan, len, history, opens);
         self.workspace = std::mem::take(&mut self.workspace).add_job(
             plan.encode_options,
-            job.data().len() as u64,
+            len,
             history,
             block,
             filter_pieces(job)
                 .filter(|_| searched)
                 .map(|(piece, _)| piece.len() as u64),
-            single_pass_tree_chunk(plan, filter_runs, job.data().len() as u64, history),
+            single_pass_tree_chunk(plan, filter_runs, len, history),
+            on_shared_tree,
         );
     }
 }
@@ -2086,27 +1869,25 @@ fn single_pass_tree_chunk(
 
 /// The last block of a run can cross its nominal boundary, and a short
 /// independent tail can be absorbed by the preceding run.
-fn job_size_bound(plan: &CompressPlan, joined: usize, unread: u64) -> u64 {
+fn job_size_bound(plan: &CompressPlan, unread: u64) -> u64 {
     let tail = if !plan.solid && member_run_size(plan) < run_size(plan) {
         plan.encode_options.max_match_distance / 4
     } else {
         0
     };
-    unread.min(job_runs_bound(plan, joined).saturating_add(tail as u64))
+    unread.min(job_run_bound(plan).saturating_add(tail as u64))
 }
 
 /// [`job_size_bound`] without a tail: what a job's window is first given
 /// room for, since few jobs take one.
-fn job_runs_bound(plan: &CompressPlan, joined: usize) -> u64 {
+fn job_run_bound(plan: &CompressPlan) -> u64 {
     let run = if plan.solid {
         run_size(plan)
     } else {
         member_run_size(plan)
     };
     let end_slack = crate::codec::rar50::MAX_LZ_BLOCK_SIZE.saturating_sub(plan.block_size);
-    (run as u64)
-        .saturating_add(end_slack as u64)
-        .saturating_mul(joined as u64)
+    (run as u64).saturating_add(end_slack as u64)
 }
 
 /// Compresses independent whole members concurrently, with each workspace
@@ -2160,11 +1941,6 @@ fn compress_members_whole(
                 .map(|member| member.workspace)
                 .max()
                 .unwrap_or(0);
-            let admission = members[start..end]
-                .iter()
-                .map(|member| member.admission)
-                .max()
-                .unwrap_or(0);
             compress_fallback_members(
                 start,
                 &sources[start..end],
@@ -2172,7 +1948,6 @@ fn compress_members_whole(
                 coding,
                 run_filters,
                 required,
-                admission,
                 consume,
             )?;
             start = end;
@@ -2454,7 +2229,6 @@ fn compress_fallback_members(
     coding: &Coding<'_>,
     run_filters: bool,
     required: u64,
-    admission: u64,
     consume: &mut Consume<'_>,
 ) -> Result<()> {
     let Coding {
@@ -2475,7 +2249,6 @@ fn compress_fallback_members(
                 coding,
                 run_filters,
                 required,
-                admission,
                 &mut |member, packing| {
                     let store = |input_size, packed_len| {
                         should_store_compressed_payload(
@@ -2511,7 +2284,6 @@ fn compress_independent_members(
     integrity: &[Integrity],
     coding: &Coding<'_>,
     filter_runs: bool,
-    runs_per_job: usize,
     batch_capacity: usize,
     allowance: &Allowance,
     consume: &mut ConsumePacked<'_>,
@@ -2583,9 +2355,7 @@ fn compress_independent_members(
             let mut hands_on = None;
             let mut jobs = Vec::with_capacity(batch_capacity);
             let mut misses = 0usize;
-            // Tails to be cut off into jobs of their own once filters are chosen.
-            let mut tails = 0usize;
-            while jobs.len() + tails < batch_capacity && misses < streams.len() {
+            while jobs.len() < batch_capacity && misses < streams.len() {
                 let member = cursor;
                 let stream = &mut streams[member];
                 if !stream.has_more() {
@@ -2599,7 +2369,8 @@ fn compress_independent_members(
                 }
 
                 let history = offsets[member].min(plan.encode_options.max_match_distance) as u64;
-                let len = job_size_bound(plan, runs_per_job, stream.unread());
+                let len = job_size_bound(plan, stream.unread());
+                let opens = !jobs.iter().any(|job: &BlockJob| job.blocks[0].0 == member);
                 let admitted = loop {
                     let admitted = wave.admit(
                         plan,
@@ -2607,14 +2378,13 @@ fn compress_independent_members(
                         len,
                         stream.unread().min(member_run_size(plan) as u64),
                         history,
+                        opens,
                         plan.encode_options.max_match_distance as u64,
                         resources,
                         advance,
-                        // Only a run with history seeds a tree.
-                        (history > 0).then_some(member),
                     )?;
                     // Where the budget cannot hold a carried tree beside the
-                    // job's reading and filter search, the job seeds its own.
+                    // job's reading and filter search, the job does without.
                     if admitted || !jobs.is_empty() || carry.take().is_none() {
                         break admitted;
                     }
@@ -2629,13 +2399,12 @@ fn compress_independent_members(
                 // it in the wave has yet to choose its filters. Otherwise the
                 // job takes the member's history, and gives back what the
                 // next job needs once it is read.
-                let pending =
-                    filter_runs && jobs.iter().any(|job: &BlockJob| job.blocks[0].0 == member);
+                let pending = filter_runs && !opens;
                 let mut job = BlockJob::new(
                     (!pending)
                         .then(|| std::mem::replace(&mut histories[member], Buffer::new(allowance))),
                     history as usize,
-                    len.min(job_runs_bound(plan, runs_per_job)),
+                    len.min(job_run_bound(plan)),
                     offsets[member],
                     carry
                         .take()
@@ -2643,76 +2412,28 @@ fn compress_independent_members(
                         .map(|(_, tree)| tree),
                     allowance,
                 )?;
-                let mut run_start = 0;
-                // Where the last run would have ended had it not taken the tail.
-                let mut tail = None;
-                loop {
-                    while stream.has_more()
-                        && (job.data().len() - run_start < member_run_size(plan)
-                            || absorbs_tail(plan, stream.unread()))
-                    {
-                        if job.data().len() - run_start >= member_run_size(plan) {
-                            if tail.is_none() {
-                                // The rest of the member joins this run.
-                                let unread = usize::try_from(stream.unread()).map_err(|_| {
-                                    Error::InvalidArgument("RAR 5 run size overflows usize")
-                                })?;
-                                job.window.grow_exact(job.window.len() + unread)?;
-                            }
-                            tail.get_or_insert(job.data().len());
-                        }
-                        job.append(
-                            read_block(stream, plan.block_size, advance)
-                                .map_err(|error| error_context(stream.member, error))?,
-                        )?;
-                        job.blocks
-                            .push((member, job.data().len(), !stream.has_more()));
+                let run = member_run_size(plan);
+                let mut takes_tail = false;
+                while stream.has_more()
+                    && (job.data().len() < run || absorbs_tail(plan, stream.unread()))
+                {
+                    if job.data().len() >= run && !takes_tail {
+                        // The rest of the member joins this run.
+                        takes_tail = true;
+                        let unread = usize::try_from(stream.unread()).map_err(|_| {
+                            Error::InvalidArgument("RAR 5 run size overflows usize")
+                        })?;
+                        job.window.grow_exact(job.window.len() + unread)?;
                     }
-                    if job.seams.len() + 1 >= runs_per_job
-                        || !stream.has_more()
-                        || !next_run_searches_tree(plan, stream.unread())
-                    {
-                        break;
-                    }
-                    run_start = job.data().len();
-                    job.seams.push(run_start);
+                    job.append(
+                        read_block(stream, plan.block_size, advance)
+                            .map_err(|error| error_context(stream.member, error))?,
+                    )?;
+                    job.blocks
+                        .push((member, job.data().len(), !stream.has_more()));
                 }
                 job.fit(history as usize)?;
-                wave.record(&job, plan, filter_runs, history);
-                // A tail worth a thread of its own, where there is one, is coded
-                // on a tree seeded from its own history rather than after the
-                // run it joined ([`split_tail`]).
-                let tail = tail.filter(|&at| {
-                    crate::parallel::threads() > 1
-                        && jobs.len() + tails + 2 <= batch_capacity
-                        && job.data().len() - at >= member_run_size(plan) / 4
-                });
-                if let Some(at) = tail {
-                    let dictionary = plan.encode_options.max_match_distance;
-                    if wave.admit_tail(
-                        plan,
-                        filter_runs,
-                        member,
-                        (job.data().len() - at) as u64,
-                        (history as usize).saturating_add(at).min(dictionary) as u64,
-                        dictionary as u64,
-                    ) {
-                        job.tail = Some(at);
-                        tails += 1;
-                    }
-                }
-                // On one thread the member's next job is coded in the next
-                // wave, and can take this one's tree rather than seed its own.
-                if batch_capacity == 1
-                    && plan.encode_options.optimal_parse
-                    && job.tail.is_none()
-                    && stream.has_more()
-                    && next_run_searches_tree(plan, stream.unread())
-                    && wave.hand_on(plan, resources)
-                {
-                    job.hand_on = true;
-                    hands_on = Some(member);
-                }
+                wave.record(&job, plan, filter_runs, history, opens);
                 offsets[member] += job.data().len();
                 if filter_runs {
                     // Histories are kept below, once the filters are known.
@@ -2723,17 +2444,28 @@ fn compress_independent_members(
                 jobs.push(job);
             }
 
+            // The last job's tree goes on to the member's next, in the next wave.
+            if let Some(job) = jobs.last_mut() {
+                let (member, _, _) = job.blocks[0];
+                let stream = &streams[member];
+                if plan.encode_options.optimal_parse
+                    && stream.has_more()
+                    && next_run_searches_tree(plan, stream.unread())
+                    && wave.hand_on(plan, offsets[member] as u64, resources)
+                {
+                    job.hand_on = true;
+                    hands_on = Some(member);
+                }
+            }
+
             if filter_runs {
                 if let FilterPolicy::Explicit(spec) = &plan.filter_policy {
                     for job in jobs.iter_mut() {
-                        explicit_run_filter(job, spec)?;
+                        explicit_run_filter(job, spec);
                     }
                 } else {
                     choose_run_filters(&mut jobs, coding)?;
                 }
-            }
-            if tails > 0 {
-                jobs = split_tails(jobs, filter_runs, plan, allowance)?;
             }
             if filter_runs {
                 for job in jobs.iter_mut() {
@@ -2769,8 +2501,9 @@ fn compress_independent_members(
                 }
             }
 
-            let seeding = share_member_windows(&mut jobs, plan, false, allowance)?;
-            let tree = compress_wave(jobs, seeding, coding, &mut streams, consume)?;
+            let matches = wave.shared_matches(plan);
+            share_member_windows(&mut jobs, plan, false, matches.is_some(), allowance)?;
+            let tree = compress_wave(jobs, matches, coding, &mut streams, consume)?;
             carried = tree.zip(hands_on).and_then(|(tree, member)| {
                 let permit = wave.into_carried(&tree)?;
                 Some((member, tree, permit))
@@ -2791,7 +2524,6 @@ fn compress_solid_chain(
     integrity: &[Integrity],
     coding: &Coding<'_>,
     filter_runs: bool,
-    runs_per_job: usize,
     batch_capacity: usize,
     allowance: &Allowance,
     consume: &mut ConsumePacked<'_>,
@@ -2859,7 +2591,8 @@ fn compress_solid_chain(
                 break;
             }
             let dictionary = plan.encode_options.max_match_distance as u64;
-            let len = job_size_bound(plan, runs_per_job, remaining);
+            let len = job_size_bound(plan, remaining);
+            let first = jobs.is_empty();
             let admitted = loop {
                 let admitted = wave.admit(
                     plan,
@@ -2867,13 +2600,13 @@ fn compress_solid_chain(
                     len,
                     0,
                     placed.min(dictionary),
+                    first,
                     dictionary,
                     resources,
                     advance,
-                    None,
                 )?;
                 // As for an independent member: where the budget cannot hold
-                // the carried tree beside the job, the job seeds its own.
+                // the carried tree beside the job, the job does without.
                 if admitted || !jobs.is_empty() || carry.take().is_none() {
                     break admitted;
                 }
@@ -2896,32 +2629,7 @@ fn compress_solid_chain(
                 carry.take().filter(|_| jobs.is_empty()),
                 allowance,
             )?;
-            // Where the job's last run starts, and how many runs it holds.
-            let mut run_start = 0;
-            let mut runs = 1;
-            loop {
-                if job.data().len() - run_start >= run_size(plan) {
-                    // A whole run. The next joins the job unless the job has
-                    // its runs, or this one opens a member, where the wave
-                    // ends, or the next would walk chains, or would start off
-                    // the job's grid of noise cells: a member's short last
-                    // block moves it, and a run coded alone counts its cells
-                    // from its own start.
-                    let read = job.data().len() as u64;
-                    if runs >= runs_per_job
-                        || opens
-                        || !job.data().len().is_multiple_of(crate::codec::noise::CELL)
-                        || !next_solid_run_searches_tree(
-                            plan,
-                            placed.saturating_add(read),
-                            remaining.saturating_sub(read),
-                        )
-                    {
-                        break;
-                    }
-                    run_start = job.data().len();
-                    runs += 1;
-                }
+            while job.data().len() < run_size(plan) {
                 while next < streams.len() && !streams[next].has_more() {
                     next += 1;
                 }
@@ -2939,12 +2647,7 @@ fn compress_solid_chain(
                 if filter_runs {
                     let block = job.data().len() - start;
                     match job.segments.last_mut() {
-                        // A run starts a segment of its own, so its filters
-                        // are searched on the grid they are when the run is a
-                        // job of its own.
-                        Some((segment, _))
-                            if stream.placed != 0 && segment.end == start && start != run_start =>
-                        {
+                        Some((segment, _)) if stream.placed != 0 && segment.end == start => {
                             segment.end += block;
                         }
                         _ => job.segments.push((start..start + block, stream.placed)),
@@ -2958,21 +2661,21 @@ fn compress_solid_chain(
             if !filter_runs {
                 history = job.window_tail(plan.encode_options.max_match_distance, allowance)?;
             }
-            wave.record(&job, plan, filter_runs, placed.min(dictionary));
+            wave.record(&job, plan, filter_runs, placed.min(dictionary), first);
             remaining = remaining.saturating_sub(job.data().len() as u64);
             placed = placed.saturating_add(job.data().len() as u64);
-            // On one thread the next run is coded in the next wave, and can
-            // take this one's tree rather than seed its own, across a
-            // member's end too, since the stream runs on through it.
-            if batch_capacity == 1
-                && !opens
+            jobs.push(job);
+        }
+        // The next wave's first run can take the last one's tree, across a
+        // member's end too, since the stream runs on through it.
+        if let Some(job) = jobs.last_mut() {
+            if !opens
                 && next_solid_run_searches_tree(plan, placed, remaining)
-                && wave.hand_on(plan, resources)
+                && wave.hand_on(plan, placed, resources)
             {
                 job.hand_on = true;
                 hands_on = true;
             }
-            jobs.push(job);
         }
 
         if filter_runs && !jobs.is_empty() {
@@ -3012,8 +2715,9 @@ fn compress_solid_chain(
         let tree = if jobs.is_empty() {
             None
         } else {
-            share_member_windows(&mut jobs, plan, true, allowance)?;
-            compress_wave(jobs, Vec::new(), coding, &mut streams, consume)?
+            let matches = wave.shared_matches(plan);
+            share_member_windows(&mut jobs, plan, true, matches.is_some(), allowance)?;
+            compress_wave(jobs, matches, coding, &mut streams, consume)?
         };
         // The writer may need workspace of its own for what it is handed, so
         // the wave keeps only the charge for a tree it hands on, and not even
@@ -3148,142 +2852,12 @@ fn check_source_end(reader: &mut dyn Read) -> Result<()> {
     Ok(())
 }
 
-/// How many tails [`split_tail`] has cut off, for tests to see that it did.
-#[cfg(test)]
-static TAILS_CUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Cuts each job's tail ([`BlockJob::tail`]) off into a job of its own,
-/// after it, where [`split_tail`] can.
-fn split_tails(
-    jobs: Vec<BlockJob>,
-    filter_runs: bool,
-    plan: &CompressPlan,
-    allowance: &Allowance,
-) -> Result<Vec<BlockJob>> {
-    let tails = jobs.iter().filter(|job| job.tail.is_some()).count();
-    let mut split = Vec::with_capacity(jobs.len() + tails);
-    for mut job in jobs {
-        let tail = match job.tail.take() {
-            Some(at) => split_tail(&mut job, at, filter_runs, plan, allowance)?,
-            None => None,
-        };
-        split.push(job);
-        if let Some(tail) = tail {
-            split.push(tail);
-        }
-    }
-    Ok(split)
-}
-
-/// Cuts `job`'s data at `at`, the end of a block in its last run, and returns
-/// the bytes after as a job of its own, or `None` where that would change
-/// what is coded.
-///
-/// The tail is coded as it is when its run parses straight on into it: on a
-/// tree, here one seeded from its own history ([`BlockJob::tree`]), which
-/// holds what the run's tree would have by then, in blocks cut where the
-/// run's were, with the filters the run's search found in it. A run with
-/// filters is cut where its filter records fit ([`filtered_run_cuts`]), and
-/// each part, filtered or not, must then be cut where the whole run was,
-/// which it is when those cuts fall on its blocks.
-///
-/// With `filter_runs`, the tail's history is left for the caller to fill
-/// once the job's filtered bytes are known.
-fn split_tail(
-    job: &mut BlockJob,
-    at: usize,
-    filter_runs: bool,
-    plan: &CompressPlan,
-    allowance: &Allowance,
-) -> Result<Option<BlockJob>> {
-    let len = job.data().len();
-    let run = job.seams.last().copied().unwrap_or(0);
-    debug_assert!(run < at && at < len);
-    let filtered = job
-        .filters
-        .iter()
-        .any(|spec| spec.range.as_ref().is_none_or(|range| range.end > run));
-    if filtered {
-        let ends = job
-            .blocks
-            .iter()
-            .filter(|&&(_, end, _)| end > run)
-            .map(|&(_, end, _)| end - run);
-        if !filtered_run_cuts(&job.data()[run..]).eq(ends) {
-            return Ok(None);
-        }
-    }
-    let (member, _, _) = job.blocks[0];
-    let mut blocks = Vec::with_capacity(0);
-    let mut head = Vec::with_capacity(0);
-    for &(member, end, last) in job.blocks.iter() {
-        if end <= at {
-            head.push((member, end, false));
-        } else {
-            blocks.push((member, end - at, last));
-        }
-    }
-    let mut filters = Vec::with_capacity(0);
-    let mut kept = Vec::with_capacity(0);
-    for spec in job.filters.iter() {
-        let range = spec.range.clone().unwrap_or(0..len);
-        if range.start < at {
-            kept.push(crate::FilterSpec::range(
-                spec.kind,
-                range.start..range.end.min(at),
-            ));
-        }
-        if range.end > at {
-            filters.push(crate::FilterSpec::range(
-                spec.kind,
-                range.start.max(at) - at..range.end - at,
-            ));
-        }
-    }
-    let dictionary = plan.encode_options.max_match_distance;
-    let end = job.start + at;
-    let history = if filter_runs {
-        None
-    } else {
-        Some(Buffer::copied(
-            &job.window[end.saturating_sub(dictionary)..end],
-            allowance,
-        )?)
-    };
-    let mut tail = BlockJob::new(
-        history,
-        (job.offset + at).min(dictionary),
-        (len - at) as u64,
-        job.offset + at,
-        None,
-        allowance,
-    )?;
-    tail.window.extend_from_slice(&job.data()[at..])?;
-    tail.blocks = blocks;
-    tail.filters = filters;
-    tail.tree = true;
-    job.window.truncate(end);
-    job.blocks = head;
-    job.filters = kept;
-    debug_assert_eq!(member, tail.blocks[0].0);
-    #[cfg(test)]
-    TAILS_CUT.fetch_add(1, Ordering::Relaxed);
-    Ok(Some(tail))
-}
-
 /// The part of an explicit filter that falls in a job's run, ranged over it.
-fn explicit_run_filter(job: &mut BlockJob, spec: &crate::FilterSpec) -> Result<()> {
-    let mut found = Vec::new();
-    for run in job.runs(job.data().len()) {
-        let offset = job.offset + run.start;
-        if let Some(range) = explicit_run_range(spec, offset..job.offset + run.end) {
-            found.push(run.start + range.start..run.start + range.end);
-        }
-    }
-    for range in found {
+fn explicit_run_filter(job: &mut BlockJob, spec: &crate::FilterSpec) {
+    let run = job.offset..job.offset + job.data().len();
+    if let Some(range) = explicit_run_range(spec, run) {
         job.filters.push(crate::FilterSpec::range(spec.kind, range));
     }
-    Ok(())
 }
 
 /// The part of `spec` that falls in `run`, a range of its member, ranged over
@@ -3336,15 +2910,10 @@ fn choose_run_filters(jobs: &mut [BlockJob], coding: &Coding<'_>) -> Result<()> 
 }
 
 /// The pieces a job's filters are searched in, each with where it starts in
-/// its file. A joined job searches on the same grid as its runs would alone.
+/// its file.
 fn filter_pieces(job: &BlockJob) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
     let segments: Vec<(std::ops::Range<usize>, usize)> = if job.segments.is_empty() {
-        job.runs(job.data().len())
-            .map(|run| {
-                let offset = job.offset + run.start;
-                (run, offset)
-            })
-            .collect()
+        vec![(0..job.data().len(), job.offset)]
     } else {
         job.segments.to_vec()
     };
@@ -3391,9 +2960,12 @@ fn search_filter_piece(
 /// Compresses a wave of blocks in parallel, then appends the results to their
 /// members in job order so output does not depend on scheduling. Returns the
 /// tree a job that hands one on handed on.
+///
+/// With `shared_matches`, the runs that search a tree are coded on one, and
+/// that is what their matches may hold ([`code_on_shared_tree`]).
 fn compress_wave(
     jobs: Vec<BlockJob>,
-    seeding: Vec<TreeRuns>,
+    shared_matches: Option<u64>,
     coding: &Coding<'_>,
     streams: &mut [MemberStream],
     consume: &mut ConsumePacked<'_>,
@@ -3417,11 +2989,40 @@ fn compress_wave(
         |_, job, progress| {
             let allowance = job.0.window.allowance();
             if job.0.shared.is_some() {
-                return encode_shared_block_job(job, plan, progress, &allowance);
+                return encode_shared_block_job(job, plan, progress, &handed, &allowance);
             }
             encode_block_job(job, plan, progress, &handed, &allowance)
         },
-        |slots, run| code_seeded_wave(slots, &seeding, plan.encode_options, run),
+        |slots, run, progress| {
+            let mut on_tree = Vec::new();
+            let mut others = Vec::new();
+            for (index, slot) in slots.iter_mut().enumerate() {
+                let (job, _, _) = slot.0.as_ref().expect("no job has run");
+                match &job.shared {
+                    Some(shared) if shared_matches.is_some() && shared.finder.is_none() => {
+                        on_tree.push((index, slot));
+                    }
+                    _ => others.push((index, slot)),
+                }
+            }
+            crate::parallel::join(
+                || {
+                    let Some(matches) = shared_matches.filter(|_| !on_tree.is_empty()) else {
+                        return;
+                    };
+                    let failed =
+                        code_on_shared_tree(&mut on_tree, matches, plan, progress, &handed).err();
+                    crate::parallel::for_each_mut(&mut on_tree, |_, (index, slot)| {
+                        run(*index, slot, failed.clone().map(Error::from));
+                    });
+                },
+                || {
+                    crate::parallel::for_each_mut(&mut others, |_, (index, slot)| {
+                        run(*index, slot, None);
+                    });
+                },
+            );
+        },
     )?;
     append_packed_runs(packed_runs, coding, streams, consume)?;
     Ok(handed
@@ -3431,137 +3032,64 @@ fn compress_wave(
 
 type WaveSlot = JobSlot<PreparedBlockJob, PackedBlocks>;
 
-/// A wave job's index and slot.
-type WaveJob<'s> = (usize, &'s mut WaveSlot);
-
-/// What one of a wave's threads takes on in [`code_seeded_wave`].
-enum WaveUnit<'s> {
-    /// A job that needs no tree seeded for it.
-    Job(WaveJob<'s>),
-    /// A run seeded alone, under a cap on how many threads it splits between,
-    /// and then coded.
-    Alone {
-        window: &'s [u8],
-        run: std::ops::Range<usize>,
-        job: WaveJob<'s>,
-        cap: Option<usize>,
-    },
-    /// Chains of runs seeded from shared trees.
-    Chains(Vec<WaveChain<'s>>),
-}
-
-/// A chain of runs seeded from a shared tree: their window, the runs, and
-/// their jobs.
-type WaveChain<'s> = (&'s [u8], &'s [std::ops::Range<usize>], Vec<WaveJob<'s>>);
-
-/// Runs a wave's jobs through `run`, each as soon as it can: one with no tree
-/// to seed at once, and one whose run `seeding` seeds alone as soon as its
-/// tree is in, on the thread that seeded it. Each tree is the one its job
-/// would have seeded, so when a job starts changes nothing it codes.
-///
-/// A job starts only where it will run to the end without another job's tree
-/// waiting on it. A thread waiting in a seeding's fan-out can take any job a
-/// thread has left to be picked up, and holds that seeding until the job is
-/// done; so the jobs of a seed tree's chains start once all those chains are
-/// seeded. Those chains go one after another, since each holds a seed tree
-/// while it seeds, which the wave is charged for once. Groups with none split
-/// the threads between them while they seed.
-fn code_seeded_wave(
-    slots: &mut [WaveSlot],
-    seeding: &[TreeRuns],
-    options: EncodeOptions,
-    run: &RunSlot<'_, PreparedBlockJob, PackedBlocks>,
-) {
-    let mut slots: Vec<Option<&mut WaveSlot>> = slots.iter_mut().map(Some).collect();
-    let mut take = |index: usize| (index, slots[index].take().expect("a job is seeded once"));
-    let lone = seeding.iter().filter(|runs| !runs.shares_a_tree()).count();
-    let lone_cap = (crate::parallel::threads() / lone.max(1)).max(1);
-    let mut chains = Vec::new();
-    let mut units = Vec::new();
-    for runs in seeding {
-        let cap = (!runs.shares_a_tree()).then_some(lone_cap);
-        for chain in &runs.chains {
-            if chain.len() > 1 {
-                chains.push((
-                    &runs.window[..],
-                    &runs.runs[chain.clone()],
-                    chain.clone().map(|tree| take(runs.trees[tree])).collect(),
-                ));
-            } else {
-                units.push(WaveUnit::Alone {
-                    window: &runs.window[..],
-                    run: runs.runs[chain.start].clone(),
-                    job: take(runs.trees[chain.start]),
-                    cap,
-                });
-            }
+/// Codes the runs of `jobs`, a wave's jobs with their indexes in it, all from
+/// one tree, and leaves each its coded blocks. The first takes up the tree it
+/// was handed, and the last hands its own on, where they can.
+fn code_on_shared_tree(
+    jobs: &mut [(usize, &mut WaveSlot)],
+    matches: u64,
+    plan: &CompressPlan,
+    progress: &dyn CompressionProgress,
+    handed: &std::sync::Mutex<Option<HandedTree>>,
+) -> crate::codec::Result<()> {
+    let mut taken = None;
+    let mut hand_on = false;
+    for (at, (_, slot)) in jobs.iter_mut().enumerate() {
+        let (job, _, _) = slot.0.as_mut().expect("no job has run");
+        if at == 0 {
+            taken = job.handed.take();
         }
+        hand_on = job.hand_on;
     }
-    let allowance = seeding.first().map(|runs| runs.window.allowance());
-    if !chains.is_empty() {
-        units.insert(0, WaveUnit::Chains(chains));
+    let mut runs: Vec<TreeRun<'_>> = Vec::with_capacity(jobs.len());
+    let mut window: Option<&std::sync::Arc<Buffer<u8>>> = None;
+    for (_, slot) in jobs.iter() {
+        let (job, boundaries, _) = slot.0.as_ref().expect("no job has run");
+        let shared = job.shared.as_ref().expect("a run on the shared tree");
+        let (blocks, records) = match &shared.filtered {
+            Some((cuts, records)) => (&cuts[..], Some(&records[..])),
+            None => (&boundaries[..], job.records.as_deref()),
+        };
+        let follows = window.is_some_and(|before| std::sync::Arc::ptr_eq(before, &shared.window));
+        debug_assert!(!follows || runs.last().is_some_and(|run| run.range.end == shared.start));
+        window = Some(&shared.window);
+        runs.push(TreeRun {
+            window: &shared.window,
+            range: shared.start..shared.end,
+            offset: shared.offset,
+            follows,
+            blocks,
+            records,
+        });
     }
-    units.extend(
-        slots
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, slot)| Some(WaveUnit::Job((index, slot?)))),
-    );
-    // Hands a job its tree, or the error seeding it, and says whether it is
-    // still to run.
-    let seeded = |(index, slot): &mut WaveJob<'_>, tree: crate::codec::Result<_>| match tree {
-        Ok(tree) => {
-            let (job, _, _) = slot.0.as_mut().expect("a seeded job has not run");
-            job.shared.as_mut().expect("a seeded run is shared").finder =
-                Some(RunFinder::Tree(tree));
-            true
-        }
-        Err(error) => {
-            run(*index, slot, Some(Error::from(error)));
-            false
-        }
-    };
-    crate::parallel::for_each_mut(&mut units, |_, unit| match unit {
-        WaveUnit::Job((index, slot)) => run(*index, slot, None),
-        WaveUnit::Alone {
-            window,
-            run: range,
-            job,
-            cap,
-        } => {
-            let allowance = allowance.as_ref().expect("a seeded wave has a window");
-            let tree = {
-                let _cap = crate::parallel::ThreadCap::set(*cap);
-                seed_run_tree(window, range.clone(), options, allowance)
-            };
-            if seeded(job, tree) {
-                run(job.0, job.1, None);
-            }
-        }
-        WaveUnit::Chains(chains) => {
-            let allowance = allowance.as_ref().expect("a seeded wave has a window");
-            let mut ready = Vec::new();
-            for (window, runs, jobs) in chains.iter_mut() {
-                match seed_chain(window, runs, options, allowance) {
-                    Ok(trees) => {
-                        for (job, tree) in jobs.iter_mut().zip(trees) {
-                            if seeded(job, Ok(tree)) {
-                                ready.push(job);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        for job in jobs.iter_mut() {
-                            seeded(job, Err(error.clone()));
-                        }
-                    }
-                }
-            }
-            crate::parallel::for_each_mut(&mut ready, |_, (index, slot)| {
-                run(*index, slot, None);
-            });
-        }
-    });
+    let allowance = window.map(|window| window.allowance()).unwrap_or_default();
+    let (coded, tree) = code_runs_on_shared_tree(
+        &runs,
+        taken,
+        hand_on,
+        matches,
+        &plan.block_coding(&allowance),
+        &|bytes| progress.advance(bytes as u64),
+    )?;
+    drop(runs);
+    if tree.is_some() {
+        *handed.lock().expect("no job panicked holding the tree") = tree;
+    }
+    for ((_, slot), coded) in jobs.iter_mut().zip(coded) {
+        let (job, _, _) = slot.0.as_mut().expect("no job has run");
+        job.shared.as_mut().expect("a run on the shared tree").coded = Some(coded);
+    }
+    Ok(())
 }
 
 type PackedBlocks = Vec<(usize, Buffer<u8>, bool)>;
@@ -3591,31 +3119,6 @@ fn encode_block_job(
     let mut job = job;
     debug_assert!(!job.history_pending);
     let coding = &plan.block_coding(allowance);
-    if !job.filters.is_empty() && job.seams.is_empty() && !job.tree {
-        let (member, _, last) = *job.blocks.last().expect("a job holds a block");
-        let len = job.data().len();
-        let mut reported = 0usize;
-        let mut run_progress = |position: usize| {
-            let delta = position.saturating_sub(reported);
-            reported = reported.max(position);
-            progress.advance(delta as u64)
-        };
-        let packed = crate::codec::rar50::encode_filtered_run_on(
-            &mut job.window,
-            job.start,
-            &job.filters,
-            job.offset,
-            job.handed,
-            last,
-            coding,
-            Some(&mut run_progress),
-        )?;
-        if reported < len && !progress.advance((len - reported) as u64) {
-            return Err(Error::Cancelled);
-        }
-        output.push((member, packed, last));
-        return Ok(output);
-    }
     let mut block_done = |bytes: usize| progress.advance(bytes as u64);
     // The records were made under the job's own budget and the encoder charges
     // this worker's, so they cross over as a copy.
@@ -3628,8 +3131,6 @@ fn encode_block_job(
     };
     let start = job.start;
     let mut window = std::mem::replace(&mut job.window, Buffer::new(allowance));
-    // A job of several runs with filters among them is coded as each run would
-    // be on its own, filtered runs as one stream cut where their records fit.
     let filtered = if job.filters.is_empty() {
         None
     } else {
@@ -3639,45 +3140,26 @@ fn encode_block_job(
         Some((cuts, records)) => (&cuts[..], Some(&records[..])),
         None => (&boundaries[..], records.as_deref()),
     };
-    let packed = if job.tree {
-        let tree = seed_run_tree(&window, start..window.len(), plan.encode_options, allowance)?;
-        streaming_blocks_with_tree(
-            &window,
-            start,
-            tree,
-            cuts,
-            records,
-            coding,
-            Some(&mut block_done),
-        )?
-    } else {
-        // A job's offset is in the stream its history comes from: its member,
-        // or a solid chain.
-        let offset = job.offset.checked_sub(start);
-        let (packed, tree) = streaming_blocks_handing_on(
-            &window,
-            start,
-            offset.unwrap_or(0),
-            job.handed.take().filter(|_| offset.is_some()),
-            job.hand_on && offset.is_some(),
-            cuts,
-            records,
-            coding,
-            Some(&mut block_done),
-        )?;
-        if tree.is_some() {
-            *handed.lock().expect("no job panicked holding the tree") = tree;
-        }
-        packed
-    };
+    // A job's offset is in the stream its history comes from: its member, or
+    // a solid chain.
+    let offset = job.offset.checked_sub(start);
+    let (packed, tree) = streaming_blocks_handing_on(
+        &window,
+        start,
+        offset.unwrap_or(0),
+        job.handed.take().filter(|_| offset.is_some()),
+        job.hand_on && offset.is_some(),
+        cuts,
+        records,
+        coding,
+        Some(&mut block_done),
+    )?;
+    if tree.is_some() {
+        *handed.lock().expect("no job panicked holding the tree") = tree;
+    }
     drop(window);
     if filtered.is_some() {
-        let (member, _, last) = *job.blocks.last().expect("a job holds a block");
-        let mut run = Buffer::new(allowance);
-        for block in packed {
-            run.extend_from_slice(&block)?;
-        }
-        output.push((member, run, last));
+        push_filtered_run(&job.blocks, packed, &mut output, allowance)?;
         return Ok(output);
     }
     for ((member, _, last), packed) in job.blocks.into_iter().zip(packed) {
@@ -3692,13 +3174,15 @@ fn encode_shared_block_job(
     (job, boundaries, mut output): PreparedBlockJob,
     plan: &CompressPlan,
     progress: &dyn CompressionProgress,
+    handed: &std::sync::Mutex<Option<HandedTree>>,
     allowance: &Allowance,
 ) -> Result<PackedBlocks> {
     let BlockJob {
         blocks,
         shared,
         records: solid_records,
-        tree,
+        hand_on,
+        handed: taken,
         ..
     } = job;
     let SharedRun {
@@ -3708,24 +3192,18 @@ fn encode_shared_block_job(
         finder,
         index_start,
         filtered,
+        offset,
+        coded,
     } = shared.expect("dispatched as a shared run");
-    let finder = match finder {
-        None if tree => Some(RunFinder::Tree(seed_run_tree(
-            &window,
-            start..end,
-            plan.encode_options,
-            allowance,
-        )?)),
-        finder => finder,
-    };
     let coding = &plan.block_coding(allowance);
     let mut block_done = |bytes: usize| progress.advance(bytes as u64);
     let (cuts, records) = match &filtered {
         Some((cuts, records)) => (&cuts[..], Some(&records[..])),
         None => (&boundaries[..], solid_records.as_deref()),
     };
-    let packed = match finder {
-        Some(RunFinder::Packed(finder)) => streaming_blocks_with_finder(
+    let packed = match (coded, finder) {
+        (Some(coded), _) => coded,
+        (None, Some(finder)) => streaming_blocks_with_finder(
             &window[index_start..end],
             start - index_start,
             finder,
@@ -3734,40 +3212,50 @@ fn encode_shared_block_job(
             coding,
             Some(&mut block_done),
         )?,
-        Some(RunFinder::Tree(tree)) => streaming_blocks_with_tree(
-            &window[..end],
-            start,
-            tree,
-            cuts,
-            records,
-            coding,
-            Some(&mut block_done),
-        )?,
-        None => streaming_blocks_in_window(
-            &window[..end],
-            start,
-            cuts,
-            records,
-            coding,
-            Some(&mut block_done),
-        )?,
+        (None, None) => {
+            let (packed, tree) = streaming_blocks_handing_on(
+                &window[..end],
+                start,
+                offset,
+                taken,
+                hand_on,
+                cuts,
+                records,
+                coding,
+                Some(&mut block_done),
+            )?;
+            if tree.is_some() {
+                *handed.lock().expect("no job panicked holding the tree") = tree;
+            }
+            packed
+        }
     };
     drop(window);
     if filtered.is_some() {
-        // A filtered run is coded as one stream, as `encode_block_job` codes
-        // it, cut where its records fit rather than at `blocks`.
-        let (member, _, last) = *blocks.last().expect("a job holds a block");
-        let mut run = Buffer::new(allowance);
-        for block in packed {
-            run.extend_from_slice(&block)?;
-        }
-        output.push((member, run, last));
+        push_filtered_run(&blocks, packed, &mut output, allowance)?;
         return Ok(output);
     }
     for ((member, _, last), packed) in blocks.into_iter().zip(packed) {
         output.push((member, packed, last));
     }
     Ok(output)
+}
+
+/// A filtered run is packed as one stream, since it is cut where its records
+/// fit rather than at `blocks`.
+fn push_filtered_run(
+    blocks: &[(usize, usize, bool)],
+    packed: Buffer<Buffer<u8>>,
+    output: &mut PackedBlocks,
+    allowance: &Allowance,
+) -> Result<()> {
+    let (member, _, last) = *blocks.last().expect("a job holds a block");
+    let mut run = Buffer::new(allowance);
+    for block in packed {
+        run.extend_from_slice(&block)?;
+    }
+    output.push((member, run, last));
+    Ok(())
 }
 
 fn append_packed_runs(
@@ -3915,7 +3403,6 @@ mod tests {
             integrity,
             &Coding::spooled(plan, resources, advance, error_context),
             filter_runs,
-            1,
             batch_capacity,
             allowance,
             consume,
@@ -3940,7 +3427,6 @@ mod tests {
             integrity,
             &Coding::spooled(plan, resources, advance, error_context),
             filter_runs,
-            1,
             batch_capacity,
             allowance,
             consume,
@@ -4443,7 +3929,6 @@ mod tests {
                     &Coding::spooled(&plan, &resources, progress, &|_, error| error),
                     false,
                     0,
-                    0,
                     &mut |_, _| Ok(()),
                 )
                 .err()
@@ -4458,7 +3943,6 @@ mod tests {
         let whole = |workspace| MemberPlan {
             execution: Execution::WholeMember,
             workspace,
-            admission: workspace,
         };
         let members = [whole(60), whole(40), whole(1), whole(u64::MAX)];
         assert_eq!(whole_member_wave(&members, 0, 4, 100), (2, 100));
@@ -4474,7 +3958,6 @@ mod tests {
                 run_filters: false,
             },
             workspace: 10,
-            admission: 10,
         };
         assert_eq!(
             whole_member_wave(&[whole(0), fallback, whole(0)], 0, 4, 0),
@@ -6088,6 +5571,10 @@ mod tests {
     /// filters, and numbered lines, which it leaves alone, with a stretch of zeros
     /// that grows a block past a run's end, then `tail` bytes of lines, short
     /// enough to walk chains.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
     fn joined_runs_input(run: usize, tail: usize) -> Vec<u8> {
         let mut data = Vec::with_capacity(5 * run + tail);
         // Numbered lines: long matches, which an unoptimised build parses
@@ -6125,60 +5612,26 @@ mod tests {
         data
     }
 
-    /// Runs shorter than the dictionary, as level 5's are, are joined a
-    /// dictionary at a time when one thread or the budget allows one job,
-    /// and coded each on its own when there are threads for all of them.
+    /// A member is cut into runs of 4 MiB where its dictionary is longer,
+    /// unless its parse is the lazy one, which keeps a dictionary a run.
     #[test]
-    fn short_runs_are_joined_a_dictionary_at_a_time() {
+    fn a_long_dictionary_is_coded_in_shorter_runs() {
         const MIB: u64 = 1024 * 1024;
         let options = EncodeOptions::new(512)
             .with_max_match_distance(16 * MIB as usize)
             .with_optimal_parse(true);
-        let plan = CompressPlan {
-            algorithm_version: 0,
-            encode_options: options,
-            dictionary_size: 16 * MIB,
-            block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
-            solid: false,
-            method: 1,
-            filter_policy: FilterPolicy::Auto,
-            candidates: vec![options],
-            blake2sp: true,
-        };
+        let mut plan = joined_runs_plan(FilterPolicy::Auto);
+        plan.encode_options = options;
+        plan.dictionary_size = 16 * MIB;
         assert_eq!(member_run_size(&plan), 4 * MIB as usize);
-        let budget = |threads: u64| 256 * MIB + 160 * MIB * (threads - 1);
-        let joined = |threads: usize| {
-            runs_per_job(&plan, 33 * MIB, 283 * MIB, budget(threads as u64), threads)
-        };
-        // One job of a dictionary fits one thread's budget as one run of it
-        // did. Two threads' budget holds no second job, but holds one job of
-        // the whole member, which seeds nothing.
-        assert_eq!(joined(1), 4);
-        assert_eq!(joined(2), 8);
-        assert_eq!(joined(4), 4);
-        assert_eq!(joined(8), 2);
-        assert_eq!(joined(22), 1);
-        assert_eq!(
-            joined_admission(&plan, 283 * MIB, 4, budget(1)),
-            256 * MIB,
-            "a dictionary a job takes the whole budget"
-        );
-        // The lazy parse keeps a dictionary a run.
-        let lazy = plan.encode_options.with_optimal_parse(false);
-        let lazy = CompressPlan {
-            encode_options: lazy,
-            candidates: vec![lazy],
-            ..plan
-        };
-        assert_eq!(member_run_size(&lazy), 16 * MIB as usize);
+        plan.encode_options = options.with_optimal_parse(false);
+        assert_eq!(member_run_size(&plan), 16 * MIB as usize);
     }
 
     /// Runs shorter than the dictionary code the same member at 1, 2 and 4
-    /// threads, which join them four, two and one to a job, and the short
-    /// tail joins the run before it (#546). With their filters searched, the
-    /// pieces are searched side by side, and a run whose job follows an
-    /// unshared one has its tree seeded before the jobs start. On one thread
-    /// the second job codes on the tree the first handed on.
+    /// threads, and the short tail joins the run before it (#546). With their
+    /// filters searched, the pieces are searched side by side. On one thread
+    /// every run after the first codes on the tree the one before handed on.
     #[cfg(all(
         feature = "parallel",
         not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -6236,14 +5689,14 @@ mod tests {
                     })
             };
             let (one, adopted) = code(1);
-            // One job of four runs, then the last run with the tail. A member
-            // this short that searches filters is coded whole on one thread.
-            let jobs = if filter_policy == FilterPolicy::None {
-                2
+            // Five runs, the last with the tail. A member this short that
+            // searches filters is coded whole on one thread.
+            let runs = if filter_policy == FilterPolicy::None {
+                5
             } else {
                 1
             };
-            assert_eq!(adopted, jobs - 1, "{filter_policy:?}");
+            assert_eq!(adopted, runs - 1, "{filter_policy:?}");
             for threads in [2, 4] {
                 assert!(
                     code(threads).0 == one,
@@ -6280,9 +5733,7 @@ mod tests {
         }
     }
 
-    /// [`solid_runs_code_alike_on_any_thread_count`] at `options`. Two
-    /// threads join the six runs in pairs ([`solid_runs_per_job`]), where the
-    /// members' cuts leave the next run on the grid of noise cells, with
+    /// [`solid_runs_code_alike_on_any_thread_count`] at `options`, with
     /// members and the filtered code crossing the runs' ends.
     #[cfg(all(
         feature = "parallel",
@@ -6369,10 +5820,9 @@ mod tests {
     }
 
     /// Runs of mostly noise, which the match finders leave out, code the same
-    /// member at 1, 2 and 8 threads, with a tail that joins its run at 1
-    /// thread and is cut off above (#738). Copies of earlier bytes sit just
-    /// before and across each run's end, where a run coded in a window of its
-    /// own sees no further and a joined one does.
+    /// member at 1, 2 and 8 threads, with a tail that joins the last run
+    /// (#738). Copies of earlier bytes sit just before and across each run's
+    /// end, past which a run sees nothing.
     #[cfg(all(
         feature = "parallel",
         not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -6421,17 +5871,15 @@ mod tests {
             candidates: vec![options],
             blake2sp: true,
         };
-        let code = |threads: usize| -> (Vec<u8>, usize, usize) {
+        let code = |threads: usize| -> (Vec<u8>, usize) {
             crate::parallel::private_pool(threads).install(|| {
                 super::super::plan::with_filter_search_bytes(MIB, || {
                     assert_eq!(member_run_size(&plan), MIB);
                     let resources = WriterResources::default().with_temp_dir(&*scratch);
-                    let cut = TAILS_CUT.load(Ordering::Relaxed);
                     let adopted = crate::codec::rar50::adopted_trees();
                     let mut members =
                         compress_members_reporting(&sources, plan.clone(), &resources, &|_| true)
                             .unwrap();
-                    let cut = TAILS_CUT.load(Ordering::Relaxed) - cut;
                     let adopted = crate::codec::rar50::adopted_trees() - adopted;
                     let mut packed = Vec::new();
                     members[0]
@@ -6440,20 +5888,17 @@ mod tests {
                         .unwrap();
                     drop(members);
                     assert_eq!(resources.workspace_in_use(), 0);
-                    (packed, cut, adopted)
+                    (packed, adopted)
                 })
             })
         };
-        // On one thread the job of the last run and the tail codes on the tree
-        // the job of the four runs before it handed on.
-        let (one, _, adopted) = code(1);
-        assert_eq!(adopted, 1);
+        let (one, adopted) = code(1);
+        assert_eq!(adopted, 4, "one thread codes on the tree handed on");
         for threads in [2, 8] {
-            let (packed, cut, _) = code(threads);
-            // Tests running beside this one may cut tails too, but none take
-            // one away.
-            assert!(cut > 0, "{threads} threads coded the tail with its run");
-            assert!(packed == one, "{threads} threads changed the member");
+            assert!(
+                code(threads).0 == one,
+                "{threads} threads changed the member"
+            );
         }
         let decoded = crate::codec::rar50::decode_lz(&one, 0, data.len()).unwrap();
         assert!(decoded == data, "the member does not round-trip");
@@ -6466,136 +5911,118 @@ mod tests {
         );
     }
 
-    /// A tail long enough for a thread of its own is cut off the run it joined
-    /// and coded as a job of its own, on a tree seeded from its history, at 2
-    /// and 8 threads, and codes what it codes joined to the run at 1 (#546):
-    /// after a filtered run, with the runs' filters searched.
+    /// A run joined by a member's tail, after a filtered run, codes the same
+    /// at 1, 2 and 8 threads, with the runs' filters searched (#546).
     #[cfg(all(
         feature = "parallel",
         not(all(target_arch = "wasm32", target_os = "unknown"))
     ))]
     #[test]
-    fn a_tail_cut_from_its_run_codes_what_the_run_coded_it_as() {
+    fn a_run_joined_by_a_tail_codes_alike_on_any_thread_count() {
         const MIB: usize = 1024 * 1024;
         let options = EncodeOptions::new(8)
             .with_max_match_distance(2 * MIB)
             .with_optimal_parse(true)
             .with_parse_passes(2)
             .with_nice_match_length(64);
-        // Short enough to join the run before it, long enough to be cut off.
         let tail = 300 * 1024;
         let data = joined_runs_input(MIB, tail);
-        let sources = [EntrySource::from_bytes(data.clone())];
-        let scratch = crate::scratch::case("tail-cut-threads");
-        let filter_policy = FilterPolicy::Auto;
-        let plan = CompressPlan {
-            algorithm_version: 0,
-            encode_options: options,
-            dictionary_size: 2 * MIB as u64,
-            block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
-            solid: false,
-            method: 1,
-            filter_policy: filter_policy.clone(),
-            candidates: vec![options],
-            blake2sp: true,
-        };
-        let code = |threads: usize| -> (Vec<u8>, usize) {
+        let scratch = crate::scratch::case("tail-threads");
+        let mut plan = joined_runs_plan(FilterPolicy::Auto);
+        plan.encode_options = options;
+        plan.dictionary_size = 2 * MIB as u64;
+        plan.candidates = vec![options];
+        let code = |threads: usize| -> Vec<u8> {
             crate::parallel::private_pool(threads).install(|| {
                 super::super::plan::with_filter_search_bytes(MIB, || {
                     assert_eq!(member_run_size(&plan), MIB);
                     assert!(absorbs_tail(&plan, tail as u64));
                     let resources = WriterResources::default().with_temp_dir(&*scratch);
-                    let mut integrity = [(data.len() as u64, 0, None)];
-                    let cut = TAILS_CUT.load(Ordering::Relaxed);
-                    let mut spools = packed_by(&mut integrity, |integrity, consume| {
-                        compress_independent_members(
-                            &sources,
-                            integrity,
-                            &Coding::spooled(&plan, &resources, &|_| true, &|_, error| error),
-                            true,
-                            1,
-                            threads,
-                            &Allowance::default(),
-                            consume,
-                        )
-                    })
-                    .unwrap();
-                    let cut = TAILS_CUT.load(Ordering::Relaxed) - cut;
-                    let mut packed = Vec::new();
-                    spools[0]
-                        .copy_to(&mut packed, &crate::WriterResources::default())
-                        .unwrap();
-                    drop(spools);
+                    let packed = code_runs(&data, &plan, true, threads, &resources);
                     assert_eq!(resources.workspace_in_use(), 0);
-                    (packed, cut)
+                    packed
                 })
             })
         };
-        let (one, _) = code(1);
+        let one = code(1);
         for threads in [2, 8] {
-            let (packed, cut) = code(threads);
-            // Tests running beside this one may cut tails too, but none
-            // take one away.
-            assert!(cut > 0, "{threads} threads coded the tail with its run");
-            assert!(
-                packed == one,
-                "{threads} threads changed the member, {filter_policy:?}"
-            );
+            assert!(code(threads) == one, "{threads} threads changed the member");
         }
         let decoded = crate::codec::rar50::decode_lz(&one, 0, data.len()).unwrap();
-        assert!(decoded == data, "{filter_policy:?} does not round-trip");
+        assert!(decoded == data, "the member does not round-trip");
     }
 
-    /// A job of several runs parses straight through where each run of its
-    /// own seeds a tree from the history before it. The bytes are the same
-    /// either way, with the runs' filters searched, given, or not looked
-    /// for, and with jobs coded on their own or sharing a wave's window.
+    /// `data` coded as one member in waves of up to `batch_capacity` runs.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    fn code_runs(
+        data: &[u8],
+        plan: &CompressPlan,
+        filter_runs: bool,
+        batch_capacity: usize,
+        resources: &WriterResources,
+    ) -> Vec<u8> {
+        let sources = [EntrySource::from_bytes(data.to_vec())];
+        let mut integrity = [(data.len() as u64, 0, None)];
+        let mut spools = packed_by(&mut integrity, |integrity, consume| {
+            compress_independent_members(
+                &sources,
+                integrity,
+                &Coding::spooled(plan, resources, &|_| true, &|_, error| error),
+                filter_runs,
+                batch_capacity,
+                &Allowance::default(),
+                consume,
+            )
+        })
+        .unwrap();
+        let mut packed = Vec::new();
+        spools[0]
+            .copy_to(&mut packed, &crate::WriterResources::default())
+            .unwrap();
+        packed
+    }
+
+    /// Runs code the same bytes however many share a wave, and so a tree,
+    /// with their filters searched, given, or not looked for.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
     #[test]
-    fn joined_runs_code_the_bytes_their_runs_code_alone() {
-        let scratch = crate::scratch::case("joined-runs");
-        let resources = WriterResources::default().with_temp_dir(&*scratch);
+    fn runs_code_alike_however_many_share_a_wave() {
+        let scratch = crate::scratch::case("runs-in-waves");
         let run = run_size(&joined_runs_plan(FilterPolicy::None));
         let data = joined_runs_input(run, 10_000);
-        let sources = [EntrySource::from_bytes(data.clone())];
         let e8 = crate::FilterSpec::range(crate::FilterKind::E8, run / 2..3 * run + 7);
         let mut sizes = Vec::new();
         // Each coding takes seconds in an unoptimised build, so each policy
-        // is checked where it matters: a job of every run, jobs sharing a
-        // wave's window, and an explicit filter that spans joined runs.
-        for (policy, filter_runs, joined) in [
-            (FilterPolicy::None, false, &[(6, 1), (2, 2)][..]),
-            (FilterPolicy::Auto, true, &[(2, 3)][..]),
-            (FilterPolicy::Explicit(e8), true, &[(2, 1)][..]),
+        // is checked where it matters: a wave of every run, waves of a few,
+        // and an explicit filter that spans runs.
+        for (policy, filter_runs, waves) in [
+            (FilterPolicy::None, false, &[(8, 6), (2, 2)][..]),
+            (FilterPolicy::Auto, true, &[(3, 4)][..]),
+            (FilterPolicy::Explicit(e8), true, &[(3, 6)][..]),
         ] {
             let plan = joined_runs_plan(policy.clone());
-            let code = |runs_per_job: usize, batch_capacity: usize| -> Vec<u8> {
-                let mut integrity = [(data.len() as u64, 0, None)];
-                let mut spools = super::super::plan::with_filter_search_bytes(256 * 1024, || {
-                    packed_by(&mut integrity, |integrity, consume| {
-                        compress_independent_members(
-                            &sources,
-                            integrity,
-                            &Coding::spooled(&plan, &resources, &|_| true, &|_, error| error),
-                            filter_runs,
-                            runs_per_job,
-                            batch_capacity,
-                            &Allowance::default(),
-                            consume,
-                        )
+            let code = |threads: usize, batch_capacity: usize| -> Vec<u8> {
+                crate::parallel::private_pool(threads).install(|| {
+                    super::super::plan::with_filter_search_bytes(256 * 1024, || {
+                        let resources = WriterResources::default().with_temp_dir(&*scratch);
+                        let packed =
+                            code_runs(&data, &plan, filter_runs, batch_capacity, &resources);
+                        assert_eq!(resources.workspace_in_use(), 0);
+                        packed
                     })
                 })
-                .unwrap();
-                let mut packed = Vec::new();
-                spools[0]
-                    .copy_to(&mut packed, &crate::WriterResources::default())
-                    .unwrap();
-                packed
             };
             let alone = code(1, 1);
-            for &(runs_per_job, batch_capacity) in joined {
+            for &(threads, batch_capacity) in waves {
                 assert!(
-                    code(runs_per_job, batch_capacity) == alone,
-                    "{policy:?}, {runs_per_job} runs a job, {batch_capacity} jobs a wave"
+                    code(threads, batch_capacity) == alone,
+                    "{policy:?}, {batch_capacity} runs a wave at {threads} threads"
                 );
             }
             let decoded = crate::codec::rar50::decode_lz(&alone, 0, data.len()).unwrap();
@@ -6604,121 +6031,59 @@ mod tests {
         }
         // Both filtered codings filtered something.
         assert!(sizes[1] < sizes[0] && sizes[2] < sizes[0], "{sizes:?}");
-        assert_eq!(resources.workspace_in_use(), 0);
     }
 
+    /// The default budget holds the first run of a member at every level
+    /// without falling back to a tree of its own, and at level 3 a run for
+    /// every thread, with filters searched (#315).
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
     #[test]
-    fn runs_are_joined_only_while_every_thread_keeps_a_job() {
+    fn the_default_budget_holds_a_wave_on_one_tree() {
+        use crate::streaming::{DEFAULT_WRITER_MEMORY_LIMIT, DEFAULT_WRITER_MEMORY_PER_THREAD};
         const MIB: u64 = 1024 * 1024;
-        let level3 = |optimal_parse: bool| {
-            let options = EncodeOptions::new(128)
-                .with_max_match_distance(4 * MIB as usize)
-                .with_optimal_parse(optimal_parse);
-            CompressPlan {
-                algorithm_version: 0,
-                encode_options: options,
-                dictionary_size: 4 * MIB,
-                block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
-                solid: false,
-                method: 1,
-                filter_policy: FilterPolicy::Auto,
-                candidates: vec![options],
-                blake2sp: true,
-            }
-        };
-        let plan = level3(true);
-        let budget = |threads: u64| 256 * MIB + 160 * MIB * (threads - 1);
-        let joined = |size: u64, threads: usize| {
-            runs_per_job(&plan, size, 159 * MIB, budget(threads as u64), threads)
-        };
-        // Sixteen runs: one job a thread, or two a thread where a job of
-        // eight would not fit the budget twice over.
-        assert_eq!(joined(64 * MIB, 1), 8);
-        assert_eq!(joined(64 * MIB, 2), 4);
-        assert_eq!(joined(64 * MIB, 4), 4);
-        assert_eq!(joined(64 * MIB, 8), 2);
-        assert_eq!(joined(64 * MIB, 16), 1);
-        assert_eq!(joined(64 * MIB, 32), 1);
-        assert_eq!(joined(12 * MIB, 1), 3);
-        assert_eq!(joined(12 * MIB, 2), 2);
-        assert_eq!(joined(12 * MIB, 3), 1);
-        assert_eq!(joined(4 * MIB, 1), 1);
-        // Chains are seeded with one store a byte, so a lazy parse keeps its runs.
-        assert_eq!(
-            runs_per_job(&level3(false), 64 * MIB, 159 * MIB, budget(1), 1),
-            1
-        );
-        // A run that takes the whole budget is coded on its own.
-        assert_eq!(runs_per_job(&plan, 64 * MIB, 256 * MIB, budget(1), 1), 1);
-        // However many jobs run at once, the budget holds them all.
-        for threads in 1..=32 {
-            for size in [4, 8, 12, 20, 64, 1024] {
-                let runs = joined(size * MIB, threads);
-                let jobs = (size / 4).div_ceil(runs as u64).min(threads as u64);
-                let budget = budget(threads as u64);
-                let admitted = budget / joined_admission(&plan, 159 * MIB, runs, budget);
-                assert!(admitted >= jobs, "{size} MiB at {threads} threads");
-            }
-        }
-    }
-
-    #[test]
-    fn solid_runs_are_joined_only_while_every_thread_keeps_a_job() {
-        const MIB: u64 = 1024 * 1024;
-        let solid = |optimal_parse: bool| {
-            let options = EncodeOptions::new(8)
-                .with_max_match_distance(4 * MIB as usize)
-                .with_optimal_parse(optimal_parse);
-            CompressPlan {
-                algorithm_version: 0,
-                encode_options: options,
-                dictionary_size: 4 * MIB,
-                block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
-                solid: true,
-                method: 1,
-                filter_policy: FilterPolicy::Auto,
-                candidates: vec![options],
-                blake2sp: true,
-            }
-        };
-        let plan = solid(true);
-        let budget = |threads: u64| 256 * MIB + 160 * MIB * (threads - 1);
-        let joined = |total: u64, threads: usize| {
-            solid_runs_per_job(&plan, total, 151 * MIB, budget(threads as u64), threads)
-        };
-        // One thread hands each run's tree on to the next instead.
-        assert_eq!(joined(71 * MIB, 1), 1);
-        // Eighteen runs, the last of them short, in two waves: a job of two
-        // runs a thread each wave, or of five on two threads.
-        assert_eq!(joined(71 * MIB, 6), 2);
-        assert_eq!(joined(71 * MIB, 2), 5);
-        assert_eq!(joined(71 * MIB, 9), 1);
-        assert_eq!(joined(71 * MIB, 18), 1);
-        // A chain that two waves of single runs cover keeps them.
-        assert_eq!(joined(12 * MIB, 2), 1);
-        assert_eq!(joined(20 * MIB, 2), 2);
-        assert_eq!(joined(71 * MIB, 32), 1);
-        assert_eq!(joined(4 * MIB, 6), 1);
-        // Chains are seeded with one store a byte, so a lazy parse keeps its runs.
-        assert_eq!(
-            solid_runs_per_job(&solid(false), 71 * MIB, 151 * MIB, budget(6), 6),
-            1
-        );
-        // A tight budget takes more waves of shorter jobs before fewer jobs
-        // than threads.
-        assert_eq!(
-            solid_runs_per_job(&plan, 71 * MIB, 151 * MIB, 6 * 151 * MIB, 6),
-            1
-        );
-        // However many jobs run at once, the budget holds them all.
-        for threads in 2..=32 {
-            for size in [4, 8, 12, 20, 71, 1024] {
-                let runs = joined(size * MIB, threads) as u64;
-                let jobs = (size.div_ceil(4)).div_ceil(runs).min(threads as u64);
-                let admitted = 151 * MIB + (runs - 1) * 4 * MIB * 2;
+        for threads in [2, 3, 4, 8, 16, 32] {
+            let budget = DEFAULT_WRITER_MEMORY_LIMIT
+                + (threads as u64 - 1) * DEFAULT_WRITER_MEMORY_PER_THREAD;
+            for (level, dictionary) in [(3, 4 * MIB), (4, 4 * MIB), (5, 16 * MIB)] {
+                let mut plan = joined_runs_plan(FilterPolicy::Auto);
+                plan.encode_options =
+                    super::super::filter_policy::encode_options_for_level(Some(level), dictionary)
+                        .unwrap();
+                plan.dictionary_size = dictionary;
+                let runs = crate::parallel::private_pool(threads).install(|| {
+                    let resources = WriterResources::default().with_memory_limit(budget);
+                    let mut wave = BlockWave::default();
+                    let mut placed = 0u64;
+                    while wave.jobs < 64 {
+                        let len = job_size_bound(&plan, 1024 * MIB);
+                        let history = placed.min(dictionary);
+                        let admitted = wave
+                            .admit(
+                                &plan,
+                                true,
+                                len,
+                                member_run_size(&plan) as u64,
+                                history,
+                                placed == 0,
+                                dictionary,
+                                &resources,
+                                &|_| true,
+                            )
+                            .unwrap();
+                        if !admitted {
+                            break;
+                        }
+                        placed += member_run_size(&plan) as u64;
+                    }
+                    assert!(wave.on_shared_tree, "level {level} at {threads} threads");
+                    wave.jobs
+                });
                 assert!(
-                    budget(threads as u64) / admitted >= jobs,
-                    "{size} MiB at {threads} threads"
+                    level != 3 || runs >= threads,
+                    "{runs} runs at {threads} threads"
                 );
             }
         }

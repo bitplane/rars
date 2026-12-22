@@ -20,7 +20,7 @@
 //!
 //! The verdict at a position depends only on the bytes from it onwards, never
 //! on where the caller's input starts, so finders over different windows of
-//! the same data, such as a run's own tree and the shared tree that seeds it,
+//! the same data, such as a run's own tree and one the runs before it built,
 //! agree wherever both inputs hold [`REACH`] bytes from the position.
 //!
 //! Where an input ends matters too, and a member's runs are coded in windows
@@ -43,6 +43,13 @@ pub(crate) const REACH: usize = 2048;
 /// their spread. That keeps the skewed bytes of Huffman-coded data in, while
 /// machine code and text sit several times above it.
 const MAX_SQUARES: u32 = ((REACH + REACH * (REACH - 1) / 256) * 23 / 20) as u32;
+
+/// A position this many equal bytes follow is not noise, whatever comes after
+/// them.
+#[cfg(feature = "write")]
+pub(crate) const BYTE_RUN: usize = 256;
+#[cfg(feature = "write")]
+const _: () = assert!((BYTE_RUN * BYTE_RUN) as u32 > MAX_SQUARES);
 
 /// The cells of [`NoiseScan::with_cells`]: the block size runs are read in,
 /// so every run is a whole number of them.
@@ -167,7 +174,7 @@ impl Stride<'_> {
 
 /// The noise verdicts on the [`STRIDE`]-long strides of a range, for several
 /// threads that each want some positions of nearly every stride, in order,
-/// such as the hash shares seeding one tree. Each stride is judged once
+/// such as the hash shares searching one tree. Each stride is judged once
 /// between them, rather than once by each, and a stride with some noise
 /// keeps the verdict at each of its positions.
 ///
@@ -200,12 +207,6 @@ impl StrideVerdicts {
     /// How many times a thread checks on a stride another is judging before
     /// asking its own scan instead, in case the other was preempted.
     const PATIENCE: usize = 1024;
-
-    /// What [`Self::with_allowance`] allocates for `positions`: a byte and
-    /// [`STRIDE_WORDS`] words per stride.
-    pub(crate) fn bytes_for(positions: usize) -> usize {
-        positions.div_ceil(STRIDE) * (1 + STRIDE_WORDS * size_of::<AtomicU32>())
-    }
 
     /// Verdicts on `positions` of an input, judged in cells counted from
     /// `cells` ([`NoiseScan::with_cells`]).
@@ -266,6 +267,11 @@ impl StrideVerdicts {
                 std::hint::spin_loop();
             }
         }
+    }
+
+    /// Where the stride holding `pos` ends.
+    pub(crate) fn stride_end(&self, pos: usize) -> usize {
+        self.start + ((pos - self.start) / STRIDE + 1) * STRIDE
     }
 
     fn known(&self, stride: usize) -> Option<StrideKind> {

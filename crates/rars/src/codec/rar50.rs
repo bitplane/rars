@@ -27,20 +27,20 @@ mod one_pass;
 #[cfg(all(test, feature = "write", feature = "parallel"))]
 pub(crate) use encoder::adopted_trees;
 #[cfg(feature = "write")]
+pub(crate) use encoder::{
+    ample_shared_matches, code_runs_on_shared_tree, encode_filtered_run, encode_owned_member,
+    filter_run_in_place, filter_streaming_blocks_in_place, filtered_owned_member,
+    filtered_run_bytes, hand_on_workspace, lazy_parse_workspace, least_shared_matches,
+    packed_index_fits, packed_most, searches_tree, shared_tree_bytes, single_pass_tree_workspace,
+    streaming_blocks_handing_on, streaming_blocks_with_finder, tree_link_bytes, BlockCoding,
+    BlockSplitter, EncodeFilter, FilteredRunBlocks, HandedTree, TreeRun, LZ_BLOCK_SIZE,
+    MAX_DELTA_CHANNELS, MAX_LZ_BLOCK_SIZE,
+};
+#[cfg(feature = "write")]
 pub use encoder::{
     encode_compressed_block, encode_literal_only, encode_lz_member, encode_lz_member_with_history,
     encode_lz_member_with_history_and_options, encode_lz_member_with_options, encode_table_lengths,
     encode_table_lengths_with_bit_count, EncodeOptions, Unpack50Encoder,
-};
-#[cfg(feature = "write")]
-pub(crate) use encoder::{
-    encode_filtered_run, encode_filtered_run_on, encode_owned_member, filter_run_in_place,
-    filter_streaming_blocks_in_place, filtered_owned_member, filtered_run_bytes, filtered_run_cuts,
-    hand_on_workspace, lazy_parse_workspace, packed_index_fits, packed_most, run_trees_workspace,
-    searches_tree, seed_chain, seed_chains, seed_run_tree, single_pass_tree_workspace,
-    streaming_blocks_handing_on, streaming_blocks_in_window, streaming_blocks_with_finder,
-    streaming_blocks_with_tree, tree_link_bytes, BlockCoding, BlockSplitter, EncodeFilter,
-    FilteredRunBlocks, HandedTree, RunFinder, LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS, MAX_LZ_BLOCK_SIZE,
 };
 #[cfg(all(test, feature = "write"))]
 pub(crate) use encoder::{

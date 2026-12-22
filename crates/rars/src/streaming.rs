@@ -1098,14 +1098,15 @@ impl MemoryPermit {
         budget.reclaim(bytes - self.bytes) && self.grow_if_free(bytes)
     }
 
+    /// [`Self::try_grow_to`], taking only what nothing holds.
     #[cfg(feature = "write")]
-    fn grow_if_free(&mut self, bytes: u64) -> bool {
+    pub(crate) fn grow_if_free(&mut self, bytes: u64) -> bool {
         let mut used = self
             .budget
             .used
             .lock()
             .expect("memory budget lock poisoned");
-        let extra = bytes - self.bytes;
+        let extra = bytes.saturating_sub(self.bytes);
         if extra > self.budget.limit.saturating_sub(*used) {
             return false;
         }

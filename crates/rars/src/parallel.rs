@@ -551,6 +551,18 @@ mod threaded {
         });
     }
 
+    /// Tasks that spawn the tasks after them, for work whose steps wait on
+    /// each other: nothing waits inside a task, so no thread takes on other
+    /// work in the middle of one.
+    #[cfg(feature = "write")]
+    pub(crate) use rayon::Scope;
+
+    /// Runs `start`, and returns once every task spawned from it is done.
+    #[cfg(feature = "write")]
+    pub(crate) fn scope<'s>(start: impl FnOnce(&Scope<'s>) + Send) {
+        rayon::scope(start);
+    }
+
     /// How many members can be worked on at the same time, within this thread's cap.
     pub(crate) fn threads() -> usize {
         let pool = rayon::current_num_threads().max(1);
@@ -769,6 +781,34 @@ mod sequential {
         F: Fn(usize) + Sync,
     {
         (0..count).for_each(run);
+    }
+
+    #[cfg(feature = "write")]
+    type Task<'s> = Box<dyn FnOnce(&Scope<'s>) + 's>;
+
+    /// The tasks still to run.
+    #[cfg(feature = "write")]
+    #[cfg_attr(all(test, feature = "parallel"), allow(dead_code))]
+    pub(crate) struct Scope<'s>(std::cell::RefCell<Vec<Task<'s>>>);
+
+    #[cfg(feature = "write")]
+    #[cfg_attr(all(test, feature = "parallel"), allow(dead_code))]
+    impl<'s> Scope<'s> {
+        pub(crate) fn spawn(&self, task: impl FnOnce(&Self) + 's) {
+            self.0.borrow_mut().push(Box::new(task));
+        }
+    }
+
+    #[cfg(feature = "write")]
+    #[cfg_attr(all(test, feature = "parallel"), allow(dead_code))]
+    pub(crate) fn scope<'s>(start: impl FnOnce(&Scope<'s>)) {
+        let scope = Scope(std::cell::RefCell::default());
+        start(&scope);
+        loop {
+            let task = scope.0.borrow_mut().pop();
+            let Some(task) = task else { return };
+            task(&scope);
+        }
     }
 }
 

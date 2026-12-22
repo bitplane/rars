@@ -33,7 +33,7 @@
 //! position inserted to recover the rest.
 
 #[cfg(feature = "write")]
-use super::noise::{NoiseScan, Stride, StrideVerdicts};
+use super::noise::NoiseScan;
 use super::workspace::{Allowance, Buffer};
 use super::Result;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
@@ -646,9 +646,9 @@ pub(crate) const TREE_MAX_RUNS: usize = 8;
 
 /// How far one descent of a [`TreeMatchFinder`] goes: at most `nodes` nodes,
 /// and fewer where `impatience` gives up sooner on a position whose matches
-/// stay short (see `EncodeOptions::tree_impatience`). A tree seeded for a run
-/// holds what the parse before it built only where both descend with the
-/// same cut.
+/// stay short (see `EncodeOptions::tree_impatience`). A tree that took in a
+/// run's history holds what the parse before it built only where both
+/// descend with the same cut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Cut {
     pub(crate) nodes: usize,
@@ -727,9 +727,9 @@ impl CommittedMatch {
 /// searched for as the reference, which is always the newest.
 ///
 /// Positions with different hashes never link to each other, so each hash's
-/// tree is built by its own insertions alone. That is what lets a
-/// [`SeedTree`] put history in on several threads at once, each owning a
-/// share of the hashes. The links are atomics for that only: every access is
+/// tree is built by its own insertions alone. That is what lets several
+/// threads search one tree at once, each owning a share of the hashes
+/// ([`shared`]). The links are atomics for that only: every access is
 /// relaxed, and no link is touched by two threads at once.
 #[derive(Debug)]
 pub(crate) struct TreeMatchFinder {
@@ -737,13 +737,18 @@ pub(crate) struct TreeMatchFinder {
     /// Two links per window slot: the child whose bytes compare lesser first,
     /// then the greater-or-equal one, in LZMA's layout.
     son: Links,
-    mask: usize,
-    /// Position `pos` keeps its links in slot `(pos + shift) & mask`. Only a
-    /// tree a [`SeedTree`] hands on whole has slots offset from its positions.
-    shift: usize,
-    /// Positions before this count as fallen out of the window. Only a
-    /// [`SeedTree`] raises it from zero.
-    oldest: usize,
+    /// How many positions have a slot.
+    slots: usize,
+    /// How far back a descent goes: the window less one. A tree searched by
+    /// several threads at once has more slots than that
+    /// ([`Self::with_room`]).
+    reach: usize,
+    /// Position `pos` keeps its links in slot `pos + origin`, less
+    /// [`Self::slots`] where that is past the last ([`Self::slot`]). It moves
+    /// back as positions pass ([`Self::turn`]), so that the slot of every
+    /// position in reach takes no division, and on when the tree is counted
+    /// from a later position ([`Self::rebase`]).
+    origin: std::sync::atomic::AtomicUsize,
 }
 
 impl TreeMatchFinder {
@@ -756,15 +761,16 @@ impl TreeMatchFinder {
     #[cfg(all(test, feature = "write", feature = "parallel"))]
     fn with_wide_links(window: usize) -> Self {
         let mut finder = Self::new(window);
-        finder.son = Links::Wide(
-            Buffer::filled_with(
-                2 * (finder.mask + 1),
-                || AtomicU32::new(0),
-                &Allowance::default(),
-            )
-            .expect("unlimited finder allocation"),
-        );
+        finder.widen();
         finder
+    }
+
+    /// Gives an empty tree the links a window past 16 MiB has.
+    #[cfg(all(test, feature = "write", feature = "parallel"))]
+    fn widen(&mut self) {
+        let links =
+            Buffer::filled_with(2 * self.slots, || AtomicU32::new(0), &Allowance::default());
+        self.son = Links::Wide(links.expect("unlimited finder allocation"));
     }
 }
 
@@ -776,7 +782,7 @@ impl TreeMatchFinder {
     /// A descent through noise lengthens its match a byte or two at a time,
     /// reporting each step, where a chain walk in recency order finds few
     /// improvements. Uncapped, two-symbol noise averaged over twelve runs a
-    /// position, and a block job seeding a tree from a 4 MiB dictionary of it
+    /// position, and a block job putting a 4 MiB dictionary of it in a tree
     /// counted 229 MiB against the 151 MiB it is charged; at eight it counts
     /// 133 MiB. On 32 MiB each of text, source and binaries at level 3 the
     /// cap moves the output by at most five bytes.
@@ -803,10 +809,19 @@ impl TreeMatchFinder {
     /// Builds a finder that remembers the last `window` positions, at six
     /// bytes of links per byte of window up to 16 MiB and eight past it.
     pub(crate) fn with_allowance(window: usize, allowance: &Allowance) -> Result<Self> {
+        Self::with_room(window, 0, allowance)
+    }
+
+    /// [`Self::with_allowance`], with slots for `room` more positions than
+    /// the window holds. Descents up to that many positions apart can then
+    /// run side by side, as none writes a slot another can still reach.
+    pub(crate) fn with_room(window: usize, room: usize, allowance: &Allowance) -> Result<Self> {
+        let overflows = || super::Error::InvalidData("finder window overflows");
         let window = window
             .max(1)
             .checked_next_power_of_two()
-            .ok_or(super::Error::InvalidData("finder window overflows"))?;
+            .ok_or_else(overflows)?;
+        let slots = window.checked_add(room).ok_or_else(overflows)?;
         Ok(Self {
             head: Buffer::filled_with(1 << Self::HASH_BITS, || AtomicU32::new(NO_LINK), allowance)?,
             // Zero rather than the sentinel for the same reason as the chain
@@ -814,113 +829,69 @@ impl TreeMatchFinder {
             // own insertion before any link can lead to it.
             son: if window <= NarrowLinks::MAX_WINDOW {
                 Links::Narrow(NarrowLinks(Buffer::filled_with(
-                    6 * window,
+                    6 * slots,
                     || AtomicU8::new(0),
                     allowance,
                 )?))
             } else {
                 Links::Wide(Buffer::filled_with(
-                    window
-                        .checked_mul(2)
-                        .ok_or(super::Error::InvalidData("finder window overflows"))?,
+                    slots.checked_mul(2).ok_or_else(overflows)?,
                     || AtomicU32::new(0),
                     allowance,
                 )?)
             },
-            mask: window - 1,
-            shift: 0,
-            oldest: 0,
+            slots,
+            reach: window - 1,
+            origin: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
-    /// Builds a finder for `window` holding `history`, each position put in
-    /// with the descent [`Self::matches`] makes at `len_limit(pos)` and `cut`,
-    /// reporting nothing, split between `shares` threads by hash. `history`
-    /// must fit in the window, counted from the start of `input` when it is
-    /// split ([`Self::insert_range`]), and `len_limit` must keep to
-    /// [`Self::matches`]'s rules. The links are the same for any `shares`.
+    /// Builds a finder for `window` holding `history` ([`Self::insert`]).
+    /// `history` must fit in the window, and `len_limit` must keep to
+    /// [`Self::matches`]'s rules.
     #[cfg(feature = "write")]
     pub(crate) fn seeded(
         window: usize,
         input: &[u8],
         history: std::ops::Range<usize>,
-        len_limit: impl Fn(usize) -> usize + Sync,
+        len_limit: impl Fn(usize) -> usize,
         cut: Cut,
-        shares: usize,
         allowance: &Allowance,
     ) -> Result<Self> {
         let finder = Self::with_allowance(window, allowance)?;
-        debug_assert!(history.len() <= finder.mask + 1);
-        finder.insert_range(input, history, &len_limit, cut, shares);
+        debug_assert!(history.len() <= finder.window());
+        finder.insert(input, history, len_limit, cut);
         Ok(finder)
     }
 
-    /// Inserts the positions of `range` that have four bytes left, as
-    /// [`Self::seeded`] does, split between `shares` threads by hash. Noise
-    /// is left out ([`super::noise::NoiseScan::skips`]), judged in cells
-    /// counted from the end of `range`, where the run it is history for
-    /// starts.
-    ///
-    /// Each hash's positions still go in in order, so the links come out the
-    /// same on any number of threads, provided no position of `range` shares
-    /// a slot with one a descent can still reach: everything from
-    /// [`Self::oldest`] to the end of `range` must fit in the window.
+    /// Inserts the positions of `range` that have four bytes left, each with
+    /// the descent [`Self::matches`] makes at `len_limit(pos)` and `cut`,
+    /// reporting nothing. Noise is left out
+    /// ([`super::noise::NoiseScan::skips`]), judged in cells counted from the
+    /// end of `range`, where the run it is history for starts.
     #[cfg(feature = "write")]
-    fn insert_range(
+    pub(crate) fn insert(
         &self,
         input: &[u8],
         range: std::ops::Range<usize>,
-        len_limit: &(impl Fn(usize) -> usize + Sync),
+        len_limit: impl Fn(usize) -> usize,
         cut: Cut,
-        shares: usize,
     ) {
-        debug_assert!(shares == 1 || range.end - range.start.min(self.oldest) <= self.mask + 1);
         let end = range
             .end
             .min(input.len().saturating_sub(Self::MIN_MATCH - 1));
-        let split = HashShares::balanced(input, range.start..end, shares);
-        // The tree collector leaves the same positions out, in cells counted
-        // from the run the history is for.
-        let cells = range.end;
-        // Without room for the shared verdicts, each share judges its own.
-        let verdicts = (split.len() > 1)
-            .then(|| {
-                StrideVerdicts::with_allowance(range.start..end, cells, &self.allowance()).ok()
-            })
-            .flatten();
-        let insert = |share: usize| {
-            let (low, most) = split.owned_products(share);
-            let mut noise = NoiseScan::with_cells(cells);
-            let mut judging = NoiseScan::with_cells(cells);
-            let mut block = range.start;
-            while block < end {
-                let last = (block + 64).min(end);
-                let mut owned =
-                    owned_positions(&input[block..last + Self::MIN_MATCH - 1], low, most);
-                if owned == 0 {
-                    block = last;
-                    continue;
-                }
-                let kind = verdicts.as_ref().map_or(Stride::Unjudged, |verdicts| {
-                    verdicts.kind(input, block, &mut judging)
-                });
-                while owned != 0 {
-                    let pos = block + owned.trailing_zeros() as usize;
-                    owned &= owned - 1;
-                    if !kind.skips(&mut noise, input, pos) {
-                        let hash = self.hash(input, pos);
-                        let inserted =
-                            self.descend::<true>(input, pos, hash, len_limit(pos), 0, cut, None);
-                        debug_assert!(
-                            inserted.is_ok(),
-                            "a descent reporting nothing allocates nothing"
-                        );
-                    }
-                }
-                block = last;
+        let mut noise = NoiseScan::with_cells(range.end);
+        for pos in range.start..end {
+            if noise.skips(input, pos) {
+                continue;
             }
-        };
-        crate::parallel::spread(split.len(), insert);
+            let hash = self.hash(input, pos);
+            let inserted = self.descend::<true>(input, pos, hash, len_limit(pos), 0, cut, None);
+            debug_assert!(
+                inserted.is_ok(),
+                "a descent reporting nothing allocates nothing"
+            );
+        }
     }
 
     #[inline]
@@ -940,8 +911,15 @@ impl TreeMatchFinder {
         if pos + Self::MIN_MATCH > input.len() {
             return;
         }
-        let newest = resolve(pos, self.head[self.hash(input, pos)].load(Relaxed));
-        if newest < pos {
+        self.prefetch_newest(input, pos, self.hash(input, pos));
+    }
+
+    /// [`Self::prefetch`] at `pos`, whose hash is `hash`.
+    #[cfg(feature = "write")]
+    #[inline(always)]
+    fn prefetch_newest(&self, input: &[u8], pos: usize, hash: usize) {
+        let newest = resolve(pos, self.head[hash].load(Relaxed));
+        if newest < pos && pos - newest <= self.reach {
             let pair = self.slot(newest) << 1;
             match &self.son {
                 Links::Wide(son) => crate::simd::prefetch(son, pair),
@@ -954,24 +932,27 @@ impl TreeMatchFinder {
     /// Where `pos` keeps its two links.
     #[inline(always)]
     fn slot(&self, pos: usize) -> usize {
-        (pos.wrapping_add(self.shift)) & self.mask
-    }
-
-    /// The child `owner` links to at `index`, as [`Son::child`] reads it.
-    #[cfg(feature = "write")]
-    fn child(&self, reference: usize, owner: usize, index: usize) -> usize {
-        match &self.son {
-            Links::Wide(son) => son.child(reference, owner, index),
-            Links::Narrow(son) => son.child(reference, owner, index),
+        let slot = pos.wrapping_add(self.origin.load(Relaxed));
+        debug_assert!(slot < 2 * self.slots);
+        if self.slots.is_power_of_two() {
+            slot & (self.slots - 1)
+        } else if slot < self.slots {
+            slot
+        } else {
+            slot - self.slots
         }
     }
 
-    /// Links `owner` to `child` at `index`, as [`Son::hang`] does.
-    #[cfg(feature = "write")]
-    fn hang(&self, owner: usize, index: usize, child: usize) {
-        match &self.son {
-            Links::Wide(son) => son.hang(owner, index, child),
-            Links::Narrow(son) => son.hang(owner, index, child),
+    /// Moves the slots' origin to where every position from `oldest`, for as
+    /// many as there are slots, has one ([`Self::slot`]). No search may be
+    /// running.
+    #[inline(always)]
+    fn turn(&self, oldest: usize) {
+        let origin = self.origin.load(Relaxed);
+        if oldest.wrapping_add(origin) >= self.slots {
+            let turns = oldest.wrapping_add(origin) / self.slots;
+            self.origin
+                .store(origin.wrapping_sub(turns * self.slots), Relaxed);
         }
     }
 
@@ -982,7 +963,7 @@ impl TreeMatchFinder {
         let head = self.head.iter().map(|link| link.load(Relaxed)).collect();
         let son = match &self.son {
             Links::Wide(son) => son.iter().map(|link| link.load(Relaxed)).collect(),
-            Links::Narrow(son) => (0..2 * (self.mask + 1))
+            Links::Narrow(son) => (0..2 * self.slots)
                 .map(|index| son.stored(index) as u32)
                 .collect(),
         };
@@ -1021,20 +1002,18 @@ impl TreeMatchFinder {
         self.matches_with_extension::<true>(input, pos, len_limit, max_distance, cut, out)
     }
 
-    /// Whether [`Self::matches_journaled`] can journal this tree's descents
-    /// and [`Self::rebase`] can hand it on: its links are distances.
+    /// Whether a [`TreeJournal`] can name every link of this tree.
     #[cfg(feature = "write")]
     pub(crate) fn journals(&self) -> bool {
-        matches!(self.son, Links::Narrow(_))
+        self.slots <= 1 << 30
     }
 
-    /// [`Self::matches`], noting every link it writes in `journal`, which
-    /// must have room for this descent. Only a tree that
-    /// [`Self::journals`] can.
+    /// [`Self::matches`], noting every link it writes in `journal`. Only a
+    /// tree that [`Self::journals`] can.
     #[cfg(feature = "write")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn matches_journaled(
-        &mut self,
+        &self,
         input: &[u8],
         pos: usize,
         len_limit: usize,
@@ -1043,14 +1022,51 @@ impl TreeMatchFinder {
         out: &mut Buffer<(u32, u32)>,
         journal: &mut TreeJournal,
     ) -> std::result::Result<(), crate::codec::Error> {
-        let Links::Narrow(son) = &self.son else {
-            unreachable!("only a tree of distances journals");
-        };
+        debug_assert!(self.journals());
+        let lowest = self.lowest(pos);
+        self.turn(lowest);
+        match &self.son {
+            Links::Wide(son) => self.journaled(
+                son,
+                input,
+                pos,
+                len_limit,
+                max_distance,
+                cut,
+                lowest,
+                out,
+                journal,
+            ),
+            Links::Narrow(son) => self.journaled(
+                son,
+                input,
+                pos,
+                len_limit,
+                max_distance,
+                cut,
+                lowest,
+                out,
+                journal,
+            ),
+        }
+    }
+
+    #[cfg(feature = "write")]
+    #[allow(clippy::too_many_arguments)]
+    fn journaled<S: Son>(
+        &self,
+        son: &S,
+        input: &[u8],
+        pos: usize,
+        len_limit: usize,
+        max_distance: usize,
+        cut: Cut,
+        lowest: usize,
+        out: &mut Buffer<(u32, u32)>,
+        journal: &mut TreeJournal,
+    ) -> std::result::Result<(), crate::codec::Error> {
         let writes = &mut journal.writes;
-        assert!(
-            writes.capacity() - writes.len() >= cut.nodes + 3,
-            "a journal with room"
-        );
+        writes.reserve_total_capacity(writes.len() + cut.nodes + 3)?;
         let hash = self.hash(input, pos);
         writes.push_admitted((
             hash as u32 | TreeJournal::HEAD,
@@ -1068,6 +1084,7 @@ impl TreeMatchFinder {
             len_limit,
             max_distance,
             cut,
+            lowest,
             Some(out),
         )
     }
@@ -1075,15 +1092,15 @@ impl TreeMatchFinder {
     /// Puts back every link `journal` noted, newest first, leaving the tree as
     /// it was before the first descent it journaled.
     #[cfg(feature = "write")]
-    pub(crate) fn take_back(&mut self, journal: TreeJournal) {
-        let Links::Narrow(son) = &self.son else {
-            unreachable!("only a tree of distances journals");
-        };
+    pub(crate) fn take_back(&self, journal: TreeJournal) {
         for &(index, raw) in journal.writes.iter().rev() {
             if index & TreeJournal::HEAD != 0 {
                 self.head[(index & !TreeJournal::HEAD) as usize].store(raw, Relaxed);
-            } else {
-                son.set_raw(index as usize, raw);
+                continue;
+            }
+            match &self.son {
+                Links::Wide(son) => son.set_raw(index as usize, raw),
+                Links::Narrow(son) => son.set_raw(index as usize, raw),
             }
         }
     }
@@ -1091,40 +1108,49 @@ impl TreeMatchFinder {
     /// Counts the tree's positions from `base` on, as a window starting
     /// there does: positions before it drop out, and slots stay where they
     /// are, offset from the new positions. `newest` is the newest position
-    /// it holds, as it counted them. Only a tree that [`Self::journals`] can
-    /// be rebased, since its links are distances, which need no rebasing.
+    /// it holds, as it counted them. Links that are distances need no
+    /// rebasing.
     #[cfg(feature = "write")]
     pub(crate) fn rebase(&mut self, base: usize, newest: usize) {
-        debug_assert!(self.journals());
-        for head in self.head.iter() {
-            let link = match resolve(newest, head.load(Relaxed)) {
+        if base == 0 {
+            return;
+        }
+        let rebase = |link: &AtomicU32| {
+            let moved = match resolve(newest, link.load(Relaxed)) {
                 NO_POSITION => NO_LINK,
                 pos if pos < base => NO_LINK,
                 pos => (pos - base) as u32,
             };
-            head.store(link, Relaxed);
+            link.store(moved, Relaxed);
+        };
+        self.head.iter().for_each(rebase);
+        if let Links::Wide(son) = &self.son {
+            const PIECE: usize = 1 << 20;
+            crate::parallel::spread(son.len().div_ceil(PIECE), |piece| {
+                let end = ((piece + 1) * PIECE).min(son.len());
+                son[piece * PIECE..end].iter().for_each(rebase);
+            });
         }
-        self.shift = self.shift.wrapping_add(base) & self.mask;
-        self.oldest = 0;
-    }
-
-    /// Inserts the positions of `range` as [`Self::seeded`] puts history in,
-    /// on this thread, for a run whose window ends after `range`.
-    #[cfg(feature = "write")]
-    pub(crate) fn insert(
-        &self,
-        input: &[u8],
-        range: std::ops::Range<usize>,
-        len_limit: impl Fn(usize) -> usize + Sync,
-        cut: Cut,
-    ) {
-        self.insert_range(input, range, &len_limit, cut, 1);
+        let origin = self.origin.get_mut();
+        *origin = origin.wrapping_add(base);
     }
 
     /// The window the tree remembers, a power of two.
     #[cfg(feature = "write")]
     pub(crate) fn window(&self) -> usize {
-        self.mask + 1
+        self.reach + 1
+    }
+
+    /// How many more positions than the window the tree has slots for.
+    #[cfg(feature = "write")]
+    pub(crate) fn room(&self) -> usize {
+        self.slots - self.window()
+    }
+
+    /// What the tree allocates.
+    #[cfg(feature = "write")]
+    pub(crate) fn bytes(&self) -> usize {
+        self.head.len() * size_of::<u32>() + self.son.bytes_per_slot() * self.slots
     }
 
     // The scalar specialization is retained for differential tests only.
@@ -1156,14 +1182,38 @@ impl TreeMatchFinder {
         cut: Cut,
         out: Option<&mut Buffer<(u32, u32)>>,
     ) -> std::result::Result<(), crate::codec::Error> {
+        let lowest = self.lowest(pos);
+        self.turn(lowest);
         match &self.son {
-            Links::Wide(son) => {
-                self.descend_in::<FAST, _>(son, input, pos, hash, len_limit, max_distance, cut, out)
-            }
-            Links::Narrow(son) => {
-                self.descend_in::<FAST, _>(son, input, pos, hash, len_limit, max_distance, cut, out)
-            }
+            Links::Wide(son) => self.descend_in::<FAST, _>(
+                son,
+                input,
+                pos,
+                hash,
+                len_limit,
+                max_distance,
+                cut,
+                lowest,
+                out,
+            ),
+            Links::Narrow(son) => self.descend_in::<FAST, _>(
+                son,
+                input,
+                pos,
+                hash,
+                len_limit,
+                max_distance,
+                cut,
+                lowest,
+                out,
+            ),
         }
+    }
+
+    /// The oldest position a descent at `pos` goes back to.
+    #[inline(always)]
+    fn lowest(&self, pos: usize) -> usize {
+        pos.saturating_sub(self.reach)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1177,6 +1227,7 @@ impl TreeMatchFinder {
         len_limit: usize,
         max_distance: usize,
         cut: Cut,
+        lowest: usize,
         mut out: Option<&mut Buffer<(u32, u32)>>,
     ) -> std::result::Result<(), crate::codec::Error> {
         // The tree collector calls this only when at least four bytes remain.
@@ -1204,7 +1255,6 @@ impl TreeMatchFinder {
         let mut longest = Self::MIN_MATCH - 1;
         let mut budget = cut.nodes;
         let mut floor = pos;
-        let lowest = pos.saturating_sub(self.mask).max(self.oldest);
         let first = out.as_ref().map_or(0, |out| out.len());
         loop {
             // A candidate that does not step back is a reused slot or the
@@ -1274,8 +1324,8 @@ impl TreeMatchFinder {
                 // The node did not lengthen the match. An impatient descent
                 // counts it as several while the match is still short, and a
                 // hash collision, sharing fewer than four bytes, as its last.
-                // It ends as a spent budget ends it, so a seeded tree still
-                // holds what the parse built.
+                // It ends as a spent budget ends it, so a tree that took in
+                // the history still holds what the parse built.
                 if longest < IMPATIENT_SHORT {
                     budget = budget.saturating_sub(IMPATIENT_NODE - 1);
                 }
@@ -1306,6 +1356,16 @@ enum Links {
     /// Each child's position, truncated to 32 bits.
     Wide(Buffer<AtomicU32>),
     Narrow(NarrowLinks),
+}
+
+#[cfg(feature = "write")]
+impl Links {
+    fn bytes_per_slot(&self) -> usize {
+        match self {
+            Self::Wide(_) => 2 * size_of::<u32>(),
+            Self::Narrow(_) => 6,
+        }
+    }
 }
 
 /// How a tree's descent reads and writes its child links. `index` is a
@@ -1480,6 +1540,13 @@ impl TreeJournal {
             writes: Buffer::with_capacity(Self::writes_for(descents, cut), allowance)?,
         })
     }
+
+    /// A journal that grows as descents write.
+    pub(crate) fn new(allowance: &Allowance) -> Self {
+        Self {
+            writes: Buffer::new(allowance),
+        }
+    }
 }
 
 /// A tree's links seen through a journal of every link a descent writes.
@@ -1530,32 +1597,6 @@ impl<S: Son> Son for Journaled<'_, S> {
     }
 }
 
-/// How many threads, by hash, to put `positions` of history into a tree on:
-/// as many as this thread may fan out to, but no more than give each a share
-/// worth its while, since every share reads every position to find its own.
-#[cfg(feature = "write")]
-pub(crate) fn seed_shares(positions: usize) -> usize {
-    const MIN_SHARE: usize = 256 * 1024;
-    if crate::parallel::may_nest() {
-        crate::parallel::threads().min(positions / MIN_SHARE).max(1)
-    } else {
-        1
-    }
-}
-
-/// About how much of putting `positions` of `input` into a tree falls to the
-/// busiest of `shares` hash shares ([`HashShares::balanced`]), as a fraction
-/// of the whole. A share's hashes go in on one thread, so this much of the
-/// work is done in sequence however many threads there are: in machine code,
-/// say, where runs of zeroes all have one hash.
-#[cfg(feature = "write")]
-pub(crate) fn seed_skew(input: &[u8], positions: std::ops::Range<usize>, shares: usize) -> f64 {
-    let end = positions
-        .end
-        .min(input.len().saturating_sub(TreeMatchFinder::MIN_MATCH - 1));
-    HashShares::balanced(input, positions.start..end, shares).busiest
-}
-
 /// A split of a tree's hashes between threads that put positions in side by
 /// side, in contiguous ranges of hash buckets. Any split puts in the same
 /// links, since every hash's positions still go in in order on one thread,
@@ -1564,8 +1605,6 @@ pub(crate) fn seed_skew(input: &[u8], positions: std::ops::Range<usize>, shares:
 struct HashShares {
     /// Share `s` owns the buckets from `bounds[s]` up to `bounds[s + 1]`.
     bounds: Vec<usize>,
-    /// The fraction of the sampled positions the busiest share owns.
-    busiest: f64,
     /// Which range the busiest share owns. It is numbered share 0, which
     /// [`crate::parallel::spread`] keeps on the calling thread.
     heaviest: usize,
@@ -1591,7 +1630,6 @@ impl HashShares {
         if shares <= 1 {
             return Self {
                 bounds: vec![0, buckets],
-                busiest: 1.0,
                 heaviest: 0,
             };
         }
@@ -1604,7 +1642,6 @@ impl HashShares {
         if total == 0 {
             return Self {
                 bounds: vec![0, buckets],
-                busiest: 1.0,
                 heaviest: 0,
             };
         }
@@ -1636,11 +1673,7 @@ impl HashShares {
         let heaviest = (0..bounds.len() - 1)
             .max_by_key(|&share| held(&bounds[share..share + 2]))
             .unwrap_or(0);
-        Self {
-            busiest: held(&bounds[heaviest..heaviest + 2]) as f64 / total as f64,
-            bounds,
-            heaviest,
-        }
+        Self { bounds, heaviest }
     }
 
     fn len(&self) -> usize {
@@ -1667,165 +1700,6 @@ impl HashShares {
             share => share,
         };
         self.bounds[range]..self.bounds[range + 1]
-    }
-}
-
-/// One tree that seeds the trees of several runs over one window, so history
-/// the runs share goes in once rather than once per run.
-///
-/// A run's tree holds the dictionary before it, every position put in by a
-/// descent. A position's place in its hash's tree depends only on the
-/// positions newer than it, since each insertion puts the new position at the
-/// root and splits the tree beneath it. So a tree that took in more history
-/// than a run's, from further back, holds the run's tree within it: the
-/// older positions only ever hang below the run's, and a descent reaches them
-/// after it has passed every position the run's own tree has. A descent's
-/// `cut` is spent in the same order, so it stops at the same position or
-/// among the older ones. Cutting the older positions off as a run's tree is
-/// copied out leaves exactly the tree the run would have seeded.
-///
-/// The tree is built a hash share per thread. Its window is the dictionary,
-/// and positions older than the history being seeded count as out of it, so
-/// no slot an insertion overwrites can be reached by another thread's
-/// descent.
-#[cfg(feature = "write")]
-#[derive(Debug)]
-pub(crate) struct SeedTree {
-    tree: TreeMatchFinder,
-    /// The first position not yet inserted.
-    next: usize,
-}
-
-#[cfg(feature = "write")]
-impl SeedTree {
-    /// What [`Self::with_allowance`] allocates for a dictionary of `reach`,
-    /// with the noise verdicts its shares hold while they put a history in
-    /// ([`StrideVerdicts`]).
-    pub(crate) fn bytes_for_reach(reach: usize) -> usize {
-        TreeMatchFinder::bytes_for_window(reach) + StrideVerdicts::bytes_for(reach)
-    }
-
-    /// A seed tree for histories up to `reach` long.
-    pub(crate) fn with_allowance(reach: usize, allowance: &Allowance) -> Result<Self> {
-        Ok(Self {
-            tree: TreeMatchFinder::with_allowance(reach, allowance)?,
-            next: 0,
-        })
-    }
-
-    /// The tree [`TreeMatchFinder::seeded`] builds for `window` from
-    /// `history` of `input`, with positions counted from `history.start`, as
-    /// a run whose input starts there counts them.
-    ///
-    /// Histories must come in order, neither end before the last one's, and
-    /// none longer than the reach. Every position of a history must be
-    /// inserted at the same `len_limit` as any later history's run would
-    /// insert it at.
-    pub(crate) fn seed(
-        &mut self,
-        input: &[u8],
-        history: std::ops::Range<usize>,
-        window: usize,
-        len_limit: impl Fn(usize) -> usize + Sync,
-        cut: Cut,
-        allowance: &Allowance,
-    ) -> Result<TreeMatchFinder> {
-        self.insert(input, history.clone(), len_limit, cut);
-        self.copy(input, history, window, allowance)
-    }
-
-    /// [`Self::seed`] for the last history, handing on the seed tree itself
-    /// where it can stand for the copy: where its window is the run's and its
-    /// links are distances, which need no rebasing. Its slots are left where
-    /// they are, offset from the run's positions.
-    pub(crate) fn finish(
-        mut self,
-        input: &[u8],
-        history: std::ops::Range<usize>,
-        window: usize,
-        len_limit: impl Fn(usize) -> usize + Sync,
-        cut: Cut,
-        allowance: &Allowance,
-    ) -> Result<TreeMatchFinder> {
-        self.insert(input, history.clone(), len_limit, cut);
-        let Some(newest) = history.end.checked_sub(1) else {
-            return self.copy(input, history, window, allowance);
-        };
-        if window.max(1).next_power_of_two() != self.tree.mask + 1
-            || !matches!(self.tree.son, Links::Narrow(_))
-        {
-            return self.copy(input, history, window, allowance);
-        }
-        self.tree.rebase(history.start, newest);
-        Ok(self.tree)
-    }
-
-    fn insert(
-        &mut self,
-        input: &[u8],
-        history: std::ops::Range<usize>,
-        len_limit: impl Fn(usize) -> usize + Sync,
-        cut: Cut,
-    ) {
-        debug_assert!(history.start >= self.tree.oldest && history.end >= self.next);
-        debug_assert!(history.len() <= self.tree.mask + 1);
-        self.tree.oldest = history.start;
-        let from = self.next.max(history.start);
-        let shares = seed_shares(history.end - from);
-        self.tree
-            .insert_range(input, from..history.end, &len_limit, cut, shares);
-        self.next = history.end;
-    }
-
-    /// `history`'s part of the tree, in a finder of its own for `window`.
-    fn copy(
-        &self,
-        input: &[u8],
-        history: std::ops::Range<usize>,
-        window: usize,
-        allowance: &Allowance,
-    ) -> Result<TreeMatchFinder> {
-        let copy = TreeMatchFinder::with_allowance(window, allowance)?;
-        debug_assert!(history.len() <= copy.mask + 1);
-        let Some(newest) = history.end.checked_sub(1) else {
-            return Ok(copy);
-        };
-        let base = history.start;
-        // A link to a position before the history is a link to nothing in
-        // the run's tree.
-        let rebase = |link: u32| match resolve(newest, link) {
-            NO_POSITION => NO_LINK,
-            pos if pos < base => NO_LINK,
-            pos => (pos - base) as u32,
-        };
-        for (to, from) in copy.head.iter().zip(self.tree.head.iter()) {
-            to.store(rebase(from.load(Relaxed)), Relaxed);
-        }
-        // A child before the history is no child in the run's tree.
-        let rebase = |pos: usize| match pos {
-            NO_POSITION => NO_POSITION,
-            pos if pos < base => NO_POSITION,
-            pos => pos - base,
-        };
-        // Only positions that were inserted have links of their own.
-        let end = history
-            .end
-            .min(input.len().saturating_sub(TreeMatchFinder::MIN_MATCH - 1));
-        let span = end.saturating_sub(base);
-        let pieces = seed_shares(span);
-        crate::parallel::spread(pieces, |piece| {
-            let first = base + span * piece / pieces;
-            let last = base + span * (piece + 1) / pieces;
-            for pos in first..last {
-                let from = self.tree.slot(pos) << 1;
-                let to = copy.slot(pos - base) << 1;
-                for side in 0..2 {
-                    let child = self.tree.child(newest, pos, from + side);
-                    copy.hang(pos - base, to + side, rebase(child));
-                }
-            }
-        });
-        Ok(copy)
     }
 }
 
@@ -1873,7 +1747,7 @@ impl WindowIndex {
         span: usize,
         allowance: &Allowance,
     ) -> Result<Self> {
-        let slots = (window / 16).clamp(1 << 12, 1 << 18).next_power_of_two();
+        let slots = Self::slots_for(window);
         let first_weight = (1..span).fold(1u64, |weight, _| weight.wrapping_mul(Self::MULTIPLIER));
         Ok(Self {
             table: Buffer::filled(slots, NO_LINK, allowance)?,
@@ -1882,6 +1756,17 @@ impl WindowIndex {
             first_weight,
             hash: 0,
             at: NO_POSITION,
+        })
+    }
+
+    fn slots_for(window: usize) -> usize {
+        (window / 16).clamp(1 << 12, 1 << 18).next_power_of_two()
+    }
+
+    fn hash_of(stretch: &[u8]) -> u64 {
+        stretch.iter().fold(0, |hash: u64, &byte| {
+            hash.wrapping_mul(Self::MULTIPLIER)
+                .wrapping_add(u64::from(byte))
         })
     }
 
@@ -1902,10 +1787,7 @@ impl WindowIndex {
                 .wrapping_mul(Self::MULTIPLIER)
                 .wrapping_add(u64::from(input[last - 1]));
         } else {
-            self.hash = input[pos..last].iter().fold(0u64, |hash, &byte| {
-                hash.wrapping_mul(Self::MULTIPLIER)
-                    .wrapping_add(u64::from(byte))
-            });
+            self.hash = Self::hash_of(&input[pos..last]);
         }
         self.at = pos;
         let slot = self.slot(self.hash);
@@ -1954,6 +1836,10 @@ impl WindowIndex {
         }
     }
 }
+
+#[cfg(feature = "write")]
+#[path = "match_finder/shared.rs"]
+pub(crate) mod shared;
 
 #[cfg(test)]
 mod tests {
@@ -2611,96 +2497,6 @@ mod tests {
         assert!(tree.links() == before);
     }
 
-    /// Each run's tree, seeded alone with its history split between threads
-    /// or out of a shared seed tree, is the one it would have seeded on its
-    /// own on one thread, link for link, on any number of threads: for runs
-    /// whose history is the start of the input, runs a whole reach in, and
-    /// a run whose history starts past everything seeded before it.
-    #[test]
-    #[cfg(all(feature = "write", feature = "parallel"))]
-    fn a_seed_tree_hands_each_run_the_tree_it_would_have_seeded() {
-        for impatience in 0..=2 {
-            a_seed_tree_hands_each_run_its_tree_at(Cut::new(12, impatience));
-        }
-    }
-
-    #[cfg(all(feature = "write", feature = "parallel"))]
-    fn a_seed_tree_hands_each_run_its_tree_at(cut: Cut) {
-        const KIB: usize = 1024;
-        // A reach of two seed shares, so the histories split at 2 threads.
-        let input = busy_input(2560 * KIB);
-        let reach = 512 * KIB;
-        let nice = 48;
-        let allowance = super::Allowance::default();
-        let runs = [
-            256 * KIB..512 * KIB,
-            512 * KIB..768 * KIB,
-            768 * KIB..1024 * KIB,
-            1024 * KIB..1536 * KIB,
-            2304 * KIB..2560 * KIB,
-        ];
-        let window = |run: &std::ops::Range<usize>| reach.min(run.end);
-        let history = |run: &std::ops::Range<usize>| run.start.saturating_sub(reach)..run.start;
-        let expected: Vec<_> = runs
-            .iter()
-            .map(|run| {
-                let base = history(run).start;
-                let own = &input[base..run.end];
-                TreeMatchFinder::seeded(
-                    window(run),
-                    own,
-                    0..run.start - base,
-                    |pos| (own.len() - pos).min(nice),
-                    cut,
-                    1,
-                    &allowance,
-                )
-                .unwrap()
-                .links()
-            })
-            .collect();
-        for threads in [1, 2, 8] {
-            crate::parallel::private_pool(threads).install(|| {
-                assert!(threads == 1 || super::seed_shares(reach) > 1);
-                for (run, expected) in runs.iter().zip(&expected) {
-                    let base = history(run).start;
-                    let own = &input[base..run.end];
-                    let split = TreeMatchFinder::seeded(
-                        window(run),
-                        own,
-                        0..run.start - base,
-                        |pos| (own.len() - pos).min(nice),
-                        cut,
-                        super::seed_shares(run.start - base),
-                        &allowance,
-                    )
-                    .unwrap();
-                    assert!(
-                        split.links() == *expected,
-                        "run {run:?} seeded alone at {threads} threads and {cut:?} differs"
-                    );
-                }
-                let mut seed = super::SeedTree::with_allowance(reach, &allowance).unwrap();
-                for (run, expected) in runs.iter().zip(&expected) {
-                    let tree = seed
-                        .seed(
-                            &input,
-                            history(run),
-                            window(run),
-                            |pos| (input.len() - pos).min(nice),
-                            cut,
-                            &allowance,
-                        )
-                        .unwrap();
-                    assert!(
-                        tree.links() == *expected,
-                        "run {run:?} at {threads} threads and {cut:?} differs"
-                    );
-                }
-            });
-        }
-    }
-
     /// Machine-code-like input: one hash, a run of zeroes', holds about a
     /// fifth of the positions.
     #[cfg(feature = "write")]
@@ -2736,7 +2532,6 @@ mod tests {
             bounds: (0..=8)
                 .map(|share| share << (super::HashShares::BUCKET_BITS - 3))
                 .collect(),
-            busiest: 1.0,
             heaviest: 0,
         };
         let busiest = |split: &super::HashShares| {
@@ -2758,42 +2553,6 @@ mod tests {
         };
         let (balanced, even) = (busiest(&split), busiest(&uniform));
         assert!(balanced < even, "{balanced} positions against {even}");
-        assert!((split.busiest - balanced as f64 / positions.len() as f64).abs() < 0.01);
-    }
-
-    /// A tree seeded with a split skewed by one hash is the one seeded on one
-    /// thread, link for link, however many shares and threads it splits
-    /// between.
-    #[test]
-    #[cfg(all(feature = "write", feature = "parallel"))]
-    fn a_skewed_split_seeds_the_tree_one_thread_seeds() {
-        let input = skewed_input(520 * 1024);
-        let (nice, cut) = (48, 12);
-        let allowance = super::Allowance::default();
-        let seed = |shares| {
-            TreeMatchFinder::seeded(
-                input.len(),
-                &input,
-                0..input.len() - 3,
-                |pos| (input.len() - pos).min(nice),
-                cut.into(),
-                shares,
-                &allowance,
-            )
-            .unwrap()
-            .links()
-        };
-        let expected = seed(1);
-        for threads in [1, 2, 8] {
-            crate::parallel::private_pool(threads).install(|| {
-                for shares in [2, 5, 16] {
-                    assert!(
-                        seed(shares) == expected,
-                        "{shares} shares at {threads} threads differ"
-                    );
-                }
-            });
-        }
     }
 
     /// Every position belongs to exactly one share, the one owning its
@@ -2884,61 +2643,6 @@ mod tests {
         }
     }
 
-    /// A tree seeded from history with noise in it, between cells and in
-    /// strides of every kind, is the one seeded on one thread, link for link,
-    /// however many shares and threads it splits between.
-    #[test]
-    #[cfg(all(feature = "write", feature = "parallel"))]
-    fn a_split_leaves_out_the_noise_one_thread_leaves_out() {
-        use crate::codec::noise::{CELL, REACH};
-        let mut state = 0x0dd_ba11_u64;
-        let mut input = busy_input(6 * CELL + 777);
-        // Noise from mid-cell over a cell boundary, a cell of it with text in
-        // the middle, and noise that runs to the end.
-        let mut noise = |bytes: &mut [u8]| {
-            for byte in bytes {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                *byte = (state >> 56) as u8;
-            }
-        };
-        noise(&mut input[CELL / 2 + 100..CELL + 5 * REACH]);
-        noise(&mut input[2 * CELL..3 * CELL]);
-        input[2 * CELL + 3 * REACH..2 * CELL + 4 * REACH + 50].fill(b'e');
-        let len = input.len();
-        noise(&mut input[5 * CELL + 123..len]);
-        let (nice, cut) = (48, 12);
-        let allowance = super::Allowance::default();
-        // History from part way into the input, its cells counted from where
-        // it ends.
-        let history = 333..len - 3;
-        let seed = |shares| {
-            TreeMatchFinder::seeded(
-                len,
-                &input,
-                history.clone(),
-                |pos| (len - pos).min(nice),
-                cut.into(),
-                shares,
-                &allowance,
-            )
-            .unwrap()
-            .links()
-        };
-        let expected = seed(1);
-        for threads in [1, 2, 8] {
-            crate::parallel::private_pool(threads).install(|| {
-                for shares in [2, 5, 16] {
-                    assert!(
-                        seed(shares) == expected,
-                        "{shares} shares at {threads} threads differ"
-                    );
-                }
-            });
-        }
-    }
-
     #[test]
     #[cfg(all(feature = "write", feature = "parallel"))]
     fn narrow_links_find_what_wide_links_find() {
@@ -2966,81 +2670,6 @@ mod tests {
                     "position {pos}, window {window}"
                 );
             }
-        }
-    }
-
-    #[test]
-    #[cfg(all(feature = "write", feature = "parallel"))]
-    fn a_seed_tree_handed_on_finds_what_the_last_runs_own_tree_finds() {
-        const KIB: usize = 1024;
-        let input = busy_input(1024 * KIB);
-        let reach = 128 * KIB;
-        let (nice, cut) = (48, 12);
-        let allowance = super::Allowance::default();
-        let runs = [
-            64 * KIB..128 * KIB,
-            128 * KIB..256 * KIB,
-            352 * KIB..416 * KIB,
-        ];
-        let history = |run: &std::ops::Range<usize>| run.start.saturating_sub(reach)..run.start;
-        let last = runs.last().unwrap();
-        let base = history(last).start;
-        let own = &input[base..last.end];
-        let collect = |tree: &mut TreeMatchFinder| {
-            let mut found = Vec::new();
-            let mut out = super::Buffer::new(&allowance);
-            for pos in last.start - base..own.len() - 3 {
-                out.clear();
-                let limit = (own.len() - pos).min(nice);
-                tree.matches(own, pos, limit, reach, cut.into(), &mut out)
-                    .unwrap();
-                found.push(out.to_vec());
-            }
-            found
-        };
-        let mut alone = TreeMatchFinder::seeded(
-            reach,
-            own,
-            0..last.start - base,
-            |pos| (own.len() - pos).min(nice),
-            cut.into(),
-            1,
-            &allowance,
-        )
-        .unwrap();
-        let expected = collect(&mut alone);
-        for threads in [1, 2, 8] {
-            crate::parallel::private_pool(threads).install(|| {
-                let mut seed = super::SeedTree::with_allowance(reach, &allowance).unwrap();
-                for run in &runs[..runs.len() - 1] {
-                    let window = reach.min(run.end - history(run).start);
-                    seed.seed(
-                        &input,
-                        history(run),
-                        window,
-                        |pos| (input.len() - pos).min(nice),
-                        cut.into(),
-                        &allowance,
-                    )
-                    .unwrap();
-                }
-                let mut handed = seed
-                    .finish(
-                        &input,
-                        history(last),
-                        reach,
-                        |pos| (input.len() - pos).min(nice),
-                        cut.into(),
-                        &allowance,
-                    )
-                    .unwrap();
-                // Handed on whole, its slots stay offset from the run's positions.
-                assert_ne!(handed.shift, 0);
-                assert!(
-                    collect(&mut handed) == expected,
-                    "the handed-on tree differs at {threads} threads"
-                );
-            });
         }
     }
 }

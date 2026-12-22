@@ -17,6 +17,13 @@ use std::io::Write;
 type Rar50MatchFinder = match_finder::MatchFinder<4>;
 
 type Rar50TreeMatchFinder = match_finder::TreeMatchFinder;
+use match_finder::shared::StretchLinks;
+
+mod shared_tree;
+pub(crate) use shared_tree::{
+    ample_shared_matches, code_runs_on_shared_tree, least_shared_matches, shared_tree_bytes,
+    TreeRun,
+};
 
 #[cfg(test)]
 fn test_match_finder(window: usize) -> Rar50MatchFinder {
@@ -898,6 +905,7 @@ fn check_streaming_blocks(
 /// copied into a third. The run starts at `start`; block ends are offsets into
 /// the run, as there. History further back than the match distance is ignored,
 /// as it is when the window is built from separate parts.
+#[cfg(test)]
 pub(crate) fn streaming_blocks_in_window(
     window: &[u8],
     start: usize,
@@ -912,40 +920,83 @@ pub(crate) fn streaming_blocks_in_window(
     .map(|(blocks, _)| blocks)
 }
 
-/// A run's tree, handed on to the next run of its member so that the next
-/// run need not seed its own ([`streaming_blocks_handing_on`]).
-pub(crate) struct HandedTree {
+/// The tree a run is parsed on, and the index of its stretches where the
+/// parse keeps one ([`measure_past_nice`]).
+pub(crate) struct RunTree {
     tree: Rar50TreeMatchFinder,
+    stretches: Option<StretchLinks>,
+}
+
+/// A tree with a window of `window` that holds the history of a run of
+/// `combined` from `start`, as the collector would have put it there had it
+/// parsed it: every position, each with the descent a search makes.
+fn seeded_tree(
+    combined: &[u8],
+    start: usize,
+    window: usize,
+    options: EncodeOptions,
+    allowance: &Allowance,
+) -> Result<Rar50TreeMatchFinder> {
+    Rar50TreeMatchFinder::seeded(
+        window,
+        combined,
+        tree_history(start, options),
+        |pos| tree_len_limit(combined, pos, options),
+        options.tree_cut(),
+        allowance,
+    )
+}
+
+/// An empty index of the stretches in a window of `window`.
+fn new_stretches(
+    options: EncodeOptions,
+    window: usize,
+    allowance: &Allowance,
+) -> Result<StretchLinks> {
+    StretchLinks::with_allowance(
+        finder_window(options, window),
+        MAX_ENCODER_MATCH_LENGTH,
+        allowance,
+    )
+}
+
+/// A run's tree, handed on to the next run of its stream so that the next
+/// run need not put its history in one again.
+pub(crate) struct HandedTree {
+    run: RunTree,
     /// Where the window the tree counts its positions from starts, in the
-    /// member.
+    /// stream.
     origin: usize,
     /// Where the positions start whose descents were taken back, since a
     /// window running on past the run's end compares further there
-    /// ([`OptimalCollector::hand_on_from`]), in the member.
+    /// ([`OptimalCollector::hand_on_from`]), in the stream.
     from: usize,
-    /// Where the run that built it ends, in the member.
+    /// Where the run that built it ends, in the stream.
     end: usize,
-    /// Where the run that built it starts, in the member, which its noise
+    /// Where the run that built it starts, in the stream, which its noise
     /// cells are counted from.
     cells: usize,
 }
 
 impl HandedTree {
-    /// What the tree allocates.
+    /// What the tree and its index allocate.
     pub(crate) fn bytes(&self) -> u64 {
-        Rar50TreeMatchFinder::bytes_for_window(self.tree.window()) as u64
+        let RunTree { tree, stretches } = &self.run;
+        (tree.bytes() + stretches.as_ref().map_or(0, StretchLinks::bytes)) as u64
     }
 
-    /// The tree a run of `combined` from `start` would seed, where `combined`
-    /// starts `origin` into the member, or `None` where this one cannot stand
-    /// for it: the run must start where the one that built it ended, in a
-    /// window as wide.
+    /// The tree for a run of `combined` from `start`, counting positions from
+    /// where `combined` starts, `origin` into the stream, and the first
+    /// position missing from it. `None` where it cannot stand for the tree
+    /// the run would seed: the run must start where the one that built it
+    /// ended, in a window no wider than the tree's. A narrower one holds
+    /// everything before the run, so nothing further back is there to find.
     ///
     /// The run that built it parsed every position up to its end with the
     /// descent seeding makes, except that its window ended there, so the
     /// positions within `nice` of the end compared less, and its last three
-    /// went in not at all. Those were taken back, and go in again here as
-    /// seeding puts them in.
+    /// went in not at all. Those were taken back, for the caller to put in
+    /// again.
     ///
     /// It left out the noise positions of its own cells, and the reach of
     /// every position within [`noise::REACH`] of its end was cut short, so
@@ -953,15 +1004,15 @@ impl HandedTree {
     /// those positions cross into the run's cell. So the trees agree where
     /// the cells line up, and otherwise where no position is noise in one
     /// count of cells and not the other.
-    fn adopt(
+    fn rebased(
         self,
         combined: &[u8],
         start: usize,
         origin: usize,
-        options: EncodeOptions,
-    ) -> Option<Rar50TreeMatchFinder> {
+        window: usize,
+    ) -> Option<(RunTree, usize)> {
         let Self {
-            mut tree,
+            mut run,
             origin: built,
             from,
             end,
@@ -970,8 +1021,7 @@ impl HandedTree {
         let fits = end == origin + start
             && origin >= built
             && from >= origin
-            && searches_tree(combined.len(), start, options)
-            && tree.window() == finder_window(options, combined.len()).next_power_of_two()
+            && run.tree.window() >= window.next_power_of_two()
             && noise::cells_agree(
                 combined,
                 0..(start + 1).saturating_sub(noise::REACH),
@@ -983,14 +1033,50 @@ impl HandedTree {
         }
         #[cfg(test)]
         ADOPTED.set(ADOPTED.get() + 1);
-        tree.rebase(origin - built, end - built - 1);
-        tree.insert(
+        run.tree.rebase(origin - built, end - built - 1);
+        if let Some(stretches) = &mut run.stretches {
+            stretches.rebase(origin - built);
+        }
+        Some((run, from - origin))
+    }
+
+    /// The tree a run of `combined` from `start` would seed, where `combined`
+    /// starts `origin` into the stream, or `None` where this one cannot stand
+    /// for it.
+    fn adopt(
+        self,
+        combined: &[u8],
+        start: usize,
+        origin: usize,
+        options: EncodeOptions,
+    ) -> Option<RunTree> {
+        if !searches_tree(combined.len(), start, options) {
+            return None;
+        }
+        let window = finder_window(options, combined.len());
+        let (run, from) = self.rebased(combined, start, origin, window)?;
+        run.tree.insert(
             combined,
-            from - origin..start,
+            from..start,
             |pos| tree_len_limit(combined, pos, options),
             options.tree_cut(),
         );
-        Some(tree)
+        Some(run)
+    }
+
+    /// [`Self::rebased`] for runs coded together, whose tree needs `room`.
+    fn adopt_with_room(
+        self,
+        combined: &[u8],
+        start: usize,
+        origin: usize,
+        window: usize,
+        room: usize,
+    ) -> Option<(RunTree, usize)> {
+        if self.run.tree.room() < room {
+            return None;
+        }
+        self.rebased(combined, start, origin, window)
     }
 }
 
@@ -1006,10 +1092,15 @@ pub(crate) fn adopted_trees() -> usize {
     ADOPTED.get()
 }
 
-/// What a run that hands its tree on holds besides what it parses with: the
-/// journal of its last descents ([`OptimalCollector::hand_on_from`]).
-pub(crate) fn hand_on_workspace(options: EncodeOptions) -> u64 {
-    match_finder::TreeJournal::bytes_for(options.nice(), options.max_match_candidates) as u64
+/// What a run that reaches back over `reach` positions holds, when it hands
+/// its tree on, besides what it parses with: the journal of its last descents
+/// ([`OptimalCollector::hand_on_from`]), and a tree that later runs can reach
+/// as far back over as they may.
+pub(crate) fn hand_on_workspace(options: EncodeOptions, reach: usize) -> u64 {
+    let tree = |reach| Rar50TreeMatchFinder::bytes_for_window(finder_window(options, reach));
+    let journal =
+        match_finder::TreeJournal::bytes_for(options.nice(), options.max_match_candidates);
+    (journal + tree(usize::MAX).saturating_sub(tree(reach))) as u64
 }
 
 /// [`streaming_blocks_in_window`] for a run of a member whose window starts
@@ -1051,8 +1142,8 @@ pub(crate) fn streaming_blocks_handing_on(
         coding,
         block_done,
     )?;
-    let handed = tree.map(|(tree, from)| HandedTree {
-        tree,
+    let handed = tree.map(|(run, from)| HandedTree {
+        run,
         origin,
         from: origin + from,
         end: origin + combined.len(),
@@ -1102,40 +1193,10 @@ pub(crate) fn streaming_blocks_with_finder(
     .map(|(blocks, _)| blocks)
 }
 
-/// [`streaming_blocks_in_window`] for a run whose tree its group seeded,
-/// [`seed_run_tree`] or [`seed_chain`] given the same window, run and options.
-pub(crate) fn streaming_blocks_with_tree(
-    window: &[u8],
-    start: usize,
-    tree: Rar50TreeMatchFinder,
-    blocks: &[(usize, bool)],
-    records: Option<&[Buffer<EncodeFilter>]>,
-    coding: &BlockCoding<'_>,
-    block_done: Option<&mut dyn FnMut(usize) -> bool>,
-) -> Result<Buffer<Buffer<u8>>> {
-    if start > window.len() || !coding.options.optimal_parse {
-        return Err(Error::InvalidData(
-            "RAR 5 shared tree needs an optimal parse within its window",
-        ));
-    }
-    let skip = tree_history(start, coding.options).start;
-    streaming_blocks_from(
-        &window[skip..],
-        start - skip,
-        Some(RunFinder::Tree(tree)),
-        false,
-        blocks,
-        records,
-        coding,
-        block_done,
-    )
-    .map(|(blocks, _)| blocks)
-}
-
 /// The coded blocks, and with `hand_on` the run's tree as it was before the
 /// descents a run after it would make differently, and where those start
 /// ([`OptimalCollector::hand_on_from`]).
-type CodedRun = (Buffer<Buffer<u8>>, Option<(Rar50TreeMatchFinder, usize)>);
+type CodedRun = (Buffer<Buffer<u8>>, Option<(RunTree, usize)>);
 
 #[allow(clippy::too_many_arguments)]
 fn streaming_blocks_from(
@@ -1157,6 +1218,17 @@ fn streaming_blocks_from(
         return Ok((output, None));
     }
     let mut search = if options.optimal_parse {
+        let finder = match finder {
+            // Later runs may reach further back than this one.
+            None if hand_on && searches_tree(combined.len(), start, options) => {
+                let window = finder_window(options, usize::MAX);
+                Some(RunFinder::Tree(RunTree {
+                    tree: seeded_tree(combined, start, window, options, allowance)?,
+                    stretches: None,
+                }))
+            }
+            finder => finder,
+        };
         let mut collector = collector_at(combined, start, finder, options, allowance)?;
         if hand_on {
             collector.hand_on_from(combined, start, options, allowance)?;
@@ -1261,15 +1333,18 @@ pub(crate) fn filter_run_in_place(
     Ok((ends, records))
 }
 
-/// The end of each block [`filter_run_in_place`] cuts a run of `data` into,
-/// which it decides from the bytes before they are filtered.
-pub(crate) fn filtered_run_cuts(data: &[u8]) -> impl Iterator<Item = usize> + '_ {
-    MemberBlocks::new(data, 0).map(|block| block.end)
-}
-
 /// One run of a member, `file_offset` bytes in, with `filters` ranged over the
 /// run. `history` is what the window already holds, so it is filtered bytes
 /// wherever earlier runs were filtered.
+///
+/// The transform runs first and over the whole run, because the search has
+/// to read final bytes: a block reaches back into the ones before it, and a
+/// match must point at what the decoder will really have. Each block still
+/// gets its own records covering only its own bytes.
+///
+/// The blocks share one search state. Compressing each against a fresh copy
+/// of its history would re-copy and re-insert 126 MiB for a 4 MiB member at
+/// 64 KiB a block.
 pub(crate) fn encode_filtered_run(
     data: &[u8],
     filters: &[crate::FilterSpec],
@@ -1283,58 +1358,13 @@ pub(crate) fn encode_filtered_run(
         .len()
         .saturating_sub(coding.options.max_match_distance)..];
     let mut window = Buffer::from_slices(&[history, data], coding.allowance)?;
-    encode_filtered_run_on(
-        &mut window,
-        history.len(),
-        filters,
-        file_offset,
-        None,
-        is_last,
-        coding,
-        progress,
-    )
-}
-
-/// [`encode_filtered_run`] over a `window` that holds the history, no more
-/// than a dictionary of it, and then the run from `start`, which is filtered
-/// where it lies. Parses on `handed`, the tree the member's run before it
-/// handed on, where that can stand for the one it would seed.
-///
-/// The transform runs first and over the whole run, because the search has
-/// to read final bytes: a block reaches back into the ones before it, and a
-/// match must point at what the decoder will really have. Each block still
-/// gets its own records covering only its own bytes.
-///
-/// The blocks share one search state. Compressing each against a fresh copy
-/// of its history would re-copy and re-insert 126 MiB for a 4 MiB member at
-/// 64 KiB a block.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_filtered_run_on(
-    window: &mut [u8],
-    start: usize,
-    filters: &[crate::FilterSpec],
-    file_offset: usize,
-    handed: Option<HandedTree>,
-    is_last: bool,
-    coding: &BlockCoding<'_>,
-    progress: Option<&mut dyn FnMut(usize) -> bool>,
-) -> Result<Buffer<u8>> {
+    let start = history.len();
     let BlockCoding {
         options, allowance, ..
     } = *coding;
-    debug_assert!(start <= options.max_match_distance);
     let blocks = filter_blocks_in_place(&mut window[start..], filters, file_offset, allowance)?;
-    let combined = &*window;
-    let tree = handed
-        .filter(|_| options.optimal_parse)
-        .zip(file_offset.checked_sub(start))
-        .and_then(|(handed, origin)| handed.adopt(combined, start, origin, options));
-    let mut search = match tree {
-        Some(tree) => SharedMemberSearch::Optimal(OptimalCollector::with_tree(
-            combined, start, tree, options, allowance,
-        )?),
-        None => SharedMemberSearch::new(combined, start, options, allowance)?,
-    };
+    let combined = &window[..];
+    let mut search = SharedMemberSearch::new(combined, start, options, allowance)?;
     let blocks = blocks.into_iter().map(|(block, records)| {
         let block = start + block.start..start + block.end;
         let last = is_last && block.end == combined.len();
@@ -1770,6 +1800,61 @@ fn code_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
 /// bytes, so several smaller blocks in flight fit the same charge.
 const PIPELINED_BLOCK_BYTES: usize = MAX_LZ_BLOCK_SIZE;
 
+/// Prices and codes one collected block.
+fn price_block(
+    combined: &[u8],
+    block: Range<usize>,
+    records: &[EncodeFilter],
+    is_last: bool,
+    matches: BlockMatches,
+    distance_size: usize,
+    coding: &BlockCoding<'_>,
+) -> Result<Buffer<u8>> {
+    let BlockCoding {
+        algorithm_version,
+        options,
+        allowance,
+    } = *coding;
+    if options.parse_passes == 1 && records.is_empty() {
+        return encode_single_pass_block(
+            combined,
+            block,
+            distance_size,
+            is_last,
+            matches,
+            coding,
+            None,
+        );
+    }
+    // A fresh scratch, dropped but for the winning tokens before
+    // coding. One kept across batches for each block in flight would
+    // stay resident for the whole member, beside every other
+    // member's, while this pipeline is only collecting.
+    let mut scratch = ParseScratch::new(allowance);
+    let tokens = optimal_tokens_for_matches(
+        combined,
+        block,
+        options,
+        distance_size,
+        records,
+        &matches,
+        &mut scratch,
+    )?;
+    let mut tokens = std::mem::replace(tokens, Buffer::new(allowance));
+    drop(scratch);
+    drop(matches);
+    if !records.is_empty() {
+        tokens.prepend(records.iter().copied().map(EncodeToken::Filter))?;
+    }
+    encode_token_block_with_allowance(
+        &tokens,
+        algorithm_version,
+        distance_size,
+        is_last,
+        allowance,
+    )
+}
+
 /// A member's optimal parse with its blocks priced on other threads.
 ///
 /// The collector has to visit the blocks in order, one at a time, but nothing
@@ -1788,11 +1873,7 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
     emit: &mut dyn FnMut(std::ops::Range<usize>, Buffer<u8>) -> Result<()>,
 ) -> Result<()> {
     let distance_size = coding.distance_size()?;
-    let BlockCoding {
-        algorithm_version,
-        options,
-        allowance,
-    } = *coding;
+    let options = coding.options;
     type Collected<R> = Vec<(std::ops::Range<usize>, R, bool, BlockMatches)>;
     let mut blocks = blocks.peekable();
     // Takes blocks while they fit `room`, and one anyway when `at_least_one`,
@@ -1817,46 +1898,16 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
     };
     let price =
         |(block, records, is_last, matches): (std::ops::Range<usize>, R, bool, BlockMatches)| {
-            if options.parse_passes == 1 && records.is_empty() {
-                let packed = encode_single_pass_block(
-                    combined,
-                    block.clone(),
-                    distance_size,
-                    is_last,
-                    matches,
-                    coding,
-                    None,
-                )?;
-                return Ok((block, packed));
-            }
-            // A fresh scratch, dropped but for the winning tokens before
-            // coding. One kept across batches for each block in flight would
-            // stay resident for the whole member, beside every other
-            // member's, while this pipeline is only collecting.
-            let mut scratch = ParseScratch::new(allowance);
-            let tokens = optimal_tokens_for_matches(
+            price_block(
                 combined,
                 block.clone(),
-                options,
-                distance_size,
                 &records,
-                &matches,
-                &mut scratch,
-            )?;
-            let mut tokens = std::mem::replace(tokens, Buffer::new(allowance));
-            drop(scratch);
-            drop(matches);
-            if !records.is_empty() {
-                tokens.prepend(records.iter().copied().map(EncodeToken::Filter))?;
-            }
-            let packed = encode_token_block_with_allowance(
-                &tokens,
-                algorithm_version,
-                distance_size,
                 is_last,
-                allowance,
-            )?;
-            Ok::<_, Error>((block, packed))
+                matches,
+                distance_size,
+                coding,
+            )
+            .map(|packed| (block, packed))
         };
 
     let mut pending = collect(collector, PIPELINED_BLOCK_BYTES / 2, true)?;
@@ -2076,205 +2127,13 @@ pub(crate) enum RunFinder {
     /// Over the group's packed index, for a run that walks chains.
     Packed(crate::codec::packed_chain::PackedMatchFinder),
     /// The tree a run that searches one would have seeded.
-    Tree(Rar50TreeMatchFinder),
+    Tree(RunTree),
 }
 
 /// What the links of one window slot take in a tree over a window of
 /// `window` positions.
 pub(crate) fn tree_link_bytes(window: usize) -> u64 {
     Rar50TreeMatchFinder::link_bytes_per_slot(window) as u64
-}
-
-/// The most [`seed_chain`] holds besides the trees it returns.
-pub(crate) fn run_trees_workspace(options: EncodeOptions) -> u64 {
-    if !options.optimal_parse {
-        return 0;
-    }
-    match_finder::SeedTree::bytes_for_reach(options.max_match_distance) as u64
-}
-
-/// The runs a shared tree can seed: those with history, and at least `nice`
-/// long, since a descent compares at most `nice` bytes and a run's own window
-/// ends where the run does, so the seed tree's descents compare as far as the
-/// run's would only if no run ends within that of its history.
-fn seeds_from_shared(run: &Range<usize>, options: EncodeOptions) -> bool {
-    debug_assert!(run.start <= run.end);
-    run.start > 0 && run.end - run.start >= options.nice()
-}
-
-/// How `runs` are seeded: in chains of consecutive runs, given as ranges of
-/// their indexes, each seeded from one shared tree when it holds several runs
-/// ([`seed_chain`]) and on its own otherwise ([`seed_run_tree`]). Runs in no
-/// chain seed their own.
-///
-/// A shared tree puts each position in once, but in order: a run's tree is
-/// ready only once everything before its history's end is in. Positions of
-/// one hash go in on one thread, and a hash that a large part of the window
-/// has makes that order slow however many threads there are. So a chain is
-/// cut where it would span more than a dictionary, when the extra positions
-/// the runs then put in for themselves cost less than the wait. Those
-/// positions go in on the threads that code the runs, so they are weighed
-/// with the coding, not against idle threads.
-pub(crate) fn seed_chains(
-    window: &[u8],
-    runs: &[Range<usize>],
-    options: EncodeOptions,
-) -> Vec<Range<usize>> {
-    let history = |index: usize| tree_history(runs[index].start, options);
-    let chains = |limit: usize| {
-        let mut chains: Vec<Range<usize>> = Vec::new();
-        for (index, run) in runs.iter().enumerate() {
-            if run.start == 0 {
-                continue;
-            }
-            if let Some(chain) = chains.last_mut() {
-                let joins = chain.end == index
-                    && runs[chain.start..=index]
-                        .iter()
-                        .all(|run| seeds_from_shared(run, options))
-                    && history(index).end - history(chain.start).start <= limit;
-                if joins {
-                    chain.end += 1;
-                    continue;
-                }
-            }
-            chains.push(index..index + 1);
-        }
-        // A run alone is seeded here only when its history splits between
-        // threads; otherwise its job seeds it as well as this could.
-        chains.retain(|chain| {
-            chain.len() > 1 || match_finder::seed_shares(history(chain.start).len()) >= 2
-        });
-        chains
-    };
-    let together = chains(usize::MAX);
-    let apart = chains(options.max_match_distance);
-    if together == apart {
-        return apart;
-    }
-    let span = |chain: &Range<usize>| history(chain.end - 1).end - history(chain.start).start;
-    let threads = crate::parallel::threads().max(1);
-    let (Some(first), Some(last)) = (together.first(), together.last()) else {
-        return apart;
-    };
-    let skew = match_finder::seed_skew(
-        window,
-        history(first.start).start..history(last.end - 1).end,
-        threads,
-    );
-    // Parsing a byte at levels 4 and 5 costs two and a half to five times
-    // what putting it in a tree does, on machine code, text and compressed
-    // data. Taking less keeps chains cut wherever the wait could dominate.
-    const CODING_PER_SEEDED_BYTE: f64 = 2.0;
-    let coding = runs.iter().map(|run| run.len()).sum::<usize>() as f64 * CODING_PER_SEEDED_BYTE;
-    let work = |chains: &[Range<usize>]| chains.iter().map(span).sum::<usize>();
-    let time = |chains: &[Range<usize>]| {
-        let longest = chains.iter().map(span).max().unwrap_or(0) as f64;
-        (longest * skew).max((work(chains) as f64 + coding) / threads as f64)
-    };
-    // Where the times tie, the plan that puts fewer positions in wins, and
-    // where those tie too, the chains seeded side by side.
-    let cost = |chains: &[Range<usize>]| (time(chains), work(chains));
-    if cost(&apart) <= cost(&together) {
-        apart
-    } else {
-        together
-    }
-}
-
-/// The tree a run of `window` would seed alone, from the dictionary before
-/// it, split by hash between the threads this one may fan out to.
-///
-/// The run need not search a tree in a window of its own
-/// ([`searches_tree`]): the tail of a run that does is coded on the tree
-/// that run's parse has built, which holds what this one does.
-///
-/// The noise verdicts the shares hold, a byte per 1 KiB of history, are freed
-/// before the run's parse allocates anything, so the run's coding charge
-/// covers them.
-pub(crate) fn seed_run_tree(
-    window: &[u8],
-    run: Range<usize>,
-    options: EncodeOptions,
-    allowance: &Allowance,
-) -> Result<Rar50TreeMatchFinder> {
-    let history = tree_history(run.start, options);
-    // The run's own window, as its collector would seed it.
-    let combined = &window[history.start..run.end];
-    Rar50TreeMatchFinder::seeded(
-        finder_window(options, combined.len()),
-        combined,
-        0..history.len(),
-        |pos| tree_len_limit(combined, pos, options),
-        options.tree_cut(),
-        match_finder::seed_shares(history.len()),
-        allowance,
-    )
-}
-
-/// The trees of one of [`seed_chains`]'s chains of several runs of `window`,
-/// in their order, seeded from one shared tree ([`run_trees_workspace`]).
-/// Each is the one [`seed_run_tree`] would seed for its run, so the output
-/// does not change.
-pub(crate) fn seed_chain(
-    window: &[u8],
-    runs: &[Range<usize>],
-    options: EncodeOptions,
-    allowance: &Allowance,
-) -> Result<Vec<Rar50TreeMatchFinder>> {
-    let mut seed = match_finder::SeedTree::with_allowance(options.max_match_distance, allowance)?;
-    let Some((last, before)) = runs.split_last() else {
-        return Ok(Vec::new());
-    };
-    let mut trees = Vec::with_capacity(runs.len());
-    for run in before {
-        let history = tree_history(run.start, options);
-        let reach = run.end - history.start;
-        trees.push(seed.seed(
-            window,
-            history,
-            finder_window(options, reach),
-            |pos| tree_len_limit(window, pos, options),
-            options.tree_cut(),
-            allowance,
-        )?);
-    }
-    // The last run takes the seed tree itself where it can, rather than a
-    // copy beside it.
-    let history = tree_history(last.start, options);
-    let reach = last.end - history.start;
-    trees.push(seed.finish(
-        window,
-        history,
-        finder_window(options, reach),
-        |pos| tree_len_limit(window, pos, options),
-        options.tree_cut(),
-        allowance,
-    )?);
-    Ok(trees)
-}
-
-/// The trees [`seed_run_tree`] and [`seed_chain`] seed for `runs` of `window`
-/// in `chains`, one for each run, or `None` where no chain holds it.
-#[cfg(all(test, feature = "parallel"))]
-pub(crate) fn run_trees(
-    window: &[u8],
-    runs: &[Range<usize>],
-    chains: &[Range<usize>],
-    options: EncodeOptions,
-    allowance: &Allowance,
-) -> Result<Vec<Option<Rar50TreeMatchFinder>>> {
-    let mut trees: Vec<Option<_>> = runs.iter().map(|_| None).collect();
-    for chain in chains {
-        let seeded = match &runs[chain.clone()] {
-            [run] => vec![seed_run_tree(window, run.clone(), options, allowance)?],
-            chained => seed_chain(window, chained, options, allowance)?,
-        };
-        for (slot, tree) in trees[chain.clone()].iter_mut().zip(seeded) {
-            *slot = Some(tree);
-        }
-    }
-    Ok(trees)
 }
 
 /// Whether an optimal parse of `window` from `start` searches a binary tree.
@@ -2321,8 +2180,8 @@ fn collector_at(
                 scratch: ParseScratch::new(allowance),
             })
         }
-        Some(RunFinder::Tree(tree)) => {
-            OptimalCollector::with_tree(combined, at, tree, options, allowance)
+        Some(RunFinder::Tree(run)) => {
+            OptimalCollector::with_tree(combined, at, run, options, allowance)
         }
         None => OptimalCollector::with_allowance(combined, at, options, allowance),
     }
@@ -2381,6 +2240,35 @@ struct BlockMatches {
     /// The matches the collector committed to, in order, whose interiors it
     /// left unsearched.
     commits: Buffer<match_finder::CommittedMatch>,
+}
+
+impl BlockMatches {
+    /// Notes the match the parse will commit to at `pos`, whose runs are
+    /// `runs[before..]`, in a block ending at `block_end`, and returns where
+    /// its reach ends, if it is long enough to commit to.
+    #[inline]
+    fn commit(
+        &mut self,
+        before: usize,
+        pos: usize,
+        block_end: usize,
+        options: EncodeOptions,
+    ) -> Result<Option<usize>> {
+        let Some(&run) = self.runs[before..].last() else {
+            return Ok(None);
+        };
+        // The parse can only take a match the block still has room for, so
+        // the reach it will commit to is measured the way it measures it.
+        let reach = (run.0 as usize)
+            .min(block_end - pos)
+            .min(MAX_ENCODER_MATCH_LENGTH);
+        if reach < options.nice() {
+            return Ok(None);
+        }
+        self.commits
+            .push(match_finder::CommittedMatch::at(pos, reach, run))?;
+        Ok(Some(pos + reach))
+    }
 }
 
 /// One match finder for a member's whole optimal parse, and the walk that asks
@@ -2619,167 +2507,6 @@ fn a_handed_tree_codes_the_next_run_as_a_seeded_one() {
     let (_, handed) = code(&input[run..], run, run, handed);
     assert!(handed.is_some());
     assert_eq!(adopted_trees() - adopted, 2);
-    // A filtered run coded on its own takes one too.
-    let (_, handed) = code(&input[..run], 0, 0, None);
-    let filters = [crate::FilterSpec::range(crate::FilterKind::E8, 0..run)];
-    let filtered = |handed: Option<HandedTree>| {
-        encode_filtered_run_on(
-            &mut input[..2 * run].to_vec(),
-            run,
-            &filters,
-            run,
-            handed,
-            true,
-            &BlockCoding::new(0, options, &allowance),
-            None,
-        )
-        .unwrap()
-    };
-    assert!(filtered(handed)[..] == filtered(None)[..]);
-    assert_eq!(adopted_trees() - adopted, 3);
-}
-
-/// Runs whose histories overlap share one seed tree when the hash of a run
-/// of zeroes holds a fifth of the window, as in machine code, since the
-/// positions they would put in again cost more than waiting on that hash.
-/// Where it holds most of the window they are seeded apart.
-#[test]
-#[cfg(feature = "parallel")]
-fn runs_share_a_seed_tree_unless_one_hash_holds_most_of_the_window() {
-    const KIB: usize = 1024;
-    let window = |zeroes: usize| {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut window: Vec<u8> = (0..3 * 1024 * KIB)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state % 64) as u8 + 1
-            })
-            .collect();
-        for chunk in window.as_chunks_mut::<40>().0 {
-            chunk[..zeroes].fill(0);
-        }
-        window
-    };
-    let options = EncodeOptions {
-        max_match_distance: 1024 * KIB,
-        max_match_candidates: 16,
-        optimal_parse: true,
-        ..EncodeOptions::default()
-    }
-    .with_nice_match_length(64);
-    let runs: Vec<Range<usize>> = (4..12)
-        .map(|run| run * 256 * KIB..(run + 1) * 256 * KIB)
-        .collect();
-    crate::parallel::private_pool(16).install(|| {
-        let together = seed_chains(&window(11), &runs, options);
-        assert_eq!(together.len(), 1);
-        assert_eq!(together[0], 0..runs.len());
-        let apart = seed_chains(&window(28), &runs, options);
-        assert_eq!(apart.len(), runs.len());
-    });
-}
-
-/// Runs of one window seeded from a shared tree code the bytes each codes
-/// seeding its own, at any thread count.
-#[test]
-#[cfg(feature = "parallel")]
-fn runs_seeded_together_code_as_runs_seeded_alone() {
-    const KIB: usize = 1024;
-    let mut state = 0x7ee5_0b5e_5eed_4321u64;
-    let mut window: Vec<u8> = (0..768 * KIB)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            b"abcdefgh"[(state % 8) as usize]
-        })
-        .collect();
-    window.copy_within(0..64 * KIB, 256 * KIB);
-    window.copy_within(256 * KIB..320 * KIB, 640 * KIB);
-    let options = EncodeOptions {
-        max_match_distance: 256 * KIB,
-        max_match_candidates: 16,
-        optimal_parse: true,
-        ..EncodeOptions::default()
-    }
-    .with_nice_match_length(64)
-    .with_parse_passes(2);
-    let allowance = Allowance::default();
-    let runs: Vec<Range<usize>> = (1..6)
-        .map(|run| run * 128 * KIB..(run + 1) * 128 * KIB)
-        .collect();
-    let blocks = [(64 * KIB, false), (128 * KIB, false)];
-    let alone: Vec<Vec<Buffer<u8>>> = runs
-        .iter()
-        .map(|run| {
-            let skip = tree_history(run.start, options).start;
-            assert!(searches_tree(run.end - skip, run.start - skip, options));
-            streaming_blocks_in_window(
-                &window[..run.end],
-                run.start,
-                &blocks,
-                None,
-                &BlockCoding::new(0, options, &allowance),
-                None,
-            )
-            .unwrap()
-            .into_iter()
-            .collect()
-        })
-        .collect();
-    for threads in [1, 2, 8] {
-        crate::parallel::private_pool(threads).install(|| {
-            // One shared tree for them all, each run on its own, and the
-            // chains seeding would choose.
-            let layouts = [
-                std::iter::once(0..runs.len()).collect::<Vec<_>>(),
-                (0..runs.len()).map(|run| run..run + 1).collect(),
-                seed_chains(&window, &runs, options),
-            ];
-            for chains in &layouts {
-                let trees = run_trees(&window, &runs, chains, options, &allowance).unwrap();
-                for ((run, tree), alone) in runs.iter().zip(trees).zip(&alone) {
-                    // A run left out seeds its own, as `alone` did.
-                    let Some(tree) = tree else {
-                        continue;
-                    };
-                    check_seeded_run(&window, run, tree, &blocks, options, alone, threads);
-                }
-            }
-        });
-    }
-}
-
-/// Codes `run` of `window` on `tree` and checks it codes `alone`'s blocks.
-#[cfg(all(test, feature = "parallel"))]
-fn check_seeded_run(
-    window: &[u8],
-    run: &Range<usize>,
-    tree: Rar50TreeMatchFinder,
-    blocks: &[(usize, bool)],
-    options: EncodeOptions,
-    alone: &[Buffer<u8>],
-    threads: usize,
-) {
-    let together = streaming_blocks_with_tree(
-        &window[..run.end],
-        run.start,
-        tree,
-        blocks,
-        None,
-        &BlockCoding::new(0, options, &Allowance::default()),
-        None,
-    )
-    .unwrap();
-    assert!(
-        together
-            .iter()
-            .map(|block| &block[..])
-            .eq(alone.iter().map(|block| &block[..])),
-        "run {run:?} at {threads} threads differs"
-    );
 }
 
 enum CollectorFinder {
@@ -2788,7 +2515,7 @@ enum CollectorFinder {
     /// The tree, and where each stretch as long as the longest match last
     /// began, for the matches the tree stops short of. See
     /// [`measure_past_nice`] for which parses keep the stretches.
-    Tree(Rar50TreeMatchFinder, Option<match_finder::WindowIndex>),
+    Tree(Rar50TreeMatchFinder, Option<StretchLinks>),
     Chains(Rar50MatchFinder),
 }
 
@@ -2808,19 +2535,13 @@ impl OptimalCollector {
         allowance: &Allowance,
     ) -> Result<Self> {
         if searches_tree(combined.len(), start, options) {
-            // The history goes in as the collector would have put it there had
-            // it parsed it: every position, each with the descent a search
-            // makes.
-            let tree = Rar50TreeMatchFinder::seeded(
-                finder_window(options, combined.len()),
-                combined,
-                tree_history(start, options),
-                |pos| tree_len_limit(combined, pos, options),
-                options.tree_cut(),
-                1,
-                allowance,
-            )?;
-            return Self::with_tree(combined, start, tree, options, allowance);
+            let window = finder_window(options, combined.len());
+            let tree = seeded_tree(combined, start, window, options, allowance)?;
+            let run = RunTree {
+                tree,
+                stretches: None,
+            };
+            return Self::with_tree(combined, start, run, options, allowance);
         }
         if packed_index_fits(combined.len(), start, options) {
             // Captured bounded jobs can store each complete hash chain as a
@@ -2849,30 +2570,29 @@ impl OptimalCollector {
         })
     }
 
-    /// The collector over `tree`, which holds what
-    /// [`Self::with_allowance`] would have seeded one with at `start`.
+    /// The collector over a tree that holds what [`Self::with_allowance`]
+    /// would have seeded one with at `start`.
     fn with_tree(
         combined: &[u8],
         start: usize,
-        tree: Rar50TreeMatchFinder,
+        run: RunTree,
         options: EncodeOptions,
         allowance: &Allowance,
     ) -> Result<Self> {
         let stretches = if options.parse_passes > 1 {
-            let mut stretches = match_finder::WindowIndex::with_allowance(
-                finder_window(options, combined.len()),
-                MAX_ENCODER_MATCH_LENGTH,
-                allowance,
-            )?;
-            for pos in tree_history(start, options) {
-                stretches.insert(combined, pos);
-            }
+            let wide_enough =
+                |stretches: &StretchLinks| stretches.serves(finder_window(options, combined.len()));
+            let mut stretches = match run.stretches.filter(wide_enough) {
+                Some(stretches) => stretches,
+                None => new_stretches(options, combined.len(), allowance)?,
+            };
+            stretches.catch_up(combined, tree_history(start, options).start, start);
             Some(stretches)
         } else {
             None
         };
         Ok(Self {
-            finder: CollectorFinder::Tree(tree, stretches),
+            finder: CollectorFinder::Tree(run.tree, stretches),
             noise: NoiseScan::with_cells(start),
             journal: None,
             scratch: ParseScratch::new(allowance),
@@ -2882,8 +2602,8 @@ impl OptimalCollector {
     /// Journals the descents from where a run parsed next, in a window that
     /// runs on past this one's end, would compare further than this one can,
     /// so that [`Self::into_handed`] can take them back. Says whether it
-    /// does: only a tree of distances that a run at least `nice` long
-    /// searches, from `start` to the end of `combined`.
+    /// does: only a tree that a run at least `nice` long searches, from
+    /// `start` to the end of `combined`.
     fn hand_on_from(
         &mut self,
         combined: &[u8],
@@ -2909,13 +2629,13 @@ impl OptimalCollector {
 
     /// The tree as it stood before the first journaled descent, and where
     /// that descent was, once every block up to the window's end is in.
-    fn into_handed(self) -> Option<(Rar50TreeMatchFinder, usize)> {
+    fn into_handed(self) -> Option<(RunTree, usize)> {
         let (from, journal) = self.journal?;
-        let CollectorFinder::Tree(mut tree, _) = self.finder else {
+        let CollectorFinder::Tree(tree, stretches) = self.finder else {
             return None;
         };
         tree.take_back(journal);
-        Some((tree, from))
+        Some((RunTree { tree, stretches }, from))
     }
 
     /// Finds the matches the parse will price at each position of `block`,
@@ -3032,7 +2752,11 @@ impl OptimalCollector {
                         avail.min(MAX_ENCODER_MATCH_LENGTH),
                         block.end,
                         max_distance,
-                        stretches.as_ref(),
+                        stretches.as_ref().map(|stretches| {
+                            |ahead: &mut [usize]| {
+                                stretches.index().distances_ahead(combined, pos, ahead);
+                            }
+                        }),
                         stretch,
                         &mut matches.runs,
                         before,
@@ -3069,19 +2793,9 @@ impl OptimalCollector {
                     )?;
                 }
             }
-            // The parse can only take a match the block still has room for, so
-            // the reach it will commit to is measured the way it measures it.
-            if let Some(&run) = matches.runs[before..].last() {
-                let reach = (run.0 as usize)
-                    .min(block.end - pos)
-                    .min(MAX_ENCODER_MATCH_LENGTH);
-                if reach >= options.nice() {
-                    committed_through = pos + reach;
-                    matches
-                        .commits
-                        .push(match_finder::CommittedMatch::at(pos, reach, run))?;
-                }
-            }
+            committed_through = matches
+                .commit(before, pos, block.end, options)?
+                .unwrap_or(committed_through);
         }
         matches.starts.push_admitted(matches.runs.len() as u32);
         Ok(matches)
@@ -3134,7 +2848,7 @@ fn measure_past_nice(
     limit: usize,
     block_end: usize,
     max_distance: usize,
-    stretches: Option<&match_finder::WindowIndex>,
+    stretches: Option<impl FnOnce(&mut [usize])>,
     stretch: usize,
     runs: &mut Buffer<(u32, u32)>,
     before: usize,
@@ -3173,7 +2887,7 @@ fn measure_past_nice(
         return Ok(());
     };
     let mut ahead = [match_finder::NO_POSITION; STRETCHES_AHEAD];
-    stretches.distances_ahead(combined, pos, &mut ahead);
+    stretches(&mut ahead);
     let here = if stretch < pos {
         pos - stretch
     } else {
