@@ -119,6 +119,7 @@ pub struct IoError {
     pub kind: std::io::ErrorKind,
     pub message: String,
     source: Arc<std::io::Error>,
+    writing: bool,
 }
 
 impl IoError {
@@ -548,6 +549,7 @@ impl From<std::io::Error> for Error {
             kind: error.kind(),
             message: error.to_string(),
             source: Arc::new(error),
+            writing: false,
         })
     }
 }
@@ -642,6 +644,27 @@ impl Error {
             None | Some((_, PUBLISHING)) => self,
             Some(_) => self.in_volume(index),
         }
+    }
+
+    /// Marks a failure to write the data of an output already created, for
+    /// [`Self::is_write_failure`] to find once `error` is one of these.
+    pub(crate) fn writing(error: std::io::Error) -> std::io::Error {
+        let kind = error.kind();
+        std::io::Error::new(
+            kind,
+            match Self::from(error) {
+                Self::Io(error) => Self::Io(IoError {
+                    writing: true,
+                    ..error
+                }),
+                other => other,
+            },
+        )
+    }
+
+    /// Whether an output was created but its data couldn't be written, as on a full disk.
+    pub(crate) fn is_write_failure(&self) -> bool {
+        matches!(self.root_cause(), Self::Io(error) if error.writing)
     }
 
     /// Names the member whose verified output couldn't be put in place.
