@@ -503,7 +503,7 @@ fn optional_crc_keeps_limited_growth_and_refusals_identical_to_legacy_streaming(
 }
 
 #[test]
-fn failed_independent_stream_breaks_the_solid_chain() {
+fn failed_independent_stream_replaces_the_solid_history() {
     let seed = crate::test_data::xorshift(32749, 0x1234_5678);
     let first = seed.repeat(4);
     let next = first[127..4224].to_vec();
@@ -568,8 +568,9 @@ fn failed_independent_stream_breaks_the_solid_chain() {
             let error = session
                 .write_file_to(&archive, files[1], &mut std::io::sink())
                 .unwrap_err();
-            assert!(
-                matches!(error.root_cause(), Error::BrokenSolidChain),
+            assert_eq!(
+                error.kind(),
+                crate::ErrorKind::ChecksumMismatch,
                 "split={split}, limit={limit}, bad_hash={bad_hash}: {error}"
             );
 

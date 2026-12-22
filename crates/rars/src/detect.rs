@@ -37,6 +37,10 @@ const MAX_SIGNATURE_LEN: usize = {
     max_len
 };
 
+/// How much of an input [`find_archive_start`] looks at for a signature up to
+/// [`SFX_SCAN_LIMIT`] in.
+pub(crate) const SFX_SCAN_LEN: usize = SFX_SCAN_LIMIT + MAX_SIGNATURE_LEN;
+
 fn signatures_searcher() -> &'static AhoCorasick {
     static INSTANCE: OnceLock<AhoCorasick> = OnceLock::new();
     INSTANCE.get_or_init(|| AhoCorasick::new(SIGNATURES).unwrap())

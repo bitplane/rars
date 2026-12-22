@@ -105,8 +105,10 @@ fn decrypts_a_rar1402_compressed_member_across_volume_boundaries() {
         Error::NeedPassword
     );
     assert_eq!(
-        collect_extract_volumes(&volumes, Some(b"wrong")).unwrap_err(),
-        Error::WrongPasswordOrCorruptData
+        collect_extract_volumes(&volumes, Some(b"wrong"))
+            .unwrap_err()
+            .root_cause(),
+        &Error::WrongPasswordOrCorruptData
     );
 }
 
@@ -471,6 +473,58 @@ fn rejects_corrupt_stored_payload_checksum() {
         Err(Error::CrcMismatch { .. }) => {}
         Err(Error::AtEntry { source, .. }) if matches!(*source, Error::CrcMismatch { .. }) => {}
         other => panic!("expected checksum error, got {other:?}"),
+    }
+}
+
+/// RAR 1.3 has no end block, so what is left of the next header is all that
+/// shows a member is missing.
+#[test]
+fn a_file_cut_early_in_a_member_header_says_so() {
+    let whole = Archive::parse(MULTIFIL).unwrap();
+    assert_eq!(whole.truncation(), None);
+    let header = whole.entries[0].packed_range.end;
+    assert_eq!(
+        Archive::parse(&MULTIFIL[..header]).unwrap().truncation(),
+        None
+    );
+    for left in 1..=20 {
+        let cut = &MULTIFIL[..header + left];
+        let from_reader =
+            rars::ArchiveReader::read_reader(std::io::Cursor::new(cut.to_vec())).unwrap();
+        for truncation in [
+            Archive::parse(cut).unwrap().truncation(),
+            from_reader.truncation(),
+        ] {
+            let truncation = truncation.unwrap();
+            assert_eq!(truncation.block, rars::TruncatedBlock::Unknown, "{left}");
+            assert_eq!(truncation.offset, header as u64, "{left}");
+            assert!(truncation.started && !truncation.members_complete, "{left}");
+        }
+        let extracted = collect_extract(&Archive::parse(cut).unwrap(), None).unwrap();
+        assert_eq!(extracted.len(), 1, "{left}");
+        assert_eq!(extracted[0].name, b"HELLO.TXT", "{left}");
+    }
+    assert_eq!(
+        Archive::parse(&MULTIFIL[..header + 21]).unwrap_err(),
+        Error::TooShort
+    );
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn a_missing_or_wrong_password_names_the_member() {
+    let archive = Archive::parse(README_PASSWORD).unwrap();
+    for (password, cause) in [
+        (None, Error::NeedPassword),
+        (Some(&b"wrong"[..]), Error::WrongPasswordOrCorruptData),
+    ] {
+        match collect_extract(&archive, password).err() {
+            Some(Error::AtEntry { name, source, .. }) => {
+                assert_eq!(name, archive.entries[0].name);
+                assert_eq!(*source, cause);
+            }
+            other => panic!("{password:?}: {other:?}"),
+        }
     }
 }
 

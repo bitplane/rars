@@ -124,6 +124,25 @@ fn extract(volumes: &[Vec<u8>]) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     Ok(outputs)
 }
 
+/// Each member's name and size as [`rars::volume_members`] lists the set,
+/// with the volumes given at once or one at a time.
+fn list(volumes: &[Vec<u8>]) -> rars::Result<Vec<(Vec<u8>, u64)>> {
+    let archives: Vec<Archive> = volumes
+        .iter()
+        .map(|bytes| ArchiveReader::read_owned(bytes.clone()))
+        .collect::<rars::Result<_>>()?;
+    let members = rars::volume_members(&archives)?;
+    let mut fold = rars::VolumeMembers::new();
+    for archive in &archives {
+        fold.push(archive)?;
+    }
+    assert_eq!(fold.finish()?, members);
+    Ok(members
+        .into_iter()
+        .map(|member| (member.meta.name, member.meta.unpacked_size))
+        .collect())
+}
+
 #[test]
 fn a_renamed_continuation_extracts_under_the_first_name() {
     let data = noise(1, 30_000);
@@ -132,6 +151,11 @@ fn a_renamed_continuation_extracts_under_the_first_name() {
             for renamed in [b"DATA.BIN".as_slice(), b"another/longer-name.bin"] {
                 let mut volumes = build_set(version, stored, b"data.bin", &data);
                 rename_continuation(&mut volumes[1], renamed);
+
+                let listed = list(&volumes).unwrap_or_else(|error| {
+                    panic!("{version:?} stored={stored} {renamed:?}: {error}")
+                });
+                assert_eq!(listed, [(b"data.bin".to_vec(), data.len() as u64)]);
 
                 let extracted = extract(&volumes).unwrap_or_else(|error| {
                     panic!("{version:?} stored={stored} {renamed:?}: {error}")
@@ -147,6 +171,15 @@ fn a_renamed_continuation_extracts_under_the_first_name() {
     }
 }
 
+fn broken_split(volume: usize) -> rars::Error {
+    rars::Error::InVolume {
+        index: volume,
+        source: Box::new(rars::Error::InvalidHeader(
+            "volume does not continue the member split from the volume before it",
+        )),
+    }
+}
+
 #[test]
 fn a_continuation_spliced_from_another_member_is_refused() {
     let data = noise(1, 30_000);
@@ -155,6 +188,7 @@ fn a_continuation_spliced_from_another_member_is_refused() {
             let other_size_set = build_set(version, stored, b"other.bin", &noise(2, 30_001));
             let mut volumes = build_set(version, stored, b"data.bin", &data);
             volumes[1] = other_size_set[1].clone();
+            assert_eq!(list(&volumes).unwrap_err(), broken_split(1));
             let error = extract(&volumes).unwrap_err().to_string();
             assert!(
                 error.contains("unpacked size changed"),
@@ -194,5 +228,25 @@ fn a_rar_made_set_with_a_renamed_continuation_extracts_under_the_first_name() {
 
     let extracted = extract(&volumes).unwrap();
 
+    assert_eq!(
+        list(&volumes).unwrap(),
+        [(b"payload.txt".to_vec(), payload.len() as u64)]
+    );
     assert_eq!(extracted, [(b"payload.txt".to_vec(), payload.into_bytes())]);
+}
+
+/// RAR 1.3 extraction takes no continuation under another name, so listing
+/// doesn't either.
+#[test]
+fn a_renamed_rar13_continuation_is_refused_by_listing_and_extraction() {
+    let mut volumes = build_set(ArchiveVersion::Rar13, true, b"DATA.BIN", &noise(1, 30_000));
+    assert_eq!(list(&volumes).unwrap().len(), 1);
+    let at = volumes[1]
+        .windows(8)
+        .position(|bytes| bytes == b"DATA.BIN")
+        .unwrap();
+    volumes[1][at] = b'X';
+    assert_eq!(list(&volumes).unwrap_err(), broken_split(1));
+    let error = extract(&volumes).unwrap_err().to_string();
+    assert!(error.contains("name changed"), "{error}");
 }

@@ -389,6 +389,47 @@ fn a_set_from_stdin_must_match_the_size_its_last_part_gives() {
     }
 }
 
+/// The decoder's last step can run on past the bytes there are, so what it
+/// made of them isn't the member's.
+#[test]
+fn salvage_keeps_only_the_members_own_bytes_up_to_a_missing_volume() {
+    let data: Vec<u8> = xorshift(60_000, 0x9e37_79b9)
+        .into_iter()
+        .enumerate()
+        .map(|(at, byte)| if at % 7 == 0 { byte } else { b"text "[at % 5] })
+        .collect();
+    for version in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+    ] {
+        let mut builder = Builder::new(version).volume_size(Some(1024));
+        builder
+            .add_bytes(NAME.to_vec(), data.clone(), None, None)
+            .unwrap();
+        let volumes = builder.build_volumes(None).unwrap();
+        assert!(volumes.len() >= 10, "{version:?}: {}", volumes.len());
+        for present in 1..volumes.len() {
+            let case = format!("{version:?} with {present} of {}", volumes.len());
+            let outputs: Outputs = Arc::default();
+            let sink = outputs.clone();
+            extract_volumes_to_with_options(
+                &parse(&volumes[..present]),
+                ArchiveReadOptions::new().with_salvage(true),
+                move |meta: &ExtractedEntryMeta| {
+                    sink.lock().unwrap().push((meta.name.clone(), Vec::new()));
+                    Ok(Box::new(CollectLast(sink.clone())) as Box<dyn Write>)
+                },
+            )
+            .expect_err(&case);
+            let (_, kept) = outputs.lock().unwrap().pop().expect(&case);
+            assert!(!kept.is_empty() && kept.len() < data.len(), "{case}");
+            assert!(kept == data[..kept.len()], "{case}: not a prefix");
+        }
+    }
+}
+
 /// Issue #611: salvaging an encrypted split member that a missing volume
 /// cuts short keeps what decoded before the gap, whether or not its first
 /// part records its size, though the gap falls inside a cipher block. The

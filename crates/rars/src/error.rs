@@ -181,7 +181,8 @@ pub enum Error {
     },
     /// Skipping payload decoding would leave solid history unavailable.
     CannotSkipSolidMember,
-    /// An earlier member of this solid chain failed, so its history is gone.
+    /// An earlier member of this solid chain failed, so its history is gone. No reader
+    /// returns this: a solid member decodes on from what the failed one left.
     BrokenSolidChain,
     /// A RAR 2.9-4.x member defines a filter program other than the six
     /// standard ones, and `ArchiveReadOptions::allow_rar3_vm_programs` is off.

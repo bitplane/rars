@@ -329,7 +329,9 @@ pub(crate) fn copy_cbc_crc32(
         let mut charge = allowance.charge();
         Allowance::resize(
             &mut charge,
-            pieces_held.saturating_mul(PIECE + BLOCK) as u64,
+            pieces_held
+                .saturating_mul(PIECE + BLOCK)
+                .saturating_add(PIECE) as u64,
         )
         .ok()?;
         Some(charge)
@@ -1035,6 +1037,42 @@ mod piece_tests {
             CopyError::Write(error) => format!("write: {error}"),
         });
         (out, written, crc.finish())
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn the_cbc_copy_charges_every_buffer_it_holds() {
+        struct Used<'a>(&'a Allowance, u64);
+        impl Write for Used<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.1 = self.1.max(self.0.used());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        if !crate::parallel::may_spawn() {
+            return;
+        }
+        let data = encrypted(&pattern(PIECE, 1));
+        let cipher = crate::crypto::rar50::Rar50Cipher::new([7; 32], [9; 16]);
+        let allowance = Allowance::limited(u64::MAX);
+        let mut writer = Used(&allowance, 0);
+        copy_cbc_crc32(
+            &mut LazyChain::bytes(&data),
+            &cipher,
+            cipher.iv(),
+            PIECE as u64,
+            &mut Crc32::new(),
+            &mut writer,
+            &allowance,
+            None::<fn() -> std::io::Error>,
+        )
+        .unwrap();
+        let buffers = crate::parallel::default_window() * PIECES_PER_THREAD + 1;
+        assert!(writer.1 >= (buffers * PIECE) as u64, "charged {}", writer.1);
+        assert_eq!(allowance.used(), 0);
     }
 
     #[cfg(feature = "encryption")]

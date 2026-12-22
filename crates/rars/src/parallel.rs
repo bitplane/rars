@@ -4,7 +4,7 @@
 //! Without the `parallel` feature these helpers run sequentially.
 //! Bare WebAssembly also has no threads: `wasm32-unknown-unknown` has no way to
 //! start one, so rayon's pool panics the first time it is touched rather than
-//! degrading. The `sequential` module below is the same three functions done in
+//! degrading. The `sequential` module below is the same functions done in
 //! sequence, and rayon is not compiled in at all for that target.
 
 #[cfg(any(
@@ -17,6 +17,53 @@ pub(crate) use sequential::*;
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 pub(crate) use threaded::*;
+
+/// Maps `items` on the pool, at most `window` at a time, and hands each
+/// result to `consume` in order, on the calling thread. Unlike a batch, a
+/// slow item holds back only the consumption of the items after it: they
+/// keep starting, as far as `admit` lets them, up to `LOOKAHEAD` windows
+/// ahead of it.
+///
+/// `admit(item, idle)` is asked, in order, whether the next item may
+/// start. `idle` means nothing has started that is not consumed, and then
+/// it must say yes. `finished(item)` follows the end of its mapping, and
+/// `consumed(item)` its consumption, so `admit` can count what a running
+/// item holds apart from what its result holds. The last item is mapped on
+/// the calling thread, which would otherwise wait, and which may spawn
+/// work of its own where an item in the pool may not. A failure, from `map`
+/// or `consume`, is returned once the items before it are consumed; items
+/// not yet started are skipped and those running are waited for.
+///
+/// Call it only where [`may_spawn`] holds: it blocks the calling thread.
+pub(crate) fn map_ordered<T, O, E, F, A, D, R, C>(
+    items: &[T],
+    window: usize,
+    mut admit: A,
+    finished: D,
+    consumed: R,
+    map: F,
+    consume: C,
+) -> Result<(), E>
+where
+    T: Copy + Send,
+    O: Send,
+    E: Send,
+    F: Fn(T) -> Result<O, E> + Sync,
+    A: FnMut(T, bool) -> bool,
+    D: FnMut(T),
+    R: FnMut(T),
+    C: FnMut(O) -> Result<(), E>,
+{
+    map_ordered_with_tickets(
+        items,
+        window,
+        |item, idle| admit(item, idle).then_some(()),
+        finished,
+        consumed,
+        |item, ()| map(item),
+        consume,
+    )
+}
 
 thread_local! {
     static CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -152,58 +199,11 @@ mod threaded {
         (outputs, None)
     }
 
-    /// How many windows of items [`map_ordered`] starts ahead of the oldest
+    /// How many windows of items [`map_ordered_with_tickets`] starts ahead of the oldest
     /// one it has not consumed.
     const LOOKAHEAD: usize = 64;
 
-    /// Maps `items` on the pool, at most `window` at a time, and hands each
-    /// result to `consume` in order, on the calling thread. Unlike a batch, a
-    /// slow item holds back only the consumption of the items after it: they
-    /// keep starting, as far as `admit` lets them, up to [`LOOKAHEAD`] windows
-    /// ahead of it.
-    ///
-    /// `admit(item, idle)` is asked, in order, whether the next item may
-    /// start. `idle` means nothing has started that is not consumed, and then
-    /// it must say yes. `finished(item)` follows the end of its mapping, and
-    /// `consumed(item)` its consumption, so `admit` can count what a running
-    /// item holds apart from what its result holds. The last item is mapped on
-    /// the calling thread, which would otherwise wait, and which may spawn
-    /// work of its own where an item in the pool may not. A failure, from `map`
-    /// or `consume`, is returned once the items before it are consumed; items
-    /// not yet started are skipped and those running are waited for.
-    ///
-    /// Call it only where [`may_spawn`] holds: it blocks the calling thread.
-    pub(crate) fn map_ordered<T, O, E, F, A, D, R, C>(
-        items: &[T],
-        window: usize,
-        mut admit: A,
-        finished: D,
-        consumed: R,
-        map: F,
-        consume: C,
-    ) -> Result<(), E>
-    where
-        T: Copy + Send,
-        O: Send,
-        E: Send,
-        F: Fn(T) -> Result<O, E> + Sync,
-        A: FnMut(T, bool) -> bool,
-        D: FnMut(T),
-        R: FnMut(T),
-        C: FnMut(O) -> Result<(), E>,
-    {
-        map_ordered_with_tickets(
-            items,
-            window,
-            |item, idle| admit(item, idle).then_some(()),
-            finished,
-            consumed,
-            |item, ()| map(item),
-            consume,
-        )
-    }
-
-    /// As [`map_ordered`], with `admit` handing each item it admits a ticket,
+    /// As [`super::map_ordered`], with `admit` handing each item it admits a ticket,
     /// on the calling thread and in order, which goes with the item to `map`:
     /// an output opened for it, say. A ticket of an item skipped after a
     /// failure is dropped unmapped.
@@ -640,38 +640,6 @@ mod sequential {
             }
         }
         (outputs, None)
-    }
-
-    /// One at a time, in order.
-    #[cfg_attr(all(test, feature = "parallel"), allow(dead_code))]
-    pub(crate) fn map_ordered<T, O, E, F, A, D, R, C>(
-        items: &[T],
-        window: usize,
-        mut admit: A,
-        finished: D,
-        consumed: R,
-        map: F,
-        consume: C,
-    ) -> Result<(), E>
-    where
-        T: Copy + Send,
-        O: Send,
-        E: Send,
-        F: Fn(T) -> Result<O, E> + Sync,
-        A: FnMut(T, bool) -> bool,
-        D: FnMut(T),
-        R: FnMut(T),
-        C: FnMut(O) -> Result<(), E>,
-    {
-        map_ordered_with_tickets(
-            items,
-            window,
-            |item, idle| admit(item, idle).then_some(()),
-            finished,
-            consumed,
-            |item, ()| map(item),
-            consume,
-        )
     }
 
     /// One at a time, in order.
@@ -1269,7 +1237,7 @@ mod tests {
         let mut last_on_caller = false;
         pool.install(|| {
             let caller = std::thread::current().id();
-            super::threaded::map_ordered(
+            super::map_ordered(
                 &[0, 1, 2, 3, 4, 5, 6],
                 2,
                 |_, _| {
@@ -1316,7 +1284,7 @@ mod tests {
     fn ordered_maps_consume_the_prefix_ahead_of_a_failure() {
         for fail_in_consume in [false, true] {
             let mut consumed = Vec::new();
-            let result = super::threaded::map_ordered(
+            let result = super::map_ordered(
                 &[0, 1, 2, 3, 4, 5, 6, 7],
                 3,
                 |_, _| true,
@@ -1355,7 +1323,7 @@ mod tests {
         let mut most = 0;
         let mut consumed = Vec::new();
         let costs = [1u32, 1, 5, 1, 1, 1];
-        super::threaded::map_ordered(
+        super::map_ordered(
             &[0usize, 1, 2, 3, 4, 5],
             4,
             |item, idle| {

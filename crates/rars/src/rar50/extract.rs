@@ -1245,10 +1245,6 @@ impl member_batches::Sequential for Archive {
         session.finish_on();
     }
 
-    fn passed_over(session: &mut DecoderSession<'_>) {
-        session.passed_over();
-    }
-
     fn is_split(file: &FileHeader) -> bool {
         file.is_split_before() || file.is_split_after()
     }
@@ -1461,8 +1457,6 @@ pub(crate) struct DecoderSession<'a> {
     buffered_decode_limit: u64,
     scratch: Option<&'a crate::Rar50Scratch>,
     spares: Option<&'a Spares>,
-    // Set by a failed compressed member; a solid successor has no history.
-    solid_chain_broken: bool,
     #[cfg(all(
         feature = "parallel",
         not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -1483,7 +1477,6 @@ impl<'a> DecoderSession<'a> {
             buffered_decode_limit,
             scratch: None,
             spares: None,
-            solid_chain_broken: false,
             #[cfg(all(
                 feature = "parallel",
                 not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -1516,25 +1509,6 @@ impl<'a> DecoderSession<'a> {
         if let Some(spares) = self.spares {
             spares.give(buffer);
         }
-    }
-
-    /// Carries on past a failed member: a solid successor continues from the
-    /// history it left.
-    fn passed_over(&mut self) {
-        self.solid_chain_broken = false;
-    }
-
-    fn guard_solid_chain<T>(
-        &mut self,
-        file: &FileHeader,
-        decode: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        if file.is_solid() && self.solid_chain_broken {
-            return Err(file.entry_error("decoding", Error::BrokenSolidChain));
-        }
-        let result = decode(self);
-        self.solid_chain_broken = result.is_err();
-        result
     }
 
     fn write_file_to(
@@ -1574,12 +1548,10 @@ impl<'a> DecoderSession<'a> {
                 &self.allowance,
             );
         }
-        self.guard_solid_chain(file, |session| {
-            session.claim_ahead(file);
-            let result = session.write_compressed_to(archive, file, writer, history);
-            session.settle_ahead(file, result.is_ok());
-            result
-        })
+        self.claim_ahead(file);
+        let result = self.write_compressed_to(archive, file, writer, history);
+        self.settle_ahead(file, result.is_ok());
+        result
     }
 
     fn write_compressed_to(
@@ -2189,7 +2161,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_member_breaks_the_solid_chain_until_an_independent_member() {
+    fn independent_member_restarts_the_solid_chain_after_a_failure() {
         let seed = crate::test_data::xorshift(32749, 0x1234_5678);
         let first_data = seed.repeat(4);
         let next_data = first_data[127..4224].to_vec();
@@ -2281,14 +2253,6 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            let error = session
-                .write_file_to(&archive, files[1], &mut std::io::sink())
-                .unwrap_err();
-            assert!(
-                matches!(error.root_cause(), Error::BrokenSolidChain),
-                "limit={limit}, after {failure}: {error}"
-            );
-
             session
                 .write_file_to(&archive, files[0], &mut std::io::sink())
                 .unwrap();
@@ -3509,7 +3473,7 @@ mod tests {
         let check = |continuation: &FileHeader, password: Option<&[u8]>| {
             let options = crate::ArchiveReadOptions::with_optional_password(password);
             volumes::with_walk(&volumes, options, &Allowance::default(), |_, _, walk| {
-                <volumes::Rar50 as crate::volume_extract::SplitFormat>::validate_continuation(
+                <Archive as crate::volume_extract::SplitFormat>::validate_continuation(
                     walk,
                     continuation,
                 )

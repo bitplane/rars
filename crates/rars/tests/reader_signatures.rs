@@ -261,3 +261,40 @@ fn source_failure_while_reading_legacy_main_header_stays_an_io_error() {
     assert_eq!(error.kind(), rars::ErrorKind::Io);
     assert!(error.to_string().contains("main header read failed"));
 }
+
+/// A signature may start at the scan limit, so a scan has to read past it.
+#[test]
+fn an_sfx_stub_up_to_the_scan_limit_opens_from_memory_a_path_and_a_reader() {
+    use rars::{ArchiveReader, SFX_SCAN_LIMIT};
+    let archive = include_bytes!("fixtures/rar50/stored.rar");
+    let root = scratch::case("reader-sfx-scan-limit");
+    let path = root.join("sfx.rar");
+    for (stub, opens) in [
+        (SFX_SCAN_LIMIT - 7, true),
+        (SFX_SCAN_LIMIT, true),
+        (SFX_SCAN_LIMIT + 1, false),
+    ] {
+        let mut image = vec![0x90; stub];
+        image.extend_from_slice(archive);
+        std::fs::write(&path, &image).unwrap();
+        for (input, result) in [
+            ("memory", ArchiveReader::read(&image)),
+            ("path", ArchiveReader::read_path(&path)),
+            (
+                "reader",
+                ArchiveReader::read_reader(std::io::Cursor::new(image.clone())),
+            ),
+        ] {
+            match result {
+                Ok(archive) => {
+                    assert!(opens, "{input} stub={stub}");
+                    assert!(archive.members().count() > 0, "{input} stub={stub}");
+                }
+                Err(error) => {
+                    assert!(!opens, "{input} stub={stub}: {error}");
+                    assert_eq!(error, Error::UnsupportedSignature, "{input} stub={stub}");
+                }
+            }
+        }
+    }
+}

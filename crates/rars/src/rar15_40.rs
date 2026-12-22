@@ -731,12 +731,6 @@ impl FileHeader {
     }
 
     fn entry_error(&self, operation: &'static str, error: Error) -> Error {
-        if matches!(
-            error,
-            Error::NeedPassword | Error::WrongPasswordOrCorruptData
-        ) {
-            return error;
-        }
         error.at_entry(self.name.clone(), operation)
     }
 
@@ -886,23 +880,15 @@ impl Archive {
     ) -> Result<Self> {
         options.check_cancelled()?;
         let data: Arc<[u8]> = Arc::from(input.to_vec().into_boxed_slice());
-        Self::parse_shared(data, options, Arc::default())
+        Self::parse_shared(data, options)
     }
 
     pub fn parse_owned_with_options(
         input: Vec<u8>,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
-        Self::parse_owned_cached(input, options, Arc::default())
-    }
-
-    pub(crate) fn parse_owned_cached(
-        input: Vec<u8>,
-        options: crate::ArchiveReadOptions<'_>,
-        key_cache: Arc<KeyCache>,
-    ) -> Result<Self> {
         options.check_cancelled()?;
-        Self::parse_shared(Arc::from(input.into_boxed_slice()), options, key_cache)
+        Self::parse_shared(Arc::from(input.into_boxed_slice()), options)
     }
 
     #[deprecated(
@@ -1042,9 +1028,11 @@ impl Archive {
         match source {
             ParseSource::Borrowed(input) => {
                 options.check_cancelled()?;
-                Self::parse_shared(Arc::from(input.to_vec()), options, key_cache)
+                Self::parse_memory(signature, Arc::from(input), options, key_cache)
             }
-            ParseSource::Owned(input) => Self::parse_owned_cached(input, options, key_cache),
+            ParseSource::Owned(input) => {
+                Self::parse_memory(signature, Arc::from(input), options, key_cache)
+            }
             ParseSource::Reader {
                 cursor,
                 len,
@@ -1063,20 +1051,26 @@ impl Archive {
         }
     }
 
-    fn parse_shared(
-        input: Arc<[u8]>,
-        options: crate::ArchiveReadOptions<'_>,
-        key_cache: Arc<KeyCache>,
-    ) -> Result<Self> {
+    fn parse_shared(input: Arc<[u8]>, options: crate::ArchiveReadOptions<'_>) -> Result<Self> {
         options.check_cancelled()?;
         let sig = find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
         if sig.family != ArchiveFamily::Rar15To40 {
             return Err(Error::UnsupportedSignature);
         }
+        Self::parse_memory(sig, input, options, Arc::default())
+    }
+
+    fn parse_memory(
+        signature: ArchiveSignature,
+        input: Arc<[u8]>,
+        options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
+    ) -> Result<Self> {
+        options.check_cancelled()?;
         Self::parse_seekable_cached(
             std::io::Cursor::new(&input[..]),
             input.len() as u64,
-            sig.offset,
+            signature.offset,
             ArchiveSource::Memory(Arc::clone(&input)),
             options,
             key_cache,
@@ -1150,27 +1144,46 @@ impl Archive {
 
         while ((sfx_offset + pos) as u64) < file_len {
             let remaining = file_len - (sfx_offset + pos) as u64;
-            if main.has_encrypted_headers() && remaining < 7 {
-                truncation = Some(Truncation::new(
-                    sfx_offset + pos,
-                    TruncatedBlock::Unknown,
-                    true,
-                ));
-                break;
-            }
             let (block, header, total) = if main.has_encrypted_headers() {
                 crate::crypto::require_encryption()?;
                 let password = password.ok_or(Error::NeedPassword)?;
-                let encrypted = read_encrypted_header_at(
+                // Until one header has checked out, any error may be down to
+                // a wrong password.
+                let first = blocks.len() == blocks_before_first_header;
+                let encrypted = match read_encrypted_header_at(
                     &mut file,
                     file_len,
                     sfx_offset,
                     pos,
                     password,
-                    blocks.len() == blocks_before_first_header,
+                    first,
                     &key_cache,
                     &mut budget,
-                )?;
+                ) {
+                    Err(Error::TooShort) if !first => {
+                        let offset = sfx_offset + pos;
+                        let rest = cut_encrypted_header(
+                            &mut file, offset, remaining, password, &key_cache,
+                        )?;
+                        match cut_block_header(&rest, offset, options.salvages()) {
+                            // A cut leaves the first cipher block whole, so a
+                            // type that makes no sense there is damage.
+                            Ok(cut) if rest.is_empty() || cut.block != TruncatedBlock::Unknown => {
+                                truncation = Some(cut)
+                            }
+                            _ if options.salvage => {
+                                unreadable(&budget.control, offset, &Error::TooShort)
+                            }
+                            _ => return Err(Error::TooShort),
+                        }
+                        break;
+                    }
+                    Err(error) if !first && salvage_stops(&options, &error) => {
+                        unreadable(&budget.control, sfx_offset + pos, &error);
+                        break;
+                    }
+                    encrypted => encrypted?,
+                };
                 (encrypted.block, encrypted.header, encrypted.total_size)
             } else {
                 let block =
@@ -2891,6 +2904,37 @@ fn read_encrypted_header_at(
             header,
             total_size,
         })
+    }
+}
+
+/// The start of the encrypted header at `absolute`, which the `remaining` bytes
+/// of the file cut short: as many whole cipher blocks as are left.
+fn cut_encrypted_header(
+    file: &mut (impl Read + std::io::Seek),
+    absolute: usize,
+    remaining: u64,
+    password: &[u8],
+    key_cache: &KeyCache,
+) -> Result<Vec<u8>> {
+    #[cfg(not(feature = "encryption"))]
+    {
+        let _ = (file, absolute, remaining, password, key_cache);
+        Ok(Vec::new())
+    }
+    #[cfg(feature = "encryption")]
+    {
+        // The size is a u16, so a header cut short is under 64 KiB.
+        let left = (remaining.saturating_sub(8) & !15).min(1 << 16) as usize;
+        if left == 0 {
+            return Ok(Vec::new());
+        }
+        let mut rest = read_exact_at(file, absolute, 8 + left)?;
+        let mut cipher = key_cache.rar30(password, Some(read_header_salt(&rest, 0)?))?;
+        rest.drain(..8);
+        cipher
+            .decrypt_in_place(&mut rest)
+            .expect("whole cipher blocks");
+        Ok(rest)
     }
 }
 

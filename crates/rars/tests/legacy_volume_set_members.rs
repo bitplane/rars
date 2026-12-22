@@ -442,7 +442,8 @@ fn a_split_member_keeps_its_flags_and_needs_its_password() {
                     assert!(
                         matches!(
                             extract_archives(&archives, Some(b"wrong")),
-                            Err(rars::Error::WrongPasswordOrCorruptData)
+                            Err(rars::Error::AtEntry { source, .. })
+                                if *source == rars::Error::WrongPasswordOrCorruptData
                         ),
                         "{case}"
                     );

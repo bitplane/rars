@@ -1,6 +1,6 @@
 //! Reading what survives of a volume set with volumes missing.
 
-use crate::Archive;
+use crate::{Archive, ArchiveMemberRef};
 
 /// Which ends of a split member lie in volumes that were not given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,8 +45,7 @@ pub fn drop_incomplete_members(volumes: &mut [Archive]) -> Vec<IncompleteMember>
         let (first, last) = split_ends(volume);
         let carried = running.take().and_then(|mut chain| match &first {
             Some(first) if chain.key.continues_as(&first.key) => {
-                // Once a fragment states the size, the rest must agree with it.
-                chain.key.size = chain.key.size.or(first.key.size);
+                chain.key.take_size(&first.key);
                 Some(chain)
             }
             _ => {
@@ -86,7 +85,7 @@ enum End {
 
 /// What ties a member's fragments together, since their stored names may differ.
 #[derive(Debug, Clone, Copy)]
-struct MemberKey {
+pub(crate) struct MemberKey {
     /// `None` when the header marks it unknown, as a set written from stdin
     /// does on every fragment but the last.
     size: Option<u64>,
@@ -95,14 +94,39 @@ struct MemberKey {
 }
 
 impl MemberKey {
+    pub(crate) fn of(member: ArchiveMemberRef<'_>) -> Self {
+        match member {
+            ArchiveMemberRef::Rar13(entry) => Self {
+                size: Some(u64::from(entry.header.unp_size)),
+                coding: u64::from(entry.header.method),
+                encrypted: entry.is_encrypted(),
+            },
+            ArchiveMemberRef::Rar15To40(file) => Self {
+                size: file.known_unp_size(),
+                coding: u64::from(file.method) | u64::from(file.unp_ver) << 8,
+                encrypted: file.is_encrypted(),
+            },
+            ArchiveMemberRef::Rar50Plus(file) => Self {
+                size: file.known_unpacked_size(),
+                coding: file.compression_info,
+                encrypted: file.encrypted,
+            },
+        }
+    }
+
     /// Whether `next` can continue a member with this key. An unknown size
     /// matches any size.
-    fn continues_as(&self, next: &MemberKey) -> bool {
+    pub(crate) fn continues_as(&self, next: &MemberKey) -> bool {
         let sizes_agree = match (self.size, next.size) {
             (Some(size), Some(next)) => size == next,
             _ => true,
         };
         sizes_agree && self.coding == next.coding && self.encrypted == next.encrypted
+    }
+
+    /// Once a fragment states the size, the rest must agree with it.
+    pub(crate) fn take_size(&mut self, next: &MemberKey) {
+        self.size = self.size.or(next.size);
     }
 }
 
@@ -160,38 +184,12 @@ fn split_ends(volume: &Archive) -> (Option<Fragment>, Option<Fragment>) {
     if !volume.is_volume() {
         return (None, None);
     }
-    let edges = match volume {
-        Archive::Rar13(archive) => edges(archive.entries.iter(), |entry| Fragment {
-            before: entry.is_split_before(),
-            after: entry.is_split_after(),
-            name: entry.name.clone(),
-            key: MemberKey {
-                size: Some(u64::from(entry.header.unp_size)),
-                coding: u64::from(entry.header.method),
-                encrypted: entry.is_encrypted(),
-            },
-        }),
-        Archive::Rar15To40(archive) => edges(archive.files(), |file| Fragment {
-            before: file.is_split_before(),
-            after: file.is_split_after(),
-            name: file.name.clone(),
-            key: MemberKey {
-                size: file.known_unp_size(),
-                coding: u64::from(file.method) | u64::from(file.unp_ver) << 8,
-                encrypted: file.is_encrypted(),
-            },
-        }),
-        Archive::Rar50Plus(archive) => edges(archive.files(), |file| Fragment {
-            before: file.is_split_before(),
-            after: file.is_split_after(),
-            name: file.name.clone(),
-            key: MemberKey {
-                size: file.known_unpacked_size(),
-                coding: file.compression_info,
-                encrypted: file.encrypted,
-            },
-        }),
-    };
+    let edges = edges(volume.member_refs().map(|member| Fragment {
+        before: member.is_split_before(),
+        after: member.is_split_after(),
+        name: member.name_bytes().to_vec(),
+        key: MemberKey::of(member),
+    }));
     match edges {
         None => (None, None),
         Some((first, None)) if first.before => (Some(first), None),
@@ -205,12 +203,9 @@ fn split_ends(volume: &Archive) -> (Option<Fragment>, Option<Fragment>) {
 }
 
 /// A volume's first file and, when it has more than one, its last.
-fn edges<'a, T: 'a>(
-    mut files: impl Iterator<Item = &'a T>,
-    describe: impl Fn(&'a T) -> Fragment,
-) -> Option<(Fragment, Option<Fragment>)> {
-    let first = describe(files.next()?);
-    Some((first, files.last().map(describe)))
+fn edges(mut files: impl Iterator<Item = Fragment>) -> Option<(Fragment, Option<Fragment>)> {
+    let first = files.next()?;
+    Some((first, files.last()))
 }
 
 fn remove_file(volume: &mut Archive, end: End) {

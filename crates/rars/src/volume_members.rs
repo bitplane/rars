@@ -1,6 +1,7 @@
 //! A volume set's members, folded one volume at a time.
 
-use crate::{Archive, ArchiveFamily, ArchiveMember, Error, Result};
+use crate::partial_volumes::MemberKey;
+use crate::{Archive, ArchiveFamily, ArchiveMember, ArchiveMemberRef, Error, Result};
 
 /// Folds a volume set's members as its volumes arrive, so a caller can list
 /// the set without holding every volume. Push the volumes in order, starting
@@ -9,7 +10,9 @@ use crate::{Archive, ArchiveFamily, ArchiveMember, Error, Result};
 /// A member split across volumes is folded into one: its packed sizes are
 /// added up, and its unpacked size and checksums come from the part that ends
 /// it, the only one that records them for the whole file. Each continuation
-/// must be the first member of the next volume and carry the same name.
+/// must be the first member of the next volume, and have the same method,
+/// encryption and, where both state it, size. Its stored name may differ,
+/// except in RAR 1.3: the member keeps the name of its first part.
 /// Volume order itself is checked by [`crate::volume_order::VolumeOrder`].
 #[derive(Debug, Clone, Default)]
 pub struct VolumeMembers {
@@ -17,6 +20,8 @@ pub struct VolumeMembers {
     places: Vec<VolumeMemberPlace>,
     volumes: usize,
     family: Option<ArchiveFamily>,
+    /// What a continuation of the last member has to match.
+    open: Option<MemberKey>,
 }
 
 /// Where a member folded by [`VolumeMembers`] lies in its set.
@@ -44,7 +49,7 @@ impl VolumeMembers {
             return Err(Error::InvalidHeader("mixed archive families in volume set"));
         }
         let index = self.volumes;
-        self.check(volume)?;
+        let open = self.check(volume)?;
         for (index_in_volume, fragment) in volume.member_refs().enumerate() {
             let split_after = fragment.is_split_after();
             if fragment.is_split_before() {
@@ -71,16 +76,15 @@ impl VolumeMembers {
         }
         self.volumes += 1;
         self.family = Some(volume.family());
+        self.open = open;
         Ok(())
     }
 
-    /// Checks that `volume` continues the members pushed so far.
-    fn check(&self, volume: &Archive) -> Result<()> {
+    /// Checks that `volume` continues the members pushed so far, and returns
+    /// the key of the last member with it added.
+    fn check(&self, volume: &Archive) -> Result<Option<MemberKey>> {
         let mut pending = self.is_pending();
-        let mut open = self
-            .members
-            .last()
-            .map(|member| member.meta.name.as_slice());
+        let mut open = self.open;
         for (index_in_volume, fragment) in volume.member_refs().enumerate() {
             if fragment.is_split_before() {
                 if self.volumes == 0 && index_in_volume == 0 {
@@ -88,17 +92,34 @@ impl VolumeMembers {
                         "volume set starts with a continuation",
                     ));
                 }
-                if !pending || index_in_volume != 0 || open != Some(fragment.name_bytes()) {
+                if !pending || index_in_volume != 0 {
                     return Err(BROKEN_SPLIT);
+                }
+                let key = MemberKey::of(fragment);
+                match &mut open {
+                    Some(open) if open.continues_as(&key) && self.name_continues(fragment) => {
+                        open.take_size(&key)
+                    }
+                    _ => return Err(BROKEN_SPLIT),
                 }
             } else if pending {
                 return Err(BROKEN_SPLIT);
             } else {
-                open = Some(fragment.name_bytes());
+                open = Some(MemberKey::of(fragment));
             }
             pending = fragment.is_split_after();
         }
-        Ok(())
+        Ok(open)
+    }
+
+    /// Extraction takes a continuation under another name in every format but
+    /// RAR 1.3.
+    fn name_continues(&self, fragment: ArchiveMemberRef<'_>) -> bool {
+        !matches!(fragment, ArchiveMemberRef::Rar13(_))
+            || self
+                .members
+                .last()
+                .is_some_and(|member| member.meta.name == fragment.name_bytes())
     }
 
     /// How many volumes have been pushed.

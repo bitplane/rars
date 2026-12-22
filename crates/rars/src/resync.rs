@@ -219,10 +219,14 @@ pub(crate) fn salvage_skips(options: &crate::ArchiveReadOptions<'_>, error: &Err
 }
 
 /// Whether a salvaging parse goes past `error` in a header, rather than
-/// failing: damage, not cancellation, a limit or a missing password.
+/// failing: damage, not cancellation, a limit or a missing password. Only an
+/// encrypted header fails by its checksum; a plaintext one is read as stored.
 pub(crate) fn salvage_stops(options: &crate::ArchiveReadOptions<'_>, error: &Error) -> bool {
     options.salvage
-        && error.kind() == ErrorKind::InvalidArchive
+        && matches!(
+            error.kind(),
+            ErrorKind::InvalidArchive | ErrorKind::ChecksumMismatch
+        )
         && !matches!(error.root_cause(), Error::TooShort)
 }
 

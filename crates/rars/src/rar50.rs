@@ -11,7 +11,7 @@ use crate::io_util::align16 as checked_align16;
 use crate::io_util::read_exact_at;
 use crate::key_cache::KeyCache;
 use crate::password_check::PasswordVerdict;
-use crate::resync::{salvage_skips, salvage_stops, Resync, SIZES_PAST_END};
+use crate::resync::{salvage_skips, salvage_stops, unreadable, Resync, SIZES_PAST_END};
 pub(crate) use crate::source::ArchiveSource;
 use crate::truncation::{TruncatedBlock, Truncation};
 use crate::version::ArchiveFamily;
@@ -650,23 +650,15 @@ impl Archive {
     ) -> Result<Self> {
         options.check_cancelled()?;
         let data: Arc<[u8]> = Arc::from(input.to_vec().into_boxed_slice());
-        Self::parse_shared(data, options, Arc::default())
+        Self::parse_shared(data, options)
     }
 
     pub fn parse_owned_with_options(
         input: Vec<u8>,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
-        Self::parse_owned_cached(input, options, Arc::default())
-    }
-
-    pub(crate) fn parse_owned_cached(
-        input: Vec<u8>,
-        options: crate::ArchiveReadOptions<'_>,
-        key_cache: Arc<KeyCache>,
-    ) -> Result<Self> {
         options.check_cancelled()?;
-        Self::parse_shared(Arc::from(input.into_boxed_slice()), options, key_cache)
+        Self::parse_shared(Arc::from(input.into_boxed_slice()), options)
     }
 
     #[deprecated(
@@ -801,9 +793,11 @@ impl Archive {
         match source {
             ParseSource::Borrowed(input) => {
                 options.check_cancelled()?;
-                Self::parse_shared(Arc::from(input.to_vec()), options, key_cache)
+                Self::parse_memory(signature, Arc::from(input), options, key_cache)
             }
-            ParseSource::Owned(input) => Self::parse_owned_cached(input, options, key_cache),
+            ParseSource::Owned(input) => {
+                Self::parse_memory(signature, Arc::from(input), options, key_cache)
+            }
             // The legacy parsers bound headers by the source length; RAR 5
             // bounds them by the archive's own length, past any SFX prefix.
             ParseSource::Reader {
@@ -824,21 +818,27 @@ impl Archive {
         }
     }
 
-    fn parse_shared(
-        input: Arc<[u8]>,
-        options: crate::ArchiveReadOptions<'_>,
-        key_cache: Arc<KeyCache>,
-    ) -> Result<Self> {
+    fn parse_shared(input: Arc<[u8]>, options: crate::ArchiveReadOptions<'_>) -> Result<Self> {
         options.check_cancelled()?;
         let sig = find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
         if sig.family != ArchiveFamily::Rar50Plus {
             return Err(Error::UnsupportedSignature);
         }
+        Self::parse_memory(sig, input, options, Arc::default())
+    }
+
+    fn parse_memory(
+        signature: ArchiveSignature,
+        input: Arc<[u8]>,
+        options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
+    ) -> Result<Self> {
+        options.check_cancelled()?;
         // Signature detection admitted this offset within the immutable input.
-        let archive = &input[sig.offset..];
+        let archive = &input[signature.offset..];
         Self::parse_blocks(
             archive.len(),
-            sig.offset,
+            signature.offset,
             ArchiveSource::Memory(Arc::clone(&input)),
             options,
             key_cache,
@@ -2913,10 +2913,7 @@ fn parse_archive_blocks(
             match found {
                 Some((next, _)) => pos = next,
                 None => {
-                    budget.control.report_damage(
-                        sfx_offset + pos,
-                        crate::HeaderDamageKind::Unreadable { reason },
-                    );
+                    salvage.lose(&budget.control, sfx_offset + pos, reason);
                     pos = archive_len;
                 }
             }
@@ -2986,28 +2983,32 @@ fn parse_archive_blocks(
             let parsed = match parsed {
                 // Salvage resyncs past a plaintext header that doesn't
                 // parse, or ends the walk there, keeping the members before
-                // it.
-                Err(error) if header_keys.is_none() && salvage_stops(&options, &error) => {
+                // it. The main header has proved the password by now.
+                Err(error) if salvage_stops(&options, &error) => {
                     let reason = crate::header_damage::record_reason(&error);
                     if let Some((next, _)) = resume!(pos, reason) {
                         pos = next;
                         continue;
                     }
-                    salvage.lost = true;
-                    budget.control.report_damage(
-                        sfx_offset + pos,
-                        crate::HeaderDamageKind::Unreadable { reason },
-                    );
+                    salvage.lose(&budget.control, sfx_offset + pos, reason);
                     break;
                 }
-                // Only plaintext headers can be read when cut short.
-                Err(Error::TooShort) if header_keys.is_none() => {
-                    let rest = read(pos, CUT_HEADER_PEEK).map_err(|error| at_offset(error, pos))?;
+                Err(Error::TooShort) => {
+                    let (rest, left) =
+                        cut_header_rest(&mut read, pos, archive_len, header_keys.as_ref())
+                            .map_err(|error| at_offset(error, pos))?;
                     if let Some((next, _)) = resume!(pos, SIZES_PAST_END) {
                         pos = next;
                         continue;
                     }
-                    match cut_header_block(&rest, archive_len - pos) {
+                    let cut = cut_header_block(&rest, left).filter(|block| {
+                        // A cut leaves the first cipher block whole, so a type
+                        // that makes no sense there is damage.
+                        header_keys.is_none()
+                            || rest.is_empty()
+                            || *block != TruncatedBlock::Unknown
+                    });
+                    match cut {
                         // A file header: its member is lost.
                         Some(TruncatedBlock::Member(_)) if !options.salvages() => {
                             return Err(at_offset(Error::TooShort, pos))
@@ -3017,13 +3018,7 @@ fn parse_archive_blocks(
                             break;
                         }
                         None if options.salvage => {
-                            salvage.lost = true;
-                            budget.control.report_damage(
-                                sfx_offset + pos,
-                                crate::HeaderDamageKind::Unreadable {
-                                    reason: SIZES_PAST_END,
-                                },
-                            );
+                            salvage.lose(&budget.control, sfx_offset + pos, SIZES_PAST_END);
                             break;
                         }
                         None => return Err(at_offset(Error::TooShort, pos)),
@@ -3089,13 +3084,8 @@ fn parse_archive_blocks(
                         Ok(file) => TruncatedBlock::Member(file.name),
                         // A damaged header whose fields run on into its data.
                         Err(error) if options.salvage => {
-                            salvage.lost = true;
-                            parsed.control.report_damage(
-                                sfx_offset + pos,
-                                crate::HeaderDamageKind::Unreadable {
-                                    reason: crate::header_damage::record_reason(&error),
-                                },
-                            );
+                            let reason = crate::header_damage::record_reason(&error);
+                            salvage.lose(&parsed.control, sfx_offset + pos, reason);
                             break;
                         }
                         Err(error) => return Err(at_offset(error, pos)),
@@ -3112,12 +3102,7 @@ fn parse_archive_blocks(
             // but whose own fields don't.
             let file_header = |parsed: &ParsedBlockHeader| match parse_file_header_bytes(parsed) {
                 Err(error) if salvage_skips(&options, &error) => {
-                    parsed.control.report_damage(
-                        sfx_offset + pos,
-                        crate::HeaderDamageKind::Unreadable {
-                            reason: crate::header_damage::record_reason(&error),
-                        },
-                    );
+                    unreadable(&parsed.control, sfx_offset + pos, &error);
                     Ok(None)
                 }
                 parsed => parsed.map(Some).map_err(|error| at_offset(error, pos)),
@@ -3263,6 +3248,17 @@ impl Salvage {
             start_lost: false,
             passed: Vec::new(),
         }
+    }
+
+    /// Records a header that can't be read, and that a member may have been lost with it.
+    fn lose(
+        &mut self,
+        control: &crate::read_control::ReadControl,
+        offset: usize,
+        reason: &'static str,
+    ) {
+        self.lost = true;
+        control.report_damage(offset, crate::HeaderDamageKind::Unreadable { reason });
     }
 
     /// [`Resync::resume`] over this archive's `blocks`.
@@ -3536,6 +3532,33 @@ fn quick_open_members(
 
 /// How many bytes [`cut_header_block`] reads to name a block cut short.
 const CUT_HEADER_PEEK: usize = 256;
+
+/// The start of the header at `pos` for [`cut_header_block`], and how many of
+/// its bytes are left: of an encrypted one, those in whole cipher blocks.
+fn cut_header_rest(
+    read: &mut impl FnMut(usize, usize) -> Result<Vec<u8>>,
+    pos: usize,
+    archive_len: usize,
+    keys: Option<&Rar50Keys>,
+) -> Result<(Vec<u8>, usize)> {
+    let left = archive_len - pos;
+    #[cfg(feature = "encryption")]
+    if let Some(keys) = keys {
+        let left = left.saturating_sub(16) & !15;
+        if left == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let iv = read_array_at(&read(pos, 16)?, &mut 0, 16)?;
+        let mut rest = read(pos + 16, left.min(CUT_HEADER_PEEK))?;
+        Rar50Cipher::new(keys.key, iv)
+            .decrypt_in_place(&mut rest)
+            .map_err(map_rar50_crypto_error)?;
+        return Ok((rest, left));
+    }
+    #[cfg(not(feature = "encryption"))]
+    let _ = keys;
+    Ok((read(pos, CUT_HEADER_PEEK)?, left))
+}
 
 /// What the block header at the start of `rest` is, when the end of the file
 /// cuts it short. `rest` holds up to [`CUT_HEADER_PEEK`] of the `remaining`

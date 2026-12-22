@@ -411,9 +411,6 @@ impl member_batches::Sequential for Archive {
         }
     }
 
-    // A solid successor decodes on from the state the failed member left.
-    fn passed_over(_: &mut Session<'_>) {}
-
     fn is_split(entry: &Entry) -> bool {
         entry.is_split_before() || entry.is_split_after()
     }
@@ -610,8 +607,11 @@ impl Archive {
     ) -> Result<Self> {
         use crate::parse_source::ParseSource;
         match source {
-            ParseSource::Borrowed(input) => Self::parse_with_options(input, options),
-            ParseSource::Owned(input) => Self::parse_owned_with_options(input, options),
+            ParseSource::Borrowed(input) => {
+                options.check_cancelled()?;
+                Self::parse_memory(signature, Arc::from(input), options)
+            }
+            ParseSource::Owned(input) => Self::parse_memory(signature, Arc::from(input), options),
             ParseSource::Reader {
                 cursor,
                 len,
@@ -627,10 +627,18 @@ impl Archive {
         if sig.family != ArchiveFamily::Rar13 {
             return Err(Error::UnsupportedSignature);
         }
+        Self::parse_memory(sig, input, options)
+    }
+
+    fn parse_memory(
+        signature: ArchiveSignature,
+        input: Arc<[u8]>,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> Result<Self> {
         Self::parse_seekable(
             std::io::Cursor::new(&input[..]),
             input.len() as u64,
-            sig.offset,
+            signature.offset,
             ArchiveSource::Memory(Arc::clone(&input)),
             options,
         )
@@ -730,6 +738,15 @@ impl Archive {
             });
             pos = data_end;
         }
+        if truncation.is_none() && ((sfx_offset + pos) as u64) < file_len {
+            // Only a file header can follow, but this is too little of one to
+            // tell from a few bytes that are no header at all.
+            truncation = Some(Truncation::new(
+                sfx_offset + pos,
+                TruncatedBlock::Unknown,
+                true,
+            ));
+        }
 
         options.check_cancelled()?;
         Ok(Self {
@@ -748,8 +765,9 @@ impl Archive {
         &self.damage
     }
 
-    /// Where the file is cut short through a member, when it was parsed with
-    /// a member error handler. See [`crate::Archive::truncation`].
+    /// Where the file is cut short: in the first 20 bytes of a member's
+    /// header, or further into a member when it was parsed with a member
+    /// error handler. See [`crate::Archive::truncation`].
     pub fn truncation(&self) -> Option<&Truncation> {
         self.truncation.as_ref()
     }
@@ -1172,13 +1190,7 @@ impl Entry {
     }
 
     fn entry_error(&self, operation: &'static str, error: Error) -> Error {
-        if matches!(
-            error,
-            Error::NeedPassword | Error::WrongPasswordOrCorruptData
-        ) {
-            return error;
-        }
-        if self.is_encrypted()
+        let error = if self.is_encrypted()
             && !matches!(
                 error.kind(),
                 crate::ErrorKind::ResourceLimit
@@ -1192,10 +1204,11 @@ impl Entry {
                     | Error::CrcMismatch { .. }
                     | Error::Crc32Mismatch { .. }
                     | Error::HashMismatch { .. }
-            )
-        {
-            return Error::WrongPasswordOrCorruptData;
-        }
+            ) {
+            Error::WrongPasswordOrCorruptData
+        } else {
+            error
+        };
         error.at_entry(self.name.clone(), operation)
     }
 }

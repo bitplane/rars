@@ -119,20 +119,25 @@ impl CodecState {
     ) -> Result<Option<Error>> {
         let target = usize::try_from(file.unp_size)
             .map_err(|_| Error::InvalidHeader("RAR 1.5 split unpacked size overflows usize"))?;
+        // A member of unknown size is decoded to its end-of-file marker, or to
+        // where its volumes give out, as far as a solid stream before it leaves
+        // room.
+        let target = match self {
+            _ if file.unp_size != usize::MAX as u64 => target,
+            Self::Unpack15(_) => target,
+            Self::Unpack20(decoder) => target.min(decoder.output_room()),
+            Self::Unpack29(decoder) => target.min(decoder.output_room()),
+        };
         let result = match self {
             Self::Unpack15(decoder) => {
-                decoder.input_cut = file.is_cut_short();
+                // Salvaging, a missing volume ends a split member's input, so
+                // the last step may have run on past the bytes there are.
+                decoder.input_cut = file.is_cut_short()
+                    || (file.is_split_after() && decoder.read_control.salvage());
                 decoder.decode_member_from_reader(input, target, solid, out)
             }
             Self::Unpack20(decoder) => decoder.decode_member_from_reader(input, target, out),
             Self::Unpack29(decoder) => {
-                // A member of unknown size is decoded to its end-of-file
-                // marker, as far as a solid stream before it leaves room.
-                let target = if file.unp_size == usize::MAX as u64 {
-                    target.min(decoder.output_room())
-                } else {
-                    target
-                };
                 if solid {
                     decoder.decode_member_from_reader(input, target, out)
                 } else {
@@ -538,6 +543,33 @@ impl<R: Read> DecryptingReader<R> {
 }
 #[cfg(all(test, feature = "write"))]
 mod tests {
+
+    /// Salvaged without the last volume, which alone has its size.
+    #[test]
+    fn a_solid_rar20_member_of_unknown_size_decodes_to_the_end_of_its_input() {
+        let first = b"a solid stream leaves the decoder partway through its range ".repeat(20);
+        let second = b"so the next member's output starts further on ".repeat(20);
+        let mut builder = crate::Builder::new(crate::ArchiveVersion::Rar20).solid(true);
+        for (name, data) in [(b"first", &first), (b"secnd", &second)] {
+            builder
+                .add_bytes(name.to_vec(), data.clone(), None, None)
+                .unwrap();
+        }
+        let archive = Archive::parse(&builder.to_bytes().unwrap()).unwrap();
+        let mut files: Vec<_> = archive.files().cloned().collect();
+        assert!(files[1].is_solid() && !files[1].is_stored());
+        files[1].unp_size = usize::MAX as u64;
+        let mut session = DecoderSession::with_allowance(true, None, &Allowance::default());
+        let mut out = Vec::new();
+        session
+            .write_file_to(&archive, &files[0], &mut out)
+            .unwrap();
+        assert!(out == first);
+        out.clear();
+        // Whether the size is wrong is for the caller to weigh.
+        let _ = session.write_file_to(&archive, &files[1], &mut out);
+        assert!(out == second, "{} of {}", out.len(), second.len());
+    }
 
     #[test]
     fn reader_session_workspace_refusals_charge_every_legacy_decoder_and_encrypted_payload() {
@@ -968,7 +1000,7 @@ mod tests {
     ) -> Result<()> {
         let volumes = [archive_with(vec![Block::File(first)])];
         volumes::with_walk(&volumes, password, |_, _, walk| {
-            <volumes::Rar15To40 as crate::volume_extract::SplitFormat>::validate_continuation(
+            <Archive as crate::volume_extract::SplitFormat>::validate_continuation(
                 walk,
                 continuation,
             )

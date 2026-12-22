@@ -1,6 +1,6 @@
 use crate::extraction_control::{finish_member, finish_split_member, PasswordProof, Resume};
 use crate::extraction_links::Links;
-use crate::member_batches::{extract_member, OpenOn, Sequential};
+use crate::member_batches::{extract_member, Family, OpenOn, Sequential};
 use crate::output_limit::OutputBudget;
 use crate::source::RangeReader;
 use std::io::{Read, Result, Write};
@@ -355,15 +355,14 @@ impl VolumeEnd {
 }
 
 /// What reading a volume set adds to a family's sequential driver.
-pub(crate) trait VolumeFamily: Sequential + PlacedVolume + Clone + Send + Sync {
+pub(crate) trait VolumeFamily:
+    Sequential + SplitFormat<Header = <Self as Family>::File> + Clone + Sync
+{
     const EMPTY: &'static str;
     /// A set's first member continuing from a volume before it.
     const SPLIT_BEFORE: &'static str;
-    /// A split member followed by another in its volume.
-    const INTERRUPTED: &'static str;
     fn of(archive: crate::Archive) -> Option<Self>;
     fn split_before(file: &Self::File) -> bool;
-    fn split_after(file: &Self::File) -> bool;
     /// What [`finish_member`] calls solid for one member.
     fn solid_member(&self, file: &Self::File) -> bool;
     /// Admission ahead of a split member's structural errors.
@@ -428,7 +427,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                 solid,
             )? {
                 // A split member's later volumes are walked whether or not it is wanted.
-                Some(ExtractionDecision::Skip) if F::split_after(file) => {
+                Some(ExtractionDecision::Skip) if F::is_split_after(file) => {
                     Some(Box::new(std::io::sink()) as Box<dyn Write>)
                 }
                 Some(ExtractionDecision::Skip) => continue,
@@ -442,7 +441,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
             if F::split_before(file) {
                 return Err(crate::Error::InvalidHeader(F::SPLIT_BEFORE));
             }
-            let resumed = if F::split_after(file) {
+            let resumed = if F::is_split_after(file) {
                 if index + 1 != count {
                     return Err(crate::Error::InvalidHeader(F::INTERRUPTED));
                 }
@@ -598,23 +597,23 @@ impl Read for LazyChain<'_> {
 /// What a format supplies to [`SplitWalk`]: how its volumes' first headers
 /// are read, what each fragment records, and what ties a continuation to the
 /// member it continues.
-pub(crate) trait SplitFormat: Sized {
-    type Archive: PlacedVolume + Send;
+pub(crate) trait SplitFormat: PlacedVolume + Send + Sized {
     type Header: Clone + Send;
     /// What the walk keeps of each fragment, to explain a member that fails.
     type Fragment: Send;
     /// What the format keeps across a member's fragments beyond the walk's own.
     type State: Default + Send;
     const INCOMPLETE: &'static str;
+    /// A split member followed by another in its volume.
     const INTERRUPTED: &'static str;
     /// Fragments to charge for before any is pushed; 0 leaves it to the buffer's growth.
     const FRAGMENTS_RESERVED: usize = 0;
-    fn first_header(volume: &Self::Archive) -> Option<&Self::Header>;
-    fn header_count(volume: &Self::Archive) -> usize;
+    fn first_header(&self) -> Option<&Self::Header>;
+    fn header_count(&self) -> usize;
     fn known_size(file: &Self::Header) -> Option<u64>;
     fn is_split_after(file: &Self::Header) -> bool;
-    fn reader(volume: &Self::Archive, file: &Self::Header) -> crate::Result<RangeReader<'static>>;
-    fn fragment(index: usize, volume: &Self::Archive, file: &Self::Header) -> Self::Fragment;
+    fn reader(&self, file: &Self::Header) -> crate::Result<RangeReader<'static>>;
+    fn fragment(&self, index: usize, file: &Self::Header) -> Self::Fragment;
     /// An error when `file` cannot be a later fragment of the member `walk` follows.
     fn validate_continuation(
         walk: &SplitWalk<'_, '_, '_, Self>,
@@ -628,13 +627,13 @@ pub(crate) trait SplitFormat: Sized {
 
 /// Fetches a split member's later volumes as its reader reaches each fragment's end.
 pub(crate) struct SplitWalk<'f, 'p, 'o, F: SplitFormat> {
-    feed: &'f mut VolumeFeed<'p, 'o, F::Archive>,
+    feed: &'f mut VolumeFeed<'p, 'o, F>,
     pub(crate) options: crate::ArchiveReadOptions<'o>,
     pub(crate) first: F::Header,
     /// The member's size, once a fragment states it.
     pub(crate) size: Option<u64>,
     pub(crate) split_after: bool,
-    last: Option<F::Archive>,
+    last: Option<F>,
     prefetched: std::collections::VecDeque<RangeReader<'static>>,
     /// Each fragment read so far, charged to the reader workspace.
     pub(crate) fragments: crate::codec::workspace::Buffer<F::Fragment>,
@@ -645,14 +644,14 @@ pub(crate) struct SplitWalk<'f, 'p, 'o, F: SplitFormat> {
 
 impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
     pub(crate) fn new(
-        feed: &'f mut VolumeFeed<'p, 'o, F::Archive>,
-        volume: &F::Archive,
+        feed: &'f mut VolumeFeed<'p, 'o, F>,
+        volume: &F,
         first: &F::Header,
         allowance: &crate::codec::workspace::Allowance,
     ) -> crate::Result<Self> {
         let mut fragments =
             crate::codec::workspace::Buffer::with_capacity(F::FRAGMENTS_RESERVED, allowance)?;
-        fragments.try_push(F::fragment(feed.current_index(), volume, first))?;
+        fragments.try_push(volume.fragment(feed.current_index(), first))?;
         let mut state = F::State::default();
         F::record(&mut state, first)?;
         Ok(Self {
@@ -697,7 +696,7 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
         self.last_header()
     }
 
-    pub(crate) fn into_last_volume(mut self) -> crate::Result<F::Archive> {
+    pub(crate) fn into_last_volume(mut self) -> crate::Result<F> {
         self.finish()?;
         Ok(self.last.expect("finish found the last fragment"))
     }
@@ -712,17 +711,17 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
                 // The volumes given ran out while the member continues.
                 return Err(missing);
             };
-            let Some(file) = F::first_header(&volume) else {
+            let Some(file) = volume.first_header() else {
                 continue;
             };
             F::validate_continuation(self, file)?;
-            if F::is_split_after(file) && F::header_count(&volume) != 1 {
+            if F::is_split_after(file) && volume.header_count() != 1 {
                 return Err(crate::Error::InvalidHeader(F::INTERRUPTED));
             }
             self.size = self.size.or(F::known_size(file));
-            let reader = F::reader(&volume, file)?;
+            let reader = volume.reader(file)?;
             self.fragments
-                .try_push(F::fragment(self.feed.current_index(), &volume, file))?;
+                .try_push(volume.fragment(self.feed.current_index(), file))?;
             F::record(&mut self.state, file)?;
             self.split_after = F::is_split_after(file);
             self.last = Some(volume);

@@ -8,7 +8,6 @@ use crate::volume_extract::{
 impl crate::volume_extract::VolumeFamily for Archive {
     const EMPTY: &'static str = "RAR 1.3 volume set is empty";
     const SPLIT_BEFORE: &'static str = "RAR 1.3 split entry flags are inconsistent";
-    const INTERRUPTED: &'static str = "RAR 1.3 split entry is interrupted by a regular entry";
 
     fn of(archive: crate::Archive) -> Option<Self> {
         match archive {
@@ -19,10 +18,6 @@ impl crate::volume_extract::VolumeFamily for Archive {
 
     fn split_before(entry: &Entry) -> bool {
         entry.is_split_before()
-    }
-
-    fn split_after(entry: &Entry) -> bool {
-        entry.is_split_after()
     }
 
     fn solid_member(&self, _: &Entry) -> bool {
@@ -155,12 +150,9 @@ fn extract_split_walk(
 }
 
 /// RAR 1.3 split members, for the shared [`SplitWalk`](crate::volume_extract::SplitWalk).
-enum Rar13 {}
+type SplitWalk<'f, 'p, 'o> = crate::volume_extract::SplitWalk<'f, 'p, 'o, Archive>;
 
-type SplitWalk<'f, 'p, 'o> = crate::volume_extract::SplitWalk<'f, 'p, 'o, Rar13>;
-
-impl SplitFormat for Rar13 {
-    type Archive = Archive;
+impl SplitFormat for Archive {
     type Header = Entry;
     /// The fragment's volume.
     type Fragment = usize;
@@ -169,11 +161,11 @@ impl SplitFormat for Rar13 {
     const INTERRUPTED: &'static str = "RAR 1.3 split entry is interrupted by a regular entry";
     const FRAGMENTS_RESERVED: usize = 1;
 
-    fn first_header(volume: &Archive) -> Option<&Entry> {
-        volume.entries.first()
+    fn first_header(&self) -> Option<&Entry> {
+        self.entries.first()
     }
-    fn header_count(volume: &Archive) -> usize {
-        volume.entries.len()
+    fn header_count(&self) -> usize {
+        self.entries.len()
     }
     fn known_size(entry: &Entry) -> Option<u64> {
         Some(u64::from(entry.header.unp_size))
@@ -181,10 +173,10 @@ impl SplitFormat for Rar13 {
     fn is_split_after(entry: &Entry) -> bool {
         entry.is_split_after()
     }
-    fn reader(volume: &Archive, entry: &Entry) -> Result<RangeReader<'static>> {
-        volume.source.owned_range_reader(entry.packed_range.clone())
+    fn reader(&self, entry: &Entry) -> Result<RangeReader<'static>> {
+        self.source.owned_range_reader(entry.packed_range.clone())
     }
-    fn fragment(index: usize, _: &Archive, _: &Entry) -> usize {
+    fn fragment(&self, index: usize, _: &Entry) -> usize {
         index
     }
 

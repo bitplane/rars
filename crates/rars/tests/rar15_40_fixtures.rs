@@ -222,6 +222,15 @@ fn collect_extract_with_password(
     Ok(entries.into_iter().map(CollectedEntry::new).collect())
 }
 
+/// Why extraction failed, when the error names the member it failed on.
+#[cfg(feature = "encryption")]
+fn member_failure<T>(result: Result<T, Error>) -> Option<Error> {
+    match result {
+        Err(Error::AtEntry { source, .. }) => Some(*source),
+        _ => None,
+    }
+}
+
 fn collect_file(
     archive: &Archive,
     file: &rars::rar15_40::FileHeader,
@@ -757,10 +766,10 @@ fn generated_rar29_encrypted_e8_filtered_archive_round_trips() {
 
     assert!(file.is_encrypted());
     assert!(file.salt.is_some());
-    assert!(matches!(
-        collect_extract_with_password(&archive, Some(b"wrong")),
-        Err(Error::WrongPasswordOrCorruptData)
-    ));
+    assert_eq!(
+        member_failure(collect_extract_with_password(&archive, Some(b"wrong"))),
+        Some(Error::WrongPasswordOrCorruptData)
+    );
     let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
     assert_eq!(extracted[0].name, b"rar29-encrypted-e8-filtered.bin");
     assert_eq!(extracted[0].data, payload);
@@ -4045,17 +4054,16 @@ fn writes_password_protected_archives_that_reader_extracts_with_password() {
         }
 
         if !header_encryption {
-            assert!(
-                matches!(collect_extract(&archive), Err(Error::NeedPassword)),
+            assert_eq!(
+                member_failure(collect_extract(&archive)),
+                Some(Error::NeedPassword),
                 "{case}"
             );
         }
         if !header_encryption {
-            assert!(
-                matches!(
-                    collect_extract_with_password(&archive, Some(b"wrong")),
-                    Err(Error::WrongPasswordOrCorruptData)
-                ),
+            assert_eq!(
+                member_failure(collect_extract_with_password(&archive, Some(b"wrong"))),
+                Some(Error::WrongPasswordOrCorruptData),
                 "{case}"
             );
         }
@@ -4296,10 +4304,10 @@ fn writer_matches_rars_generated_rar15_comment_oracle() {
 fn extracts_rars_generated_rar15_encryption_oracle() {
     let encrypted_bytes = std::fs::read(fixture("rar15_40/rars_generated/encrypted.rar")).unwrap();
     let encrypted_archive = Archive::parse(&encrypted_bytes).unwrap();
-    assert!(matches!(
-        collect_extract(&encrypted_archive),
-        Err(Error::NeedPassword)
-    ));
+    assert_eq!(
+        member_failure(collect_extract(&encrypted_archive)),
+        Some(Error::NeedPassword)
+    );
     assert_eq!(
         collect_extract_with_password(&encrypted_archive, Some(b"pass")).unwrap()[0].data,
         RARS_GENERATED_PAYLOAD
@@ -4560,10 +4568,10 @@ fn extracts_rar202_encrypted_files_with_rar20_cipher() {
 
     assert_eq!(files.len(), 2);
     assert!(files.iter().all(|file| file.is_encrypted()));
-    assert!(matches!(
-        collect_extract(&archive),
-        Err(Error::NeedPassword)
-    ));
+    assert_eq!(
+        member_failure(collect_extract(&archive)),
+        Some(Error::NeedPassword)
+    );
 
     let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 2);
@@ -4582,8 +4590,11 @@ fn rejects_wrong_password_for_rar20_encrypted_file_as_password_error() {
     let archive = Archive::parse(&bytes).unwrap();
 
     assert_eq!(
-        collect_extract_with_password(&archive, Some(b"wrong-password")),
-        Err(Error::WrongPasswordOrCorruptData)
+        member_failure(collect_extract_with_password(
+            &archive,
+            Some(b"wrong-password")
+        )),
+        Some(Error::WrongPasswordOrCorruptData)
     );
 }
 
@@ -4709,10 +4720,10 @@ fn extracts_rar300_aes_encrypted_file_with_password() {
         file.salt,
         Some([0x4a, 0x81, 0x67, 0x7d, 0xc0, 0x3d, 0x5f, 0x83])
     );
-    assert!(matches!(
-        collect_extract(&archive),
-        Err(Error::NeedPassword)
-    ));
+    assert_eq!(
+        member_failure(collect_extract(&archive)),
+        Some(Error::NeedPassword)
+    );
 
     let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
@@ -4728,8 +4739,11 @@ fn rejects_wrong_password_for_rar3_encrypted_file_as_password_error() {
     let archive = Archive::parse(&bytes).unwrap();
 
     assert_eq!(
-        collect_extract_with_password(&archive, Some(b"wrong-password")),
-        Err(Error::WrongPasswordOrCorruptData)
+        member_failure(collect_extract_with_password(
+            &archive,
+            Some(b"wrong-password")
+        )),
+        Some(Error::WrongPasswordOrCorruptData)
     );
 }
 
@@ -4767,10 +4781,10 @@ fn extracts_rar4_encrypted_member_with_correct_password() {
     assert!(file.is_encrypted());
     assert_eq!(file.method, 0x33);
     assert_eq!(file.unp_ver, 29);
-    assert!(matches!(
-        collect_extract(&archive),
-        Err(Error::NeedPassword)
-    ));
+    assert_eq!(
+        member_failure(collect_extract(&archive)),
+        Some(Error::NeedPassword)
+    );
 
     let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
@@ -4871,13 +4885,16 @@ fn extracts_rar4_mixed_visible_names_known_password_fixture() {
     assert_eq!(stored.data, b"1File");
     assert_eq!(crc32(&stored.data), 0x578a2019);
 
-    assert!(matches!(
-        collect_extract(&archive),
-        Err(Error::NeedPassword)
-    ));
     assert_eq!(
-        collect_extract_with_password(&archive, Some(b"wrong-password")),
-        Err(Error::WrongPasswordOrCorruptData)
+        member_failure(collect_extract(&archive)),
+        Some(Error::NeedPassword)
+    );
+    assert_eq!(
+        member_failure(collect_extract_with_password(
+            &archive,
+            Some(b"wrong-password")
+        )),
+        Some(Error::WrongPasswordOrCorruptData)
     );
 
     let extracted = collect_extract_with_password(&archive, Some(b"known-pass")).unwrap();
@@ -5041,10 +5058,10 @@ fn extracts_rar154_crypt15_encrypted_compressed_file() {
     assert!(file.is_encrypted());
     assert_eq!(file.method, 0x33);
     assert_eq!(file.unp_ver, 15);
-    assert!(matches!(
-        collect_extract(&archive),
-        Err(Error::NeedPassword)
-    ));
+    assert_eq!(
+        member_failure(collect_extract(&archive)),
+        Some(Error::NeedPassword)
+    );
 
     let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
@@ -5060,8 +5077,11 @@ fn rejects_wrong_password_for_rar15_encrypted_file_as_password_error() {
     let archive = Archive::parse(&bytes).unwrap();
 
     assert_eq!(
-        collect_extract_with_password(&archive, Some(b"wrong-password")),
-        Err(Error::WrongPasswordOrCorruptData)
+        member_failure(collect_extract_with_password(
+            &archive,
+            Some(b"wrong-password")
+        )),
+        Some(Error::WrongPasswordOrCorruptData)
     );
 }
 

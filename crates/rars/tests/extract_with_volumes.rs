@@ -197,6 +197,52 @@ fn extract_from_bytes(
 }
 
 #[test]
+fn a_write_error_stops_a_stored_split_member_before_its_other_volumes() {
+    struct Full;
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    // More than a copy reads ahead of its output on one thread.
+    let data = noise(1, 6 << 20);
+    for version in VERSIONS {
+        let mut builder = Builder::new(version)
+            .store(true)
+            .volume_size(Some(256 << 10));
+        builder
+            .add_bytes(b"m0".to_vec(), data.clone(), None, None)
+            .unwrap();
+        let volumes = builder.build_volumes(None).unwrap();
+        let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
+        let mut pulled = Vec::new();
+        let error = first
+            .extract_with_volumes(
+                recording(&mut pulled, |index| {
+                    let bytes = volumes.get(index)?;
+                    Some(ArchiveReader::read_owned(bytes.clone()))
+                }),
+                ArchiveReadOptions::new().with_threads(1),
+                |_| Ok(Box::new(Full) as Box<dyn Write>),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error.root_cause(), rars::Error::Io(io) if io.kind == std::io::ErrorKind::StorageFull),
+            "{version:?}: {error:?}"
+        );
+        assert!(
+            pulled.len() < volumes.len() / 2,
+            "{version:?}: asked for {} of {}",
+            pulled.len(),
+            volumes.len()
+        );
+    }
+}
+
+#[test]
 fn volumes_ending_early_abort_the_set() {
     for (version, stored) in cases() {
         let (_, volumes) = build_set(version, stored);

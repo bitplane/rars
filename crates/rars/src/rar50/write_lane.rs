@@ -285,17 +285,15 @@ impl DecoderSession<'_> {
         file: &FileHeader,
     ) -> Result<(Buffer<u8>, Result<()>)> {
         self.decoder.read_control.check()?;
-        self.guard_solid_chain(file, |session| {
-            session.claim_ahead(file);
-            let decoded = session.decode_checked(
-                archive,
-                file,
-                HistoryRetention::Retain,
-                &mut std::io::sink(),
-            );
-            let whole = decoded.as_ref().is_ok_and(|(_, verified)| verified.is_ok());
-            session.settle_ahead(file, whole);
-            decoded
-        })
+        self.claim_ahead(file);
+        let decoded = self.decode_checked(
+            archive,
+            file,
+            HistoryRetention::Retain,
+            &mut std::io::sink(),
+        );
+        let whole = decoded.as_ref().is_ok_and(|(_, verified)| verified.is_ok());
+        self.settle_ahead(file, whole);
+        decoded
     }
 }

@@ -2,6 +2,7 @@ use super::*;
 use crate::extraction_links::{decode_legacy_output, legacy_meta_is_link, LinkMode};
 use crate::output_limit::OutputBudget;
 use crate::source::{ArchiveSource, RangeReader};
+use crate::stored_copy::CopyError;
 use crate::volume_extract::{
     check_decoded_size, settle_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
 };
@@ -10,7 +11,6 @@ use std::ops::Range;
 impl crate::volume_extract::VolumeFamily for Archive {
     const EMPTY: &'static str = "RAR 1.5 volume set is empty";
     const SPLIT_BEFORE: &'static str = "RAR 1.5 split entry is missing its first part";
-    const INTERRUPTED: &'static str = "RAR 1.5 split entry is interrupted by a regular entry";
 
     fn of(archive: crate::Archive) -> Option<Self> {
         match archive {
@@ -21,10 +21,6 @@ impl crate::volume_extract::VolumeFamily for Archive {
 
     fn split_before(file: &FileHeader) -> bool {
         file.is_split_before()
-    }
-
-    fn split_after(file: &FileHeader) -> bool {
-        file.is_split_after()
     }
 
     fn solid_member(&self, file: &FileHeader) -> bool {
@@ -298,6 +294,7 @@ fn write_stored(
             ),
         },
     };
+    let copied = write_error_first(copied)?;
     let last = walk.finish()?.clone();
     if walk.state.0 != expected_packed_len {
         return Err(Error::InvalidHeader(
@@ -311,6 +308,17 @@ fn write_stored(
     }
     last.crc_result(crc.finish(), password)
         .map_err(|error| last.entry_error("extracting", error))
+}
+
+/// Fails at once for output that can't be written. Any other failed copy waits
+/// for the rest of the member's volumes, whose headers may explain it better.
+fn write_error_first(
+    copied: std::result::Result<u64, CopyError>,
+) -> Result<std::result::Result<u64, CopyError>> {
+    match copied {
+        Err(error @ CopyError::Write(_)) => Err(error.into()),
+        copied => Ok(copied),
+    }
 }
 
 /// Copies an unencrypted stored member of unknown size to the end of its
@@ -332,6 +340,7 @@ fn write_unsized_stored(
         writer,
         allowance,
     );
+    let copied = write_error_first(copied)?;
     let last = walk.finish()?.clone();
     let copied = copied?;
     check_decoded_size(last.unp_size, Some(copied))?;
@@ -383,7 +392,7 @@ pub(super) fn validate_split_fragment(file: &FileHeader, password: Option<&[u8]>
 }
 
 /// Where a fragment's packed data is, and the CRC32 its header gives for it.
-pub(super) struct Fragment {
+pub(crate) struct Fragment {
     volume: usize,
     source: ArchiveSource,
     range: Range<usize>,
@@ -420,27 +429,24 @@ impl Fragment {
 }
 
 /// RAR 1.5 to 4.x split members, for the shared [`SplitWalk`](crate::volume_extract::SplitWalk).
-pub(super) enum Rar15To40 {}
-
-pub(super) type SplitWalk<'f, 'p, 'o> = crate::volume_extract::SplitWalk<'f, 'p, 'o, Rar15To40>;
+pub(super) type SplitWalk<'f, 'p, 'o> = crate::volume_extract::SplitWalk<'f, 'p, 'o, Archive>;
 
 /// How much packed data a member's fragments hold so far.
 #[derive(Default)]
-pub(super) struct PackedLen(pub(super) usize);
+pub(crate) struct PackedLen(pub(super) usize);
 
-impl SplitFormat for Rar15To40 {
-    type Archive = Archive;
+impl SplitFormat for Archive {
     type Header = FileHeader;
     type Fragment = Fragment;
     type State = PackedLen;
     const INCOMPLETE: &'static str = "RAR 1.5 split entry is incomplete";
     const INTERRUPTED: &'static str = "RAR 1.5 split entry is interrupted by a regular entry";
 
-    fn first_header(volume: &Archive) -> Option<&FileHeader> {
-        volume.files().next()
+    fn first_header(&self) -> Option<&FileHeader> {
+        self.files().next()
     }
-    fn header_count(volume: &Archive) -> usize {
-        volume.files().count()
+    fn header_count(&self) -> usize {
+        self.files().count()
     }
     fn known_size(file: &FileHeader) -> Option<u64> {
         file.known_unp_size()
@@ -448,11 +454,11 @@ impl SplitFormat for Rar15To40 {
     fn is_split_after(file: &FileHeader) -> bool {
         file.is_split_after()
     }
-    fn reader(volume: &Archive, file: &FileHeader) -> Result<RangeReader<'static>> {
-        volume.source.owned_range_reader(file.packed_range.clone())
+    fn reader(&self, file: &FileHeader) -> Result<RangeReader<'static>> {
+        self.source.owned_range_reader(file.packed_range.clone())
     }
-    fn fragment(index: usize, volume: &Archive, file: &FileHeader) -> Fragment {
-        Fragment::of(index, volume, file)
+    fn fragment(&self, index: usize, file: &FileHeader) -> Fragment {
+        Fragment::of(index, self, file)
     }
     fn record(state: &mut PackedLen, file: &FileHeader) -> Result<()> {
         state.0 = packed_len(state.0, file)?;
