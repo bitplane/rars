@@ -1,8 +1,9 @@
-use super::super::{resolve, Cut, Links, TreeMatchFinder, WindowIndex, NO_POSITION};
+use super::super::{resolve, Cut, Links, Son, TreeMatchFinder, WindowIndex, NO_POSITION};
 use super::{Chunk, Manner, RunCursor, Split, StretchLinks};
 use crate::codec::noise::{NoiseScan, CELL};
 use crate::codec::workspace::{Allowance, Buffer};
 use std::ops::Range;
+use std::sync::atomic::Ordering::Relaxed;
 
 const RUN: usize = 2 * CELL;
 
@@ -106,6 +107,33 @@ fn part<'a>(
     }
 }
 
+/// Each position a descent from `end` on can reach, with its two children. The
+/// slots of the others hold whatever the manner of searching left there.
+fn reachable(tree: &TreeMatchFinder, end: usize, reach: usize) -> Vec<(usize, [usize; 2])> {
+    let oldest = end.saturating_sub(reach);
+    let mut reachable = Vec::new();
+    let mut below = Vec::new();
+    for head in tree.head.iter() {
+        below.push(resolve(end - 1, head.load(Relaxed)));
+        while let Some(pos) = below.pop() {
+            if pos == NO_POSITION || pos < oldest {
+                continue;
+            }
+            let pair = tree.slot(pos) << 1;
+            let children = [pair, pair + 1].map(|index| match &tree.son {
+                Links::Wide(son) => son.child(end - 1, pos, index),
+                Links::Narrow(son) => son.child(end - 1, pos, index),
+            });
+            for child in children {
+                assert!(child == NO_POSITION || child < pos);
+            }
+            reachable.push((pos, children));
+            below.extend(children);
+        }
+    }
+    reachable
+}
+
 /// The shares of each chunk, searched on the pool in any order, find together
 /// what one thread finds on a tree seeded for each run, at every position:
 /// for chunks and blocks of any length, with links of either kind, whether a
@@ -129,11 +157,17 @@ fn shares_find_what_one_thread_finds() {
             .map(|run| alone(&input, run, reach, nice, cut))
             .collect();
         // One descent at a time, then pausing before every node, and only
-        // before a few. An impatient descent leaves no trail to follow.
-        let manners = [(None, false), (Some(0), true), (Some(30_000), false)]
-            .map(|(far, trails)| Manner { far, trails })
-            .into_iter()
-            .filter(|manner| !manner.trails || cut.impatience == 0);
+        // before a few. An impatient descent leaves no trail to follow. The
+        // last does without the noise verdicts, as a share does that gives up
+        // waiting for them.
+        let manners = [
+            (None, false, true),
+            (Some(0), true, true),
+            (Some(30_000), false, false),
+        ]
+        .map(|(far, trails, judged)| (Manner { far, trails }, judged))
+        .into_iter()
+        .filter(|(manner, _)| !manner.trails || cut.impatience == 0);
         let layouts = [
             (1, 1, 7 * 1024, false, false),
             (2, 5, 20_000, true, false),
@@ -141,8 +175,8 @@ fn shares_find_what_one_thread_finds() {
             (8, 3, 50_000, false, false),
         ];
         let mut trees = [const { None }; 4];
-        for (manner, (layout, (threads, shares, chunk, refill, rebase))) in
-            manners.flat_map(|manner| {
+        for ((manner, judged), (layout, (threads, shares, chunk, refill, rebase))) in manners
+            .flat_map(|manner| {
                 layouts
                     .into_iter()
                     .enumerate()
@@ -171,7 +205,10 @@ fn shares_find_what_one_thread_finds() {
                     let sizes = (reach, nice, cut);
                     let search = |chunk: &Chunk<'_>| {
                         tree.open_chunk(chunk);
-                        let split = Split::new(chunk, shares, &allowance).unwrap();
+                        let mut split = Split::new(chunk, shares, &allowance).unwrap();
+                        if !judged {
+                            split.verdicts = None;
+                        }
                         let found: Vec<_> = (0..split.shares())
                             .map(|_| std::sync::OnceLock::new())
                             .collect();
@@ -240,9 +277,10 @@ fn shares_find_what_one_thread_finds() {
                         from = to;
                     }
                 }
-                let expected = trees[layout].get_or_insert_with(|| tree.links());
+                let left = reachable(&tree, input.len() - base, reach);
+                let expected = trees[layout].get_or_insert(left.clone());
                 assert!(
-                    tree.links() == *expected,
+                    left == *expected,
                     "{cut:?} leaves another tree {manner:?} at {threads} threads"
                 );
             });
