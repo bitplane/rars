@@ -23,8 +23,10 @@ pub(super) struct Hold {
 pub(super) enum Data {
     /// The bytes from `.1` on.
     Memory(Arc<[u8]>, usize),
-    /// The bytes from `.1` on in the spill file.
+    /// The bytes from `.1` on in the spill file, or in an output given up for being misplaced.
     Spilled(Arc<File>, u64),
+    /// The ciphertext from `.1` on of an encrypted member's output, likewise given up.
+    Cipher(Arc<super::CipherView>, u64),
 }
 
 /// Held bytes, and the insert they came from.
@@ -79,14 +81,23 @@ impl Hold {
     /// Holds `bytes` at `start`, over anything held there before; returns its serial.
     pub(super) fn insert(&mut self, start: u64, bytes: Arc<[u8]>) -> u64 {
         let end = start + bytes.len() as u64;
-        self.cut(&(start..end));
+        self.insert_data(start..end, Data::Memory(bytes, 0))
+    }
+
+    /// Holds `range`, whose first byte is where `data` starts, over anything held there before.
+    pub(super) fn insert_data(&mut self, range: Range<u64>, data: Data) -> u64 {
+        self.cut(&range);
         self.last_serial += 1;
-        self.memory += end - start;
+        let len = range.end - range.start;
+        match data {
+            Data::Memory(..) => self.memory += len,
+            Data::Spilled(..) | Data::Cipher(..) => self.spilled += len,
+        }
         self.pieces.insert(
-            start,
+            range.start,
             Piece {
-                end,
-                data: Data::Memory(bytes, 0),
+                end: range.end,
+                data,
                 serial: self.last_serial,
             },
         );
@@ -264,7 +275,7 @@ impl Hold {
             let to = piece.end.min(range.end);
             match piece.data {
                 Data::Memory(..) => self.memory -= to - from,
-                Data::Spilled(..) => self.spilled -= to - from,
+                Data::Spilled(..) | Data::Cipher(..) => self.spilled -= to - from,
             }
             if start < range.start {
                 self.pieces.insert(
@@ -310,5 +321,6 @@ fn advance(data: &Data, by: u64) -> Data {
     match data {
         Data::Memory(bytes, from) => Data::Memory(Arc::clone(bytes), from + by as usize),
         Data::Spilled(file, at) => Data::Spilled(Arc::clone(file), at + by),
+        Data::Cipher(view, at) => Data::Cipher(Arc::clone(view), at + by),
     }
 }

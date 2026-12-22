@@ -109,6 +109,11 @@ impl MemberCipher {
             .insert(range.start.next_multiple_of(BLOCK)..end);
     }
 
+    /// Notes that the journals hold ciphertext `range`.
+    pub(super) fn mark_held(&mut self, range: Range<u64>) {
+        self.held.insert(range);
+    }
+
     pub(super) fn has_keys(&self) -> bool {
         self.keys.is_some()
     }

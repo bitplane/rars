@@ -325,6 +325,7 @@ enum HeaderCrypt {
 ///
 /// RAR 1.5 to 4 record a volume's position only in its end block, if at all,
 /// so until then its name hint places it, and the end block wins over the hint.
+/// Once one hint proves wrong, only recorded positions place volumes.
 ///
 /// Encrypted headers are read with keys the caller gives once
 /// [`header_keys_needed`](Self::header_keys_needed) asks for them.
@@ -1078,6 +1079,12 @@ impl VolumeMap {
         if self.stopped.is_some() {
             return;
         }
+        // One wrong name makes the rest doubtful, and following them could move data again and again.
+        let misnamed = self.volumes.iter().any(|volume| {
+            volume
+                .recorded
+                .is_some_and(|position| volume.hinted().is_some_and(|hinted| hinted != position))
+        });
         let mut by_position = BTreeMap::new();
         let mut hinted: BTreeMap<u64, Vec<VolumeId>> = BTreeMap::new();
         for (index, volume) in self.volumes.iter().enumerate() {
@@ -1091,10 +1098,10 @@ impl VolumeMap {
                         return;
                     }
                 }
-                Some((position, false)) => {
+                Some((position, false)) if !misnamed => {
                     hinted.entry(position).or_default().push(VolumeId(index))
                 }
-                None => {}
+                _ => {}
             }
         }
         for (position, ids) in hinted {
@@ -1193,11 +1200,15 @@ impl Volume {
 
     // The position the volume's headers record, or else, marked provisional, the one its name hint gives.
     fn claim(&self) -> Option<(u64, bool)> {
-        let headers = self.headers.as_ref()?;
-        if let Some(position) = self.recorded {
-            return Some((position, true));
+        self.headers.as_ref()?;
+        match self.recorded {
+            Some(position) => Some((position, true)),
+            None => self.hinted().map(|position| (position, false)),
         }
-        let Headers::Rar15(main, _) = headers else {
+    }
+
+    fn hinted(&self) -> Option<u64> {
+        let Headers::Rar15(main, _) = self.headers.as_ref()? else {
             return None;
         };
         let name = volume_name::parse(std::path::Path::new(self.name_hint.as_deref()?))?;
@@ -1214,7 +1225,7 @@ impl Volume {
         if index == 0 && continues == Some(true) {
             return None;
         }
-        Some((index as u64, false))
+        Some(index as u64)
     }
 
     // Where the bytes the map waits on in this volume lie.

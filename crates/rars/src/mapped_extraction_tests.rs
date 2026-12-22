@@ -2537,3 +2537,193 @@ fn a_volume_renamed_part_way_through_its_member_keeps_its_output() {
         assert_eq!(temporaries(&set), 0, "restart: {restart}");
     }
 }
+
+// A legacy set whose second and third volumes have each other's names.
+fn misnamed_volumes(
+    version: ArchiveVersion,
+    configure: impl FnOnce(Builder) -> Builder,
+) -> (Vec<Vec<u8>>, Vec<String>) {
+    let members = vec![
+        ("one.bin", contents(2500, 1)),
+        ("big.bin", contents(9000, 6)),
+        ("last.bin", contents(700, 8)),
+    ];
+    let volumes = build(version, &members, 2000, configure);
+    let mut names = old_names(&volumes);
+    names.swap(1, 2);
+    (volumes, names)
+}
+
+// Everything but the end blocks, then the end blocks.
+fn end_blocks_last(volumes: &[Vec<u8>], piece: usize, seed: u64) -> [Vec<(usize, u64, usize)>; 2] {
+    let ends: Vec<u64> = volumes
+        .iter()
+        .map(|volume| end_block(volume).start)
+        .collect();
+    let bodies = ends.iter().enumerate().flat_map(|(index, &end)| {
+        (0..end)
+            .step_by(piece)
+            .map(move |start| (index, start, piece.min((end - start) as usize)))
+    });
+    let tails = ends
+        .iter()
+        .enumerate()
+        .map(|(index, &end)| (index, end, volumes[index].len() - end as usize));
+    [
+        shuffled(bodies.collect(), seed),
+        shuffled(tails.collect(), seed),
+    ]
+}
+
+fn assert_reads_back(set: &Set, mapped: &[MappedVolume], upto: &[usize], when: &str) {
+    for (index, volume) in set.volumes.iter().enumerate() {
+        let len = upto[index];
+        assert!(
+            read_back(&mapped[index], len) == volume[..len],
+            "volume {index} {when}"
+        );
+    }
+}
+
+fn check_misnamed(case: &str, version: ArchiveVersion, set: impl Fn() -> Set, restart: bool) {
+    for seed in 1..5 {
+        let set = set();
+        let volumes = set.volumes.clone();
+        let [bodies, tails] = end_blocks_last(&volumes, 130, seed);
+        let mut upto: Vec<usize> = volumes
+            .iter()
+            .map(|volume| end_block(volume).start as usize)
+            .collect();
+        let (mut extraction, mut mapped) = set.open();
+        set.write(&mapped, &bodies);
+        assert_reads_back(&set, &mapped, &upto, "before its end block");
+        if restart {
+            drop(mapped);
+            extraction.close(false).unwrap();
+            (extraction, mapped) = set.open();
+            set.write_unreceived(&mapped, &bodies);
+            assert_reads_back(&set, &mapped, &upto, "after a restart");
+        }
+
+        for &tail in &tails {
+            set.write(&mapped, &[tail]);
+            upto[tail.0] = volumes[tail.0].len();
+            assert_reads_back(&set, &mapped, &upto, "between end blocks");
+            if extraction.status().complete {
+                break;
+            }
+            // Finishing now keeps the journals, so the last volume reads back too.
+            extraction.finish().unwrap();
+        }
+        let status = extraction.finish().unwrap();
+
+        assert!(
+            status.complete && !status.needs_repair,
+            "{case} {version:?} {seed}: {status:?}"
+        );
+        assert_eq!(status.held, 0);
+        assert!(
+            tree(&set.out()) == set.expected(),
+            "{case} {version:?} {seed}"
+        );
+        drop(mapped);
+        extraction.close(false).unwrap();
+        assert_eq!(set.volume_files_left(), 0);
+        assert_eq!(temporaries(&set), 0);
+    }
+}
+
+#[test]
+fn a_volume_position_its_end_block_corrects_moves_what_was_written() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar40] {
+        for restart in [false, true] {
+            check_misnamed(
+                "plain",
+                version,
+                || {
+                    let (volumes, names) = misnamed_volumes(version, |builder| builder);
+                    Set::new("mapped-misnamed", volumes, names)
+                },
+                restart,
+            );
+        }
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn an_encrypted_volume_position_its_end_block_corrects_moves_what_was_written() {
+    for headers in [false, true] {
+        for restart in [false, true] {
+            check_misnamed(
+                "encrypted",
+                ArchiveVersion::Rar40,
+                || {
+                    let (volumes, names) = misnamed_volumes(ArchiveVersion::Rar40, |builder| {
+                        builder
+                            .password(Some(PASSWORD.to_vec()))
+                            .header_encryption(headers)
+                    });
+                    Set::new("mapped-misnamed-encrypted", volumes, names).with_password(PASSWORD)
+                },
+                restart,
+            );
+        }
+    }
+}
+
+fn race_misnamed(seeds: std::ops::Range<u64>, set: impl Fn() -> Set) {
+    for threads in [1, 2, 8] {
+        for seed in seeds.clone() {
+            let set = set();
+            let (extraction, mapped) = set.open();
+            let order = shuffled(pieces(&set.volumes, 97), seed);
+            std::thread::scope(|scope| {
+                for thread in 0..threads {
+                    let (set, mapped, order) = (&set, &mapped, &order);
+                    scope.spawn(move || {
+                        let mine = order.iter().skip(thread).step_by(threads).copied();
+                        set.write(mapped, &mine.collect::<Vec<_>>());
+                    });
+                }
+            });
+            let status = extraction.finish().unwrap();
+
+            assert!(
+                status.complete && !status.needs_repair,
+                "{threads} threads, seed {seed}: {status:?}"
+            );
+            assert!(tree(&set.out()) == set.expected(), "{threads} {seed}");
+        }
+    }
+}
+
+#[test]
+fn writers_racing_a_corrected_position_give_identical_outputs() {
+    let (volumes, names) = misnamed_volumes(ArchiveVersion::Rar40, |builder| builder);
+    race_misnamed(1..30, || {
+        Set::new("mapped-misnamed-race", volumes.clone(), names.clone())
+    });
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_writers_racing_a_corrected_position_give_identical_outputs() {
+    let (volumes, names) = misnamed_volumes(ArchiveVersion::Rar40, |builder| {
+        builder.password(Some(PASSWORD.to_vec()))
+    });
+    race_misnamed(1..10, || {
+        Set::new("mapped-misnamed-race-aes", volumes.clone(), names.clone()).with_password(PASSWORD)
+    });
+}
+
+#[test]
+fn a_correctly_named_legacy_set_written_in_order_holds_nothing() {
+    let volumes = build(ArchiveVersion::Rar40, &members(), 4000, |builder| builder);
+    let set = Set::new("mapped-named-right", volumes.clone(), old_names(&volumes));
+    let (extraction, mapped) = set.open();
+    for &(volume, start, len) in &pieces(&volumes, 500) {
+        set.write(&mapped, &[(volume, start, len)]);
+        assert!(extraction.status().held < 500, "volume {volume} at {start}");
+    }
+}

@@ -128,6 +128,10 @@ impl std::error::Error for MappedWriteError {
     }
 }
 
+// A member's output, by its generation.
+type Target = (MemberId, u64);
+type Ciphers = HashMap<Target, Arc<Mutex<MemberCipher>>>;
+
 struct Shared {
     out_dir: PathBuf,
     admin: PathBuf,
@@ -138,7 +142,7 @@ struct Shared {
     #[cfg(feature = "encryption")]
     keys: crate::key_cache::KeyCache,
     // Taken before `state`, never while holding it.
-    ciphers: Mutex<HashMap<MemberId, Arc<Mutex<MemberCipher>>>>,
+    ciphers: Mutex<Ciphers>,
     state: Mutex<State>,
     #[cfg(test)]
     refuse_reservations: std::sync::atomic::AtomicBool,
@@ -206,6 +210,9 @@ struct Output {
     writers: usize,
     // Reserved up to here, or left by an earlier run; `u64::MAX` stops retrying a failure.
     reserved: u64,
+    // How many outputs before this one were given up for being misplaced. A write
+    // that began into one of those finds this changed, and its bytes are held again.
+    generation: u64,
 }
 
 impl Output {
@@ -235,8 +242,24 @@ enum OutputState {
 enum Source {
     File(Arc<File>, u64),
     Memory(Arc<[u8]>, usize),
-    Cipher(MemberId, u64),
+    Cipher(Arc<CipherView>, u64),
     Zeros,
+}
+
+// An encrypted member's ciphertext as its output held it at one moment, whatever happens to that output since.
+struct CipherView {
+    member: MappedMember,
+    generation: u64,
+    // How the output stood when it was given up; `None` reads it as it is now.
+    given_up: Option<GivenUp>,
+}
+
+struct GivenUp {
+    file: Option<Arc<File>>,
+    decrypted: Vec<Range<u64>>,
+    // By offset in the member's packed data, as the journals hold it.
+    held: Vec<Range<u64>>,
+    cipher: std::sync::OnceLock<Option<MemberCipher>>,
 }
 
 struct Unmapped {
@@ -549,7 +572,7 @@ impl MappedVolume {
         let failed = |range: Range<u64>| move |error: io::Error| MappedWriteError { range, error };
         let mut work = VecDeque::new();
         let mut verify = Vec::new();
-        let (segments, large) = {
+        let (segments, generations, large) = {
             let mut state = shared.lock();
             if state.released {
                 // Every member is in place, so nothing more is needed.
@@ -566,6 +589,10 @@ impl MappedVolume {
                 state.settle(shared, &mut work, &mut verify);
                 segments = state.map.place(id, offset, len);
             }
+            let generations: Vec<u64> = segments
+                .iter()
+                .map(|segment| state.generation(segment))
+                .collect();
             let volume = &mut state.volumes[id.index()];
             let mut large = Vec::new();
             for run in journal_runs(&segments) {
@@ -577,7 +604,7 @@ impl MappedVolume {
                     large.push((run, slot));
                 }
             }
-            (segments, large)
+            (segments, generations, large)
         };
         let mut landed = Vec::new();
         for (run, slot) in &large {
@@ -589,13 +616,21 @@ impl MappedVolume {
                 .map_err(failed(run.clone()))?;
             landed.push((run.clone(), slot.order(), at));
         }
-        for segment in &segments {
-            if let Place::Member { member, offset: at } = segment.place {
-                let bytes = slice_of(data, offset, segment);
-                let range = segment.start..segment.start + segment.len;
-                shared
-                    .write_member(member, at, bytes, Kept::No, &mut verify)
-                    .map_err(failed(range))?;
+        let mut unplaced = Vec::new();
+        for (segment, generation) in segments.iter().zip(generations) {
+            let range = segment.start..segment.start + segment.len;
+            match segment.place {
+                Place::Member { member, offset: at } => {
+                    let bytes = slice_of(data, offset, segment);
+                    if !shared
+                        .write_member((member, generation), at, bytes, Kept::No, &mut verify)
+                        .map_err(failed(range))?
+                    {
+                        unplaced.push(segment);
+                    }
+                }
+                Place::Unknown => unplaced.push(segment),
+                _ => {}
             }
         }
         let mut serials = Vec::new();
@@ -604,10 +639,7 @@ impl MappedVolume {
             for (range, order, at) in landed {
                 state.volumes[id.index()].landed(range, order, at, None);
             }
-            for segment in &segments {
-                if segment.place != Place::Unknown {
-                    continue;
-                }
+            for segment in unplaced {
                 let range = segment.start..segment.start + segment.len;
                 let volume = &mut state.volumes[id.index()];
                 serials.push(
@@ -676,7 +708,7 @@ impl Shared {
                 Source::Memory(held, from) => {
                     bytes.copy_from_slice(&held[from..from + bytes.len()])
                 }
-                Source::Cipher(member, at) => self.read_encrypted(member, at, bytes)?,
+                Source::Cipher(view, at) => self.read_encrypted(&view, at, bytes)?,
                 Source::Zeros => bytes.fill(0),
             }
         }
@@ -837,56 +869,63 @@ impl Shared {
         Ok(())
     }
 
-    // Writes packed data of `member` at `at`.
+    // Writes packed data of `output`'s member at `at`; false when that output has
+    // been given up since it was placed, and the bytes are to be placed again.
     fn write_member(
         &self,
-        member: MemberId,
+        output: Target,
         at: u64,
         bytes: &[u8],
         kept: Kept,
         verify: &mut Vec<MemberId>,
-    ) -> io::Result<()> {
-        if let Some(cipher) = self.cipher(member) {
-            return self.write_encrypted(member, &cipher, at, bytes, kept, verify);
+    ) -> io::Result<bool> {
+        if let Some(cipher) = self.cipher(output) {
+            return self.write_encrypted(output, &cipher, at, bytes, kept, verify);
         }
+        let member = output.0;
         let (file, parts) = {
             let mut state = self.lock();
+            if !state.is_current(output) {
+                return Ok(false);
+            }
             let parts = state.member(member).map(|mapped| mapped.parts.clone());
             (state.output_file(self, member, true)?, parts)
         };
         let Some(file) = file else {
-            return Ok(());
+            return Ok(true);
         };
         let wrote =
-            self.write_member_file(member, &file, &parts.unwrap_or_default(), at, bytes, verify);
+            self.write_member_file(output, &file, &parts.unwrap_or_default(), at, bytes, verify);
         if wrote.is_err() {
-            if let Some(output) = self.lock().outputs.get_mut(&member) {
-                output.writers -= 1;
-            }
+            self.lock().writer_done(output);
         }
         wrote
     }
 
     fn write_member_file(
         &self,
-        member: MemberId,
+        output: Target,
         file: &File,
         parts: &[crate::volume_map::MemberPart],
         at: u64,
         bytes: &[u8],
         verify: &mut Vec<MemberId>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         write_all_at(file, bytes, at)?;
         let crc = crc32(bytes);
-        self.claim(parts, at, bytes, Some(crc))?;
-        self.lock()
-            .record(member, at..at + bytes.len() as u64, Some(crc), verify);
-        Ok(())
+        self.claim(output, parts, at, bytes, Some(crc))?;
+        let mut state = self.lock();
+        if !state.is_current(output) {
+            return Ok(false);
+        }
+        state.record(output.0, at..at + bytes.len() as u64, Some(crc), verify);
+        Ok(true)
     }
 
-    // Queues a placed record for each volume run `bytes`, now in the output at `at`, came from.
+    // Queues a placed record for each volume run `bytes`, now in `output` at `at`, came from.
     fn claim(
         &self,
+        output: Target,
         parts: &[crate::volume_map::MemberPart],
         at: u64,
         bytes: &[u8],
@@ -902,6 +941,9 @@ impl Shared {
             })
             .collect();
         let mut state = self.lock();
+        if !state.is_current(output) {
+            return Ok(());
+        }
         for ((volume, offset, within), crc) in pieces.into_iter().zip(crcs) {
             let volume = &mut state.volumes[volume.index()];
             let range = offset..offset + within.len() as u64;
@@ -967,19 +1009,23 @@ impl Shared {
         }
     }
 
-    // The cipher state of an encrypted member, made when its first data is written.
-    fn cipher(&self, member: MemberId) -> Option<Arc<Mutex<MemberCipher>>> {
+    // The cipher state of an encrypted member's output, made when its first data is written.
+    fn cipher(&self, output: Target) -> Option<Arc<Mutex<MemberCipher>>> {
+        let member = output.0;
         let mut ciphers = self
             .ciphers
             .lock()
             .expect("mapped extraction lock poisoned");
-        if let Some(cipher) = ciphers.get(&member) {
+        if let Some(cipher) = ciphers.get(&output) {
             return Some(Arc::clone(cipher));
         }
         let (mapped, decrypted) = {
             let state = self.lock();
             let mapped = state.member(member)?.clone();
             mapped.encryption?;
+            if !state.is_current(output) {
+                return None;
+            }
             let decrypted = state
                 .outputs
                 .get(&member)
@@ -1007,7 +1053,7 @@ impl Shared {
             mapped.size,
             &decrypted,
         )));
-        ciphers.insert(member, Arc::clone(&cipher));
+        ciphers.insert(output, Arc::clone(&cipher));
         Some(cipher)
     }
 
@@ -1059,16 +1105,20 @@ impl Shared {
 
     fn write_encrypted(
         &self,
-        member: MemberId,
+        target: Target,
         cipher: &Mutex<MemberCipher>,
         at: u64,
         bytes: &[u8],
         kept: Kept,
         verify: &mut Vec<MemberId>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
+        let member = target.0;
         let mut cipher = cipher.lock().expect("mapped extraction lock poisoned");
         let (parts, output) = {
             let mut state = self.lock();
+            if !state.is_current(target) {
+                return Ok(false);
+            }
             let parts = state.member(member).map(|mapped| mapped.parts.clone());
             let output = if cipher.has_keys() {
                 state.output_file(self, member, true)?
@@ -1080,41 +1130,71 @@ impl Shared {
         let decrypting = output.is_some();
         let io = MemberIo {
             shared: self,
-            member,
+            target,
             parts,
             output,
         };
         let wrote = cipher.write(&io, at, bytes, kept);
         let mut state = self.lock();
+        if !state.is_current(target) {
+            return Ok(false);
+        }
         if decrypting {
-            if let Some(output) = state.outputs.get_mut(&member) {
-                output.writers -= 1;
-            }
+            state.writer_done(target);
         }
         let decrypted = wrote?;
         let crc = Some(crc32(bytes));
         state.record_encrypted(member, at..at + bytes.len() as u64, crc, &decrypted, verify);
-        Ok(())
+        Ok(true)
     }
 
-    fn read_encrypted(&self, member: MemberId, at: u64, buffer: &mut [u8]) -> io::Result<()> {
-        let Some(cipher) = self.cipher(member) else {
+    fn read_encrypted(&self, view: &CipherView, at: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let target = (view.member.id, view.generation);
+        let io = |output| MemberIo {
+            shared: self,
+            target,
+            parts: view.member.parts.clone(),
+            output,
+        };
+        if let Some(given_up) = &view.given_up {
+            let cipher = given_up.cipher.get_or_init(|| {
+                let (keys, iv) = self.member_keys(&view.member).ok()?;
+                let mut cipher =
+                    MemberCipher::new(Some(keys), iv, view.member.size, &given_up.decrypted);
+                for range in &given_up.held {
+                    cipher.mark_held(range.clone());
+                }
+                Some(cipher)
+            });
+            let cipher = cipher
+                .as_ref()
+                .ok_or_else(|| io::Error::other("an encrypted member's key is gone"))?;
+            return cipher.read(&io(given_up.file.clone()), at, buffer);
+        }
+        let Some(cipher) = self.cipher(target) else {
             buffer.fill(0);
             return Ok(());
         };
         let cipher = cipher.lock().expect("mapped extraction lock poisoned");
-        let parts = self
-            .lock()
-            .member(member)
-            .map(|mapped| mapped.parts.clone())
-            .unwrap_or_default();
-        let io = MemberIo {
-            shared: self,
-            member,
-            parts,
-            output: None,
-        };
-        cipher.read(&io, at, buffer)
+        cipher.read(&io(None), at, buffer)
+    }
+
+    // Fills `buffer`, which starts at volume offset `start`, from held and journal `sources`.
+    fn read_held(
+        &self,
+        sources: &[(Range<u64>, Source)],
+        start: u64,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
+        for source in sources {
+            let (piece, from) = source;
+            let out = &mut buffer[(piece.start - start) as usize..(piece.end - start) as usize];
+            match from {
+                Source::Cipher(view, at) => self.read_encrypted(view, *at, out)?,
+                _ => read_sources(std::slice::from_ref(source), piece.start, out)?,
+            }
+        }
+        Ok(())
     }
 
     // Whether the output's contents match the checksum its header records, MAC'd as RAR 5 encryption may store it.
@@ -1207,7 +1287,7 @@ impl Shared {
     ) -> Result<(), MappedWriteError> {
         while let Some(item) = work.pop_front() {
             match item {
-                Work::Copy { volume, range } => self.copy(volume, range, verify)?,
+                Work::Copy { volume, range } => self.copy(volume, range, &mut work, verify)?,
                 Work::Claim { volume, claim } => self.check_claim(volume, claim, &mut work, verify),
             }
         }
@@ -1220,6 +1300,7 @@ impl Shared {
         &self,
         volume: VolumeId,
         range: Range<u64>,
+        work: &mut VecDeque<Work>,
         verify: &mut Vec<MemberId>,
     ) -> Result<(), MappedWriteError> {
         let mut pos = range.start;
@@ -1227,7 +1308,7 @@ impl Shared {
             let end = range.end.min(pos + COPY_CHUNK);
             let failed =
                 |range: Range<u64>| move |error: io::Error| MappedWriteError { range, error };
-            let (sources, held, segments) = {
+            let (sources, held, segments, generations) = {
                 let mut state = self.lock();
                 let state = &mut *state;
                 let volume_state = &mut state.volumes[volume.index()];
@@ -1238,10 +1319,16 @@ impl Shared {
                     .filter_map(|(piece, run)| run.map(|run| (piece, run.serial)))
                     .collect();
                 let sources = volume_state.sources(pos..end).map_err(failed(pos..end))?;
-                (sources, held, state.map.place(volume, pos, end - pos))
+                let segments = state.map.place(volume, pos, end - pos);
+                let generations: Vec<u64> = segments
+                    .iter()
+                    .map(|segment| state.generation(segment))
+                    .collect();
+                (sources, held, segments, generations)
             };
             let mut bytes = vec![0; (end - pos) as usize];
-            read_sources(&sources, pos, &mut bytes).map_err(failed(pos..end))?;
+            self.read_held(&sources, pos, &mut bytes)
+                .map_err(failed(pos..end))?;
             let from_hold = |part: &Range<u64>| -> Vec<(Range<u64>, u64)> {
                 held.iter()
                     .map(|(piece, serial)| {
@@ -1254,10 +1341,14 @@ impl Shared {
                     .collect()
             };
             let mut written = Vec::new();
-            for segment in &segments {
+            let mut unplaced = Vec::new();
+            for (segment, generation) in segments.iter().zip(generations) {
                 let part = segment.start..segment.start + segment.len;
                 match segment.place {
-                    Place::Unknown => continue,
+                    Place::Unknown => {
+                        unplaced.push(part);
+                        continue;
+                    }
                     Place::Member { member, offset } => {
                         // Bytes from the journal are kept there already; held ones are not.
                         let kept = if from_hold(&part).is_empty() {
@@ -1265,14 +1356,19 @@ impl Shared {
                         } else {
                             Kept::No
                         };
-                        self.write_member(
-                            member,
-                            offset,
-                            slice_of(&bytes, pos, segment),
-                            kept,
-                            verify,
-                        )
-                        .map_err(failed(part.clone()))?;
+                        if !self
+                            .write_member(
+                                (member, generation),
+                                offset,
+                                slice_of(&bytes, pos, segment),
+                                kept,
+                                verify,
+                            )
+                            .map_err(failed(part.clone()))?
+                        {
+                            unplaced.push(part);
+                            continue;
+                        }
                     }
                     _ => {
                         for (run, serial) in from_hold(&part) {
@@ -1292,6 +1388,10 @@ impl Shared {
                     hold.release(&overlap, serial);
                 }
             }
+            for part in unplaced {
+                state.volumes[volume.index()].parked.insert(part.clone());
+                state.claim_placeable(volume, part, work);
+            }
             drop(state);
             pos = end;
         }
@@ -1308,16 +1408,21 @@ impl Shared {
         verify: &mut Vec<MemberId>,
     ) {
         let len = claim.range.end - claim.range.start;
-        let segments = self.lock().map.place(id, claim.range.start, len);
+        let mut guard = self.lock();
+        let segments = guard.map.place(id, claim.range.start, len);
         let (member, at) = match segments.as_slice() {
             [Segment {
                 place: Place::Member { member, offset },
                 ..
             }] => (*member, *offset),
-            _ => return self.fall_back(id, &claim, work),
+            _ => {
+                drop(guard);
+                return self.fall_back(id, &claim, work);
+            }
         };
+        let target = (member, guard.generation(&segments[0]));
         let (file, encrypted) = {
-            let mut state = self.lock();
+            let state = &mut *guard;
             // Plaintext reaching the contents' end carries the padding block past it.
             let encrypted = state
                 .member(member)
@@ -1346,6 +1451,7 @@ impl Shared {
             }
             (file, encrypted)
         };
+        drop(guard);
         let Ok(Some(file)) = file else {
             return self.fall_back(id, &claim, work);
         };
@@ -1354,17 +1460,18 @@ impl Shared {
         let range = at..at + len;
         {
             let mut state = self.lock();
+            if !state.is_current(target) {
+                // What it claims went with the output, wherever the map places it now.
+                drop(state);
+                return self.fall_back(id, &claim, work);
+            }
             if held {
                 state.volumes[id.index()].placed.insert(claim.range.clone());
             }
             if !held {
-                if let Some(output) = state.outputs.get_mut(&member) {
-                    output.writers -= 1;
-                }
+                state.writer_done(target);
             } else if let Some(end) = encrypted {
-                if let Some(output) = state.outputs.get_mut(&member) {
-                    output.writers -= 1;
-                }
+                state.writer_done(target);
                 let decrypted = at..end;
                 state.record_encrypted(
                     member,
@@ -1385,7 +1492,7 @@ impl Shared {
                 .ciphers
                 .lock()
                 .expect("mapped extraction lock poisoned")
-                .get(&member)
+                .get(&target)
                 .cloned();
             if let Some(cipher) = cipher {
                 cipher
@@ -1417,12 +1524,17 @@ impl Shared {
     // Checks a complete member and puts it in place; returns it again when
     // it was written to meanwhile.
     fn verify(&self, member: MemberId) -> Option<MemberId> {
-        let (mapped, file, crcs) = {
+        let (mapped, file, crcs, generation) = {
             let mut state = self.lock();
             let mapped = state.member(member)?.clone();
             let output = state.outputs.entry(member).or_default();
             output.dirty = false;
-            (mapped, output.file.clone(), output.crcs.clone())
+            (
+                mapped,
+                output.file.clone(),
+                output.crcs.clone(),
+                output.generation,
+            )
         };
         let passed = match (mapped.checksum, crcs, &file) {
             (_, _, _) if mapped.is_directory => Ok(true),
@@ -1437,6 +1549,10 @@ impl Shared {
         };
         let mut state = self.lock();
         let output = state.outputs.entry(member).or_default();
+        if output.generation != generation {
+            // Given up meanwhile; the writes that fill its successor verify that.
+            return None;
+        }
         if output.dirty {
             return Some(member);
         }
@@ -1523,7 +1639,22 @@ impl State {
                 .member(member)
                 .is_some_and(|mapped| mapped.encryption.is_some())
             {
-                reads.push((range, Source::Cipher(member, at)));
+                let mut view = None;
+                for (piece, held) in self.volumes[id.index()].hold.pieces(range.clone()) {
+                    if held.is_some() {
+                        reads.extend(self.journal_sources(id, piece)?);
+                        continue;
+                    }
+                    let view = view.get_or_insert_with(|| {
+                        Arc::new(CipherView {
+                            member: self.known[self.by_id[&member]].clone(),
+                            generation: self.generation(&segment),
+                            given_up: None,
+                        })
+                    });
+                    let at = at + (piece.start - range.start);
+                    reads.push((piece, Source::Cipher(Arc::clone(view), at)));
+                }
                 continue;
             }
             let written = self
@@ -1578,6 +1709,33 @@ impl State {
             .unwrap_or(volume.furthest)
     }
 
+    // The generation of the output a member segment is placed in.
+    fn generation(&self, segment: &Segment) -> u64 {
+        match segment.place {
+            Place::Member { member, .. } => self
+                .outputs
+                .get(&member)
+                .map_or(0, |output| output.generation),
+            _ => 0,
+        }
+    }
+
+    // Whether the output of this generation is still the member's.
+    fn is_current(&self, (member, generation): Target) -> bool {
+        self.outputs
+            .get(&member)
+            .map_or(0, |output| output.generation)
+            == generation
+    }
+
+    fn writer_done(&mut self, target: Target) {
+        if self.is_current(target) {
+            if let Some(output) = self.outputs.get_mut(&target.0) {
+                output.writers -= 1;
+            }
+        }
+    }
+
     // The member's output to read, wherever it is now.
     fn output_reader(&self, member: MemberId) -> io::Result<Option<Arc<File>>> {
         let Some(output) = self.outputs.get(&member) else {
@@ -1630,6 +1788,103 @@ impl State {
         }
     }
 
+    // Gives up each output holding data at offsets a corrected volume position moved.
+    // Its bytes are held again, read from the file it was, until they are placed. Returns their ranges.
+    fn give_up_misplaced(&mut self, now: &[MappedMember]) -> Vec<(VolumeId, Range<u64>)> {
+        // Only RAR 1.5-4 volumes are ever placed before their headers say where.
+        if self.map.family() != Some(crate::ArchiveFamily::Rar15To40) {
+            return Vec::new();
+        }
+        let placed: HashMap<MemberId, &MappedMember> =
+            now.iter().map(|member| (member.id, member)).collect();
+        let misplaced: Vec<MappedMember> = self
+            .known
+            .iter()
+            .filter(|old| {
+                placed
+                    .get(&old.id)
+                    .is_none_or(|new| !new.parts.starts_with(&old.parts))
+            })
+            .cloned()
+            .collect();
+        let mut ranges = Vec::new();
+        for old in misplaced {
+            let file = self.output_reader(old.id).ok().flatten();
+            let output = self.outputs.entry(old.id).or_default();
+            let generation = output.generation;
+            let written = output.written.clone();
+            let done = matches!(output.state, OutputState::Done(_));
+            if !done {
+                if let Some(path) = &output.path {
+                    let _ = remove_if_present(path);
+                }
+                *output = Output {
+                    generation: generation + 1,
+                    ..Output::default()
+                };
+            }
+            let view = old.encryption.is_some().then(|| {
+                let held = old.parts.iter().flat_map(|part| {
+                    let span = part.volume_offset..part.volume_offset + part.len;
+                    self.volumes[part.volume.index()]
+                        .journaled
+                        .overlapping(&span)
+                        .into_iter()
+                        .map(|run| {
+                            let at = |pos: u64| part.offset + (pos - part.volume_offset);
+                            at(run.start)..at(run.end)
+                        })
+                });
+                Arc::new(CipherView {
+                    member: old.clone(),
+                    generation,
+                    given_up: Some(GivenUp {
+                        file: file.clone(),
+                        decrypted: written.ranges(),
+                        held: held.collect(),
+                        cipher: std::sync::OnceLock::new(),
+                    }),
+                })
+            });
+            for part in &old.parts {
+                // A finished member keeps its file, which the parts still placed read from.
+                if done
+                    && placed
+                        .get(&old.id)
+                        .is_some_and(|new| new.parts.contains(part))
+                {
+                    continue;
+                }
+                let span = part.volume_offset..part.volume_offset + part.len;
+                let volume = &mut self.volumes[part.volume.index()];
+                if !done {
+                    volume.placed.remove(span.clone());
+                }
+                for run in written.overlapping(&(part.offset..part.offset + part.len)) {
+                    let at = |pos: u64| part.volume_offset + (pos - part.offset);
+                    for (piece, journaled) in volume.journaled.split(at(run.start)..at(run.end)) {
+                        if journaled {
+                            continue;
+                        }
+                        let from = part.offset + (piece.start - part.volume_offset);
+                        let data = match (&view, &file) {
+                            (Some(view), Some(_)) => Data::Cipher(Arc::clone(view), from),
+                            (None, Some(file)) => Data::Spilled(Arc::clone(file), from),
+                            (_, None) => continue,
+                        };
+                        volume.hold.insert_data(piece.clone(), data);
+                        volume.parked.insert(piece);
+                    }
+                }
+                for run in volume.journaled.overlapping(&span) {
+                    volume.parked.insert(run);
+                }
+                ranges.push((part.volume, span));
+            }
+        }
+        ranges
+    }
+
     // Queues the parked ranges `changed` makes placeable, and notes a stop or resume.
     fn learn(
         &mut self,
@@ -1648,6 +1903,8 @@ impl State {
         {
             changed.extend(self.map.add_header_key(key));
         }
+        let known = self.map.members();
+        changed.extend(self.give_up_misplaced(&known));
         for (id, range) in changed {
             for parked in self.volumes[id.index()].parked.overlapping(&range) {
                 self.claim_placeable(id, parked, work);
@@ -1662,7 +1919,7 @@ impl State {
             }
             self.stop = stop;
         }
-        self.known = self.map.members();
+        self.known = known;
         self.by_id = self
             .known
             .iter()
@@ -1842,10 +2099,15 @@ impl State {
         };
         let path = self.temporary_path(shared, &self.known[*index]);
         let covered = covered_len(&self.known[*index]);
+        // One given up may still be there, and is never written into again.
+        let replaces = self
+            .outputs
+            .get(&member)
+            .is_some_and(|output| output.generation > 0 && output.path.is_none());
         let mut options = OpenOptions::new();
         options.read(true).write(true);
         let opened = match options.clone().create_new(create).open(&path) {
-            Err(error) if create && error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(error) if create && !replaces && error.kind() == io::ErrorKind::AlreadyExists => {
                 options.open(&path).map(|file| (file, false))
             }
             opened => opened.map(|file| (file, create)),
@@ -2280,6 +2542,10 @@ impl VolumeState {
                     data: Data::Spilled(file, at),
                     ..
                 }) => sources.push((piece, Source::File(file, at))),
+                Some(hold::Run {
+                    data: Data::Cipher(view, at),
+                    ..
+                }) => sources.push((piece, Source::Cipher(view, at))),
                 None => {
                     let pieces = self.kept.pieces(piece);
                     let end = pieces
@@ -2318,7 +2584,12 @@ fn read_sources(sources: &[(Range<u64>, Source)], start: u64, buffer: &mut [u8])
         match source {
             Source::File(file, at) => read_at(file, out, *at)?,
             Source::Memory(held, from) => out.copy_from_slice(&held[*from..*from + out.len()]),
-            _ => out.fill(0),
+            Source::Zeros => out.fill(0),
+            Source::Cipher(..) => {
+                return Err(io::Error::other(
+                    "an encrypted member's data is read as what the journals keep",
+                ))
+            }
         }
     }
     Ok(())
@@ -2544,7 +2815,7 @@ fn member_pieces(
 // An encrypted member's ciphertext in the journals, by the volume runs its parts take.
 struct MemberIo<'s> {
     shared: &'s Shared,
-    member: MemberId,
+    target: Target,
     parts: Vec<crate::volume_map::MemberPart>,
     output: Option<Arc<File>>,
 }
@@ -2573,7 +2844,7 @@ impl CipherIo for MemberIo<'_> {
     fn read_plain(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
         let file = match &self.output {
             Some(file) => Some(Arc::clone(file)),
-            None => self.shared.lock().output_reader(self.member)?,
+            None => self.shared.lock().output_reader(self.target.0)?,
         };
         match file {
             Some(file) => read_at(&file, buffer, at),
@@ -2588,7 +2859,7 @@ impl CipherIo for MemberIo<'_> {
         match &self.output {
             Some(file) => {
                 write_all_at(file, bytes, at)?;
-                self.shared.claim(&self.parts, at, bytes, None)
+                self.shared.claim(self.target, &self.parts, at, bytes, None)
             }
             None => Ok(()),
         }
