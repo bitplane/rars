@@ -610,6 +610,54 @@ fn a_member_with_the_wrong_password_does_not_stop_the_run() {
     assert_eq!(fs::read(dir.join("right/a.txt")).unwrap(), b"secret text\n");
 }
 
+/// As unrar does, a member stays when a later one of its name, in the same
+/// volume or the next, needs another password.
+#[test]
+fn a_locked_member_leaves_an_earlier_one_of_its_name() {
+    let dir = scratch::case("unrars-locked-repeat");
+    for (set, padding) in [("near", 10), ("far", 5000)] {
+        let mut builder = Builder::new(ArchiveVersion::Rar50)
+            .store(true)
+            .allow_duplicate_names(true)
+            .volume_size(Some(4096));
+        for (name, data) in [
+            (&b"a"[..], b"first".to_vec()),
+            (b"m", vec![b'm'; padding]),
+            (b"a", b"second".to_vec()),
+            (b"z", vec![b'z'; 5000]),
+        ] {
+            builder.add_bytes(name.to_vec(), data, None, None).unwrap();
+        }
+        let id = builder.member_ids().nth(2).unwrap();
+        builder
+            .set_entry_encryption_by_id(id, Some(b"secret".to_vec()), None)
+            .unwrap();
+        let volumes = builder.build_volumes(None).unwrap();
+        assert!(volumes.len() > 1);
+        for (index, bytes) in volumes.iter().enumerate() {
+            fs::write(dir.join(format!("{set}.part{}.rar", index + 1)), bytes).unwrap();
+        }
+        for (index, switches) in [&["-o+"][..], &["-or"], &["-o-"], &["-o+", "-kb"]]
+            .into_iter()
+            .enumerate()
+        {
+            for password in ["-p-", "-pwrong"] {
+                let out = format!("{set}{index}{password}/");
+                let archive = format!("{set}.part1.rar");
+                let args = [&["x", password], switches, &[archive.as_str(), &out]].concat();
+                let output = unrars(&dir, &args);
+                assert_eq!(output.status.code(), Some(11), "{args:?}");
+                assert_eq!(files_under(&dir.join(&out)), ["a", "m", "z"], "{args:?}");
+                assert_eq!(
+                    fs::read(dir.join(&out).join("a")).unwrap(),
+                    b"first",
+                    "{args:?}"
+                );
+            }
+        }
+    }
+}
+
 /// As unrar does, `-kb` leaves no file for a member another password opens,
 /// and leaves one already there as it was: no data was read for it.
 #[test]

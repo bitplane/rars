@@ -1053,6 +1053,7 @@ impl RarFile {
         member_error: Option<js_sys::Function>,
         keep_broken: bool,
     ) -> Result<(), JsValue> {
+        use member_errors::{Ended, Ending};
         use rars_rs::{ExtractedLink, SymlinkPolicy};
         use std::cell::RefCell;
         let symlinks = match symlinks.as_str() {
@@ -1080,6 +1081,8 @@ impl RarFile {
         let options = report
             .as_ref()
             .map_or(options, |report| report.handling(options));
+        let ending = Ending::start();
+        let options = ending.watching(options);
         let selected: Option<HashSet<usize>> =
             indices.map(|indices| indices.into_iter().map(|index| index as usize).collect());
         let chosen = |index: usize| selected.as_ref().is_none_or(|set| set.contains(&index));
@@ -1104,8 +1107,8 @@ impl RarFile {
         let tree = JsTree(read_link);
         let raised: RefCell<Option<JsValue>> = RefCell::new(None);
         let skipped_symlinks: RefCell<HashSet<String>> = RefCell::default();
-        // The entry, its bytes, and its stored name, which a failure report names.
-        type Pending = (JsValue, Rc<RefCell<Vec<u8>>>, Vec<u8>);
+        // The entry and its bytes.
+        type Pending = (JsValue, Rc<RefCell<Vec<u8>>>);
         let pending: RefCell<Option<Pending>> = RefCell::new(None);
         let hand_over = |entry: &JsValue, bytes: &JsValue| -> rars_rs::Result<()> {
             if let Err(error) = deliver.call2(&JsValue::NULL, entry, bytes) {
@@ -1114,21 +1117,16 @@ impl RarFile {
             }
             Ok(())
         };
-        // Hands over the entry before; the core has verified it, or reported it as failed,
-        // by the time it opens the next.
+        // Hands over the entry before, once it has ended.
         let flush = || -> rars_rs::Result<()> {
-            // The members reported since the last entry was handed over.
-            let failed = report
-                .as_ref()
-                .map(member_errors::Reporting::take_failed)
-                .unwrap_or_default();
-            let Some((entry, buffer, stored)) = pending.borrow_mut().take() else {
+            let ended = ending.take();
+            let Some((entry, buffer)) = pending.borrow_mut().take() else {
                 return Ok(());
             };
-            match failed.iter().rev().find(|(name, _)| *name == stored) {
-                Some((_, false)) => return Ok(()),
-                Some((_, true)) => set_error_field(&entry, "broken", &true.into()),
-                None => {}
+            match ended {
+                Some(Ended::Verified) => {}
+                Some(Ended::KeptBroken) => set_error_field(&entry, "broken", &true.into()),
+                Some(Ended::Failed) | None => return Ok(()),
             }
             let bytes = js_sys::Uint8Array::from(buffer.borrow().as_slice());
             hand_over(&entry, &bytes)
@@ -1163,8 +1161,7 @@ impl RarFile {
                         return Ok(Box::new(std::io::sink()));
                     };
                     let buffer = Rc::new(RefCell::new(Vec::new()));
-                    *pending.borrow_mut() =
-                        Some((entry.into(), Rc::clone(&buffer), meta.name.clone()));
+                    *pending.borrow_mut() = Some((entry.into(), Rc::clone(&buffer)));
                     Ok(count.counted(Box::new(SharedBytes(buffer))))
                 };
             let link = |meta: &rars_rs::ExtractedEntryMeta, link: ExtractedLink<'_>| {
@@ -1273,6 +1270,11 @@ impl RarFile {
             };
             if matches!(result, Ok(Ok(()))) {
                 count.finish();
+            } else if raised.borrow().is_none() {
+                // A member that verified before the failure is still handed over;
+                // the failure wins over one in doing so.
+                let _ = flush();
+                raised.take();
             }
             (result, progress::thrown())
         });
@@ -1473,7 +1475,6 @@ impl RarFile {
         let password = password_bytes(password)?.or_else(|| self.password.clone());
         let mut options = read_options(password.as_deref(), settings)?;
         self.resolve_call_encoding(&mut options, &mut None)?;
-        let salvage = options.salvage;
         let report =
             member_errors::Reporting::start(member_error, options.legacy_name_encoding, false);
         let options = report
@@ -1488,26 +1489,10 @@ impl RarFile {
         } else {
             rars_rs::read_volume_members_at_with_options(&self.archives, indices, options)
         };
-        let failed = report
-            .as_ref()
-            .map(member_errors::Reporting::take_failed)
-            .unwrap_or_default();
         if let Some(report) = report {
             report.finish()?;
         }
-        let mut data = data.map_err(js_error)?;
-        for (bytes, &index) in data.iter_mut().zip(indices) {
-            let Some(info) = self.infos.get(index) else {
-                continue;
-            };
-            if failed.iter().any(|(name, _)| *name == info.name) {
-                let bytes = bytes.get_or_insert_with(Vec::new);
-                if !salvage {
-                    bytes.clear();
-                }
-            }
-        }
-        Ok(data)
+        data.map_err(js_error)
     }
 }
 

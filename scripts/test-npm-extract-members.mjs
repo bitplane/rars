@@ -76,6 +76,58 @@ try {
     assert.equal(pulled, 0);
     assert.deepEqual(await archive.extractAll(fresh(), { members: [] }), []);
   });
+  // same.txt again after big.bin, or straight after itself, with a byte of it flipped.
+  async function failing(settings, between) {
+    const writer = new RarWriter({ version: "rar50", level: 0, ...settings }).add("same.txt", "first");
+    if (between) writer.add("big.bin", new Uint8Array(5000).fill(7));
+    writer.add("qqqq.txt", "damaged").add("last.txt", "last");
+    const parts = settings.volumeSize === undefined ? [await writer.bytes()] : await writer.volumes();
+    let changed = 0;
+    const broken = parts.map((part) => {
+      const at = Buffer.from(part).indexOf("damaged");
+      if (at < 0) return part;
+      changed += 1;
+      const data = renamed(part, "qqqq.txt", "same.txt");
+      data[at] ^= 1;
+      return data;
+    });
+    assert.equal(changed, 1);
+    return settings.volumeSize === undefined ? broken[0] : broken;
+  }
+
+  await check("a failed entry never takes an earlier one of its name with it", async () => {
+    for (const settings of [{}, { volumeSize: 2000 }]) {
+      for (const between of [false, true]) {
+        for (const overwrite of [true, "rename"]) {
+          const label = JSON.stringify({ settings, between, overwrite });
+          const data = await failing(settings, between);
+          for (const salvage of [false, true]) {
+            const archive = await RarArchive.open(data, { salvage });
+            const out = fresh();
+            const failed = [];
+            const written = await archive.extractAll(out, { overwrite, onMemberError: (error) => failed.push(error.member) });
+            assert.deepEqual(failed, ["same.txt"], label);
+            const kept = ["same.txt", ...(between ? ["big.bin"] : []), "last.txt"];
+            assert.deepEqual(written.map((file) => path.basename(file)), kept, label);
+            assert.deepEqual((await readdir(out)).sort(), [...kept].sort(), label);
+            assert.equal(await readFile(path.join(out, "same.txt"), "utf8"), "first", label);
+          }
+          const strict = fresh();
+          await assert.rejects((await RarArchive.open(data)).extractAll(strict, { overwrite }),
+            (error) => error.code === "CHECKSUM_MISMATCH", label);
+          assert.equal(await readFile(path.join(strict, "same.txt"), "utf8"), "first", label);
+        }
+      }
+    }
+  });
+
+  await check("a read empties only the entry that failed, not another of its name", async () => {
+    const archive = await RarArchive.open(await failing({}, true));
+    const failed = [];
+    const read = await archive.readMany(archive.entries, { onMemberError: (error) => failed.push(error.member) });
+    assert.deepEqual(read.map((data) => data.length), [5, 5000, 0, 4]);
+    assert.deepEqual(failed, ["same.txt"]);
+  });
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }

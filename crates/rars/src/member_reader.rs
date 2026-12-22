@@ -402,6 +402,7 @@ mod native {
                     cancellation: None,
                     rar50_scratch: None,
                     member_errors: None,
+                    member_verified: None,
                     ..options
                 },
                 password: options.password.map(<[u8]>::to_vec),

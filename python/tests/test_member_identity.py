@@ -83,3 +83,54 @@ def test_membership_length_and_member_equality():
     assert info not in other
     assert info != other.getinfo("a.txt")
     assert info != "a.txt"
+
+
+def failing_repeat():
+    """`same.bin` twice, the second with a byte flipped, then `last.bin`."""
+    builder = rars.RarBuilder(version="rar50", level=0)
+    builder.add_bytes(b"first", "same.bin")
+    builder.add_bytes(b"damaged", "qqqq.bin")
+    builder.add_bytes(b"last", "last.bin")
+    data = _rewrite_name(builder.to_bytes(), b"qqqq.bin", b"same.bin")
+    return data.replace(b"damaged", b"dAmaged")
+
+
+@pytest.mark.parametrize("overwrite", [True, "rename"])
+@pytest.mark.parametrize("in_place", [False, True])
+@pytest.mark.parametrize("salvage", [False, True])
+@pytest.mark.parametrize("threads", [1, 2, 8])
+def test_a_failed_member_never_takes_an_earlier_one_of_its_name_with_it(
+    tmp_path, overwrite, in_place, salvage, threads
+):
+    archive = rars.RarFile(failing_repeat(), salvage=salvage)
+    options = rars.ReadOptions(threads=threads)
+    failed = []
+    written = archive.extractall(
+        tmp_path / "on",
+        overwrite=overwrite,
+        in_place=in_place,
+        options=options,
+        on_member_error=failed.append,
+    )
+    assert [error.member for error in failed] == ["same.bin"]
+    kept = {"same.bin": b"first", "last.bin": b"last"}
+    replaced = overwrite is True and in_place and salvage
+    if replaced:
+        # Salvage writes a member as it decodes, here over the first.
+        del kept["same.bin"]
+    assert [path.name for path in written] == list(kept)
+    assert {path.name: path.read_bytes() for path in (tmp_path / "on").iterdir()} == kept
+    with pytest.raises(rars.ChecksumError):
+        archive.extractall(
+            tmp_path / "stop", overwrite=overwrite, in_place=in_place, options=options
+        )
+    if not replaced:
+        assert (tmp_path / "stop" / "same.bin").read_bytes() == b"first"
+
+
+def test_a_read_empties_only_the_member_that_failed():
+    archive = rars.RarFile(failing_repeat())
+    failed = []
+    read = archive.read_many(archive.infolist(), on_member_error=failed.append)
+    assert read == [b"first", b"", b"last"]
+    assert [error.member for error in failed] == ["same.bin"]

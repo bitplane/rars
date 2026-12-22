@@ -530,3 +530,56 @@ fn option_bearing_helpers_keep_rar5_dictionary_admission() {
     );
     archive.test(None).unwrap();
 }
+
+#[test]
+fn a_read_going_past_a_failed_member_empties_only_that_one() {
+    use rars::ExtractionErrorAction::Continue;
+    let payloads = [&b"first payload"[..], b"second payload", b"third payload"];
+    for format in ArchiveVersion::ALL {
+        let mut builder = Builder::new(format).allow_duplicate_names(true).store(true);
+        for payload in payloads {
+            builder
+                .add_bytes(b"same".to_vec(), payload.to_vec(), None, None)
+                .unwrap();
+        }
+        let mut bytes = builder.to_bytes().unwrap();
+        let at = bytes
+            .windows(payloads[1].len())
+            .position(|window| window == payloads[1])
+            .unwrap();
+        bytes[at] ^= 1;
+        let mut damaged = payloads[1].to_vec();
+        damaged[0] ^= 1;
+        let archive = ArchiveReader::read_owned(bytes).unwrap();
+        for salvage in [false, true] {
+            let handler = |_: &rars::ArchiveMember, _: &rars::Error| Ok(Continue);
+            let options = rars::ArchiveReadOptions::new()
+                .with_salvage(salvage)
+                .with_member_error_handler(&handler);
+            let failed = if salvage { damaged.clone() } else { Vec::new() };
+            let expected = [
+                Some(payloads[2].to_vec()),
+                Some(payloads[0].to_vec()),
+                Some(failed.clone()),
+                Some(failed),
+            ];
+            assert_eq!(
+                archive
+                    .read_members_at_with_options(&[2, 0, 1, 1], options)
+                    .unwrap(),
+                expected,
+                "{format} salvage={salvage}"
+            );
+            assert_eq!(
+                rars::read_volume_members_at_with_options(
+                    std::slice::from_ref(&archive),
+                    &[2, 0, 1, 1],
+                    options
+                )
+                .unwrap(),
+                expected,
+                "{format} salvage={salvage}"
+            );
+        }
+    }
+}

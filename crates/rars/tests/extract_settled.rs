@@ -1007,3 +1007,237 @@ fn a_link_left_out_of_a_solid_selection_is_not_made() {
         }
     }
 }
+
+/// How a member fails.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Failing {
+    /// Before its output opens.
+    Password,
+    /// Before its output opens.
+    Limit,
+    /// While it decodes, or at its checksum.
+    Damage,
+    /// At its checksum.
+    Checksum,
+}
+
+fn failing() -> Vec<Failing> {
+    let mut failing = vec![Failing::Limit, Failing::Damage, Failing::Checksum];
+    if cfg!(feature = "encryption") {
+        failing.push(Failing::Password);
+    }
+    failing
+}
+
+const FIRST: &[u8] = b"first";
+
+// `a`, then `a` again, which fails, then `z`; `between` puts another member between the two.
+fn repeated_name(
+    version: ArchiveVersion,
+    failing: Failing,
+    between: bool,
+    solid: bool,
+) -> rars::Archive {
+    let mut builder = Builder::new(version)
+        .allow_duplicate_names(true)
+        .store(failing == Failing::Checksum)
+        .solid(solid);
+    let mut add = |member: &[u8], data: Vec<u8>| {
+        builder
+            .add_bytes(member.to_vec(), data, None, None)
+            .unwrap();
+    };
+    add(b"a", FIRST.to_vec());
+    if between {
+        add(b"m", b"between".to_vec());
+    }
+    let broken = match failing {
+        Failing::Checksum => BROKEN.to_vec(),
+        _ => (0..4000u32)
+            .flat_map(|n| (n * n / 7).to_le_bytes())
+            .collect(),
+    };
+    add(b"a", broken);
+    add(b"z", b"last".to_vec());
+    let at = 1 + usize::from(between);
+    if failing == Failing::Password {
+        let id = builder.member_ids().nth(at).unwrap();
+        builder
+            .set_entry_encryption_by_id(id, Some(b"password".to_vec()), None)
+            .unwrap();
+    }
+    let mut bytes = builder.to_bytes().unwrap();
+    if matches!(failing, Failing::Damage | Failing::Checksum) {
+        let archive = ArchiveReader::read_owned(bytes.clone()).unwrap();
+        let packed = archive.member_refs().nth(at).unwrap().packed_range();
+        bytes[((packed.start + packed.end) / 2) as usize] ^= 0x55;
+    }
+    ArchiveReader::read_owned(bytes).unwrap()
+}
+
+// The first `a` settles verified however the second fails, whoever drives the walk.
+fn assert_the_first_verifies(run: &Run, case: &str) {
+    let settled: Vec<_> = run
+        .events
+        .iter()
+        .filter(|event| event.starts_with("settle "))
+        .collect();
+    assert_eq!(settled[0], "settle a Verified", "{case}: {:?}", run.events);
+    assert_eq!(
+        run.kept[0],
+        ("a".to_string(), FIRST.to_vec()),
+        "{case}: {:?}",
+        run.events
+    );
+    assert!(
+        !settled[1..]
+            .iter()
+            .any(|event| *event == "settle a Verified"),
+        "{case}: {:?}",
+        run.events
+    );
+}
+
+#[test]
+fn a_failure_is_never_taken_for_that_of_an_earlier_member_of_the_same_name() {
+    let all = |_: usize, _: &rars::ArchiveMember| true;
+    for version in FAMILIES {
+        for failing in failing() {
+            for (between, solid) in [(false, false), (true, false), (false, true)] {
+                // Stored members can't be solid.
+                if solid && failing == Failing::Checksum {
+                    continue;
+                }
+                let archive = repeated_name(version, failing, between, solid);
+                for on_error in [
+                    None,
+                    Some(ExtractionErrorAction::Abort),
+                    Some(ExtractionErrorAction::Continue),
+                ] {
+                    for (salvage, in_order, select) in [
+                        (false, false, false),
+                        (false, true, false),
+                        (true, false, false),
+                        (false, false, true),
+                        (true, false, true),
+                    ] {
+                        for threads in threads() {
+                            let case = format!(
+                                "{version:?} {failing:?} between={between} solid={solid} \
+                                 {on_error:?} salvage={salvage} in_order={in_order} \
+                                 select={select} threads={threads}"
+                            );
+                            let mut options = ArchiveReadOptions::new()
+                                .with_threads(threads)
+                                .with_salvage(salvage);
+                            if failing == Failing::Limit {
+                                options = options.with_max_member_output_bytes(100);
+                            }
+                            let run = run_with(
+                                Source::Archive(&archive),
+                                options,
+                                Case {
+                                    on_error,
+                                    in_order,
+                                    select: select.then_some(&all),
+                                    ..Case::default()
+                                },
+                            );
+                            assert_the_first_verifies(&run, &case);
+                            if on_error != Some(ExtractionErrorAction::Continue) {
+                                assert!(run.result.is_err(), "{case}");
+                            } else if !solid {
+                                assert_eq!(run.result, Ok(()), "{case}");
+                                let last = ("z".to_string(), b"last".to_vec());
+                                assert_eq!(run.kept.last(), Some(&last), "{case}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failure_in_a_volume_set_is_never_taken_for_that_of_an_earlier_member_of_the_same_name() {
+    let mut broken_split = BROKEN.to_vec();
+    broken_split.extend(filler(6000));
+    let sets: [&[(&str, Vec<u8>)]; 3] = [
+        // Both whole.
+        &[
+            ("a", FIRST.to_vec()),
+            ("a", BROKEN.to_vec()),
+            ("z", filler(6000)),
+        ],
+        // The one that verifies is split.
+        &[
+            ("a", filler(6000)),
+            ("a", BROKEN.to_vec()),
+            ("z", b"last".to_vec()),
+        ],
+        // The one that fails is split.
+        &[
+            ("a", FIRST.to_vec()),
+            ("a", broken_split),
+            ("z", b"last".to_vec()),
+        ],
+    ];
+    let all = |_: usize, _: &rars::ArchiveMember| true;
+    for version in VOLUME_FAMILIES {
+        for members in sets {
+            let mut builder = Builder::new(version)
+                .allow_duplicate_names(true)
+                .store(true)
+                .volume_size(Some(3000));
+            for (member, data) in members {
+                builder
+                    .add_bytes(member.as_bytes().to_vec(), data.clone(), None, None)
+                    .unwrap();
+            }
+            let volumes = read_volumes(builder.build_volumes(None).unwrap());
+            assert!(volumes.len() > 1, "{version:?}");
+            for on_error in [
+                None,
+                Some(ExtractionErrorAction::Abort),
+                Some(ExtractionErrorAction::Continue),
+            ] {
+                for (salvage, select) in [(false, false), (true, false), (false, true)] {
+                    for threads in threads() {
+                        let run = run_with(
+                            Source::Volumes(&volumes),
+                            ArchiveReadOptions::new()
+                                .with_threads(threads)
+                                .with_salvage(salvage),
+                            Case {
+                                on_error,
+                                select: select.then_some(&all),
+                                ..Case::default()
+                            },
+                        );
+                        let case = format!(
+                            "{version:?} {} {} {on_error:?} salvage={salvage} \
+                             select={select} threads={threads}: {:?}",
+                            members[0].1.len(),
+                            members[1].1.len(),
+                            run.events
+                        );
+                        assert_eq!(
+                            run.kept.first(),
+                            Some(&("a".to_string(), members[0].1.clone())),
+                            "{case}"
+                        );
+                        let goes_on = on_error == Some(ExtractionErrorAction::Continue);
+                        assert_eq!(run.result.is_ok(), goes_on, "{case}");
+                        assert_eq!(run.kept.last().unwrap().0 == "z", goes_on, "{case}");
+                        assert_eq!(
+                            run.kept.len(),
+                            1 + usize::from(goes_on) + usize::from(goes_on && salvage),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

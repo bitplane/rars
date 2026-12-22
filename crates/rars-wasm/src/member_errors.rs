@@ -6,21 +6,59 @@
 //! thread-local for the length of the call, as the progress callback does, and
 //! what the core holds is a plain function.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use wasm_bindgen::prelude::*;
 
 struct Report {
     callback: js_sys::Function,
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
     keep_broken: bool,
-    /// Stored names of the members reported, and whether each keeps its output.
-    failed: Vec<(Vec<u8>, bool)>,
     /// What the callback threw, which the call throws instead.
     raised: Option<JsValue>,
 }
 
 thread_local! {
     static REPORT: RefCell<Option<Report>> = const { RefCell::new(None) };
+    static ENDED: Cell<Option<Ended>> = const { Cell::new(None) };
+}
+
+/// How a member ended.
+#[derive(Clone, Copy)]
+pub(crate) enum Ended {
+    Verified,
+    /// Reported, and gone past with nothing kept.
+    Failed,
+    /// Reported, and what it was given is kept.
+    KeptBroken,
+}
+
+/// Notes how the first member to end since [`Self::take`] did: the one opened
+/// last, whatever members nothing was opened for ended after it.
+pub(crate) struct Ending(());
+
+impl Ending {
+    pub(crate) fn start() -> Self {
+        ENDED.set(None);
+        Self(())
+    }
+
+    pub(crate) fn watching<'a>(
+        &self,
+        options: rars_rs::ArchiveReadOptions<'a>,
+    ) -> rars_rs::ArchiveReadOptions<'a> {
+        options.with_member_verified(&|| {
+            note(Ended::Verified);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn take(&self) -> Option<Ended> {
+        ENDED.take()
+    }
+}
+
+fn note(ended: Ended) {
+    ENDED.set(ENDED.get().or(Some(ended)));
 }
 
 /// One call's report, in force until it is finished or dropped.
@@ -40,7 +78,6 @@ impl Reporting {
                 callback,
                 encoding,
                 keep_broken,
-                failed: Vec::new(),
                 raised: None,
             })
         });
@@ -53,16 +90,6 @@ impl Reporting {
         options: rars_rs::ArchiveReadOptions<'a>,
     ) -> rars_rs::ArchiveReadOptions<'a> {
         options.with_member_error_handler(&handle)
-    }
-
-    /// Takes the members reported so far, each with whether its output is kept.
-    pub(crate) fn take_failed(&self) -> Vec<(Vec<u8>, bool)> {
-        REPORT.with(|slot| {
-            slot.borrow_mut()
-                .as_mut()
-                .map(|report| std::mem::take(&mut report.failed))
-                .unwrap_or_default()
-        })
     }
 
     /// Ends the call's report. What the callback threw, if anything, is the
@@ -119,7 +146,11 @@ fn handle(
                         error.kind(),
                         ErrorKind::PasswordRequired | ErrorKind::BadPassword
                     );
-                report.failed.push((member.meta.name.clone(), kept));
+                note(if kept {
+                    Ended::KeptBroken
+                } else {
+                    Ended::Failed
+                });
                 Ok(Action::Continue)
             }
             Err(raised) => {

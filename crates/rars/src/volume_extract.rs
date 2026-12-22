@@ -450,14 +450,22 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                     Some(writer) => Ok(writer),
                     None => open(meta),
                 };
-                match volume.extract_split(
+                let extracted = volume.extract_split(
                     file,
                     feed,
                     &mut session,
                     &mut budget,
                     &mut open,
                     &mut links,
-                ) {
+                );
+                let told = extracted.and_then(|last| match options.tell_verified() {
+                    Ok(()) => Ok(last),
+                    Err(error) => Err(SplitFailure {
+                        error,
+                        last: Some(Box::new(last)),
+                    }),
+                });
+                match told {
                     Ok(last) => {
                         proof.verified(&options, || F::member(file));
                         resume = Some(last);

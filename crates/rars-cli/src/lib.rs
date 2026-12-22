@@ -671,8 +671,7 @@ impl PassedOver {
 /// The members `test` or `x` fails on, as the library reports them: it warns
 /// about each and carries on with the next, unless the error says nothing
 /// about the member itself. `test` also prints each member that passes, in
-/// archive order: one has passed once the next one starts, or the run ends,
-/// with no error for it.
+/// archive order.
 struct DamagedMembers<'p> {
     path: &'p Path,
     progress: &'p Arc<ReadProgress>,
@@ -712,7 +711,7 @@ impl<'p> DamagedMembers<'p> {
         member: &rars::ArchiveMember,
         error: &rars::Error,
     ) -> rars::Result<rars::ExtractionErrorAction> {
-        self.settle(Some(&member.meta.name));
+        lock(&self.testing).take();
         // A wrong password, an I/O error or our own output failing ends the run.
         if self.callback_failed.load(Ordering::Relaxed) || error.ends_extraction() {
             return Ok(rars::ExtractionErrorAction::Abort);
@@ -729,11 +728,7 @@ impl<'p> DamagedMembers<'p> {
             return Ok(rars::ExtractionErrorAction::Continue);
         }
         let password_class = error_is_password_class(error);
-        if !password_class
-            && self
-                .keep_broken
-                .is_some_and(|kept| kept.keep(&member.meta.name))
-        {
+        if !password_class && self.keep_broken.is_some_and(KeptBroken::keep) {
             // Its output stays, and is finished like a verified member's.
             let warning = kept_broken_warning(self.path, &member.meta.name, error);
             self.progress.suspend(|| eprintln!("{warning}"));
@@ -756,7 +751,6 @@ impl<'p> DamagedMembers<'p> {
     /// `test`'s callback, as each member starts. A member with no name is
     /// still checked, but reported, since `x` has no name to write it under.
     fn testing(&self, meta: &rars::ExtractedEntryMeta) {
-        self.settle(None);
         self.progress.reached(&meta.name);
         if meta.name.is_empty() {
             self.progress.suspend(|| {
@@ -768,18 +762,17 @@ impl<'p> DamagedMembers<'p> {
         *lock(&self.testing) = Some(meta.clone());
     }
 
-    /// Prints the member being tested as passed, unless it is the one named as failed.
-    fn settle(&self, failed: Option<&[u8]>) {
+    /// Prints the member being tested as passed.
+    fn verified(&self) -> rars::Result<()> {
         if let Some(entry) = lock(&self.testing).take() {
-            if failed != Some(entry.name.as_slice()) {
-                // Redrawing the bar for each line would slow a redirected listing.
-                if std::io::stdout().is_terminal() {
-                    self.progress.suspend(|| print_ok_entry(&entry));
-                } else {
-                    print_ok_entry(&entry);
-                }
+            // Redrawing the bar for each line would slow a redirected listing.
+            if std::io::stdout().is_terminal() {
+                self.progress.suspend(|| print_ok_entry(&entry));
+            } else {
+                print_ok_entry(&entry);
             }
         }
+        Ok(())
     }
 
     /// Notes that one of our callbacks failed, so its error is not gone past.
@@ -802,11 +795,11 @@ impl<'p> DamagedMembers<'p> {
 }
 
 /// For `x --keep-broken` and `unrars -kb`: the member whose output the
-/// library opened last, so one it fails on after delivering its bytes can be
-/// kept. The library reports a member's failure before it opens the next.
+/// library opened last, until it verifies, so one it fails on after delivering
+/// its bytes can be kept.
 #[derive(Default)]
 struct KeptBroken {
-    open: Mutex<Option<Vec<u8>>>,
+    open: AtomicBool,
 }
 
 impl KeptBroken {
@@ -816,24 +809,22 @@ impl KeptBroken {
         engine: &mut ExtractEngine<'_>,
         meta: &rars::ExtractedEntryMeta,
     ) -> rars::Result<Box<dyn Write + Send>> {
-        *lock(&self.open) = None;
         let outputs = engine.opened();
         let writer = engine.open_settled(meta)?;
-        if engine.opened() > outputs {
-            *lock(&self.open) = Some(meta.name.clone());
-        }
+        self.open
+            .store(engine.opened() > outputs, Ordering::Relaxed);
         Ok(writer)
     }
 
-    /// A member that is no file of ours, such as a link, is next.
+    /// The member verified: what fails next is another.
     fn close(&self) {
-        *lock(&self.open) = None;
+        self.open.store(false, Ordering::Relaxed);
     }
 
     /// Whether the member the library failed on has an output to keep. Its
     /// output is then published as a verified member's is.
-    fn keep(&self, member: &[u8]) -> bool {
-        lock(&self.open).take().is_some_and(|open| open == member)
+    fn keep(&self) -> bool {
+        self.open.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -891,6 +882,7 @@ fn test_volume_run(
         damaged.testing(meta);
         Ok(())
     };
+    let verified = || damaged.verified();
     ensure_password_for_archives_extract(archives, password)?;
     refuse_wrong_password(paths, archives, password_bytes(password), read_options)?;
     let _held = scratch.map(|_| interrupt::hold());
@@ -899,7 +891,8 @@ fn test_volume_run(
         let options = read_options
             .options(password_bytes(password), scratch)
             .with_strict_member_sizes(true)
-            .with_member_error_handler(&handler);
+            .with_member_error_handler(&handler)
+            .with_member_verified(&verified);
         archive
             .test_with_options_and_callback(options, tested)
             .map_err(|err| {
@@ -915,7 +908,8 @@ fn test_volume_run(
         let options = read_options
             .options(password_bytes(password), scratch)
             .with_strict_member_sizes(true)
-            .with_member_error_handler(&handler);
+            .with_member_error_handler(&handler)
+            .with_member_verified(&verified);
         test_volumes_with_options_and_callback(archives, options, tested).map_err(|err| {
             classify_rars_error(err, |err| {
                 format!(
@@ -926,7 +920,6 @@ fn test_volume_run(
             })
         })?;
     }
-    damaged.settle(None);
     progress.finish();
     let mut passed_over = damaged.passed_over();
     passed_over += test_archive_comment(&paths[0], &archives[0], password, read_options, scratch)?;
@@ -1210,6 +1203,9 @@ impl rars::extract_engine::Outputs for RunOutputs<'_, '_, '_> {
     }
 
     fn settle(&mut self, outcome: Settled) -> rars::Result<()> {
+        if let Some(kept) = self.damaged.keep_broken {
+            kept.close();
+        }
         // `--keep-broken` is what turns salvage on, so a member kept broken is kept.
         let verified = outcome != Settled::Failed;
         // A failed open ends the run once the members before it settle.
@@ -1224,9 +1220,6 @@ impl rars::extract_engine::Outputs for RunOutputs<'_, '_, '_> {
         meta: &rars::ExtractedEntryMeta,
         link: rars::ExtractedLink<'_>,
     ) -> rars::Result<()> {
-        if let Some(kept) = self.damaged.keep_broken {
-            kept.close();
-        }
         self.damaged.callback(self.engine.create_link(meta, link))
     }
 
