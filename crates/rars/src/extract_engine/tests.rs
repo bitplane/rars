@@ -1406,6 +1406,39 @@ fn an_entry_planted_in_a_directory_made_by_the_run_is_never_written_through() {
 }
 
 #[test]
+fn a_link_with_no_usable_name_is_counted_and_reported_as_a_file_is() {
+    let root = scratch("unnamed-link");
+    let warned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&warned);
+    let mut state = ExtractEngine::new(
+        &root,
+        OverwritePolicy::Never,
+        false,
+        false,
+        ArchiveFamily::Rar50Plus,
+    );
+    state.warn_to(Box::new(move |warning| {
+        assert!(matches!(warning, Warning::Unnamed), "{warning:?}");
+        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }));
+    let meta = ExtractedEntryMeta::new(b"x/..".to_vec(), None, 0, false);
+    write_verified(&mut state, &meta, b"data");
+    let links = [
+        crate::ExtractedLink::Symlink {
+            target: b"y",
+            directory: false,
+        },
+        crate::ExtractedLink::HardLink { target: b"y" },
+    ];
+    for link in links {
+        state.create_link(&meta, link).unwrap();
+    }
+    assert_eq!(state.skipped_unnamed(), 3);
+    assert_eq!(warned.load(std::sync::atomic::Ordering::Relaxed), 3);
+    assert!(state.publish().unwrap().is_empty());
+}
+
+#[test]
 fn never_refuses_naming_the_path_and_the_hint_when_one_is_given() {
     let root = scratch("exists-hint");
     fs::write(root.join("taken"), b"keep").unwrap();

@@ -30,7 +30,7 @@ pub type Selection<'a> = dyn Fn(&crate::ExtractedEntryMeta) -> bool + Send + 'a;
 /// What the engine passed over that its caller may want to say.
 #[derive(Debug, Clone, Copy)]
 pub enum Warning<'w> {
-    /// A member with no name settled; it was decoded, never written.
+    /// A member with no name was left out; a file settled first, decoded but never written.
     Unnamed,
     /// A link whose target leaves the output directory was left out.
     /// `name` is decoded as the member's output is named; `stored` is as the header has it.
@@ -133,7 +133,7 @@ pub struct ExtractEngine<'a> {
     /// Outputs written in place and never verified are kept, not removed.
     keep_unverified: bool,
     skipped_links: usize,
-    /// Members whose header gives no name: decoded and checked, never written.
+    /// Members whose header gives no name: a file is decoded and checked, never written.
     skipped_unnamed: usize,
     /// Leaves a file already at its destination alone instead of failing.
     skip_existing: bool,
@@ -433,10 +433,7 @@ impl<'a> ExtractEngine<'a> {
                 return Ok(false);
             }
             Opened::Nothing { .. } if !verified => return Ok(false),
-            Opened::Nothing { unnamed: true } => {
-                self.warn(Warning::Unnamed);
-                self.skipped_unnamed += 1;
-            }
+            Opened::Nothing { unnamed: true } => self.skip_unnamed(),
             Opened::Output | Opened::Nothing { .. } => {}
         }
         self.publish_verified()?;
@@ -445,6 +442,11 @@ impl<'a> ExtractEngine<'a> {
             self.publish_verified()?;
         }
         Ok(false)
+    }
+
+    fn skip_unnamed(&mut self) {
+        self.warn(Warning::Unnamed);
+        self.skipped_unnamed += 1;
     }
 
     /// Drops an output that is not to be published, and what it staged.
@@ -638,6 +640,7 @@ impl<'a> ExtractEngine<'a> {
         self.publisher.wait();
         self.publisher.publish_failure()?;
         let Some((name, stored)) = self.entry_path(meta)? else {
+            self.skip_unnamed();
             return Ok(());
         };
         if let Some(skipped) = self.skipped_symlinks.as_mut().filter(|_| link.is_symlink()) {
