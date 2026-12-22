@@ -787,10 +787,8 @@ impl ReaderState {
             (tables, bit_pos) = enter(&block, algorithm_version, self.tables.as_ref())?;
             let bits = BitReader::at(&block.payload, bit_pos);
             let past = refuse_stream_past_declared(&tables, bits, block.header.payload_bits);
-            // A refused block leaves no tables, as a failure among symbols does.
-            self.tables = None;
-            self.note_past_declared(past)?;
             self.tables = Some(tables);
+            self.note_past_declared(past)?;
         }
     }
 
@@ -813,7 +811,7 @@ impl ReaderState {
         &self.history[self.history.len() - self.history_window..]
     }
 
-    #[cfg(all(test, feature = "write"))]
+    #[cfg(test)]
     fn history_bytes(&self) -> Vec<u8> {
         match &self.streamed_history {
             Some(history) => [vec![0; history.zeros], history.to_vec()].concat(),
@@ -1055,7 +1053,7 @@ impl ReaderState {
             output =
                 Buffer::with_capacity(output_size.min(MAX_INITIAL_OUTPUT_CAPACITY), &allowance)?;
         }
-        let mut filters = Buffer::new(&allowance);
+        let mut filters = FlatFilters::new(output_size, mode.applies_filters(), &allowance);
         let mut literals = [0; LITERAL_BURST];
         let mut overrun = None;
         let mut resume = None;
@@ -1103,7 +1101,7 @@ impl ReaderState {
                 }
                 let tables = self
                     .tables
-                    .take()
+                    .clone()
                     .ok_or(Error::InvalidData("RAR 5 block reuses missing tables"))?;
                 let mut bits = BitReader::at(payload, payload_bit_pos);
                 let payload_bits = block.header.payload_bits;
@@ -1145,11 +1143,8 @@ impl ReaderState {
                             }
                         }
                         256 if mode.uses_lz() => {
-                            let filter = read_filter(&mut bits, output.len())?;
-                            if mode.applies_filters() {
-                                filter.check_within(output_size)?;
-                            }
-                            filters.try_push(filter)?;
+                            let record = read_filter_record(&mut bits)?;
+                            filters.accept(&record, output.len())?;
                         }
                         257 if mode.uses_lz() => {
                             if self.last_length != 0 {
@@ -1166,9 +1161,7 @@ impl ReaderState {
                             let rep_index = symbol - 258;
                             let distance = self.reps[rep_index];
                             if distance == 0 {
-                                return Err(Error::InvalidData(
-                                    "RAR 5 repeat distance is not initialized",
-                                ));
+                                filters.fail(UNSET_REPEAT, output.len());
                             }
                             let length_slot = tables.length.decode(&mut bits)?;
                             let length_extra =
@@ -1212,7 +1205,6 @@ impl ReaderState {
                     let bit_pos = bits.position();
                     let past = refuse_stream_past_declared(&tables, bits, payload_bits);
                     self.note_past_declared(past)?;
-                    self.tables = Some(tables);
                     let ran_past = self.read_blocks_past_declared(
                         block,
                         bit_pos,
@@ -1225,15 +1217,58 @@ impl ReaderState {
                     }
                     break;
                 }
-                self.tables = Some(tables);
                 if block.header.is_last {
                     break;
                 }
             }
             Ok(())
         })();
-        if let Err(error) = blocks {
+        let FlatFilters {
+            accepted: filters,
+            failed,
+            ..
+        } = filters;
+        let in_step = blocks.is_ok() && output.len() >= output_size;
+        let failed = match (blocks, failed) {
+            (Err(error), Some((first, at))) => Some((first_failure(first, error), at)),
+            (Err(error), None) => Some((error, output.len())),
+            (Ok(()), Some(failed)) => Some(failed),
+            // The loop ends at the declared size or at the stream's last block.
+            // A filter reaching past the stream's end leaves it truncated.
+            (Ok(()), None)
+                if output.len() < output_size
+                    && filters
+                        .iter()
+                        .any(|filter| filter.check_within(output.len()).is_err()) =>
+            {
+                Some((Error::NeedMoreInput, output.len()))
+            }
+            (Ok(()), None) => None,
+        };
+        if let Some((error, at)) = failed {
+            // The member's own failure is the one to report, not where the
+            // rest of its stream ended.
+            self.ran_past = false;
+            // A window that doesn't fit the workspace limit leaves the
+            // successor no history, and this member's own failure to report.
+            if in_step
+                && retain_history
+                && self
+                    .remember_member(&output, dictionary_size, overrun)
+                    .is_ok()
+            {
+                if let Some(resume) = resume {
+                    self.run_on_from_history(
+                        input,
+                        algorithm_version,
+                        output_size,
+                        dictionary_size,
+                        resume,
+                    );
+                }
+            }
             if self.read_control.salvage() {
+                output.truncate(at);
                 self.salvaged = Some(salvaged_prefix(
                     output,
                     &filters,
@@ -1244,26 +1279,7 @@ impl ReaderState {
             return Err(error);
         }
 
-        // The loop ends at the declared size or at the stream's last block.
         if output.len() < output_size {
-            // A filter reaching past the stream's end leaves it truncated.
-            if filters.iter().any(|filter| {
-                filter
-                    .start
-                    .checked_add(filter.length)
-                    .is_none_or(|end| end > output.len())
-            }) {
-                if self.read_control.salvage() {
-                    // As streaming does: the bytes before that filter.
-                    self.salvaged = Some(salvaged_prefix(
-                        output,
-                        &filters,
-                        &self.read_control,
-                        &allowance,
-                    ));
-                }
-                return Err(Error::NeedMoreInput);
-            }
             self.ended_early = Some(output.len());
         }
         let history_output = if retain_history && mode.applies_filters() && !filters.is_empty() {
@@ -1279,13 +1295,11 @@ impl ReaderState {
             apply_filters_with_allowance(&mut output, &filters, &self.read_control, &allowance)?;
         }
         if retain_history {
-            self.remember_history(
+            self.remember_member(
                 history_output.as_deref().unwrap_or(&output),
                 dictionary_size,
+                overrun,
             )?;
-            if let Some(overrun) = overrun {
-                self.remember_overrun(overrun, dictionary_size)?;
-            }
             if let Some(resume) = resume {
                 self.run_on_from_history(
                     input,
@@ -1325,9 +1339,7 @@ impl ReaderState {
         // As if the declared bytes had just been decoded here.
         output.written = declared;
         self.run_on(input, algorithm_version, &mut output, resume);
-        let history = output.into_history();
-        self.history_window = history.window();
-        self.streamed_history = Some(history);
+        self.keep_stream(output.into_history());
     }
 
     pub fn decode_member_from_reader_with_dictionary_to_sink<E>(
@@ -1433,15 +1445,17 @@ impl ReaderState {
         if !self.is_limited() && output_size != 0 {
             let workers = crate::parallel::block_decode_workers(self.read_control.decode_workers());
             if workers != 0 {
-                self.decode_blocks_ahead(
+                return match self.decode_blocks_ahead(
                     workers,
                     input,
                     algorithm_version,
                     &mut output,
                     &mut sink,
                     &mut filters,
-                )?;
-                return self.finish_stream(output, &mut sink);
+                ) {
+                    Ok(()) => self.finish_stream(output, &mut sink),
+                    Err(error) => Err(self.fail_stream(output, error)),
+                };
             }
         }
         let decoded = self.decode_blocks(
@@ -1459,7 +1473,7 @@ impl ReaderState {
                     // block that never completed.
                     let _ = output.flush(&mut sink);
                 }
-                return Err(error);
+                return Err(self.fail_stream(output, error));
             }
             Ok(Some(resume)) => {
                 // The declared bytes go out first; the rest only feeds the window.
@@ -1471,11 +1485,55 @@ impl ReaderState {
         self.finish_stream(output, &mut sink)
     }
 
+    /// Judges a member whose stream decoded to its end. One that failed but
+    /// reached its declared size still leaves a solid successor its history.
     fn finish_stream<E>(
         &mut self,
         mut output: StreamingOutput,
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
+        let finished = self.finish_output(&mut output, sink);
+        let in_step = finished.is_ok() || output.written() >= output.output_limit;
+        self.keep_stream(if in_step {
+            output.into_history()
+        } else {
+            output.into_previous_history()
+        });
+        finished
+    }
+
+    /// Fails a member whose stream stopped decoding. The history before it is
+    /// kept, as a buffered member that fails leaves it.
+    fn fail_stream<E>(
+        &mut self,
+        mut output: StreamingOutput,
+        error: StreamDecodeError<E>,
+    ) -> StreamDecodeError<E> {
+        let error = match (error, output.failed.take()) {
+            (StreamDecodeError::Decode(error), Some(first)) => first_failure(first, error).into(),
+            (error, _) => error,
+        };
+        self.keep_stream(output.into_previous_history());
+        error
+    }
+
+    fn keep_stream(&mut self, history: StreamedHistory) {
+        self.history_window = history.window();
+        self.streamed_history = Some(history);
+    }
+
+    fn finish_output<E>(
+        &mut self,
+        output: &mut StreamingOutput,
+        sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), StreamDecodeError<E>> {
+        if let Some(failed) = output.failed.take() {
+            // The member's own failure is the one to report, not where the
+            // rest of its stream ended.
+            self.ran_past = false;
+            output.flush(sink)?;
+            return Err(failed.into());
+        }
         // Decoding stops at the declared size or at the stream's last block.
         if output.written() < output.output_limit {
             // A filter reaching past the stream's end leaves it truncated.
@@ -1485,11 +1543,7 @@ impl ReaderState {
             }
             self.ended_early = Some(output.written());
         }
-        output.finish(sink)?;
-        let history = output.into_history();
-        self.history_window = history.window();
-        self.streamed_history = Some(history);
-        Ok(())
+        output.finish(sink)
     }
 
     /// Decodes blocks until the output limit or the stream's last block,
@@ -1532,7 +1586,7 @@ impl ReaderState {
             }
             let tables = self
                 .tables
-                .take()
+                .clone()
                 .ok_or(Error::InvalidData("RAR 5 block reuses missing tables"))?;
             let mut bits = BitReader::at(payload, payload_bit_pos);
             let payload_bits = block.header.payload_bits;
@@ -1566,8 +1620,8 @@ impl ReaderState {
                         }
                     }
                     256 => {
-                        let filter = read_filter(&mut bits, output.written())?;
-                        output.accept_filter(filter, filters)?;
+                        let record = read_filter_record(&mut bits)?;
+                        output.accept_filter(&record, sink, filters)?;
                     }
                     257 => {
                         if self.last_length != 0 {
@@ -1578,10 +1632,7 @@ impl ReaderState {
                         let rep_index = symbol - 258;
                         let distance = self.reps[rep_index];
                         if distance == 0 {
-                            return Err(Error::InvalidData(
-                                "RAR 5 repeat distance is not initialized",
-                            )
-                            .into());
+                            output.fail(UNSET_REPEAT, sink)?;
                         }
                         let length_slot = tables.length.decode(&mut bits)?;
                         let length_extra = bits.read_bits(length_slot_extra_bits(length_slot))?;
@@ -1607,7 +1658,6 @@ impl ReaderState {
                 let bit_pos = bits.position();
                 let past = refuse_stream_past_declared(&tables, bits, payload_bits);
                 self.note_past_declared(past)?;
-                self.tables = Some(tables);
                 return Ok(self.read_blocks_past_declared(
                     block,
                     bit_pos,
@@ -1616,7 +1666,6 @@ impl ReaderState {
                     &output.ring.allowance(),
                 )?);
             }
-            self.tables = Some(tables);
             if block.header.is_last {
                 return Ok(None);
             }
@@ -1641,23 +1690,36 @@ impl ReaderState {
         debug_assert_eq!(output.written, declared);
         debug_assert_eq!(output.pending, 0);
         output.output_limit = self.read_control.run_on_limit().max(declared);
-        let pass_through = std::mem::replace(&mut output.stage.pass_through, false);
+        let discarding = std::mem::replace(&mut output.stage.discarding, true);
         let mut sink = |_: DecodedChunk<'_>| Ok::<(), std::convert::Infallible>(());
-        let mut drop_filter = |_: PendingFilter| Ok::<(), std::convert::Infallible>(());
-        let mut filters: Option<&mut dyn FnMut(PendingFilter) -> _> = Some(&mut drop_filter);
         let _ = self.decode_blocks(
             input,
             algorithm_version,
             output,
             &mut sink,
-            &mut filters,
+            &mut None,
             Some(resume),
         );
         let _ = output.flush(&mut sink);
         // The member is still its declared bytes, all of them delivered.
         output.output_limit = declared;
         output.written = declared;
-        output.stage.pass_through = pass_through;
+        output.stage.discarding = discarding;
+    }
+
+    /// Keeps a member's unfiltered output, and what its last match wrote past
+    /// the declared size, for a solid successor.
+    fn remember_member(
+        &mut self,
+        output: &[u8],
+        dictionary_size: usize,
+        overrun: Option<Overrun>,
+    ) -> Result<()> {
+        self.remember_history(output, dictionary_size)?;
+        match overrun {
+            Some(overrun) => self.remember_overrun(overrun, dictionary_size),
+            None => Ok(()),
+        }
     }
 
     fn remember_history(&mut self, output: &[u8], dictionary_size: usize) -> Result<()> {
@@ -1972,6 +2034,13 @@ impl StreamedHistory {
         self.zeros = self.zeros.min(count - self.len);
     }
 
+    fn forget_newest(&mut self, count: usize) {
+        let stored = count.min(self.len);
+        self.end = self.back(stored);
+        self.len -= stored;
+        self.zeros -= self.zeros.min(count - stored);
+    }
+
     /// Flattens in place, oldest byte first. Only unstored zeros allocate.
     fn into_buffer(mut self) -> Result<Buffer<u8>> {
         let start = self.back(self.len);
@@ -2068,6 +2137,11 @@ struct StreamingOutput {
     output_limit: usize,
     dictionary_size: usize,
     all_zero: bool,
+    // The first failure the stream can still be decoded past. The member ends
+    // there; the rest only feeds the window, for a solid successor.
+    failed: Option<Error>,
+    // What the last match wrote to the window past the declared size.
+    overrun: usize,
 }
 
 impl StreamingOutput {
@@ -2098,6 +2172,8 @@ impl StreamingOutput {
             written: 0,
             output_limit,
             dictionary_size,
+            failed: None,
+            overrun: 0,
         })
     }
 
@@ -2107,10 +2183,17 @@ impl StreamingOutput {
 
     fn accept_filter<E>(
         &mut self,
-        filter: PendingFilter,
+        record: &FilterRecord,
+        sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
         filters: &mut Option<&mut dyn FnMut(PendingFilter) -> std::result::Result<(), E>>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
-        filter.check_within(self.output_limit)?;
+        if self.stage.discarding {
+            return Ok(());
+        }
+        let filter = match record.filter_within(self.written, self.output_limit) {
+            Ok(filter) => filter,
+            Err(error) => return self.fail(error, sink),
+        };
         match filters.as_mut() {
             Some(filters) => {
                 if self.stage.pass_through {
@@ -2120,6 +2203,25 @@ impl StreamingOutput {
             }
             None => self.stage.hold(filter),
         }
+    }
+
+    /// Ends the member here with `error`, unless it already failed.
+    #[cold]
+    fn fail<E>(
+        &mut self,
+        error: Error,
+        sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), StreamDecodeError<E>> {
+        if self.stage.discarding {
+            return Ok(());
+        }
+        if self.stage.control.salvage() {
+            // What decoded before the failure, as for any other.
+            let _ = self.flush(sink);
+        }
+        self.failed = Some(error);
+        self.stage.discarding = true;
+        self.flush(sink)
     }
 
     /// Grows the ring so `count` more bytes cannot overwrite history; true if it moved.
@@ -2240,9 +2342,6 @@ impl StreamingOutput {
     ) -> std::result::Result<(), StreamDecodeError<E>> {
         self.check_limit(count)?;
         self.flush(sink)?;
-        // copy_match only reaches this path with an initialized positive
-        // distance, so the window holds at least one (zero) byte.
-        debug_assert!(self.ring.len != 0);
         self.stage.emit(
             DecodedChunk::Repeated {
                 byte: 0,
@@ -2358,6 +2457,7 @@ impl StreamingOutput {
             // Zeroes that never reach the ring are implied by its zero fill.
             self.push_zeroes(visible, sink)?;
             // An overrun stays in the window for the next solid member.
+            self.overrun = length - visible;
             self.imply_zeroes(length - visible);
             return Ok(());
         }
@@ -2379,6 +2479,7 @@ impl StreamingOutput {
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
         self.flush(sink)?;
+        self.overrun = overrun.len;
         for _ in 0..overrun.len {
             self.make_room(1)?;
             // A source before the stored bytes is in the unstored zeros.
@@ -2506,6 +2607,12 @@ impl StreamingOutput {
     fn into_history(self) -> StreamedHistory {
         self.ring
     }
+
+    /// The window without this member's bytes, less any they pushed out.
+    fn into_previous_history(mut self) -> StreamedHistory {
+        self.ring.forget_newest(self.written + self.overrun);
+        self.ring
+    }
 }
 
 /// Decoded bytes on their way to the sink, with the member's filters applied
@@ -2533,6 +2640,8 @@ struct FilterStage {
     /// are refused and counted complete as they would be, for a caller that
     /// applies them elsewhere.
     pass_through: bool,
+    /// Drops the bytes and filters that arrive: they only feed the window.
+    discarding: bool,
 }
 
 impl FilterStage {
@@ -2545,6 +2654,7 @@ impl FilterStage {
             filtered_to: 0,
             control: crate::read_control::ReadControl::default(),
             pass_through: false,
+            discarding: false,
         }
     }
 
@@ -2566,6 +2676,9 @@ impl FilterStage {
         chunk: DecodedChunk<'_>,
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
+        if self.discarding {
+            return Ok(());
+        }
         if self.pass_through {
             sink(chunk).map_err(StreamDecodeError::Sink)?;
             self.position += chunk_len(chunk);
@@ -2819,9 +2932,7 @@ pub(crate) struct PendingFilter {
 }
 
 impl PendingFilter {
-    /// Refuses a filter that reaches past the declared size. Every decoder
-    /// does this where it reads the record, so a damaged member stops at the
-    /// same byte with the same error however it is decoded.
+    /// Refuses a filter that reaches past `output_size`.
     fn check_within(&self, output_size: usize) -> Result<()> {
         if self
             .start
@@ -2841,6 +2952,65 @@ pub(crate) enum FilterType {
     E8E9,
     Arm,
 }
+
+/// A buffered member's filters, kept until its output is whole, and the first
+/// failure that its stream can still be decoded past.
+struct FlatFilters {
+    accepted: Buffer<PendingFilter>,
+    /// With the output position it was found at, where the member ends. The
+    /// rest still decodes, for a solid successor's tables and history.
+    failed: Option<(Error, usize)>,
+    output_size: usize,
+    // Off when no filter will be applied, so none can reach too far.
+    applies: bool,
+}
+
+impl FlatFilters {
+    fn new(output_size: usize, applies: bool, allowance: &Allowance) -> Self {
+        Self {
+            accepted: Buffer::new(allowance),
+            failed: None,
+            output_size,
+            applies,
+        }
+    }
+
+    /// Takes a record read at output position `at`.
+    fn accept(&mut self, record: &FilterRecord, at: usize) -> Result<()> {
+        if self.failed.is_some() {
+            return Ok(());
+        }
+        let filter = if self.applies {
+            record.filter_within(at, self.output_size)
+        } else {
+            record.filter_at(at)
+        };
+        match filter {
+            Ok(filter) => self.accepted.try_push(filter),
+            Err(error) => {
+                self.fail(error, at);
+                Ok(())
+            }
+        }
+    }
+
+    #[cold]
+    fn fail(&mut self, error: Error, at: usize) {
+        self.failed.get_or_insert((error, at));
+    }
+}
+
+/// What a member that failed with `first`, and whose stream then ended in
+/// `error`, reports: `first`, unless the caller or the source stopped it.
+fn first_failure(first: Error, error: Error) -> Error {
+    match error {
+        Error::InvalidData(_) | Error::NeedMoreInput | Error::WorkspaceLimitExceeded(_) => first,
+        error => error,
+    }
+}
+
+// The match itself writes zeros, as one that reaches past the window does.
+const UNSET_REPEAT: Error = Error::InvalidData("RAR 5 repeat distance is not initialized");
 
 const PAST_DECLARED: Error = Error::InvalidData("RAR 5 stream continues past the declared size");
 
@@ -2910,7 +3080,8 @@ fn refuse_stream_past_declared(
     Ok(())
 }
 
-/// Parsed apart from its type so a trailing record of any type can be skipped.
+/// Parsed apart from its type so a record of any type can be skipped.
+#[derive(Clone, Copy)]
 struct FilterRecord {
     offset: usize,
     length: usize,
@@ -2935,23 +3106,39 @@ fn read_filter_record(bits: &mut BitReader<'_>) -> Result<FilterRecord> {
     })
 }
 
+impl FilterRecord {
+    /// The filter this record, read at output position `at`, describes.
+    fn filter_at(&self, at: usize) -> Result<PendingFilter> {
+        let filter_type = match self.kind {
+            0 => FilterType::Delta,
+            1 => FilterType::E8,
+            2 => FilterType::E8E9,
+            3 => FilterType::Arm,
+            _ => return Err(Error::InvalidData("RAR 5 filter type is unsupported")),
+        };
+        Ok(PendingFilter {
+            start: at
+                .checked_add(self.offset)
+                .ok_or(Error::InvalidData("RAR 5 filter start overflows"))?,
+            length: self.length,
+            filter_type,
+            channels: self.channels,
+        })
+    }
+
+    /// As [`Self::filter_at`], refusing a filter past the declared size.
+    /// Every decoder does this where it reads the record, so a damaged member
+    /// fails at the same byte with the same error however it is decoded.
+    fn filter_within(&self, at: usize, output_size: usize) -> Result<PendingFilter> {
+        let filter = self.filter_at(at)?;
+        filter.check_within(output_size)?;
+        Ok(filter)
+    }
+}
+
+#[cfg(all(test, feature = "write"))]
 fn read_filter(bits: &mut BitReader<'_>, current_pos: usize) -> Result<PendingFilter> {
-    let record = read_filter_record(bits)?;
-    let filter_type = match record.kind {
-        0 => FilterType::Delta,
-        1 => FilterType::E8,
-        2 => FilterType::E8E9,
-        3 => FilterType::Arm,
-        _ => return Err(Error::InvalidData("RAR 5 filter type is unsupported")),
-    };
-    Ok(PendingFilter {
-        start: current_pos
-            .checked_add(record.offset)
-            .ok_or(Error::InvalidData("RAR 5 filter start overflows"))?,
-        length: record.length,
-        filter_type,
-        channels: record.channels,
-    })
+    read_filter_record(bits)?.filter_at(current_pos)
 }
 
 fn read_filter_data(bits: &mut BitReader<'_>) -> Result<u32> {

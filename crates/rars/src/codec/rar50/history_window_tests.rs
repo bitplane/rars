@@ -153,7 +153,7 @@ fn buffered_and_streamed_members_reuse_unlimited_history_in_both_directions() {
 }
 
 #[test]
-fn streaming_failure_keeps_the_moved_out_history_window_empty() {
+fn a_streaming_failure_leaves_the_history_before_it() {
     let mut state = ReaderState::new(&Allowance::default());
     state.remember_history(b"ABCDEFGHx", 8).unwrap();
     let result = state.decode_member_from_reader_with_dictionary_to_sink(
@@ -165,9 +165,9 @@ fn streaming_failure_keeps_the_moved_out_history_window_empty() {
         |_| Ok::<(), std::convert::Infallible>(()),
     );
     assert!(result.is_err());
-    assert!(state.history.is_empty());
-    assert_eq!(state.history_window, 0);
-    assert!(state.try_clone().unwrap().reachable_history().is_empty());
+    assert_eq!(state.history_bytes(), b"BCDEFGHx");
+    let copy = state.try_clone().unwrap();
+    assert_eq!(copy.reachable_history(), b"BCDEFGHx");
 }
 
 #[test]

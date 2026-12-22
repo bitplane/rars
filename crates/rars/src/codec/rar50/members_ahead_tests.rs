@@ -342,8 +342,16 @@ fn a_filter_past_the_declared_size_fails_as_the_serial_decoder_does() {
         size,
         solid: false,
     };
-    let (outcomes, claimed) = assert_ahead_matches_serial(&[whole(60_000), whole(59_000)]);
-    assert_eq!(claimed, [0, 1]);
+    let next = prose(5_000, 24);
+    let successor = Member {
+        stream: lz_stream(&next, &[], 5_000),
+        size: next.len(),
+        solid: true,
+    };
+    let (outcomes, claimed) =
+        assert_ahead_matches_serial(&[whole(60_000), whole(59_000), successor]);
+    assert_eq!(claimed[..2], [0, 1]);
+    assert_eq!(outcomes[2].output.as_ref(), Ok(&next));
     assert_eq!(outcomes[0].output.as_ref(), Ok(&data));
     assert_eq!(
         outcomes[1].output.as_ref().unwrap_err(),

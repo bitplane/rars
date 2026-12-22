@@ -333,6 +333,130 @@ fn a_literal_in_a_block_after_the_declared_size_is_refused() {
     assert_refused(&stream, 4);
 }
 
+/// The member fails, but its stream is whole: the next one still gets its
+/// tables, and the bytes its matches reach back to.
+#[test]
+fn a_solid_successor_starts_where_a_member_that_failed_in_step_ends() {
+    // In this block's one-bit codes, a repeat of a distance never set.
+    let repeat = || {
+        let mut lengths = TableLengths {
+            main: vec![0; MAIN_TABLE_SIZE],
+            distance: vec![0; DISTANCE_TABLE_SIZE_50],
+            align: vec![0; ALIGN_TABLE_SIZE],
+            length: vec![0; LENGTH_TABLE_SIZE],
+        };
+        lengths.main[b'A' as usize] = 1;
+        lengths.main[258] = 1;
+        lengths.length[0] = 1;
+        let (bytes, len) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
+        let mut writer = Bits { bytes, len };
+        writer.write_bits(0b1, 1);
+        writer.write_bits(0b0, 1);
+        block(writer, true, false)
+    };
+    let filter = |kind| {
+        move || {
+            let mut first = writer();
+            literals(&mut first, b"AB");
+            // From here on, for longer than any member.
+            first.write_bits(0b10, 2);
+            first.write_bits(0, 2);
+            first.write_bits(0, 8);
+            first.write_bits(3, 2);
+            first.write_bits(0xffff_ff7f, 32);
+            first.write_bits(kind, 3);
+            if kind == 0 {
+                first.write_bits(0, 5);
+            }
+            block(first, true, false)
+        }
+    };
+    let cases: [(&dyn Fn() -> Vec<u8>, &str); 3] = [
+        (&filter(0), "RAR 5 filter range exceeds output"),
+        (&filter(4), "RAR 5 filter type is unsupported"),
+        (&repeat, "RAR 5 repeat distance is not initialized"),
+    ];
+    // Long enough a member spans several batches of block workers.
+    for blocks in [1, 400] {
+        for (damaged, message) in &cases {
+            let mut stream = damaged();
+            for _ in 0..blocks {
+                let mut more = writer();
+                literals(&mut more, b"ABBA");
+                stream.extend(block(more, true, false));
+            }
+            let mut last = other_tables();
+            last.write_bits(0b0101, 4);
+            stream.extend(block(last, true, true));
+            let size = 2 + blocks * 4 + 4;
+
+            let next = reuses_tables(|writer| writer.write_bits(0b110, 3));
+            let mut reaching_back = writer();
+            for _ in 0..3 {
+                a_match(&mut reaching_back);
+            }
+            let reaching_back = block(reaching_back, true, true);
+            let first = single_block(|writer| literals(writer, b"BBBB"));
+            let chains = decode_chain_every_way(&[
+                (&first, 4),
+                (&stream, size),
+                (&reaching_back, 6),
+                (&first, 4),
+                (&stream, size),
+                (&next, 3),
+            ]);
+            for chain in chains {
+                assert_eq!(chain[1], Err(Error::InvalidData(message)), "{message}");
+                assert_eq!(chain[2].as_deref(), Ok(&b"CDCDCD"[..]), "{message}");
+                assert_eq!(chain[5].as_deref(), Ok(&b"DDC"[..]), "{message}");
+            }
+        }
+    }
+}
+
+/// The tables a member failed under are the last ones read, as good as those
+/// of a member that failed between two blocks.
+#[test]
+fn a_member_that_fails_among_its_symbols_leaves_its_tables() {
+    let first = single_block(|writer| literals(writer, b"AB"));
+    // Ends inside a filter record.
+    let cut = single_block(|writer| {
+        literals(writer, b"AB");
+        writer.write_bits(0b10, 2);
+        writer.write_bits(3, 2);
+    });
+    // Runs past its declared size.
+    let long = single_block(|writer| literals(writer, b"ABAB"));
+    let next = reuses_tables(|writer| literals(writer, b"BBA"));
+    for (damaged, error) in [(cut, Error::NeedMoreInput), (long, PAST_DECLARED)] {
+        for chain in decode_chain_every_way(&[(&first, 2), (&damaged, 3), (&next, 3)]) {
+            assert_eq!(chain[1], Err(error.clone()));
+            assert_eq!(chain[2].as_deref(), Ok(&b"BBA"[..]), "{error}");
+        }
+    }
+}
+
+/// Nothing after the damage decodes, so the window stays as the member before
+/// left it, however the member is decoded.
+#[test]
+fn a_member_that_stops_decoding_leaves_the_history_before_it() {
+    let first = single_block(|writer| literals(writer, b"BBAB"));
+    let mut cut = writer();
+    literals(&mut cut, b"AAAA");
+    let cut = block(cut, true, false);
+    let next = single_block(a_match);
+    for chain in decode_chain_every_way(&[(&first, 4), (&cut, 8), (&next, 2)]) {
+        assert_eq!(
+            chain,
+            [
+                Ok(b"BBAB".to_vec()),
+                Err(Error::NeedMoreInput),
+                Ok(b"AB".to_vec())
+            ]
+        );
+    }
+}
+
 struct FailsAfter<'a>(&'a [u8]);
 
 impl Read for FailsAfter<'_> {
