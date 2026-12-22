@@ -778,8 +778,8 @@ fn member_workspace(unpacked: u64, compressing: bool) -> u64 {
 /// when a large member has gone straight into `in_place`, header and all.
 ///
 /// `patches` says a stored member copied from a source can have its checksum
-/// patched in. `admitted` is the charge a window let the member in with,
-/// which covers its samples too; without one the member waits for its own.
+/// patched in. `admitted` is the charge a window let the member in with;
+/// without one the member waits for its own.
 #[allow(clippy::too_many_arguments)]
 fn encode_member<'a>(
     member: &Member<'a>,
@@ -813,9 +813,8 @@ fn encode_member<'a>(
     }
     // A member its samples say will not compress is stored the way `--store`
     // stores it, never loaded or packed.
-    let sample_charge = admitted.is_none().then_some(resources);
     let coding = if solid_encoder.is_none()
-        && samples_say_store(member, options, coding, unpacked_size, sample_charge, work)?
+        && samples_say_store(member, options, coding, unpacked_size, work)?
     {
         if let Some(permit) = &mut admitted {
             permit.shrink_to(WRITE_WORKSPACE);
@@ -964,7 +963,6 @@ fn samples_say_store(
     options: WriterOptions,
     coding: &MemberCoding,
     unpacked_size: usize,
-    sample_charge: Option<&WriterResources>,
     work: &WorkTracker<'_>,
 ) -> Result<bool> {
     crate::legacy_write::samples_say_store(
@@ -973,13 +971,6 @@ fn samples_say_store(
         options.features.solid,
         &member.bytes,
         || Ok(unpacked_size as u64),
-        sample_charge,
-        // A sample, what it packs to, and the coder's index. A member sampled
-        // is at least `MIN_MEMBER` long, so a charge for coding it covers these.
-        || {
-            let sample = crate::incompressible::SAMPLE_LEN as u64;
-            Ok((2 * sample).saturating_add(crate::codec::rar13::ENCODER_WORKSPACE))
-        },
         work,
         // Packed alone at level 1, the cheapest packing there is.
         |sample| match unpack15_encode_with_options_and_progress(

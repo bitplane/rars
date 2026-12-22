@@ -830,7 +830,7 @@ impl<'a> crate::legacy_write::Windowed<'a> for ArchiveWriter<'a> {
         let prepare = || {
             // A member its samples say will not compress is stored the way
             // `--store` stores it, never loaded.
-            let coding = if samples_say_store(member, self.options, &self.coding, None, progress)? {
+            let coding = if samples_say_store(member, self.options, &self.coding, progress)? {
                 if let Some(permit) = &mut held {
                     permit.shrink_to(WRITE_WORKSPACE);
                 }
@@ -3626,7 +3626,7 @@ fn stream_member_admitted(
     // A member its samples say will not compress is stored without coding
     // any of it, and without choosing an engine for it.
     let judged = samples_judge(member, options, coding)?;
-    let sampled_store = judged && samples_say_store(member, options, coding, None, progress)?;
+    let sampled_store = judged && samples_say_store(member, options, coding, progress)?;
     // RAR 1.5 and 2.0 have one engine; RAR 2.9 chooses before coding anything.
     let rar29 = match options.target {
         _ if sampled_store => None,
@@ -3894,14 +3894,10 @@ fn samples_judge(
 /// RAR 2.0 keeps its own probe beside the shared one where it applies. Its
 /// samples are a dictionary long, so they see data that repeats further apart
 /// than a shared sample reaches, and a member is stored only when both say so.
-///
-/// `charge` is the budget to take the probe's room from, for a caller that
-/// holds none for the member yet.
 fn samples_say_store(
     member: &Member<'_>,
     options: WriterOptions,
     coding: &MemberCoding,
-    charge: Option<&WriterResources>,
     progress: &WorkTracker<'_>,
 ) -> Result<bool> {
     if member.is_directory || member.is_symlink {
@@ -3913,8 +3909,6 @@ fn samples_say_store(
         options.features.solid,
         &member.bytes,
         || member.unpacked_size(),
-        charge,
-        || probe_workspace(options),
         progress,
         |sample| probe_packed_len(options.target, sample, &|| progress.is_cancelled()),
     )?;
@@ -3927,30 +3921,6 @@ fn samples_say_store(
         Some(_) => rar20_samples_expand(member, len, options, progress),
         None => Ok(true),
     }
-}
-
-/// What a probe holds: a sample, what it packs to, and the coder's index, or
-/// for RAR 2.0 its own probe's longer sample coded at the member's level.
-fn probe_workspace(options: WriterOptions) -> Result<u64> {
-    let sample = crate::incompressible::SAMPLE_LEN as u64;
-    let shared = |sample: u64, coder: u64| {
-        sample
-            .saturating_mul(2)
-            .saturating_add(coder)
-            .saturating_add(2 * 1024 * 1024)
-    };
-    Ok(match options.target {
-        ArchiveVersion::Rar15 => shared(sample, crate::codec::rar13::ENCODER_WORKSPACE),
-        ArchiveVersion::Rar20 => {
-            let encode_options = rar20_encode_options_for_options(options)?;
-            let long = rar20_probe_len(encode_options) as u64;
-            shared(
-                long,
-                crate::codec::rar20::coding_workspace(encode_options, false, Some(long)),
-            )
-        }
-        _ => shared(sample, sample.saturating_mul(12)),
-    })
 }
 
 /// What a probe sample packs to coded on its own at level 1, unfiltered: the
@@ -11224,7 +11194,6 @@ mod tests {
             &super::Member::from_streaming(entry),
             options,
             coding,
-            Some(&crate::WriterResources::default()),
             &work,
         )
         .unwrap()

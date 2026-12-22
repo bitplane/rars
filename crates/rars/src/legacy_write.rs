@@ -294,30 +294,21 @@ pub(crate) fn write_windowed<'a, W: Windowed<'a>>(
 
 /// Whether a member's samples, each packed alone by `probe`, say to store it
 /// rather than code it. A member [`crate::incompressible::screens`] passes
-/// over is coded, and `len` is asked only when it doesn't. `charge`, for a
-/// caller that holds nothing for the member yet, is the budget the probe's
-/// `workspace` is taken from while it runs.
-#[allow(clippy::too_many_arguments)]
+/// over is coded, and `len` is asked only when it doesn't. A member sampled is
+/// at least [`crate::incompressible::MIN_MEMBER`] long, so the charge the
+/// caller holds for coding it covers its samples.
 pub(crate) fn samples_say_store(
     coding: &crate::MemberCoding,
     level: Option<u8>,
     solid: bool,
     bytes: &MemberBytes<'_>,
     len: impl FnOnce() -> Result<u64>,
-    charge: Option<&WriterResources>,
-    workspace: impl FnOnce() -> Result<u64>,
     work: &WorkTracker<'_>,
     mut probe: impl FnMut(&[u8]) -> Result<usize>,
 ) -> Result<bool> {
     let Some(len) = crate::incompressible::screens(coding, level, solid, bytes.source(), len)?
     else {
         return Ok(false);
-    };
-    let _permit = match charge {
-        Some(resources) => {
-            Some(resources.acquire_serialising_cancellable(workspace()?, &|| work.is_cancelled())?)
-        }
-        None => None,
     };
     let mut reader = bytes.open()?;
     crate::incompressible::looks_incompressible(&mut *reader, len, |sample| {
