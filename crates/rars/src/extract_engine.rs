@@ -734,6 +734,14 @@ impl<'a> ExtractEngine<'a> {
         Ok(writer)
     }
 
+    /// Members an earlier run put in place, by stored path, for hard links and file copies to name.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn made_before(&mut self, made: &[(PathBuf, PathBuf)]) {
+        let mut publisher = self.publisher.link_state();
+        let (created_paths, _) = publisher.link_paths(&self.unpublished);
+        created_paths.extend(made.iter().cloned());
+    }
+
     pub fn create_link(
         &mut self,
         meta: &crate::ExtractedEntryMeta,

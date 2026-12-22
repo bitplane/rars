@@ -20,6 +20,7 @@ const TEMPORARY_DIR: &str = ".rars-mapped";
 const COPY_CHUNK: u64 = 1 << 20;
 const JOURNAL_SUFFIX: &str = ".rars-journal";
 const SPILL_SUFFIX: &str = ".rars-spill";
+const LINK_SCRATCH: &str = "links";
 const DEFAULT_HOLD_BUDGET: u64 = 256 << 20;
 
 /// Extracts stored members while their volumes arrive, so no volume is ever written whole.
@@ -143,6 +144,8 @@ struct Shared {
     keys: crate::key_cache::KeyCache,
     // Taken before `state`, never while holding it.
     ciphers: Mutex<Ciphers>,
+    // Held while links are made. Taken before `state`.
+    linking: Mutex<()>,
     state: Mutex<State>,
     #[cfg(test)]
     refuse_reservations: std::sync::atomic::AtomicBool,
@@ -235,6 +238,8 @@ enum OutputState {
     Writing,
     Verifying,
     Failed,
+    // A link that has all it needs, made once every other member is in place.
+    Linking,
     Done(Option<PathBuf>),
 }
 
@@ -317,6 +322,7 @@ impl MappedExtraction {
                 #[cfg(feature = "encryption")]
                 keys: crate::key_cache::KeyCache::default(),
                 ciphers: Mutex::default(),
+                linking: Mutex::default(),
                 state: Mutex::new(State::default()),
                 #[cfg(test)]
                 refuse_reservations: Default::default(),
@@ -402,25 +408,24 @@ impl MappedExtraction {
         let mut state = self.shared.lock();
         state.flush()?;
         state.finished = true;
-        state.complete_if_done(&self.shared, true)?;
-        Ok(state.status())
+        drop(state);
+        Shared::complete(&self.shared, true)?;
+        Ok(self.shared.lock().status())
     }
 
     /// Extracts from the held bytes and journals what a permanent stop left unmapped, never reading what was mapped.
     pub fn extract_rest(&self) -> crate::Result<crate::ExtractedDir> {
         self.shared.lock().flush()?;
         let rest = Shared::unmapped(&self.shared)?;
-        let mut options = crate::ExtractDirOptions::default();
-        options.read.password = self
-            .shared
-            .password
-            .as_ref()
-            .map(|password| password.bytes());
+        Shared::link_if(&self.shared, State::links_ready)?;
+        let options = self.shared.extract_options();
+        let made = self.shared.lock().made();
         let extracted = crate::extract_dir::extract_volume_runs_to_dir(
             &rest.archives,
             &self.shared.out_dir,
             &options,
             &rest.runs,
+            &made,
         )?;
         let mut state = self.shared.lock();
         for member in rest.partial {
@@ -433,7 +438,8 @@ impl MappedExtraction {
             }
         }
         state.extracted_rest = true;
-        state.complete_if_done(&self.shared, true)?;
+        drop(state);
+        Shared::complete(&self.shared, true)?;
         Ok(extracted)
     }
 
@@ -451,6 +457,7 @@ impl MappedExtraction {
         if !remove {
             return Ok(state.flush()?);
         }
+        state.remove_link_data()?;
         for output in state.outputs.values_mut() {
             output.file = None;
             if let (false, Some(path)) =
@@ -659,9 +666,8 @@ impl MappedVolume {
         shared.verify_all(verify);
         // The last bytes of a set may be an end block after every member is in place.
         // A journal it fails to remove is tried again on the next write.
-        let mut state = shared.lock();
-        let finished = state.finished;
-        let _ = state.complete_if_done(shared, finished);
+        let finished = shared.lock().finished;
+        let _ = Shared::complete(shared, finished);
         copied
     }
 }
@@ -730,7 +736,7 @@ impl Shared {
 
     // Each volume is read through the mapping, so a member mapped only in part reads whole from its output.
     fn unmapped(shared: &Arc<Self>) -> crate::Result<Unmapped> {
-        let volumes: Vec<(VolumeId, u64)> = {
+        let volumes: Vec<VolumeId> = {
             let state = shared.lock();
             // A size the caller got wrong says nothing about what the journals hold.
             if matches!(
@@ -741,33 +747,9 @@ impl Shared {
                     "the volume map has not stopped for good",
                 ));
             }
-            (0..state.volumes.len())
-                .map(|index| {
-                    let id = VolumeId::from_index(index);
-                    (id, state.volume_len(id))
-                })
-                .collect()
+            (0..state.volumes.len()).map(VolumeId::from_index).collect()
         };
-        let mut order = Vec::new();
-        for (id, len) in volumes {
-            let options = crate::ArchiveReadOptions {
-                password: shared.password.as_ref().map(Password::bytes),
-                ..Default::default()
-            };
-            let reader = VolumeReader {
-                shared: Arc::clone(shared),
-                id,
-                pos: 0,
-                len,
-            };
-            let archive = crate::ArchiveReader::read_reader_with_options(reader, options)?;
-            let position = shared.lock().map.position(id).or(archive.volume_index());
-            let position = position.ok_or(Error::InvalidArgument(
-                "a volume's place in the set is unknown",
-            ))?;
-            order.push((position, id, archive));
-        }
-        order.sort_by_key(|(position, ..)| *position);
+        let order = Self::read_volumes(shared, volumes)?;
         let state = shared.lock();
         let mut by_volume: HashMap<VolumeId, Vec<&MappedMember>> = HashMap::new();
         for member in &state.known {
@@ -782,7 +764,7 @@ impl Shared {
         let mut runs: Vec<crate::volume_extract::VolumeSelection> = Vec::new();
         let mut partial = Vec::new();
         let mut open = false;
-        for (volume, (_, id, archive)) in order.iter().enumerate() {
+        for (volume, (id, archive)) in order.iter().enumerate() {
             let mapped = by_volume.get(id).map_or(&[][..], Vec::as_slice);
             let mut ordinal = 0;
             for (file, member) in archive.members().enumerate() {
@@ -813,10 +795,183 @@ impl Shared {
         }
         drop(state);
         Ok(Unmapped {
-            archives: order.into_iter().map(|(_, _, archive)| archive).collect(),
+            archives: order.into_iter().map(|(_, archive)| archive).collect(),
             runs,
             partial,
         })
+    }
+
+    // The volumes read as archives, in set order.
+    fn read_volumes(
+        shared: &Arc<Self>,
+        volumes: Vec<VolumeId>,
+    ) -> crate::Result<Vec<(VolumeId, crate::Archive)>> {
+        let mut order = Vec::new();
+        for id in volumes {
+            let len = shared.lock().volume_len(id);
+            let options = crate::ArchiveReadOptions {
+                password: shared.password.as_ref().map(Password::bytes),
+                ..Default::default()
+            };
+            let reader = VolumeReader {
+                shared: Arc::clone(shared),
+                id,
+                pos: 0,
+                len,
+            };
+            let archive = crate::ArchiveReader::read_reader_with_options(reader, options)?;
+            let position = shared.lock().map.position(id).or(archive.volume_index());
+            let position = position.ok_or(Error::InvalidArgument(
+                "a volume's place in the set is unknown",
+            ))?;
+            order.push((position, id, archive));
+        }
+        order.sort_by_key(|(position, ..)| *position);
+        Ok(order
+            .into_iter()
+            .map(|(_, id, archive)| (id, archive))
+            .collect())
+    }
+
+    fn extract_options(&self) -> crate::ExtractDirOptions<'_> {
+        let mut options = crate::ExtractDirOptions::default();
+        options.read.password = self.password.as_ref().map(Password::bytes);
+        options
+    }
+
+    // Completes the set if nothing more is due, making its links first.
+    fn complete(shared: &Arc<Self>, finished: bool) -> crate::Result<()> {
+        Self::link_if(shared, |state| {
+            state.links_ready() && state.all_known() && state.at_end(finished)
+        })?;
+        shared.lock().complete_if_done(shared, finished)
+    }
+
+    // Makes the links waiting to be made, outside the state's lock, as reading them takes it.
+    fn link_if(shared: &Arc<Self>, due: impl Fn(&State) -> bool) -> crate::Result<()> {
+        if !due(&shared.lock()) {
+            return Ok(());
+        }
+        let _linking = shared
+            .linking
+            .lock()
+            .expect("mapped extraction lock poisoned");
+        let (links, volumes) = {
+            let state = shared.lock();
+            if !due(&state) {
+                return Ok(());
+            }
+            let links: Vec<MappedMember> = state
+                .known
+                .iter()
+                .filter(|member| state.is(member.id, &OutputState::Linking))
+                .cloned()
+                .collect();
+            let volumes = (0..state.volumes.len())
+                .map(VolumeId::from_index)
+                .filter(|&id| state.map.position(id).is_some())
+                .collect();
+            (links, volumes)
+        };
+        let (ids, archives): (Vec<_>, Vec<_>) =
+            Self::read_volumes(shared, volumes)?.into_iter().unzip();
+        for link in links {
+            let made = shared.make_link(&link, &ids, &archives);
+            let mut state = shared.lock();
+            let (now, event) = match made {
+                Ok(path) => (
+                    OutputState::Done(path.clone()),
+                    path.map(|path| MappedEvent::MemberVerified {
+                        member: link.id,
+                        path,
+                    }),
+                ),
+                Err(error) => (
+                    OutputState::Failed,
+                    Some(MappedEvent::MemberFailed {
+                        member: link.id,
+                        reason: MemberFailure::Output(error),
+                    }),
+                ),
+            };
+            state.outputs.entry(link.id).or_default().state = now;
+            state.events.extend(event);
+        }
+        Ok(())
+    }
+
+    // Makes `link` as extraction to a directory does; `None` when that leaves it out.
+    fn make_link(
+        &self,
+        link: &MappedMember,
+        ids: &[VolumeId],
+        archives: &[crate::Archive],
+    ) -> crate::Result<Option<PathBuf>> {
+        let (made, ordinal, stored) = {
+            let state = self.lock();
+            if state.gives_way(link)? {
+                return Ok(None);
+            }
+            // The map parses a volume's headers in order, so its members are the archive's.
+            let ordinal = state
+                .known
+                .iter()
+                .filter(|member| {
+                    member.id.volume() == link.id.volume()
+                        && member.id.header_offset() < link.id.header_offset()
+                })
+                .count();
+            (state.made(), ordinal, state.stored_path(link)?)
+        };
+        let volume = ids.iter().position(|&id| id == link.id.volume());
+        let run = volume.and_then(|volume| {
+            let first_file = archives[volume]
+                .members()
+                .enumerate()
+                .filter(|(_, member)| !member.meta.is_split_before)
+                .nth(ordinal)?
+                .0;
+            Some(crate::volume_extract::VolumeSelection {
+                volume,
+                first_file,
+                members: 1,
+            })
+        });
+        let run = run.ok_or(Error::InvalidHeader("a link's header is gone"))?;
+        let extract = |dir: &Path| {
+            crate::extract_dir::extract_volume_runs_to_dir(
+                archives,
+                dir,
+                &self.extract_options(),
+                &[run],
+                &made,
+            )
+            .map(|extracted| extracted.paths.into_iter().next())
+        };
+        if let Some((_, stored)) = stored {
+            let destination = self.link_path(&stored)?;
+            // A run that made it before a restart left no word of it but the link itself.
+            if fs::symlink_metadata(&destination).is_ok() {
+                let scratch = self.temporary.join(LINK_SCRATCH);
+                let same =
+                    matches!(extract(&scratch), Ok(Some(made)) if same_link(&made, &destination));
+                let _ = fs::remove_dir_all(&scratch);
+                if same {
+                    return Ok(Some(destination));
+                }
+            }
+        }
+        extract(&self.out_dir)
+    }
+
+    // A link's path on disk, which unlike any other member's may be a symbolic link already.
+    fn link_path(&self, stored: &Path) -> crate::Result<PathBuf> {
+        let parent = stored.parent().filter(|parent| parent != &Path::new(""));
+        let parent = match parent {
+            Some(parent) => crate::filename::checked_output_path(&self.out_dir, parent)?,
+            None => self.out_dir.clone(),
+        };
+        Ok(parent.join(stored.file_name().unwrap_or_default()))
     }
 
     // Takes a journal's records in: bytes as received, and the member data a run before
@@ -1538,6 +1693,8 @@ impl Shared {
         };
         let passed = match (mapped.checksum, crcs, &file) {
             (_, _, _) if mapped.is_directory => Ok(true),
+            // What a RAR 5 link's header records is its target's, not data of its own.
+            (_, _, _) if mapped.is_link && total_len(&mapped) == 0 => Ok(true),
             (None, _, _) => Ok(true),
             // An encrypted member's CRCs are of its ciphertext.
             (Some(MemberChecksum::Crc32(expected)), Some(crcs), _)
@@ -1562,6 +1719,10 @@ impl Shared {
             return None;
         }
         match passed {
+            Ok(true) if mapped.is_link => {
+                output.file = None;
+                output.state = OutputState::Linking;
+            }
             Ok(true) => {
                 output.file = None;
                 drop(file);
@@ -1744,8 +1905,10 @@ impl State {
         if let Some(file) = &output.file {
             return Ok(Some(Arc::clone(file)));
         }
+        let is_link = self.member(member).is_some_and(|member| member.is_link);
         let path = match &output.state {
-            OutputState::Done(path) => path.as_ref(),
+            // A link made keeps its data under its temporary name, for the volume to read back from.
+            OutputState::Done(path) if !is_link => path.as_ref(),
             _ => output.path.as_ref(),
         };
         path.map(|path| File::open(path).map(Arc::new)).transpose()
@@ -2237,11 +2400,6 @@ impl State {
         member: &MappedMember,
     ) -> crate::Result<Option<PathBuf>> {
         let temporary = self.temporary_path(shared, member);
-        if member.is_link {
-            return Err(Error::InvalidArgument(
-                "mapped extraction does not make links",
-            ));
-        }
         let Some((name, relative, destination)) = self.destination(shared, member)? else {
             remove_if_present(&temporary)?;
             return Ok(None);
@@ -2283,12 +2441,8 @@ impl State {
         Ok(Some(path))
     }
 
-    // Where `member` is put once verified: its name, its stored path and its path on disk.
-    fn destination(
-        &self,
-        shared: &Shared,
-        member: &MappedMember,
-    ) -> crate::Result<Option<(Vec<u8>, PathBuf, PathBuf)>> {
+    // Its name and stored path; `None` when its name leaves nowhere to put it.
+    fn stored_path(&self, member: &MappedMember) -> crate::Result<Option<(Vec<u8>, PathBuf)>> {
         let family = self
             .map
             .family()
@@ -2303,9 +2457,21 @@ impl State {
         else {
             return Ok(None);
         };
+        Ok(Some((name.into_owned(), relative)))
+    }
+
+    // Where `member` is put once verified: its name, its stored path and its path on disk.
+    fn destination(
+        &self,
+        shared: &Shared,
+        member: &MappedMember,
+    ) -> crate::Result<Option<(Vec<u8>, PathBuf, PathBuf)>> {
+        let Some((name, relative)) = self.stored_path(member)? else {
+            return Ok(None);
+        };
         let destination = crate::filename::checked_output_path(&shared.out_dir, &relative)
             .map_err(|error| crate::output_staging::refused_output(error, &member.meta.name))?;
-        Ok(Some((name.into_owned(), relative, destination)))
+        Ok(Some((name, relative, destination)))
     }
 
     // A file a run before a restart already verified and put in place, which no write brings again.
@@ -2332,14 +2498,8 @@ impl State {
         {
             return Ok(());
         }
-        let all_done = self.known.iter().all(|member| {
-            self.outputs
-                .get(&member.id)
-                .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
-        });
-        let ends =
-            self.set_ends() || (finished && (self.extracted_rest || self.missing().is_empty()));
-        if !all_done || !ends {
+        let all_done = self.known.iter().all(|member| self.is_done(member.id));
+        if !all_done || !self.at_end(finished) {
             return Ok(());
         }
         restore_output_metadata(&self.directories)?;
@@ -2351,7 +2511,79 @@ impl State {
         Ok(())
     }
 
+    // Whether the set is known to end, or nothing more of it is coming or needed.
+    fn at_end(&self, finished: bool) -> bool {
+        (self.extracted_rest || self.map.stop().is_none())
+            && (self.set_ends() || (finished && (self.extracted_rest || self.missing().is_empty())))
+    }
+
+    fn is(&self, member: MemberId, state: &OutputState) -> bool {
+        self.outputs
+            .get(&member)
+            .is_some_and(|output| output.state == *state)
+    }
+
+    fn is_done(&self, member: MemberId) -> bool {
+        self.outputs
+            .get(&member)
+            .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
+    }
+
+    fn all_known(&self) -> bool {
+        self.known.iter().all(|member| member.ends)
+    }
+
+    // Whether links wait to be made, and on no other member known whole.
+    fn links_ready(&self) -> bool {
+        let linking = |member: &MappedMember| self.is(member.id, &OutputState::Linking);
+        self.known.iter().any(linking)
+            && self
+                .known
+                .iter()
+                .all(|member| !member.ends || linking(member) || self.is_done(member.id))
+    }
+
+    // Where each member put in place is, by its stored path.
+    fn made(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.known
+            .iter()
+            .filter_map(|member| {
+                let OutputState::Done(Some(path)) = &self.outputs.get(&member.id)?.state else {
+                    return None;
+                };
+                let (_, relative) = self.stored_path(member).ok()??;
+                Some((relative, path.clone()))
+            })
+            .collect()
+    }
+
+    // Whether a later member is stored under `link`, which extraction then replaces with a directory.
+    fn gives_way(&self, link: &MappedMember) -> crate::Result<bool> {
+        let Some((_, path)) = self.stored_path(link)? else {
+            return Ok(false);
+        };
+        let later = self.known.iter().skip(self.by_id[&link.id] + 1);
+        Ok(later
+            .filter_map(|member| Some((member, self.stored_path(member).ok()??.1)))
+            .any(|(member, stored)| {
+                stored.starts_with(&path) && (member.is_directory || stored != path)
+            }))
+    }
+
+    fn remove_link_data(&mut self) -> io::Result<()> {
+        for member in self.known.iter().filter(|member| member.is_link) {
+            if let Some(output) = self.outputs.get_mut(&member.id) {
+                output.file = None;
+                if let Some(path) = &output.path {
+                    remove_if_present(path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn release(&mut self, shared: &Shared) -> io::Result<()> {
+        self.remove_link_data()?;
         for volume in &mut self.volumes {
             volume.hold.clear();
             volume.journal.remove()?;
@@ -2707,6 +2939,35 @@ fn combined(crcs: &BTreeMap<u64, (u64, u32)>, len: u64) -> Option<u32> {
         pos += run;
     }
     (pos == len).then_some(crc)
+}
+
+// Whether two entries are one symbolic link's target, or one file's contents.
+fn same_link(one: &Path, other: &Path) -> bool {
+    match (fs::read_link(one), fs::read_link(other)) {
+        (Ok(one), Ok(other)) => return one == other,
+        (Err(_), Err(_)) => {}
+        _ => return false,
+    }
+    let same = || -> io::Result<bool> {
+        let (one, other) = (File::open(one)?, File::open(other)?);
+        let (len, other_len) = (one.metadata()?.len(), other.metadata()?.len());
+        if len != other_len || !other.metadata()?.is_file() {
+            return Ok(false);
+        }
+        let mut pos = 0;
+        while pos < len {
+            let take = (len - pos).min(COPY_CHUNK) as usize;
+            let mut chunks = (vec![0; take], vec![0; take]);
+            read_at(&one, &mut chunks.0, pos)?;
+            read_at(&other, &mut chunks.1, pos)?;
+            if chunks.0 != chunks.1 {
+                return Ok(false);
+            }
+            pos += take as u64;
+        }
+        Ok(true)
+    };
+    same().unwrap_or(false)
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {

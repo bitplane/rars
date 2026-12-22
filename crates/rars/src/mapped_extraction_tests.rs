@@ -2727,3 +2727,228 @@ fn a_correctly_named_legacy_set_written_in_order_holds_nothing() {
         assert!(extraction.status().held < 500, "volume {volume} at {start}");
     }
 }
+
+#[cfg(unix)]
+fn links(root: &Path) -> BTreeMap<PathBuf, PathBuf> {
+    tree(root)
+        .into_keys()
+        .filter_map(|path| Some((path.clone(), fs::read_link(root.join(&path)).ok()?)))
+        .collect()
+}
+
+#[cfg(unix)]
+fn assert_extracted_as_extractall_does(set: &Set, when: &str) {
+    // These archives leave out some entries' times, which are then when each run made them.
+    let timeless = |tree: Tree| -> Vec<_> {
+        let entries = tree.into_iter();
+        entries
+            .map(|(path, (contents, _, mode))| (path, contents, mode))
+            .collect()
+    };
+    assert_eq!(
+        timeless(tree(&set.out())),
+        timeless(set.expected()),
+        "{when}"
+    );
+    assert_eq!(
+        links(&set.out()),
+        links(&set.root.join("expected")),
+        "{when}"
+    );
+}
+
+#[cfg(unix)]
+fn legacy_link_archive(version: ArchiveVersion, password: Option<&[u8]>) -> Vec<Vec<u8>> {
+    let mut builder = Builder::new(version)
+        .store(true)
+        .password(password.map(<[u8]>::to_vec));
+    let time = Some(crate::Timestamp::from_unix_seconds(1_600_000_000));
+    for (name, target) in [("early", "dir/one.bin"), ("outside", "../../etc/hosts")] {
+        builder
+            .add_unix_symlink(
+                name.as_bytes().to_vec(),
+                target.as_bytes().to_vec(),
+                false,
+                time,
+                Some(0o777),
+            )
+            .unwrap();
+    }
+    builder
+        .add_bytes(
+            b"dir/one.bin".to_vec(),
+            contents(3000, 1),
+            time,
+            Some(0o640),
+        )
+        .unwrap();
+    vec![builder.to_bytes().unwrap()]
+}
+
+// Hard links, a file copy, and symbolic links, one of them leading outside.
+#[cfg(unix)]
+#[test]
+fn every_kind_of_rar5_link_is_made_as_extractall_makes_it() {
+    use std::os::unix::fs::MetadataExt;
+    let archive = include_bytes!("../tests/fixtures/rar50/flat_links.rar").to_vec();
+    for (threads, seed) in [(1, 0), (1, 3), (2, 4), (8, 5), (8, 6)] {
+        let set = Set::new(
+            "mapped-links",
+            vec![archive.clone()],
+            vec!["set.rar".into()],
+        );
+        let (extraction, mapped) = set.open();
+        let mut order = pieces(&set.volumes, 41);
+        if seed > 0 {
+            order = shuffled(order, seed);
+        }
+
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let (set, mapped, order) = (&set, &mapped, &order);
+                scope.spawn(move || {
+                    let mine = order.iter().skip(thread).step_by(threads).copied();
+                    set.write(mapped, &mine.collect::<Vec<_>>());
+                });
+            }
+        });
+
+        let status = extraction.finish().unwrap();
+        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_extracted_as_extractall_does(&set, "links");
+        let made = links(&set.out());
+        assert!(made.contains_key(Path::new("a/sym.txt")));
+        assert!(!made.contains_key(Path::new("a/abs.txt")));
+        let inode = |name: &str| fs::metadata(set.out().join(name)).unwrap().ino();
+        assert_eq!(inode("b/hard.txt"), inode("c/target.txt"));
+        assert_ne!(inode("b/copy.txt"), inode("c/target.txt"));
+        assert!(!extraction
+            .events()
+            .iter()
+            .any(|event| matches!(event, MappedEvent::MemberFailed { .. })));
+        assert_eq!(temporaries(&set), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_symbolic_links_are_made_and_their_volume_still_reads_back() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar40] {
+        let volumes = legacy_link_archive(version, None);
+        let set = Set::new("mapped-legacy-links", volumes, vec!["set.rar".into()]);
+        let (extraction, mapped) = set.open();
+        let order = shuffled(pieces(&set.volumes, 23), 5);
+        set.write(&mapped, &order[1..]);
+        extraction.finish().unwrap();
+        set.write(&mapped, &order[..1]);
+
+        let status = extraction.finish().unwrap();
+
+        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_extracted_as_extractall_does(&set, "legacy links");
+        assert_eq!(links(&set.out()).len(), 1);
+        assert_reads_back(&set, &mapped, &[set.volumes[0].len()], "once complete");
+        drop(mapped);
+        extraction.close(false).unwrap();
+        assert_eq!(set.volume_files_left(), 0);
+        assert_eq!(temporaries(&set), 0);
+    }
+}
+
+#[cfg(all(unix, feature = "encryption"))]
+#[test]
+fn encrypted_legacy_symbolic_links_are_made() {
+    let volumes = legacy_link_archive(ArchiveVersion::Rar40, Some(PASSWORD));
+    let set = Set::new("mapped-legacy-links-aes", volumes, vec!["set.rar".into()])
+        .with_password(PASSWORD);
+    let (extraction, mapped) = set.open();
+
+    set.write(&mapped, &shuffled(pieces(&set.volumes, 23), 5));
+    let status = extraction.finish().unwrap();
+
+    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_extracted_as_extractall_does(&set, "encrypted links");
+}
+
+#[cfg(unix)]
+#[test]
+fn links_made_before_a_restart_are_taken_as_made() {
+    let legacy = legacy_link_archive(ArchiveVersion::Rar40, None);
+    let modern = vec![include_bytes!("../tests/fixtures/rar50/flat_links.rar").to_vec()];
+    for volumes in [legacy, modern] {
+        let set = Set::new("mapped-links-restart", volumes, vec!["set.rar".into()]);
+        let (extraction, mapped) = set.open();
+        let len = set.volumes[0].len();
+        set.write(&mapped, &[(0, 0, len - 1)]);
+        extraction.finish().unwrap();
+        set.write(&mapped, &[(0, len as u64 - 1, 1)]);
+        assert!(extraction.status().complete);
+        // Dropped without a close, as a crash leaves it: the journals are still there.
+        drop(mapped);
+        drop(extraction);
+        assert!(set.volume_files_left() > 0);
+
+        let (extraction, mapped) = set.open();
+        set.write_unreceived(&mapped, &[(0, 0, len)]);
+        let status = extraction.finish().unwrap();
+
+        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_extracted_as_extractall_does(&set, "after a restart");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_with_a_later_member_stored_under_it_gives_way_to_a_directory() {
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    let time = Some(crate::Timestamp::from_unix_seconds(1_600_000_000));
+    builder
+        .add_unix_symlink(b"way".to_vec(), b"dir".to_vec(), true, time, Some(0o777))
+        .unwrap();
+    builder
+        .add_bytes(b"way/in.bin".to_vec(), contents(900, 2), time, Some(0o640))
+        .unwrap();
+    let set = Set::new(
+        "mapped-link-gives-way",
+        vec![builder.to_bytes().unwrap()],
+        vec!["set.rar".into()],
+    );
+    let (extraction, mapped) = set.open();
+
+    set.write(&mapped, &shuffled(pieces(&set.volumes, 50), 3));
+    let status = extraction.finish().unwrap();
+
+    assert!(status.complete && !status.needs_repair, "{status:?}");
+    // The directory's own time is when each run made it.
+    let files = |root: &Path| {
+        let mut files = tree(root);
+        files.retain(|_, (contents, ..)| contents.is_some());
+        files
+    };
+    set.expected();
+    assert_eq!(files(&set.out()), files(&set.root.join("expected")));
+    assert!(links(&set.out()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_never_replaces_what_is_already_there() {
+    let volumes = legacy_link_archive(ArchiveVersion::Rar40, None);
+    let set = Set::new("mapped-link-taken", volumes, vec!["set.rar".into()]);
+    fs::create_dir_all(set.out()).unwrap();
+    fs::write(set.out().join("early"), b"mine").unwrap();
+    let (extraction, mapped) = set.open();
+
+    set.write(&mapped, &pieces(&set.volumes, 500));
+    let status = extraction.finish().unwrap();
+
+    assert!(!status.complete && status.needs_repair, "{status:?}");
+    assert_eq!(fs::read(set.out().join("early")).unwrap(), b"mine");
+    assert!(extraction.events().iter().any(|event| matches!(
+        event,
+        MappedEvent::MemberFailed {
+            reason: MemberFailure::Output(_),
+            ..
+        }
+    )));
+}

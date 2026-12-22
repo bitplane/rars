@@ -84,6 +84,12 @@ impl<'a> DirExtraction<'a> {
         self.engine.mark_of_the_web(archive, policy);
     }
 
+    /// See [`ExtractEngine::made_before`].
+    #[cfg(any(unix, windows))]
+    pub(crate) fn made_before(&mut self, made: &[(std::path::PathBuf, std::path::PathBuf)]) {
+        self.engine.made_before(made);
+    }
+
     /// See [`ExtractEngine::publish_waiter`].
     pub fn publish_waiter(&self) -> impl Fn() + Send + Sync + 'static {
         self.engine.publish_waiter()

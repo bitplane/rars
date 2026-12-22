@@ -235,18 +235,25 @@ pub fn extract_volumes_to_dir(
     })
 }
 
-/// For a set whose other members' data is not in its volumes.
+/// For a set whose other members are in place already: `made`, by stored path.
 #[cfg(any(unix, windows))]
 pub(crate) fn extract_volume_runs_to_dir(
     volumes: &[Archive],
     dir: &Path,
     options: &ExtractDirOptions<'_>,
     runs: &[crate::volume_extract::VolumeSelection],
+    made: &[(PathBuf, PathBuf)],
 ) -> Result<ExtractedDir> {
     let first = volumes
         .first()
         .ok_or(Error::InvalidHeader("volume set is empty"))?;
     extract_into(dir, first, options, |read, outputs| {
+        if !made.is_empty() {
+            outputs
+                .lock()
+                .expect("outputs lock poisoned")
+                .made_before(made);
+        }
         crate::extract_engine::extract_volume_runs(volumes, runs, read, outputs)
     })
 }
