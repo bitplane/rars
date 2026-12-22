@@ -217,6 +217,8 @@ const RAR29_NUL_RUN_IS_PADDING: usize = 16;
 /// `compression_method_for_level` writes for it.
 const RAR20_DEFAULT_LEVEL: u8 = 3;
 const RAR29_AUDIO_SAMPLE_SIZE: usize = 8192;
+/// Sounds often open, pause and end in silence, which says nothing about them.
+const RAR29_AUDIO_SAMPLES: usize = 8;
 /// How much data one RAR 2.9 LZ block covers.
 ///
 /// Every block carries its own Huffman tables, so this is the distance over
@@ -1407,7 +1409,7 @@ fn encode_rar29_filtered_members(
 
 /// How the RAR 2.9 family measures a filter candidate, for the shared search.
 #[derive(Clone, Copy)]
-struct Rar29Search {
+struct Rar29Search<'a> {
     /// Where the data searched starts in its member. The x86 filters convert
     /// a call by its position in the file, so a streamed segment has to be
     /// measured at its own: from 0, every call in a later segment looks
@@ -1417,14 +1419,19 @@ struct Rar29Search {
     /// trial, which only level 5 pays for.
     exhaustive: bool,
     effort: SearchEffort,
+    /// What comes back from afar in the data around the piece searched, and
+    /// which piece that is. `None` where every candidate is coded in full
+    /// after what it can reach.
+    repeats: Option<(&'a FarRepeats<'a>, usize)>,
 }
 
-impl Rar29Search {
+impl<'a> Rar29Search<'a> {
     /// The search over a whole member.
     const MEMBER: Self = Self {
         file_offset: 0,
         exhaustive: false,
         effort: SearchEffort::Full,
+        repeats: None,
     };
 
     /// The search over `data` starting `file_offset` bytes into its member, for
@@ -1435,7 +1442,23 @@ impl Rar29Search {
             file_offset,
             exhaustive: options.optimal_parse_passes > 1,
             effort,
+            repeats: None,
         }
+    }
+
+    fn with_repeats(self, repeats: &'a FarRepeats<'a>, piece: usize) -> Self {
+        Self {
+            repeats: Some((repeats, piece)),
+            ..self
+        }
+    }
+
+    /// Whether delta would let the piece `data` match what it repeats, or what
+    /// repeats it, in a way that this search can't measure.
+    fn misses_repeats(&self, data: &[u8], channels: usize) -> bool {
+        let compares_whole = self.exhaustive || data.len() <= crate::filter_search::TRIAL_SPAN;
+        self.repeats
+            .is_some_and(|(repeats, piece)| repeats.matter(piece, channels, !compares_whole))
     }
 
     fn sample_options(&self, data: &[u8], options: Rar29EncodeOptions) -> Rar29EncodeOptions {
@@ -1542,7 +1565,7 @@ fn differences_look_random(data: &[u8]) -> bool {
         .all(|counts| counts_entropy(counts) > REDUCED_SEARCH_RANDOM_ABOVE_BITS)
 }
 
-impl crate::filter_search::OwnedSearch for Rar29Search {
+impl crate::filter_search::OwnedSearch for Rar29Search<'_> {
     type Options = Rar29EncodeOptions;
 
     fn allowance(&self) -> &Allowance {
@@ -1557,8 +1580,11 @@ impl crate::filter_search::OwnedSearch for Rar29Search {
         }
         for channels in 1..=4 {
             kinds.push(FilterKind::Delta { channels });
-            // Free to ask, and it keeps the screened set from doubling.
-            if is_audio_filter_candidate(data, channels) {
+            // Cheap to ask, and it keeps the screened set from doubling.
+            if is_audio_filter_candidate(data, channels)
+                || (audio_filter_beats_delta(data, channels)
+                    && !self.misses_repeats(data, channels))
+            {
                 kinds.push(FilterKind::Audio { channels });
             }
         }
@@ -1686,6 +1712,7 @@ fn rar29_piece_filters<R: Send>(
     // Each search on its own asks for an encode beside its own per thread.
     // The searches share what is left once each has one.
     let beside = crate::parallel::threads().saturating_sub(at_once.min(starts.len()));
+    let repeats = FarRepeats::new(data, piece, options.max_match_distance);
     let running = std::sync::atomic::AtomicUsize::new(0);
     let admit = |len: usize| {
         let (slot, taken) = EncodeSlot::enter(&running);
@@ -1702,7 +1729,8 @@ fn rar29_piece_filters<R: Send>(
             return Ok(Vec::new());
         }
         let found = crate::filter_search::choose_filter_specs(
-            &Rar29Search::at(file_offset + start, options, effort),
+            &Rar29Search::at(file_offset + start, options, effort)
+                .with_repeats(&repeats, start / piece),
             bytes,
             search_options,
             Some(&|_| !cancelled()),
@@ -1848,10 +1876,11 @@ fn encode_rar29_auto_filtered_member_with_progress(
             // filter suits the member does not depend on how hard the parse
             // tries, and the lazy encode stays in hand in case it codes smaller.
             let lazy = options.with_optimal_parse_passes(0);
+            let repeats = FarRepeats::new(data, data.len(), options.max_match_distance);
             // The member's own charge holds one of the search's encodes.
             // Each one run beside it is charged its own, and only while it runs.
             let (filters, measured) = crate::filter_search::choose_filter_side_by_side(
-                &Rar29Search::at(0, options, effort),
+                &Rar29Search::at(0, options, effort).with_repeats(&repeats, 0),
                 data,
                 lazy,
                 Some(&|walked| {
@@ -2241,6 +2270,8 @@ fn text_sample_offsets(len: usize) -> [usize; 3] {
     ]
 }
 
+/// Whether neighbouring samples lie close together, where the audio filter and
+/// delta both do well.
 fn is_audio_filter_candidate(data: &[u8], channels: usize) -> bool {
     if channels == 0 || channels > 4 || data.len() < channels * 64 {
         return false;
@@ -2275,6 +2306,170 @@ fn is_audio_filter_candidate(data: &[u8], channels: usize) -> bool {
     }
 
     total_delta <= compared * 24 && small_delta * 100 >= compared * 55
+}
+
+/// Whether the audio filter's predictor leaves less to code, in windows spread
+/// over `data`, than the bytes as they are and than the delta filter of the
+/// same width, which the search measures anyway.
+fn audio_filter_beats_delta(data: &[u8], channels: usize) -> bool {
+    if channels == 0 || channels > 4 || data.len() < channels * 64 {
+        return false;
+    }
+    let len = data.len().min(RAR29_AUDIO_SAMPLE_SIZE);
+    let windows = (data.len() / len).min(RAR29_AUDIO_SAMPLES);
+    let (mut plain, mut delta, mut audio) = (0.0, 0.0, 0.0);
+    for index in 0..windows {
+        let start = (data.len() - len) * index / (windows - 1).max(1);
+        let window = &data[start..start + len];
+        let left_by = |kind| {
+            crate::codec::rar29::filtered_members(window, 0, &[FilterSpec::whole(kind)])
+                .map(|filtered| plane_bits(&filtered.data, channels))
+        };
+        let (Ok(delta_bits), Ok(audio_bits)) = (
+            left_by(FilterKind::Delta { channels }),
+            left_by(FilterKind::Audio { channels }),
+        ) else {
+            return false;
+        };
+        plain += plane_bits(window, 1);
+        delta += delta_bits;
+        audio += audio_bits;
+        // Most data shows itself early, though a quiet start says nothing.
+        let sampled = ((index + 1) * len) as f64;
+        if audio > plain * 1.1 && audio > sampled {
+            return false;
+        }
+    }
+    // The planes of noise are short enough to look a little less random than
+    // the whole, so a hair under the plain bytes proves nothing.
+    audio < delta && audio < plain * 0.98
+}
+
+/// The order-0 bits in `data`, which holds one channel after another.
+fn plane_bits(data: &[u8], channels: usize) -> f64 {
+    let mut rest = data;
+    (0..channels)
+        .map(|channel| {
+            let (plane, after) = rest.split_at((data.len() - channel).div_ceil(channels));
+            rest = after;
+            crate::codec::rar29::order0_entropy(plane) * plane.len() as f64
+        })
+        .sum()
+}
+
+/// The stretches of `data` that delta's output repeats further apart than the
+/// samples a filter search packs can show.
+///
+/// Delta codes a loop, a sample played again or a steady tone to the same bytes
+/// each time, and matches reach them across a dictionary. The audio filter
+/// adapts to what it has read, so the same sound comes out of it different
+/// every time. On samples it can win and still pack several times larger.
+struct FarRepeats<'a> {
+    data: &'a [u8],
+    piece: usize,
+    /// How far back a match reaches.
+    reach: usize,
+    /// For one to four channels, what each piece holds.
+    pieces: [std::sync::OnceLock<Vec<PieceRepeats>>; 4],
+}
+
+/// How many of a piece's sampled strings come back from afar.
+#[derive(Clone, Copy, Default)]
+struct PieceRepeats {
+    len: usize,
+    within: usize,
+    /// Shared with another piece, whichever of the two comes first.
+    across: usize,
+}
+
+impl<'a> FarRepeats<'a> {
+    /// No nearer than a trial window is long, and further than the two sides of
+    /// a stereo sound lie apart in delta's output, which are often the same.
+    const FAR: usize = 64 * 1024;
+    /// One string in this many is looked up, picked by its hash, so the same
+    /// string is picked wherever it stands.
+    const SAMPLED: usize = 64;
+    /// Under this share of a piece, one part in so many, the repeats are the
+    /// quiet passages any recording has.
+    const MATTERS: usize = 160;
+
+    fn new(data: &'a [u8], piece: usize, reach: usize) -> Self {
+        Self {
+            data,
+            piece: piece.max(1),
+            reach,
+            pieces: Default::default(),
+        }
+    }
+
+    /// Whether enough of `piece` repeats to settle its filter, with the
+    /// repeats inside it counted only if `within`.
+    fn matter(&self, piece: usize, channels: usize, within: bool) -> bool {
+        if !within && self.data.len() <= self.piece {
+            return false;
+        }
+        let pieces = self.pieces[channels - 1].get_or_init(|| self.count(channels));
+        let found = pieces[piece];
+        let strings = found.across + if within { found.within } else { 0 };
+        strings > found.len / (Self::SAMPLED * Self::MATTERS)
+    }
+
+    /// Looks up twelve-byte strings of delta's output by their last eight
+    /// bytes. Those that last came up nearby don't count, as a sample shows
+    /// them: a quiet passage is made of the same few strings throughout.
+    fn count(&self, channels: usize) -> Vec<PieceRepeats> {
+        let strings = self.data.len().min(self.reach) / Self::SAMPLED;
+        let slots = (strings * 2).next_power_of_two();
+        // Where each string last ended, and a check on all twelve bytes.
+        let mut last = vec![(0u32, 0u32); slots];
+        let mut pieces: Vec<PieceRepeats> = self
+            .data
+            .chunks(self.piece)
+            .map(|piece| PieceRepeats {
+                len: piece.len(),
+                ..PieceRepeats::default()
+            })
+            .collect();
+        let longest = crate::codec::rar29::MAX_VM_DELTA_FILTER_BLOCK_SIZE;
+        let mut coded = 0usize;
+        for (index, piece) in self.data.chunks(self.piece).enumerate() {
+            for block in piece.chunks(longest - longest % channels) {
+                for channel in 0..channels {
+                    let mut previous = 0u8;
+                    let mut string = 0u128;
+                    for &byte in block.iter().skip(channel).step_by(channels) {
+                        string = (string << 8) | u128::from(previous.wrapping_sub(byte));
+                        previous = byte;
+                        coded += 1;
+                        let tail = string as u64;
+                        let hash = tail.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        if hash >> (u64::BITS - Self::SAMPLED.ilog2()) != 0 {
+                            continue;
+                        }
+                        let before = u64::from((string >> 64) as u32);
+                        let check = (tail ^ before.wrapping_mul(0xd6e8_feb8_6659_fd93))
+                            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        // Never the check of an empty slot.
+                        let check = (check >> 32) as u32 | 1;
+                        let slot = &mut last[(hash >> 32) as usize & (slots - 1)];
+                        let (seen, seen_check) = std::mem::replace(slot, (coded as u32, check));
+                        let distance = (coded as u32).wrapping_sub(seen) as usize;
+                        if seen_check != check || !(Self::FAR..=self.reach).contains(&distance) {
+                            continue;
+                        }
+                        let source = (coded - distance - 1) / self.piece;
+                        if source == index {
+                            pieces[index].within += 1;
+                        } else {
+                            pieces[index].across += 1;
+                            pieces[source].across += 1;
+                        }
+                    }
+                }
+            }
+        }
+        pieces
+    }
 }
 
 /// One member, however the caller supplied it.
@@ -6650,7 +6845,7 @@ mod tests {
         use crate::codec::workspace::{Allowance, Buffer};
         use crate::filter_search::{OwnedSearch, SearchSettings};
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        struct Longest(super::Rar29Search, AtomicUsize);
+        struct Longest(super::Rar29Search<'static>, AtomicUsize);
         impl OwnedSearch for Longest {
             type Options = super::Rar29EncodeOptions;
             fn allowance(&self) -> &Allowance {
@@ -6929,6 +7124,40 @@ mod tests {
             );
         }
         assert!(!super::SearchEffort::Full.skips(&noise));
+    }
+
+    /// A sound that comes back in a later piece is left to delta in both,
+    /// though neither piece repeats anything itself, and at any thread count.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_sound_that_comes_back_in_a_later_piece_gets_no_audio_filter() {
+        let piece = 320 * 1024;
+        let once = crate::test_data::loud_high_tones(2 * piece);
+        let twice = once[..piece].repeat(2);
+        let effort = super::SearchEffort::Full;
+        for level in [3, 5] {
+            let options = super::rar29_encode_options_for_level(Some(level)).unwrap();
+            let audio_pieces = |data: &[u8], threads: usize| {
+                let specs = crate::parallel::private_pool(threads).install(|| {
+                    super::rar29_piece_filters(data, 0, options, effort, piece, &|| false, &|_| {
+                        Some(())
+                    })
+                    .unwrap()
+                });
+                specs
+                    .iter()
+                    .filter(|spec| matches!(spec.kind, crate::FilterKind::Audio { .. }))
+                    .count()
+            };
+            assert_eq!(audio_pieces(&once, 2), 2, "level {level}");
+            for threads in [1, 2, 8] {
+                let found = audio_pieces(&twice, threads);
+                assert_eq!(found, 0, "level {level}, {threads} threads");
+            }
+        }
     }
 
     /// Level 1 searches its pieces at once, finds the filter the samples
@@ -7335,6 +7564,55 @@ mod tests {
         let parsed = crate::rar15_40::Archive::parse(archive).unwrap();
         let size = parsed.files().nth(index).unwrap().pack_size;
         size
+    }
+
+    #[test]
+    fn the_search_finds_the_audio_filter_on_loud_high_tones() {
+        use crate::{FilterKind, FilterPolicy, MemberCoding};
+        let data = crate::test_data::loud_high_tones(256 * 1024);
+        let members = entries(&[("tones.raw", &data)]);
+        for level in [3, 5] {
+            let mut options = rar40();
+            options.compression_level = Some(level);
+            let packed = |coding| pack_size(&in_memory_with(&members, options, coding), 0);
+            let audio = packed(named(FilterKind::Audio { channels: 1 }));
+            let delta = packed(named(FilterKind::Delta { channels: 1 }));
+            let plain = packed(MemberCoding::Filtered(FilterPolicy::None));
+            assert!(
+                audio * 10 < delta.min(plain) * 9,
+                "level {level}: audio {audio}, delta {delta}, plain {plain}"
+            );
+            let searched = packed(MemberCoding::Compressed);
+            assert!(
+                searched <= audio,
+                "level {level}: {searched} against {audio}"
+            );
+        }
+    }
+
+    /// On samples the audio filter wins, but delta's output repeats further
+    /// apart than a sample is long, and packs smaller whole.
+    #[test]
+    fn the_search_leaves_a_clean_tone_to_delta() {
+        use crate::{FilterKind, MemberCoding};
+        let data = crate::test_data::clean_tone(512 * 1024);
+        let members = entries(&[("tone.raw", &data)]);
+        for level in [1, 2, 3, 5] {
+            let mut options = rar40();
+            options.compression_level = Some(level);
+            let packed = |coding| pack_size(&in_memory_with(&members, options, coding), 0);
+            let audio = packed(named(FilterKind::Audio { channels: 2 }));
+            let delta = packed(named(FilterKind::Delta { channels: 2 }));
+            assert!(
+                delta * 5 < audio * 4,
+                "level {level}: delta {delta}, audio {audio}"
+            );
+            let searched = packed(MemberCoding::Compressed);
+            assert!(
+                searched * 100 < delta * 101,
+                "level {level}: {searched} against {delta}"
+            );
+        }
     }
 
     #[test]
@@ -9925,7 +10203,7 @@ mod tests {
     }
 
     use super::{
-        encode_rar29_auto_filtered_member, encode_rar29_filtered_member,
+        audio_filter_beats_delta, encode_rar29_auto_filtered_member, encode_rar29_filtered_member,
         encode_rar29_filtered_members, is_audio_filter_candidate, rar20_encode_options_for_options,
         rar29_encode_options_for_options, FilterKind, FilterSpec,
     };
@@ -10185,6 +10463,35 @@ mod tests {
     }
 
     #[test]
+    fn the_audio_filter_beats_delta_on_loud_high_tones() {
+        let mono = crate::test_data::loud_high_tones(32 * 1024);
+        assert!(audio_filter_beats_delta(&mono, 1));
+        assert!(!audio_filter_beats_delta(&mono, 0));
+        assert!(!audio_filter_beats_delta(&mono, 5));
+        assert!(!audio_filter_beats_delta(&mono[..63], 1));
+
+        let stereo: Vec<u8> = mono
+            .iter()
+            .zip(mono[1000..].iter())
+            .flat_map(|(&left, &right)| [left, right])
+            .collect();
+        assert!(audio_filter_beats_delta(&stereo, 2));
+    }
+
+    #[test]
+    fn the_audio_filter_does_not_beat_delta_on_steady_slopes() {
+        let mut data = Vec::new();
+        for sample in 0..4096i16 {
+            let left = sample.wrapping_mul(3).wrapping_add(200);
+            let right = sample.wrapping_mul(3).wrapping_sub(200);
+            data.extend_from_slice(&left.to_le_bytes());
+            data.extend_from_slice(&right.to_le_bytes());
+        }
+        assert!(!audio_filter_beats_delta(&data, 4));
+        assert!(!audio_filter_beats_delta(&vec![0; 32 * 1024], 1));
+    }
+
+    #[test]
     fn rar15_unix_directory_and_file_modes_become_dos_attributes() {
         use crate::ArchiveVersion;
 
@@ -10245,6 +10552,7 @@ mod tests {
 
         for channels in 1..=4 {
             assert!(!is_audio_filter_candidate(&data, channels));
+            assert!(!audio_filter_beats_delta(&data, channels));
         }
     }
 
