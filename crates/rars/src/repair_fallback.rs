@@ -408,6 +408,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "encryption")]
+    fn an_open_archive_with_encrypted_headers_is_repaired_without_the_password() {
+        let original = include_bytes!("../tests/fixtures/rar50/rar723_unix_hp_qo_rr.rar");
+        let options = ArchiveReadOptions::with_password(b"rars");
+        let parsed = crate::rar50::Archive::parse_with_options(original, options).unwrap();
+        let data = parsed.files().next().unwrap().block.data_range.clone();
+        let mut damaged = original.to_vec();
+        damaged[data.start] ^= 1;
+        let archive = ArchiveReader::read_with_options(&damaged, options).unwrap();
+        let dir = crate::scratch::case("repair-without-password");
+        let out = dir.join("repaired.rar");
+        let report = archive
+            .repair_recovery_to_path_with_options(&out, ArchiveReadOptions::new())
+            .unwrap();
+        assert!(report.data_repaired);
+        assert!(std::fs::read(&out).unwrap() == original);
+    }
+
+    #[test]
     fn a_missing_end_is_rebuilt_beside_other_damage() {
         let original = recoverable();
         let (record, _) = record_chunks(&original);
