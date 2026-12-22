@@ -1304,7 +1304,7 @@ fn encode_rar29_ppmd_member(
             best = Some(packed);
         }
     }
-    best.ok_or(Error::InvalidArgument("no PPMd model to code with"))
+    best.ok_or(Error::WriterFailure("no PPMd model to code with"))
 }
 
 /// Whether this level is willing to encode the member twice to choose an engine.
@@ -2513,10 +2513,11 @@ fn member_workspace(
             Rar29Coded::Member,
         ));
     }
-    let dictionary =
-        dictionary_size_for_options(options).unwrap_or(RAR29_MAX_DICTIONARY_SIZE) as u64;
+    let dictionary = dictionary_size_for_options(options) as u64;
+    // The member and its packed form. RAR 1.5 and 2.0 index and parse a
+    // bounded stretch of the member, which `coder_workspace` charges.
     unpacked
-        .saturating_mul(held_per_byte(options))
+        .saturating_mul(2)
         .saturating_add(coder_workspace(options, Some(unpacked), dictionary, 12))
         .saturating_add(CODER_SCRATCH)
 }
@@ -2667,8 +2668,7 @@ fn rar29_ppmd_workspace(
         true => model,
         false => 0,
     };
-    let dictionary =
-        dictionary_size_for_options(options).unwrap_or(RAR29_MAX_DICTIONARY_SIZE) as u64;
+    let dictionary = dictionary_size_for_options(options) as u64;
     let reach = usize::try_from(len.min(dictionary)).unwrap_or(usize::MAX);
     let filtered = match coding {
         MemberCoding::Filtered(FilterPolicy::Explicit(_)) => len,
@@ -2756,13 +2756,6 @@ fn coder_workspace(
     dictionary
         .saturating_mul(dictionary_factor)
         .saturating_add(coding)
-}
-
-/// Bytes held per member byte while it is coded: the member and its packed
-/// form. RAR 1.5 and 2.0 index and parse a bounded stretch of the member,
-/// which [`coder_workspace`] charges.
-fn held_per_byte(_options: WriterOptions) -> u64 {
-    2
 }
 
 /// Codes one member, holding its bytes only while it is being coded.
@@ -2977,13 +2970,9 @@ fn encode_measured<'a>(
         )?,
     };
     // A store verdict writes the member's own bytes: moved when this write
-    // loaded them, and the caller's as they stand. Bytes borrowed from a
-    // source are copied: storing them from the source reads it again.
+    // loaded them, and the caller's as they stand.
     let mut packed = match (payload.method, data) {
         (0x30, std::borrow::Cow::Owned(data)) => data,
-        (0x30, std::borrow::Cow::Borrowed(data)) if member.bytes.source().is_some() => {
-            data.to_vec()
-        }
         (0x30, std::borrow::Cow::Borrowed(_)) => {
             if let Some(permit) = &mut held {
                 permit.shrink_to(WRITE_WORKSPACE);
@@ -3175,7 +3164,7 @@ fn streamed_engine(
 ) -> Result<StreamedEngine> {
     let (&first, larger) = models
         .split_first()
-        .ok_or(Error::InvalidArgument("no PPMd model to code with"))?;
+        .ok_or(Error::WriterFailure("no PPMd model to code with"))?;
     if options.method == Rar29Method::Ppmd {
         let escapes = encode_options.max_match_distance;
         if larger.is_empty() {
@@ -3262,9 +3251,7 @@ fn trials_engines(options: WriterOptions) -> bool {
 
 /// As much as one segment of the streamed LZ parse codes.
 fn engine_sample_len(options: WriterOptions) -> usize {
-    dictionary_size_for_options(options)
-        .unwrap_or(RAR29_MAX_DICTIONARY_SIZE)
-        .saturating_mul(4)
+    dictionary_size_for_options(options).saturating_mul(4)
 }
 
 /// [`text_score`] on the same windows, read without loading the member.
@@ -3293,8 +3280,7 @@ fn sampled_text(bytes: &MemberBytes<'_>, len: u64) -> Result<TextScore> {
 /// and its model when `ppmd` says it has or will have one. LZ is
 /// [`Rar29StreamedLz::workspace`].
 fn streamed_workspace(options: WriterOptions, coding: &MemberCoding, ppmd: PpmdHeld) -> u64 {
-    let dictionary =
-        dictionary_size_for_options(options).unwrap_or(RAR29_MAX_DICTIONARY_SIZE) as u64;
+    let dictionary = dictionary_size_for_options(options) as u64;
     if !options.target.is_rar29_format() {
         // A window, the parse of each block in a batch, and a chain's history.
         return coder_workspace(options, None, dictionary, 2).saturating_add(CODER_SCRATCH);
@@ -3516,7 +3502,7 @@ impl StreamedOut for InPlace<'_, '_> {
             self.header_at,
             self.header_len,
             &header,
-            Error::InvalidArgument("legacy file header changed length when patched"),
+            Error::WriterFailure("legacy file header changed length when patched"),
         )
     }
 }
@@ -3537,7 +3523,7 @@ struct Spooled<'o, 'm> {
 
 impl Spooled<'_, '_> {
     fn spool(&mut self) -> Result<&mut crate::streaming::Spool> {
-        self.spool.as_mut().ok_or(Error::InvalidArgument(
+        self.spool.as_mut().ok_or(Error::WriterFailure(
             "spooled member written before it began",
         ))
     }
@@ -3567,11 +3553,11 @@ impl StreamedOut for Spooled<'_, '_> {
         let continuation = self.continues && sizes.method != 0x30;
         let header = member_header(self.member, self.options, continuation, self.salt, sizes)?;
         write_header(self.output, &header, self.header_key)?;
-        let mut spool = self.spool.take().ok_or(Error::InvalidArgument(
+        let mut spool = self.spool.take().ok_or(Error::WriterFailure(
             "spooled member finished before it began",
         ))?;
         if spool.len() != sizes.packed_size {
-            return Err(Error::InvalidArgument(
+            return Err(Error::WriterFailure(
                 "spooled member is not the size its header gives",
             ));
         }
@@ -4445,7 +4431,7 @@ fn rar29_encode_options_for_level(level: Option<u8>) -> Result<Rar29EncodeOption
 
 fn rar29_encode_options_for_options(options: WriterOptions) -> Result<Rar29EncodeOptions> {
     Ok(rar29_encode_options_for_level(options.compression_level)?
-        .with_max_match_distance(dictionary_size_for_options(options)?))
+        .with_max_match_distance(dictionary_size_for_options(options)))
 }
 
 /// RAR 2.0 levels: which parse, how many candidates it searches per position,
@@ -4486,7 +4472,7 @@ fn rar20_encode_options_for_level(level: Option<u8>) -> Result<Rar20EncodeOption
 
 fn rar20_encode_options_for_options(options: WriterOptions) -> Result<Rar20EncodeOptions> {
     Ok(rar20_encode_options_for_level(options.compression_level)?
-        .with_max_match_distance(dictionary_size_for_options(options)?))
+        .with_max_match_distance(dictionary_size_for_options(options)))
 }
 
 fn rar20_solid_encode_options(options: WriterOptions) -> Result<Rar20EncodeOptions> {
@@ -4552,15 +4538,14 @@ fn rar29_default_dictionary_size(target: ArchiveVersion) -> usize {
     }
 }
 
-fn dictionary_size_for_options(options: WriterOptions) -> Result<usize> {
+fn dictionary_size_for_options(options: WriterOptions) -> usize {
     options
         .dictionary_size
-        .map(Ok)
-        .unwrap_or_else(|| Ok(rar29_default_dictionary_size(options.target)))
+        .unwrap_or_else(|| rar29_default_dictionary_size(options.target))
 }
 
 fn dictionary_flags_for_options(options: WriterOptions) -> Result<u16> {
-    dictionary_flags_for_size(dictionary_size_for_options(options)?)
+    dictionary_flags_for_size(dictionary_size_for_options(options))
 }
 
 pub(crate) fn validate_dictionary_size(size: u64) -> Result<()> {
@@ -11147,7 +11132,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error,
-            Error::InvalidArgument("legacy file header changed length when patched")
+            Error::WriterFailure("legacy file header changed length when patched")
         );
         assert_eq!(output.into_inner(), unpatched.into_inner());
     }

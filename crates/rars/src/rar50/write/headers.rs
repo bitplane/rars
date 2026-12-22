@@ -165,24 +165,14 @@ fn join_record(parts: &[&[u8]], resources: &WriterResources) -> Result<Bytes> {
 }
 
 impl HeaderImage<'_> {
-    fn render(
-        &self,
-        keys: Option<&Rar50Keys>,
-        data: &[u8],
-        resources: &WriterResources,
-    ) -> Result<Bytes> {
-        self.render_with_iv(keys, None, data, resources)
-    }
-
     fn render_with_iv(
         &self,
         keys: Option<&Rar50Keys>,
         iv: Option<[u8; 16]>,
-        data: &[u8],
         resources: &WriterResources,
     ) -> Result<Bytes> {
-        let mut out = Bytes::zeroed(self.image_len(keys.is_some(), data.len())?, resources)?;
-        self.render_into_with_iv(keys, iv, data, &mut out)?;
+        let mut out = Bytes::zeroed(self.header_len(keys.is_some())?, resources)?;
+        self.render_into_with_iv(keys, iv, &mut out)?;
         Ok(out)
     }
 }
@@ -200,9 +190,9 @@ pub(super) fn block_header_image(
     keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<Bytes> {
-    HeaderImage::new(header_type, flags, data_size, type_specific, extra)?.render(
+    HeaderImage::new(header_type, flags, data_size, type_specific, extra)?.render_with_iv(
         keys.map(|keys| &keys.keys),
-        &[],
+        None,
         resources,
     )
 }
@@ -215,7 +205,6 @@ pub(super) fn write_block(
     data_size: Option<u64>,
     type_specific: &[u8],
     extra: &[u8],
-    data: &[u8],
     resources: &WriterResources,
 ) -> Result<()> {
     let header = block_header_image(
@@ -227,9 +216,7 @@ pub(super) fn write_block(
         None,
         resources,
     )?;
-    out.append(&header)?;
-    out.append(data)?;
-    Ok(())
+    out.append(&header)
 }
 
 #[cfg(test)]
@@ -240,8 +227,7 @@ mod tests {
     fn block_header_admission_failure_leaves_output_empty() {
         let resources = WriterResources::default().with_max_preparation_bytes(0);
         let mut output = Bytes::new(&resources);
-        let error =
-            write_block(&mut output, HEAD_MAIN, 0, None, &[], &[], &[], &resources).unwrap_err();
+        let error = write_block(&mut output, HEAD_MAIN, 0, None, &[], &[], &resources).unwrap_err();
         assert!(matches!(
             error,
             Error::WriterPreparationLimitExceeded {
@@ -525,7 +511,6 @@ fn archive_header_block(
         return HeaderImage::new(header_type, flags, None, type_specific, extra)?.render_with_iv(
             Some(&keys.keys),
             iv,
-            &[],
             resources,
         );
     }
@@ -537,7 +522,6 @@ fn archive_header_block(
         None,
         type_specific,
         extra,
-        &[],
         resources,
     )?;
     Ok(out)
@@ -635,7 +619,6 @@ pub(super) fn write_head_crypt(
         0,
         None,
         specific.as_slice(),
-        &[],
         &[],
         resources,
     )
@@ -752,7 +735,7 @@ pub(super) fn prepared_header_image_at_least(
         }
         // A vint holds 64 bits in ten bytes and readers take no more.
         if width >= 10 || data_size.is_none() {
-            return Err(Error::InvalidArgument(
+            return Err(Error::WriterFailure(
                 "RAR 5 header cannot be padded to cover the one before it",
             ));
         }
@@ -760,7 +743,7 @@ pub(super) fn prepared_header_image_at_least(
     };
     let length = image.header_len(keys.is_some())?;
     let charge = resources.reserve_prepared_header(length as u64)?;
-    let bytes = image.render_with_iv(keys.map(|keys| &keys.keys), iv, &[], resources)?;
+    let bytes = image.render_with_iv(keys.map(|keys| &keys.keys), iv, resources)?;
     Ok(PreparedHeader {
         bytes,
         _charge: charge,
@@ -780,14 +763,14 @@ pub(super) fn repeated_header_image(
     resources: &crate::WriterResources,
 ) -> Result<Bytes> {
     let image = HeaderImage::new(header_type, flags, data_size, type_specific, extra)?;
-    let mut out = Bytes::zeroed(image.image_len(keys.is_some(), 0)?, resources)?;
+    let mut out = Bytes::zeroed(image.header_len(keys.is_some())?, resources)?;
     let iv: Option<[u8; 16]> = match (keys, prepared.get(..16)) {
         (Some(_), Some(iv)) => Some(iv.try_into().expect("sixteen bytes")),
         _ => None,
     };
-    image.render_into_with_iv(keys.map(|keys| &keys.keys), iv, &[], &mut out)?;
+    image.render_into_with_iv(keys.map(|keys| &keys.keys), iv, &mut out)?;
     if out.len() != prepared.len() {
-        return Err(Error::InvalidArgument(
+        return Err(Error::WriterFailure(
             "RAR 5 header changed length when patched",
         ));
     }
@@ -815,7 +798,7 @@ pub(super) fn reserved_header_image(
         type_specific,
         extra,
     )?;
-    image.render_with_iv(keys.map(|keys| &keys.keys), iv, &[], resources)
+    image.render_with_iv(keys.map(|keys| &keys.keys), iv, resources)
 }
 
 #[cfg(test)]
@@ -850,7 +833,7 @@ mod prepared_header_tests {
         .unwrap_err();
         assert_eq!(
             error,
-            Error::InvalidArgument("RAR 5 header changed length when patched")
+            Error::WriterFailure("RAR 5 header changed length when patched")
         );
     }
 
@@ -1149,39 +1132,31 @@ mod image_tests {
 
     #[test]
     #[cfg(feature = "encryption")]
-    fn encrypted_images_match_buffered_ciphertext_and_leave_trailing_data_plain() {
+    fn encrypted_images_match_buffered_ciphertext() {
         let keys = header_encryption_keys(&mut WriteKeys::default(), b"secret").unwrap();
         for size in [0, 1, 15, 16, 17, 127, 128, 16384] {
             let specific = vec![0x35; size];
-            let data = b"unencrypted trailing payload";
-            let actual = HeaderImage::new(
-                u64::MAX,
-                HFL_EXTRA,
-                Some(data.len() as u64),
-                &specific,
-                b"extra",
-            )
-            .unwrap()
-            .render(Some(&keys.keys), data, &crate::WriterResources::default())
-            .unwrap();
+            let image = |keys| {
+                block_header_image(
+                    u64::MAX,
+                    HFL_EXTRA,
+                    Some(28),
+                    &specific,
+                    b"extra",
+                    keys,
+                    &crate::WriterResources::default(),
+                )
+                .unwrap()
+            };
+            let actual = image(Some(&keys));
             let iv = actual[..16].try_into().unwrap();
-            let expected = block_header_image(
-                u64::MAX,
-                HFL_EXTRA,
-                Some(data.len() as u64),
-                &specific,
-                b"extra",
-                None,
-                &crate::WriterResources::default(),
-            )
-            .unwrap();
+            let expected = image(None);
             let mut expected = expected.to_vec();
             expected.resize(expected.len().div_ceil(16) * 16, 0);
             Rar50Cipher::new(keys.keys.key, iv)
                 .encrypt_in_place(&mut expected)
                 .unwrap();
-            assert_eq!(&actual[16..16 + expected.len()], expected.as_slice());
-            assert_eq!(&actual[16 + expected.len()..], data);
+            assert_eq!(&actual[16..], expected.as_slice());
             assert_eq!(actual.capacity(), actual.len());
         }
     }

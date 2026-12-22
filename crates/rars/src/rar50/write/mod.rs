@@ -2753,10 +2753,10 @@ mod tests {
             Some(packed.len() as u64),
             &specific,
             &extra,
-            &packed,
             &crate::WriterResources::default(),
         )
         .unwrap();
+        archive.extend_from_slice(&packed);
         archive.extend_from_slice(&end_header_block(0, None, &resources).unwrap());
 
         let parsed = Archive::parse(&archive).unwrap();
@@ -2834,10 +2834,10 @@ mod tests {
             Some(packed.len() as u64),
             &specific,
             &extra,
-            &packed,
             &crate::WriterResources::default(),
         )
         .unwrap();
+        archive.extend_from_slice(&packed);
         archive.extend_from_slice(&end_header_block(0, None, &resources).unwrap());
 
         let parsed = Archive::parse(&archive).unwrap();

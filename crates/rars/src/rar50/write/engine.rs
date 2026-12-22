@@ -752,7 +752,7 @@ fn emit_archive<'a>(
             main_at,
             main_len,
             &main,
-            Error::InvalidArgument("RAR 5 locator offset outgrew its reserved width"),
+            Error::WriterFailure("RAR 5 locator offset outgrew its reserved width"),
         )?;
         if let Some((payload, checksum)) = quick_open {
             let header = quick_open_header(
@@ -1084,7 +1084,7 @@ fn emit_block(
         (Some(patch), Some(index), Some(output)) => Some((patch, index, output.stream_position()?)),
         (None, ..) => None,
         _ => {
-            return Err(Error::InvalidArgument(
+            return Err(Error::WriterFailure(
                 "RAR 5 member header can only be patched in a seekable archive",
             ))
         }
@@ -1125,7 +1125,7 @@ fn emit_block(
                 header_keys,
                 resources,
             )?;
-            let changed = Error::InvalidArgument("RAR 5 header changed length when patched");
+            let changed = Error::WriterFailure("RAR 5 header changed length when patched");
             let len = prepared.len() as u64;
             let output = sink
                 .as_seekable()
@@ -1138,7 +1138,7 @@ fn emit_block(
         }
         (None, None) => None,
         _ => {
-            return Err(Error::InvalidArgument(
+            return Err(Error::WriterFailure(
                 "RAR 5 member was hashed on its copy without a header to patch",
             ))
         }
@@ -1802,7 +1802,7 @@ impl InPlace {
             return Ok(None);
         }
         if closed.packed_len != self.written {
-            return Err(Error::InvalidArgument(
+            return Err(Error::WriterFailure(
                 "RAR 5 member packed in place is not the size written",
             ));
         }
@@ -1829,7 +1829,7 @@ impl InPlace {
             self.header_at,
             self.header_len as u64,
             &header,
-            Error::InvalidArgument("RAR 5 header changed length when patched"),
+            Error::WriterFailure("RAR 5 header changed length when patched"),
         )?;
         Ok(Some(header))
     }
@@ -4356,7 +4356,7 @@ impl<'a> VolumeInPlace<'a> {
             return self.cutter.store(writer, stored);
         }
         if closed.packed_len != self.taken {
-            return Err(Error::InvalidArgument(
+            return Err(Error::WriterFailure(
                 "RAR 5 member packed in place is not the size written",
             ));
         }
