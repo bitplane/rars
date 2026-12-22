@@ -1533,6 +1533,28 @@ impl std::io::Seek for RepairedPrefix<'_> {
 }
 
 impl Rev5Volume {
+    pub(crate) fn has_signature(input: &[u8]) -> bool {
+        input.starts_with(REV5_SIGNATURE)
+    }
+
+    /// The volume of the set that `data` is, by its size and CRC, trying
+    /// `named` first.
+    pub(crate) fn place(&self, named: Option<usize>, data: &[u8]) -> Option<usize> {
+        let len = data.len() as u64;
+        if self
+            .data_volumes
+            .iter()
+            .all(|volume| volume.file_size != len)
+        {
+            return None;
+        }
+        let crc = crc32(data);
+        let is = |volume: &Rev5DataVolume| volume.file_size == len && volume.crc32 == crc;
+        named
+            .filter(|&index| self.data_volumes.get(index).is_some_and(is))
+            .or_else(|| self.data_volumes.iter().position(is))
+    }
+
     pub fn parse(input: &[u8]) -> Result<Self> {
         let (meta, payload_range) = Rev5VolumeMeta::parse_with_payload_range(input)?;
         let payload = &input[payload_range];
@@ -1563,7 +1585,7 @@ impl Rev5VolumeMeta {
     }
 
     fn parse_with_payload_range(input: &[u8]) -> Result<(Self, Range<usize>)> {
-        if !input.starts_with(REV5_SIGNATURE) {
+        if !Rev5Volume::has_signature(input) {
             return Err(Error::UnsupportedSignature);
         }
         if input.len() < 16 {
@@ -1678,6 +1700,11 @@ impl From<Rev5Volume> for Rev5VolumeMeta {
     }
 }
 
+/// Rebuilds missing and damaged volumes of a RAR 5 set from its recovery
+/// volumes, and hands every volume of the set to `write` in order. A volume is
+/// damaged when it does not match its size and checksum in `recovery_volumes`.
+///
+/// [`crate::VolumeRepair`] reads and places the files of a set too.
 pub fn repair_rev5_volumes_to<F>(
     data_volumes: &[Option<&[u8]>],
     recovery_volumes: &[Rev5Volume],

@@ -155,6 +155,14 @@ pub enum Error {
         parse: Box<Error>,
         repair: Box<Error>,
     },
+    /// A [volume set repair](crate::VolumeRepair) that failed without the
+    /// recovery volumes too damaged to use. `files` holds their names, as
+    /// given, or `file 3` for the third file added when it had none.
+    /// Classified as `source` is.
+    DamagedRecoveryVolumes {
+        files: Vec<String>,
+        source: Box<Error>,
+    },
     AtArchiveOffset {
         offset: usize,
         source: Box<Error>,
@@ -370,6 +378,9 @@ impl std::fmt::Display for Error {
             Self::InputSymlink => f.write_str("input is a symlink; refusing to follow it"),
             Self::UnsafePath(msg) | Self::SourceChanged(msg) | Self::WriterFailure(msg) => f.write_str(msg),
             Self::RepairFallbackFailed { parse, repair } => write!(f, "failed to parse archive: {parse}; raw inline recovery repair also failed: {repair}"),
+            Self::DamagedRecoveryVolumes { files, source } => {
+                write!(f, "{source}; damaged recovery volumes left out: '{}'", files.join("', '"))
+            }
             Self::AtArchiveOffset { offset, source } => {
                 write!(f, "at archive offset {offset:#x}: {source}")
             }
@@ -545,7 +556,8 @@ impl std::error::Error for Error {
         match self {
             Self::AtArchiveOffset { source, .. }
             | Self::AtEntry { source, .. }
-            | Self::InVolume { source, .. } => Some(source),
+            | Self::InVolume { source, .. }
+            | Self::DamagedRecoveryVolumes { source, .. } => Some(source),
             Self::Codec(source) => Some(source),
             Self::Rar3Recovery(source) => Some(source),
             Self::Rar5Recovery(source) => Some(source),
@@ -675,8 +687,9 @@ impl Error {
 
     /// Which limit refused the operation and its numbers, looking through
     /// context wrappers; None when the error isn't a limit's, or the limit
-    /// carries no numbers. For [`Error::RepairFallbackFailed`] they are the
-    /// repair error's, as its kind is.
+    /// carries no numbers. For [`Error::RepairFallbackFailed`] and
+    /// [`Error::DamagedRecoveryVolumes`] they are those of the error that gave
+    /// it its kind.
     pub fn limit_detail(&self) -> Option<LimitDetail> {
         let detail = |kind, limit, required, used| {
             Some(LimitDetail {
@@ -766,6 +779,7 @@ impl Error {
                 required,
             }) => detail(LimitKind::RecoveryWorkspace, limit, required, None),
             Self::RepairFallbackFailed { ref repair, .. } => repair.limit_detail(),
+            Self::DamagedRecoveryVolumes { ref source, .. } => source.limit_detail(),
             _ => None,
         }
     }
@@ -832,6 +846,7 @@ impl Error {
             Self::SourceChanged(_) => ErrorKind::SourceChanged,
             Self::WriterFailure(_) => ErrorKind::WriterFailure,
             Self::RepairFallbackFailed { repair, .. } => repair.kind(),
+            Self::DamagedRecoveryVolumes { source, .. } => source.kind(),
             Self::TooShort
             | Self::InvalidHeader(_)
             | Self::MissingVolume

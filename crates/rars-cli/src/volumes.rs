@@ -1,14 +1,8 @@
 use crate::CliResult;
-use rars::crc32::crc32;
 use rars::volume_name::{self, VolumeNaming};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-
-pub(crate) fn volume_part_path(first_path: &Path, index: usize) -> CliResult<PathBuf> {
-    Ok(rars::volume_name::old_style(first_path, index)
-        .ok_or("old-style volume names run out after .z99")?)
-}
 
 pub(crate) fn sort_volume_paths(paths: &mut [PathBuf]) {
     paths.sort_by(|a, b| {
@@ -89,74 +83,6 @@ fn volume_sort_key(path: &Path) -> Option<usize> {
         .index
 }
 
-pub(crate) fn path_has_extension(path: &Path, extension: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
-}
-
-pub(crate) fn parse_rar3_rev_volume(
-    path: &Path,
-    bytes: &[u8],
-) -> Option<(usize, usize, usize, Vec<u8>)> {
-    if let Some((recovery_index, recovery_count, data_count)) = parse_rar3_new_style_rev(bytes) {
-        let mut payload = bytes[..bytes.len() - 7].to_vec();
-        payload.extend_from_slice(&[0; 7]);
-        return Some((recovery_index, recovery_count, data_count, payload));
-    }
-    let (recovery_index, recovery_count, data_count) = parse_rar3_old_style_rev_name(path)?;
-    Some((recovery_index, recovery_count, data_count, bytes.to_vec()))
-}
-
-fn parse_rar3_new_style_rev(bytes: &[u8]) -> Option<(usize, usize, usize)> {
-    if bytes.len() < 7 {
-        return None;
-    }
-    let trailer = &bytes[bytes.len() - 7..];
-    let stored_crc = u32::from_le_bytes([trailer[3], trailer[4], trailer[5], trailer[6]]);
-    if crc32(&bytes[..bytes.len() - 4]) != stored_crc {
-        return None;
-    }
-    let recovery_index = usize::from(trailer[2]);
-    let recovery_count = usize::from(trailer[1]) + 1;
-    let data_count = usize::from(trailer[0]) + 1;
-    Some((recovery_index, recovery_count, data_count))
-}
-
-fn parse_rar3_old_style_rev_name(path: &Path) -> Option<(usize, usize, usize)> {
-    let bytes = rars::filename::native_bytes(path.file_stem()?).ok()?;
-    let mut cursor = bytes.len();
-    let mut numbers = Vec::new();
-    while cursor > 0 && numbers.len() < 3 {
-        while cursor > 0 && !bytes[cursor - 1].is_ascii_digit() {
-            cursor -= 1;
-        }
-        if cursor == 0 {
-            break;
-        }
-        let end = cursor;
-        while cursor > 0 && bytes[cursor - 1].is_ascii_digit() {
-            cursor -= 1;
-        }
-        // The scan above includes only ASCII digits; UTF-8 validation cannot fail.
-        let number = std::str::from_utf8(&bytes[cursor..end])
-            .expect("digit run is ASCII")
-            .parse::<usize>()
-            .ok()?;
-        numbers.push(number);
-    }
-    if numbers.len() != 3 || numbers.iter().any(|&number| number == 0 || number > 255) {
-        return None;
-    }
-    Some((numbers[0] - 1, numbers[1], numbers[2]))
-}
-
-pub(crate) fn infer_part_index(path: &Path, data_count: u16) -> Option<usize> {
-    let index = volume_sort_key(path)?;
-    (index < usize::from(data_count)).then_some(index)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,32 +90,6 @@ mod tests {
     #[test]
     fn generated_volume_names_observe_format_boundaries() {
         let first = Path::new("dir/set.rar");
-        assert_eq!(volume_part_path(first, 0).unwrap(), first);
-        assert_eq!(
-            volume_part_path(first, 1).unwrap(),
-            Path::new("dir/set.r00")
-        );
-        assert_eq!(
-            volume_part_path(first, 100).unwrap(),
-            Path::new("dir/set.r99")
-        );
-        assert_eq!(
-            volume_part_path(first, 101).unwrap(),
-            Path::new("dir/set.s00")
-        );
-        assert!(volume_part_path(first, 901).is_err());
-        // The letter follows the first extension's, as RAR 3.93 -vn names them.
-        for (input, expected) in [
-            ("set.RAR", "set.R00"),
-            ("set.Rar", "set.R00"),
-            ("set.rAR", "set.r00"),
-            ("set", "set.r00"),
-        ] {
-            assert_eq!(
-                volume_part_path(Path::new(input), 1).unwrap(),
-                Path::new(expected)
-            );
-        }
         for (input, expected) in [
             ("set.RAR", "set.part01.RAR"),
             ("set.Rar", "set.part01.Rar"),
@@ -233,11 +133,6 @@ mod tests {
         ] {
             assert_eq!(volume_sort_key(Path::new(name)), expected, "{name}");
         }
-        assert_eq!(infer_part_index(Path::new("set.part2.rar"), 2), Some(1));
-        assert_eq!(infer_part_index(Path::new("set.part2.rar"), 1), None);
-        assert_eq!(infer_part_index(Path::new("set.rar"), 0), None);
-        assert!(path_has_extension(Path::new("set.REV"), "rev"));
-        assert!(!path_has_extension(Path::new("set"), "rev"));
         let mut paths = vec![
             PathBuf::from("set.part10.rar"),
             PathBuf::from("set.part2.rar"),
@@ -313,77 +208,15 @@ mod tests {
         paths.reverse();
         sort_volume_paths(&mut paths);
         assert_eq!(paths, expected);
-        assert_eq!(
-            parse_rar3_old_style_rev_name(Path::new("4_2_1.rev")),
-            Some((0, 2, 4))
-        );
-        assert_eq!(parse_rar3_old_style_rev_name(Path::new("123.rev")), None);
-        assert_eq!(parse_rar3_old_style_rev_name(Path::new(".rev")), None);
         #[cfg(unix)]
         {
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;
             let name = Path::new(OsStr::from_bytes(b"set.part\xff.rar"));
             assert_eq!(volume_sort_key(name), None);
-            assert!(!path_has_extension(
-                Path::new(OsStr::from_bytes(b"set.\xff")),
-                "rev"
-            ));
             assert_eq!(
                 volume_sort_key(Path::new(OsStr::from_bytes(b"set.\xff"))),
                 None
-            );
-        }
-    }
-
-    #[test]
-    fn rev_trailer_crc_and_old_style_metadata_boundaries() {
-        let mut bytes = b"recovery payload".to_vec();
-        bytes.extend_from_slice(&[3, 1, 1]);
-        let crc = crc32(&bytes);
-        bytes.extend_from_slice(&crc.to_le_bytes());
-        let (index, recovery, data, payload) =
-            parse_rar3_rev_volume(Path::new("unnamed.rev"), &bytes).unwrap();
-        assert_eq!((index, recovery, data), (1, 2, 4));
-        assert_eq!(&payload[..payload.len() - 7], b"recovery payload");
-        assert_eq!(&payload[payload.len() - 7..], &[0; 7]);
-        bytes[0] ^= 1;
-        assert!(parse_rar3_rev_volume(Path::new("unnamed.rev"), &bytes).is_none());
-        assert_eq!(
-            parse_rar3_rev_volume(Path::new("set_4_2_1.rev"), &bytes).unwrap(),
-            (0, 2, 4, bytes)
-        );
-        assert!(parse_rar3_rev_volume(Path::new("unnamed.rev"), b"short").is_none());
-        for (name, expected) in [
-            ("set_4_2_1.rev", Some((0, 2, 4))),
-            ("set_255_255_255.rev", Some((254, 255, 255))),
-            ("set_0_2_1.rev", None),
-            ("set_256_2_1.rev", None),
-            ("set_4_2.rev", None),
-            ("set.rev", None),
-            ("set_999999999999999999999999999999_2_1.rev", None),
-            ("/", None),
-        ] {
-            assert_eq!(
-                parse_rar3_old_style_rev_name(Path::new(name)),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn volume_name_key_preserves_base_case() {
-        for (name, naming, base) in [
-            ("setup.rar", VolumeNaming::Old, "setup"),
-            ("Setup.rar", VolumeNaming::Old, "Setup"),
-            ("setup.R00", VolumeNaming::Old, "setup"),
-            ("setup.part1.rar", VolumeNaming::Part, "setup"),
-        ] {
-            assert_eq!(
-                volume_name_key(Path::new(name)),
-                Some((naming, base.as_bytes())),
-                "{name}"
             );
         }
     }

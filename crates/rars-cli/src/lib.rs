@@ -2388,9 +2388,7 @@ mod tests {
 
     use super::{display_text, parse_size, retry_hint};
     use crate::password::{error_needs_password, should_prompt_password};
-    use crate::volumes::{infer_part_index, volume_part_path};
     use rars::Error;
-    use std::path::{Path, PathBuf};
 
     #[test]
     fn display_text_preserves_printable_unicode_but_escapes_control_chars() {
@@ -2400,39 +2398,6 @@ mod tests {
         // Control characters (terminal escape injection) are still escaped.
         assert_eq!(display_text("a\u{1b}[31mb"), "a\\u{1b}[31mb");
         assert_eq!(display_text("line\nfeed"), "line\\nfeed");
-    }
-
-    #[test]
-    fn infer_part_index_accepts_new_and_old_numbered_volume_names() {
-        assert_eq!(infer_part_index(Path::new("archive.part1.rar"), 4), Some(0));
-        assert_eq!(infer_part_index(Path::new("archive.part4.rar"), 4), Some(3));
-        assert_eq!(infer_part_index(Path::new("archive.part1foo.rar"), 4), None);
-        assert_eq!(infer_part_index(Path::new("archive.part1"), 4), None);
-        assert_eq!(infer_part_index(Path::new("archive.rar"), 4), Some(0));
-        assert_eq!(infer_part_index(Path::new("archive.r00"), 4), Some(1));
-        assert_eq!(infer_part_index(Path::new("archive.r02"), 4), Some(3));
-        assert_eq!(infer_part_index(Path::new("archive.r03"), 4), None);
-    }
-
-    #[test]
-    fn old_style_volume_writer_rolls_past_r99() {
-        assert_eq!(
-            volume_part_path(Path::new("archive.rar"), 0).unwrap(),
-            PathBuf::from("archive.rar")
-        );
-        assert_eq!(
-            volume_part_path(Path::new("archive.rar"), 1).unwrap(),
-            PathBuf::from("archive.r00")
-        );
-        assert_eq!(
-            volume_part_path(Path::new("archive.rar"), 100).unwrap(),
-            PathBuf::from("archive.r99")
-        );
-        assert_eq!(
-            volume_part_path(Path::new("archive.rar"), 101).unwrap(),
-            PathBuf::from("archive.s00")
-        );
-        assert!(volume_part_path(Path::new("archive.rar"), 901).is_err());
     }
 
     #[test]

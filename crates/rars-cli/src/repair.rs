@@ -1,15 +1,9 @@
 use crate::cli::RepairArgs;
 use crate::password::{classify_rars_error, with_password_prompt};
 use crate::progress::CliProgress;
-use crate::volumes::{
-    infer_part_index, parse_rar3_rev_volume, path_has_extension, refuse_existing,
-    refuse_existing_set,
-};
+use crate::volumes::{refuse_existing, refuse_existing_set};
 use crate::{resolve_password_args, CliError, CliResult};
-use rars::crc32::crc32;
-use rars::rar15_40::Rev3VolumeState;
-use rars::volume_name::{self, VolumeNaming};
-use rars::Error;
+use rars::{Error, VolumeRepair, VolumeRepairState};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -76,35 +70,70 @@ fn print_repair_report(path: &Path, report: rars::RecoveryRepairReport) {
 }
 
 fn cmd_repair_volumes(paths: &[PathBuf], overwrite: bool, progress: &CliProgress) -> CliResult<()> {
-    let input_paths = &paths[..paths.len() - 1];
+    // Invariant: cmd_repair dispatches here only after checking at least two paths.
+    let (out_dir, input_paths) = paths.split_last().expect("outdir");
+    fs::create_dir_all(out_dir)?;
+    let mut repair = VolumeRepair::new();
     for path in input_paths {
-        if path_has_extension(path, "rev") {
-            let bytes = fs::read(path)?;
-            if rars::rar50::Rev5Volume::parse(&bytes).is_ok() {
-                return cmd_repair_rev5(paths, overwrite, progress);
-            }
-        }
+        repair.add(Some(path), fs::read(path)?).map_err(|error| {
+            CliError::general(format!(
+                "failed to use REV volume '{}': {error}",
+                path.display()
+            ))
+        })?;
     }
-    cmd_repair_rev3(paths, overwrite, progress)
+    if !repair.damaged_recovery().is_empty() {
+        progress.clear();
+        for (index, error) in repair.damaged_recovery() {
+            eprintln!(
+                "warning: left out damaged REV volume '{}': {error}",
+                input_paths[*index].display()
+            );
+        }
+        progress.spinner("Repairing volumes");
+    }
+
+    let failed =
+        |error: Error| CliError::general(format!("failed to repair RAR volume set: {error}"));
+    let total = repair.volume_count().map_err(failed)?;
+    let output = |index| -> rars::Result<PathBuf> { Ok(out_dir.join(repair.volume_name(index)?)) };
+    let leftovers = check_repaired_names(output, total, overwrite)?;
+    repair
+        .repair_to(|volume| {
+            progress.clear();
+            let path = output(volume.index)?;
+            rars::publish::write_file(&path, volume.data)?;
+            let path = path.display();
+            match volume.state {
+                VolumeRepairState::Rebuilt => println!("repaired {path}"),
+                VolumeRepairState::Unchecked => {
+                    println!("copied {path} unchecked: nothing in the set can verify it")
+                }
+                _ => println!("copied {path}"),
+            }
+            Ok(())
+        })
+        .map_err(failed)?;
+    remove_leftovers(&leftovers)
 }
 
 /// Checks the names a repair of `total` volumes writes, before it writes any.
 /// Returns the volumes an older, longer set would leave past them, to remove
 /// once they are written.
 fn check_repaired_names(
-    name: impl Fn(usize) -> PathBuf,
+    name: impl Fn(usize) -> rars::Result<PathBuf>,
     total: usize,
     overwrite: bool,
 ) -> CliResult<Vec<PathBuf>> {
     if overwrite {
         return Ok(rars::old_volumes::leftover_volumes(
-            |index| Some(name(index)),
+            |index| name(index).ok(),
             total,
             None,
         )?);
     }
-    (0..total).try_for_each(|index| refuse_existing(&name(index)))?;
-    refuse_existing_set(&name(0))?;
+    (0..total).try_for_each(|index| refuse_existing(&name(index)?))?;
+    refuse_existing_set(&name(0)?)?;
     Ok(Vec::new())
 }
 
@@ -118,176 +147,6 @@ fn remove_leftovers(leftovers: &[PathBuf]) -> CliResult<()> {
         })?;
     }
     Ok(())
-}
-
-fn cmd_repair_rev5(paths: &[PathBuf], overwrite: bool, progress: &CliProgress) -> CliResult<()> {
-    // Invariant: cmd_repair dispatches here only after checking at least two paths.
-    let out_dir = PathBuf::from(paths.last().expect("outdir"));
-    fs::create_dir_all(&out_dir)?;
-    let input_paths = &paths[..paths.len() - 1];
-    let mut data_inputs = Vec::new();
-    let mut recovery = Vec::new();
-    for path in input_paths {
-        let bytes = fs::read(path)?;
-        match rars::rar50::Rev5Volume::parse(&bytes) {
-            Ok(rev) => recovery.push(rev),
-            Err(Error::UnsupportedSignature) => data_inputs.push((PathBuf::from(path), bytes)),
-            Err(error) => {
-                return Err(CliError::general(format!(
-                    "failed to parse REV volume '{}': {error}",
-                    path.display()
-                )))
-            }
-        }
-    }
-    let first = recovery
-        .first()
-        .ok_or("RAR 5 REV repair requires at least one .rev file")?;
-    let mut slots: Vec<Option<&[u8]>> = vec![None; usize::from(first.data_count)];
-    for (path, bytes) in &data_inputs {
-        if let Some(index) = infer_part_index(path, first.data_count) {
-            slots[index] = Some(bytes.as_slice());
-            continue;
-        }
-        if let Some((index, _)) =
-            first.data_volumes.iter().enumerate().find(|(_, meta)| {
-                bytes.len() as u64 == meta.file_size && crc32(bytes) == meta.crc32
-            })
-        {
-            slots[index] = Some(bytes.as_slice());
-        }
-    }
-
-    let data_count = usize::from(first.data_count);
-    let leftovers = check_repaired_names(
-        |index| repaired_volume_path(&out_dir, &data_inputs, index, data_count),
-        data_count,
-        overwrite,
-    )?;
-    rars::rar50::repair_rev5_volumes_to(&slots, &recovery, |index, bytes| {
-        progress.clear();
-        let path =
-            repaired_volume_path(&out_dir, &data_inputs, index, usize::from(first.data_count));
-        rars::publish::write_file(&path, bytes)?;
-        // Each volume is checked, so a good one comes back as it was given.
-        let done = match slots[index] {
-            Some(given) if given == bytes => "copied",
-            _ => "repaired",
-        };
-        println!("{done} {}", path.display());
-        Ok(())
-    })
-    .map_err(|err| CliError::general(format!("failed to repair RAR 5 REV volume set: {err}")))?;
-    remove_leftovers(&leftovers)
-}
-
-fn cmd_repair_rev3(paths: &[PathBuf], overwrite: bool, progress: &CliProgress) -> CliResult<()> {
-    // Invariant: cmd_repair dispatches here only after checking at least two paths.
-    let out_dir = PathBuf::from(paths.last().expect("outdir"));
-    fs::create_dir_all(&out_dir)?;
-    let input_paths = &paths[..paths.len() - 1];
-    let mut data_inputs = Vec::new();
-    let mut recovery_inputs = Vec::new();
-    let mut counts = None;
-
-    for path in input_paths {
-        let bytes = fs::read(path)?;
-        if path_has_extension(path, "rev") {
-            let (recovery_index, rec_count, dat_count, payload) =
-                parse_rar3_rev_volume(Path::new(path), &bytes).ok_or_else(|| {
-                    CliError::general(format!(
-                        "failed to parse RAR 3 REV volume name '{}'",
-                        path.display()
-                    ))
-                })?;
-            if counts
-                .replace((rec_count, dat_count))
-                .is_some_and(|previous| previous != (rec_count, dat_count))
-            {
-                return Err("RAR 3 REV volume metadata differs across files".into());
-            }
-            recovery_inputs.push((recovery_index, payload));
-        } else {
-            data_inputs.push((PathBuf::from(path), bytes));
-        }
-    }
-
-    let (recovery_count, data_count) =
-        counts.ok_or("RAR 3 REV repair requires at least one .rev file")?;
-    let mut slots: Vec<Option<&[u8]>> = vec![None; data_count];
-    for (path, bytes) in &data_inputs {
-        if let Some(index) = infer_part_index(path, data_count as u16) {
-            slots[index] = Some(bytes.as_slice());
-        }
-    }
-    let recovery: Vec<(usize, &[u8])> = recovery_inputs
-        .iter()
-        .map(|(index, bytes)| (*index, bytes.as_slice()))
-        .collect();
-    let leftovers = check_repaired_names(
-        |index| repaired_volume_path(&out_dir, &data_inputs, index, data_count),
-        data_count,
-        overwrite,
-    )?;
-    rars::rar15_40::repair_rev3_volumes_with_states_to(
-        &slots,
-        recovery_count,
-        &recovery,
-        |index, state, bytes| {
-            progress.clear();
-            let path = repaired_volume_path(&out_dir, &data_inputs, index, data_count);
-            rars::publish::write_file(&path, bytes)?;
-            let path = path.display();
-            match state {
-                Rev3VolumeState::Rebuilt => println!("repaired {path}"),
-                Rev3VolumeState::Unchecked => {
-                    println!("copied {path} unchecked: nothing in the set can verify it")
-                }
-                _ => println!("copied {path}"),
-            }
-            Ok(())
-        },
-    )
-    .map_err(|err| CliError::general(format!("failed to repair RAR 3 REV volume set: {err}")))?;
-    remove_leftovers(&leftovers)
-}
-
-fn repaired_volume_path(
-    out_dir: &Path,
-    data_inputs: &[(PathBuf, Vec<u8>)],
-    index: usize,
-    data_count: usize,
-) -> PathBuf {
-    let fallback = || out_dir.join(format!("repaired.part{}.rar", index + 1));
-    let Some(file_name) = data_inputs
-        .first()
-        .and_then(|(path, _)| path.file_name())
-        .and_then(|name| name.to_str())
-    else {
-        return fallback();
-    };
-    let name = volume_name::parse(Path::new(file_name)).filter(|name| !name.self_extracting);
-    match name {
-        // Lower case throughout, unlike the `.RAR` the writers keep.
-        Some(name) if name.naming == VolumeNaming::Part => {
-            let width = name.width.max(data_count.to_string().len());
-            out_dir.join(format!(
-                "{}.part{:0width$}.rar",
-                &file_name[..name.base.len()],
-                index + 1,
-            ))
-        }
-        Some(_) => {
-            let first_out = out_dir.join(file_name);
-            let first_out = if file_name.to_ascii_lowercase().ends_with(".rar") {
-                first_out
-            } else {
-                first_out.with_extension("rar")
-            };
-            crate::volumes::volume_part_path(&first_out, index).unwrap_or_else(|_| fallback())
-        }
-        None => fallback(),
-    }
 }
 
 #[cfg(test)]
@@ -422,50 +281,13 @@ mod tests {
     }
 
     #[test]
-    fn volume_output_names_preserve_part_width_and_use_safe_fallbacks() {
-        let output = Path::new("out");
-        for (input, index, count, expected) in [
-            ("Set.PART009.RAR", 1, 1200, "Set.part0002.rar"),
-            ("set.partx.rar", 1, 2, "set.partx.r00"),
-            ("set.part.rar", 0, 2, "set.part.rar"),
-            ("set.part1.bin", 0, 2, "repaired.part1.rar"),
-            ("set.rar", 101, 200, "set.s00"),
-            ("set.rar", 901, 1000, "repaired.part902.rar"),
-            ("set.r01", 2, 3, "set.r01"),
-            ("set.rXX", 0, 2, "repaired.part1.rar"),
-            ("set.rev", 0, 2, "repaired.part1.rar"),
-            ("set.binlong", 0, 2, "repaired.part1.rar"),
-            ("set", 0, 2, "repaired.part1.rar"),
-            ("/", 0, 2, "repaired.part1.rar"),
-        ] {
-            assert_eq!(
-                repaired_volume_path(output, &[(PathBuf::from(input), Vec::new())], index, count),
-                output.join(expected)
-            );
-        }
-        assert_eq!(
-            repaired_volume_path(output, &[], 1, 2),
-            output.join("repaired.part2.rar")
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"set-\xff.rar"));
-            assert_eq!(
-                repaired_volume_path(output, &[(path, Vec::new())], 0, 2),
-                output.join("repaired.part1.rar")
-            );
-        }
-    }
-
-    #[test]
     fn rev3_rejects_missing_malformed_and_conflicting_recovery_inputs() {
         let root = crate::scratch::case("repair-rev3-refusals");
         for (names, expected) in [
             (["set.rar", "set.r00"], "requires at least one .rev"),
             (
                 ["set.rar", "bad.rev"],
-                "failed to parse RAR 3 REV volume name",
+                "damaged recovery volumes left out: '",
             ),
             (
                 ["set_3_2_1.rev", "set_3_3_2.rev"],
@@ -477,11 +299,11 @@ mod tests {
             ),
             (
                 ["set.rar", "set_3_2_1.rev"],
-                "failed to repair RAR 3 REV volume set",
+                "failed to repair RAR volume set",
             ),
             (
                 ["unknown.bin", "set_3_2_1.rev"],
-                "failed to repair RAR 3 REV volume set",
+                "failed to repair RAR volume set",
             ),
         ] {
             let mut paths = Vec::new();
@@ -536,9 +358,12 @@ mod tests {
         let mut bytes = fs::read(&recovery).unwrap();
         *bytes.last_mut().unwrap() ^= 0xff;
         fs::write(&bad, bytes).unwrap();
-        paths.insert(paths.len() - 1, bad);
-        let error = repair_set(paths).unwrap_err().to_string();
-        assert!(error.contains("failed to parse REV volume"));
+        paths.insert(paths.len() - 1, bad.clone());
+        // Left out, it is only missed with another volume gone.
+        cmd_repair(args(paths.clone(), true)).unwrap();
+        paths.remove(0);
+        let error = cmd_repair(args(paths, true)).unwrap_err().to_string();
+        assert!(error.contains(&bad.display().to_string()), "{error}");
     }
 
     #[test]
@@ -748,7 +573,7 @@ mod tests {
         assert!(repair_set(vec![bad, unknown, root.join("insufficient")])
             .unwrap_err()
             .to_string()
-            .contains("failed to repair RAR 5 REV volume set"));
+            .contains("failed to repair RAR volume set"));
     }
 
     fn repair(input: &Path, output: &Path) -> CliResult<()> {
