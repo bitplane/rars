@@ -15,7 +15,12 @@ require_command cargo
 require_command dosbox-x
 require_command python3
 
-rar1402_exe="${RARS_RAR1402_EXE:-/home/gaz/src/tmp/rar/fixtures/1.402/.rar1402-bin/RAR.EXE}"
+if [[ -z "${RARS_RAR1402_EXE:-}" ]]; then
+  echo "missing RARS_RAR1402_EXE: set it to the DOS RAR 1.402 RAR.EXE" >&2
+  exit 1
+fi
+
+rar1402_exe="$RARS_RAR1402_EXE"
 if [[ ! -f "$rar1402_exe" ]]; then
   cat >&2 <<EOF
 missing DOS RAR 1.402 executable: $rar1402_exe
