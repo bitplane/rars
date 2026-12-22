@@ -359,12 +359,6 @@ pub fn write_streaming_volumes_with_progress(
                 "copied members are not supported in volume output",
             ));
         }
-        // The volume preparation path does not carry redirection metadata.
-        if entries.iter().any(|entry| entry.redirection.is_some()) {
-            return Err(Error::InvalidArgument(
-                "symbolic links are not supported in volume output",
-            ));
-        }
         // `prepare_volume_member` never reads a member's services, so a file
         // comment asked for on a split set is refused here rather than dropped.
         if entries.iter().any(|entry| !entry.services.is_empty()) {
@@ -1507,20 +1501,6 @@ mod tests {
             )
             .kind(),
             crate::ErrorKind::UnsupportedFeature
-        );
-
-        let link = simple_entry(b"").with_redirection(Some(super::super::FileRedirection {
-            redirection_type: 4,
-            flags: 0,
-            target_name: b"target".to_vec(),
-        }));
-        assert_eq!(
-            reject(
-                &[link],
-                super::WriterOptions::default(),
-                super::ArchiveExtras::default()
-            ),
-            crate::Error::InvalidArgument("symbolic links are not supported in volume output")
         );
 
         let commented =

@@ -682,11 +682,10 @@ impl Builder {
             flags: u64::from(target_is_directory),
             target_name: target,
         };
-        if self.format.family() != ArchiveFamily::Rar50Plus
-            || self.volume_size.is_some()
-            || !link.is_supported_unix_symlink()
-        {
-            return Err(Error::InvalidArgument("symbolic links require single-archive RAR5/7 output and a nonempty UTF-8 wire target without NUL"));
+        if self.format.family() != ArchiveFamily::Rar50Plus || !link.is_supported_unix_symlink() {
+            return Err(Error::InvalidArgument(
+                "symbolic links require RAR5/7 output and a nonempty UTF-8 wire target without NUL",
+            ));
         }
         let times = self.stored_mtime(mtime)?;
         self.push(BuilderEntry {
@@ -713,10 +712,8 @@ impl Builder {
         let link = member
             .supported_redirection()
             .ok_or(Error::InvalidArgument("unsupported redirection metadata"))?;
-        if self.format.family() != ArchiveFamily::Rar50Plus || self.volume_size.is_some() {
-            return Err(Error::InvalidArgument(
-                "redirections require single-archive RAR5/7 output",
-            ));
+        if self.format.family() != ArchiveFamily::Rar50Plus {
+            return Err(Error::InvalidArgument("redirections require RAR5/7 output"));
         }
         let meta = &member.meta;
         self.push(BuilderEntry {
@@ -1854,11 +1851,7 @@ impl Builder {
         if self.entries.is_empty() {
             return Err(Error::InvalidArgument("archive builder has no entries"));
         }
-        if self.entries.iter().any(|entry| entry.redirection.is_some()) {
-            return Err(Error::InvalidArgument(
-                "symbolic links are not supported in volume output",
-            ));
-        }
+        self.check_redirection_targets()?;
         Ok(volume_size)
     }
 

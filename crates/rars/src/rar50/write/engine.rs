@@ -25,18 +25,17 @@ use super::compress::{self, ClosedMember, Coding, CompressPlan, CompressedMember
 #[cfg(test)]
 use super::headers::write_vint;
 use super::headers::{
-    block_header_image, end_header_block, file_specific, fresh_iv, header_encryption_keys,
-    header_encryption_password, main_header_block, prepared_header_image, quick_open_parts,
-    repeated_header_image, stored_file_specific, write_extra_record, write_file_encryption_record,
-    write_hash_record_with_value, write_head_crypt, HeaderEncryptionKeys, PreparedHeader,
-    QuickOpenEncryption, WriteKeys,
+    block_header_image, end_header_block, file_encryption, file_specific_with_crc, fresh_iv,
+    header_encryption_keys, header_encryption_password, main_header_block, prepared_header_image,
+    quick_open_parts, repeated_header_image, stored_file_specific, write_extra_record,
+    write_file_encryption_record, write_hash_record_with_value, write_head_crypt,
+    HeaderEncryptionKeys, PreparedHeader, QuickOpenEncryption, WriteKeys, HASH_MAC,
 };
 use super::headers::{prepared_header_image_at_least, reserved_header_image};
 use super::layout::{recovery_covers, resolve_layout, settle_layout, LayoutInputs};
 use super::{encrypt_reader_to, ArchiveEntry, CopiedPayload};
 use crate::crypto::rar50::Rar50Keys;
 use crate::detect::RAR50_SIGNATURE;
-use crate::rar50::framing::HeaderScratch;
 use crate::rar50::{
     FHEXTRA_SUBDATA, HEAD_FILE, HEAD_SERVICE, HFL_DATA, HFL_EXTRA, MHFL_RECOVERY, MHFL_SOLID,
 };
@@ -1436,7 +1435,10 @@ fn encrypted_service_block<'a>(
 
     let mut extra = Bytes::new(resources);
     write_extra_record(&mut extra, FHEXTRA_SUBDATA, service_data)?;
-    write_file_encryption_record(&mut extra, salt, iv, keys.checked_password_record()?, true)?;
+    write_file_encryption_record(
+        &mut extra,
+        &file_encryption(salt, iv, keys.checked_password_record()?),
+    )?;
     // Like plain services, an encrypted one carries a CRC32 only, here as a MAC.
     let specific = stored_file_specific(
         name,
@@ -1593,37 +1595,15 @@ fn prepare_copied_member(
         .copied
         .as_ref()
         .expect("only copied members are handed on as copied");
-    let mut extra = Bytes::new(resources);
-    if let Some(encryption) = &copied.encryption {
-        let mut record = HeaderScratch::<65>::new();
-        record.vint(encryption.version);
-        record.vint(encryption.flags);
-        record.extend_from_slice(&[encryption.kdf_count]);
-        record.extend_from_slice(&encryption.salt);
-        record.extend_from_slice(&encryption.iv);
-        if let Some(check_value) = &encryption.check_value {
-            record.extend_from_slice(check_value);
-        }
-        write_extra_record(&mut extra, super::super::FHEXTRA_CRYPT, record.as_slice())?;
-    }
-    if let Some(hash) = copied.hash {
-        write_hash_record_with_value(&mut extra, hash)?;
-    }
-    super::headers::write_mtime_record(&mut extra, entry.mtime, entry.mtime_nanoseconds)?;
-    if let Some(times) = entry.file_times {
-        write_extra_record(&mut extra, super::super::FHEXTRA_HTIME, &times.encode()?)?;
-    }
-    let specific = super::headers::file_specific_with_crc(
-        &entry.name,
+    let mut fields = MemberFields::new(
+        entry,
         copied.unpacked_size,
         copied.data_crc32,
-        entry.attributes,
-        entry.mtime.filter(|_| entry.mtime_nanoseconds.is_none()),
+        copied.hash,
         copied.compression_info,
-        entry.host_os,
-        false,
-        resources,
-    )?;
+    );
+    fields.encryption = copied.encryption.clone();
+    let (specific, extra) = fields.header_parts(&entry.name, None, resources)?;
     let header = prepared_header_image(
         HEAD_FILE,
         member_header_flags(&extra),
@@ -1956,58 +1936,17 @@ impl MemberHeader {
         hash: Option<[u8; 32]>,
         resources: &WriterResources,
     ) -> Result<(Bytes, Bytes)> {
-        let mut extra = Bytes::new(resources);
-        let (data_crc32, hash) = match &self.encryption {
-            Some(encryption) => {
-                write_file_encryption_record(
-                    &mut extra,
-                    encryption.salt,
-                    encryption.iv,
-                    encryption.keys.checked_password_record()?,
-                    true,
-                )?;
-                (
-                    encryption.keys.checked_crc_mac(crc32)?,
-                    hash.map(|hash| encryption.keys.checked_hash_mac(hash))
-                        .transpose()?,
-                )
-            }
-            None => (crc32, hash),
-        };
-        // A link has no file payload to hash; its target is protected by the header CRC.
-        if let Some(hash) = hash.filter(|_| entry.redirection.is_none()) {
-            write_hash_record_with_value(&mut extra, hash)?;
-        }
-        super::headers::write_mtime_record(&mut extra, entry.mtime, entry.mtime_nanoseconds)?;
-        if let Some(times) = entry.file_times {
-            write_extra_record(&mut extra, super::super::FHEXTRA_HTIME, &times.encode()?)?;
-        }
-        if let Some(link) = &entry.redirection {
-            let mut record = Bytes::new(resources);
-            record.vint(link.redirection_type)?;
-            record.vint(link.flags)?;
-            record.vint(link.target_name.len() as u64)?;
-            record.extend_from_slice(&link.target_name)?;
-            write_extra_record(&mut extra, super::super::FHEXTRA_REDIR, &record)?;
-        }
-
-        let specific = file_specific(
-            &entry.name,
-            // Match Unix link stat size, while the packed payload remains empty.
-            entry.redirection.as_ref().map_or(self.input_size, |link| {
-                entry
-                    .redirection_size
-                    .unwrap_or_else(|| decoded_rar50_name_len(&link.target_name) as u64)
-            }),
-            data_crc32,
-            entry.attributes,
-            entry.mtime.filter(|_| entry.mtime_nanoseconds.is_none()),
+        let mut fields = MemberFields::new(
+            entry,
+            self.input_size,
+            Some(crc32),
+            hash,
             self.compression_info,
-            entry.host_os,
-            entry.is_directory,
-            resources,
-        )?;
-        Ok((specific, extra))
+        );
+        if let Some(encryption) = &self.encryption {
+            fields.encrypt(encryption.salt, encryption.iv, &encryption.keys)?;
+        }
+        fields.header_parts(&entry.name, None, resources)
     }
 
     /// The header again with the copy's checksums, at the prepared length.
@@ -2950,33 +2889,43 @@ struct VolumeMember<'a> {
     source: FragmentSource,
 }
 
-/// What every fragment header of a member repeats, besides its name and length.
-#[derive(Clone, Copy)]
+/// What a member's file header says, besides its name and packed length. Every
+/// fragment of a split member repeats it.
+#[derive(Clone)]
 struct MemberFields {
     is_directory: bool,
+    redirection: Option<crate::rar50::FileRedirection>,
     mtime: Option<u32>,
     mtime_nanoseconds: Option<u32>,
     file_times: Option<crate::file_times::TimeRecord>,
     attributes: u64,
     host_os: u64,
     unpacked_size: u64,
-    crc32: u32,
+    /// Absent only from a copied member that is checked by its hash alone.
+    crc32: Option<u32>,
     hash: Option<[u8; 32]>,
     compression_info: u64,
-    /// Encryption record for the file header, when the payload is encrypted.
-    encryption: Option<([u8; 16], [u8; 16], [u8; 12])>,
+    /// Present when the payload is encrypted, and the checksums are then MACs.
+    encryption: Option<crate::rar50::FileEncryption>,
 }
 
 impl MemberFields {
     fn new(
         entry: &ArchiveEntry,
         unpacked_size: u64,
-        crc32: u32,
+        crc32: Option<u32>,
         hash: Option<[u8; 32]>,
         compression_info: u64,
     ) -> Self {
+        // Match Unix link stat size, while the packed payload remains empty.
+        let unpacked_size = entry.redirection.as_ref().map_or(unpacked_size, |link| {
+            entry
+                .redirection_size
+                .unwrap_or_else(|| decoded_rar50_name_len(&link.target_name) as u64)
+        });
         Self {
             is_directory: entry.is_directory,
+            redirection: entry.redirection.clone(),
             mtime: entry.mtime,
             mtime_nanoseconds: entry.mtime_nanoseconds,
             file_times: entry.file_times,
@@ -2988,6 +2937,71 @@ impl MemberFields {
             compression_info,
             encryption: None,
         }
+    }
+
+    fn encrypt(&mut self, salt: [u8; 16], iv: [u8; 16], keys: &Rar50Keys) -> Result<()> {
+        self.crc32 = self
+            .crc32
+            .map(|crc32| keys.checked_crc_mac(crc32))
+            .transpose()?;
+        self.hash = self
+            .hash
+            .map(|hash| keys.checked_hash_mac(hash))
+            .transpose()?;
+        self.encryption = Some(file_encryption(salt, iv, keys.checked_password_record()?));
+        Ok(())
+    }
+
+    /// The type-specific fields and the extra area of a file header.
+    ///
+    /// `fragment` is for a part whose member goes on in the next volume: its
+    /// checksums replace the member's. They are plain checksums of ciphertext
+    /// where the member is encrypted, and like WinRAR's such parts leave the
+    /// hash-MAC flag off; with it set, unrar MACs the checksum it computes and
+    /// reports a packed data checksum error.
+    fn header_parts(
+        &self,
+        name: &[u8],
+        fragment: Option<FragmentChecksums>,
+        resources: &WriterResources,
+    ) -> Result<(Bytes, Bytes)> {
+        let mut extra = Bytes::new(resources);
+        if let Some(encryption) = &self.encryption {
+            let mut encryption = encryption.clone();
+            if fragment.is_some() {
+                encryption.flags &= !HASH_MAC;
+            }
+            write_file_encryption_record(&mut extra, &encryption)?;
+        }
+        // A link has no file payload to hash; its target is protected by the header CRC.
+        let hash = fragment.map_or(self.hash, |fragment| fragment.hash);
+        if let Some(hash) = hash.filter(|_| self.redirection.is_none()) {
+            write_hash_record_with_value(&mut extra, hash)?;
+        }
+        super::headers::write_mtime_record(&mut extra, self.mtime, self.mtime_nanoseconds)?;
+        if let Some(times) = self.file_times {
+            write_extra_record(&mut extra, super::super::FHEXTRA_HTIME, &times.encode()?)?;
+        }
+        if let Some(link) = &self.redirection {
+            let mut record = Bytes::new(resources);
+            record.vint(link.redirection_type)?;
+            record.vint(link.flags)?;
+            record.vint(link.target_name.len() as u64)?;
+            record.extend_from_slice(&link.target_name)?;
+            write_extra_record(&mut extra, super::super::FHEXTRA_REDIR, &record)?;
+        }
+        let specific = file_specific_with_crc(
+            name,
+            self.unpacked_size,
+            fragment.map_or(self.crc32, |fragment| Some(fragment.crc32)),
+            self.attributes,
+            self.mtime.filter(|_| self.mtime_nanoseconds.is_none()),
+            self.compression_info,
+            self.host_os,
+            self.is_directory,
+            resources,
+        )?;
+        Ok((specific, extra))
     }
 }
 
@@ -3229,7 +3243,6 @@ fn prepare_volume_member<'a>(
     } else {
         member.packed.len()
     };
-    let (crc32, hash) = (member.crc32, member.hash);
     let plain = if member.store {
         FragmentSource::Stored {
             emitted: Box::new(ChecksumSink::new(member.hash.is_some())),
@@ -3244,18 +3257,21 @@ fn prepare_volume_member<'a>(
     };
     let mut volume_member = VolumeMember {
         name: &entry.name,
-        fields: MemberFields::new(entry, member.input_size, crc32, hash, compression_info),
+        fields: MemberFields::new(
+            entry,
+            member.input_size,
+            Some(member.crc32),
+            member.hash,
+            compression_info,
+        ),
         payload_len: plain_len,
         source: plain,
     };
     if let Some(password) = entry.password.as_deref() {
         let (salt, keys) = write_keys.for_password(password)?;
         let iv = iv.expect("an IV is drawn for every member with a password");
-        let fields = &mut volume_member.fields;
-        fields.crc32 = keys.checked_crc_mac(crc32)?;
-        fields.hash = hash.map(|hash| keys.checked_hash_mac(hash)).transpose()?;
+        volume_member.fields.encrypt(salt, iv, &keys)?;
         volume_member.payload_len = padded_to_cipher_block(plain_len)?;
-        fields.encryption = Some((salt, iv, keys.checked_password_record()?));
         volume_member.source = FragmentSource::Encrypted(Box::new(Enciphered::new(
             volume_member.source,
             plain_len,
@@ -3440,7 +3456,7 @@ impl HeldFragment {
     fn new(member: &VolumeMember, cut: Cut, payload_at: u64) -> Self {
         Self {
             name: member.name.to_vec(),
-            fields: member.fields,
+            fields: member.fields.clone(),
             cut,
             payload_at: payload_at as usize,
         }
@@ -3452,7 +3468,7 @@ impl HeldFragment {
         bytes.extend_from_slice(&tail[self.payload_at..self.payload_at + self.cut.len as usize])?;
         Ok(VolumeMember {
             name: &self.name,
-            fields: self.fields,
+            fields: self.fields.clone(),
             payload_len: self.cut.start + self.cut.len,
             source: FragmentSource::Held {
                 bytes,
@@ -4253,7 +4269,7 @@ impl<'a> VolumeInPlace<'a> {
             fields: MemberFields::new(
                 entry,
                 input_size,
-                0,
+                Some(0),
                 compress.blake2sp.then_some([0; 32]),
                 compression_info,
             ),
@@ -4267,7 +4283,7 @@ impl<'a> VolumeInPlace<'a> {
             Some(password) => {
                 let (salt, keys) = write_keys.for_password(password)?;
                 let iv = iv.expect("an IV is drawn for every member with a password");
-                member.fields.encryption = Some((salt, iv, keys.checked_password_record()?));
+                member.fields.encrypt(salt, iv, &keys)?;
                 let cipher = OutgoingCipher::new(&keys, iv, resources)?;
                 (Some(keys), Some(cipher))
             }
@@ -4358,13 +4374,13 @@ impl<'a> VolumeInPlace<'a> {
         member.payload_len = payload_len;
         (member.fields.crc32, member.fields.hash) = match &self.keys {
             Some(keys) => (
-                keys.checked_crc_mac(closed.crc32)?,
+                Some(keys.checked_crc_mac(closed.crc32)?),
                 closed
                     .hash
                     .map(|hash| keys.checked_hash_mac(hash))
                     .transpose()?,
             ),
-            None => (closed.crc32, closed.hash),
+            None => (Some(closed.crc32), closed.hash),
         };
         self.cutter.finish(writer)
     }
@@ -4733,7 +4749,7 @@ fn write_fragment(
     // A member hashed on its copy has its checksums only now, for the
     // header of its last fragment.
     if let Some(copied) = emitted.member {
-        member.fields.crc32 = copied.crc32;
+        member.fields.crc32 = Some(copied.crc32);
         member.fields.hash = copied.hash;
     }
     let header = fragment_header(
@@ -4788,8 +4804,7 @@ fn move_within(
 /// member's own checksum and hash; the rest carry `fragment` over the bytes
 /// they store, which is what WinRAR puts there and lets one volume be checked
 /// on its own. Encrypted fragments checksum the ciphertext, so that check needs
-/// no password, and like WinRAR they leave the hash-MAC flag off; with it set,
-/// unrar MACs the checksum it computes and reports a packed data checksum error.
+/// no password.
 ///
 /// Every fragment carries a CRC32, and a hash record too when the archive keeps
 /// hashes. A reader takes the hash record as the member's checksum type when it
@@ -4805,29 +4820,9 @@ fn fragment_header(
     resources: &WriterResources,
 ) -> Result<Bytes> {
     let split_after = fragment.is_some();
-    let fields = &member.fields;
-    let mut extra = Bytes::new(resources);
-    if let Some((salt, iv, check_value)) = fields.encryption {
-        write_file_encryption_record(&mut extra, salt, iv, check_value, !split_after)?;
-    }
-    if let Some(hash) = fragment.map_or(fields.hash, |f| f.hash) {
-        write_hash_record_with_value(&mut extra, hash)?;
-    }
-    super::headers::write_mtime_record(&mut extra, fields.mtime, fields.mtime_nanoseconds)?;
-    if let Some(times) = fields.file_times {
-        write_extra_record(&mut extra, super::super::FHEXTRA_HTIME, &times.encode()?)?;
-    }
-    let specific = file_specific(
-        member.name,
-        fields.unpacked_size,
-        fragment.map_or(fields.crc32, |f| f.crc32),
-        fields.attributes,
-        fields.mtime.filter(|_| fields.mtime_nanoseconds.is_none()),
-        fields.compression_info,
-        fields.host_os,
-        fields.is_directory,
-        resources,
-    )?;
+    let (specific, extra) = member
+        .fields
+        .header_parts(member.name, fragment, resources)?;
 
     let mut flags = member_header_flags(&extra);
     if split_before {
