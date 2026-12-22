@@ -4,12 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-require_command() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    echo "missing required command: $1" >&2
-    exit 1
-  fi
-}
+. scripts/reference-common.sh
 
 require_command cargo
 require_command python3
@@ -82,10 +77,6 @@ audio = bytes((128 + ((i * 9) % 73) - ((i * 5) % 41)) & 0xff for i in range(256)
 (root / "auto-audio.bin").write_bytes(bytes((128 + ((i * 9) % 73) - ((i * 5) % 41)) & 0xff for i in range(512)))
 PY
 
-run_rars_add() {
-  cargo run -p rars-cli --quiet -- a "$@"
-}
-
 run_rars_add --format rar29 --e8-filter "$tmpdir/e8.rar" "$tmpdir/e8.bin"
 run_rars_add --format rar29 --e8e9-filter "$tmpdir/e8e9.rar" "$tmpdir/e8e9.bin"
 run_rars_add --format rar29 --auto-filter "$tmpdir/auto.rar" "$tmpdir/auto.bin"
@@ -103,11 +94,6 @@ run_unrar() {
   local unrar=$2
   local archive=$3
   env WINEPREFIX="$prefix" wine "$unrar" t "$(wine_z_path "$archive")"
-}
-
-wine_z_path() {
-  local path=$1
-  printf 'Z:%s' "${path//\//\\}"
 }
 
 for archive in \

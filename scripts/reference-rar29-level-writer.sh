@@ -4,12 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-require_command() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    echo "missing required command: $1" >&2
-    exit 1
-  fi
-}
+. scripts/reference-common.sh
 
 require_command cargo
 require_command python3
@@ -76,20 +71,11 @@ for _ in range(64 * 1024):
 (root / "binary.bin").write_bytes(binary)
 PY
 
-run_rars_add() {
-  cargo run -p rars-cli --quiet -- a "$@"
-}
-
 for level in 1 2 3 4; do
   run_rars_add --format rar29 --level "$level" "$tmpdir/text-m$level.rar" "$tmpdir/text.txt"
   run_rars_add --format rar29 --level "$level" "$tmpdir/x86-m$level.rar" "$tmpdir/x86.bin"
   run_rars_add --format rar29 --level "$level" "$tmpdir/binary-m$level.rar" "$tmpdir/binary.bin"
 done
-
-wine_z_path() {
-  local path=$1
-  printf 'Z:%s' "${path//\//\\}"
-}
 
 run_unrar() {
   local prefix=$1

@@ -4,12 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-require_command() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    echo "missing required command: $1" >&2
-    exit 1
-  fi
-}
+. scripts/reference-common.sh
 
 require_command cargo
 require_command python3
@@ -78,10 +73,6 @@ noise = random.Random(3).randbytes(4096)
 Path(sys.argv[1]).write_bytes(b"".join(b"%c%c" % (byte, 97 + i % 16) for i, byte in enumerate(noise)))
 PY
 
-run_rars_add() {
-  cargo run -p rars-cli --quiet -- a "$@"
-}
-
 run_rars_add --password pass --format rar29 "$tmpdir/rar29-encrypted.rar" "$payload"
 run_rars_add --password pass --format rar29 --e8-filter \
   "$tmpdir/rar29-encrypted-e8-filtered.rar" "$filtered_payload"
@@ -111,11 +102,6 @@ run_unrar() {
   local wine_archive
   wine_archive="$(wine_z_path "$archive")"
   env WINEPREFIX="$winrar420_prefix" wine "$unrar420" t -ppass "$wine_archive"
-}
-
-wine_z_path() {
-  local path=$1
-  printf 'Z:%s' "${path//\//\\}"
 }
 
 for archive in \
