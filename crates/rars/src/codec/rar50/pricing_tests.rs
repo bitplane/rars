@@ -370,7 +370,7 @@ fn ring_state_allocation_refusal_and_cancellation_release_every_owner() {
 /// its token has. Which distances there are is [`ShortMatches`]'s to say, and
 /// its own tests'.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn reference_offer_short(
+fn reference_offer_short(
     combined: &[u8],
     pos: usize,
     index: usize,
@@ -409,9 +409,10 @@ pub(super) fn reference_offer_short(
     }
 }
 
-// Independent pre-hoisting implementation retained for differential checks.
+/// The pricing pass without the production one's shortcuts, to compare it with.
+/// Match lengths, short matches, token prices and constants are production's.
 #[allow(clippy::too_many_arguments)]
-fn reference_price_optimal_paths(
+pub(super) fn reference_price_optimal_paths(
     combined: &[u8],
     block: std::ops::Range<usize>,
     options: EncodeOptions,

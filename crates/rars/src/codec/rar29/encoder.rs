@@ -4724,6 +4724,9 @@ pub(crate) fn encode_member_with_custom_filters(
 mod block_split;
 #[path = "optimal_parse.rs"]
 mod optimal_parse;
+#[cfg(test)]
+#[path = "parse_test_data.rs"]
+mod parse_test_data;
 pub(crate) use optimal_parse::OPTIMAL_PARSE_WORKSPACE;
 
 // Round-trip and malformed-input tests use private encoder helpers and ancestor

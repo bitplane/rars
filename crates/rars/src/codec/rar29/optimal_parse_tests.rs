@@ -1,56 +1,5 @@
+use super::super::parse_test_data::{code_like, lazy, prose};
 use super::*;
-
-fn lcg(state: &mut u32) -> u32 {
-    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-    *state >> 8
-}
-
-/// Code-shaped bytes: short opcodes, small immediates and a call table that
-/// repeats at a spread of distances, so matches of every length compete.
-fn binary_like(len: usize, seed: u32) -> Vec<u8> {
-    let mut state = seed;
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
-        match lcg(&mut state) % 6 {
-            0 if out.len() > 64 => {
-                let back = 1 + (lcg(&mut state) as usize % out.len().min(40_000));
-                let take = 3 + lcg(&mut state) as usize % 40;
-                let from = out.len() - back;
-                for index in 0..take {
-                    out.push(out[from + index]);
-                }
-            }
-            1 => out.extend_from_slice(&[0x48, 0x8b, (lcg(&mut state) & 0xff) as u8]),
-            2 => out.extend_from_slice(&[0xe8, 0, 0, (lcg(&mut state) & 0x0f) as u8]),
-            3 => out.extend_from_slice(&[0, 0, 0, 0]),
-            _ => out.push((lcg(&mut state) & 0xff) as u8),
-        }
-    }
-    out.truncate(len);
-    out
-}
-
-fn words(len: usize, seed: u32) -> Vec<u8> {
-    let vocabulary: [&[u8]; 10] = [
-        b"the ",
-        b"parse ",
-        b"prices ",
-        b"each ",
-        b"match ",
-        b"against ",
-        b"tables ",
-        b"of ",
-        b"block ",
-        b"route\n",
-    ];
-    let mut state = seed;
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
-        out.extend_from_slice(vocabulary[lcg(&mut state) as usize % vocabulary.len()]);
-    }
-    out.truncate(len);
-    out
-}
 
 /// Runs of zeroes between a phrase repeating at an offset no block aligns to.
 fn runs_and_a_phrase(len: usize) -> Vec<u8> {
@@ -61,18 +10,11 @@ fn runs_and_a_phrase(len: usize) -> Vec<u8> {
     block.iter().copied().cycle().take(len).collect()
 }
 
-fn lazy() -> EncodeOptions {
-    EncodeOptions::new(64)
-        .with_lazy_matching(true)
-        .with_block_size(64 * 1024)
-        .with_max_match_distance(1 << 20)
-}
-
 #[test]
 fn the_shortest_path_round_trips_and_never_codes_larger_than_the_lazy_parse() {
     let samples = [
-        ("binary", binary_like(150_000, 7)),
-        ("text", words(150_000, 11)),
+        ("binary", code_like(150_000, 7)),
+        ("text", prose(150_000, 11)),
         ("runs", runs_and_a_phrase(150_000)),
         ("tiny", b"abcabcabcabd".to_vec()),
     ];
@@ -96,7 +38,7 @@ fn the_shortest_path_round_trips_and_never_codes_larger_than_the_lazy_parse() {
 
 #[test]
 fn the_shortest_path_wins_on_code_shaped_bytes() {
-    let data = binary_like(200_000, 3);
+    let data = code_like(200_000, 3);
     let plain = unpack29_encode_with_options(&data, lazy()).unwrap();
     let parsed = unpack29_encode_with_options(&data, lazy().with_optimal_parse_passes(2)).unwrap();
     assert!(
@@ -111,7 +53,7 @@ fn the_shortest_path_wins_on_code_shaped_bytes() {
 /// holding a node per byte of it.
 #[test]
 fn a_block_wider_than_one_parse_keeps_the_lazy_parse() {
-    let data = binary_like(OPTIMAL_SPAN + 4096, 5);
+    let data = code_like(OPTIMAL_SPAN + 4096, 5);
     let unblocked = EncodeOptions::new(64)
         .with_lazy_matching(true)
         .with_max_match_distance(1 << 20);
@@ -123,8 +65,8 @@ fn a_block_wider_than_one_parse_keeps_the_lazy_parse() {
 
 #[test]
 fn a_solid_chain_parsed_by_shortest_path_round_trips() {
-    let first = words(90_000, 1);
-    let second = binary_like(90_000, 2);
+    let first = prose(90_000, 1);
+    let second = code_like(90_000, 2);
     let mut encoder = Unpack29Encoder::with_options(lazy().with_optimal_parse_passes(2));
     let mut decoder = Unpack29::new();
     for member in [&first, &second, &first] {
