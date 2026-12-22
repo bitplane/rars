@@ -112,8 +112,7 @@ enum Inputs {
     Standard,
     /// One member of the data PPMd mishandles.
     PpmdStress,
-    /// One member, large enough to split. The legacy volume writers take a
-    /// single input file and refuse more.
+    /// One member, large enough to split. A RAR 1.4 volume set holds no more.
     Single,
     /// One member with no data, which a volume set has nothing to split of.
     Empty,
@@ -445,7 +444,7 @@ const CELLS: &[Cell] = &[
         name: "file-comment-old-style",
         flags: &["--level", "5", "--file-comment", "a file comment"],
         inputs: Inputs::Standard,
-        formats: &["rar15", "rar20", "rar29"],
+        formats: &["rar15", "rar20", "rar29", "rar30", "rar40"],
         judge: Judge::ExtractedBytes,
     },
     // Encryption. The stored cell is here because 0.5.1 shipped a `--store`
@@ -475,7 +474,7 @@ const CELLS: &[Cell] = &[
         name: "encrypted-headers",
         flags: &["--level", "5", "-p", PASSWORD, "--encrypt-headers"],
         inputs: Inputs::Standard,
-        formats: &["rar30", "rar40", "rar50", "rar70"],
+        formats: &["rar29", "rar30", "rar40", "rar50", "rar70"],
         judge: Judge::Everything,
     },
     // Filters.
@@ -582,7 +581,7 @@ const CELLS: &[Cell] = &[
         formats: FILTERED,
         judge: Judge::Everything,
     },
-    // RAR 5 service records.
+    // Service records.
     Cell {
         name: "quick-open",
         flags: &["--level", "5", "--quick-open"],
@@ -594,7 +593,7 @@ const CELLS: &[Cell] = &[
         name: "recovery-record",
         flags: &["--level", "5", "--recovery-percent", "5"],
         inputs: Inputs::Standard,
-        formats: MODERN,
+        formats: &["rar20", "rar29", "rar30", "rar40", "rar50", "rar70"],
         judge: Judge::Everything,
     },
     Cell {
@@ -621,13 +620,31 @@ const CELLS: &[Cell] = &[
         formats: &["rar29", "rar30", "rar40", "rar50", "rar70"],
         judge: Judge::Everything,
     },
-    // Volumes. One input file, because that is all the legacy volume writers
-    // take.
+    // Volumes.
     Cell {
         name: "volumes",
         flags: &["--level", "5", "--volume-size", "64k"],
         inputs: Inputs::Single,
         formats: ALL,
+        judge: Judge::Everything,
+    },
+    // Members that end inside a volume and members that cross into the next.
+    Cell {
+        name: "volumes-several",
+        flags: &["--level", "5", "--volume-size", "16k"],
+        inputs: Inputs::Standard,
+        formats: &[
+            "rar15", "rar20", "rar29", "rar30", "rar40", "rar50", "rar70",
+        ],
+        judge: Judge::Everything,
+    },
+    Cell {
+        name: "volumes-solid",
+        flags: &["--level", "5", "--solid", "--volume-size", "16k"],
+        inputs: Inputs::Standard,
+        formats: &[
+            "rar15", "rar20", "rar29", "rar30", "rar40", "rar50", "rar70",
+        ],
         judge: Judge::Everything,
     },
     // Not rar14, which refuses encryption in a volume set rather than writing
@@ -686,7 +703,7 @@ struct Limitation {
 
 const LIMITATIONS: &[Limitation] = &[Limitation {
     decoder: Flavour::SevenZip,
-    formats: &["rar15", "rar20"],
+    formats: &["rar15"],
     cells: &[
         "store-encrypted",
         "level-5-encrypted",
@@ -807,6 +824,18 @@ fn run_matrix(format: &str) {
             cell.name,
             String::from_utf8_lossy(&written.stderr)
         );
+
+        let has_data = files.iter().any(|(_, bytes)| !bytes.is_empty());
+        if cell.flags.contains(&"--volume-size") && has_data {
+            let volumes = fs::read_dir(&workspace)
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().starts_with("out.")
+                })
+                .count();
+            assert!(volumes > 1, "{format}/{}: the set did not split", cell.name);
+        }
 
         let archive = first_volume(&workspace, "out");
         let password = password_of(cell);
