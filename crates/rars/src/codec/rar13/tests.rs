@@ -665,7 +665,7 @@ fn cancellation_interrupts_buffered_symbol_work() {
     let token = crate::ReadCancellation::new();
     let mut decoder = Unpack15::new();
     decoder.read_control = crate::read_control::ReadControl::new(Some(&token));
-    decoder.read_control.cancel_after_checks(3);
+    decoder.read_control.cancel_after_checks(7);
     assert_eq!(
         decoder
             .decode_member(&packed, data.len(), false)
@@ -852,6 +852,27 @@ fn a_step_does_not_start_past_the_input_in_either_decode_path() {
         Err(crate::codec::RAR15_ENDED_EARLY)
     );
     assert!(from_reader.is_empty());
+}
+
+/// A slice goes back to where only padding was left, as a reader does.
+#[test]
+fn a_slice_that_ends_early_does_not_decode_its_padding() {
+    for len in 1..64 {
+        let data: Vec<u8> = (0..len).map(|index: u8| index.wrapping_mul(37)).collect();
+        let packed = super::unpack15_encode(&data).unwrap();
+        let mut from_reader = Vec::new();
+        let result = Unpack15::new().decode_member_from_reader(
+            &mut packed.as_slice(),
+            data.len() + 100,
+            false,
+            &mut from_reader,
+        );
+        assert_eq!(result, Err(crate::codec::RAR15_ENDED_EARLY), "{len}");
+        let mut out = Vec::new();
+        let result = Unpack15::new().decode_member_to(&packed, data.len() + 100, false, &mut out);
+        assert_eq!(result, Err(crate::codec::RAR15_ENDED_EARLY), "{len}");
+        assert!(out == from_reader && data.starts_with(&out), "{len}");
+    }
 }
 
 #[test]

@@ -90,7 +90,7 @@ fn cancellation_interrupts_buffered_symbol_work() {
     let token = crate::ReadCancellation::new();
     let mut decoder = Unpack20::new();
     decoder.read_control = crate::read_control::ReadControl::new(Some(&token));
-    decoder.read_control.cancel_after_checks(3);
+    decoder.read_control.cancel_after_checks(7);
     assert_eq!(
         decoder.decode_member(&packed, data.len()).unwrap_err(),
         Error::Cancelled
@@ -280,6 +280,16 @@ fn decoder_reports_truncated_tables_and_member_payloads() {
 }
 
 #[test]
+fn a_slice_that_ends_early_writes_what_it_held() {
+    let input = expected_text();
+    let mut decoder = Unpack20::new();
+    let mut out = Vec::new();
+    let result = decoder.decode_member_to(AUTOREJ_PACKED, input.len() + 1000, &mut out);
+    assert_eq!(result, Err(crate::codec::RAR20_ENDED_EARLY));
+    assert!(out.starts_with(&input));
+}
+
+#[test]
 fn rejects_a_table_repeat_without_a_previous_level() {
     let mut bits = BitWriter::default();
     bits.write_bits(0, 2); // LZ, new tables.
@@ -298,6 +308,7 @@ fn rejects_a_table_repeat_without_a_previous_level() {
 #[test]
 fn empty_member_does_not_try_to_decode_an_absent_main_table() {
     let mut decoder = Unpack20::new();
+    decoder.in_block = true;
     assert_eq!(decoder.decode_member(&[0; 5], 0).unwrap(), b"");
 
     decoder.audio_block = true;
@@ -970,27 +981,21 @@ fn decodes_back_to_back_fresh_audio_blocks() {
 }
 
 #[test]
-fn audio_member_reads_trailing_table_for_next_solid_member() {
-    let mut bits = BitWriter::default();
-    write_fresh_audio_block(&mut bits, 4, /*emit_end_sentinel=*/ true);
-    write_fresh_audio_block(&mut bits, 4, /*emit_end_sentinel=*/ false);
-    let packed = bits.finish();
+fn a_member_reads_the_trailing_table_for_the_next_solid_member() {
+    let [(_, lz), (_, audio)] = TRAILING_HEADER_BLOCKS;
+    for (own, next, next_is_audio) in [(lz, audio, true), (audio, lz, false)] {
+        let mut bits = BitWriter::default();
+        own(&mut bits, 4, true);
+        next(&mut bits, 0, false);
+        let packed = bits.finish();
 
-    let mut decoder = Unpack20::new();
-    assert_eq!(decoder.decode_member(&packed, 4).unwrap(), vec![0; 4]);
-    assert_eq!(decoder.decode_member(&[], 4).unwrap(), vec![0; 4]);
-}
-
-#[test]
-fn lz_member_reads_trailing_table_for_next_solid_member() {
-    let mut bits = BitWriter::default();
-    write_fresh_lz_zero_block(&mut bits, 4, true);
-    write_fresh_lz_zero_block(&mut bits, 4, false);
-    let packed = bits.finish();
-
-    let mut decoder = Unpack20::new();
-    assert_eq!(decoder.decode_member(&packed, 4).unwrap(), vec![0; 4]);
-    assert_eq!(decoder.decode_member(&[], 4).unwrap(), vec![0; 4]);
+        let mut decoder = Unpack20::new();
+        assert_eq!(decoder.decode_member(&packed, 4).unwrap(), vec![0; 4]);
+        assert_eq!(decoder.audio_block, next_is_audio);
+        // A zero bit is one zero symbol under either table; the member has
+        // no header of its own.
+        assert_eq!(decoder.decode_member(&[0], 4).unwrap(), vec![0; 4]);
+    }
 }
 
 #[test]

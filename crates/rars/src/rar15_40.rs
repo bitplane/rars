@@ -811,8 +811,7 @@ impl CommentHeader {
                     allowance,
                 )?;
                 decoder.read_control = control;
-                let mut reader = PackedReader::Plain(LazyChain::bytes(packed));
-                decoder.decode_member_from_reader(&mut reader, target, writer)?;
+                decoder.decode_member_to(packed, target, writer)?;
             } else {
                 return Err(Error::UnsupportedCompression {
                     family: "RAR 1.5 comment",

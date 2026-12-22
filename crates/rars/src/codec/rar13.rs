@@ -320,15 +320,12 @@ impl Reader15State {
 
     pub fn decode_member_to(
         &mut self,
-        input: &[u8],
+        mut input: &[u8],
         target: usize,
         solid: bool,
         out: &mut impl Write,
     ) -> Result<()> {
-        self.read_control.check_codec()?;
-        self.init_member(target, solid);
-        self.bits = ReaderBits::with_allowance(input, &self.window.allowance())?;
-        self.decode_loop(out)
+        self.decode_member_from_reader(&mut input, target, solid, out)
     }
 
     pub fn decode_member_from_reader(
@@ -461,14 +458,6 @@ impl Reader15State {
         if !solid {
             self.reset_non_solid();
         }
-    }
-
-    fn decode_loop(&mut self, out: &mut impl Write) -> Result<()> {
-        if self.target == 0 {
-            return Ok(());
-        }
-
-        self.decode_loop_until(self.target, out, &mut std::io::empty())
     }
 
     fn decode_loop_until(

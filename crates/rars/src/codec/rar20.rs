@@ -187,34 +187,18 @@ impl Reader20State {
         })
     }
     pub fn decode_member_owned(&mut self, input: &[u8], output_size: usize) -> Result<Buffer<u8>> {
-        self.read_control.check_codec()?;
-        let start = self.current_pos();
-        let target = start
-            .checked_add(output_size)
-            .ok_or(Error::InvalidData("RAR 2.0 output size overflows"))?;
-        self.prepare_history(output_size);
-        if !input.is_empty() {
-            self.bits = BitReader::with_allowance(&self.output.allowance());
-        }
-        self.bits.append(input)?;
-        let src = &mut std::io::empty();
-        self.decode_until(target, src).map_err(truncated)?;
-        self.read_last_tables(src)?;
-        let out = Buffer::copied(self.raw_range(start, target), &self.output.allowance())?;
-        self.keep_overrun()?;
-        self.finish_history();
+        let mut out = Buffer::new(&self.output.allowance());
+        self.decode_member_to(input, output_size, &mut out)?;
         Ok(out)
     }
 
     pub fn decode_member_to(
         &mut self,
-        input: &[u8],
+        mut input: &[u8],
         output_size: usize,
         out: &mut impl Write,
     ) -> Result<()> {
-        self.read_control.check_codec()?;
-        let decoded = self.decode_member_owned(input, output_size)?;
-        out.write_all(&decoded).map_err(Error::from)
+        self.decode_member_from_reader(&mut input, output_size, out)
     }
 
     pub fn decode_member_from_reader(
@@ -714,14 +698,6 @@ impl Reader20State {
         let rel_start = start - self.base_offset;
         let rel_end = end - self.base_offset;
         &self.output[rel_start..rel_end]
-    }
-
-    fn prepare_history(&mut self, output_size: usize) {
-        // Reclaim deferred bytes before they could cause an allocation.
-        if output_size > self.output.capacity() - self.output.len() {
-            let current = self.current_pos();
-            self.trim_history(current, current);
-        }
     }
 
     fn finish_history(&mut self) {

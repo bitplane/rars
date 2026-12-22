@@ -31,7 +31,6 @@ fn small_members_batch_moves_without_growing_the_buffer() {
     let mut moves = 0;
     for _ in 0..512 {
         let before = actual.base_offset;
-        actual.prepare_history(1024);
         let start = actual.current_pos();
         for state in [&mut actual, &mut expected] {
             // A full-distance copy must work even while obsolete bytes remain.
@@ -51,7 +50,7 @@ fn small_members_batch_moves_without_growing_the_buffer() {
 }
 
 #[test]
-fn trim_and_spare_capacity_boundaries_preserve_absolute_positions() {
+fn the_trim_boundary_preserves_absolute_positions() {
     let mut state = seeded(&Allowance::default());
     state
         .output
@@ -60,19 +59,9 @@ fn trim_and_spare_capacity_boundaries_preserve_absolute_positions() {
     let current = state.current_pos();
     state.finish_history();
     assert_eq!(state.base_offset, 0);
-    let spare = state.output.capacity() - state.output.len();
-    state.prepare_history(spare);
-    assert_eq!(state.base_offset, 0, "an exact fit must not compact");
-    state.prepare_history(spare + 1);
-    assert_eq!(state.current_pos(), current);
-    assert_eq!(state.output.len(), MAX_HISTORY);
-    state
-        .output
-        .resize(MAX_HISTORY + HISTORY_TRIM_BATCH, 9)
-        .unwrap();
-    let current = state.current_pos();
+    state.output.try_push(9).unwrap();
     state.finish_history();
-    assert_eq!(state.current_pos(), current);
+    assert_eq!(state.current_pos(), current + 1);
     assert_eq!(state.output.len(), MAX_HISTORY);
 }
 
@@ -89,7 +78,6 @@ fn pending_matches_and_irregular_members_agree_with_eager_history() {
             HISTORY_TRIM_BATCH,
             MAX_HISTORY + 17,
         ] {
-            actual.prepare_history(size);
             let begin = actual.current_pos();
             let data: Vec<_> = (begin..begin + size)
                 .map(|i| ((i >> 7) ^ i) as u8)
@@ -105,7 +93,6 @@ fn pending_matches_and_irregular_members_agree_with_eager_history() {
                 let mut actual = actual.try_clone().unwrap();
                 let mut expected = expected.try_clone().unwrap();
                 let begin = actual.current_pos();
-                actual.prepare_history(67);
                 for state in [&mut actual, &mut expected] {
                     state.copy_match(260, distance, begin + 67).unwrap();
                 }
@@ -113,7 +100,6 @@ fn pending_matches_and_irregular_members_agree_with_eager_history() {
                 eager(&mut expected);
                 assert_window(&actual, &expected);
                 let mut actual = actual.try_clone().unwrap();
-                actual.prepare_history(193);
                 actual.drain_pending_match(begin + 260).unwrap();
                 expected.drain_pending_match(begin + 260).unwrap();
                 actual.finish_history();
@@ -121,7 +107,6 @@ fn pending_matches_and_irregular_members_agree_with_eager_history() {
                 assert_window(&actual, &expected);
                 assert!(actual.pending_match.is_none());
                 let start = actual.current_pos();
-                actual.prepare_history(23);
                 for state in [&mut actual, &mut expected] {
                     state.copy_match(23, distance, start + 23).unwrap();
                 }
@@ -164,7 +149,6 @@ fn checkpoints_drop_obsolete_bytes_before_restoration_and_growth() {
         2 * MAX_HISTORY + 129,
         4093,
     ] {
-        restored.prepare_history(size);
         for state in [&mut restored, &mut expected] {
             state.output.resize(state.output.len() + size, 9).unwrap();
         }
@@ -179,7 +163,6 @@ fn bounded_run(budget: &Allowance) -> Result<()> {
     let mut state = Reader20State::with_allowance(budget);
     state.output.resize(MAX_HISTORY, 1)?;
     for size in [1024, HISTORY_TRIM_BATCH - 1, HISTORY_TRIM_BATCH + 1] {
-        state.prepare_history(size);
         for _ in 0..size {
             state.output.try_push(3)?;
         }
@@ -306,7 +289,7 @@ fn a_clone_after_cancellation_keeps_the_required_history_and_bit_position() {
     let token = crate::ReadCancellation::new();
     let mut original = Reader20State::with_allowance(&Allowance::default());
     original.read_control = crate::read_control::ReadControl::new(Some(&token));
-    original.read_control.cancel_after_checks(24);
+    original.read_control.cancel_after_checks(26);
     assert_eq!(
         original
             .decode_member_owned(&packed, data.len())
@@ -323,9 +306,9 @@ fn a_clone_after_cancellation_keeps_the_required_history_and_bit_position() {
     // promise that archive extraction can resume after cancellation.
     for state in [&mut original, &mut checkpoint] {
         state.read_control = crate::read_control::ReadControl::default();
-        let remaining = state
-            .decode_member_owned(&[], data.len() - stopped)
+        state
+            .decode_until(data.len(), &mut std::io::empty())
             .unwrap();
-        assert_eq!(&*remaining, &data[stopped..]);
+        assert_eq!(state.raw_range(stopped, data.len()), &data[stopped..]);
     }
 }
