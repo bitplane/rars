@@ -129,6 +129,8 @@ def answer(binary, directory, arguments, answers):
     pid, master = pty.fork()
     if pid == 0:
         os.chdir(directory)
+        # Ignored in a job a shell script runs in the background.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
         os.execve(binary, [binary, *arguments], {**os.environ, "TZ": "UTC"})
     output, answered, answers = bytearray(), 0, list(answers)
     deadline = time.monotonic() + 15
@@ -219,6 +221,11 @@ def overwrite_suite(binary, directory):
     for answers in [[b"\x04"], [b"r\n", b"\x04"]]:
         output = case(answers, 12, old)
         assert "Read error in the file stdin" in output, output
+
+    # So does Ctrl-C at any question, with what was staged removed.
+    for answers in [[b"y\n", b"\x03"], [b"y\n", b"r\n", b"\x03"]]:
+        case(answers, -signal.SIGINT, {**old, "a.txt": fresh["a.txt"]})
+        assert not [path for path in (directory / "work").rglob(".rars-*")]
 
     # A name repeated in the archive asks about the file just written.
     output = case([b"y\n"], 0, {"a.txt": "again\n"}, archives="repeat.rar", existing=())

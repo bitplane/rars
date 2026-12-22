@@ -961,6 +961,87 @@ fn a_legacy_member_that_runs_past_its_declared_size_is_reported_as_such() {
     }
 }
 
+/// Extracts the one member of `bytes` with `password` and salvage, and
+/// returns its error, if it has one.
+fn salvage_encrypted(bytes: &[u8], password: &[u8]) -> Option<Error> {
+    let error = Mutex::new(None);
+    let handler = |_: &ArchiveMember, failed: &Error| {
+        *error.lock().unwrap() = Some(failed.clone());
+        Ok(ExtractionErrorAction::Continue)
+    };
+    let options = ArchiveReadOptions::with_password(password)
+        .with_salvage(true)
+        .with_member_error_handler(&handler);
+    let archive = ArchiveReader::read_with_options(bytes, options).unwrap();
+    extract(&archive, options).unwrap();
+    error.into_inner().unwrap()
+}
+
+/// RAR 1.5 to 4 check no password, and what a wrong one decrypts to can
+/// decode on past the declared size.
+#[test]
+fn a_wrong_password_is_never_reported_as_a_legacy_member_running_past_its_size() {
+    let data = members(6000).remove(0).1;
+    let formats = [
+        ("RAR 1.5", ArchiveVersion::Rar15, None),
+        ("RAR 2.0", ArchiveVersion::Rar20, None),
+        ("RAR 2.9 LZ", ArchiveVersion::Rar29, Some(Rar29Method::Lz)),
+        (
+            "RAR 2.9 PPMd",
+            ArchiveVersion::Rar29,
+            Some(Rar29Method::Ppmd),
+        ),
+    ];
+    for (format, version, method) in formats {
+        let mut builder = Builder::new(version)
+            .password(Some(b"right".to_vec()))
+            .compression_method(method);
+        builder
+            .add_bytes(b"m.txt".to_vec(), data.clone(), None, None)
+            .unwrap();
+        let bytes = builder.to_bytes().unwrap();
+        assert!(salvage_encrypted(&bytes, b"right").is_none(), "{format}");
+        let tries = if version == ArchiveVersion::Rar15 {
+            200
+        } else {
+            10
+        };
+        for index in 0..tries {
+            let error = salvage_encrypted(&bytes, format!("wrong{index}").as_bytes()).unwrap();
+            assert!(
+                matches!(error.root_cause(), Error::WrongPasswordOrCorruptData),
+                "{format}, {index}: {error:?}"
+            );
+        }
+
+        // The size alone is wrong, which can't be told from a wrong password
+        // unless the checksum is that of the bytes it declares.
+        let mut short = bytes.clone();
+        declare_legacy_size(&mut short, 0, 1000);
+        let error = salvage_encrypted(&short, b"right").unwrap();
+        assert!(
+            matches!(error.root_cause(), Error::WrongPasswordOrCorruptData),
+            "{format}: {error:?}"
+        );
+        let start = member_ranges(&short, 0).0.start;
+        let at = data_crc_at(&short, version, 0);
+        short[at..at + 4].copy_from_slice(&rars::crc32::crc32(&data[..1000]).to_le_bytes());
+        reseal(&mut short, start, false);
+        let error = salvage_encrypted(&short, b"right");
+        if version == ArchiveVersion::Rar29 {
+            assert!(
+                matches!(
+                    error.as_ref().map(Error::root_cause),
+                    Some(Error::MemberRanPastDeclaredSize { declared: 1000 })
+                ),
+                "{format}: {error:?}"
+            );
+        } else {
+            assert!(error.is_none(), "{format}: {error:?}");
+        }
+    }
+}
+
 /// A file cut partway through a member's data: salvage offers the member,
 /// delivers what decodes from the bytes there are, and reports the cut.
 /// Without salvage the parse ends before it, as before.

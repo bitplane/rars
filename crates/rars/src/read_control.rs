@@ -28,6 +28,14 @@ use std::sync::{
 #[derive(Clone, Debug, Default)]
 pub struct ReadCancellation(Arc<AtomicBool>, Option<Arc<ReadCancellation>>);
 
+/// Cancelled once `flag` is true, for one that something else sets, such as a
+/// signal handler.
+impl From<Arc<AtomicBool>> for ReadCancellation {
+    fn from(flag: Arc<AtomicBool>) -> Self {
+        Self(flag, None)
+    }
+}
+
 impl ReadCancellation {
     /// Creates an uncancelled signal.
     pub fn new() -> Self {
@@ -394,6 +402,16 @@ mod tests {
         assert!(second.is_cancelled());
         assert!(nested.is_cancelled());
         assert!(parent.child().is_cancelled());
+    }
+
+    #[test]
+    fn a_token_follows_the_flag_it_was_made_from() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let token = ReadCancellation::from(Arc::clone(&flag));
+        assert!(!token.is_cancelled());
+        flag.store(true, Ordering::SeqCst);
+        assert!(token.is_cancelled());
+        assert!(token.child().is_cancelled());
     }
 
     #[test]

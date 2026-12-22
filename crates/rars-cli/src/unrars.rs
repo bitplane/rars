@@ -6,7 +6,7 @@
 
 use crate::output::{restore_output_metadata, ExtractedOutput, OverwritePolicy};
 use crate::password::{error_is_password_class, Password};
-use crate::{display_text, lock};
+use crate::{display_text, interrupt, lock};
 use rars::extract_engine::{Arriving, ExtractEngine};
 use rars::output_links::Settled;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ErrorKind};
@@ -2272,7 +2272,8 @@ fn run_members(
     read: &mut HashSet<PathBuf>,
 ) {
     let options = ArchiveReadOptions::with_optional_password(password)
-        .with_salvage(salvaging(invocation, archive));
+        .with_salvage(salvaging(invocation, archive))
+        .with_cancellation(interrupt::token());
     let command = invocation.command;
     let announce = move |volume: &Path| announce(out, command, volume);
     // The first volume's line is already out.
@@ -2476,11 +2477,19 @@ fn ask_for_volume(out: Out, next: &Path) -> Answer {
         ));
         let _ = std::io::stderr().flush();
     }
-    let mut answer = String::new();
-    match std::io::stdin().read_line(&mut answer) {
-        Ok(0) | Err(_) => Answer::Closed,
-        Ok(_) if answer.trim_start().starts_with(['q', 'Q']) => Answer::Quit,
-        Ok(_) => Answer::Continue,
+    let answer = interrupt::wait_for(|| {
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer).map(|_| answer)
+    });
+    match answer {
+        Some(Ok(answer)) if !answer.is_empty() => {
+            if answer.trim_start().starts_with(['q', 'Q']) {
+                Answer::Quit
+            } else {
+                Answer::Continue
+            }
+        }
+        _ => Answer::Closed,
     }
 }
 
@@ -2618,6 +2627,7 @@ where
         Overwrite::Rename => OverwritePolicy::Rename,
     };
     let destination = invocation.destination_for(failures.path);
+    let _held = interrupt::hold();
     let mut state = ExtractEngine::new(
         &destination,
         policy,

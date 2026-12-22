@@ -461,6 +461,10 @@ impl WriteProgress for CliProgress {
             _ => {}
         }
     }
+
+    fn is_cancelled(&self) -> bool {
+        crate::interrupt::token().is_cancelled()
+    }
 }
 
 impl Drop for CliProgress {

@@ -14,7 +14,8 @@ const PANIC_EXIT: i32 = 101;
 /// Runs `unrars` with `sys.argv[1:]` and returns its exit code for `sys.exit`.
 ///
 /// Ctrl-C goes back to the default action first, so it stops the command as
-/// it stops the binary, without a `KeyboardInterrupt` traceback.
+/// it stops the binary, without a `KeyboardInterrupt` traceback. While there
+/// is something to clean up the command handles it itself, over that action.
 #[pyfunction]
 #[pyo3(name = "_unrars_main")]
 pub(crate) fn unrars_main(py: Python<'_>) -> PyResult<i32> {

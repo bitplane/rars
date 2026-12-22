@@ -12,6 +12,7 @@ mod cli;
 mod delete;
 mod error;
 mod input;
+mod interrupt;
 mod output;
 mod password;
 mod progress;
@@ -892,6 +893,7 @@ fn test_volume_run(
     };
     ensure_password_for_archives_extract(archives, password)?;
     refuse_wrong_password(paths, archives, password_bytes(password), read_options)?;
+    let _held = scratch.map(|_| interrupt::hold());
     progress.begin("Testing", archives);
     if let [archive] = archives {
         let options = read_options
@@ -1073,6 +1075,7 @@ fn cmd_extract(mut args: ExtractArgs, progress: &Arc<ReadProgress>) -> CliResult
         .first()
         .map(DetectedArchive::family)
         .ok_or("no archive parts provided")?;
+    let held = interrupt::hold();
     let mut engine = ExtractEngine::new(&out_dir, overwrite, in_place, args.flatten, family);
     output::print_engine_warnings(&mut engine, progress);
     engine.refuse_decoded_repeats();
@@ -1148,6 +1151,7 @@ fn cmd_extract(mut args: ExtractArgs, progress: &Arc<ReadProgress>) -> CliResult
             out_dir.display()
         ))
     })?;
+    drop(held);
     progress.finish();
     // Buffered, so the listing is a few writes rather than one per entry.
     let listed =
@@ -1724,6 +1728,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         (false, false) => "Preparing archive",
     });
 
+    let _held = interrupt::hold();
     if let Some(mut existing) = existing {
         existing.replace_same_named(&mut builder, legacy_name_encoding)?;
         existing.write_over(

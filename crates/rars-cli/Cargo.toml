@@ -52,4 +52,5 @@ libc.workspace = true
 rayon.workspace = true
 rars.workspace = true
 rpassword.workspace = true
+signal-hook.workspace = true
 zeroize.workspace = true

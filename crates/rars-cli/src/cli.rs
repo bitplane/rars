@@ -176,6 +176,7 @@ impl ReadOptionsArgs {
         options
             .with_salvage(self.salvage)
             .with_member_error_handler(&stop_at_damaged_member)
+            .with_cancellation(crate::interrupt::token())
     }
 }
 
