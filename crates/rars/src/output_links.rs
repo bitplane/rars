@@ -481,7 +481,7 @@ fn flat_target(
         || target
             .iter()
             .any(|&byte| std::path::is_separator(byte.into()))
-        || (target.len() >= 2 && target[0].is_ascii_alphabetic() && target[1] == b':')
+        || starts_with_drive(&target)
     {
         return None;
     }
@@ -503,9 +503,7 @@ fn safe_symlink_target(
     rules: NameRules,
 ) -> std::io::Result<Option<PathBuf>> {
     let target = symlink_target(target, family, windows, rules);
-    if target.contains(&0)
-        || (target.len() >= 2 && target[0].is_ascii_alphabetic() && target[1] == b':')
-    {
+    if target.contains(&0) || starts_with_drive(&target) {
         return Ok(None);
     }
     let Ok(text) = native_str(&target) else {
@@ -535,7 +533,14 @@ fn contained_target(
     let Some(steps) = path_steps(target) else {
         return Ok(None);
     };
-    if steps.is_empty() {
+    // `./C:/x` loses its `./` below. Refused on every platform, as `C:/x` is: the
+    // wasm build doesn't see a drive in it, wherever the link is then made.
+    let on_a_drive = match steps.first() {
+        None => return Ok(None),
+        Some(Step::Down(name)) => starts_with_drive(name.as_encoded_bytes()),
+        Some(Step::Up) => false,
+    };
+    if on_a_drive {
         return Ok(None);
     }
     let directory = relative.parent().unwrap_or(Path::new(""));
@@ -566,6 +571,10 @@ fn contained_target(
     ))
 }
 
+fn starts_with_drive(path: &[u8]) -> bool {
+    matches!(path, [letter, b':', ..] if letter.is_ascii_alphabetic())
+}
+
 #[derive(Clone)]
 enum Step {
     Up,
@@ -577,7 +586,15 @@ fn path_steps(path: &Path) -> Option<Vec<Step>> {
         .filter_map(|component| match component {
             Component::CurDir => None,
             Component::ParentDir => Some(Some(Step::Up)),
-            Component::Normal(name) => Some(Some(Step::Down(name.to_os_string()))),
+            // On Windows `C:` after another part is a name here, and a drive once
+            // it is joined to a path.
+            Component::Normal(name) => Some(
+                matches!(
+                    Path::new(name).components().next(),
+                    Some(Component::Normal(_))
+                )
+                .then(|| Step::Down(name.to_os_string())),
+            ),
             Component::RootDir | Component::Prefix(_) => Some(None),
         })
         .collect()
@@ -1137,6 +1154,30 @@ mod tests {
             assert_eq!(check(&root, "a/sym", target), None, "{target:?}");
         }
         assert_eq!(check(&root, "sym", b".."), None);
+        for target in [b"./C:/x".as_slice(), b".//./c:/x", b"./C:x", b"./C:"] {
+            assert_eq!(check(&root, "a/sym", target), None, "{target:?}");
+        }
+        // A name like any other elsewhere, but a drive once joined on Windows.
+        for target in [b"b/C:/x".as_slice(), b"../C:/x"] {
+            let made = check(&root, "a/sym", target);
+            assert_eq!(made.is_none(), cfg!(windows), "{target:?}");
+        }
+        for (target, rules) in [
+            (br".\C:\x".as_slice(), NameRules::ANY),
+            (br".\C:\x", NameRules::WINDOWS),
+            (b"./C:/x", NameRules::WINDOWS),
+        ] {
+            let made = safe_symlink_target(
+                &Filesystem,
+                &root,
+                Path::new("a/sym"),
+                target,
+                ArchiveFamily::Rar50Plus,
+                true,
+                rules,
+            );
+            assert_eq!(made.unwrap(), None, "{target:?}");
+        }
         let windows = safe_symlink_target(
             &Filesystem,
             &root,

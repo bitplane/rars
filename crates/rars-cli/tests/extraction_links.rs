@@ -104,7 +104,16 @@ fn native_legacy_targets_ignore_codepages_and_preserve_backslashes() {
 #[test]
 fn links_that_leave_the_output_directory_are_skipped_and_reported() {
     for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
-        for target in [b"../escape".as_slice(), b"/absolute"] {
+        for target in [
+            b"../escape".as_slice(),
+            b"/absolute",
+            b"./C:/drive",
+            b"./C:drive",
+            #[cfg(windows)]
+            b"folder/C:/drive",
+            #[cfg(windows)]
+            b".\\C:\\drive",
+        ] {
             let root = scratch::case("unsafe-link-skipped");
             let archive = root.join("links.rar");
             write_archive(&archive, version, true, false, target);
