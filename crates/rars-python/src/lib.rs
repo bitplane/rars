@@ -3198,8 +3198,8 @@ impl RarBuilder {
     /// Explicit preserve=False converts to RAR5 level 3, non-solid and unencrypted.
     /// File contents, raw names, order, comments, directories, supported links
     /// and modification/creation/access times are copied in both modes.
-    /// For an existing RarFile, its configured password is used. Preservation
-    /// reuses it for encrypted output; conversion removes encryption.
+    /// `password` reads the source; without one, a `RarFile` source's own is used.
+    /// Preservation reuses it for encrypted output; conversion removes encryption.
     /// Input files, and a file object `source`, must remain open and unchanged until writing completes.
     #[staticmethod]
     /// Payload staging happens afresh during each write. staging_dir defaults
@@ -3236,7 +3236,7 @@ impl RarBuilder {
                 encoding: options.map_or(archive.encoding, |options| options.encoding),
                 archive: archive.archive.clone(),
                 path: archive.path.clone(),
-                password: archive.password.clone(),
+                password: py_password(password)?.or_else(|| archive.password.clone()),
                 options: ReadOptions::for_call(
                     options
                         .or(archive.options.as_ref())

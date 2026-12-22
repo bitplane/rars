@@ -55,6 +55,23 @@ def test_a_call_password_opens_an_archive_opened_without_one(tmp_path, format):
     assert archive.read("file", password="right") == PAYLOAD
 
 
+@pytest.mark.parametrize("format", FORMATS)
+@pytest.mark.parametrize("preserve", [True, False])
+def test_a_rewrite_password_wins_over_the_open_password(format, preserve):
+    def rewritten(opened, **given):
+        source = rars.RarFile(encrypted(format), password=opened)
+        data = rars.RarBuilder.from_archive(source, preserve=preserve, **given).to_bytes()
+        # Preserving keeps the encryption, under the password the source was read with.
+        return rars.RarFile(data).read("file", password="right" if preserve else None)
+
+    assert rewritten(None, password="right") == PAYLOAD
+    if format != "rar50":  # RAR 5 refuses a wrong password when opened.
+        assert rewritten("wrong", password="right") == PAYLOAD
+    assert rewritten("right") == PAYLOAD
+    with pytest.raises(rars.BadPassword):
+        rewritten("right", password="wrong")
+
+
 def test_a_call_password_wins_in_later_volumes(tmp_path):
     builder = rars.RarBuilder(version="rar50", level=0, volume_size=4096, password="right")
     builder.add_bytes(bytes(range(256)) * 64, "large.bin")
