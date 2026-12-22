@@ -265,6 +265,28 @@ jobs:
       - name: Test the CLI on the native filesystem
         run: cargo test -p rars-cli --locked
 
+  arm-linux:
+    name: ARM Linux
+    # Only after merging, so pull requests don't wait for it. To test a branch,
+    # start this workflow on it by hand.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      # The NEON kernels, and AES-CBC, which decrypts in another order than on x86.
+      - name: Test the library's ARM code
+        run: |
+          cargo test -p rars --lib --locked -- simd:: blake2sp crypto::
+      - name: Test the CLI
+        run: cargo test -p rars-cli --locked
+
   reader-features:
     name: Independent reader feature matrix
     runs-on: ubuntu-latest
