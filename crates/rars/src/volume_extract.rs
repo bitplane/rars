@@ -4,6 +4,7 @@ use crate::member_batches::{extract_member, Family, OpenOn, Sequential};
 use crate::output_limit::OutputBudget;
 use crate::source::RangeReader;
 use std::io::{Read, Result, Write};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Guesses one encoding for the legacy member names across all the volumes.
 /// The same rules apply as for [`crate::Archive::detect_legacy_name_encoding`].
@@ -687,6 +688,9 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
 
     /// Fetches every remaining volume of the member before any of its data is read.
     pub(crate) fn prefetch(&mut self) -> crate::Result<&F::Header> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
         while let Some(reader) = self
             .advance()
             .inspect_err(|error| self.failure = Some(error.clone()))?
@@ -753,6 +757,34 @@ impl<F: SplitFormat> FragmentWalk for SplitWalk<'_, '_, '_, F> {
             return Ok(None);
         }
         Err(error)
+    }
+}
+
+/// A walk whose owner can read the member's last header while a reader still
+/// holds the fragments before it. A member is known to have failed only by
+/// that header, and what the reader has left may then still be wanted.
+pub(crate) struct SharedWalk<'w, W>(Mutex<&'w mut W>);
+
+impl<'w, W> SharedWalk<'w, W> {
+    pub(crate) fn new(walk: &'w mut W) -> Self {
+        Self(Mutex::new(walk))
+    }
+
+    fn walk(&self) -> MutexGuard<'_, &'w mut W> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<F: SplitFormat> SharedWalk<'_, SplitWalk<'_, '_, '_, F>> {
+    /// Fetches the member's remaining volumes for its last header.
+    pub(crate) fn last_header(&self) -> crate::Result<F::Header> {
+        self.walk().prefetch().cloned()
+    }
+}
+
+impl<W: FragmentWalk> FragmentWalk for &SharedWalk<'_, W> {
+    fn next_fragment(&mut self) -> crate::Result<Option<RangeReader<'static>>> {
+        self.walk().next_fragment()
     }
 }
 

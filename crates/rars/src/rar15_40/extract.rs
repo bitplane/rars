@@ -64,17 +64,34 @@ impl CodecState {
         let mut packed = file
             .packed_reader_with_allowance(archive, password, allowance)
             .map_err(|error| file.map_encrypted_payload_error(password, error))?;
-        let decoded = match self.decode_split_to(&mut packed, file, solid, password, out) {
+        self.decode_verified(&mut packed, file, solid, password, out, |decoded| {
+            file.decoded_result(decoded, password)
+        })
+    }
+
+    /// Decodes `file` and has `verify` weigh the result, which for a split
+    /// member takes its last header. A member that fails leaves the state a
+    /// solid successor starts from, as far as its packed data gives it.
+    fn decode_verified(
+        &mut self,
+        packed: &mut PackedReader<'_>,
+        file: &FileHeader,
+        solid: bool,
+        password: Option<&[u8]>,
+        out: &mut impl Write,
+        verify: impl FnOnce(Decoded) -> Result<()>,
+    ) -> Result<()> {
+        let decoded = match self.decode_counted(packed, file, solid, password, out) {
             Ok(decoded) => decoded,
             Err(error) => return Err(self.past_declared(file, false).unwrap_or(error)),
         };
         let ended_early = decoded.ended_early.is_some();
-        let result = file.decoded_result(decoded, password);
+        let result = verify(decoded);
         if result.is_err() && !ended_early {
             // The member reached its declared size and is still wrong. A
             // solid successor starts where this member's packed data ends,
             // which may be further on, if the size is what is wrong.
-            let ran_past = self.run_on(&mut packed);
+            let ran_past = self.run_on(packed);
             if let Some(error) = self.past_declared(file, ran_past) {
                 return Err(error);
             }
@@ -90,9 +107,14 @@ impl CodecState {
             Self::Unpack29(decoder) => decoder.ran_past(),
             Self::Unpack15(_) | Self::Unpack20(_) => ran_on,
         };
-        (ran_past && self.read_control().salvage()).then_some(Error::MemberRanPastDeclaredSize {
-            declared: file.unp_size,
-        })
+        // The noise a wrong password gives can end like that by chance, so an
+        // encrypted split member keeps the error that says so.
+        let noise = file.is_split_after() && file.is_encrypted();
+        (ran_past && !noise && self.read_control().salvage()).then_some(
+            Error::MemberRanPastDeclaredSize {
+                declared: file.unp_size,
+            },
+        )
     }
 
     /// Decodes the rest of a failed member's packed data into the window
@@ -156,8 +178,8 @@ impl CodecState {
             Err(error)
         }
     }
-    /// Returns the output's CRC; a split member's last header holds the one to check it against.
-    fn decode_split_to(
+    /// Decodes `file`, taking the CRC and length of its output.
+    fn decode_counted(
         &mut self,
         input: &mut PackedReader<'_>,
         file: &FileHeader,
@@ -303,19 +325,20 @@ impl<'a> DecoderSession<'a> {
         }
     }
 
-    fn decode_split_to(
+    /// Streams a split member, whose last header `verify` checks it against.
+    fn write_split_to(
         &mut self,
         input: &mut PackedReader<'_>,
         first: &FileHeader,
         out: &mut impl Write,
-    ) -> Result<Decoded> {
+        verify: impl FnOnce(Decoded) -> Result<()>,
+    ) -> Result<()> {
         let solid = self.file_is_solid(first);
         let password = self.password;
-        let decoded = self
-            .codec_for(first)?
-            .decode_split_to(input, first, solid, password, out)?;
+        self.codec_for(first)?
+            .decode_verified(input, first, solid, password, out, verify)?;
         self.decoded_files += 1;
-        Ok(decoded)
+        Ok(())
     }
 
     /// Decode compressed recovery data into a charged buffer.
