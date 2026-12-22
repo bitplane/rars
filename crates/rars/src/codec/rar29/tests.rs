@@ -80,7 +80,7 @@ fn reader_rar29_refusals_release_vm_code_records_globals_execution_and_filters()
         },
     ];
     let refs = records.iter().collect::<Vec<_>>();
-    let records = encoded_filter_records_at(&refs, 0, usize::MAX, &mut Vec::new()).unwrap();
+    let records = encoded_filter_records_at(&refs, 0, usize::MAX, &mut Default::default()).unwrap();
     let packed = super::encode_member_inner(
         b"xx",
         &[],
@@ -2994,7 +2994,8 @@ fn archive_decoder_rejects_partially_overlapping_filters() {
             },
         ];
         let refs = filters.iter().collect::<Vec<_>>();
-        let records = encoded_filter_records_at(&refs, 0, usize::MAX, &mut Vec::new()).unwrap();
+        let records =
+            encoded_filter_records_at(&refs, 0, usize::MAX, &mut Default::default()).unwrap();
         let packed = super::encode_member_inner(
             &input,
             &[],
@@ -3498,17 +3499,22 @@ fn audio_filter_bytecode_matches_builtin_transform() {
         .collect();
     let encoded = audio_encode(&input, channels).unwrap();
     let program = Program::parse(RAR3_AUDIO_FILTER_BYTECODE).unwrap();
-    let result = program
-        .execute(super::rarvm::Invocation {
-            input: &encoded,
-            regs: [channels as u32, 0, 0, 0, 0, 0, 0],
-            global_data: &[],
-            file_offset: 0,
-            exec_count: 0,
-        })
-        .unwrap();
+    // Later records name the program by index, so it must not depend on its last run.
+    let mut globals = Vec::new();
+    for exec_count in 0..3 {
+        let result = program
+            .execute(super::rarvm::Invocation {
+                input: &encoded,
+                regs: [channels as u32, 0, 0, 0, 0, exec_count, 0],
+                global_data: &globals,
+                file_offset: u64::from(exec_count) * input.len() as u64,
+                exec_count,
+            })
+            .unwrap();
 
-    assert_eq!(result.output, input);
+        assert_eq!(result.output, input);
+        globals = result.globals.to_vec();
+    }
 }
 
 #[test]
@@ -3634,61 +3640,75 @@ fn large_delta_filters_are_split_into_rarvm_safe_blocks() {
     );
 }
 
+/// Issue #1171: a gigabyte of audio has more records than readers take
+/// programs, so a record must not declare its own.
 #[test]
-fn segmented_audio_filters_redeclare_program_state() {
-    let filters = [
-        OwnedVmFilterRecord {
-            block_start: 0,
+fn each_program_is_declared_once_however_many_records_name_it() {
+    let filters = |start| {
+        [RAR3_AUDIO_FILTER_BYTECODE, RAR3_DELTA_FILTER_BYTECODE].map(|code| OwnedVmFilterRecord {
+            block_start: start,
             block_size: MAX_VM_AUDIO_FILTER_BLOCK_SIZE,
             init_regs: vec![(0, 4)],
-            code: RAR3_AUDIO_FILTER_BYTECODE,
+            code,
             global_data: Vec::new(),
-        },
-        OwnedVmFilterRecord {
-            block_start: MAX_VM_AUDIO_FILTER_BLOCK_SIZE,
-            block_size: 4096,
-            init_regs: vec![(0, 4)],
-            code: RAR3_AUDIO_FILTER_BYTECODE,
-            global_data: Vec::new(),
-        },
-    ];
-    let refs: Vec<&OwnedVmFilterRecord> = filters.iter().collect();
-    let records = encoded_filter_records_at(&refs, 0, usize::MAX, &mut Vec::new()).unwrap();
-
-    assert_vm_filter_declares_program(&records[0], 0);
-    assert_vm_filter_declares_program(&records[1], 2);
+        })
+    };
+    let mut declared = super::DeclaredFilters::default();
+    let mut decoder = Unpack29::new();
+    for index in 0..super::MAX_VM_PROGRAMS + 1 {
+        let start = index * MAX_VM_AUDIO_FILTER_BLOCK_SIZE;
+        let filters = filters(start);
+        let refs: Vec<_> = filters.iter().collect();
+        let records = encoded_filter_records_at(&refs, start, usize::MAX, &mut declared).unwrap();
+        // A reader has applied the last blocks' filters by now.
+        decoder.filters.clear();
+        for record in records {
+            let body = match record[0] & 7 {
+                6 => 2,
+                7 => 3,
+                _ => 1,
+            };
+            decoder
+                .parse_vm_code(record[0].into(), record[body..].to_vec())
+                .unwrap();
+        }
+        assert_eq!(decoder.filters.len(), 2);
+        assert_eq!(decoder.programs.len(), 2);
+    }
 }
 
-fn assert_vm_filter_declares_program(record: &[u8], expected_selector: u32) {
-    let first = record[0];
-    assert_ne!(first & 0x80, 0);
-    assert_ne!(first & 0x20, 0);
-    assert_ne!(first & 0x10, 0);
-    let inline_len = match first & 7 {
-        len @ 0..=5 => len as usize + 1,
-        6 => usize::from(record[1]) + 7,
-        _ => u16::from_be_bytes([record[1], record[2]]) as usize,
-    };
-    let body_start = match first & 7 {
-        0..=5 => 1,
-        6 => 2,
-        _ => 3,
-    };
-    let body = &record[body_start..body_start + inline_len];
-    let mut bits = BitReader::from_bytes(body);
-    assert_eq!(bits.read_encoded_u32().unwrap(), expected_selector);
-    let _block_start = bits.read_encoded_u32().unwrap();
-    let _block_size = bits.read_encoded_u32().unwrap();
-    let mask = bits.read_bits(7).unwrap();
-    for index in 0..7 {
-        if mask & (1 << index) != 0 {
-            let _ = bits.read_encoded_u32().unwrap();
-        }
+#[test]
+fn encoder_refuses_more_filters_than_a_reader_queues() {
+    let input: Vec<u8> = (0..(super::MAX_VM_FILTERS + 1) * 8)
+        .map(|index| (index / 7 * 31) as u8)
+        .collect();
+    let mut filters: Vec<_> = (0..super::MAX_VM_FILTERS)
+        .map(|index| {
+            crate::FilterSpec::range(
+                crate::FilterKind::Delta { channels: 1 },
+                index * 8..index * 8 + 8,
+            )
+        })
+        .collect();
+    let packed = Unpack29Encoder::new()
+        .encode_member_with_filters(&input, &filters)
+        .unwrap();
+    assert_eq!(unpack29_decode(&packed, input.len()).unwrap(), input);
+
+    filters.push(crate::FilterSpec::range(
+        crate::FilterKind::Delta { channels: 1 },
+        input.len() - 8..input.len(),
+    ));
+    // In one block or many: what a reader has queued carries from one to the next.
+    for block_size in [input.len(), 4096] {
+        let options = EncodeOptions::default().with_block_size(block_size);
+        assert_eq!(
+            Unpack29Encoder::with_options(options).encode_member_with_filters(&input, &filters),
+            Err(Error::InvalidData(
+                "RAR 2.9 VM filters are too many for a reader to queue"
+            ))
+        );
     }
-    assert_eq!(
-        bits.read_encoded_u32().unwrap() as usize,
-        RAR3_AUDIO_FILTER_BYTECODE.len()
-    );
 }
 
 #[test]
@@ -4097,7 +4117,7 @@ fn generic_vm_filter_uses_explicit_then_retained_user_globals() {
         },
     ];
     let refs = filters.iter().collect::<Vec<_>>();
-    let records = encoded_filter_records_at(&refs, 0, usize::MAX, &mut Vec::new()).unwrap();
+    let records = encoded_filter_records_at(&refs, 0, usize::MAX, &mut Default::default()).unwrap();
     let packed = super::encode_member_inner(
         &[0, 0],
         &[],
@@ -4473,13 +4493,13 @@ fn vm_filter_records_must_belong_to_their_encoding_block() {
     };
 
     assert_eq!(
-        encoded_filter_records_at(&[&filter], 11, 32, &mut Vec::new()),
+        encoded_filter_records_at(&[&filter], 11, 32, &mut Default::default()),
         Err(Error::InvalidData(
             "RAR 2.9 VM filter starts before its block"
         ))
     );
     assert_eq!(
-        encoded_filter_records_at(&[&filter], 0, 10, &mut Vec::new()),
+        encoded_filter_records_at(&[&filter], 0, 10, &mut Default::default()),
         Err(Error::InvalidData(
             "RAR 2.9 VM filter starts further past its block than the window can express"
         ))
@@ -4498,7 +4518,8 @@ fn member_relative_vm_filter_offsets_obey_the_u32_wire_boundary() {
         code: super::RAR3_E8_FILTER_BYTECODE,
         global_data: Vec::new(),
     };
-    let records = encoded_filter_records_at(&[&filter], 0, usize::MAX, &mut Vec::new()).unwrap();
+    let records =
+        encoded_filter_records_at(&[&filter], 0, usize::MAX, &mut Default::default()).unwrap();
     assert_eq!(records.len(), 1);
     let record = &records[0];
     let header_len = match record[0] & 7 {
@@ -4513,11 +4534,14 @@ fn member_relative_vm_filter_offsets_obey_the_u32_wire_boundary() {
 
     filter.block_start += 1;
     assert_eq!(
-        encoded_filter_records_at(&[&filter], 0, usize::MAX, &mut Vec::new()),
+        encoded_filter_records_at(&[&filter], 0, usize::MAX, &mut Default::default()),
         Err(Error::InvalidData("RAR 2.9 VM block start overflows"))
     );
     // The same absolute position is representable after an LZ block rebase.
-    assert!(encoded_filter_records_at(&[&filter], filter.block_start, 4, &mut Vec::new(),).is_ok());
+    assert!(
+        encoded_filter_records_at(&[&filter], filter.block_start, 4, &mut Default::default(),)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -4597,7 +4621,8 @@ fn archive_decoder_rejects_generic_vm_block_larger_than_work_memory() {
         code: GENERIC_RET,
         global_data: Vec::new(),
     };
-    let records = encoded_filter_records_at(&[&filter], 0, usize::MAX, &mut Vec::new()).unwrap();
+    let records =
+        encoded_filter_records_at(&[&filter], 0, usize::MAX, &mut Default::default()).unwrap();
     let packed = super::encode_member_inner(
         &vec![0; TOO_LARGE],
         &[],

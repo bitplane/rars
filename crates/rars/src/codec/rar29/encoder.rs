@@ -1577,7 +1577,7 @@ impl Unpack29Encoder {
             window: self.history[self.history.len().saturating_sub(reach)..].to_vec(),
             filters,
         };
-        let mut programs = Vec::new();
+        let mut declared = DeclaredFilters::default();
         let flow = for_each_block(
             &mut segments,
             options,
@@ -1585,7 +1585,7 @@ impl Unpack29Encoder {
             &mut levels,
             Some(progress),
             |base, end, records| match filtering {
-                true => block_filter_records(records, base, end, window, &mut programs),
+                true => block_filter_records(records, base, end, window, &mut declared),
                 false => Ok(Vec::new()),
             },
             out,
@@ -2355,6 +2355,39 @@ fn code_block_with_table(
     Ok(bits.finish())
 }
 
+/// What a member has declared so far, held to what readers accept. Its first
+/// record empties a reader's lists, so a solid chain does not add up.
+#[derive(Default)]
+struct DeclaredFilters {
+    /// Never near [`MAX_VM_PROGRAMS`], as there are only the standard ones.
+    programs: Vec<&'static [u8]>,
+    /// Where the records a reader may still have queued end, in member order.
+    queued: std::collections::VecDeque<usize>,
+}
+
+impl DeclaredFilters {
+    /// Counts a record declared at `base` for a block that ends at `end`.
+    ///
+    /// When a reader applies its filters is its own choice, but it has to by
+    /// the time their output leaves its window.
+    fn queue(&mut self, base: usize, end: usize) -> Result<()> {
+        while self
+            .queued
+            .front()
+            .is_some_and(|end| end + MAX_HISTORY <= base)
+        {
+            self.queued.pop_front();
+        }
+        if self.queued.len() >= MAX_VM_FILTERS {
+            return Err(Error::InvalidData(
+                "RAR 2.9 VM filters are too many for a reader to queue",
+            ));
+        }
+        self.queued.push_back(end);
+        Ok(())
+    }
+}
+
 /// Encodes the filter records for one LZ block.
 ///
 /// `base` is where the block starts in the member, because a record's block
@@ -2363,19 +2396,19 @@ fn code_block_with_table(
 /// member-absolute offset instead makes the decoder mask it against the window
 /// and apply the filter in the wrong place.
 ///
-/// `programs` carries across blocks so a program declared once is referenced by
-/// index afterwards, which is what the decoder expects.
+/// `declared` carries across the member's blocks, so a program is declared once
+/// and named by index afterwards.
 fn encoded_filter_records_at(
     filters: &[&OwnedVmFilterRecord],
     base: usize,
     window: usize,
-    programs: &mut Vec<&'static [u8]>,
+    declared: &mut DeclaredFilters,
 ) -> Result<Vec<Vec<u8>>> {
     let mut records = Vec::with_capacity(filters.len());
     for filter in filters {
-        let existing = (filter.code != RAR3_AUDIO_FILTER_BYTECODE)
-            .then(|| programs.iter().position(|&code| code == filter.code))
-            .flatten();
+        declared.queue(base, filter.block_start + filter.block_size)?;
+        let programs = &mut declared.programs;
+        let existing = programs.iter().position(|&code| code == filter.code);
         let (program_selector, include_code) = match existing {
             Some(index) => (
                 u32::try_from(index + 1)
@@ -2439,7 +2472,7 @@ fn encode_filtered_member_blocks(
     let window = options.max_match_distance.max(1);
     let mut inner = options;
     inner.block_size = None;
-    let mut programs: Vec<&'static [u8]> = Vec::new();
+    let mut declared = DeclaredFilters::default();
     let mut out = Vec::new();
     for_each_block(
         &mut InMemory::new(data, history, filters, inner),
@@ -2447,7 +2480,7 @@ fn encode_filtered_member_blocks(
         block_size,
         levels,
         progress,
-        |base, end, records| block_filter_records(records, base, end, window, &mut programs),
+        |base, end, records| block_filter_records(records, base, end, window, &mut declared),
         |packed, _| {
             out.extend_from_slice(packed);
             Ok(ControlFlow::Continue(()))
@@ -2475,13 +2508,13 @@ fn block_filter_records(
     base: usize,
     end: usize,
     window: usize,
-    programs: &mut Vec<&'static [u8]>,
+    declared: &mut DeclaredFilters,
 ) -> Result<Vec<Vec<u8>>> {
     let in_block: Vec<&OwnedVmFilterRecord> = records
         .iter()
         .filter(|record| record.block_start >= base && record.block_start < end.max(base + 1))
         .collect();
-    encoded_filter_records_at(&in_block, base, window, programs)
+    encoded_filter_records_at(&in_block, base, window, declared)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3634,7 +3667,7 @@ struct PpmdFilters {
     pieces: Option<(crate::FilterKind, FilterPieces)>,
     /// Applied and waiting for the coder to reach them, in member order.
     records: std::collections::VecDeque<OwnedVmFilterRecord>,
-    programs: Vec<&'static [u8]>,
+    declared: DeclaredFilters,
 }
 
 impl PpmdFilters {
@@ -3643,7 +3676,7 @@ impl PpmdFilters {
         Ok(Self {
             pieces: Some((filter.kind, FilterPieces::new(len, &filter)?)),
             records: std::collections::VecDeque::new(),
-            programs: Vec::new(),
+            declared: DeclaredFilters::default(),
         })
     }
 
@@ -3652,7 +3685,7 @@ impl PpmdFilters {
         Self {
             pieces: None,
             records: records.into(),
-            programs: Vec::new(),
+            declared: DeclaredFilters::default(),
         }
     }
 
@@ -3688,7 +3721,7 @@ impl PpmdFilters {
             if record.block_start >= pos + len {
                 break;
             }
-            for bytes in encoded_filter_records_at(&[record], pos, usize::MAX, &mut self.programs)?
+            for bytes in encoded_filter_records_at(&[record], pos, usize::MAX, &mut self.declared)?
             {
                 encoder.encode_vm_filter_record(&bytes)?;
             }
