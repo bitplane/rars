@@ -5,7 +5,7 @@
 //! facade assembled by `scripts/build-npm.sh`; wasm-bindgen classes are not
 //! exposed from the npm package.
 
-use rars_rs::extract_engine::walk_volumes;
+use rars_rs::extract_engine::{walk_selected_volumes, walk_volumes, VolumeSelection, VolumeSet};
 use rars_rs::filename::LegacyNameEncoding;
 use rars_rs::{ArchiveVersion, Builder};
 use wasm_bindgen::prelude::*;
@@ -1032,21 +1032,16 @@ impl RarFile {
         let options = report
             .as_ref()
             .map_or(options, |report| report.handling(options));
-        // Selection by stored name: the core calls back once per member, for a file,
-        // directory or link alike, and gives each its stored name.
-        let selected: Option<HashSet<Vec<u8>>> = indices.map(|indices| {
-            indices
-                .into_iter()
-                .filter_map(|index| self.infos.get(index as usize).map(|info| info.name.clone()))
-                .collect()
-        });
-        let chosen = |name: &[u8]| selected.as_ref().is_none_or(|set| set.contains(name));
+        let selected: Option<HashSet<usize>> =
+            indices.map(|indices| indices.into_iter().map(|index| index as usize).collect());
+        let chosen = |index: usize| selected.as_ref().is_none_or(|set| set.contains(&index));
         // Later volumes still to arrive have members not listed yet.
         let total = (next_volume.is_none() && volumes.is_none()).then(|| {
             self.infos
                 .iter()
-                .filter(|info| chosen(&info.name) && !info.link && !info.directory)
-                .map(|info| info.size as u64)
+                .enumerate()
+                .filter(|&(index, info)| chosen(index) && !info.link && !info.directory)
+                .map(|(_, info)| info.size as u64)
                 .sum()
         });
         let archives = volumes.as_deref().unwrap_or(&self.archives);
@@ -1109,9 +1104,6 @@ impl RarFile {
             let open =
                 |meta: &rars_rs::ExtractedEntryMeta| -> rars_rs::Result<Box<dyn std::io::Write>> {
                     flush()?;
-                    if !chosen(&meta.name) {
-                        return Ok(Box::new(std::io::sink()));
-                    }
                     // A member whose name leaves nothing to write it under is passed over.
                     let Some((entry, _, _)) = describe(meta)? else {
                         return Ok(Box::new(std::io::sink()));
@@ -1123,9 +1115,6 @@ impl RarFile {
                 };
             let link = |meta: &rars_rs::ExtractedEntryMeta, link: ExtractedLink<'_>| {
                 flush()?;
-                if !chosen(&meta.name) {
-                    return Ok(());
-                }
                 let Some((entry, stored, path)) = describe(meta)? else {
                     return Ok(());
                 };
@@ -1186,7 +1175,25 @@ impl RarFile {
                 }
                 hand_over(&entry, &JsValue::UNDEFINED)
             };
-            let result = if options.salvage && next_volume.is_none() {
+            let result = if let Some(members) = &selected {
+                with_later_volumes(archives, options, next_volume, |mut later| {
+                    let mut link = link;
+                    walk_selected_volumes(
+                        VolumeSet::Arriving(rars_rs::extract_engine::Arriving {
+                            first: &archives[0],
+                            later: &mut *later,
+                        }),
+                        options,
+                        &VolumeSelection {
+                            members,
+                            last_volume: None,
+                        },
+                        &mut |_, meta| open(meta),
+                        &mut link,
+                    )
+                    .and_then(|()| flush())
+                })
+            } else if options.salvage && next_volume.is_none() {
                 // A salvaged set may end early: it is the volumes it was opened with, and
                 // waits for no more. A volume on its own reads as a lone archive once its
                 // split members are gone.
