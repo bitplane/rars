@@ -45,6 +45,8 @@ fn publish_without_replacing(staged: &Path, destination: &Path) -> io::Result<()
 pub(crate) struct VolumeFiles<'a> {
     first: &'a Path,
     naming: VolumeNaming,
+    /// For the encrypted headers of a set being replaced.
+    password: Option<&'a [u8]>,
     staged: Vec<PendingArchive>,
 }
 
@@ -53,8 +55,14 @@ impl<'a> VolumeFiles<'a> {
         Self {
             first,
             naming,
+            password: None,
             staged: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_password(mut self, password: Option<&'a [u8]>) -> Self {
+        self.password = password;
+        self
     }
 
     fn part_path(&self, index: usize, total: usize) -> Result<PathBuf> {
@@ -68,8 +76,10 @@ impl<'a> VolumeFiles<'a> {
 
     /// Moves the staged volumes onto their names, once `result` says the set
     /// was written, and returns those names in order. With `replace_existing`
-    /// an existing part is replaced; without it any existing part refuses the
-    /// whole set before one is moved.
+    /// an existing part is replaced, and the volumes an older, longer set has
+    /// past the last part are removed, or refuse the set if they can't be told
+    /// to be its; without it any existing part refuses the whole set before
+    /// one is moved.
     pub(crate) fn finish(self, result: Result<()>, replace_existing: bool) -> Result<Vec<PathBuf>> {
         let publish: fn(&Path, &Path) -> io::Result<()> = if replace_existing {
             |source, destination| fs::rename(source, destination)
@@ -106,6 +116,15 @@ impl<'a> VolumeFiles<'a> {
                 Err(error) => return Err(error.into()),
             }
         }
+        let leftovers = if replace_existing {
+            crate::old_volumes::leftover_volumes(
+                |index| volume_name::for_writing(self.first, self.naming, index, total),
+                total,
+                self.password,
+            )?
+        } else {
+            Vec::new()
+        };
         let staged: Vec<PathBuf> = self
             .staged
             .iter()
@@ -127,7 +146,7 @@ impl<'a> VolumeFiles<'a> {
             // Without `replace_existing` nothing is moved aside, so a file that
             // appears after the check is refused rather than replaced.
             if replace_existing {
-                for path in &paths {
+                for path in paths.iter().chain(&leftovers) {
                     match fs::symlink_metadata(path) {
                         Ok(_) => {
                             let (mut backup, file) =
@@ -261,6 +280,37 @@ mod tests {
         for (index, path) in paths.iter().enumerate() {
             assert_eq!(fs::read(path).unwrap(), format!("new {index}").as_bytes());
         }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_failed_publication_puts_back_the_volumes_past_the_new_set() {
+        let root = crate::scratch::case("volume-files-leftovers");
+        let first = root.join("archive.rar");
+        let mut builder = crate::Builder::new(crate::ArchiveVersion::Rar50)
+            .store(true)
+            .volume_size(Some(1024));
+        builder
+            .add_bytes(b"member".to_vec(), vec![b'x'; 4000], None, None)
+            .unwrap();
+        let old = builder
+            .write_volumes_to_path(&first, false, &Default::default(), None)
+            .unwrap();
+        assert!(old.len() > 2);
+        let contents: Vec<_> = old.iter().map(|path| fs::read(path).unwrap()).collect();
+        stage_two_volumes(&first)
+            .finish_with_publish(Ok(()), true, |_, _| {
+                assert!(old.iter().all(|path| !path.exists()));
+                Err(std::io::Error::other("injected publication failure"))
+            })
+            .unwrap_err();
+        for (path, contents) in old.iter().zip(&contents) {
+            assert!(fs::read(path).unwrap() == *contents);
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), old.len());
+
+        let paths = stage_two_volumes(&first).finish(Ok(()), true).unwrap();
+        assert_eq!(paths, old[..2]);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
     }
 

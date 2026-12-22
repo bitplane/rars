@@ -156,7 +156,8 @@ complete -c rars -n "__fish_rars_using_subcommand repair" -l threads -d 'Worker 
 complete -c rars -n "__fish_rars_using_subcommand repair" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
 always\t''
 never\t''"
-complete -c rars -n "__fish_rars_using_subcommand repair" -s h -l help -d 'Print help'
+complete -c rars -n "__fish_rars_using_subcommand repair" -l overwrite -d 'Replace the repaired archive or volumes if they exist, instead of refusing'
+complete -c rars -n "__fish_rars_using_subcommand repair" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand repair" -s V -l version -d 'Print version'
 complete -c rars -n "__fish_rars_using_subcommand add" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
@@ -194,6 +195,7 @@ complete -c rars -n "__fish_rars_using_subcommand add" -l solid -d 'Use solid co
 complete -c rars -n "__fish_rars_using_subcommand add" -l encrypt-headers -d 'Encrypt archive headers (RAR 3.x/4.x and RAR 5+) (requires --password)'
 complete -c rars -n "__fish_rars_using_subcommand add" -l quick-open -d 'Emit a quick-open service block (RAR 5+ only)'
 complete -c rars -n "__fish_rars_using_subcommand add" -l blake2sp -d 'Store a BLAKE2sp hash of each file beside its CRC32 (RAR 5+ only)'
+complete -c rars -n "__fish_rars_using_subcommand add" -l overwrite -d 'Replace the volume set if it exists, instead of refusing'
 complete -c rars -n "__fish_rars_using_subcommand add" -l e8-filter -d 'E8 x86 call filter (RAR 2.9+)'
 complete -c rars -n "__fish_rars_using_subcommand add" -l e8e9-filter -d 'E8E9 x86 call/jump filter (RAR 2.9+)'
 complete -c rars -n "__fish_rars_using_subcommand add" -l itanium-filter -d 'Itanium filter (RAR 2.9/3.x/4.x only)'
@@ -239,6 +241,7 @@ complete -c rars -n "__fish_rars_using_subcommand a" -l solid -d 'Use solid comp
 complete -c rars -n "__fish_rars_using_subcommand a" -l encrypt-headers -d 'Encrypt archive headers (RAR 3.x/4.x and RAR 5+) (requires --password)'
 complete -c rars -n "__fish_rars_using_subcommand a" -l quick-open -d 'Emit a quick-open service block (RAR 5+ only)'
 complete -c rars -n "__fish_rars_using_subcommand a" -l blake2sp -d 'Store a BLAKE2sp hash of each file beside its CRC32 (RAR 5+ only)'
+complete -c rars -n "__fish_rars_using_subcommand a" -l overwrite -d 'Replace the volume set if it exists, instead of refusing'
 complete -c rars -n "__fish_rars_using_subcommand a" -l e8-filter -d 'E8 x86 call filter (RAR 2.9+)'
 complete -c rars -n "__fish_rars_using_subcommand a" -l e8e9-filter -d 'E8E9 x86 call/jump filter (RAR 2.9+)'
 complete -c rars -n "__fish_rars_using_subcommand a" -l itanium-filter -d 'Itanium filter (RAR 2.9/3.x/4.x only)'

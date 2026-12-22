@@ -147,6 +147,9 @@ pub use rewrite_staging::RewriteStaging;
 mod local_zone;
 mod memory_limit;
 mod motw;
+#[cfg(any(feature = "write", feature = "recovery"))]
+#[doc(hidden)]
+pub mod old_volumes;
 mod output_pipeline;
 mod simd;
 mod source;

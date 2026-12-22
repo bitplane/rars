@@ -1781,7 +1781,12 @@ impl Builder {
     /// kept. Writing goes as [`write_volumes_to`](Self::write_volumes_to).
     ///
     /// With `replace_existing`, a part replaces an existing file, which is
-    /// synced first. Without it, an existing part refuses the set before any
+    /// synced first. An older set with more volumes would leave its last ones
+    /// to be read as part of this set, so they are removed too, once their
+    /// headers show that they go on from the volumes being replaced; this
+    /// builder's password opens encrypted ones. A volume that can't be told
+    /// to be the older set's refuses this one before any part is moved.
+    /// Without `replace_existing`, an existing part refuses the set before any
     /// is moved, with an [`AlreadyExists`](std::io::ErrorKind::AlreadyExists)
     /// I/O error naming it, and each part is published without replacing a
     /// file that appears meanwhile. Either way a directory in a part's place
@@ -1798,7 +1803,8 @@ impl Builder {
         let mut sink = crate::volume_files::VolumeFiles::new(
             first,
             crate::volume_name::VolumeNaming::of(self.format),
-        );
+        )
+        .with_password(self.password.as_deref());
         let result = self.write_volumes_to(&mut sink, resources, progress);
         sink.finish(result, replace_existing)
     }

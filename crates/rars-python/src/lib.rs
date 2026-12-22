@@ -3526,7 +3526,9 @@ impl RarBuilder {
     /// `volume_size` set, every part of the set, named from `path`.
     /// An existing file is refused unless `overwrite=True`. A set is written a volume at a
     /// time beside its first part and every part's name is checked before any is moved into
-    /// place, so a refusal leaves existing files as they were.
+    /// place, so a refusal leaves existing files as they were. A set that replaces a longer
+    /// one also removes the volumes past its own last, and is refused if they can't be told
+    /// to belong to the set it replaces.
     #[pyo3(signature = (path, *, overwrite = false, progress = None, cancellation = None))]
     fn write(
         &self,

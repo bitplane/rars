@@ -1866,7 +1866,7 @@ fn streaming_input_permission_failures_preserve_existing_archives() {
         let mut command = rars();
         command.args(["add", "--format", format, "--store"]);
         if volume {
-            command.args(["--volume-size", "256"]);
+            command.args(["--volume-size", "256", "--overwrite"]);
         }
         let output = command.arg(&archive).arg(&source).output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
@@ -2125,6 +2125,87 @@ fn missing_password_file_refuses_add_without_replacing_the_archive() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 }
 
+/// The files in `dir` with their contents.
+fn contents(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            (name, fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn a_volume_set_is_replaced_only_when_asked_and_then_whole() {
+    for (format, first) in [
+        ("rar14", "set.rar"),
+        ("rar29", "set.rar"),
+        ("rar50", "set.part01.rar"),
+    ] {
+        let root = scratch("overwrite-volume-set");
+        let set = root.join("set");
+        fs::create_dir(&set).unwrap();
+        let add = |name: &str, len: usize, flags: &[&str]| {
+            let source = root.join(name);
+            fs::write(&source, deterministic_noise(len)).unwrap();
+            rars()
+                .args(["a", "--format", format, "--volume-size", "1k"])
+                .args(flags)
+                .arg(set.join("set.rar"))
+                .arg(&source)
+                .output()
+                .unwrap()
+        };
+        succeeded(add("long", 5000, &[]));
+        let long = contents(&set);
+        assert!(long.len() >= 5, "{format}: {}", long.len());
+
+        let refused = add("short", 1500, &[]);
+        assert_eq!(refused.status.code(), Some(1), "{format}");
+        assert!(stderr(&refused).contains("--overwrite"), "{format}");
+        assert!(
+            contents(&set) == long,
+            "{format}: a refusal changed the set"
+        );
+
+        // Something else under the name of a volume neither set wrote.
+        let stray = set.join(if format == "rar50" {
+            "set.part20.rar"
+        } else {
+            "set.r20"
+        });
+        fs::write(&stray, b"not of the set").unwrap();
+        let before = contents(&set);
+        let refused = add("short", 1500, &["--overwrite"]);
+        assert_eq!(refused.status.code(), Some(1), "{format}");
+        let text = stderr(&refused);
+        assert!(text.contains(&stray.display().to_string()), "{text}");
+        assert!(
+            contents(&set) == before,
+            "{format}: a refusal changed the set"
+        );
+        fs::remove_file(&stray).unwrap();
+
+        succeeded(add("short", 1500, &["--overwrite"]));
+        let short = contents(&set);
+        assert_eq!(short.len(), 2, "{format}: {:?}", short.keys());
+        let test = run(rars().arg("test").arg(set.join(first)));
+        assert_eq!(stdout(&test), "OK short\n", "{format}");
+        // Without the first volume the rest of the set still refuses.
+        fs::remove_file(set.join(first)).unwrap();
+        assert_eq!(add("short", 1500, &[]).status.code(), Some(1), "{format}");
+        assert_eq!(contents(&set).len(), 1, "{format}");
+    }
+    let output = rars()
+        .args(["a", "--overwrite", "set.rar", "file"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--volume-size"));
+}
+
 #[test]
 fn legacy_volume_name_exhaustion_preserves_existing_archives() {
     let root = scratch("legacy-volume-name-exhaustion");
@@ -2138,6 +2219,7 @@ fn legacy_volume_name_exhaustion_preserves_existing_archives() {
     let output = rars()
         .args([
             "add",
+            "--overwrite",
             "--format",
             "rar14",
             "--store",
@@ -5814,7 +5896,10 @@ fn repair_reports_rebuilt_recovery_and_end_records() {
         let input = dir.join("damaged.rar");
         let output = dir.join("repaired.rar");
         fs::write(&input, damaged).unwrap();
-        let command = run(rars().arg("repair").arg(&input).arg(&output));
+        let command = run(rars()
+            .args(["repair", "--overwrite"])
+            .arg(&input)
+            .arg(&output));
         let command = stdout(&command);
         assert!(command.starts_with(message), "{command}");
         assert_eq!(fs::read(&output).unwrap(), original);

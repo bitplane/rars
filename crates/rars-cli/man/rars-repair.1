@@ -33,8 +33,13 @@ always
 never
 .RE
 .TP
+\fB\-\-overwrite\fR
+Replace the repaired archive or volumes if they exist, instead of refusing
+
+Volumes past the last one written are removed if they clearly belong to the set being replaced; if that isn\*(Aqt clear, the repair is refused.
+.TP
 \fB\-h\fR, \fB\-\-help\fR
-Print help
+Print help (see a summary with \*(Aq\-h\*(Aq)
 .TP
 \fB\-V\fR, \fB\-\-version\fR
 Print version

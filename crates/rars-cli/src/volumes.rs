@@ -61,6 +61,25 @@ pub(crate) fn discover_sibling_volumes(first_path: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Refuses to write a set whose first volume is `first` where a set of that
+/// name has volumes already, even ones the new set would not reach.
+pub(crate) fn refuse_existing_set(first: &Path) -> CliResult<()> {
+    discover_sibling_volumes(first)
+        .iter()
+        .try_for_each(|path| refuse_existing(path))
+}
+
+pub(crate) fn refuse_existing(path: &Path) -> CliResult<()> {
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(format!(
+            "'{}' already exists; use --overwrite to replace it",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Splits sorted volume paths into runs whose names number on without a
 /// break, with the first and last name missing at each break.
 pub(crate) fn split_at_gaps(paths: &[PathBuf]) -> (Vec<Range<usize>>, Vec<(PathBuf, PathBuf)>) {

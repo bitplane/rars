@@ -115,6 +115,11 @@ Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0\-4.
 \fB\-\-volume\-size\fR \fI<SIZE>\fR
 Split archive into volumes of this size
 .TP
+\fB\-\-overwrite\fR
+Replace the volume set if it exists, instead of refusing
+
+Volumes of the old set past the new one\*(Aqs last are removed if they clearly belong to it. If that isn\*(Aqt clear, nothing is replaced. Encrypted headers are read with the password given for the new set.
+.TP
 \fB\-\-delta\-filter\fR \fI<CHANNELS>\fR
 Delta filter with the given channel count (RAR 2.9+)
 .TP

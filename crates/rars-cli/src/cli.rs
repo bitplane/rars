@@ -248,6 +248,12 @@ pub(crate) struct ExtractArgs {
 pub(crate) struct RepairArgs {
     #[command(flatten)]
     pub password: PasswordArgs,
+    /// Replace the repaired archive or volumes if they exist, instead of refusing
+    ///
+    /// Volumes past the last one written are removed if they clearly belong
+    /// to the set being replaced; if that isn't clear, the repair is refused.
+    #[arg(long)]
+    pub overwrite: bool,
     /// Either <archive> <repaired-archive>, or <rar-parts-and-rev-files...> <outdir>
     #[arg(value_name = "PATH", required = true, num_args = 2..)]
     pub paths: Vec<std::path::PathBuf>,
@@ -317,6 +323,13 @@ pub(crate) struct AddArgs {
     /// Split archive into volumes of this size
     #[arg(long = "volume-size", value_name = "SIZE", value_parser = crate::parse_size_string)]
     pub volume_size: Option<usize>,
+    /// Replace the volume set if it exists, instead of refusing
+    ///
+    /// Volumes of the old set past the new one's last are removed if they
+    /// clearly belong to it. If that isn't clear, nothing is replaced. Encrypted
+    /// headers are read with the password given for the new set.
+    #[arg(long, requires = "volume_size")]
+    pub overwrite: bool,
     /// Delta filter with the given channel count (RAR 2.9+)
     #[arg(long = "delta-filter", value_name = "CHANNELS")]
     pub delta_filter: Option<usize>,

@@ -173,8 +173,9 @@ _arguments "${_arguments_options[@]}" : \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
 '--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
-'-h[Print help]' \
-'--help[Print help]' \
+'--overwrite[Replace the repaired archive or volumes if they exist, instead of refusing]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
 '--version[Print version]' \
 '*::paths -- Either <archive> <repaired-archive>, or <rar-parts-and-rev-files...> <outdir>:_files' \
@@ -212,6 +213,7 @@ _arguments "${_arguments_options[@]}" : \
 '--encrypt-headers[Encrypt archive headers (RAR 3.x/4.x and RAR 5+) (requires --password)]' \
 '--quick-open[Emit a quick-open service block (RAR 5+ only)]' \
 '--blake2sp[Store a BLAKE2sp hash of each file beside its CRC32 (RAR 5+ only)]' \
+'--overwrite[Replace the volume set if it exists, instead of refusing]' \
 '(--e8e9-filter)--e8-filter[E8 x86 call filter (RAR 2.9+)]' \
 '--e8e9-filter[E8E9 x86 call/jump filter (RAR 2.9+)]' \
 '--itanium-filter[Itanium filter (RAR 2.9/3.x/4.x only)]' \
@@ -259,6 +261,7 @@ _arguments "${_arguments_options[@]}" : \
 '--encrypt-headers[Encrypt archive headers (RAR 3.x/4.x and RAR 5+) (requires --password)]' \
 '--quick-open[Emit a quick-open service block (RAR 5+ only)]' \
 '--blake2sp[Store a BLAKE2sp hash of each file beside its CRC32 (RAR 5+ only)]' \
+'--overwrite[Replace the volume set if it exists, instead of refusing]' \
 '(--e8e9-filter)--e8-filter[E8 x86 call filter (RAR 2.9+)]' \
 '--e8e9-filter[E8E9 x86 call/jump filter (RAR 2.9+)]' \
 '--itanium-filter[Itanium filter (RAR 2.9/3.x/4.x only)]' \

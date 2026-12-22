@@ -38,6 +38,7 @@ use rars::extract_engine::ExtractEngine;
 use rars::filename::LegacyNameEncoding;
 use rars::output_links::Settled;
 use rars::output_staging::failed_entry_name;
+use rars::volume_name::{self, VolumeNaming};
 use rars::{
     test_volumes_with_options_and_callback, Archive as DetectedArchive, ArchiveReadOptions,
     ArchiveReader, ArchiveVersion,
@@ -49,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use time::format_filetime_utc;
-use volumes::{discover_sibling_volumes, sort_volume_paths, split_at_gaps};
+use volumes::{discover_sibling_volumes, refuse_existing_set, sort_volume_paths, split_at_gaps};
 
 const RAR50_STRUCTURAL_RR_WARNING: &str =
     "warning: RAR 5 recovery writer emits validation-ready RR metadata; WinRAR recovery layout matching is not expected";
@@ -1322,6 +1323,7 @@ struct AddCommand {
     file_comment: Option<Vec<u8>>,
     recovery_percent: Option<u64>,
     volume_size: Option<usize>,
+    overwrite: bool,
     delta_filter: Option<usize>,
     e8_filter: Option<bool>,
     itanium_filter: bool,
@@ -1401,6 +1403,7 @@ fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
         file_comment: args.file_comment.map(String::into_bytes),
         recovery_percent: args.recovery_percent,
         volume_size: args.volume_size,
+        overwrite: args.overwrite,
         delta_filter: args.delta_filter,
         e8_filter,
         itanium_filter: args.itanium_filter,
@@ -1440,6 +1443,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         file_comment,
         recovery_percent,
         volume_size,
+        overwrite,
         delta_filter,
         e8_filter,
         itanium_filter,
@@ -1461,7 +1465,20 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
 
     validate_archive_output_path(&archive_path)?;
 
-    let appending = append::exists(&archive_path)?;
+    let to_stdout = archive_path == Path::new("-") || archive_path == Path::new("/dev/stdout");
+    if volume_size.is_some() {
+        if to_stdout {
+            return Err("volume sets cannot be written to stdout".into());
+        }
+        // The writer refuses the parts it would replace, but only once it has
+        // written them all.
+        let first = volume_name::for_writing(&archive_path, VolumeNaming::of(target), 0, 1);
+        if let Some(first) = first.filter(|_| !overwrite) {
+            refuse_existing_set(&first)?;
+        }
+    }
+    // Clap allows --overwrite only with --volume-size.
+    let appending = !overwrite && append::exists(&archive_path)?;
     if appending {
         append::reject_settings(&[
             ("--encrypt-headers", header_encryption),
@@ -1722,13 +1739,9 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         eprintln!("updated {}", archive_path.display());
         return Ok(());
     }
-    let to_stdout = archive_path == Path::new("-") || archive_path == Path::new("/dev/stdout");
     if volume_size.is_some() {
-        if to_stdout {
-            return Err("volume sets cannot be written to stdout".into());
-        }
         let paths =
-            builder.write_volumes_to_path(&archive_path, true, &resources, Some(&progress))?;
+            builder.write_volumes_to_path(&archive_path, overwrite, &resources, Some(&progress))?;
         progress.finish("Volumes written");
         print_created_volumes(&paths);
         return Ok(());
