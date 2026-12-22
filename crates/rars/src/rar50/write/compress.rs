@@ -102,7 +102,7 @@ fn run_jobs<T: Send, O: Send>(
     map: impl Fn(T, &dyn CompressionProgress) -> Result<O> + Sync + Send,
 ) -> Result<Vec<O>> {
     let output = Vec::with_capacity(jobs.len());
-    let slots = (jobs.into_iter().map(|job| Ok((Some(job), None)))).collect::<Result<Vec<_>>>()?;
+    let slots = jobs.into_iter().map(|job| (Some(job), None)).collect();
     complete_jobs(slots, output, resources, progress, |_, job, progress| {
         map(job, progress)
     })
@@ -570,10 +570,10 @@ impl BlockJob {
             start: window.len(),
             window,
             history_pending,
-            blocks: Vec::with_capacity(0),
+            blocks: Vec::new(),
             offset,
-            filters: Vec::with_capacity(0),
-            segments: Vec::with_capacity(0),
+            filters: Vec::new(),
+            segments: Vec::new(),
             records: None,
             shared: None,
             hand_on: false,
@@ -785,7 +785,7 @@ impl MemberStream {
             straight: false,
             packed_len: 0,
             done: size == 0,
-            ahead: VecDeque::with_capacity(0),
+            ahead: VecDeque::new(),
             ahead_len: 0,
             allowance: allowance.clone(),
             placed: 0,
@@ -1150,10 +1150,7 @@ fn probe_members(sources: &[EntrySource], coding: &Coding<'_>) -> Result<Option<
     if candidates.is_empty() {
         return Ok(None);
     }
-    let mut stored = sources
-        .iter()
-        .map(|_| Ok(false))
-        .collect::<Result<Vec<_>>>()?;
+    let mut stored = vec![false; sources.len()];
     let mut any = false;
     let sample = crate::incompressible::SAMPLE_LEN;
     let charge = super::streaming_lz_workspace(sample as u64, sample, false) + sample as u64;
@@ -1414,11 +1411,11 @@ fn hash_stored_members(
         error_context,
         ..
     } = *coding;
-    let jobs = (integrity
+    let jobs: Vec<_> = integrity
         .iter()
         .enumerate()
-        .map(|(index, &(size, ..))| Ok((index, size))))
-    .collect::<Result<Vec<_>>>()?;
+        .map(|(index, &(size, ..))| (index, size))
+        .collect();
     crate::parallel::map_slice_windowed(
         &jobs,
         crate::parallel::sliding_window().min(source_preparation_window(sources)),
@@ -2001,7 +1998,7 @@ fn compress_members_whole(
         let permit = resources
             .acquire_cancellable(reserved, plan.dictionary_size, &|| advance.is_cancelled())
             .map_err(|error| error_context(start, error))?;
-        let jobs = (start..end).map(Ok).collect::<Result<Vec<_>>>()?;
+        let jobs = (start..end).collect();
         let allowance = resources.allowance();
         let completed = run_jobs(jobs, resources, advance, |index, progress| {
             compress_whole_member(
@@ -2063,10 +2060,7 @@ fn compress_lookahead(
     consume: &mut Consume<'_>,
 ) -> Result<()> {
     let first = window.start;
-    let mut packed = window
-        .clone()
-        .map(|_| Ok(None))
-        .collect::<Result<Vec<_>>>()?;
+    let mut packed: Vec<_> = window.clone().map(|_| None).collect();
     for wanted in [Some(true), Some(false), None] {
         let count = members[window.clone()]
             .iter()
@@ -2351,11 +2345,8 @@ fn compress_independent_members(
         }))
         .collect::<Result<Vec<_>>>()?;
 
-        let mut histories =
-            ((0..streams.len()).map(|_| Ok(Buffer::new(allowance)))).collect::<Result<Vec<_>>>()?;
-        let mut offsets = (0..streams.len())
-            .map(|_| Ok(0usize))
-            .collect::<Result<Vec<_>>>()?;
+        let mut histories: Vec<_> = (0..streams.len()).map(|_| Buffer::new(allowance)).collect();
+        let mut offsets = vec![0usize; streams.len()];
         let mut cursor = 0usize;
         let mut handed = 0usize;
         // A tree a member's job handed on to its next job, the member, and
@@ -2740,8 +2731,9 @@ fn compress_solid_chain(
                     job.fill_history(&history)?;
                 }
                 if !job.filters.is_empty() {
-                    let boundaries = (job.blocks.iter().map(|&(_, end, last)| Ok((end, last))))
-                        .collect::<Result<Vec<_>>>()?;
+                    let boundaries: Vec<_> = (job.blocks.iter())
+                        .map(|&(_, end, last)| (end, last))
+                        .collect();
                     job.records = Some(filter_streaming_blocks_in_place(
                         &mut job.window[job.start..],
                         &boundaries,
@@ -2751,7 +2743,7 @@ fn compress_solid_chain(
                     )?);
                     // The filters are in the bytes now. Left here they would
                     // send the run down the one-member filtered path.
-                    job.filters = Vec::with_capacity(0);
+                    job.filters = Vec::new();
                 }
                 let dictionary = plan.encode_options.max_match_distance;
                 if took {
@@ -2980,13 +2972,13 @@ fn choose_run_filters(jobs: &mut [BlockJob], coding: &Coding<'_>) -> Result<()> 
         ..
     } = *coding;
     let allowance = resources.allowance();
-    let mut pieces = Vec::with_capacity(0);
+    let mut pieces = Vec::new();
     for (index, job) in jobs.iter().enumerate() {
         for (range, offset) in filter_pieces(job) {
             pieces.push((index, range, offset));
         }
     }
-    let owners = (pieces.iter().map(|&(index, _, _)| Ok(index))).collect::<Result<Vec<_>>>()?;
+    let owners: Vec<_> = pieces.iter().map(|&(index, _, _)| index).collect();
     let found = run_jobs(
         pieces,
         resources,
@@ -2996,7 +2988,7 @@ fn choose_run_filters(jobs: &mut [BlockJob], coding: &Coding<'_>) -> Result<()> 
         },
     )?;
     for job in jobs.iter_mut() {
-        job.filters = Vec::with_capacity(0);
+        job.filters = Vec::new();
     }
     for (index, found) in owners.into_iter().zip(found) {
         for spec in found {
@@ -3044,7 +3036,7 @@ fn search_filter_piece(
         &|| progress.is_cancelled(),
         allowance,
     )?;
-    let mut filters = Vec::with_capacity(0);
+    let mut filters = Vec::new();
     for spec in specs {
         let span = spec.range.map_or(range.clone(), |r| {
             range.start + r.start..range.start + r.end
@@ -3077,7 +3069,7 @@ fn compress_wave(
     let handed = std::sync::Mutex::new(None);
     let jobs = prepare_block_jobs(jobs);
     let output = Vec::with_capacity(jobs.len());
-    let slots = (jobs.into_iter().map(|job| Ok((Some(job), None)))).collect::<Result<Vec<_>>>()?;
+    let slots = jobs.into_iter().map(|job| (Some(job), None)).collect();
     let packed_runs = complete_jobs_dispatched(
         slots,
         output,
@@ -3866,11 +3858,7 @@ mod tests {
     #[test]
     fn cancellation_prevents_worker_dispatch_and_empty_source_open() {
         let resources = WriterResources::default();
-        let jobs = [1u8]
-            .into_iter()
-            .map(Ok)
-            .collect::<Result<Vec<_>>>()
-            .unwrap();
+        let jobs = vec![1u8];
         assert_eq!(
             run_jobs(jobs, &resources, &Cancelled, |_, _| -> Result<u8> {
                 panic!("cancelled job was dispatched")
@@ -3900,14 +3888,10 @@ mod tests {
     #[test]
     fn a_codec_failure_takes_precedence_over_sibling_cancellation() {
         let resources = WriterResources::default();
-        let jobs = ([
+        let jobs = vec![
             (None::<u8>, Some(Err::<u8, _>(Error::Cancelled))),
             (None, Some(Err(Error::InvalidArgument("codec failure")))),
-        ]
-        .into_iter()
-        .map(Ok))
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
+        ];
         let output = Vec::with_capacity(2);
         assert_eq!(
             complete_jobs(
@@ -3924,17 +3908,13 @@ mod tests {
             Error::InvalidArgument("codec failure")
         );
 
-        let jobs = ([
+        let jobs = vec![
             (
                 None::<u8>,
                 Some(Err::<u8, _>(Error::InvalidArgument("first"))),
             ),
             (None, Some(Err(Error::InvalidArgument("second")))),
-        ]
-        .into_iter()
-        .map(Ok))
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
+        ];
         let output = Vec::with_capacity(2);
         assert_eq!(
             complete_jobs(
@@ -4659,7 +4639,7 @@ mod tests {
             .build()
             .unwrap();
         let permit = resources.acquire(100, 0).unwrap();
-        let jobs = (0..3).map(Ok).collect::<Result<Vec<_>>>().unwrap();
+        let jobs = (0..3).collect();
         let result = pool.install(|| {
             run_jobs(jobs, &resources, &|_| true, |job, _| {
                 calls.fetch_add(1, Ordering::Relaxed);
@@ -4681,7 +4661,7 @@ mod tests {
         assert_eq!(resources.workspace_in_use(), 0);
         assert_eq!(std::fs::read_dir(&*scratch).unwrap().count(), 0);
         drop(Vec::<u8>::with_capacity(65536));
-        let jobs = (0..3).map(Ok).collect::<Result<Vec<_>>>().unwrap();
+        let jobs = (0..3).collect();
         assert_eq!(
             pool.install(|| run_jobs(jobs, &resources, &|_| true, |job, _| Ok(job)))
                 .unwrap()
@@ -4704,7 +4684,7 @@ mod tests {
             .num_threads(2)
             .build()
             .unwrap();
-        let jobs = (0..2).map(Ok).collect::<Result<Vec<_>>>().unwrap();
+        let jobs = (0..2).collect();
         let result: Result<Vec<()>> = pool.install(|| {
             run_jobs(jobs, &resources, &|_| true, |job, progress| {
                 barrier.wait();
