@@ -262,10 +262,9 @@ struct SharedRun {
     links: Option<std::sync::Arc<ChainLinks>>,
 }
 
-/// The most a shared window holds. A packed index keeps positions in 32 bits
-/// with room for its records, as a job's own does (`packed_index_fits`), and
-/// a shared one refuses a window past 1 GiB.
-const SHARED_WINDOW_LIMIT: usize = u32::MAX as usize / 6;
+/// The most a shared window holds: what a job's own packed index covers. A
+/// shared one refuses a window past 1 GiB.
+const SHARED_WINDOW_LIMIT: usize = crate::codec::rar50::PACKED_WINDOW_LIMIT;
 
 /// Gives each member's consecutive runs in a wave one window between them,
 /// and the runs that walk chains one packed index over it, where they each
@@ -722,16 +721,9 @@ fn next_run_searches_tree(plan: &CompressPlan, unread: u64) -> bool {
 /// Whether a solid chain's next run, after `placed` bytes with `remaining`
 /// still to read, would search a tree.
 fn next_solid_run_searches_tree(plan: &CompressPlan, placed: u64, remaining: u64) -> bool {
-    let options = plan.encode_options;
-    let dictionary = options.max_match_distance as u64;
-    let history = placed.min(dictionary);
+    let history = placed.min(plan.encode_options.max_match_distance as u64);
     let run = remaining.min(run_size(plan) as u64);
-    let (Ok(history), Ok(run)) = (usize::try_from(history), usize::try_from(run)) else {
-        return false;
-    };
-    run > 0
-        && options.optimal_parse
-        && crate::codec::rar50::searches_tree(history.saturating_add(run), history, options)
+    run > 0 && plan.encode_options.optimal_parse && job_searches_tree(plan, run, history)
 }
 
 /// A chunk read from a member and its byte counts, which decide which block it
@@ -1696,11 +1688,7 @@ impl BlockWave {
         len: u64,
         history: u64,
     ) -> Option<SharedTreeJob> {
-        let options = plan.encode_options;
-        let window = usize::try_from(len.saturating_add(history)).ok()?;
-        let start = usize::try_from(history).ok()?;
-        (self.on_shared_tree && crate::codec::rar50::searches_tree(window, start, options))
-            .then_some(SharedTreeJob)
+        (self.on_shared_tree && job_searches_tree(plan, len, history)).then_some(SharedTreeJob)
     }
 
     /// Admits a job of up to `len` bytes behind `history`. `opens` says it is
@@ -1889,6 +1877,16 @@ impl BlockWave {
     }
 }
 
+/// Whether an optimal parse of a job of `len` bytes behind `history` searches
+/// a binary tree.
+fn job_searches_tree(plan: &CompressPlan, len: u64, history: u64) -> bool {
+    let window = usize::try_from(len.saturating_add(history));
+    let (Ok(window), Ok(start)) = (window, usize::try_from(history)) else {
+        return false;
+    };
+    crate::codec::rar50::searches_tree(window, start, plan.encode_options)
+}
+
 // A short run behind a long history can use chains, whose frontier has a
 // different limit. Before reading, use the smallest run the job could hold.
 fn single_pass_tree_chunk(
@@ -1902,7 +1900,7 @@ fn single_pass_tree_chunk(
         && options.parse_passes == 1
         && !filter_runs
         && !plan.solid
-        && history <= len.saturating_mul(4))
+        && job_searches_tree(plan, len, history))
     .then_some(plan.block_size)
 }
 
@@ -1910,7 +1908,7 @@ fn single_pass_tree_chunk(
 /// independent tail can be absorbed by the preceding run.
 fn job_size_bound(plan: &CompressPlan, unread: u64) -> u64 {
     let tail = if !plan.solid && member_run_size(plan) < run_size(plan) {
-        plan.encode_options.max_match_distance / 4
+        plan.encode_options.max_match_distance / crate::codec::rar50::TREE_HISTORY_RATIO
     } else {
         0
     };

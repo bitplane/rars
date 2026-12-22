@@ -2265,6 +2265,14 @@ pub(crate) fn tree_link_bytes(window: usize) -> u64 {
     Rar50TreeMatchFinder::link_bytes_per_slot(window) as u64
 }
 
+/// How many times its own length a run's history may be for the run to search
+/// a binary tree (see [`searches_tree`]).
+pub(crate) const TREE_HISTORY_RATIO: usize = 4;
+
+/// The longest window a packed index covers. It keeps positions in 32 bits
+/// with room for its records.
+pub(crate) const PACKED_WINDOW_LIMIT: usize = u32::MAX as usize / 6;
+
 /// Whether an optimal parse of `window` from `start` searches a binary tree.
 ///
 /// A tree finds what a chain walk of the same depth misses. But the only way
@@ -2273,11 +2281,11 @@ pub(crate) fn tree_link_bytes(window: usize) -> u64 {
 /// least as long as the history it carries can afford that. A block job's run
 /// is a dictionary long, with a dictionary of history behind it.
 ///
-/// A member's last run is usually shorter than the history behind it. Down to
-/// a quarter of that history it still searches a tree (#407). A shorter scrap
-/// keeps the chains.
+/// A member's last run is usually shorter than the history behind it. While
+/// that history is at most [`TREE_HISTORY_RATIO`] times its length it still
+/// searches a tree (#407). A shorter scrap keeps the chains.
 pub(crate) fn searches_tree(window: usize, start: usize, options: EncodeOptions) -> bool {
-    start.min(options.max_match_distance) <= (window - start).saturating_mul(4)
+    start.min(options.max_match_distance) <= (window - start).saturating_mul(TREE_HISTORY_RATIO)
 }
 
 /// Whether the optimal parse of a window this long from `start` searches a
@@ -2287,7 +2295,7 @@ pub(crate) fn packed_index_fits(window: usize, start: usize, options: EncodeOpti
     !searches_tree(window, start, options)
         && window >= 1024 * 1024
         && window <= options.max_match_distance.saturating_mul(2)
-        && window <= u32::MAX as usize / 6
+        && window <= PACKED_WINDOW_LIMIT
 }
 
 /// The collector a run's blocks share from `at`: over a finder handed out by

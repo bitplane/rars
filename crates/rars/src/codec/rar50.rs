@@ -34,7 +34,8 @@ pub(crate) use encoder::{
     packed_index_fits, packed_most, searches_tree, shared_lazy_workspace, shared_tree_bytes,
     single_pass_tree_workspace, streaming_blocks_handing_on, streaming_blocks_with_finder,
     tree_link_bytes, BlockCoding, BlockSplitter, EncodeFilter, FilteredRunBlocks, HandedTree,
-    RunFinder, TreeRun, LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS, MAX_LZ_BLOCK_SIZE,
+    RunFinder, TreeRun, LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS, MAX_LZ_BLOCK_SIZE, PACKED_WINDOW_LIMIT,
+    TREE_HISTORY_RATIO,
 };
 #[cfg(feature = "write")]
 pub use encoder::{
