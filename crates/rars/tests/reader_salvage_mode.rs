@@ -842,6 +842,33 @@ fn damage_anywhere_in_a_rar50_last_block_is_delivered_alike_on_every_path() {
     }
 }
 
+/// A filter that reaches past the declared size stops the member at its
+/// record, so every path fails it alike and delivers the same bytes.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn a_rar50_filter_past_the_declared_size_is_delivered_alike_on_every_path() {
+    let text = &members(150_000)[0].1;
+    let code = e8_code(text, 50_000);
+    let mut bytes = e8_filtered(&code, Some(text.len()), 3);
+    declare_rar50_size(&mut bytes, 0, code.len() as u64 - 100);
+    let mut first: Option<Vec<u8>> = None;
+    for &path in RAR50_PATHS {
+        let (_, outputs, failed) = salvage_on(&bytes, path, 1024);
+        assert_eq!(failed.len(), 1, "{path:?}");
+        assert!(
+            failed[0].1.contains("filter range exceeds output"),
+            "{path:?}: {failed:?}"
+        );
+        let delivered = output(&outputs, b"code.bin");
+        assert!(
+            !delivered.is_empty() && code.starts_with(delivered),
+            "{path:?}"
+        );
+        let first = first.get_or_insert_with(|| delivered.to_vec());
+        assert!(first == delivered, "{path:?}: {} bytes", delivered.len());
+    }
+}
+
 /// Lowers RAR 1.3-4 member `index`'s declared size to `size`, and reseals
 /// its header.
 fn declare_legacy_size(bytes: &mut [u8], index: usize, size: u32) {

@@ -4909,8 +4909,7 @@ fn failed_buffered_filter_preserves_previous_solid_history() {
     decoder.state = ReaderState::with_history(Buffer::from_vec(b"old raw history".to_vec()));
     let history = decoder.state.history.to_vec();
     // The record spans the full member, but the advertised output stops
-    // one byte earlier, inside the final match: the failure happens during
-    // filter application.
+    // one byte earlier.
     assert_eq!(
         decoder.decode_member_with_dictionary(&packed, 0, data.len() - 1, 64, true, DecodeMode::Lz),
         Err(Error::InvalidData("RAR 5 filter range exceeds output"))

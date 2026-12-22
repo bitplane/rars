@@ -255,6 +255,32 @@ fn a_trailing_filter_record_of_an_unsupported_type_stays_legal() {
     assert_decodes(&stream, 4, b"ABAB");
 }
 
+/// Each way stops at the record, so what comes after it doesn't matter: a
+/// stream that ends early, one that fills the declared size, or a bad match.
+#[test]
+fn a_filter_past_the_declared_size_is_refused_at_its_record() {
+    let refused = Err(Error::InvalidData("RAR 5 filter range exceeds output"));
+    for (after, declared) in [(&b"A"[..], 9), (b"ABABAB", 8), (b"ABABAB", 9), (b"", 9)] {
+        let stream = single_block(|writer| {
+            literals(writer, b"AB");
+            filter_record(writer, 0);
+            literals(writer, after);
+        });
+        for outcome in decode_every_way(&stream, declared) {
+            assert_eq!(outcome, refused, "{declared} after {}", after.len());
+        }
+    }
+    // The same filter ends at the declared size of ten.
+    let stream = single_block(|writer| {
+        literals(writer, b"AB");
+        filter_record(writer, 0);
+        literals(writer, b"ABABABAB");
+    });
+    for outcome in decode_every_way(&stream, 10) {
+        assert_eq!(outcome.map(|output| output.len()), Ok(10));
+    }
+}
+
 // One-bit codes, C 0 and D 1, unlike every code in `writer`.
 fn other_tables() -> Bits {
     let mut lengths = TableLengths {
