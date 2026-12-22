@@ -2199,7 +2199,7 @@ impl ArchiveReader {
         let mut cursor = reader.cursor();
         let signature = read_archive_signature(
             &mut crate::read_control::ReadControl::for_options(&options).reader(&mut cursor),
-            len.min(SFX_SCAN_LIMIT),
+            len.min(detect::SFX_SCAN_LEN),
         )?;
         options.check_cancelled()?;
         let signature = signature.ok_or(Error::UnsupportedSignature)?;
@@ -2248,7 +2248,8 @@ pub(crate) fn open_archive_path(
     options.check_cancelled()?;
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
-    let signature = read_archive_signature(&mut file, len.min(SFX_SCAN_LIMIT as u64) as usize)?;
+    let signature =
+        read_archive_signature(&mut file, len.min(detect::SFX_SCAN_LEN as u64) as usize)?;
     options.check_cancelled()?;
     Ok((file, len, signature.ok_or(Error::UnsupportedSignature)?))
 }
@@ -3736,7 +3737,8 @@ mod tests {
         assert!(file.salt.is_some());
         assert!(matches!(
             collect_extract(&archive, Some(b"wrong")),
-            Err(Error::WrongPasswordOrCorruptData)
+            Err(Error::AtEntry { source, .. })
+                if matches!(*source, Error::WrongPasswordOrCorruptData)
         ));
         let extracted = collect_extract(&archive, Some(b"password")).unwrap();
         assert_eq!(extracted[0].data, payload);
@@ -4113,7 +4115,7 @@ mod tests {
             assert_eq!(file.salt.is_some(), self.salted);
             assert!(matches!(
                 collect_extract(&archive, None),
-                Err(Error::NeedPassword)
+                Err(Error::AtEntry { source, .. }) if matches!(*source, Error::NeedPassword)
             ));
             let extracted = collect_extract(&archive, Some(b"password")).unwrap();
             assert_eq!(extracted[0].data, self.data);

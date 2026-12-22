@@ -2,6 +2,7 @@ use super::*;
 use crate::extraction_links::{decode_legacy_output, legacy_meta_is_link, LinkMode};
 use crate::output_limit::OutputBudget;
 use crate::source::{ArchiveSource, RangeReader};
+use crate::stored_copy::CopyError;
 use crate::volume_extract::{
     check_decoded_size, settle_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
 };
@@ -298,6 +299,7 @@ fn write_stored(
             ),
         },
     };
+    let copied = write_error_first(copied)?;
     let last = walk.finish()?.clone();
     if walk.state.0 != expected_packed_len {
         return Err(Error::InvalidHeader(
@@ -311,6 +313,17 @@ fn write_stored(
     }
     last.crc_result(crc.finish(), password)
         .map_err(|error| last.entry_error("extracting", error))
+}
+
+/// Fails at once for output that can't be written. Any other failed copy waits
+/// for the rest of the member's volumes, whose headers may explain it better.
+fn write_error_first(
+    copied: std::result::Result<u64, CopyError>,
+) -> Result<std::result::Result<u64, CopyError>> {
+    match copied {
+        Err(error @ CopyError::Write(_)) => Err(error.into()),
+        copied => Ok(copied),
+    }
 }
 
 /// Copies an unencrypted stored member of unknown size to the end of its
@@ -332,6 +345,7 @@ fn write_unsized_stored(
         writer,
         allowance,
     );
+    let copied = write_error_first(copied)?;
     let last = walk.finish()?.clone();
     let copied = copied?;
     check_decoded_size(last.unp_size, Some(copied))?;

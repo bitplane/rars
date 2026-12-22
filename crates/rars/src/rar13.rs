@@ -730,6 +730,15 @@ impl Archive {
             });
             pos = data_end;
         }
+        if truncation.is_none() && ((sfx_offset + pos) as u64) < file_len {
+            // Only a file header can follow, but this is too little of one to
+            // tell from a few bytes that are no header at all.
+            truncation = Some(Truncation::new(
+                sfx_offset + pos,
+                TruncatedBlock::Unknown,
+                true,
+            ));
+        }
 
         options.check_cancelled()?;
         Ok(Self {
@@ -748,8 +757,9 @@ impl Archive {
         &self.damage
     }
 
-    /// Where the file is cut short through a member, when it was parsed with
-    /// a member error handler. See [`crate::Archive::truncation`].
+    /// Where the file is cut short: in the first 20 bytes of a member's
+    /// header, or further into a member when it was parsed with a member
+    /// error handler. See [`crate::Archive::truncation`].
     pub fn truncation(&self) -> Option<&Truncation> {
         self.truncation.as_ref()
     }
@@ -1172,13 +1182,7 @@ impl Entry {
     }
 
     fn entry_error(&self, operation: &'static str, error: Error) -> Error {
-        if matches!(
-            error,
-            Error::NeedPassword | Error::WrongPasswordOrCorruptData
-        ) {
-            return error;
-        }
-        if self.is_encrypted()
+        let error = if self.is_encrypted()
             && !matches!(
                 error.kind(),
                 crate::ErrorKind::ResourceLimit
@@ -1192,10 +1196,11 @@ impl Entry {
                     | Error::CrcMismatch { .. }
                     | Error::Crc32Mismatch { .. }
                     | Error::HashMismatch { .. }
-            )
-        {
-            return Error::WrongPasswordOrCorruptData;
-        }
+            ) {
+            Error::WrongPasswordOrCorruptData
+        } else {
+            error
+        };
         error.at_entry(self.name.clone(), operation)
     }
 }

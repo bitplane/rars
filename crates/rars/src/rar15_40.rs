@@ -731,12 +731,6 @@ impl FileHeader {
     }
 
     fn entry_error(&self, operation: &'static str, error: Error) -> Error {
-        if matches!(
-            error,
-            Error::NeedPassword | Error::WrongPasswordOrCorruptData
-        ) {
-            return error;
-        }
         error.at_entry(self.name.clone(), operation)
     }
 

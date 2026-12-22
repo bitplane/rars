@@ -3825,7 +3825,7 @@ mod tests {
         assert_eq!(archive.entries[0].header.method, METHOD_STORE);
         assert!(matches!(
             collect_extract(&archive, None),
-            Err(Error::NeedPassword)
+            Err(Error::AtEntry { source, .. }) if *source == Error::NeedPassword
         ));
 
         let extracted = collect_extract(&archive, Some(b"pass")).unwrap();
