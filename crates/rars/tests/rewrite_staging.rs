@@ -1074,6 +1074,7 @@ fn volume_set_staging_matches_extraction_of_winrar_legacy_sets() {
 }
 
 /// Each file's name and packed bytes, in archive order.
+#[cfg(all(feature = "encryption", feature = "recovery"))]
 fn packed_files(archive: &rars::Archive) -> Vec<(Vec<u8>, Vec<u8>)> {
     let rars::Archive::Rar50Plus(archive) = archive else {
         unreachable!("only RAR 5 sources are copied")
@@ -1085,6 +1086,7 @@ fn packed_files(archive: &rars::Archive) -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
+#[cfg(feature = "encryption")]
 fn copying_source(
     settings: impl Fn(Builder) -> Builder,
     path: &std::path::Path,
@@ -1280,6 +1282,7 @@ fn legacy_packed_files(archive: &rars::Archive) -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
+#[cfg(feature = "encryption")]
 fn legacy_copying_source(
     version: ArchiveVersion,
     settings: impl Fn(Builder) -> Builder,
@@ -1315,6 +1318,7 @@ fn legacy_copying_source(
 
 /// Adds `added` to `source` through `rewrite_builder_copying`, encrypted
 /// with `password` when there is one, and writes it to `path`.
+#[cfg(feature = "encryption")]
 fn add_copying(
     source: &rars::Archive,
     root: &std::path::Path,

@@ -1,9 +1,11 @@
+#[cfg(feature = "write")]
 use crate::data;
 use crate::fixtures;
 use crate::scratch;
 use crate::sinks;
 #[cfg(feature = "write")]
 use crate::unrar;
+#[cfg(feature = "write")]
 use crate::volume_size;
 use fixtures::fixture;
 use sinks::Capture;

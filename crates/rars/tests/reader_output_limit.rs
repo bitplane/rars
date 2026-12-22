@@ -1,5 +1,6 @@
 #![cfg(feature = "write")]
 
+#[cfg(feature = "encryption")]
 use crate::data;
 use crate::sinks;
 #[cfg(feature = "encryption")]

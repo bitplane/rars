@@ -372,10 +372,10 @@ jobs:
             features: write,encryption,parallel
           - group: write+recovery+parallel
             features: write,recovery,parallel
-          # write,recovery,encryption,parallel is the default set minus
-          # cjk-names, whose unit tests Rust checks already runs.
-          - group: write+recovery+encryption
-            features: write,recovery,encryption
+          # The second set is everything but cjk-names, which no set here has.
+          # Rust checks runs the tests with every feature on.
+          - group: write+recovery+encryption & all but cjk-names
+            features: write,recovery,encryption write,recovery,encryption,parallel
     env:
       CARGO_BUILD_JOBS: 4
       CARGO_INCREMENTAL: 0

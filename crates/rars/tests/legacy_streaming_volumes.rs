@@ -2,11 +2,13 @@
 
 #[cfg(feature = "encryption")]
 use crate::golden;
+#[cfg(feature = "encryption")]
 use crate::sinks;
 use rars::rar15_40::{
     write_stored_volumes_to, CollectedVolumes, EntrySource, StreamingEntry, WriterOptions,
 };
 use rars::{ArchiveVersion, FeatureSet, WriterResources};
+#[cfg(feature = "encryption")]
 use sinks::SyncCapture;
 
 fn data() -> Vec<u8> {

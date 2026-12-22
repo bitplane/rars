@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Check the independent consumer without workspace feature unification.
 
-Run from any directory. Defaults to all 16 combinations. Build logs and dependency
-inventories stay below target/reader-features; Cargo builds run sequentially.
+Run from any directory. Defaults to all 16 combinations of FEATURES, none with
+cjk-names. Build logs and dependency inventories stay below
+target/reader-features; Cargo builds run sequentially.
 """
 import argparse
 import itertools
@@ -61,13 +62,12 @@ def main():
         )
         (logs / f"{name}-dependencies.txt").write_text(tree)
         dependencies = set(re.findall(r"^([\w-]+) v", tree, re.MULTILINE))
-        excluded = set()
+        # No set here has cjk-names, which brings these in.
+        excluded = {"chardetng", "encoding_rs"}
         if "encryption" not in combination:
             excluded.update(("aes", "hmac", "sha1", "sha2", "zeroize"))
         if "parallel" not in combination:
             excluded.update(("rayon", "rayon-core", "crossbeam-deque", "crossbeam-epoch"))
-        if "cjk-names" not in combination:
-            excluded.add("encoding_rs")
         if not {"write", "recovery"}.intersection(combination):
             excluded.add("getrandom")
         unexpected = dependencies.intersection(excluded)

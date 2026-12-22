@@ -8,6 +8,7 @@ use crate::sinks;
 use crate::unrar;
 #[cfg(feature = "write")]
 use crate::vint;
+#[cfg(feature = "write")]
 use crate::volume_size;
 use fixtures::fixture;
 use sinks::Capture;

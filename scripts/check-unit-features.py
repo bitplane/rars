@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Test the library units for all 16 optional-feature combinations.
+"""Test the library units for all 16 combinations of four optional features.
 
 Use --features none or a comma-separated subset for one configuration. This
-selects only rars's library harness, avoiding workspace feature unification.
-Existing default integration and documentation checks remain separate.
+selects only rars's own targets, avoiding workspace feature unification. Every
+set leaves out cjk-names, which only the default checks turn on. Integration
+tests are linted under a few sets, and run only with the default features.
 """
 import argparse
 import itertools
@@ -21,6 +22,9 @@ FEATURES = ("write", "recovery", "encryption", "parallel")
 # features at all. The workspace clippy run lints them with every feature on.
 # Every set still builds with warnings denied.
 LINTED = {("write",), ()}
+# The sets whose integration tests are linted too: the two smallest, which
+# compile out most of them, and everything but cjk-names.
+LINTED_INTEGRATION = LINTED | {FEATURES}
 
 
 def slow_unit_tests():
@@ -72,15 +76,17 @@ def main():
         name = "-".join(features) or "none"
         flags = ["--features", ",".join(features)] if features else []
         selection = ["--locked", "-p", "rars", "--lib", "--no-default-features", *flags]
+        integration = ["--test", "integration"] if features in LINTED_INTEGRATION else []
         # No features, and every set with all but one, cover each pair of
-        # features in all four on/off states; Rust checks runs all of them.
+        # features in all four on/off states.
         # The test profile lints the unit-test target of this subset.
-        lint = ["cargo", "clippy", *selection, "--profile", "test", "--", "-D", "warnings"]
+        lint = ["cargo", "clippy", *selection, *integration,
+                "--profile", "test", "--", "-D", "warnings"]
         test = ["cargo", "test", *selection, "--", "--exact", *skips]
-        if args.pairwise and 0 < len(features) < len(FEATURES) - 1:
+        if args.pairwise and len(features) not in (0, len(FEATURES) - 1):
             # A check without code generation finds the compile errors and warnings.
             commands = [lint]
-        elif features in LINTED:
+        elif features in LINTED_INTEGRATION:
             commands = [lint, test]
         else:
             commands = [test]
