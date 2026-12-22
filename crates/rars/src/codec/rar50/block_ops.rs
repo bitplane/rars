@@ -5,10 +5,10 @@ use super::one_pass::{
     self, copy_from_before, decode_symbol, Lane, CODE_BITS, FAR_SLOT_BITS, LENGTH_EXTRA_BITS,
 };
 use super::{
-    distance_from_slot_parts, distance_slot_bit_count, length_bonus, length_from_slot_parts,
-    length_slot_extra_bits, read_filter, read_filter_record, BitReader, Buffer, DecodedChunk,
-    Error, Overrun, PendingFilter, ReaderState, ReaderTables, Result, StreamDecodeError,
-    StreamingOutput, LITERAL_BURST, SHORT_MATCH, STREAM_FLUSH_THRESHOLD,
+    distance_from_slot_parts, distance_slot_width, length_bonus, length_from_slot_parts,
+    length_slot_extra_bits, new_match, read_filter, read_filter_record, BitReader, Buffer,
+    DecodedChunk, Error, Overrun, PendingFilter, ReaderState, ReaderTables, Result,
+    StreamDecodeError, StreamingOutput, LITERAL_BURST, SHORT_MATCH, STREAM_FLUSH_THRESHOLD,
 };
 use crate::read_control::Poller;
 use std::hint::select_unpredictable;
@@ -264,7 +264,7 @@ impl BlockOps {
                         b = first;
                         break;
                     };
-                    let count = if slot < 4 { 0 } else { (slot - 2) >> 1 };
+                    let count = distance_slot_width(slot);
                     if count > FAR_SLOT_BITS {
                         b = first;
                         break;
@@ -321,7 +321,7 @@ impl BlockOps {
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
         filters: &mut Option<&mut dyn FnMut(PendingFilter) -> std::result::Result<(), E>>,
         reached: &mut Reached,
-    ) -> std::result::Result<(), StreamDecodeError<E>> {
+    ) -> std::result::Result<Walked, StreamDecodeError<E>> {
         let output_size = output.output_limit;
         // Held in locals for the walk and stored back however it ends.
         let mut reps = *repeats.distances;
@@ -341,11 +341,11 @@ impl BlockOps {
                 ops = &ops[taken..];
                 // The lane stopped short of this one, so it takes the checked path.
                 let Some((&op, rest)) = ops.split_first() else {
-                    break;
+                    return Ok(Walked::All);
                 };
                 ops = rest;
                 if output.written() >= output_size {
-                    break;
+                    return Ok(Walked::before(op));
                 }
                 poller.check_codec(output.written())?;
                 let (run, rest) = literals.split_at(op.prefix());
@@ -354,7 +354,7 @@ impl BlockOps {
                 reached.symbols += visible;
                 output.push_literals(&run[..visible], sink)?;
                 if output.written() >= output_size {
-                    break;
+                    return Ok(Walked::Within);
                 }
                 let tag = op.tag();
                 if (MATCH..=REPEAT_LAST).contains(&tag) {
@@ -390,6 +390,9 @@ impl BlockOps {
                             poller.check_codec(output.written())?;
                             output.push_literals(piece, sink)?;
                         }
+                        if visible < run.len() {
+                            return Ok(Walked::Within);
+                        }
                     }
                     FILTER => {
                         reached.symbols += 1;
@@ -410,7 +413,6 @@ impl BlockOps {
                     tag => unreachable!("operation tag {tag}"),
                 }
             }
-            Ok(())
         };
         let walked = walk();
         *repeats.distances = reps;
@@ -703,7 +705,7 @@ fn copy_from_output(out: &mut [u8], at: usize, distance: usize, length: usize) {
     }
 }
 
-/// Where a buffered replay stopped in its list.
+/// Where a replay stopped in its list.
 #[derive(PartialEq, Eq)]
 pub(super) enum Walked {
     /// Every operation applied.
@@ -711,6 +713,17 @@ pub(super) enum Walked {
     /// At the end of a block's symbols, before the next block's.
     BlockEnd,
     Within,
+}
+
+impl Walked {
+    /// For a replay the declared size stopped with `op` next.
+    fn before(op: Op) -> Self {
+        if op.tag() == BLOCK {
+            Self::BlockEnd
+        } else {
+            Self::Within
+        }
+    }
 }
 
 impl BlockOps {
@@ -735,11 +748,7 @@ impl BlockOps {
             };
             ops = rest;
             if out.full() {
-                return Ok(if op.tag() == BLOCK {
-                    Walked::BlockEnd
-                } else {
-                    Walked::Within
-                });
+                return Ok(Walked::before(op));
             }
             poller.check_codec(out.written)?;
             let prefix = op.prefix();
@@ -960,29 +969,6 @@ pub(super) fn skip_symbols<'a>(
         }
     }
     Ok(bits)
-}
-
-/// Shared by decoding and skipping so both read a match's bits alike.
-#[inline(always)]
-fn new_match(
-    tables: &ReaderTables,
-    bits: &mut BitReader<'_>,
-    symbol: usize,
-) -> Result<(usize, usize)> {
-    let length_slot = symbol - 262;
-    let length_extra = bits.read_bits(length_slot_extra_bits(length_slot))?;
-    let length = length_from_slot_parts(length_slot, length_extra);
-    let distance_slot = tables.distance.decode(bits)?;
-    let distance_bit_count = distance_slot_bit_count(distance_slot)?;
-    let distance_extra = if distance_bit_count >= 4 && tables.align_mode {
-        let high = bits.read_wide_bits(distance_bit_count - 4)?;
-        let low = tables.align.decode(bits)? as u64;
-        (high << 4) | low
-    } else {
-        bits.read_wide_bits(distance_bit_count)?
-    };
-    let distance = distance_from_slot_parts(distance_slot, distance_bit_count, distance_extra);
-    Ok((length + length_bonus(distance), distance))
 }
 
 fn repeat_length(tables: &ReaderTables, bits: &mut BitReader<'_>) -> Result<usize> {

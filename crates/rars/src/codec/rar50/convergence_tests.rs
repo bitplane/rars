@@ -31,6 +31,20 @@ struct Reference {
     selected_pass: usize,
 }
 
+/// The code lengths and payload size the parse prices a pass with, the size
+/// checked against a walk over the tokens.
+fn priced_pass(
+    tokens: &[EncodeToken],
+    filters: &[EncodeFilter],
+    distance_size: usize,
+) -> (OwnedLengths, usize) {
+    let (lengths, bits) =
+        lengths_and_payload_bits(tokens, filters, distance_size, &Allowance::default()).unwrap();
+    let walked = token_stream_bits(tokens, filters, &lengths, distance_size).unwrap();
+    assert_eq!(bits, walked);
+    (lengths, bits)
+}
+
 // Independent three-pass pipeline, including its strict winner and
 // earlier-winner-on-tie behavior. It deliberately does not stop on equal tables.
 fn reference_pipeline(
@@ -62,9 +76,7 @@ fn reference_pipeline(
         .unwrap();
     }
     let mut passes = 1;
-    let mut lengths =
-        table_lengths_with_allowance(&tokens, filters, distance_size, &allowance).unwrap();
-    let mut best_bits = token_stream_bits(&tokens, filters, &lengths, distance_size).unwrap();
+    let (mut lengths, mut best_bits) = priced_pass(&tokens, filters, distance_size);
     let mut best = None;
     let mut selected_pass = 0;
     let mut reprices = Vec::new();
@@ -92,11 +104,9 @@ fn reference_pipeline(
             });
             break;
         }
-        let next_lengths =
-            table_lengths_with_allowance(&next, filters, distance_size, &allowance).unwrap();
+        let (next_lengths, bits) = priced_pass(&next, filters, distance_size);
         let tables_converged = lengths.slices() == next_lengths.slices();
         lengths = next_lengths;
-        let bits = token_stream_bits(&next, filters, &lengths, distance_size).unwrap();
         reprices.push(Reprice {
             changed: true,
             tables_converged,

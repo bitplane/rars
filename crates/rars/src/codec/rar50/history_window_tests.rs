@@ -181,7 +181,7 @@ fn dictionary_shrink_after_reset_allocates_only_for_live_history() {
 
     // The streaming setup sheds a ring sized for the old dictionary too.
     let history = Buffer::with_capacity(80 + STREAM_SLACK + 1, &Allowance::default()).unwrap();
-    let output = StreamingOutput::new(history, 1, 64, 64).unwrap();
+    let output = StreamingOutput::new(history, 1, 64).unwrap();
     assert_eq!(output.ring.len, 0);
     assert_eq!(output.ring.capacity(), STREAM_SLACK);
 }

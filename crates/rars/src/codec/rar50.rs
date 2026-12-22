@@ -34,7 +34,8 @@ pub(crate) use encoder::{
     packed_index_fits, packed_most, searches_tree, shared_lazy_workspace, shared_tree_bytes,
     single_pass_tree_workspace, streaming_blocks_handing_on, streaming_blocks_with_finder,
     tree_link_bytes, BlockCoding, BlockSplitter, EncodeFilter, FilteredRunBlocks, HandedTree,
-    RunFinder, TreeRun, LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS, MAX_LZ_BLOCK_SIZE,
+    RunFinder, TreeRun, LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS, MAX_LZ_BLOCK_SIZE, PACKED_WINDOW_LIMIT,
+    TREE_HISTORY_RATIO,
 };
 #[cfg(feature = "write")]
 pub use encoder::{
@@ -319,14 +320,19 @@ impl ReaderTables {
     }
 }
 
-pub fn table_length_count(algorithm_version: u8) -> Result<usize> {
+fn distance_table_size(algorithm_version: u8) -> Result<usize> {
     match algorithm_version {
-        0 => Ok(MAIN_TABLE_SIZE + DISTANCE_TABLE_SIZE_50 + ALIGN_TABLE_SIZE + LENGTH_TABLE_SIZE),
-        1 => Ok(MAIN_TABLE_SIZE + DISTANCE_TABLE_SIZE_70 + ALIGN_TABLE_SIZE + LENGTH_TABLE_SIZE),
+        0 => Ok(DISTANCE_TABLE_SIZE_50),
+        1 => Ok(DISTANCE_TABLE_SIZE_70),
         _ => Err(Error::InvalidData(
             "RAR 5 unknown compression algorithm version",
         )),
     }
+}
+
+pub fn table_length_count(algorithm_version: u8) -> Result<usize> {
+    let distance_size = distance_table_size(algorithm_version)?;
+    Ok(MAIN_TABLE_SIZE + distance_size + ALIGN_TABLE_SIZE + LENGTH_TABLE_SIZE)
 }
 
 pub fn read_table_lengths(input: &[u8], algorithm_version: u8) -> Result<(TableLengths, usize)> {
@@ -396,14 +402,8 @@ fn read_table_lengths_with_allowance(
         }
     }
 
-    // table_length_count above rejects every version other than 0 and 1.
-    let distance_size = if algorithm_version == 0 {
-        DISTANCE_TABLE_SIZE_50
-    } else {
-        DISTANCE_TABLE_SIZE_70
-    };
     let distance_start = MAIN_TABLE_SIZE;
-    let align_start = distance_start + distance_size;
+    let align_start = distance_start + distance_table_size(algorithm_version)?;
     let length_start = align_start + ALIGN_TABLE_SIZE;
 
     Ok((
@@ -1189,29 +1189,7 @@ impl ReaderState {
                             )?;
                         }
                         262.. if mode.uses_lz() => {
-                            let length_slot = symbol - 262;
-                            let length_extra =
-                                bits.read_bits(length_slot_extra_bits(length_slot))?;
-                            // Main symbols end at slot 43 and read_bits limits the
-                            // extra value to this slot's declared width.
-                            let mut length = length_from_slot_parts(length_slot, length_extra);
-                            let distance_slot = tables.distance.decode(&mut bits)?;
-                            let distance_bit_count = distance_slot_bit_count(distance_slot)?;
-                            let distance_extra = if distance_bit_count >= 4 && tables.align_mode {
-                                let high = bits.read_wide_bits(distance_bit_count - 4)?;
-                                let low = tables.align.decode(&mut bits)? as u64;
-                                (high << 4) | low
-                            } else {
-                                bits.read_wide_bits(distance_bit_count)?
-                            };
-                            // distance_slot_bit_count rejected slots above 79 and
-                            // the extra value was read at exactly that width.
-                            let distance = distance_from_slot_parts(
-                                distance_slot,
-                                distance_bit_count,
-                                distance_extra,
-                            );
-                            length += length_bonus(distance);
+                            let (length, distance) = new_match(&tables, &mut bits, symbol)?;
                             self.reps.rotate_right(1);
                             self.reps[0] = distance;
                             self.last_length = length;
@@ -1341,9 +1319,7 @@ impl ReaderState {
             Buffer::new(&allowance),
         ));
         self.history_window = 0;
-        let Ok(mut output) =
-            StreamingOutput::new(history, declared, dictionary_size, dictionary_size)
-        else {
+        let Ok(mut output) = StreamingOutput::new(history, declared, dictionary_size) else {
             return;
         };
         output.stage.control = self.read_control.clone();
@@ -1428,9 +1404,8 @@ impl ReaderState {
         // The ring grows as decoded bytes arrive, so using the declared
         // dictionary here does not allocate a potentially huge RAR 7 window
         // up front. It does, however, retain every byte that a legal match may
-        // reference instead of silently truncating the window at 64 MiB.
-        let history_limit = dictionary_size;
-        let retained = self.history_window.min(history_limit);
+        // reference.
+        let retained = self.history_window.min(dictionary_size);
         let history = match self.streamed_history.take() {
             Some(mut history) => {
                 history.keep_newest(retained);
@@ -1448,8 +1423,7 @@ impl ReaderState {
         // The history is moved out. Keep the empty state consistent even
         // if streaming setup or decoding fails; callers checkpoint as needed.
         self.history_window = 0;
-        let mut output =
-            StreamingOutput::new(history, output_size, dictionary_size, history_limit)?;
+        let mut output = StreamingOutput::new(history, output_size, dictionary_size)?;
         output.stage.control = self.read_control.clone();
         output.stage.pass_through = checked && filters.is_some();
         #[cfg(all(
@@ -1621,28 +1595,7 @@ impl ReaderState {
                         output.copy_match(distance, length, sink)?;
                     }
                     262.. => {
-                        let length_slot = symbol - 262;
-                        let length_extra = bits.read_bits(length_slot_extra_bits(length_slot))?;
-                        // Main symbols end at slot 43 and read_bits limits the
-                        // extra value to this slot's declared width.
-                        let mut length = length_from_slot_parts(length_slot, length_extra);
-                        let distance_slot = tables.distance.decode(&mut bits)?;
-                        let distance_bit_count = distance_slot_bit_count(distance_slot)?;
-                        let distance_extra = if distance_bit_count >= 4 && tables.align_mode {
-                            let high = bits.read_wide_bits(distance_bit_count - 4)?;
-                            let low = tables.align.decode(&mut bits)? as u64;
-                            (high << 4) | low
-                        } else {
-                            bits.read_wide_bits(distance_bit_count)?
-                        };
-                        // distance_slot_bit_count rejected slots above 79 and
-                        // the extra value was read at exactly that width.
-                        let distance = distance_from_slot_parts(
-                            distance_slot,
-                            distance_bit_count,
-                            distance_extra,
-                        );
-                        length += length_bonus(distance);
+                        let (length, distance) = new_match(&tables, &mut bits, symbol)?;
                         self.reps.rotate_right(1);
                         self.reps[0] = distance;
                         self.last_length = length;
@@ -2115,7 +2068,6 @@ struct StreamingOutput {
     written: usize,
     output_limit: usize,
     dictionary_size: usize,
-    history_limit: usize,
     all_zero: bool,
 }
 
@@ -2124,14 +2076,13 @@ impl StreamingOutput {
         history: impl Into<StreamedHistory>,
         output_limit: usize,
         dictionary_size: usize,
-        history_limit: usize,
     ) -> Result<Self> {
         let mut ring = history.into();
-        ring.keep_newest(history_limit);
-        let max_capacity = history_limit.saturating_add(STREAM_SLACK);
+        ring.keep_newest(dictionary_size);
+        let max_capacity = dictionary_size.saturating_add(STREAM_SLACK);
         // A reset can leave a large ring under a smaller dictionary.
         if ring.allocated()
-            > reader_history_limit(ring.bytes.is_limited(), history_limit)
+            > reader_history_limit(ring.bytes.is_limited(), dictionary_size)
                 .saturating_add(STREAM_SLACK)
         {
             ring.relocate(ring.len + STREAM_SLACK)?;
@@ -2148,7 +2099,6 @@ impl StreamingOutput {
             written: 0,
             output_limit,
             dictionary_size,
-            history_limit,
         })
     }
 
@@ -2310,7 +2260,7 @@ impl StreamingOutput {
     /// zero, so they can sit before the stored ones.
     fn imply_zeroes(&mut self, count: usize) {
         debug_assert!(self.all_zero);
-        let room = self.history_limit.saturating_sub(self.ring.window());
+        let room = self.dictionary_size.saturating_sub(self.ring.window());
         self.ring.zeros += count.min(room);
     }
 
@@ -2446,7 +2396,7 @@ impl StreamingOutput {
             if self.ring.end == self.ring.capacity() {
                 self.ring.end = 0;
             }
-            self.ring.keep_newest(self.history_limit);
+            self.ring.keep_newest(self.dictionary_size);
         }
         Ok(())
     }
@@ -2538,7 +2488,7 @@ impl StreamingOutput {
                 sink,
             )?;
             self.pending = 0;
-            self.ring.keep_newest(self.history_limit);
+            self.ring.keep_newest(self.dictionary_size);
         }
         if self.ring.end == self.ring.capacity() {
             self.ring.end = 0;
@@ -3164,6 +3114,34 @@ fn arm_decode_with_control(
     Ok(())
 }
 
+/// The length and distance of a match with a fresh distance, whose main
+/// `symbol` was just read.
+#[inline(always)]
+fn new_match(
+    tables: &ReaderTables,
+    bits: &mut BitReader<'_>,
+    symbol: usize,
+) -> Result<(usize, usize)> {
+    let length_slot = symbol - 262;
+    let length_extra = bits.read_bits(length_slot_extra_bits(length_slot))?;
+    // Main symbols end at slot 43 and read_bits limits the extra value to this
+    // slot's declared width.
+    let length = length_from_slot_parts(length_slot, length_extra);
+    let distance_slot = tables.distance.decode(bits)?;
+    let distance_bit_count = distance_slot_bit_count(distance_slot)?;
+    let distance_extra = if distance_bit_count >= 4 && tables.align_mode {
+        let high = bits.read_wide_bits(distance_bit_count - 4)?;
+        let low = tables.align.decode(bits)? as u64;
+        (high << 4) | low
+    } else {
+        bits.read_wide_bits(distance_bit_count)?
+    };
+    // distance_slot_bit_count rejected slots above 79 and the extra value was
+    // read at exactly that width.
+    let distance = distance_from_slot_parts(distance_slot, distance_bit_count, distance_extra);
+    Ok((length + length_bonus(distance), distance))
+}
+
 fn length_slot_extra_bits(slot: usize) -> u8 {
     if slot < 8 {
         0
@@ -3203,12 +3181,19 @@ fn length_from_slot_parts(slot: usize, extra_bits: u32) -> usize {
 }
 
 pub fn distance_slot_bit_count(slot: usize) -> Result<usize> {
+    if slot >= DISTANCE_TABLE_SIZE_70 {
+        return Err(Error::InvalidData("RAR 5 distance slot is too large"));
+    }
+    Ok(distance_slot_width(slot))
+}
+
+/// [`distance_slot_bit_count`] for a slot known to be in a table.
+#[inline(always)]
+const fn distance_slot_width(slot: usize) -> usize {
     if slot < 4 {
-        Ok(0)
-    } else if slot >= DISTANCE_TABLE_SIZE_70 {
-        Err(Error::InvalidData("RAR 5 distance slot is too large"))
+        0
     } else {
-        Ok((slot - 2) >> 1)
+        (slot - 2) >> 1
     }
 }
 

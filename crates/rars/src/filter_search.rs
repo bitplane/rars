@@ -57,7 +57,7 @@ const X86_ASSUMED_REGIONS: u64 = 4;
 pub(crate) const AUTO_DELTA_EDGE_SKIP: usize = 64;
 
 /// How much of the member the table scanner judges at a time, unless the
-/// format asks for another size (see [`OwnedSearch::table_scan_window`]).
+/// format asks for another size (see [`SearchSettings::table_scan_window`]).
 ///
 /// A window is the resolution of the region boundaries: a table loses at most
 /// one window at each end, and the smallest table found is two windows long.
@@ -70,7 +70,7 @@ const TABLE_SCAN_WINDOW: usize = 16 * 1024;
 /// This is the scanner's own ceiling, traded against what it costs: every extra
 /// stride is another comparison per byte of the member. What the *format* can
 /// encode is a separate question, answered by
-/// [`OwnedSearch::max_delta_channels`], and the scan uses whichever is lower.
+/// [`SearchSettings::max_delta_channels`], and the scan uses whichever is lower.
 const MAX_TABLE_STRIDE: usize = 32;
 
 /// How close a byte has to be to the one a stride back to count as part of the
@@ -104,6 +104,68 @@ pub(crate) type FilterChoice = (Buffer<FilterSpec>, Buffer<u8>);
 type Finalist = (Buffer<FilterSpec>, Option<Buffer<u8>>);
 type TableRegions = Buffer<(Range<usize>, usize)>;
 
+/// A search's fixed answers, in one value so that a search wrapping another
+/// passes them all on or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SearchSettings {
+    /// Whether this format can encode the x86 filters, which come with a
+    /// structural detector instead of a screen.
+    pub(crate) detects_x86: bool,
+    /// Whether to measure the E8-only filter wherever the x86 screen keeps
+    /// code, rather than only where a sample says the jumps cost more. See
+    /// [`x86_screened_regions`].
+    pub(crate) prices_calls_alone: bool,
+    /// The most channels this format's delta filter can carry.
+    ///
+    /// The table scanner picks a stride from the data rather than from
+    /// [`OwnedSearch::screened_kinds`], so this is how a format keeps it
+    /// inside what the writer can encode.
+    pub(crate) max_delta_channels: usize,
+    /// How much of the member the table scanner judges at a time: the
+    /// resolution its regions are found at. See [`TABLE_SCAN_WINDOW`].
+    pub(crate) table_scan_window: usize,
+    /// How much of an x86 region each of the screen's samples stands for.
+    ///
+    /// RAR 2.9 searches a large member in pieces of
+    /// [`X86_REGION_SAMPLE_SPAN`], so a region there is never longer than one
+    /// span, and one sample in its middle would stand for all of it.
+    pub(crate) x86_region_sample_span: usize,
+    /// Whether every finalist is encoded in full at the caller's settings and
+    /// the smallest kept, rather than the finalists ranked by a trial and only
+    /// the winner encoded. See [`trial_winner`].
+    pub(crate) exhaustive: bool,
+    /// Whether [`x86_screened_regions`] keeps every region the scanner
+    /// proposed and converts the jumps with the calls, without a sample
+    /// encode. For a level that would rather be fast: the scanner is right
+    /// about most of what it finds, and the screens were most of what the
+    /// search cost there.
+    pub(crate) trusts_x86_scanner: bool,
+    /// Whether the search judges by byte statistics where it can, rather than
+    /// by sample encodes: the screens and the trial price their samples by
+    /// [`crate::filter_stats::lz_cost`] (see [`priced`] and [`priced_pairs`]),
+    /// and the x86 screen counts operand repeats (see
+    /// [`x86_counted_regions`]). For a level that would rather be fast.
+    pub(crate) estimates: bool,
+}
+
+impl SearchSettings {
+    /// The shared scanner sizes and nothing else asked for. A format that got
+    /// `max_delta_channels` wrong would propose a filter its own writer must
+    /// then refuse, so there is no default for it.
+    pub(crate) const fn new(max_delta_channels: usize) -> Self {
+        Self {
+            detects_x86: false,
+            prices_calls_alone: false,
+            max_delta_channels,
+            table_scan_window: TABLE_SCAN_WINDOW,
+            x86_region_sample_span: X86_REGION_SAMPLE_SPAN,
+            exhaustive: false,
+            trusts_x86_scanner: false,
+            estimates: false,
+        }
+    }
+}
+
 /// What a writer has to tell the search about its format.
 ///
 /// Implementors describe a format at fixed encoder settings and hold no state,
@@ -120,36 +182,8 @@ pub(crate) trait OwnedSearch {
     /// a format can drop widths that do not fit or that its own cheap
     /// statistics have already ruled out.
     fn screened_kinds(&self, data: &[u8]) -> Result<Buffer<FilterKind>>;
-    /// Whether this format can encode the x86 filters, which come with a
-    /// structural detector instead of a screen.
-    fn detects_x86(&self) -> bool;
-    /// Whether to measure the E8-only filter wherever the x86 screen keeps
-    /// code, rather than only where a sample says the jumps cost more. See
-    /// [`x86_screened_regions`].
-    ///
-    /// It has no default, so a wrapper can't drop an inner search's answer.
-    fn prices_calls_alone(&self) -> bool;
-    /// The most channels this format's delta filter can carry.
-    ///
-    /// The table scanner picks a stride from the data rather than from
-    /// [`OwnedSearch::screened_kinds`], so this is how a format keeps it
-    /// inside what the writer can encode. Deliberately has no default: a
-    /// format that gets this wrong proposes a filter its own writer must then
-    /// refuse, and there is no safe guess to make on its behalf.
-    fn max_delta_channels(&self) -> usize;
-    /// How much of the member the table scanner judges at a time: the
-    /// resolution its regions are found at. See [`TABLE_SCAN_WINDOW`].
-    fn table_scan_window(&self) -> usize {
-        TABLE_SCAN_WINDOW
-    }
-    /// How much of an x86 region each of the screen's samples stands for.
-    ///
-    /// Defaults to [`X86_REGION_SAMPLE_SPAN`]. RAR 2.9 searches a large member
-    /// in pieces of that size, so a region there is never longer than one
-    /// span, and one sample in its middle would stand for all of it.
-    fn x86_region_sample_span(&self) -> usize {
-        X86_REGION_SAMPLE_SPAN
-    }
+    /// What this format answers the same whatever the data.
+    fn settings(&self) -> SearchSettings;
     /// Cheaper settings for the screens, when ranking candidates at less than
     /// full effort ranks them the same way.
     ///
@@ -157,28 +191,6 @@ pub(crate) trait OwnedSearch {
     /// weaker matches mean more for the entropy coder to do, so it hands back
     /// the caller's own settings. On RAR 2.9 it really is cheaper.
     fn screen_options(&self, options: Self::Options) -> Self::Options;
-    /// Whether every finalist is encoded in full at the caller's settings and
-    /// the smallest kept, rather than the finalists ranked by a trial and only
-    /// the winner encoded. See [`trial_winner`].
-    fn exhaustive(&self) -> bool {
-        false
-    }
-    /// Whether [`x86_screened_regions`] keeps every region the scanner
-    /// proposed and converts the jumps with the calls, without a sample
-    /// encode. For a level that would rather be fast: the scanner is right
-    /// about most of what it finds, and the screens were most of what the
-    /// search cost there.
-    fn trusts_x86_scanner(&self) -> bool {
-        false
-    }
-    /// Whether the search judges by byte statistics where it can, rather than
-    /// by sample encodes: the screens and the trial price their samples by
-    /// [`crate::filter_stats::lz_cost`] (see [`priced`] and [`priced_pairs`]),
-    /// and the x86 screen counts operand repeats (see
-    /// [`x86_counted_regions`]). For a level that would rather be fast.
-    fn estimates(&self) -> bool {
-        false
-    }
     /// Apply the filters to a copy of `data`, without encoding it.
     ///
     /// This is how a screen prices a filter it can only afford to try on a slice
@@ -306,32 +318,11 @@ impl<S: OwnedSearch> OwnedSearch for Reporting<'_, '_, S> {
     fn screened_kinds(&self, data: &[u8]) -> Result<Buffer<FilterKind>> {
         self.search.screened_kinds(data)
     }
-    fn detects_x86(&self) -> bool {
-        self.search.detects_x86()
-    }
-    fn prices_calls_alone(&self) -> bool {
-        self.search.prices_calls_alone()
-    }
-    fn max_delta_channels(&self) -> usize {
-        self.search.max_delta_channels()
-    }
-    fn table_scan_window(&self) -> usize {
-        self.search.table_scan_window()
-    }
-    fn x86_region_sample_span(&self) -> usize {
-        self.search.x86_region_sample_span()
+    fn settings(&self) -> SearchSettings {
+        self.search.settings()
     }
     fn screen_options(&self, options: Self::Options) -> Self::Options {
         self.search.screen_options(options)
-    }
-    fn exhaustive(&self) -> bool {
-        self.search.exhaustive()
-    }
-    fn trusts_x86_scanner(&self) -> bool {
-        self.search.trusts_x86_scanner()
-    }
-    fn estimates(&self) -> bool {
-        self.search.estimates()
     }
     fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8>> {
         self.search.filtered_bytes(data, filters)
@@ -418,14 +409,14 @@ fn text_byte_count(sample: &[u8]) -> usize {
 
 /// What `bytes` packs to, for comparing one way of filtering a sample with
 /// another: an encode at `options`, or for a search that
-/// [`OwnedSearch::estimates`], [`crate::filter_stats::lz_cost`] of it.
+/// [`SearchSettings::estimates`], [`crate::filter_stats::lz_cost`] of it.
 ///
 /// The estimate parses with one candidate per position and builds no tables,
 /// so it costs a fraction of the lightest encode. It ranks filters the way an
 /// encode does on all but the closest calls. The screens that see many of
 /// those close calls settle them with an encode (see [`priced_pairs`]).
 fn priced<S: OwnedSearch>(search: &S, bytes: &[u8], options: S::Options) -> Result<usize> {
-    let pricing = if search.estimates() {
+    let pricing = if search.settings().estimates {
         Pricing::Estimate
     } else {
         Pricing::Encode
@@ -457,7 +448,7 @@ fn price<S: OwnedSearch>(
 /// The ratio of the challenger's estimate to the reference's, as a fraction,
 /// below which the estimate is trusted to say the challenger wins. At or above
 /// one it is trusted to say the challenger loses. In between, a screen that
-/// [`OwnedSearch::estimates`] encodes the pair after all.
+/// [`SearchSettings::estimates`] encodes the pair after all.
 ///
 /// The estimate prices short samples of structured data with less overhead
 /// than an encode does, so a filter that only just wins by it often loses in
@@ -469,7 +460,7 @@ const ESTIMATE_SURE_WIN: (usize, usize) = (3, 5);
 /// `price(search, index, side, pricing)` prices one side of one pair: side 0
 /// is the reference, 1 the challenger.
 ///
-/// A search that [`OwnedSearch::estimates`] takes the estimate wherever it is
+/// A search that [`SearchSettings::estimates`] takes the estimate wherever it is
 /// sure (see [`ESTIMATE_SURE_WIN`]) and encodes the rest. Any other encodes
 /// everything.
 fn priced_pairs<S: OwnedSearch>(
@@ -480,7 +471,7 @@ fn priced_pairs<S: OwnedSearch>(
 ) -> Result<Vec<[usize; 2]>> {
     let mut prices = vec![[0; 2]; count];
     let mut unsure = Vec::new();
-    if search.estimates() {
+    if search.settings().estimates {
         let (numerator, denominator) = ESTIMATE_SURE_WIN;
         for (index, prices) in prices.iter_mut().enumerate() {
             let reference = price(search, index, 0, Pricing::Estimate)?;
@@ -594,7 +585,7 @@ fn screen_kinds<S: OwnedSearch>(
     // format that screens at reduced effort, which RAR 2.9 does, is measuring
     // something else and keeps the two-encode path.
     let measures_the_member =
-        sample.len() == data.len() && screen_options == options && !search.estimates();
+        sample.len() == data.len() && screen_options == options && !search.settings().estimates;
     let kinds = search.screened_kinds(data)?;
     // The plain sample, then each kind: what it packed to, and the bytes when
     // they are a measurement.
@@ -650,7 +641,8 @@ fn screen_kinds<S: OwnedSearch>(
     //
     // An exhaustive search skips this. It encodes the plain member in full
     // beside every finalist anyway.
-    let confirms = !measures_the_member && screen_options != options && !search.exhaustive();
+    let confirms =
+        !measures_the_member && screen_options != options && !search.settings().exhaustive;
     if let Some((best, _)) = sampled
         .iter()
         .min_by_key(|&&(_, packed)| packed)
@@ -725,7 +717,7 @@ fn x86_code_regions(data: &[u8], allowance: &Allowance) -> Result<Buffer<Range<u
 /// no. Screening it here keeps the wins and spends the encode only where a
 /// sample gives a reason to.
 ///
-/// A search that [`OwnedSearch::prices_calls_alone`] skips that question and
+/// A search that [`SearchSettings::prices_calls_alone`] skips that question and
 /// measures both. RAR 5 searches a large member in 4 MiB pieces, where one
 /// sample per region often has to stand for a whole piece, and there it
 /// guesses wrong.
@@ -738,7 +730,7 @@ fn x86_screened_regions<S: OwnedSearch>(
     // At the screens' settings, unless the search is exhaustive. A tar of
     // `/usr` has a region for nearly every file, and at the caller's settings
     // every sample would go through the shortest-path parse.
-    let options = if search.exhaustive() {
+    let options = if search.settings().exhaustive {
         options
     } else {
         search.screen_options(options)
@@ -746,7 +738,7 @@ fn x86_screened_regions<S: OwnedSearch>(
     // The packed size of a region's samples under `kind`, or left alone.
     let priced = |search: &S, region: &Range<usize>, kind: Option<FilterKind>| -> Result<usize> {
         let mut packed = 0;
-        for within in x86_region_samples(region, search.x86_region_sample_span()) {
+        for within in x86_region_samples(region, search.settings().x86_region_sample_span) {
             packed += match kind {
                 None => search.encode_plain(&data[within], options, None)?.len(),
                 Some(kind) => {
@@ -759,7 +751,7 @@ fn x86_screened_regions<S: OwnedSearch>(
     };
     // Every sample encode is within one region's screen sample.
     let longest = SCREEN_SAMPLE_LEN.min(data.len());
-    if search.trusts_x86_scanner() {
+    if search.settings().trusts_x86_scanner {
         return Ok(X86Screen {
             kept: Buffer::collect(regions.iter().cloned(), search.allowance())?,
             rejected_a_region: false,
@@ -767,7 +759,7 @@ fn x86_screened_regions<S: OwnedSearch>(
             jumps_cost_more: false,
         });
     }
-    if search.estimates() {
+    if search.settings().estimates {
         return x86_counted_regions(search, data, regions);
     }
     // Scanner padding makes a region too short to sample possible only when
@@ -832,7 +824,7 @@ fn x86_screened_regions<S: OwnedSearch>(
     // nothing reads.
     let jumps_pay = kept.iter().any(|(_, pair)| pair.is_some());
     let mut jumps_cost_more = kept.iter().any(|(_, pair)| pair.is_none());
-    if jumps_pay && search.prices_calls_alone() {
+    if jumps_pay && search.settings().prices_calls_alone {
         jumps_cost_more = true;
     } else if jumps_pay {
         let paired = Buffer::collect(
@@ -1283,7 +1275,7 @@ fn tables_outside_code<S: OwnedSearch>(
         &|search: &S, index, side, pricing| {
             let (region, stride) = &tables[index];
             let mut packed = 0;
-            for within in x86_region_samples(region, search.x86_region_sample_span()) {
+            for within in x86_region_samples(region, search.settings().x86_region_sample_span) {
                 let in_code = code
                     .kept
                     .iter()
@@ -1329,8 +1321,8 @@ fn finalists<S: OwnedSearch>(
 
     let table_regions = table_regions(
         data,
-        search.max_delta_channels(),
-        search.table_scan_window(),
+        search.settings().max_delta_channels,
+        search.settings().table_scan_window,
         allowance,
     )?;
     let mut tables = table_screened_regions(search, data, &table_regions, options)?;
@@ -1340,7 +1332,7 @@ fn finalists<S: OwnedSearch>(
     // own. Only a member with tables and no code pays for a tables-only
     // candidate.
     let mut tables_carried = false;
-    if search.detects_x86() {
+    if search.settings().detects_x86 {
         let screen =
             x86_screened_regions(search, data, &x86_code_regions(data, allowance)?, options)?;
         if !screen.kept.is_empty() {
@@ -1419,7 +1411,7 @@ const _: () = assert!(SCREEN_SAMPLE_LEN <= TRIAL_SPAN && TRIAL_WINDOW_LEN <= TRI
 /// than [`TRIAL_SPAN`] is encoded whole, by the screen, the trial or the
 /// comparison of finalists the screen measured.
 pub(crate) fn longest_specs_encode<S: OwnedSearch>(search: &S, len: usize) -> usize {
-    if search.exhaustive() {
+    if search.settings().exhaustive {
         len
     } else {
         len.min(TRIAL_SPAN)
@@ -1536,7 +1528,7 @@ fn trial_size<S: OwnedSearch>(
 /// A member no longer than one span has no history to lose. It is encoded
 /// whole under each finalist, the plain member included, and at the caller's
 /// own settings that is the full comparison, so that is what it gets. So does
-/// a search that is [`OwnedSearch::exhaustive`].
+/// a search that is [`SearchSettings::exhaustive`].
 fn trial_winner<S: OwnedSearch>(
     search: &S,
     data: &[u8],
@@ -1548,7 +1540,7 @@ fn trial_winner<S: OwnedSearch>(
     }
     let trial_options = search.screen_options(options);
     let whole = data.len() <= TRIAL_SPAN;
-    if search.exhaustive()
+    if search.settings().exhaustive
         || (whole && trial_options == options)
         || finalists.iter().any(|(_, measured)| measured.is_some())
     {
@@ -1561,7 +1553,7 @@ fn trial_winner<S: OwnedSearch>(
             let specs = &all[index].0;
             Ok(if specs.is_empty() {
                 priced(search, data, trial_options)?
-            } else if search.estimates() {
+            } else if search.settings().estimates {
                 priced(search, &search.filtered_bytes(data, specs)?, trial_options)?
             } else {
                 search
@@ -1795,32 +1787,11 @@ impl<S: OwnedSearch + Sync> OwnedSearch for SideBySideSearch<'_, '_, S> {
     fn screened_kinds(&self, data: &[u8]) -> Result<Buffer<FilterKind>> {
         self.search.screened_kinds(data)
     }
-    fn detects_x86(&self) -> bool {
-        self.search.detects_x86()
-    }
-    fn prices_calls_alone(&self) -> bool {
-        self.search.prices_calls_alone()
-    }
-    fn max_delta_channels(&self) -> usize {
-        self.search.max_delta_channels()
-    }
-    fn table_scan_window(&self) -> usize {
-        self.search.table_scan_window()
-    }
-    fn x86_region_sample_span(&self) -> usize {
-        self.search.x86_region_sample_span()
+    fn settings(&self) -> SearchSettings {
+        self.search.settings()
     }
     fn screen_options(&self, options: Self::Options) -> Self::Options {
         self.search.screen_options(options)
-    }
-    fn exhaustive(&self) -> bool {
-        self.search.exhaustive()
-    }
-    fn trusts_x86_scanner(&self) -> bool {
-        self.search.trusts_x86_scanner()
-    }
-    fn estimates(&self) -> bool {
-        self.search.estimates()
     }
     fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8>> {
         self.search.filtered_bytes(data, filters)
@@ -1916,7 +1887,7 @@ where
     // finalists after it, one at a time, for as long as it runs.
     // Only a search that encodes every finalist in full is sure to encode the
     // plain member at these settings.
-    let early = if at_once > 1 && data.len() > SCREEN_SAMPLE_LEN && search.exhaustive() {
+    let early = if at_once > 1 && data.len() > SCREEN_SAMPLE_LEN && search.settings().exhaustive {
         admit(data.len())
     } else {
         None
@@ -1947,6 +1918,32 @@ where
     })
 }
 
+/// A finalist's packed bytes, from an encode at `options` unless the screen
+/// measured it.
+fn encode_finalist<S: OwnedSearch>(
+    search: &S,
+    data: &[u8],
+    options: S::Options,
+    (specs, measured): Finalist,
+) -> Result<FilterChoice> {
+    let packed = match measured {
+        Some(packed) => packed,
+        None if specs.is_empty() => search.encode_plain(data, options, None)?,
+        None => search.encode_filtered(data, &specs, options, None)?,
+    };
+    Ok((specs, packed))
+}
+
+/// Puts `choice` in `best` if it is smaller, so the earliest wins a tie.
+fn keep_smaller(best: &mut Option<FilterChoice>, choice: FilterChoice) {
+    if best
+        .as_ref()
+        .is_none_or(|(_, best)| choice.1.len() < best.len())
+    {
+        *best = Some(choice);
+    }
+}
+
 /// The smallest of `finalists`, the earliest on a tie, with up to `at_once` of
 /// them encoded side by side.
 ///
@@ -1965,14 +1962,7 @@ fn smallest<'r, S>(
 where
     S: OwnedSearch + Sync,
 {
-    let encode = |(specs, measured): Finalist| -> Result<FilterChoice> {
-        let packed = match measured {
-            Some(packed) => packed,
-            None if specs.is_empty() => search.encode_plain(data, options, None)?,
-            None => search.encode_filtered(data, &specs, options, None)?,
-        };
-        Ok((specs, packed))
-    };
+    let encode = |finalist| encode_finalist(search, data, options, finalist);
     let mut finalists = finalists.peekable();
     let mut best: Option<FilterChoice> = None;
     while let Some(first) = finalists.next() {
@@ -2011,13 +2001,8 @@ where
             }
             (packed, failure)
         };
-        for (specs, packed) in packed {
-            if best
-                .as_ref()
-                .is_none_or(|(_, best)| packed.len() < best.len())
-            {
-                best = Some((specs, packed));
-            }
+        for choice in packed {
+            keep_smaller(&mut best, choice);
         }
         if let Some(error) = failure {
             return Err(error);
@@ -2051,8 +2036,8 @@ fn specs_only<S: OwnedSearch>(
     options: S::Options,
 ) -> Result<Buffer<FilterSpec>> {
     let finalists = ranked_finalists(search, data, options)?;
-    // Only the sizes are compared, as [`choose_filter_inner_from`] compares
-    // them: the smallest wins and the earliest takes a tie.
+    // Only the sizes are kept, so no loser's bytes are held beside the encodes
+    // still running.
     let packed = if finalists.len() == 1 {
         vec![0]
     } else {
@@ -2065,18 +2050,13 @@ fn specs_only<S: OwnedSearch>(
             })
         })?
     };
-    let mut best: Option<(usize, usize)> = None;
-    for (index, packed) in packed.into_iter().enumerate() {
-        if best.is_none_or(|(_, best)| packed < best) {
-            best = Some((index, packed));
-        }
-    }
-    let (best, _) = best.expect("the unfiltered member is always a finalist");
-    Ok(finalists
+    // The earliest takes a tie, as `keep_smaller` has it.
+    let ((specs, _), _) = finalists
         .into_iter()
-        .nth(best)
-        .map(|(specs, _)| specs)
-        .expect("the best is a finalist"))
+        .zip(packed)
+        .min_by_key(|&(_, packed)| packed)
+        .expect("the unfiltered member is always a finalist");
+    Ok(specs)
 }
 
 pub(crate) fn choose_owned<S: OwnedSearch>(
@@ -2085,46 +2065,15 @@ pub(crate) fn choose_owned<S: OwnedSearch>(
     options: S::Options,
     progress: Option<&mut dyn FnMut(EncodeProgress) -> bool>,
 ) -> Result<FilterChoice> {
-    choose_filter_inner(
-        &Reporting {
-            search,
-            progress: progress.map(std::cell::RefCell::new),
-        },
-        data,
-        options,
-    )
-}
-
-fn choose_filter_inner<S: OwnedSearch>(
-    search: &S,
-    data: &[u8],
-    options: S::Options,
-) -> Result<FilterChoice> {
-    let finalists = ranked_finalists(search, data, options)?;
-    choose_filter_inner_from(search, data, options, finalists)
-}
-
-/// The smallest of `finalists`, each encoded in full at `options`, the
-/// earliest on a tie.
-fn choose_filter_inner_from<S: OwnedSearch>(
-    search: &S,
-    data: &[u8],
-    options: S::Options,
-    finalists: Buffer<Finalist>,
-) -> Result<FilterChoice> {
-    let mut best: Option<FilterChoice> = None;
-    for (specs, measured) in finalists {
-        let packed = match measured {
-            Some(packed) => packed,
-            None if specs.is_empty() => search.encode_plain(data, options, None)?,
-            None => search.encode_filtered(data, &specs, options, None)?,
-        };
-        if best
-            .as_ref()
-            .is_none_or(|(_, best)| packed.len() < best.len())
-        {
-            best = Some((specs, packed));
-        }
+    let search = &Reporting {
+        search,
+        progress: progress.map(std::cell::RefCell::new),
+    };
+    // Not through `smallest`: `progress` is this thread's, and `smallest` needs
+    // a search that threads can share.
+    let mut best = None;
+    for finalist in ranked_finalists(search, data, options)? {
+        keep_smaller(&mut best, encode_finalist(search, data, options, finalist)?);
     }
     Ok(best.expect("the unfiltered member is always a finalist"))
 }
@@ -2284,20 +2233,14 @@ mod tests {
             fn allowance(&self) -> &Allowance {
                 unlimited()
             }
-            fn prices_calls_alone(&self) -> bool {
-                false
-            }
             fn screen_options(&self, options: ()) {
                 options
             }
             fn screened_kinds(&self, _: &[u8]) -> Result<Buffer<FilterKind>> {
                 Ok(Buffer::from_vec(vec![FilterKind::Delta { channels: 1 }]))
             }
-            fn detects_x86(&self) -> bool {
-                false
-            }
-            fn max_delta_channels(&self) -> usize {
-                1
+            fn settings(&self) -> SearchSettings {
+                SearchSettings::new(1)
             }
             fn filtered_bytes(&self, data: &[u8], _: &[FilterSpec]) -> Result<Buffer<u8>> {
                 Ok(Buffer::from_vec(data.to_vec()))
@@ -2396,16 +2339,11 @@ mod tests {
             ]))
         }
 
-        fn detects_x86(&self) -> bool {
-            true
-        }
-
-        fn prices_calls_alone(&self) -> bool {
-            false
-        }
-
-        fn max_delta_channels(&self) -> usize {
-            crate::codec::rar50::MAX_DELTA_CHANNELS
+        fn settings(&self) -> SearchSettings {
+            SearchSettings {
+                detects_x86: true,
+                ..SearchSettings::new(crate::codec::rar50::MAX_DELTA_CHANNELS)
+            }
         }
 
         fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8>> {
@@ -2865,9 +2803,6 @@ mod tests {
             fn allowance(&self) -> &Allowance {
                 unlimited()
             }
-            fn prices_calls_alone(&self) -> bool {
-                false
-            }
             fn screen_options(&self, options: ()) {
                 options
             }
@@ -2876,12 +2811,8 @@ mod tests {
                 Ok(Buffer::from_vec(Vec::new()))
             }
 
-            fn detects_x86(&self) -> bool {
-                false
-            }
-
-            fn max_delta_channels(&self) -> usize {
-                0
+            fn settings(&self) -> SearchSettings {
+                SearchSettings::new(0)
             }
 
             fn filtered_bytes(&self, _: &[u8], _: &[FilterSpec]) -> Result<Buffer<u8>> {
@@ -2931,14 +2862,8 @@ mod tests {
                     &self.0,
                 )?)
             }
-            fn detects_x86(&self) -> bool {
-                false
-            }
-            fn prices_calls_alone(&self) -> bool {
-                false
-            }
-            fn max_delta_channels(&self) -> usize {
-                0
+            fn settings(&self) -> SearchSettings {
+                SearchSettings::new(0)
             }
             fn screen_options(&self, options: ()) {
                 options
@@ -2992,14 +2917,11 @@ mod tests {
             fn screened_kinds(&self, _: &[u8]) -> Result<Buffer<FilterKind>> {
                 Ok(Buffer::new(&self.budget))
             }
-            fn detects_x86(&self) -> bool {
-                true
-            }
-            fn prices_calls_alone(&self) -> bool {
-                false
-            }
-            fn max_delta_channels(&self) -> usize {
-                0
+            fn settings(&self) -> SearchSettings {
+                SearchSettings {
+                    detects_x86: true,
+                    ..SearchSettings::new(0)
+                }
             }
             fn screen_options(&self, options: ()) {
                 options
@@ -3057,14 +2979,8 @@ mod tests {
             fn screened_kinds(&self, _: &[u8]) -> Result<Buffer<FilterKind>> {
                 Ok(Buffer::new(&self.0))
             }
-            fn detects_x86(&self) -> bool {
-                false
-            }
-            fn prices_calls_alone(&self) -> bool {
-                false
-            }
-            fn max_delta_channels(&self) -> usize {
-                MAX_TABLE_STRIDE
+            fn settings(&self) -> SearchSettings {
+                SearchSettings::new(MAX_TABLE_STRIDE)
             }
             fn screen_options(&self, options: ()) {
                 options
@@ -3739,7 +3655,7 @@ mod tests {
     #[test]
     fn code_that_scans_as_a_table_is_still_measured_as_code() {
         let data = calls_in_one_pattern(SCREEN_SAMPLE_LEN * 4);
-        let tables = delta_table_regions(&data, FULL.max_delta_channels());
+        let tables = delta_table_regions(&data, FULL.settings().max_delta_channels);
         let tables = table_screened_regions(&FULL, &data, &tables, options()).unwrap();
         assert!(
             tables
@@ -3780,7 +3696,7 @@ mod tests {
         data.extend_from_slice(&calls_to_fixed_addresses(SCREEN_SAMPLE_LEN * 2));
 
         let search = FULL;
-        let tables = delta_table_regions(&data, FULL.max_delta_channels());
+        let tables = delta_table_regions(&data, FULL.settings().max_delta_channels);
         let tables = table_screened_regions(&FULL, &data, &tables, options()).unwrap();
         assert!(!tables.is_empty());
         // The scanner's own regions may stop at the table. Code that covers
@@ -3983,9 +3899,6 @@ mod tests {
         fn allowance(&self) -> &Allowance {
             unlimited()
         }
-        fn prices_calls_alone(&self) -> bool {
-            false
-        }
         fn screen_options(&self, options: ()) {
             options
         }
@@ -3996,11 +3909,8 @@ mod tests {
                     .collect(),
             ))
         }
-        fn detects_x86(&self) -> bool {
-            false
-        }
-        fn max_delta_channels(&self) -> usize {
-            0
+        fn settings(&self) -> SearchSettings {
+            SearchSettings::new(0)
         }
         // A sample is tagged with the width it was filtered at, and each width
         // wins its screen by the same margin, so none ranks another out.
@@ -4222,7 +4132,7 @@ mod tests {
     }
 
     #[test]
-    fn wrappers_keep_a_search_that_prices_calls_alone() {
+    fn wrappers_keep_the_settings_of_a_search() {
         struct Calls(Allowance);
         impl OwnedSearch for Calls {
             type Options = ();
@@ -4233,14 +4143,12 @@ mod tests {
             fn screened_kinds(&self, _: &[u8]) -> Result<Buffer<FilterKind>> {
                 unreachable!()
             }
-            fn detects_x86(&self) -> bool {
-                true
-            }
-            fn prices_calls_alone(&self) -> bool {
-                true
-            }
-            fn max_delta_channels(&self) -> usize {
-                0
+            fn settings(&self) -> SearchSettings {
+                SearchSettings {
+                    detects_x86: true,
+                    prices_calls_alone: true,
+                    ..SearchSettings::new(0)
+                }
             }
             fn screen_options(&self, options: ()) {
                 options
@@ -4274,12 +4182,12 @@ mod tests {
             progress: Some(&progress),
             admit: &|_| None,
         };
-        assert!(side.prices_calls_alone());
+        assert_eq!(side.settings(), search.settings());
         let mut report = |_: EncodeProgress| true;
         let reporting = Reporting {
             search: &search,
             progress: Some(std::cell::RefCell::new(&mut report)),
         };
-        assert!(reporting.prices_calls_alone());
+        assert_eq!(reporting.settings(), search.settings());
     }
 }

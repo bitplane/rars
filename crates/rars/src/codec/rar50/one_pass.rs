@@ -1,7 +1,7 @@
 use super::super::lz_copy::{self, ring_copy, stride_copy, COPY_WIDTH};
 use super::{
-    distance_from_slot_parts, length_bonus, length_from_slot_parts, length_slot_extra_bits,
-    BitReader, ByteLiterals, HuffmanState, ReaderTables, LITERAL_BURST,
+    distance_from_slot_parts, distance_slot_width, length_bonus, length_from_slot_parts,
+    length_slot_extra_bits, BitReader, ByteLiterals, HuffmanState, ReaderTables, LITERAL_BURST,
 };
 
 // A symbol refills at most three times, each loading eight bytes at most
@@ -140,7 +140,7 @@ fn decode_loop<const BATCH: bool>(
                     b = first;
                     break;
                 };
-                let count = if slot < 4 { 0 } else { (slot - 2) >> 1 };
+                let count = distance_slot_width(slot);
                 if count > FAR_SLOT_BITS {
                     b = first;
                     break;

@@ -4,7 +4,7 @@ use crate::codec::rar50::{BlockCoding, EncodeOptions};
 #[cfg(test)]
 use crate::codec::workspace::Allowance;
 use crate::codec::workspace::Buffer;
-use crate::filter_search::{encode_pass, EncodeProgress, OwnedSearch};
+use crate::filter_search::{encode_pass, EncodeProgress, OwnedSearch, SearchSettings};
 
 fn borrow_progress<'a>(
     progress: &'a mut Option<&mut dyn FnMut(EncodeProgress) -> bool>,
@@ -127,7 +127,6 @@ use crate::filter_search::search_applies_throughout as auto_size_filter_search_a
 pub(super) fn filter_policy_walk_bytes(
     data: &[u8],
     policy: &FilterPolicy,
-    _algorithm_version: u8,
     candidates: &[EncodeOptions],
 ) -> u64 {
     let member = data.len() as u64;
@@ -577,7 +576,6 @@ mod dictionary_encoding_tests {
             algorithm_version: 0,
             file_offset: 0,
             piece: false,
-            exhaustive: false,
             estimates: false,
             allowance: Allowance::limited(0),
         };
@@ -607,7 +605,6 @@ mod dictionary_encoding_tests {
             algorithm_version: 0,
             file_offset: 0,
             piece: false,
-            exhaustive: false,
             estimates: false,
             allowance: Allowance::default(),
         };
@@ -663,9 +660,6 @@ struct Rar50OwnedSearch {
     /// Whether this is one piece of a larger member, which measures E8 alone
     /// alongside E8E9 (see `prices_calls_alone`).
     piece: bool,
-    /// Whether every finalist is encoded in full. No level asks for it: at
-    /// level 5 it doubled the time on binaries for a tenth of the level's gain.
-    exhaustive: bool,
     /// Whether the samples are priced rather than encoded (see
     /// [`estimated_search`]).
     estimates: bool,
@@ -686,35 +680,26 @@ impl OwnedSearch for Rar50OwnedSearch {
     fn screened_kinds(&self, _: &[u8]) -> Result<Buffer<FilterKind>> {
         Ok(Buffer::collect(SCREENED_KINDS, &self.allowance)?)
     }
-    fn detects_x86(&self) -> bool {
-        true
-    }
-    fn prices_calls_alone(&self) -> bool {
-        self.piece
-    }
-    fn max_delta_channels(&self) -> usize {
-        crate::codec::rar50::MAX_DELTA_CHANNELS
-    }
-    fn table_scan_window(&self) -> usize {
-        RAR50_TABLE_SCAN_WINDOW
+    fn settings(&self) -> SearchSettings {
+        SearchSettings {
+            detects_x86: true,
+            prices_calls_alone: self.piece,
+            table_scan_window: RAR50_TABLE_SCAN_WINDOW,
+            estimates: self.estimates,
+            ..SearchSettings::new(crate::codec::rar50::MAX_DELTA_CHANNELS)
+        }
     }
     /// One step down from the caller's parse: the lazy parse that seeds the
     /// shortest path, and below level 2, where that lazy parse is the real
-    /// one, a greedy parse unless the search is exhaustive.
+    /// one, a greedy parse.
     ///
     /// The screens and the trial encode about twice the member in samples.
     fn screen_options(&self, options: EncodeOptions) -> EncodeOptions {
-        if options.optimal_parse || self.exhaustive {
+        if options.optimal_parse {
             options.with_optimal_parse(false)
         } else {
             options.with_lazy_matching(false)
         }
-    }
-    fn exhaustive(&self) -> bool {
-        self.exhaustive
-    }
-    fn estimates(&self) -> bool {
-        self.estimates
     }
     fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8>> {
         if self.file_offset != 0 {
@@ -805,7 +790,6 @@ fn choose_owned_filter(
                 algorithm_version,
                 file_offset: 0,
                 piece: false,
-                exhaustive: false,
                 estimates: estimated_search(options),
                 allowance: allowance.clone(),
             },
@@ -851,7 +835,7 @@ fn choose_owned_filter(
 }
 
 /// Whether the search at these settings judges filters by byte statistics
-/// rather than sample encodes (see [`OwnedSearch::estimates`]): levels 1 to 3.
+/// rather than sample encodes (see [`SearchSettings::estimates`]): levels 1 to 3.
 /// There the sample encodes cost about as much as packing the member, and on
 /// the bench classes the statistics pick filters that pack as small.
 fn estimated_search(options: EncodeOptions) -> bool {
@@ -907,7 +891,6 @@ fn piece_filters(
             algorithm_version,
             file_offset,
             piece: true,
-            exhaustive: false,
             estimates: estimated_search(options),
             allowance: allowance.clone(),
         },

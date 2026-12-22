@@ -337,8 +337,76 @@ pub(super) fn enter_blocks_past_declared<'a>(
     Ok(())
 }
 
+/// Replays a batch, a list at a time, decoding here what its worker left.
+/// `apply` applies one list and says where it stopped and whether the output
+/// is at its declared size.
+///
+/// Leaves `reached_tables` as the serial decoder would; returns how many blocks were reached.
+fn replay_lists<E: From<Error>>(
+    batch: &Batch,
+    spare: &Spare,
+    reached_tables: &mut Option<Tables>,
+    mut apply: impl FnMut(&BlockOps, &mut Reached) -> std::result::Result<(Walked, bool), E>,
+) -> (std::result::Result<(), E>, usize) {
+    let Decoded {
+        mut ops,
+        mut index,
+        mut stop,
+        mut tables,
+    } = batch.take(spare);
+    let mut reached = Reached::default();
+    let mut in_symbols = false;
+    let replayed = loop {
+        let (walked, full) = match apply(&ops, &mut reached) {
+            Ok(applied) => applied,
+            Err(error) => {
+                in_symbols = true;
+                break Err(error);
+            }
+        };
+        if full {
+            // A block whose every symbol was replayed has nothing past the declared size.
+            if walked == Walked::BlockEnd || walked == Walked::All && matches!(stop, Stop::BlockEnd)
+            {
+                break Ok(());
+            }
+            let refused = refuse_past_declared_in_batch(batch, &tables, &reached);
+            in_symbols = refused.is_err();
+            break refused.map_err(E::from);
+        }
+        ops.clear();
+        (index, stop) = match stop {
+            Stop::Failed(error) => {
+                in_symbols = tables.len() > index;
+                break Err(error.into());
+            }
+            Stop::Full(bit_pos) => {
+                let block = &batch.blocks[index];
+                let stop = ops.decode(
+                    &tables[tables.len() - 1],
+                    &block.payload,
+                    bit_pos,
+                    block.header.payload_bits,
+                );
+                (index, stop)
+            }
+            Stop::BlockEnd if index + 1 == batch.blocks.len() => break Ok(()),
+            Stop::BlockEnd => batch.decode_from(spare, index + 1, &mut ops, &mut tables),
+        };
+    };
+    if let Some(reached) = reached.blocks.checked_sub(1) {
+        *reached_tables = Some(Arc::clone(&tables[reached]));
+    }
+    // As in the serial decoder, a failure among symbols leaves no tables.
+    if in_symbols {
+        *reached_tables = None;
+    }
+    spare.keep(ops, tables);
+    (replayed, reached.blocks)
+}
+
 impl ReaderState {
-    /// Leaves `reached_tables` as the serial decoder would; returns how many blocks were reached.
+    /// [`replay_lists`] into the buffered decoder's output.
     pub(super) fn replay_batch(
         &mut self,
         batch: &Batch,
@@ -347,61 +415,10 @@ impl ReaderState {
         reached_tables: &mut Option<Tables>,
     ) -> (Result<()>, usize) {
         let mut poller = self.read_control.poller();
-        let Decoded {
-            mut ops,
-            mut index,
-            mut stop,
-            mut tables,
-        } = batch.take(spare);
-        let mut reached = Reached::default();
-        let mut in_symbols = false;
-        let replayed = loop {
-            let walked = match ops.apply_buffered(self, out, &mut poller, &mut reached) {
-                Ok(walked) => walked,
-                Err(error) => {
-                    in_symbols = true;
-                    break Err(error);
-                }
-            };
-            if out.full() {
-                // A block whose every symbol was replayed has nothing past the declared size.
-                if walked == Walked::BlockEnd
-                    || walked == Walked::All && matches!(stop, Stop::BlockEnd)
-                {
-                    break Ok(());
-                }
-                let refused = refuse_past_declared_in_batch(batch, &tables, &reached);
-                in_symbols = refused.is_err();
-                break refused;
-            }
-            ops.clear();
-            (index, stop) = match stop {
-                Stop::Failed(error) => {
-                    in_symbols = tables.len() > index;
-                    break Err(error);
-                }
-                Stop::Full(bit_pos) => {
-                    let block = &batch.blocks[index];
-                    let stop = ops.decode(
-                        &tables[tables.len() - 1],
-                        &block.payload,
-                        bit_pos,
-                        block.header.payload_bits,
-                    );
-                    (index, stop)
-                }
-                Stop::BlockEnd if index + 1 == batch.blocks.len() => break Ok(()),
-                Stop::BlockEnd => batch.decode_from(spare, index + 1, &mut ops, &mut tables),
-            };
-        };
-        if let Some(reached) = reached.blocks.checked_sub(1) {
-            *reached_tables = Some(Arc::clone(&tables[reached]));
-        }
-        if in_symbols {
-            *reached_tables = None;
-        }
-        spare.keep(ops, tables);
-        (replayed, reached.blocks)
+        replay_lists(batch, spare, reached_tables, |ops, reached| {
+            let walked = ops.apply_buffered(self, out, &mut poller, reached)?;
+            Ok((walked, out.full()))
+        })
     }
 
     pub(super) fn decode_blocks_ahead<E>(
@@ -454,67 +471,20 @@ impl ReaderState {
                 let batch = queue.pop_front().expect("a batch or the scan's error")?;
                 ahead_bytes -= batch_bytes(&batch);
                 let mut poller = control.poller();
-                let Decoded {
-                    mut ops,
-                    mut index,
-                    mut stop,
-                    mut tables,
-                } = batch.take(&spare);
-                let mut reached = Reached::default();
-                let mut in_symbols = false;
-                let replayed = loop {
-                    let applied = ops.apply(
-                        &mut repeats,
-                        output,
-                        &mut poller,
-                        sink,
-                        filters,
-                        &mut reached,
-                    );
-                    // As in the serial decoder, a failure among symbols leaves no tables.
-                    if applied.is_err() {
-                        in_symbols = true;
-                        break applied;
-                    }
-                    if output.written() >= output_size {
-                        let refused = refuse_past_declared_in_batch(&batch, &tables, &reached);
-                        in_symbols = refused.is_err();
-                        break refused.map_err(Into::into);
-                    }
-                    // Whatever the worker left is decoded here, a list at a time.
-                    ops.clear();
-                    (index, stop) = match stop {
-                        Stop::Failed(error) => {
-                            in_symbols = tables.len() > index;
-                            break Err(error.into());
-                        }
-                        Stop::Full(bit_pos) => {
-                            let block = &batch.blocks[index];
-                            let stop = ops.decode(
-                                &tables[tables.len() - 1],
-                                &block.payload,
-                                bit_pos,
-                                block.header.payload_bits,
-                            );
-                            (index, stop)
-                        }
-                        Stop::BlockEnd if index + 1 == batch.blocks.len() => break Ok(()),
-                        Stop::BlockEnd => {
-                            batch.decode_from(&spare, index + 1, &mut ops, &mut tables)
-                        }
-                    };
-                };
-                if let Some(reached) = reached.blocks.checked_sub(1) {
-                    reached_tables = Some(Arc::clone(&tables[reached]));
-                }
-                if in_symbols {
-                    reached_tables = None;
-                }
+                let (replayed, reached) = replay_lists::<StreamDecodeError<E>>(
+                    &batch,
+                    &spare,
+                    &mut reached_tables,
+                    |ops, reached| {
+                        let walked =
+                            ops.apply(&mut repeats, output, &mut poller, sink, filters, reached)?;
+                        Ok((walked, output.written() >= output_size))
+                    },
+                );
                 replayed?;
-                spare.keep(ops, tables);
                 if output.written() >= output_size {
                     let mut rest = enter_blocks_past_declared(
-                        &batch.blocks[reached.blocks..],
+                        &batch.blocks[reached..],
                         algorithm_version,
                         &mut reached_tables,
                     );
