@@ -111,8 +111,34 @@ Overwrite existing files, unless
 or
 .B \-or
 was given.
-Without any of these, unrars asks before overwriting, and keeps existing files
-when there is no terminal to ask on.
+.IP
+Without any of these, unrars asks about each file that is already there, and
+keeps them all if standard input is not a terminal.
+An answer is the first letter of a line, in either case, and is asked for again
+until it is one of these:
+.RS
+.TP
+.B y
+Replace the file.
+.TP
+.B n
+Keep it.
+.TP
+.B a
+Replace it and every other file already there, in all the archives of the run.
+.TP
+.B e
+Never replace this or any other file.
+.TP
+.B r
+Write the member under another name, which is asked for next.
+A name without a directory goes beside the existing file; one with a directory
+is looked up from the current directory, and must lie inside the destination.
+Not offered for links.
+.TP
+.B q
+Stop, keeping what has been extracted so far.
+.RE
 .TP
 .BI \-p password
 Use this password.
@@ -276,6 +302,9 @@ Standard input closed while unrars was asking on it.
 Bad archive, such as a file named with a
 .B .rar
 extension that contains no RAR archive when tested or extracted.
+.TP
+.B 255
+The answer to a question about overwriting a file was to quit, and nothing had gone wrong before it.
 .TP
 .B 141
 Whatever was reading standard output closed it.

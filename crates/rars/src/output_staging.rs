@@ -112,6 +112,26 @@ impl FileIdentity {
         }
     }
 
+    /// The identity of `path` itself, a final symlink included.
+    pub fn of_entry(path: &Path) -> std::io::Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self((metadata.dev(), metadata.ino())))
+        }
+        #[cfg(not(unix))]
+        {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Self::of(path);
+            };
+            if !metadata.is_symlink() {
+                return Self::of(path);
+            }
+            Ok(Self(fs::canonicalize(parent)?.join(name)))
+        }
+    }
+
     /// The identity of a path [`ExtractionStaging::reject_alias`] resolved.
     pub fn resolved(resolved: PathBuf) -> std::io::Result<Self> {
         #[cfg(unix)]
@@ -174,9 +194,10 @@ pub fn refused_output(error: Error, name: &[u8]) -> Error {
 pub enum OverwritePolicy {
     /// Refuses it with an [`std::io::ErrorKind::AlreadyExists`] error.
     Never,
-    /// Replaces it.
+    /// Replaces it. Of members with one name, the last is kept.
     Always,
-    /// Writes beside what is there as `name(N).ext`, keeping both.
+    /// Writes beside what is there as `name(N).ext`, keeping both. So is a
+    /// member with the name of an earlier one.
     Rename,
 }
 
@@ -224,6 +245,45 @@ impl RenameCounters {
         }
         Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into())
     }
+}
+
+/// Refuses a symlink where a member goes unless the member replaces it or goes
+/// beside it. A directory would have to be reached through it.
+pub(crate) fn check_symlink_at_destination(
+    directory: bool,
+    overwrite: OverwritePolicy,
+) -> crate::Result<()> {
+    if directory || overwrite == OverwritePolicy::Never {
+        return Err(Error::UnsafePath("unsafe archive path crosses symlink"));
+    }
+    Ok(())
+}
+
+/// Where a member goes, refusing a symlink on the way and, as
+/// [`check_symlink_at_destination`] says, one already there.
+pub(crate) fn checked_destination_path(
+    root: &Path,
+    relative: &Path,
+    directory: bool,
+    overwrite: OverwritePolicy,
+) -> crate::Result<PathBuf> {
+    let (path, symlink) = crate::filename::checked_output_entry(root, relative)?;
+    if symlink {
+        check_symlink_at_destination(directory, overwrite)?;
+    }
+    Ok(path)
+}
+
+/// Removes a symlink or junction, not what it points at.
+pub(crate) fn remove_symlink(path: &Path) -> std::io::Result<()> {
+    // Windows removes a link to a directory as a directory.
+    fs::remove_file(path).or_else(|error| {
+        if cfg!(windows) {
+            fs::remove_dir(path)
+        } else {
+            Err(error)
+        }
+    })
 }
 
 /// Where a member goes in flat mode: straight under the output directory.
@@ -286,7 +346,8 @@ pub fn create_symlink(_target: &Path, _link: &Path, _directory: bool) -> std::io
     ))
 }
 
-fn copy_verified_output(source: &Path, destination: &Path) -> std::io::Result<()> {
+/// Copies `source`, with its mode and times, to a new `destination`. A symlink is made again.
+pub(crate) fn copy_verified_output(source: &Path, destination: &Path) -> std::io::Result<()> {
     let file_type = fs::symlink_metadata(source)?.file_type();
     if file_type.is_symlink() {
         #[cfg(windows)]
@@ -298,13 +359,25 @@ fn copy_verified_output(source: &Path, destination: &Path) -> std::io::Result<()
         let directory = false;
         return create_symlink(&fs::read_link(source)?, destination, directory);
     }
+    let mut input = File::open(source)?;
+    let copied = input.metadata()?;
     // create_new refuses any existing final component, symlinks included.
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    std::io::copy(&mut File::open(source)?, &mut output)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // Never open to more than the source is, but writable for the mark, stamped by path.
+        options.mode(copied.mode() & 0o777 | 0o200);
+    }
+    let mut output = options.open(destination)?;
+    std::io::copy(&mut input, &mut output)?;
     crate::motw::carry(source, destination);
+    // A mount that can't set these still holds the file.
+    if let Ok(modified) = copied.modified() {
+        let _ = output.set_modified(modified);
+    }
+    let _ = output.set_permissions(copied.permissions());
     Ok(())
 }
 
@@ -356,6 +429,11 @@ pub fn open_in_place(
         OverwritePolicy::Never => return Ok((path.to_path_buf(), options.open(path)?)),
         OverwritePolicy::Rename => return renames.claim(path, |path| options.open(path)),
         OverwritePolicy::Always => {}
+    }
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) {
+        remove_symlink(path)?;
+        // Exclusive, so a link put back meanwhile is refused, not followed.
+        return Ok((path.to_path_buf(), options.open(path)?));
     }
     Ok((path.to_path_buf(), replace_in_place(path)?))
 }
@@ -495,11 +573,28 @@ fn publish_verified_output_with_rename(
         })
         .map(|()| false)
     };
+    // Windows won't rename over a link to a directory.
+    #[cfg(windows)]
+    if overwrite == OverwritePolicy::Always {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if fs::symlink_metadata(destination).is_ok_and(|found| {
+            found.is_symlink() && found.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+        }) {
+            fs::remove_dir(destination)?;
+        }
+    }
     let (published, moved) = match overwrite {
         OverwritePolicy::Never => (destination.to_path_buf(), publish(destination)?),
         OverwritePolicy::Rename => renames.claim(destination, publish)?,
         OverwritePolicy::Always => match rename(source, destination) {
-            Ok(()) => return Ok(destination.to_path_buf()),
+            Ok(()) => {
+                // Renaming a link over another to the same file leaves both.
+                if hardlink_target.is_some() {
+                    let _ = fs::remove_file(source);
+                }
+                return Ok(destination.to_path_buf());
+            }
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                 // Stage on this destination's filesystem before atomic replacement.
                 let staging = ExtractionStaging::new(
@@ -585,10 +680,24 @@ mod tests {
         let source = root.join("source");
         let destination = root.join("destination");
         fs::write(&source, b"verified bytes").unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let file = OpenOptions::new().write(true).open(&source).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        // More open than a umask leaves a new file.
+        #[cfg(unix)]
+        fs::set_permissions(&source, std::os::unix::fs::PermissionsExt::from_mode(0o606)).unwrap();
         let unsupported =
             |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
         publish_no_replace(&source, &destination, unsupported).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"verified bytes");
+        let copied = fs::metadata(&destination).unwrap();
+        assert_eq!(copied.modified().unwrap(), old);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(copied.permissions().mode() & 0o777, 0o606);
+        }
         fs::write(&source, b"replacement").unwrap();
         assert_eq!(
             publish_no_replace(&source, &destination, unsupported)

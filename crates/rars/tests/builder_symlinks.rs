@@ -1,8 +1,8 @@
 #![cfg(feature = "write")]
 
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
 #[cfg(feature = "encryption")]
-use rars::{ArchiveReadOptions, ErrorKind, ReadCancellation};
-use rars::{ArchiveReader, ArchiveVersion, Builder};
+use rars::{ErrorKind, ReadCancellation};
 
 #[test]
 fn unix_symlinks_round_trip_without_resolving_targets() {
@@ -476,6 +476,35 @@ fn batch_link_targets_reject_invalid_targets_and_corrupt_dependencies() {
                     Some(b"target two".to_vec())
                 ]
             );
+        }
+    }
+}
+
+/// Extraction's own limit, so a small archive can't have a rewrite hold a huge target.
+#[test]
+fn legacy_link_targets_over_64_kib_are_refused_before_decoding() {
+    for (size, accepted) in [(64 << 10, true), ((64 << 10) + 1, false)] {
+        let mut builder = Builder::new(ArchiveVersion::Rar29);
+        builder
+            .add_bytes(b"link".to_vec(), vec![b'a'; size], None, Some(0o120777))
+            .unwrap();
+        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let options = ArchiveReadOptions::new();
+        for result in [
+            archive.legacy_symlink_target_at(0, None).map(drop),
+            archive.legacy_symlink_targets(None).map(drop),
+            archive.rewrite_builder(&[], options, false).map(drop),
+            archive.rewrite_builder(&[], options, true).map(drop),
+        ] {
+            match result {
+                Ok(()) => assert!(accepted),
+                Err(error) => {
+                    assert!(!accepted, "{error}");
+                    let shown = error.to_string();
+                    assert!(shown.contains("target exceeds 64 KiB"), "{shown}");
+                    assert_eq!(error.entry_context().unwrap().0, b"link");
+                }
+            }
         }
     }
 }

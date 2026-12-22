@@ -9,12 +9,19 @@ export type NodeRarInput = RarInput | string | URL;
 export type VolumeSource = Iterable<NodeRarInput> | AsyncIterable<NodeRarInput>;
 export type NodePath = string | URL;
 
+/** Options for `RarArchive.open()` in Node. */
+export interface NodeOpenOptions extends OpenOptions {
+  /** Read just the file given, whichever volume of a set it is, rather than the set it is in. */
+  firstVolumeOnly?: boolean;
+}
+
 export class RarArchive {
   /**
-   * A first volume's path brings the later volumes found beside it, until one is missing. A
-   * later volume's path opens that volume alone, where the `rars` command reads the whole set.
+   * The path of any volume of a set opens the whole set. A later volume's goes back to the first,
+   * as long as it and every volume between them are beside it, and the volumes after it are found
+   * by name until one is missing. `firstVolumeOnly` opens the one file.
    */
-  static open(input: NodeRarInput | readonly NodeRarInput[], options?: OpenOptions): Promise<RarArchive>;
+  static open(input: NodeRarInput | readonly NodeRarInput[], options?: NodeOpenOptions): Promise<RarArchive>;
   readonly entries: readonly import("./base.js").RarEntry[];
   /** Resolved source encoding for legacy names, or null when raw bytes are used. */
   readonly legacyNameEncoding: string | null;
@@ -29,7 +36,7 @@ export class RarArchive {
   readonly isFirstVolume?: boolean;
   /** How the set names its volume files. */
   readonly volumeNaming: "part" | "old";
-  /** The files opened, when opened from paths: a first volume's path brings the later ones found beside it. */
+  /** The files opened, when opened from paths, the set found from one volume's path included. */
   readonly volumePaths?: readonly string[];
   /**
    * The archive comment; undefined when there is none, or when it is encrypted or damaged and
@@ -53,18 +60,25 @@ export class RarArchive {
     members: Iterable<import("./base.js").RarEntry | RarName>,
     options?: ReadOptions & MemberErrorOptions,
   ): Promise<Uint8Array[]>;
-  /** The archive comment, or undefined when there is none; rejects with the reason when it can't be read. */
+  /**
+   * The archive comment, or undefined when there is none; rejects with the reason when it can't be
+   * read. Only a RAR 1.5-4 comment's checksum is checked, so a damaged RAR 5 one can come back
+   * altered.
+   */
   readComment(options?: ReadOptions): Promise<Uint8Array | undefined>;
   /**
    * `volumes` gives the set's later parts, paths or bytes, pulled one at a time as the
    * engine reaches them, so a set can be checked while it is still arriving; not on an
    * archive opened with `salvage`, which reads the volumes it was opened with.
+   * The archive comment isn't tested.
    */
   test(options?: ReadOptions & MemberErrorOptions & { volumes?: VolumeSource }): Promise<void>;
   /**
    * Extracts entries under `directory` in one pass and returns the files written. Each is
    * written only once verified. `overwrite` is false (refuse an existing file), true, or
-   * "rename" (write beside it as name(N).ext); `flatten` drops stored directories;
+   * "rename" (write beside it as name(N).ext); a symlink there is replaced itself, never
+   * followed. Members that repeat a name are refused, the
+   * last kept, or numbered the same way; `flatten` drops stored directories;
    * `restoreTimes` (default true) sets modification times. `restoreModes` (default true)
    * sets the Unix modes the archive records, a directory's less the umask, and 0o444 on a
    * DOS read-only file; off Windows only. Links are written too, as `symlinks` says, after

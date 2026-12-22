@@ -3,7 +3,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyByteArray, PyBytes, PyList, PyModule, PyString, PyTuple, PyType};
 use pyo3::{create_exception, PyErr};
-use rars_rs::extract_engine::{Arriving, VolumeSelection, VolumeSet};
+use rars_rs::extract_engine::{Arriving, VolumeSet};
 use rars_rs::extract_engine::{DirExtraction, DirMode, Outputs, Stopped};
 use rars_rs::filename::LegacyNameEncoding;
 use rars_rs::output_links::Settled;
@@ -1218,7 +1218,8 @@ impl RarInfo {
                         .collect::<PyResult<Vec<_>>>()?,
                 )?));
             }
-            Some(stored) => stored.calendar_fields(),
+            // Windows' localtime refuses times before 1970.
+            Some(stored) => stored.local_calendar_fields(),
         };
         fields.map(|fields| fields.into_pyobject(py)).transpose()
     }
@@ -1309,31 +1310,16 @@ struct RarFile {
 
 struct SetListing {
     infos: Vec<RarInfo>,
-    places: Vec<Place>,
-    names: OnceLock<MemberNames>,
-}
-
-#[derive(Clone, Copy)]
-struct Place {
     /// Metadata calls reopen the member's own volume, which numbers its members from 0.
-    index_in_volume: usize,
-    /// Reads of the member stop pulling volumes here; None until its last part is listed.
-    last_volume: Option<usize>,
+    indices_in_volume: Vec<usize>,
+    names: OnceLock<MemberNames>,
 }
 
 impl SetListing {
     fn new(infos: Vec<RarInfo>) -> Self {
-        let places = infos
-            .iter()
-            .enumerate()
-            .map(|(index_in_volume, info)| Place {
-                index_in_volume,
-                last_volume: (!info.is_split_after).then_some(0),
-            })
-            .collect();
         Self {
+            indices_in_volume: (0..infos.len()).collect(),
             infos,
-            places,
             names: OnceLock::new(),
         }
     }
@@ -1428,7 +1414,15 @@ impl RarFile {
         let cancellation = options.and_then(|options| options.cancellation.as_ref());
         let file = match archive_input(source, cancellation)? {
             ArchiveInput::Bytes(bytes) => Self::from_bytes(py, bytes, password, options)?,
-            ArchiveInput::Path(path) => Self::from_path(py, path, password, options)?,
+            ArchiveInput::Path(path) => {
+                let file = Self::from_path(py, path, password, options)?;
+                // Volumes given follow the one given.
+                if first_volume_only || volumes.is_some() {
+                    file
+                } else {
+                    file.at_first_volume(py, options)?
+                }
+            }
             ArchiveInput::Reader(reader) => Self::parse(py, password, options, |options| {
                 rars_rs::ArchiveReader::read_reader_with_options(reader, options)
             })?,
@@ -1836,7 +1830,10 @@ impl RarFile {
     /// `on_member_error` carries on past members that fail, calling it with each
     /// error, its `member` set to the member's name. Raise from it to stop
     /// instead. A failure on a password that has opened nothing in the archive
-    /// or an I/O error still stops the call, as do split members of a set with a volume missing; see `salvage`.
+    /// or an I/O error still stops the call, as do split members of a set with
+    /// a volume missing; see `salvage`.
+    ///
+    /// The archive comment isn't tested.
     #[pyo3(signature = (*, password = None, options = None, progress = None, cancellation = None, volumes = None, on_member_error = None))]
     #[allow(clippy::too_many_arguments)] // Python keyword arguments.
     fn testrar(
@@ -1938,6 +1935,7 @@ impl RarFile {
     }
 
     /// Returns the complete archive comment, or None if absent, under per-call read policies.
+    /// Only a RAR 1.5-4 comment's checksum is checked.
     #[pyo3(signature = (*, password = None, options = None, cancellation = None))]
     fn read_comment(
         &self,
@@ -2544,29 +2542,7 @@ impl RarFile {
                 })
             })
         })?;
-        Ok((Cow::Owned(archive), listing.places[index].index_in_volume))
-    }
-
-    /// A later member's end comes from the listing; a first-volume member's is found while reading.
-    fn selection<'s>(&self, selected: &'s HashSet<usize>) -> VolumeSelection<'s> {
-        let mut selection = VolumeSelection {
-            members: selected,
-            last_volume: None,
-        };
-        let Some(&last) = selected.iter().max() else {
-            return selection;
-        };
-        let listing = match self.first.infos.get(last) {
-            Some(_) => &self.first,
-            None => match self.whole.get() {
-                Some(whole) => whole,
-                None => return selection,
-            },
-        };
-        selection.last_volume = listing.places[last]
-            .last_volume
-            .filter(|&volume| volume > 0);
-        selection
+        Ok((Cow::Owned(archive), listing.indices_in_volume[index]))
     }
 
     /// One pass over the set, so solid history and split members decode once.
@@ -2616,10 +2592,7 @@ impl RarFile {
             };
             let result = match selected {
                 Some(selected) => rars_rs::extract_engine::extract_selected_volumes(
-                    set,
-                    options,
-                    &self.selection(selected),
-                    &outputs,
+                    set, options, selected, &outputs,
                 ),
                 None => rars_rs::extract_engine::extract_volumes(set, options, &outputs),
             };
@@ -2671,7 +2644,7 @@ impl RarFile {
                     later: &mut *volumes,
                 }),
                 options,
-                &self.selection(&selected),
+                &selected,
                 &mut |index, meta| {
                     if meta.is_directory {
                         return Ok(Box::new(io::sink()));
@@ -2921,6 +2894,33 @@ impl RarFile {
         })?;
         file.path = Some(path);
         Ok(file)
+    }
+
+    /// This volume, or the first of its set where that and every volume between them are beside it.
+    fn at_first_volume(self, py: Python<'_>, options: Option<&ReadOptions>) -> PyResult<Self> {
+        if !self.archive.is_volume() || self.archive.is_first_volume() == Some(true) {
+            return Ok(self);
+        }
+        let path = self.path.as_deref();
+        let Some(path) = path.and_then(rars_rs::volume_name::find_first) else {
+            return Ok(self);
+        };
+        let first =
+            Self::from_path(py, path.clone(), self.password.clone(), options).map_err(|error| {
+                // The caller named another file.
+                let error = if error.is_instance_of::<Error>(py) {
+                    let message = format!("{}: {}", error.value(py), path.display());
+                    PyErr::from_type(error.get_type(py), message)
+                } else {
+                    error
+                };
+                with_attribute(py, error, "path", path)
+            })?;
+        // A file of another set may have the name.
+        let starts = first.archive.is_volume()
+            && starts_set(&first.archive)
+            && first.archive.family() == self.archive.family();
+        Ok(if starts { first } else { self })
     }
 
     fn parse(
@@ -3522,7 +3522,9 @@ impl RarBuilder {
     /// `volume_size` set, every part of the set, named from `path`.
     /// An existing file is refused unless `overwrite=True`. A set is written a volume at a
     /// time beside its first part and every part's name is checked before any is moved into
-    /// place, so a refusal leaves existing files as they were.
+    /// place, so a refusal leaves existing files as they were. A set that replaces a longer
+    /// one also removes the volumes past its own last, and is refused if they can't be told
+    /// to belong to the set it replaces.
     #[pyo3(signature = (path, *, overwrite = false, progress = None, cancellation = None))]
     fn write(
         &self,
@@ -3825,6 +3827,7 @@ fn check_password(
         .map(|archive| -> PyResult<Py<RarFile>> {
             let mut file = RarFile::parse(py, password, options, |_| Ok(archive))?;
             file.path = path;
+            let mut file = file.at_first_volume(py, options)?;
             file.detect_opened_encoding(py, options)?;
             Py::new(py, file)
         })
@@ -4880,7 +4883,7 @@ fn list_later_volumes(
         return Err(in_volume(fold.volumes(), rars_rs::Error::MissingVolume));
     }
     let mut infos = Vec::with_capacity(fold.members().len());
-    let mut places = Vec::with_capacity(fold.members().len());
+    let mut indices_in_volume = Vec::with_capacity(fold.members().len());
     for (member_index, (member, place)) in fold.members().iter().zip(fold.places()).enumerate() {
         let split = place.last_volume != Some(place.first_volume);
         let info = match listing.infos.get(member_index) {
@@ -4905,14 +4908,11 @@ fn list_later_volumes(
             }
         };
         infos.push(info);
-        places.push(Place {
-            index_in_volume: place.index_in_volume,
-            last_volume: place.last_volume,
-        });
+        indices_in_volume.push(place.index_in_volume);
     }
     Ok(SetListing {
         infos,
-        places,
+        indices_in_volume,
         names: OnceLock::new(),
     })
 }

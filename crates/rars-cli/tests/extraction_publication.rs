@@ -713,6 +713,64 @@ fn members_on_one_output_path_publish_alike_at_every_thread_count() {
     }
 }
 
+/// Members large enough to decode side by side, repeating a path. The builder
+/// refuses a repeated name, so the later ones spell it differently.
+#[test]
+fn repeated_stored_names_publish_alike_at_every_thread_count() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let root = scratch::case("extraction-publish-stored-repeats");
+        let archive = root.join("archive.rar");
+        let data = |letter: u8, length: usize| vec![letter; length];
+        write_archive(
+            &archive,
+            version,
+            &[
+                (b"d/x.txt", &data(b'a', 40_000)),
+                (b"y.txt", &data(b'b', 10)),
+                (b"./d/x.txt", &data(b'c', 10)),
+                (b"d/./x.txt", &data(b'd', 30_000)),
+                (b"./y.txt", &data(b'e', 50_000)),
+            ],
+        );
+        for place in [&[][..], &["--in-place"]] {
+            for (policy, files) in [
+                (
+                    "--overwrite=always",
+                    &[("d/x.txt", b'd', 30_000), ("y.txt", b'e', 50_000)][..],
+                ),
+                (
+                    "--overwrite=rename",
+                    &[
+                        ("d/x(1).txt", b'c', 10),
+                        ("d/x(2).txt", b'd', 30_000),
+                        ("d/x.txt", b'a', 40_000),
+                        ("y(1).txt", b'e', 50_000),
+                        ("y.txt", b'b', 10),
+                    ],
+                ),
+            ] {
+                let run = extract_at_thread_counts(
+                    &archive,
+                    &root,
+                    &[&[policy], place].concat(),
+                    |out| {
+                        let _ = fs::remove_dir_all(out);
+                    },
+                );
+                let context = format!("{version:?} {policy} {place:?}: {}", run.2);
+                assert_eq!(run.0, Some(0), "{context}");
+                let mut expected = vec![("d/".to_string(), Vec::new())];
+                expected.extend(
+                    files
+                        .iter()
+                        .map(|&(name, letter, length)| (name.to_string(), data(letter, length))),
+                );
+                assert!(run.3 == expected, "{context}");
+            }
+        }
+    }
+}
+
 /// A symbolic link member is published after the members before it, and
 /// points where it would at one thread.
 #[cfg(unix)]

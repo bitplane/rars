@@ -214,11 +214,10 @@ def test_member_times_are_restored_on_flattened_and_renamed_files(tmp_path, form
         assert mtime(f"flat/{flat}") == mtime(f"nested/{stored}")
 
 
-def test_rename_without_flatten_refuses_a_repeated_stored_path_as_the_cli_does(tmp_path):
+def test_rename_without_flatten_numbers_a_repeated_stored_path(tmp_path):
     builder = rars.RarBuilder(version="rar50", level=0)
     builder.add_bytes(b"first", "a/readme.txt")
     builder.add_bytes(b"second", "pppppppppppp")
     data = _rewrite_name(builder.to_bytes(), b"pppppppppppp", b"a/readme.txt")
-    with pytest.raises(rars.Error, match="same output path"):
-        rars.RarFile(data).extractall(tmp_path, overwrite="rename")
-    assert listing(tmp_path / "a") == [("readme.txt", "first")]
+    rars.RarFile(data).extractall(tmp_path, overwrite="rename")
+    assert listing(tmp_path / "a") == [("readme(1).txt", "second"), ("readme.txt", "first")]

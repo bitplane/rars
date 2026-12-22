@@ -559,6 +559,8 @@ impl std::error::Error for Error {
     }
 }
 
+const PUBLISHING: &str = "publishing";
+
 impl Error {
     /// The underlying library error, with archive/entry/volume context removed.
     /// The original error still owns and displays every context wrapper.
@@ -620,12 +622,22 @@ impl Error {
     }
 
     /// Names the volume a member failed in, counting the first as 0, unless
-    /// the error names a volume already or no member.
+    /// the error names a volume already or no member. A member that couldn't
+    /// be published isn't given one: another thread may have found that out
+    /// while the run was already in a later volume.
     pub(crate) fn in_member_volume(self, index: usize) -> Self {
-        if self.entry_context().is_none() {
+        match self.entry_context() {
+            None | Some((_, PUBLISHING)) => self,
+            Some(_) => self.in_volume(index),
+        }
+    }
+
+    /// Names the member whose verified output couldn't be put in place.
+    pub(crate) fn unpublished(self, name: &[u8]) -> Self {
+        if self.entry_context().is_some() {
             return self;
         }
-        self.in_volume(index)
+        self.at_entry(name.to_vec(), PUBLISHING)
     }
 
     /// Names the volume the error came from, counting the first as 0, unless

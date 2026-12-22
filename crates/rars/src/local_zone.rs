@@ -3,8 +3,8 @@
 //!
 //! RAR 1.3 through 4.x store a wall-clock reading with no zone; see
 //! [`crate::tzif`] for why that reading is resolved against the local zone and
-//! not UTC. Everywhere but Windows the zone comes from the system's TZif
-//! database.
+//! not UTC. Everywhere but Windows and bare WebAssembly the zone comes from the
+//! system's TZif database.
 //!
 //! Windows has no zone database to read. There the offsets come from the
 //! system's own time zone settings, through chrono's `Local`: the standard and
@@ -13,6 +13,9 @@
 //! too. Only the instant-to-offset direction is asked of Windows; the reverse
 //! is worked out here by [`offset_for_local_from`], so it is the same code on
 //! every platform's tests.
+//!
+//! Bare WebAssembly can't reach the zone at all, so the embedder supplies that
+//! same direction through `set_host_offset`. Without it the zone is UTC.
 
 #[cfg(not(windows))]
 use crate::tzif::TimeZone;
@@ -25,10 +28,27 @@ pub(crate) enum LocalZone {
     /// The zone Windows is set to, asked at each conversion.
     #[cfg(windows)]
     System,
+    /// The embedder's zone, asked at each conversion.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    Host(fn(i64) -> i32),
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+static HOST_OFFSET: std::sync::OnceLock<fn(i64) -> i32> = std::sync::OnceLock::new();
+
+/// Takes the local zone from `offset_at`, which gives the offset in force at a
+/// Unix time, in seconds east of UTC. The first call counts.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn set_host_offset(offset_at: fn(i64) -> i32) {
+    let _ = HOST_OFFSET.set(offset_at);
 }
 
 impl LocalZone {
     pub(crate) fn current() -> Self {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if let Some(&offset_at) = HOST_OFFSET.get() {
+            return Self::Host(offset_at);
+        }
         #[cfg(not(windows))]
         return Self::Tzif(TimeZone::local());
         #[cfg(windows)]
@@ -42,6 +62,8 @@ impl LocalZone {
             Self::Tzif(zone) => zone.offset_at(unix_seconds),
             #[cfg(windows)]
             Self::System => system::offset_at(unix_seconds),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Self::Host(offset_at) => offset_at(unix_seconds),
         }
     }
 
@@ -53,6 +75,8 @@ impl LocalZone {
             Self::Tzif(zone) => zone.offset_for_local(local_seconds),
             #[cfg(windows)]
             Self::System => offset_for_local_from(local_seconds, system::offset_at),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Self::Host(offset_at) => offset_for_local_from(local_seconds, offset_at),
         }
     }
 }
@@ -66,7 +90,7 @@ impl LocalZone {
 /// in a skipped hour, the smaller offset wins. Windows describes every zone as
 /// a standard offset and a daylight one ahead of it, so the smaller is standard
 /// time, which is what a TZif zone resolves these readings to as well.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, all(target_arch = "wasm32", target_os = "unknown")))]
 fn offset_for_local_from(local_seconds: i64, offset_at: impl Fn(i64) -> i32) -> i32 {
     const DAY: i64 = 86_400;
     let mut candidates: Vec<i32> = Vec::with_capacity(3);

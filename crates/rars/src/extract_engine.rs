@@ -4,24 +4,24 @@ mod staged;
 mod volumes;
 
 use crate::output_links::{create_link_output, link_source_path};
-use crate::output_staging::{refused_output, ExtractionStaging, FileIdentity, OverwritePolicy};
+use crate::output_staging::{check_symlink_at_destination, refused_output};
+use crate::output_staging::{ExtractionStaging, FileIdentity, OverwritePolicy};
 use crate::output_tree::{OutputTree, TreeEntry};
 pub use dir::{
     extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
     Stopped,
 };
-pub use publisher::PublishReport;
-use publisher::{Ended, InPlace, Pending, Publisher, Staged, Unpublished};
+pub use publisher::{Ended, PublishReport};
+use publisher::{InPlace, Pending, Publisher, Staged, Unpublished};
 use staged::open_output_writer;
 pub use staged::{restore_output_metadata, ExtractedOutput};
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 pub use volumes::{
-    walk_selected_volumes, walk_volumes, Arriving, LaterVolumes, OpenMember, VolumeSelection,
-    VolumeSet, Volumes,
+    walk_selected_volumes, walk_volumes, Arriving, LaterVolumes, OpenMember, VolumeSet, Volumes,
 };
 
 pub type Selection<'a> = dyn Fn(&crate::ExtractedEntryMeta) -> bool + Send + 'a;
@@ -29,7 +29,7 @@ pub type Selection<'a> = dyn Fn(&crate::ExtractedEntryMeta) -> bool + Send + 'a;
 /// What the engine passed over that its caller may want to say.
 #[derive(Debug, Clone, Copy)]
 pub enum Warning<'w> {
-    /// A member with no name settled; it was decoded, never written.
+    /// A member with no name was left out; a file settled first, decoded but never written.
     Unnamed,
     /// A link whose target leaves the output directory was left out.
     /// `name` is decoded as the member's output is named; `stored` is as the header has it.
@@ -42,9 +42,9 @@ pub enum Warning<'w> {
 
 pub type Warn<'a> = dyn FnMut(Warning<'_>) + Send + 'a;
 
-/// Where files stage in a staging storage walked by descriptor.
+/// Where files stage in the staging storage, each under a name of its own.
 const STAGED_FILES: &str = "files";
-/// Where links stage in a staging storage walked by descriptor.
+/// Where links stage in the staging storage, each under its own path.
 const STAGED_LINKS: &str = "links";
 
 /// Where a member goes under the output directory, with the name it goes by:
@@ -106,11 +106,11 @@ pub struct ExtractEngine<'a> {
     unpublished: VecDeque<Unpublished>,
     publisher: Publisher,
     planned_paths: HashSet<PathBuf>,
+    /// The stored name behind each planned path, kept only for [`Self::refuse_decoded_repeats`].
+    decoded_names: HashMap<PathBuf, Vec<u8>>,
     /// Where the staging storage is, once made: publishing never moves it.
     staging_at: Option<PathBuf>,
     /// The staging storage, walked the same way; present only with `out_tree`.
-    /// Files stage there under names of their own in [`STAGED_FILES`], and
-    /// links under their own paths in [`STAGED_LINKS`].
     staging_tree: Option<OutputTree>,
     /// [`STAGED_FILES`], once a file has staged there, and its path.
     staging_files: Option<(crate::output_tree::FileDir, PathBuf)>,
@@ -127,25 +127,23 @@ pub struct ExtractEngine<'a> {
     every_link: bool,
     /// Symlinks and junctions this run made, by output path: see [`Self::replace_made_links`].
     made_links: HashSet<PathBuf>,
-    staged_directories: HashSet<FileIdentity>,
     /// Outputs written in place and dropped unverified: nothing removes them.
     dropped_in_place: Vec<PathBuf>,
     /// Outputs written in place and never verified are kept, not removed.
     keep_unverified: bool,
     skipped_links: usize,
-    /// Members whose header gives no name: decoded and checked, never written.
+    /// Members whose header gives no name: a file is decoded and checked, never written.
     skipped_unnamed: usize,
     /// Leaves a file already at its destination alone instead of failing.
     skip_existing: bool,
-    /// Lets members that land on one path overwrite each other with
-    /// [`OverwritePolicy::Always`], as flattening does.
-    overwrite_repeats: bool,
+    /// See [`Self::allow_overwrite_aliases`].
+    overwrite_aliases: bool,
     /// Members `skip_existing` left alone.
     kept_existing: usize,
     /// Members outside this set are decoded but not written.
     selected: Option<Box<Selection<'a>>>,
     warn: Option<Box<Warn<'a>>>,
-    exists_hint: Option<&'static str>,
+    exists_hint: &'static str,
     /// A directory member with no time keeps the one already there.
     keep_directory_time: bool,
     refuse_decoded_repeats: bool,
@@ -195,6 +193,7 @@ impl<'a> ExtractEngine<'a> {
             unpublished: VecDeque::new(),
             publisher: Publisher::new(out_dir, overwrite, in_place),
             planned_paths: HashSet::new(),
+            decoded_names: HashMap::new(),
             staging_at: None,
             staging_tree: None,
             staging_files: None,
@@ -208,15 +207,14 @@ impl<'a> ExtractEngine<'a> {
             skipped_symlinks: None,
             every_link: false,
             made_links: HashSet::new(),
-            staged_directories: HashSet::new(),
             skipped_links: 0,
             skipped_unnamed: 0,
             skip_existing: false,
-            overwrite_repeats: false,
+            overwrite_aliases: false,
             kept_existing: 0,
             selected: None,
             warn: None,
-            exists_hint: None,
+            exists_hint: "",
             keep_directory_time: true,
             refuse_decoded_repeats: false,
             look_in_made_directories: false,
@@ -231,7 +229,7 @@ impl<'a> ExtractEngine<'a> {
         state
             .publisher
             .state()
-            .set_repeats_allowed(state.repeats_allowed());
+            .set_aliases_allowed(state.aliases_allowed());
         let on_thread = state.may_publish_on_thread;
         state.publisher.publish_on_thread(on_thread);
         state
@@ -291,12 +289,14 @@ impl<'a> ExtractEngine<'a> {
         self.skip_existing = true;
     }
 
-    /// Under [`OverwritePolicy::Always`], a later member replaces an earlier one on its path.
-    pub fn allow_overwrite_repeats(&mut self) {
-        self.overwrite_repeats = true;
+    /// Under [`OverwritePolicy::Always`] a later member replaces an earlier one
+    /// at the very same path. This lets it replace one whose path only the file
+    /// system takes for the same too, such as a name in another case.
+    pub fn allow_overwrite_aliases(&mut self) {
+        self.overwrite_aliases = true;
         self.publisher
             .state()
-            .set_repeats_allowed(self.repeats_allowed());
+            .set_aliases_allowed(self.aliases_allowed());
     }
 
     /// Told about each output once it is verified and in place.
@@ -313,9 +313,9 @@ impl<'a> ExtractEngine<'a> {
         self.selected = Some(selected);
     }
 
-    /// `Never` refuses with "`<path>` already exists" and this, not the system's "File exists".
+    /// Follows "`<path>` already exists" when `Never` refuses a file.
     pub fn exists_hint(&mut self, hint: &'static str) {
-        self.exists_hint = Some(hint);
+        self.exists_hint = hint;
     }
 
     /// A directory member with no time of its own takes the time extraction leaves it.
@@ -388,6 +388,25 @@ impl<'a> ExtractEngine<'a> {
         }
     }
 
+    /// Where a member is to be written, if something is there already, this
+    /// run's own output included, for a caller that asks before replacing it.
+    /// A directory replaces nothing.
+    pub fn occupied(&mut self, meta: &crate::ExtractedEntryMeta) -> crate::Result<Option<PathBuf>> {
+        if meta.is_directory {
+            return Ok(None);
+        }
+        let Some((_, stored)) = self.entry_path(meta)? else {
+            return Ok(None);
+        };
+        if self.settled == self.unpublished.len() {
+            self.publish_verified()?;
+        }
+        let relative = self.output_relative(&stored);
+        self.wait_for_queued(&relative, false)?;
+        let path = self.out_dir.join(relative);
+        Ok(fs::symlink_metadata(&path).is_ok().then_some(path))
+    }
+
     pub fn open_settled(
         &mut self,
         meta: &crate::ExtractedEntryMeta,
@@ -432,10 +451,7 @@ impl<'a> ExtractEngine<'a> {
                 return Ok(false);
             }
             Opened::Nothing { .. } if !verified => return Ok(false),
-            Opened::Nothing { unnamed: true } => {
-                self.warn(Warning::Unnamed);
-                self.skipped_unnamed += 1;
-            }
+            Opened::Nothing { unnamed: true } => self.skip_unnamed(),
             Opened::Output | Opened::Nothing { .. } => {}
         }
         self.publish_verified()?;
@@ -444,6 +460,11 @@ impl<'a> ExtractEngine<'a> {
             self.publish_verified()?;
         }
         Ok(false)
+    }
+
+    fn skip_unnamed(&mut self) {
+        self.warn(Warning::Unnamed);
+        self.skipped_unnamed += 1;
     }
 
     /// Drops an output that is not to be published, and what it staged.
@@ -503,14 +524,16 @@ impl<'a> ExtractEngine<'a> {
         let relative = self.output_relative(&stored);
         self.replace_made_links(&relative, meta.is_directory)?;
         self.wait_for_queued(&relative, meta.is_directory)?;
-        let (destination, existing) = self
-            .checked_destination(&relative)
-            .map_err(|error| staged::refused_path(error, &meta.name))?;
+        let refuse = |error| staged::refused_path(error, &meta.name);
+        let (destination, existing) = self.checked_destination(&relative).map_err(refuse)?;
         if self.passed_over(meta, &destination, existing.as_ref()) {
             return Ok(Box::new(std::io::sink()));
         }
+        if existing == Some(TreeEntry::Symlink) {
+            check_symlink_at_destination(meta.is_directory, self.overwrite).map_err(refuse)?;
+        }
         self.claim_flat_name(&relative, &meta.name)?;
-        self.reserve_output_path(destination.clone())?;
+        self.reserve_output_path(&destination, &meta.name)?;
         // Staged, the members before this one may not be published yet: the
         // time is taken as it is published.
         if self.in_place && self.keep_directory_time {
@@ -520,20 +543,19 @@ impl<'a> ExtractEngine<'a> {
         }
         self.prepare_staged_path(&destination, meta.is_directory, existing.as_ref())?;
         let by_descriptor = self.in_place && self.publisher.state().in_place_tree()?;
+        // Each member stages under a name of its own, so only publishing it
+        // can meet another member's output.
+        let number = std::ffi::OsString::from(self.staged_count.to_string());
+        self.staged_count += 1;
         let (path, staged, pending, writer) = match &mut self.staging_tree {
             Some(tree) => {
-                // Each member stages under a name of its own, so only
-                // publishing it can meet another member's output.
-                let index = self.staged_count;
-                self.staged_count += 1;
-                let name = std::ffi::OsString::from(index.to_string());
                 if self.staging_files.is_none() {
                     let dir = tree.file_dir(Path::new(STAGED_FILES))?;
                     let root = self.staging_root();
                     self.staging_files = Some((dir, root.join(STAGED_FILES)));
                 }
                 let (dir, root) = self.staging_files.as_ref().expect("made above");
-                let path = root.join(&name);
+                let path = root.join(&number);
                 let (writer, staged): (Box<dyn Write + Send>, _) = if meta.is_directory {
                     // Publishing creates it.
                     (Box::new(std::io::sink()), None)
@@ -541,7 +563,7 @@ impl<'a> ExtractEngine<'a> {
                     let dir = dir.clone();
                     let (mut file, closed) = staged::StagedFile::deferred(
                         dir.clone(),
-                        name.clone(),
+                        number.clone(),
                         meta,
                         self.restore_times,
                         self.restore_modes,
@@ -551,27 +573,37 @@ impl<'a> ExtractEngine<'a> {
                     if !self.written_elsewhere {
                         file.create()?;
                     }
-                    let staged = Staged { dir, name, closed };
+                    let staged = Staged {
+                        dir,
+                        name: number,
+                        closed,
+                    };
                     (Box::new(file), Some(staged))
                 };
                 (None, path, staged.map(Pending::Staged), writer)
             }
             None if by_descriptor => {
-                let (path, pending, writer) =
-                    self.open_in_place(&relative, destination.clone(), meta, existing.as_ref())?;
+                let (path, pending, writer) = self
+                    .open_in_place(&relative, destination.clone(), meta, existing.as_ref())
+                    .map_err(refuse)?;
                 (Some(path.clone()), path, Some(pending), writer)
             }
             None => {
                 let policy = self.staged_policy();
                 let root = self.staging_root();
+                let staged = if self.in_place {
+                    relative
+                } else {
+                    Path::new(STAGED_FILES).join(number).into()
+                };
                 let (path, writer) = open_output_writer(
                     &root,
-                    &relative,
+                    &staged,
                     meta.is_directory,
                     policy,
                     self.publisher.state().renames(),
-                )?;
-                self.record_staged_path(&path, meta.is_directory)?;
+                )
+                .map_err(refuse)?;
                 // The only way files are created on Windows.
                 if let Some(zone) = self.zone_for(meta).filter(|_| !meta.is_directory) {
                     crate::motw::stamp(&path, zone);
@@ -598,6 +630,7 @@ impl<'a> ExtractEngine<'a> {
             staged,
             pending,
             redirection: false,
+            symlink: false,
             hardlink_target: None,
             time_on_publish: !self.in_place && self.keep_directory_time,
             // As macOS's own extractors do, so a bundle is checked as a whole;
@@ -625,6 +658,7 @@ impl<'a> ExtractEngine<'a> {
         self.publisher.wait();
         self.publisher.publish_failure()?;
         let Some((name, stored)) = self.entry_path(meta)? else {
+            self.skip_unnamed();
             return Ok(());
         };
         if let Some(skipped) = self.skipped_symlinks.as_mut().filter(|_| link.is_symlink()) {
@@ -633,10 +667,14 @@ impl<'a> ExtractEngine<'a> {
         }
         let relative = self.output_relative(&stored);
         self.replace_made_links(&relative, false)?;
-        let destination = staged::checked_output_path(self.out_dir, &relative)
+        let (destination, symlink) = crate::filename::checked_output_entry(self.out_dir, &relative)
             .map_err(|error| refused_output(error, &meta.name))?;
         if self.passed_over(meta, &destination, None) {
             return Ok(());
+        }
+        if symlink {
+            check_symlink_at_destination(false, self.overwrite)
+                .map_err(|error| refused_output(error, &meta.name))?;
         }
         let target = match crate::output_links::link_target(
             self.out_dir,
@@ -647,9 +685,11 @@ impl<'a> ExtractEngine<'a> {
             self.flatten,
         )? {
             Some(target) => Some(target),
-            None if self.every_link => {
-                crate::output_links::stored_symlink_target(link, self.family)
-            }
+            None if self.every_link => crate::output_links::stored_symlink_target(
+                link,
+                self.family,
+                crate::filename::NameRules::host(),
+            ),
             None => None,
         };
         let Some(target) = target else {
@@ -674,10 +714,11 @@ impl<'a> ExtractEngine<'a> {
             ));
         }
         self.claim_flat_name(&relative, &meta.name)?;
-        self.reserve_output_path(destination.clone())?;
-        self.prepare_staged_path(&destination, false, None)?;
+        self.reserve_output_path(&destination, &meta.name)?;
+        let existing = symlink.then_some(TreeEntry::Symlink);
+        self.prepare_staged_path(&destination, false, existing.as_ref())?;
         let mut staging = self.staging_root();
-        if self.staging_tree.is_some() {
+        if !self.in_place {
             staging.push(STAGED_LINKS);
         }
         let policy = self.staged_policy();
@@ -691,7 +732,8 @@ impl<'a> ExtractEngine<'a> {
             policy,
             created_paths,
             renames,
-            None,
+            // Owner write stays until the end: macOS stamps the copy by path.
+            staged::file_create_mode(meta, self.restore_modes) | 0o200,
         );
         if self.in_place {
             // Made by path, which can remove a directory the walks hold.
@@ -703,23 +745,33 @@ impl<'a> ExtractEngine<'a> {
         }
         let restore_metadata = made.is_file();
         let (created_paths, _) = publisher.link_paths(&self.unpublished);
-        let hardlink_target = match link {
+        let mut hardlink_target = match link {
             crate::ExtractedLink::HardLink { .. } => {
                 Some(link_source_path(&target, created_paths)?.to_path_buf())
             }
             _ => None,
         };
         created_paths.insert(stored.clone(), path.clone());
+        let mut meta = meta.clone();
+        if made == crate::output_links::MadeLink::Copy {
+            if let Some(source) = hardlink_target.take() {
+                // The copy ends with the mode and time a link would share with its source.
+                if let Some(source) = publisher.published_meta(&source) {
+                    meta.modified = source.modified;
+                    meta.file_attr = source.file_attr;
+                    meta.attr_source = source.attr_source;
+                }
+            }
+        }
         if hardlink_target.is_some() {
             publisher.track_hard_links();
         }
         drop(publisher);
-        if let Some(zone) = self.zone_for(meta) {
-            if matches!(made, crate::output_links::MadeLink::Copy { .. }) {
+        if let Some(zone) = self.zone_for(&meta) {
+            if matches!(made, crate::output_links::MadeLink::Copy) {
                 crate::motw::stamp(&path, zone);
             }
         }
-        self.record_staged_path(&path, false)?;
         self.unpublished.push_back(Unpublished {
             output: ExtractedOutput {
                 name,
@@ -729,7 +781,7 @@ impl<'a> ExtractEngine<'a> {
                 } else {
                     destination
                 },
-                meta: meta.clone(),
+                meta,
                 restore_metadata,
                 // Set by path, it would be the target's.
                 restore_mode: self.restore_modes && made != crate::output_links::MadeLink::HardLink,
@@ -738,6 +790,7 @@ impl<'a> ExtractEngine<'a> {
             staged: path,
             pending: None,
             redirection: true,
+            symlink: made == crate::output_links::MadeLink::Symlink,
             hardlink_target,
             time_on_publish: false,
             directory_zone: None,
@@ -777,9 +830,11 @@ impl<'a> ExtractEngine<'a> {
         self.publisher.publish_failure()?;
         for link in crossed.into_iter().rev() {
             let path = self.out_dir.join(&link);
-            if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-                // A directory symlink on Windows is removed as a directory.
-                fs::remove_file(&path).or_else(|_| fs::remove_dir(&path))?;
+            // Renamed, the run's link went beside one that isn't its own.
+            if self.publisher.state().published_symlink(&path)
+                && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_symlink())
+            {
+                crate::output_staging::remove_symlink(&path)?;
             }
             self.made_links.remove(&link);
         }
@@ -822,19 +877,20 @@ impl<'a> ExtractEngine<'a> {
             .map_err(|error| refused_output(error, member))
     }
 
-    /// Whether a later member may land where an earlier one did: beside it,
-    /// or over it when flattening or [`Self::overwrite_repeats`] allows.
-    fn repeats_allowed(&self) -> bool {
+    /// Whether a later member may land where an earlier one did by any name:
+    /// beside it, or over it when flattening or [`Self::overwrite_aliases`] allows.
+    fn aliases_allowed(&self) -> bool {
         self.overwrite == OverwritePolicy::Rename
-            || ((self.flatten || self.overwrite_repeats)
+            || ((self.flatten || self.overwrite_aliases)
                 && self.overwrite == OverwritePolicy::Always)
     }
 
-    /// Where a member goes, refusing a symlink on the way. With the output
-    /// directory open by descriptor, also what is there now; except in a
-    /// directory this run made, where nothing was before it began. There a
-    /// path this run used already is caught as it is reserved, or as it is
-    /// published, which refuses anything else put there meanwhile.
+    /// Where a member goes, refusing a symlink on the way, and whether a
+    /// symlink is there now. With the output directory open by descriptor,
+    /// also what else is there; except in a directory this run made, where
+    /// nothing was before it began. There a path this run used already is
+    /// caught as it is reserved, or as it is published, which never follows
+    /// anything else put there meanwhile.
     fn checked_destination(
         &mut self,
         relative: &Path,
@@ -877,20 +933,27 @@ impl<'a> ExtractEngine<'a> {
         kept
     }
 
-    fn reserve_output_path(&mut self, path: PathBuf) -> crate::Result<()> {
-        if self.planned_paths.insert(path) {
-            return Ok(());
-        }
+    /// Refuses a path an earlier member took, unless the policy says what
+    /// becomes of a repeat. `member` is the stored name.
+    fn reserve_output_path(&mut self, path: &Path, member: &[u8]) -> crate::Result<()> {
         if self.refuse_decoded_repeats
             && self.legacy_name_encoding.is_some()
             && !self.flatten
             && self.overwrite != OverwritePolicy::Rename
         {
-            return Err(crate::Error::InvalidArgument(
-                "multiple entries map to the same decoded output path",
-            ));
+            let first = self
+                .decoded_names
+                .entry(path.to_path_buf())
+                .or_insert_with(|| member.to_vec());
+            if first != member {
+                return Err(crate::Error::InvalidArgument(
+                    "multiple entries map to the same decoded output path",
+                ));
+            }
         }
-        if !((self.flatten || self.overwrite_repeats) && self.overwrite != OverwritePolicy::Never) {
+        if !self.planned_paths.insert(path.to_path_buf())
+            && self.overwrite == OverwritePolicy::Never
+        {
             return Err(crate::Error::InvalidHeader(
                 "multiple archive entries map to the same output path",
             ));
@@ -942,10 +1005,7 @@ impl<'a> ExtractEngine<'a> {
                     "multiple archive entries map to the same output path",
                 ));
             }
-            return Err(self.already_exists(
-                destination,
-                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "File exists"),
-            ));
+            return Err(self.already_exists(destination));
         }
         if self.in_place {
             // A collision would otherwise overwrite an earlier member before any check.
@@ -960,10 +1020,15 @@ impl<'a> ExtractEngine<'a> {
             };
             let ours = match existing {
                 Some(TreeEntry::Directory(identity) | TreeEntry::Other(identity)) => ours(identity),
-                Some(_) => false,
-                None => FileIdentity::of(destination).is_ok_and(|identity| ours(&identity)),
+                Some(TreeEntry::Missing) => false,
+                Some(TreeEntry::Symlink) | None => {
+                    FileIdentity::of_entry(destination).is_ok_and(|identity| {
+                        ours(&identity)
+                            || self.publisher.state().published_at(&identity, destination)
+                    })
+                }
             };
-            if ours && !self.repeats_allowed() {
+            if ours && !self.publisher.state().may_replace(destination, directory) {
                 return Err(crate::Error::InvalidHeader(
                     "multiple archive entries map to the same output path",
                 ));
@@ -984,48 +1049,33 @@ impl<'a> ExtractEngine<'a> {
             self.publisher.state().start_staging(staging, by_descriptor);
         }
         // The output tree refused the storage on its walk to the destination.
-        if existing.is_none() {
+        let resolvable = match existing {
+            None => Some(destination),
+            // Resolving it would say where it leads.
+            Some(TreeEntry::Symlink) => destination.parent(),
+            Some(_) => None,
+        };
+        if let Some(path) = resolvable {
             let publisher = self.publisher.state();
-            let staging = publisher.staging().expect("staging exists");
-            staging.reject_alias(destination)?;
+            publisher
+                .staging()
+                .expect("staging exists")
+                .reject_alias(path)?;
         }
         let root = self.staging_at.as_deref().expect("staging exists");
-        let relative = destination
-            .strip_prefix(self.out_dir)
-            .map_err(|_| crate::Error::InvalidHeader("unsafe archive path"))?;
         if destination.starts_with(root) {
             return Err(crate::Error::InvalidHeader(
                 "archive path conflicts with extraction storage",
             ));
-        }
-        // With a staging tree nothing stages at its own path: publishing
-        // finds any collision.
-        if self.staging_tree.is_none() {
-            let staged = root.join(relative);
-            let collides = match fs::symlink_metadata(&staged) {
-                Ok(metadata) => {
-                    !metadata.is_dir()
-                        || !directory
-                        || self
-                            .staged_directories
-                            .contains(&FileIdentity::of(&staged)?)
-                }
-                Err(_) => false,
-            };
-            if collides {
-                return Err(crate::Error::InvalidHeader(
-                    "multiple archive entries map to the same output path",
-                ));
-            }
         }
         Ok(())
     }
 
     /// Opens a member at its destination, relative to the output directory
     /// opened by descriptor, by the overwrite policy. Never follows a
-    /// symlink, and never writes through a hard link or anything but a
-    /// regular file. `existing` is what [`Self::checked_destination`] found
-    /// there. Returns where it was opened.
+    /// symlink, though `Always` replaces one, and never writes through a hard
+    /// link or anything but a regular file. `existing` is what
+    /// [`Self::checked_destination`] found there. Returns where it was opened.
     fn open_in_place(
         &mut self,
         relative: &Path,
@@ -1035,28 +1085,28 @@ impl<'a> ExtractEngine<'a> {
     ) -> crate::Result<(PathBuf, Pending, Box<dyn Write + Send>)> {
         let mut publisher = self.publisher.state();
         let tree = publisher.opened_tree().expect("opened by in_place_tree");
-        let refuse = |error| staged::refused_path(error, &meta.name);
         if meta.is_directory {
-            let identity = tree.create_dirs(relative).map_err(refuse)?;
+            let identity = tree.create_dirs(relative)?;
             return Ok((
                 destination,
                 Pending::InPlaceDirectory(identity),
                 Box::new(std::io::sink()),
             ));
         }
-        let (dir, dir_identity) = tree.parent_dir(relative).map_err(refuse)?;
+        let (dir, dir_identity) = tree.parent_dir(relative)?;
         // Nothing was in a directory this run made before it began: a name
         // taken there was taken by this run, or by something racing it.
         let fresh = tree.created(&dir_identity) && !self.look_in_made_directories;
+        // Only `Always` opens what is there, so only it needs to know which
+        // files this run wrote.
+        let tracked = self.overwrite == OverwritePolicy::Always
+            && !publisher.may_replace(&destination, false);
         // Later checks take the state again.
         drop(publisher);
         let name = relative.file_name().expect("output path has a name");
         let mode = staged::file_create_mode(meta, self.restore_modes);
         let repeated =
             || crate::Error::InvalidHeader("multiple archive entries map to the same output path");
-        // Only `Always` opens what is there, so only it needs to know which
-        // files this run wrote.
-        let tracked = self.overwrite == OverwritePolicy::Always && !self.repeats_allowed();
         let (path, file, created_mode, identity) = match self.overwrite {
             OverwritePolicy::Never => match dir.create_file(name, mode) {
                 Ok(file) => (destination, file, Some(mode), None),
@@ -1069,15 +1119,15 @@ impl<'a> ExtractEngine<'a> {
                         return Err(repeated());
                     }
                     return Err(match dir.entry(name)? {
-                        TreeEntry::Symlink => refuse(crate::Error::UnsafePath(
-                            "unsafe archive path crosses symlink",
-                        )),
+                        TreeEntry::Symlink => {
+                            crate::Error::UnsafePath("unsafe archive path crosses symlink")
+                        }
                         TreeEntry::Directory(identity)
                             if self.publisher.state().made_here(&identity) =>
                         {
                             repeated()
                         }
-                        _ => self.already_exists(&destination, error),
+                        _ => self.already_exists(&destination),
                     });
                 }
                 Err(error) => return Err(error.into()),
@@ -1089,6 +1139,7 @@ impl<'a> ExtractEngine<'a> {
             }
             OverwritePolicy::Always => {
                 let created = match existing {
+                    Some(TreeEntry::Symlink) => Some(dir.replace_symlink(name, mode)?),
                     Some(TreeEntry::Missing) => match dir.create_file(name, mode) {
                         Ok(file) => Some(file),
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1134,16 +1185,17 @@ impl<'a> ExtractEngine<'a> {
         Ok((path, pending, Box::new(writer)))
     }
 
-    /// `Never`'s refusal of what is at `destination`, with the hint if there is one.
-    fn already_exists(&self, destination: &Path, error: std::io::Error) -> crate::Error {
-        match self.exists_hint {
-            Some(hint) => std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("{} already exists{hint}", destination.display()),
-            )
-            .into(),
-            None => error.into(),
-        }
+    /// `Never`'s refusal of what is at `destination`, with the caller's hint.
+    fn already_exists(&self, destination: &Path) -> crate::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "{} already exists{}",
+                destination.display(),
+                self.exists_hint
+            ),
+        )
+        .into()
     }
 
     /// Staged outputs are always new files; in-place ones follow the caller's policy.
@@ -1153,13 +1205,6 @@ impl<'a> ExtractEngine<'a> {
         } else {
             OverwritePolicy::Never
         }
-    }
-
-    fn record_staged_path(&mut self, path: &Path, directory: bool) -> crate::Result<()> {
-        if directory {
-            self.staged_directories.insert(FileIdentity::of(path)?);
-        }
-        Ok(())
     }
 
     /// Move every settled staged output to its destination. Publishing as
@@ -1175,7 +1220,7 @@ impl<'a> ExtractEngine<'a> {
 
     /// As [`Self::publish_verified`], once everything queued is in place:
     /// a run that ends early still publishes what verified, and says why it could not.
-    pub fn publish_verified_and_wait(&mut self) -> crate::Result<()> {
+    pub(crate) fn publish_verified_and_wait(&mut self) -> crate::Result<()> {
         let queued = self.publish_verified();
         self.publisher.wait_to_failure();
         queued?;
@@ -1195,9 +1240,11 @@ impl<'a> ExtractEngine<'a> {
         self.keep_unverified = true;
     }
 
-    /// After a failed run, what verified is published and returned, with what it left in place.
-    pub(crate) fn abandon(mut self) -> Ended {
-        let _ = self.publish_verified_and_wait();
+    /// Ends a failed run: publishes what verified and restores its times and
+    /// modes. Returns what the run leaves on disk, and the first failure in
+    /// ending it.
+    pub fn abandon(mut self) -> (Ended, crate::Result<()>) {
+        let published = self.publish_verified_and_wait();
         if self.in_place {
             let unsettled: Vec<_> = self
                 .unpublished
@@ -1208,14 +1255,21 @@ impl<'a> ExtractEngine<'a> {
                 self.drop_in_place(path);
             }
         }
-        self.publisher
+        let ended = self
+            .publisher
             .abandon()
-            .left_in_place(self.dropped_in_place)
+            .left_in_place(self.dropped_in_place);
+        let restored = restore_output_metadata(&ended.published).map_err(Into::into);
+        (ended, published.and(restored))
     }
 
     /// Publish the final member once the whole extraction call has succeeded.
+    /// The caller restores the outputs' times and modes, unless this fails.
     pub fn publish(self) -> crate::Result<Vec<ExtractedOutput>> {
         let (ended, published) = self.publish_reporting();
+        if published.is_err() {
+            let _ = restore_output_metadata(&ended.published);
+        }
         published.map(|()| ended.published)
     }
 
@@ -1230,7 +1284,8 @@ impl<'a> ExtractEngine<'a> {
     }
 }
 
-/// What is at `relative`, refusing a symlink on the way; by path without a tree.
+/// What is at `relative`, refusing a symlink on the way. Without a tree it
+/// goes by path, and finds only a symlink.
 fn look_at_destination(
     out_dir: &Path,
     relative: &Path,
@@ -1238,22 +1293,15 @@ fn look_at_destination(
     everywhere: bool,
 ) -> crate::Result<(PathBuf, Option<TreeEntry>)> {
     let Some(tree) = tree else {
-        return Ok((
-            crate::filename::checked_output_path(out_dir, relative)?,
-            None,
-        ));
+        let (path, symlink) = crate::filename::checked_output_entry(out_dir, relative)?;
+        return Ok((path, symlink.then_some(TreeEntry::Symlink)));
     };
     let entry = if everywhere {
         tree.lstat(relative)?
     } else {
         tree.lstat_unless_created(relative)?
     };
-    match entry {
-        TreeEntry::Symlink => Err(crate::Error::UnsafePath(
-            "unsafe archive path crosses symlink",
-        )),
-        entry => Ok((out_dir.join(relative), Some(entry))),
-    }
+    Ok((out_dir.join(relative), Some(entry)))
 }
 
 /// The output directory walked apart from the publisher's, so a look never

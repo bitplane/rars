@@ -77,7 +77,7 @@ def test_a_directory_swapped_for_a_symlink_mid_extraction_is_never_written_throu
 @pytest.mark.parametrize("in_place", [False, True])
 @pytest.mark.parametrize("overwrite", POLICIES)
 @pytest.mark.parametrize("made_by_the_run", [False, True])
-def test_a_symlink_planted_at_a_later_members_destination_is_refused(
+def test_a_symlink_planted_at_a_later_members_destination_is_never_followed(
         tmp_path, in_place, overwrite, made_by_the_run):
     paths = write_set(tmp_path, (["d/one"], ["d/two"]))
     out = tmp_path / "out"
@@ -86,13 +86,24 @@ def test_a_symlink_planted_at_a_later_members_destination_is_refused(
     victim = tmp_path / "victim"
     victim.write_bytes(b"victim\n")
 
-    with pytest.raises(rars.UnsafeArchivePath) as raised:
-        extract_planting(paths, out, lambda: os.symlink(victim, out / "d/two"),
-                         overwrite=overwrite, in_place=in_place)
+    def extract():
+        return extract_planting(paths, out, lambda: os.symlink(victim, out / "d/two"),
+                                overwrite=overwrite, in_place=in_place)
 
-    assert str(raised.value).endswith("while extracting entry 'd/two': unsafe archive path crosses symlink")
+    if overwrite is False:
+        with pytest.raises(rars.UnsafeArchivePath) as raised:
+            extract()
+        assert str(raised.value).endswith("while extracting entry 'd/two': unsafe archive path crosses symlink")
+    elif overwrite is True:
+        assert out / "d/two" in extract()
+        assert not (out / "d/two").is_symlink()
+        assert (out / "d/two").read_bytes() == b"d/two"
+    else:
+        assert out / "d/two(1)" in extract()
+        assert (out / "d/two(1)").read_bytes() == b"d/two"
+    if overwrite is not True:
+        assert os.readlink(out / "d/two") == str(victim)
     assert victim.read_bytes() == b"victim\n"
-    assert os.readlink(out / "d/two") == str(victim)
     assert (out / "d/one").read_bytes() == b"d/one"
     assert (out / "d/big").read_bytes() == BIG
     assert listing(tmp_path) == ["out", "set", "victim"]

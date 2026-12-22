@@ -1,7 +1,8 @@
 use super::staged::{self as output, ExtractedOutput};
 use crate::in_flight::InFlight;
-use crate::output_staging::{refused_output, FileIdentity, RenameCounters};
+use crate::output_staging::check_symlink_at_destination;
 use crate::output_staging::{ExtractionStaging, OverwritePolicy};
+use crate::output_staging::{FileIdentity, RenameCounters};
 use crate::output_tree::OutputTree;
 use crate::publish_queue::{PublishQueue, PublishStep};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -48,6 +49,8 @@ pub(crate) struct Unpublished {
     pub(crate) pending: Option<Pending>,
     /// A link made by path, published by path.
     pub(crate) redirection: bool,
+    /// The link is a symlink or junction.
+    pub(crate) symlink: bool,
     /// For a hard link, where its target was when the link was made.
     pub(crate) hardlink_target: Option<PathBuf>,
     /// A directory whose existing time is taken just before it is published.
@@ -64,7 +67,15 @@ pub(crate) struct PublishState {
     out_dir: PathBuf,
     overwrite: OverwritePolicy,
     in_place: bool,
-    repeats_allowed: bool,
+    /// Whether a member may land on an earlier one's output by any name.
+    aliases_allowed: bool,
+    /// Where members were published, and whether each is a directory: kept
+    /// only under `Always` without `aliases_allowed`.
+    replaceable: HashMap<PathBuf, bool>,
+    /// The paths of `replaceable` in one case, where a file's identity is its
+    /// path: resolving one gives its case as stored only if the file system says it.
+    #[cfg(not(unix))]
+    folded: HashSet<String>,
     /// The output directory, walked by descriptor where the platform allows.
     out_tree: Option<OutputTree>,
     staging: Option<ExtractionStaging>,
@@ -73,6 +84,8 @@ pub(crate) struct PublishState {
     renames: RenameCounters,
     outputs: Vec<ExtractedOutput>,
     identities: HashSet<FileIdentity>,
+    /// Where symlinks and junctions this run made were published.
+    symlinks: HashSet<PathBuf>,
     /// Where staged outputs were published, once a hard link may need to find one.
     published_paths: Option<HashMap<PathBuf, PathBuf>>,
     /// Where each stored path's latest output is now, for links to resolve.
@@ -93,13 +106,17 @@ impl PublishState {
             out_dir: out_dir.to_path_buf(),
             overwrite,
             in_place,
-            repeats_allowed: false,
+            aliases_allowed: false,
+            replaceable: HashMap::new(),
+            #[cfg(not(unix))]
+            folded: HashSet::new(),
             out_tree: None,
             staging: None,
             by_descriptor: false,
             renames: Default::default(),
             outputs: Vec::new(),
             identities: HashSet::new(),
+            symlinks: HashSet::new(),
             published_paths: None,
             created_paths: None,
             in_place_modes: HashMap::new(),
@@ -108,8 +125,30 @@ impl PublishState {
         }
     }
 
-    pub(crate) fn set_repeats_allowed(&mut self, allowed: bool) {
-        self.repeats_allowed = allowed;
+    pub(crate) fn set_aliases_allowed(&mut self, allowed: bool) {
+        self.aliases_allowed = allowed;
+    }
+
+    /// Whether outputs are tracked, to refuse a member that would replace one by another name.
+    fn refuses_aliases(&self) -> bool {
+        self.overwrite == OverwritePolicy::Always && !self.aliases_allowed
+    }
+
+    /// Whether a member may land on what this run put at `destination`:
+    /// without aliases allowed, only on one of its own kind stored for that very path.
+    pub(crate) fn may_replace(&self, destination: &Path, directory: bool) -> bool {
+        self.aliases_allowed || self.replaceable.get(destination) == Some(&directory)
+    }
+
+    /// Whether this run published `identity`, found at `destination`, or a
+    /// path that differs from it only by case.
+    pub(crate) fn published_at(&self, identity: &FileIdentity, destination: &Path) -> bool {
+        #[cfg(not(unix))]
+        if self.folded.contains(&folded(destination)) {
+            return true;
+        }
+        let _ = destination;
+        self.identities.contains(identity)
     }
 
     /// The output tree, opened on first use: a queued publish adds to it.
@@ -162,6 +201,11 @@ impl PublishState {
         self.identities.contains(identity)
     }
 
+    /// Whether this run published a symlink at `path`.
+    pub(crate) fn published_symlink(&self, path: &Path) -> bool {
+        self.symlinks.contains(path)
+    }
+
     /// Whether this run published `identity`, or made it as a directory.
     pub(crate) fn made_here(&self, identity: &FileIdentity) -> bool {
         self.identities.contains(identity)
@@ -210,6 +254,14 @@ impl PublishState {
         (created, &mut self.renames)
     }
 
+    /// The metadata of the output this run published last at `path`.
+    pub(crate) fn published_meta(&self, path: &Path) -> Option<&crate::ExtractedEntryMeta> {
+        let mut outputs = self.outputs.iter().rev();
+        outputs
+            .find(|output| output.path == path)
+            .map(|output| &output.meta)
+    }
+
     /// A newly opened output for `stored` is at `staged`.
     pub(crate) fn note_created(&mut self, stored: &Path, staged: &Path) {
         if let Some(created) = &mut self.created_paths {
@@ -236,7 +288,7 @@ impl PublishState {
                 Some(Pending::InPlaceDirectory(identity)) => {
                     self.identities.insert(identity);
                 }
-                _ => self.record_identity(&next.staged)?,
+                _ => self.record_identity(&next.staged),
             }
             return Ok(());
         }
@@ -302,7 +354,8 @@ impl PublishState {
     /// no open directories, it is a redirection, or the filesystem cannot
     /// rename it into place.
     fn publish_by_descriptor(&mut self, next: &mut Unpublished) -> crate::Result<bool> {
-        let repeats_allowed = self.repeats_allowed;
+        let refuses_aliases = self.refuses_aliases();
+        let may_replace = self.may_replace(&next.output.path, next.output.meta.is_directory);
         let (Some(out_tree), true) = (&mut self.out_tree, self.by_descriptor) else {
             return Ok(false);
         };
@@ -314,11 +367,7 @@ impl PublishState {
         let relative = destination
             .strip_prefix(&self.out_dir)
             .map_err(|_| crate::Error::InvalidHeader("unsafe archive path"))?;
-        let name = &output.meta.name;
-        let refuse = |error| output::refused_path(error, name);
         let directory = output.meta.is_directory;
-        // Only `Always` refuses here a file this run wrote.
-        let tracked = !repeats_allowed && self.overwrite == OverwritePolicy::Always;
         let repeated = || {
             Err(crate::Error::InvalidHeader(
                 "multiple archive entries map to the same output path",
@@ -330,23 +379,24 @@ impl PublishState {
                 Ok(identity) => identity,
                 Err(error) => {
                     let ours = |identity| self.identities.contains(&identity);
-                    if !repeats_allowed
+                    if !may_replace
                         && out_tree
                             .identity_of(relative)
                             .is_ok_and(|identity| identity.is_some_and(ours))
                     {
                         return repeated();
                     }
-                    return Err(refuse(error));
+                    return Err(error);
                 }
             };
-            if !self.identities.insert(identity) && !repeats_allowed {
+            if !self.identities.insert(identity) && !may_replace {
                 return repeated();
             }
             return Ok(true);
         }
-        if tracked {
-            if let Some(identity) = out_tree.identity_of(relative).map_err(refuse)? {
+        // Only `Always` refuses here a file this run wrote.
+        if refuses_aliases && !may_replace {
+            if let Some(identity) = out_tree.identity_of(relative)? {
                 if self.identities.contains(&identity) || out_tree.created(&identity) {
                     return repeated();
                 }
@@ -385,14 +435,14 @@ impl PublishState {
                         "multiple archive entries map to the same output path",
                     )
                 }
-                error => refuse(error),
+                error => error,
             })?;
         let Some(published) = published else {
             return Ok(false);
         };
         // `Never` asks of a file in a later member's way whether it was ours.
-        if tracked || self.overwrite == OverwritePolicy::Never {
-            if let Some(identity) = out_tree.identity_of(relative).map_err(refuse)? {
+        if refuses_aliases || self.overwrite == OverwritePolicy::Never {
+            if let Some(identity) = out_tree.identity_of(relative)? {
                 self.identities.insert(identity);
             }
         }
@@ -412,17 +462,41 @@ impl PublishState {
             .path
             .strip_prefix(&self.out_dir)
             .map_err(|_| crate::Error::InvalidHeader("unsafe archive path"))?;
-        let destination = output::checked_output_path(&self.out_dir, relative)
-            .map_err(|error| refused_output(error, name))?;
-        // The alias check resolves the destination already when it exists.
+        let directory = output.meta.is_directory;
+        let checked = || -> crate::Result<(PathBuf, bool)> {
+            let (path, symlink) = crate::filename::checked_output_entry(&self.out_dir, relative)?;
+            if symlink {
+                check_symlink_at_destination(directory, self.overwrite)?;
+            }
+            Ok((path, symlink))
+        };
+        let (destination, symlink) = checked().map_err(|error| error.unpublished(name))?;
         let existing = match &self.staging {
+            // Resolving a symlink would say where it leads.
+            Some(staging) if symlink => {
+                staging.reject_alias(destination.parent().expect("validated path has parent"))?;
+                FileIdentity::of_entry(&destination).ok()
+            }
+            // The alias check resolves the destination already when it exists.
             Some(staging) => staging
                 .reject_alias(&destination)?
                 .and_then(|resolved| FileIdentity::resolved(resolved).ok()),
-            None => FileIdentity::of(&destination).ok(),
+            None => FileIdentity::of_entry(&destination).ok(),
         };
         if let Some(identity) = existing {
-            if self.identities.contains(&identity) && !self.repeats_allowed {
+            // By path, the directories made for an earlier member's path aren't
+            // recorded: one is ours if an output is below it.
+            let made_for_an_output = || {
+                !output.meta.is_directory
+                    && fs::symlink_metadata(&destination).is_ok_and(|found| found.is_dir())
+                    && self
+                        .outputs
+                        .iter()
+                        .any(|made| made.path != destination && made.path.starts_with(&destination))
+            };
+            if !self.may_replace(&destination, output.meta.is_directory)
+                && (self.published_at(&identity, &destination) || made_for_an_output())
+            {
                 return Err(crate::Error::InvalidHeader(
                     "multiple archive entries map to the same output path",
                 ));
@@ -432,8 +506,7 @@ impl PublishState {
             fs::create_dir_all(&destination)?;
         } else {
             fs::create_dir_all(destination.parent().expect("validated path has parent"))?;
-            output::checked_output_path(&self.out_dir, relative)
-                .map_err(|error| refused_output(error, name))?;
+            checked().map_err(|error| error.unpublished(name))?;
             if self.overwrite == OverwritePolicy::Always && next.redirection {
                 match fs::symlink_metadata(&destination) {
                     Ok(metadata) if metadata.is_dir() => fs::remove_dir(&destination)?,
@@ -459,30 +532,49 @@ impl PublishState {
             next.output.path = published;
         }
         let destination = next.output.path.clone();
-        self.record_identity(&destination)
-    }
-
-    // Symlinks may be dangling; their destination entries were reserved on open.
-    fn record_identity(&mut self, destination: &Path) -> crate::Result<()> {
-        if let Ok(identity) = FileIdentity::of(destination) {
-            if !fs::symlink_metadata(destination)?.file_type().is_symlink() {
-                self.identities.insert(identity);
-            }
-        }
+        self.record_identity(&destination);
         Ok(())
     }
+
+    fn record_identity(&mut self, destination: &Path) {
+        if let Ok(identity) = FileIdentity::of_entry(destination) {
+            self.identities.insert(identity);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn folded(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 impl PublishStep for PublishState {
     type Job = Unpublished;
 
     fn publish(&mut self, mut next: Unpublished) -> crate::Result<()> {
-        self.publish_one(&mut next)?;
+        self.publish_one(&mut next).map_err(|error| match error {
+            crate::Error::UnsafePath(_) | crate::Error::Io(_) => {
+                error.unpublished(&next.output.meta.name)
+            }
+            other => other,
+        })?;
+        if next.symlink {
+            self.symlinks.insert(next.output.path.clone());
+        } else if !self.symlinks.is_empty() {
+            self.symlinks.remove(&next.output.path);
+        }
         if let Some(zone) = &next.directory_zone {
             crate::motw::stamp(&next.output.path, zone);
         }
         if let Some(report) = &mut self.on_published {
             report(&next.output);
+        }
+        if self.refuses_aliases() {
+            let output = &next.output;
+            #[cfg(not(unix))]
+            self.folded.insert(folded(&output.path));
+            self.replaceable
+                .insert(output.path.clone(), output.meta.is_directory);
         }
         self.outputs.push(next.output);
         Ok(())
@@ -512,10 +604,10 @@ pub(crate) struct Publisher {
 }
 
 /// What a run left on disk.
-pub(crate) struct Ended {
-    pub(crate) published: Vec<ExtractedOutput>,
+pub struct Ended {
+    pub published: Vec<ExtractedOutput>,
     /// Outputs written in place that never published.
-    pub(crate) left_in_place: Vec<PathBuf>,
+    pub left_in_place: Vec<PathBuf>,
 }
 
 impl Ended {

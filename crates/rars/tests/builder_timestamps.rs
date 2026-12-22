@@ -226,6 +226,51 @@ fn fractional_mtime_survives_all_rar5_output_paths() {
     }
 }
 
+/// 1960-01-02 03:04:05.1234567 and 2200-01-02 03:04:05.1234567 UTC, which only FILETIME holds.
+const WIDE_TIMES: [i64; 2] = [-315_521_755, 7_258_215_845];
+
+#[test]
+fn a_rar5_time_past_32_bits_reads_back_everywhere_a_nearer_one_does() {
+    for seconds in WIDE_TIMES {
+        let time = at(seconds, 123_456_700);
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        builder
+            .add_bytes(b"file".to_vec(), vec![42; 2048], time, None)
+            .unwrap();
+        let member = only_member(builder.to_bytes().unwrap());
+        assert_eq!(member.meta.modification_time(), time);
+        assert_eq!(member.times().unwrap().modified, time);
+        let ticks = (seconds + 11_644_473_600) as u64 * 10_000_000 + 1_234_567;
+        assert_eq!(
+            member.meta.stored_modification_time(),
+            Some(rars::StoredTimestamp::Filetime(ticks))
+        );
+
+        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let mut seen = Vec::new();
+        archive
+            .extract_to(None, |meta| {
+                seen.push(meta.modified);
+                Ok(Box::new(std::io::sink()))
+            })
+            .unwrap();
+        let volumes: Vec<_> = builder
+            .volume_size(Some(512))
+            .build_volumes(None)
+            .unwrap()
+            .into_iter()
+            .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
+            .collect();
+        assert!(volumes.len() > 1);
+        rars::extract_volumes_to(&volumes, None, |meta| {
+            seen.push(meta.modified);
+            Ok(Box::new(std::io::sink()))
+        })
+        .unwrap();
+        assert_eq!(seen, [time, time]);
+    }
+}
+
 #[test]
 fn split_volume_extraction_retains_fractional_mtime() {
     let mut builder = Builder::new(ArchiveVersion::Rar50)

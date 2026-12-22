@@ -19,7 +19,7 @@ pub(crate) struct Cli {
     /// Worker threads for parallel compression and extraction (default: all available cores)
     #[arg(long, value_name = "N", global = true, value_parser = crate::parse_thread_count)]
     pub threads: Option<usize>,
-    /// Progress reporting mode for long-running operations
+    /// When to report progress on stderr; info has none to report
     #[arg(long, value_enum, default_value_t = ProgressMode::Auto, global = true)]
     pub progress: ProgressMode,
     #[command(subcommand)]
@@ -28,8 +28,11 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum ProgressMode {
+    /// On a terminal; add and delete also report milestones elsewhere
     Auto,
+    /// On a terminal or not
     Always,
+    /// Not at all
     Never,
 }
 
@@ -70,7 +73,7 @@ pub(crate) enum Command {
 
 #[derive(Args)]
 pub(crate) struct PasswordArgs {
-    /// Archive password (visible in process list — prefer --password-file or the TTY prompt)
+    /// Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)
     #[arg(short = 'p', long, value_name = "PASSWORD")]
     pub password: Option<String>,
     /// Read password from file ("-" for stdin); trailing newlines are stripped
@@ -248,6 +251,12 @@ pub(crate) struct ExtractArgs {
 pub(crate) struct RepairArgs {
     #[command(flatten)]
     pub password: PasswordArgs,
+    /// Replace the repaired archive or volumes if they exist, instead of refusing
+    ///
+    /// Volumes past the last one written are removed if they clearly belong
+    /// to the set being replaced; if that isn't clear, the repair is refused.
+    #[arg(long)]
+    pub overwrite: bool,
     /// Either <archive> <repaired-archive>, or <rar-parts-and-rev-files...> <outdir>
     #[arg(value_name = "PATH", required = true, num_args = 2..)]
     pub paths: Vec<std::path::PathBuf>,
@@ -317,6 +326,13 @@ pub(crate) struct AddArgs {
     /// Split archive into volumes of this size
     #[arg(long = "volume-size", value_name = "SIZE", value_parser = crate::parse_size_string)]
     pub volume_size: Option<usize>,
+    /// Replace the volume set if it exists, instead of refusing
+    ///
+    /// Volumes of the old set past the new one's last are removed if they
+    /// clearly belong to it. If that isn't clear, nothing is replaced. Encrypted
+    /// headers are read with the password given for the new set.
+    #[arg(long, requires = "volume_size")]
+    pub overwrite: bool,
     /// Delta filter with the given channel count (RAR 2.9+)
     #[arg(long = "delta-filter", value_name = "CHANNELS")]
     pub delta_filter: Option<usize>,

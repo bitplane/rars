@@ -382,6 +382,7 @@ impl FileHeader {
     /// Modification time in Unix seconds, using extraction's established
     /// base-header precedence and falling back to the extended time record.
     /// Unlike filesystem extraction metadata, this retains absent versus epoch.
+    /// One before 1970 or after 2106 is in [`Self::modification_filetime`] instead.
     pub fn modification_time(&self) -> Option<u32> {
         self.mtime.or(self.htime_mtime)
     }
@@ -395,11 +396,24 @@ impl FileHeader {
             .flatten()
     }
 
+    /// The modification time as a Windows FILETIME, for one
+    /// [`Self::modification_time`] can't hold.
+    pub fn modification_filetime(&self) -> Option<u64> {
+        if self.modification_time().is_some() {
+            return None;
+        }
+        match self.file_times?.modified? {
+            crate::file_times::RecordTime::WindowsFiletime(ticks) => Some(ticks),
+            crate::file_times::RecordTime::Unix { .. } => None,
+        }
+    }
+
     pub fn metadata(&self) -> ExtractedEntryMeta {
         ExtractedEntryMeta {
             name: self.name.clone(),
             file_time: self.modification_time(),
             mtime_refinement: self.modification_time_refinement(),
+            filetime: self.modification_filetime(),
             attr: self.attributes,
             host_os: self.host_os,
             is_directory: self.is_directory(),

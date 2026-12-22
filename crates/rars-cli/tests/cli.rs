@@ -756,8 +756,8 @@ fn a_member_with_no_name_is_skipped_and_the_solid_stream_stays_in_step() {
 }
 
 /// Issue #488: `test` checks the archive comment, and fails on a damaged one,
-/// as unrar does. A RAR 5 comment's checksum is checked too. `info` still
-/// shows a RAR 5 comment whose checksum is wrong, with a warning.
+/// as unrar does. A RAR 5 comment's checksum is checked too. `info` lists the
+/// members with a warning, and still shows a RAR 5 comment.
 #[test]
 fn test_fails_on_a_damaged_archive_comment() {
     let dir = scratch("damaged-comment");
@@ -812,12 +812,23 @@ fn test_fails_on_a_damaged_archive_comment() {
         );
         assert_eq!(stdout(&output).lines().count(), 5, "{version:?}");
 
-        if version == rars::ArchiveVersion::Rar50 {
-            let output = run(rars().arg("info").arg(&path));
-            assert!(stdout(&output).contains("a comment long enough"));
+        for verbose in [None, Some("--verbose")] {
+            let output = run(rars().arg("info").args(verbose).arg(&path));
+            let listed = stdout(&output);
             let errors = stderr(&output);
-            assert!(errors.contains("archive comment in"), "{errors}");
-            assert!(errors.contains("checksum mismatch"), "{errors}");
+            for (name, _) in salvage_members() {
+                assert!(listed.contains(&name), "{version:?}: {listed}");
+            }
+            if version == rars::ArchiveVersion::Rar50 {
+                assert!(listed.contains("a comment long enough"));
+                assert!(errors.contains("archive comment in"), "{errors}");
+                assert!(errors.contains("checksum mismatch"), "{errors}");
+            } else {
+                assert!(
+                    errors.contains("warning: failed to decode archive comment"),
+                    "{errors}"
+                );
+            }
         }
     }
 }
@@ -1391,6 +1402,70 @@ fn stored_legacy_volumes_refuse_unnameable_sets_before_writing() {
     assert_eq!(left, ["payload.bin"]);
 }
 
+/// `info` lists the members of an archive whose comment needs a password, and
+/// exits 3, whatever else it reads after it.
+#[test]
+fn info_lists_past_an_encrypted_comment() {
+    let dir = scratch("info-encrypted-comment");
+    let path = dir.join("comment.rar");
+    let entries = [
+        (
+            b"CMT".as_slice(),
+            b"a note".as_slice(),
+            Some(b"secret".as_slice()),
+        ),
+        (b"plain.txt", b"hello", None),
+    ];
+    let mut bytes = rar15_40::write_stored_archive(
+        &entries.map(|(name, data, password)| rar15_40::StoredEntry {
+            name,
+            data,
+            file_time: 0,
+            file_attr: 0,
+            host_os: 3,
+            password,
+            file_comment: None,
+        }),
+        rar15_40::WriterOptions::new(rars::ArchiveVersion::Rar29, rars::FeatureSet::store_only()),
+    )
+    .unwrap();
+    // A comment's service block has the layout of a file block.
+    let archive = rar15_40::Archive::parse(&bytes).unwrap();
+    let block = archive.files().find(|file| file.name == b"CMT").unwrap();
+    let block = block.block.offset;
+    assert_eq!(bytes[block + 2], 0x74);
+    bytes[block + 2] = 0x7a;
+    let size = usize::from(u16::from_le_bytes([bytes[block + 5], bytes[block + 6]]));
+    let crc = rars::crc32::crc32(&bytes[block + 2..block + size]) as u16;
+    bytes[block..block + 2].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+
+    let limited = fixture_rar50("with_comment.rar");
+    for verbose in [None, Some("--verbose")] {
+        for password in [None, Some("wrong")] {
+            let mut command = rars();
+            command.args(["info", "--max-member-output-bytes", "6"]);
+            command.args(verbose);
+            if let Some(password) = password {
+                command.args(["--password", password]);
+            }
+            let output = command.arg(&path).arg(&limited).output().unwrap();
+            let errors = stderr(&output);
+            assert_eq!(output.status.code(), Some(3), "{errors}");
+            assert!(errors.contains("password"), "{errors}");
+            let listed = stdout(&output);
+            assert!(listed.contains("plain.txt"), "{listed}");
+            assert!(listed.contains("hello.txt"), "{listed}");
+        }
+        let output = run(rars()
+            .args(["info", "--password", "secret"])
+            .args(verbose)
+            .arg(&path));
+        assert!(stdout(&output).to_lowercase().contains("comment: a note"));
+        assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    }
+}
+
 #[test]
 fn info_reports_comment_output_limits_for_every_archive_family() {
     for path in [
@@ -1791,7 +1866,7 @@ fn streaming_input_permission_failures_preserve_existing_archives() {
         let mut command = rars();
         command.args(["add", "--format", format, "--store"]);
         if volume {
-            command.args(["--volume-size", "256"]);
+            command.args(["--volume-size", "256", "--overwrite"]);
         }
         let output = command.arg(&archive).arg(&source).output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
@@ -1925,7 +2000,7 @@ fn coding_conflict_diagnostics_refuse_before_replacing_an_archive() {
 }
 
 #[test]
-fn duplicate_archive_entries_are_refused_even_when_overwriting_is_allowed() {
+fn duplicate_archive_entries_go_by_the_overwrite_policy() {
     let root = scratch("duplicate-archive-entry-paths");
     let entries = [
         StoredEntry {
@@ -1971,25 +2046,84 @@ fn duplicate_archive_entries_are_refused_even_when_overwriting_is_allowed() {
     for (format, bytes) in [("legacy", legacy), ("modern", modern)] {
         let archive = root.join(format!("duplicates-{format}.rar"));
         fs::write(&archive, bytes).unwrap();
-        let destination = root.join(format!("out-{format}"));
-        let output = rars()
-            .args(["extract", "--overwrite", "always"])
-            .arg(&archive)
-            .arg(&destination)
-            .output()
+        for (policy, code, files) in [
+            // The first copy was verified before its duplicate was refused.
+            ("never", 1, &[("duplicate.txt", "first contents")][..]),
+            ("always", 0, &[("duplicate.txt", "second contents")]),
+            (
+                "rename",
+                0,
+                &[
+                    ("duplicate.txt", "first contents"),
+                    ("duplicate(1).txt", "second contents"),
+                ],
+            ),
+        ] {
+            for in_place in [&[][..], &["--in-place"]] {
+                let destination = root.join(format!("out-{format}-{policy}-{}", in_place.len()));
+                let output = rars()
+                    .args(["extract", "--overwrite", policy])
+                    .args(in_place)
+                    .arg(&archive)
+                    .arg(&destination)
+                    .output()
+                    .unwrap();
+                let context = format!("{format} {policy} {in_place:?}: {}", stderr(&output));
+                assert_eq!(output.status.code(), Some(code), "{context}");
+                assert_eq!(
+                    code == 1,
+                    stderr(&output)
+                        .contains("multiple archive entries map to the same output path"),
+                    "{context}"
+                );
+                for (name, data) in files {
+                    assert_eq!(
+                        fs::read_to_string(destination.join(name)).unwrap(),
+                        *data,
+                        "{context}"
+                    );
+                }
+                assert_eq!(
+                    fs::read_dir(&destination).unwrap().count(),
+                    files.len(),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_output_names_its_path_or_member() {
+    let root = scratch("refused-outputs");
+    let archive = root.join("below-a-file.rar");
+    let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar50);
+    for name in ["plain", "plain/below"] {
+        builder
+            .add_bytes(name.as_bytes().to_vec(), b"data".to_vec(), None, None)
             .unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert!(
-            stderr(&output).contains("multiple archive entries map to the same output path"),
-            "{}",
+    }
+    fs::write(&archive, builder.to_bytes().unwrap()).unwrap();
+    for in_place in [&[][..], &["--in-place"]] {
+        let extract = |out: &Path| {
+            let output = rars()
+                .arg("x")
+                .args(in_place)
+                .args([&archive, out])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
             stderr(&output)
-        );
-        // The first copy was verified before its duplicate was refused.
-        assert_eq!(
-            fs::read(destination.join("duplicate.txt")).unwrap(),
-            b"first contents"
-        );
-        assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+        };
+        let out = root.join(format!("out-{}", in_place.len()));
+        // The second member needs a directory where the first one's file is.
+        let errors = extract(&out);
+        assert!(errors.contains("'plain/below'"), "{errors}");
+        assert_eq!(fs::read(out.join("plain")).unwrap(), b"data");
+        // The first member's own output is in its way now.
+        let errors = extract(&out);
+        let taken = format!("{} already exists", out.join("plain").display());
+        assert!(errors.contains(&taken), "{errors}");
     }
 }
 
@@ -2050,6 +2184,87 @@ fn missing_password_file_refuses_add_without_replacing_the_archive() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 }
 
+/// The files in `dir` with their contents.
+fn contents(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            (name, fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn a_volume_set_is_replaced_only_when_asked_and_then_whole() {
+    for (format, first) in [
+        ("rar14", "set.rar"),
+        ("rar29", "set.rar"),
+        ("rar50", "set.part01.rar"),
+    ] {
+        let root = scratch("overwrite-volume-set");
+        let set = root.join("set");
+        fs::create_dir(&set).unwrap();
+        let add = |name: &str, len: usize, flags: &[&str]| {
+            let source = root.join(name);
+            fs::write(&source, deterministic_noise(len)).unwrap();
+            rars()
+                .args(["a", "--format", format, "--volume-size", "1k"])
+                .args(flags)
+                .arg(set.join("set.rar"))
+                .arg(&source)
+                .output()
+                .unwrap()
+        };
+        succeeded(add("long", 5000, &[]));
+        let long = contents(&set);
+        assert!(long.len() >= 5, "{format}: {}", long.len());
+
+        let refused = add("short", 1500, &[]);
+        assert_eq!(refused.status.code(), Some(1), "{format}");
+        assert!(stderr(&refused).contains("--overwrite"), "{format}");
+        assert!(
+            contents(&set) == long,
+            "{format}: a refusal changed the set"
+        );
+
+        // Something else under the name of a volume neither set wrote.
+        let stray = set.join(if format == "rar50" {
+            "set.part20.rar"
+        } else {
+            "set.r20"
+        });
+        fs::write(&stray, b"not of the set").unwrap();
+        let before = contents(&set);
+        let refused = add("short", 1500, &["--overwrite"]);
+        assert_eq!(refused.status.code(), Some(1), "{format}");
+        let text = stderr(&refused);
+        assert!(text.contains(&stray.display().to_string()), "{text}");
+        assert!(
+            contents(&set) == before,
+            "{format}: a refusal changed the set"
+        );
+        fs::remove_file(&stray).unwrap();
+
+        succeeded(add("short", 1500, &["--overwrite"]));
+        let short = contents(&set);
+        assert_eq!(short.len(), 2, "{format}: {:?}", short.keys());
+        let test = run(rars().arg("test").arg(set.join(first)));
+        assert_eq!(stdout(&test), "OK short\n", "{format}");
+        // Without the first volume the rest of the set still refuses.
+        fs::remove_file(set.join(first)).unwrap();
+        assert_eq!(add("short", 1500, &[]).status.code(), Some(1), "{format}");
+        assert_eq!(contents(&set).len(), 1, "{format}");
+    }
+    let output = rars()
+        .args(["a", "--overwrite", "set.rar", "file"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--volume-size"));
+}
+
 #[test]
 fn legacy_volume_name_exhaustion_preserves_existing_archives() {
     let root = scratch("legacy-volume-name-exhaustion");
@@ -2063,6 +2278,7 @@ fn legacy_volume_name_exhaustion_preserves_existing_archives() {
     let output = rars()
         .args([
             "add",
+            "--overwrite",
             "--format",
             "rar14",
             "--store",
@@ -3194,6 +3410,67 @@ fn add_progress_modes_are_plain_when_stderr_is_captured() {
     assert!(always_stderr.contains("progress: Scanning inputs"));
     assert!(!always_stderr.contains('\x1b'));
     assert!(!always_stderr.contains('\r'));
+}
+
+#[test]
+fn reading_commands_report_progress_only_when_asked_off_a_terminal() {
+    let dir = scratch("read-progress-modes");
+    let (first, second) = (dir.join("first.bin"), dir.join("second.bin"));
+    fs::write(&first, vec![b'x'; 3 << 20]).unwrap();
+    fs::write(&second, vec![b'y'; 1 << 20]).unwrap();
+    for (format, volumes) in [("rar29", false), ("rar50", false), ("rar50", true)] {
+        let root = dir.join(format!("{format}-{volumes}"));
+        fs::create_dir(&root).unwrap();
+        let mut add = rars();
+        add.args([
+            "a",
+            "--format",
+            format,
+            "--store",
+            "--recovery-percent",
+            "5",
+        ]);
+        let archive = if volumes {
+            add.args(["--volume-size", "1m"]);
+            root.join("set.part01.rar")
+        } else {
+            root.join("set.rar")
+        };
+        run(add.arg(root.join("set.rar")).args([&first, &second]));
+        for mode in ["auto", "never", "always"] {
+            let command = |name: &str| {
+                let mut command = rars();
+                command.args(["--progress", mode, name]).arg(&archive);
+                command
+            };
+            let test = run(&mut command("test"));
+            assert_eq!(stdout(&test), "OK first.bin\nOK second.bin\n");
+            let extract = run(command("x").arg(root.join(mode)));
+            assert_eq!(stdout(&extract), "x first.bin\nx second.bin\n");
+            let mut outputs = vec![("Testing", test), ("Extracting", extract)];
+            if !volumes {
+                let repaired = root.join(format!("{mode}.rar"));
+                outputs.push(("Repairing", run(command("repair").arg(repaired))));
+            }
+            for (verb, output) in outputs {
+                let text = stderr(&output);
+                if mode != "always" {
+                    assert!(!text.contains("progress:"), "{verb} {mode}: {text}");
+                    continue;
+                }
+                assert!(
+                    text.contains(&format!("progress: {verb} archive\n")),
+                    "{text}"
+                );
+                assert!(text.contains(" complete\n"), "{text}");
+                if verb != "Repairing" {
+                    // Three of the four mebibytes are the first member's.
+                    assert!(text.contains(&format!("progress: 70% {verb}: ")), "{text}");
+                }
+                assert!(!text.contains(['\x1b', '\r', '\x08']), "{text}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -5378,6 +5655,30 @@ fn a_gap_in_old_style_volume_names_is_reported_as_the_volumes_missing() {
 }
 
 #[test]
+fn a_gap_after_a_self_extracting_first_volume_is_reported_from_any_volume() {
+    let source = scratch("partial-set-sfx-source");
+    let (volumes, _) = partial_set_fixture(&source, "rar15");
+    let root = scratch("partial-set-sfx");
+    let mut first = b"MZ".to_vec();
+    first.resize(64, 0);
+    first.extend(fs::read(&volumes[0]).unwrap());
+    fs::write(root.join("set.exe"), first).unwrap();
+    for name in ["set.r00", "set.r02"] {
+        fs::copy(source.join(name), root.join(name)).unwrap();
+    }
+    fs::write(root.join("set.z01"), b"a split zip's").unwrap();
+    let outputs = ["set.exe", "set.r00", "set.r02"].map(|name| {
+        let test = rars().arg("test").arg(root.join(name)).output().unwrap();
+        assert!(!test.status.success(), "{name}: {}", stdout(&test));
+        (stdout(&test), stderr(&test))
+    });
+    let missing = format!("volume '{}' is missing", root.join("set.r01").display());
+    assert!(outputs[0].1.contains(&missing), "{}", outputs[0].1);
+    assert_eq!(outputs[1], outputs[0]);
+    assert_eq!(outputs[2], outputs[0]);
+}
+
+#[test]
 fn a_gap_that_no_member_crosses_only_warns() {
     for format in ["rar15", "rar29", "rar50"] {
         let root = scratch("partial-set-clean-gap");
@@ -5739,7 +6040,10 @@ fn repair_reports_rebuilt_recovery_and_end_records() {
         let input = dir.join("damaged.rar");
         let output = dir.join("repaired.rar");
         fs::write(&input, damaged).unwrap();
-        let command = run(rars().arg("repair").arg(&input).arg(&output));
+        let command = run(rars()
+            .args(["repair", "--overwrite"])
+            .arg(&input)
+            .arg(&output));
         let command = stdout(&command);
         assert!(command.starts_with(message), "{command}");
         assert_eq!(fs::read(&output).unwrap(), original);

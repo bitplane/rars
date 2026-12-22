@@ -24,7 +24,9 @@ pub(crate) fn open_output_writer(
     overwrite: OverwritePolicy,
     renames: &mut crate::output_staging::RenameCounters,
 ) -> crate::Result<(PathBuf, Box<dyn std::io::Write + Send>)> {
-    let mut out_path = checked_output_path(out_dir, relative)?;
+    let checked =
+        || crate::output_staging::checked_destination_path(out_dir, relative, directory, overwrite);
+    let mut out_path = checked()?;
     if directory {
         fs::create_dir_all(&out_path)?;
         return Ok((out_path, Box::new(std::io::sink())));
@@ -34,16 +36,25 @@ pub(crate) fn open_output_writer(
             .parent()
             .expect("validated output path has a parent"),
     )?;
-    out_path = checked_output_path(out_dir, relative)?;
+    out_path = checked()?;
     let (out_path, file) = crate::output_staging::open_in_place(&out_path, overwrite, renames)?;
     Ok((out_path, Box::new(file)))
 }
 
+/// Restores every output's time and mode that it can, and returns the first failure.
 pub fn restore_output_metadata(outputs: &[ExtractedOutput]) -> std::io::Result<()> {
-    let restored: Vec<_> = outputs
+    // Only the last of the outputs on one path is there still. One replaced by
+    // a link is not restored through it, whatever name the link came by.
+    let mut last = std::collections::HashSet::new();
+    let mut restored: Vec<_> = outputs
         .iter()
-        .filter(|output| output.restore_metadata)
+        .rev()
+        .filter(|output| last.insert(&output.path) && output.restore_metadata)
+        .filter(|output| {
+            !fs::symlink_metadata(&output.path).is_ok_and(|metadata| metadata.is_symlink())
+        })
         .collect();
+    restored.reverse();
     let mut modes = crate::output_modes::PathModes::default();
     for output in restored.iter().filter(|output| output.restore_mode) {
         modes.record(output.path.clone(), &output.meta);
@@ -54,8 +65,9 @@ pub fn restore_output_metadata(outputs: &[ExtractedOutput]) -> std::io::Result<(
         times.opened(output.path.clone(), &output.meta);
     }
     times.finish();
-    times.restore()?;
-    modes.restore()
+    // Times first: setting one opens its file, which its mode can deny.
+    let times = times.restore();
+    times.and(modes.restore())
 }
 
 /// The modified time and mode a regular file can take before it is
@@ -211,14 +223,10 @@ impl Drop for StagedFile {
     }
 }
 
-pub(crate) fn checked_output_path(out_dir: &Path, rel: &Path) -> crate::Result<PathBuf> {
-    crate::filename::checked_output_path(out_dir, rel)
-}
-
-/// Names the member an unsafe path belongs to; the walks' own errors don't.
+/// Names the member an unsafe path or an I/O error belongs to.
 pub(crate) fn refused_path(error: Error, name: &[u8]) -> Error {
     match error {
-        Error::UnsafePath(_) => crate::output_staging::refused_output(error, name),
+        Error::UnsafePath(_) | Error::Io(_) => crate::output_staging::refused_output(error, name),
         other => other,
     }
 }

@@ -13,6 +13,7 @@ use crate::key_cache::KeyCache;
 use crate::password_check::PasswordVerdict;
 use crate::resync::{salvage_skips, salvage_stops, unreadable, Resync, SIZES_PAST_END};
 pub(crate) use crate::source::ArchiveSource;
+use crate::timestamp::{FILETIME_TICKS_PER_SECOND, FILETIME_UNIX_EPOCH_SECONDS};
 use crate::truncation::{TruncatedBlock, Truncation};
 use crate::version::ArchiveFamily;
 use std::fs::File;
@@ -249,6 +250,7 @@ pub struct FileHeader {
     pub attributes: u64,
     pub mtime: Option<u32>,
     /// Modification time from the `FHEXTRA_HTIME` record, in Unix seconds.
+    /// `None` when it doesn't fit them; `file_times` has it then.
     ///
     /// Separate from `mtime`, which is the optional base-header field. Modern
     /// WinRAR writes the time here and leaves that field out: 39 of the 40
@@ -436,6 +438,9 @@ pub struct ExtractedEntryMeta {
     /// Unix modification time in seconds; absence is distinct from epoch.
     pub file_time: Option<u32>,
     pub mtime_refinement: Option<crate::TimeRefinement>,
+    /// The modification time as a Windows FILETIME, when it is outside the
+    /// range of `file_time`, which is then `None`.
+    pub filetime: Option<u64>,
     pub attr: u64,
     pub host_os: u64,
     pub is_directory: bool,
@@ -2336,8 +2341,10 @@ fn parse_htime_mtime(
         (seconds, nanos)
     } else {
         let ticks = u64::from_le_bytes(data.get(at..at + 8)?.try_into().expect("eight-byte slice"));
-        let seconds = u32::try_from((ticks / 10_000_000).checked_sub(11_644_473_600)?).ok()?;
-        (seconds, Some(((ticks % 10_000_000) * 100) as u32))
+        let seconds =
+            (ticks / FILETIME_TICKS_PER_SECOND).checked_sub(FILETIME_UNIX_EPOCH_SECONDS)?;
+        let nanos = ((ticks % FILETIME_TICKS_PER_SECOND) * 100) as u32;
+        (u32::try_from(seconds).ok()?, Some(nanos))
     };
     Some((
         seconds,

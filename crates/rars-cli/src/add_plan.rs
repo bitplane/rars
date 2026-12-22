@@ -614,7 +614,10 @@ mod tests {
         };
 
         let mut suggestions = 0;
-        for (flag_sets, volumes) in [(FLAGS, &[][..]), (VOLUME_FLAGS, &["--volume-size", "4k"])] {
+        for (flag_sets, volumes) in [
+            (FLAGS, &[][..]),
+            (VOLUME_FLAGS, &["--volume-size", "4k", "--overwrite"]),
+        ] {
             for (index, first) in flag_sets.iter().enumerate() {
                 for second in &flag_sets[index..] {
                     let mut flags = first.to_vec();

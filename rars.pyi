@@ -350,7 +350,13 @@ class RarFile:
         volumes: list[_Source] | tuple[_Source, ...] | None = None,
         salvage: bool = False,
     ) -> Self:
-        """`salvage=True` reads what survives. Opening reads past damaged headers (see
+        """Given the path of any volume of a set, reads the whole set: a later volume's path
+        opens the first, as long as it and every volume between them are beside it, and
+        the volumes after it are found by name when a call needs them. With `volumes` the
+        set is `source` and those. `first_volume_only=True` reads just the file given,
+        whichever volume it is.
+
+        `salvage=True` reads what survives. Opening reads past damaged headers (see
         `header_damage`), lists a member the file is cut short inside (see `truncation`),
         and reads a volume set that begins late or ends early, leaving out the split
         members it holds only part of (see `incomplete_members`). Every later call
@@ -360,10 +366,6 @@ class RarFile:
         A wrong `password` raises `BadPassword` here only when the headers are encrypted.
         Otherwise reading a member it doesn't open raises it, since members can have
         different passwords; `check_password` tells beforehand whether a password fits.
-
-        The path of a set's first volume brings the later ones found beside it, unless
-        `first_volume_only=True`. A later volume's path opens that volume alone, where the
-        `rars` and `unrars` commands read the whole set.
 
         `mode` may only be `"r"`, as `RarFile` only reads; `RarBuilder` writes."""
     @property
@@ -459,7 +461,9 @@ class RarFile:
         was delivered for it, unless it failed on its password.
         `restore_modes` sets the recorded modes on Unix, and 0o444 on a DOS read-only file.
         `overwrite` is False (the default) to refuse an existing file, True to replace it,
-        or `"rename"` to write beside it as `name(N).ext`.
+        or `"rename"` to write beside it as `name(N).ext`. A symlink there is replaced itself,
+        never followed. Members that repeat a name are likewise refused, the last kept, or
+        numbered.
         `symlinks` chooses which symlinks and junctions are made, `"inside"` by default; see
         `Symlinks`.
         `mark_of_the_web` chooses what of the archive's Mark of the Web each extracted file
@@ -479,7 +483,8 @@ class RarFile:
         """`on_member_error` carries on past each member that fails, calling it with the
         error, whose `member` names it; raise from it to stop. An I/O error still raises.
         So does a wrong password, unless it is known to open something else: any member of
-        a RAR 5 archive, or the headers or an earlier member of an older one."""
+        a RAR 5 archive, or the headers or an earlier member of an older one. The archive
+        comment isn't tested."""
     @property
     def truncation(self) -> Truncation | None:
         """Where the file ends early, or None. With `salvage=True`, the first volume read that does."""
@@ -490,14 +495,17 @@ class RarFile:
     def header_damage(self) -> list[HeaderDamage]:
         """The damaged headers `salvage=True` read past, in file order; empty without it."""
     @property
-    def comment(self) -> bytes | None: ...
+    def comment(self) -> bytes | None:
+        """The archive comment, as `read_comment` returns it."""
     def read_comment(
         self,
         *,
         password: _Password | None = None,
         options: ReadOptions | None = None,
         cancellation: CancellationToken | None = None,
-    ) -> bytes | None: ...
+    ) -> bytes | None:
+        """The archive comment. Only a RAR 1.5-4 comment's checksum is checked, so a damaged
+        RAR 5 one can come back altered."""
     @property
     def needs_password(self) -> bool: ...
     def member_comment(

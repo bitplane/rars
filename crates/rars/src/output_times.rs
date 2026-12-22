@@ -42,7 +42,8 @@ impl OutputTimes {
         self.completed.extend(self.current.take());
     }
 
-    /// Sets the completed outputs' times: files first, then directories deepest first.
+    /// Sets the completed outputs' times: files first, then directories deepest
+    /// first. Goes past one it can't set, and returns the first failure.
     pub fn restore(&self) -> std::io::Result<()> {
         let mut outputs: Vec<_> = self.completed.iter().collect();
         outputs.sort_by_key(|output| {
@@ -51,10 +52,11 @@ impl OutputTimes {
                 std::cmp::Reverse(output.path.components().count()),
             )
         });
+        let mut restored = Ok(());
         for output in outputs {
-            set_modified_time(&output.path, output.modified)?;
+            restored = restored.and(set_modified_time(&output.path, output.modified));
         }
-        Ok(())
+        restored
     }
 }
 

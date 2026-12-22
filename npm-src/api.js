@@ -150,13 +150,18 @@ export function createApi(runtime) {
 
     static async open(input, options) {
       const operation = operationOptions(options);
+      const { firstVolumeOnly } = operation;
+      if (firstVolumeOnly != null && typeof firstVolumeOnly !== "boolean") {
+        throw new RarError("INVALID_OPTION", "firstVolumeOnly must be a boolean");
+      }
       const sources = await runtime.prepareArchiveSources(input);
       const result = await runtime.request("open", {
         sources,
+        firstVolumeOnly,
         readOptions: readOptions(operation),
         password: operation.password,
       }, operation);
-      // A path to a set's first volume comes back with the later volumes found beside it.
+      // A path to any volume of a set comes back with the whole set, as found beside it.
       return new RarArchive(result.sources ?? sources, operation.password, result, readOptions(operation));
     }
 

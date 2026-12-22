@@ -258,6 +258,23 @@ try {
     assert.equal(await readFile(path.join(out, "linked.sh"), "utf8"), "run");
   }
   console.log("npm Node extraction and output work without hard links");
+
+  // 255 bytes is the longest name most file systems allow.
+  const long = path.join(temporary, "long");
+  const longNode = await stageNodeAdapter(path.join(temporary, "long-names"));
+  await writeFile(path.join(longNode, "wasm", "rars_wasm.js"),
+    `module.exports = require(${JSON.stringify(fileURLToPath(builtWasm))});\n`);
+  const { RarArchive, RarWriter: Writer } = await import(pathToFileURL(path.join(longNode, "index.js")));
+  await mkdir(long);
+  const name = `${"n".repeat(251)}.rar`;
+  await new Writer().add(name, "inner").writeTo(path.join(long, name));
+  const archive = await RarArchive.open(await readFile(path.join(long, name)));
+  const out = path.join(long, "out");
+  assert.deepEqual(await archive.extractAll(out), [path.join(out, name)]);
+  assert.equal(await readFile(path.join(out, name), "utf8"), "inner");
+  assert.deepEqual(await readdir(out), [name], "no temporary file is left");
+  assert.deepEqual((await readdir(long)).sort(), [name, "out"].sort());
+  console.log("npm Node output takes names as long as the file system allows");
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }

@@ -93,15 +93,13 @@
       "error": "invalid"
     },
     {
-      "name": "a file repeating a directory's stored path is refused under rename",
+      "name": "a file repeating a directory's stored path is written beside it under rename",
       "members": [{ "directory": "d" }, { "file": "d", "data": "f", "repeat": true }],
       "options": { "overwrite": "rename" },
-      "tree": { "d": { "directory": true } },
-      "error": "invalid"
+      "tree": { "d": { "directory": true }, "d(1)": "f" }
     },
     {
       "name": "a file repeating a directory's stored path fails under overwrite",
-      "windows": "staging by path refuses a repeated stored path under overwrite",
       "members": [{ "directory": "d" }, { "file": "d", "data": "f", "repeat": true }],
       "options": { "overwrite": true },
       "tree": { "d": { "directory": true } },
@@ -125,18 +123,16 @@
       "error": "invalid"
     },
     {
-      "name": "a repeated stored path is refused under rename",
+      "name": "a repeated stored path is numbered under rename",
       "members": [
         { "file": "a/readme.txt", "data": "first" },
         { "file": "a/readme.txt", "data": "second", "repeat": true }
       ],
       "options": { "overwrite": "rename" },
-      "tree": { "a": { "directory": true }, "a/readme.txt": "first" },
-      "error": "invalid"
+      "tree": { "a": { "directory": true }, "a/readme.txt": "first", "a/readme(1).txt": "second" }
     },
     {
       "name": "a repeated stored path replaces the earlier one under overwrite",
-      "windows": "staging by path refuses a repeated stored path under overwrite",
       "members": [
         { "file": "a/readme.txt", "data": "first" },
         { "file": "a/readme.txt", "data": "second", "repeat": true }
@@ -154,6 +150,77 @@
       "options": {},
       "tree": { "a.txt": "a" },
       "error": "invalid"
+    },
+    {
+      "name": "a link repeating a file's stored path replaces it under overwrite",
+      "unix": true,
+      "members": [
+        { "file": "a.txt", "data": "a" },
+        { "file": "b.txt", "data": "b" },
+        { "symlink": "a.txt", "target": "b.txt", "repeat": true }
+      ],
+      "options": { "overwrite": true },
+      "tree": { "a.txt": { "symlink": "b.txt" }, "b.txt": "b" }
+    },
+    {
+      "name": "a link repeating a file's stored path is numbered under rename",
+      "unix": true,
+      "members": [
+        { "file": "a.txt", "data": "a" },
+        { "file": "b.txt", "data": "b" },
+        { "symlink": "a.txt", "target": "b.txt", "repeat": true }
+      ],
+      "options": { "overwrite": "rename" },
+      "tree": { "a.txt": "a", "a(1).txt": { "symlink": "b.txt" }, "b.txt": "b" }
+    },
+    {
+      "name": "a file repeating a link's stored path replaces the link under overwrite",
+      "unix": true,
+      "members": [
+        { "file": "a.txt", "data": "a" },
+        { "symlink": "l.txt", "target": "a.txt" },
+        { "file": "l.txt", "data": "l", "repeat": true }
+      ],
+      "options": { "overwrite": true },
+      "tree": { "a.txt": "a", "l.txt": "l" }
+    },
+    {
+      "name": "a file replaces a symlink already there under overwrite, not its target",
+      "unix": true,
+      "existing": { "kept.txt": "kept", "l.txt": { "symlink": "kept.txt" } },
+      "members": [{ "file": "l.txt", "data": "l" }],
+      "options": { "overwrite": true },
+      "tree": { "kept.txt": "kept", "l.txt": "l" }
+    },
+    {
+      "name": "a file goes beside a symlink already there under rename",
+      "unix": true,
+      "existing": { "kept.txt": "kept", "l.txt": { "symlink": "kept.txt" } },
+      "members": [{ "file": "l.txt", "data": "l" }],
+      "options": { "overwrite": "rename" },
+      "tree": { "kept.txt": "kept", "l.txt": { "symlink": "kept.txt" }, "l(1).txt": "l" }
+    },
+    {
+      "name": "a symlink replaces one already there under overwrite",
+      "unix": true,
+      "existing": { "kept.txt": "kept", "l.txt": { "symlink": "kept.txt" } },
+      "members": [{ "symlink": "l.txt", "target": "new.txt" }],
+      "options": { "overwrite": true },
+      "tree": { "kept.txt": "kept", "l.txt": { "symlink": "new.txt" } }
+    },
+    {
+      "name": "a symlink climbing out of a name an earlier link took is left out",
+      "unix": true,
+      "members": [
+        { "symlink": "d/e/k", "target": ".." },
+        { "symlink": "d/e/s", "target": "k/../secret" }
+      ],
+      "options": { "overwrite": true },
+      "tree": {
+        "d": { "directory": true },
+        "d/e": { "directory": true },
+        "d/e/k": { "symlink": ".." }
+      }
     },
     {
       "name": "a repeated flattened name is refused by default",
@@ -270,6 +337,20 @@
       "tree": {
         "d": { "directory": true, "mtime": 1500000000 },
         "d/a.txt": { "data": "a", "mtime": 1600000000 }
+      }
+    },
+    {
+      "name": "times before 1970 and after 2106 are restored",
+      "members": [
+        { "directory": "d", "mtime": -315521755 },
+        { "file": "d/early.txt", "data": "a", "mtime": -315521755 },
+        { "file": "d/late.txt", "data": "b", "mtime": 7258215845 }
+      ],
+      "options": {},
+      "tree": {
+        "d": { "directory": true, "mtime": -315521755 },
+        "d/early.txt": { "data": "a", "mtime": -315521755 },
+        "d/late.txt": { "data": "b", "mtime": 7258215845 }
       }
     },
     {

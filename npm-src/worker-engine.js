@@ -102,11 +102,55 @@ function metadata(archive, password, options) {
   };
 }
 
-// A set opened from its first volume's path finds the later ones by the names the core
-// gives them, as Python and the CLI do, and stops at the first that isn't there, which
+// The archive at `source`, or the first of its set where that and every volume between
+// them are beside it.
+async function openFirstVolume(wasm, source, password, platform, options) {
+  const archive = new wasm.RarFile(await platform.readFile(source.path), password, options);
+  let first;
+  try {
+    if (archive.isVolume && archive.isFirstVolume !== true) {
+      first = await firstVolume(wasm, archive, source, password, platform, options);
+    }
+  } catch (error) {
+    archive.free();
+    throw error;
+  }
+  if (first === undefined) return { archive, source };
+  archive.free();
+  return first;
+}
+
+async function firstVolume(wasm, archive, source, password, platform, options) {
+  const name = wasm.firstVolumeName(platform.baseName(source.path), await platform.siblings(source.path));
+  if (name === undefined) return undefined;
+  const file = platform.sibling(source.path, name);
+  // A self-extracting first volume shares its extension with other programs.
+  if (!/\.rar$/i.test(name)
+      && !wasm.isRarFileSfx(await platform.readPrefix(file, wasm.sfxProbeBytes()))) return undefined;
+  let first;
+  try {
+    first = new wasm.RarFile(await platform.readFile(file), password, options);
+  } catch (error) {
+    // The caller named another file.
+    if (typeof error?.code === "string" && error.syscall === undefined) {
+      error.message += `: ${file}`;
+      error.details = { ...error.details, path: file };
+    }
+    throw error;
+  }
+  // A file of another set may have the name.
+  if (first.isVolume && first.isFirstVolume !== false && first.family === archive.family) {
+    return { archive: first, source: { kind: "path", path: file } };
+  }
+  first.free();
+  return undefined;
+}
+
+// A set opened from the path of any of its volumes finds the later ones by the names the
+// core gives them, as Python and the CLI do, and stops at the first that isn't there, which
 // it returns as `notFound` so a missing volume can be named.
-async function discoverVolumes(wasm, source, password, platform, options) {
-  const first = new wasm.RarFile(await platform.readFile(source.path), password, options);
+async function discoverVolumes(wasm, given, password, platform, options) {
+  const { archive: first, source } = await openFirstVolume(wasm, given, password, platform, options);
   try {
     // Undefined when the headers can't tell, as in RAR 1.3 to 2.0 sets.
     if (!first.isVolume || first.isFirstVolume === false) return { sources: [source] };
@@ -271,7 +315,8 @@ export function startWorker(port, wasm, platform) {
       if (operation === "open" || operation === "read" || operation === "readMany"
           || operation === "test" || operation === "readComment" || operation === "readMemberComment"
           || operation === "extract" || operation === "readLink") {
-        if (operation === "open" && payload.sources.length === 1 && payload.sources[0]?.kind === "path") {
+        if (operation === "open" && !payload.firstVolumeOnly
+            && payload.sources.length === 1 && payload.sources[0]?.kind === "path") {
           ({ sources: payload.sources, notFound } = await discoverVolumes(
             wasm, payload.sources[0], payload.password, platform, payload.readOptions));
         }

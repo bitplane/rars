@@ -1,6 +1,10 @@
-//! The names RAR gives the volumes of a set, derived from the first volume's path.
+//! The names RAR gives the volumes of a set: derived from the first volume's path, and found
+//! again from any volume's.
 
 use crate::ArchiveVersion;
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +103,188 @@ pub fn parse(path: &Path) -> Option<VolumeName<'_>> {
         width,
         self_extracting,
     })
+}
+
+/// The set `volume` belongs to: the files beside it named as its volumes, in volume order.
+///
+/// Every volume of a set finds the same files. Volumes that are missing are passed over, which
+/// [`VolumeName::index`] of each path tells. Only names are read, but for a self-extracting first
+/// volume: `.exe` and `.sfx` files are other programs' too, so one that `volume` doesn't name
+/// itself is taken only if no `.rar` starts the set and it holds an archive.
+///
+/// A set numbered `.r00` on goes past `.r99` only without a break, since `.z01` is also a split
+/// zip's. `volume` alone comes back when it has no volume's name, or nothing goes with it.
+pub fn find_set(volume: &Path) -> Vec<PathBuf> {
+    let set = beside(volume);
+    if set.is_empty() {
+        return vec![volume.to_path_buf()];
+    }
+    set.into_iter().map(|place| place.path).collect()
+}
+
+/// The first volume of the set in which `volume` is a later one, or `None` if it is missing, or a
+/// volume between the two is, as unrar goes back only through volumes that are there. `None` too
+/// for a first volume, whose folder isn't read.
+pub fn find_first(volume: &Path) -> Option<PathBuf> {
+    is_later(volume)
+        .then(|| first_of(volume, &beside(volume)))
+        .flatten()
+}
+
+/// [`find_first`] for a caller that lists the folder itself: `files` are the names in it.
+/// A first volume that isn't named `.rar` may be some other program, which is left to check.
+pub fn find_first_among(
+    volume: &Path,
+    files: impl IntoIterator<Item = OsString>,
+) -> Option<PathBuf> {
+    is_later(volume)
+        .then(|| {
+            let set = named_as_set(volume, files.into_iter().collect(), true);
+            first_of(volume, &set)
+        })
+        .flatten()
+}
+
+fn is_later(volume: &Path) -> bool {
+    parse(volume).is_some_and(|name| name.index.is_some_and(|index| index > 0))
+}
+
+/// The set `volume` belongs to, empty where it goes with none of the files beside it.
+fn beside(volume: &Path) -> Vec<Place> {
+    if parse(volume).is_none() {
+        return Vec::new();
+    }
+    let directory = volume
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let files = entries.flatten().map(|entry| entry.file_name()).collect();
+    let mut set = named_as_set(volume, files, fs::symlink_metadata(volume).is_ok());
+    set.retain(|place| {
+        !place.self_extracting
+            || place.path == volume
+            || crate::detect::find_archive_start_in_file(&place.path)
+                .is_ok_and(|start| start.is_some())
+    });
+    set
+}
+
+/// A file's place in a set.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    index: usize,
+    self_extracting: bool,
+    path: PathBuf,
+}
+
+impl Place {
+    /// Where `path` goes in the set that shares `base`, if it does.
+    fn in_set(path: PathBuf, base: &[u8], naming: VolumeNaming) -> Option<Self> {
+        let name = parse(&path)?;
+        let index = match naming {
+            VolumeNaming::Part if name.naming == naming && name.base == base => name.index?,
+            // Whatever `base` is, `base.rar` comes before `base.r00`: `set.part01.rar` does too.
+            VolumeNaming::Old if stem(&path)? == base => match name.naming {
+                VolumeNaming::Old => name.index.unwrap_or(0),
+                VolumeNaming::Part => 0,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            index,
+            self_extracting: name.self_extracting,
+            path,
+        })
+    }
+}
+
+/// The file name without its extension, for any name [`parse`] reads.
+fn stem(path: &Path) -> Option<&[u8]> {
+    let name = crate::filename::native_bytes(path.file_name()?).ok()?;
+    name.len().checked_sub(4).map(|end| &name[..end])
+}
+
+/// Those of `files` that make up the set of `volume`, by name alone and in volume order. `there`
+/// is whether `volume` is one of them, if perhaps in a case of its own that the file system ignores.
+fn named_as_set(volume: &Path, files: Vec<OsString>, there: bool) -> Vec<Place> {
+    let own = volume.file_name().unwrap_or_default();
+    let listed = files.iter().any(|file| file == own);
+    let volume = files
+        .iter()
+        .find(|file| there && !listed && file.eq_ignore_ascii_case(own))
+        .map_or(volume.to_path_buf(), |file| volume.with_file_name(file));
+    let Some(name) = parse(&volume) else {
+        return Vec::new();
+    };
+    let sharing = |base: &[u8], naming| {
+        let mut set: Vec<Place> = files
+            .iter()
+            .filter_map(|file| Place::in_set(volume.with_file_name(file), base, naming))
+            .collect();
+        set.sort();
+        set
+    };
+    let mut naming = name.naming;
+    let mut set = sharing(name.base, naming);
+    if naming == VolumeNaming::Part && set.len() <= 1 {
+        let old = stem(&volume).map_or(Vec::new(), |stem| sharing(stem, VolumeNaming::Old));
+        if old.len() > 1 {
+            naming = VolumeNaming::Old;
+            set = old;
+        }
+    }
+    let plain_first = set
+        .iter()
+        .any(|place| place.index == 0 && !place.self_extracting);
+    let has_later = set.iter().any(|place| place.index > 0);
+    set.retain(|place| match (place.index, place.self_extracting) {
+        (0, true) if name.self_extracting => place.path == volume,
+        (0, true) => has_later && !plain_first,
+        (0, false) => !name.self_extracting,
+        (_, self_extracting) => !self_extracting,
+    });
+    if naming == VolumeNaming::Old {
+        let mut previous = None;
+        set.retain(|place| {
+            let kept = place.index <= 100 || previous == Some(place.index - 1);
+            if kept {
+                previous = Some(place.index);
+            }
+            kept
+        });
+    }
+    if there && !set.iter().any(|place| place.path == volume) {
+        return Vec::new();
+    }
+    set
+}
+
+/// The volume of `set` from whose name RAR numbers on, through files that are there, to `volume`.
+fn first_of(volume: &Path, set: &[Place]) -> Option<PathBuf> {
+    let naming = parse(volume)?.naming;
+    let own = volume.file_name()?;
+    let there: HashSet<&Path> = set.iter().map(|place| place.path.as_path()).collect();
+    let reaches = |first: &Path| {
+        (1..set.len().max(2))
+            .map_while(|index| {
+                match naming {
+                    VolumeNaming::Part => part_style(first, index, part_width(first)?),
+                    VolumeNaming::Old => old_style(first, index),
+                }
+                .filter(|next| there.contains(next.as_path()))
+            })
+            .any(|next| {
+                next.file_name()
+                    .is_some_and(|next| next.eq_ignore_ascii_case(own))
+            })
+    };
+    set.iter()
+        .filter(|place| place.index == 0)
+        .find(|place| reaches(&place.path))
+        .map(|place| place.path.clone())
 }
 
 /// Volume `index` as `.r00` on, rolling `.r99` to `.s00` up to `.z99` as rar 4.2's `-vn` does; upper case follows the first extension's.
@@ -395,5 +581,213 @@ mod tests {
         ] {
             assert_eq!(part_width(Path::new(input)), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn discovery_starts_from_a_self_extracting_first_volume() {
+        let dir = crate::scratch::case("volume-discovery-sfx");
+        for name in [
+            "set.part1.sfx",
+            "set.part2.rar",
+            "set.part3.rar",
+            "old.exe",
+            "old.r00",
+            "old.r01",
+            "OLD.EXE",
+            "other.part2.rar",
+        ] {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert_eq!(
+            find_set(&dir.join("set.part1.sfx")),
+            ["set.part1.sfx", "set.part2.rar", "set.part3.rar"].map(|name| dir.join(name))
+        );
+        assert_eq!(
+            find_set(&dir.join("old.exe")),
+            ["old.exe", "old.r00", "old.r01"].map(|name| dir.join(name))
+        );
+        let lone = dir.join("lone.exe");
+        assert_eq!(find_set(&lone), vec![lone]);
+    }
+
+    #[test]
+    fn discovery_takes_letters_past_r_only_when_the_set_reaches_them() {
+        let dir = crate::scratch::case("volume-discovery-rolled-letters");
+        let mut long = vec![dir.join("long.rar")];
+        long.extend((1..=102).map(|index| old_style(&dir.join("long.rar"), index).unwrap()));
+        for path in &long {
+            fs::write(path, []).unwrap();
+        }
+        for name in ["short.rar", "short.r00", "short.s01", "short.z01"] {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert_eq!(find_set(&dir.join("long.rar")), long);
+        assert_eq!(
+            find_set(&dir.join("short.rar")),
+            vec![dir.join("short.rar"), dir.join("short.r00")]
+        );
+    }
+
+    #[test]
+    fn discovery_falls_back_and_excludes_invalid_part_numbers() {
+        let dir = crate::scratch::case("volume-discovery-fallbacks");
+        for name in [
+            "set.part1.rar",
+            "set.part02.rar",
+            "set.part0.rar",
+            "set.partx.rar",
+            "set.part999999999999999999999999999999.rar",
+            "other.part1.rar",
+        ] {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert_eq!(
+            find_set(&dir.join("set.part1.rar")),
+            vec![dir.join("set.part1.rar"), dir.join("set.part02.rar")]
+        );
+        for path in [
+            dir.join("not-a-volume.bin"),
+            dir.join("absent.rar"),
+            dir.join("missing-parent/set.rar"),
+            PathBuf::from("/"),
+        ] {
+            assert_eq!(find_set(&path), vec![path]);
+        }
+        assert_eq!(
+            find_set(Path::new("not-a-volume.bin")),
+            vec![PathBuf::from("not-a-volume.bin")]
+        );
+    }
+
+    #[test]
+    fn a_set_does_not_merge_case_distinct_bases() {
+        let dir = crate::scratch::case("rars-volume-case");
+        let lower = dir.join("setup.rar");
+        let upper = dir.join("Setup.rar");
+        fs::write(&lower, []).unwrap();
+        fs::write(&upper, []).unwrap();
+
+        let discovered = find_set(&lower);
+
+        assert_eq!(discovered, vec![lower]);
+    }
+
+    #[test]
+    fn a_set_does_not_merge_part_and_plain_rar_names() {
+        let dir = crate::scratch::case("rars-volume-style");
+        let plain = dir.join("setup.rar");
+        let part = dir.join("setup.part1.rar");
+        fs::write(&plain, []).unwrap();
+        fs::write(&part, []).unwrap();
+
+        let discovered = find_set(&plain);
+
+        assert_eq!(discovered, vec![plain]);
+    }
+
+    fn touch(dir: &Path, names: &[&str]) {
+        for name in names {
+            fs::write(dir.join(name), []).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_volume_finds_its_set_and_no_other_file() {
+        let dir = crate::scratch::case("volume-set-from-any");
+        let sets = [
+            &["set.part1.rar", "set.part2.rar", "set.part3.rar"][..],
+            &["set.rar", "set.r00", "set.r01"],
+            &["SET.RAR", "SET.R00"],
+            // As RAR 2.9 and 4 number a set started under this name.
+            &["odd.part01.rar", "odd.part01.r00", "odd.part01.r01"],
+            &["other.part2.rar", "other.part4.rar"],
+        ];
+        for set in sets {
+            touch(&dir, set);
+        }
+        // A split zip's, another program, and names that fit no set.
+        touch(
+            &dir,
+            &[
+                "set.zip",
+                "set.z01",
+                "set.z02",
+                "set.exe",
+                "set.part1.exe",
+                "set.part2.txt",
+            ],
+        );
+        for set in sets {
+            let expected: Vec<_> = set.iter().map(|name| dir.join(name)).collect();
+            for path in &expected {
+                assert_eq!(find_set(path), expected, "{}", path.display());
+                let first = expected
+                    .first()
+                    .filter(|first| *first != path && !set[0].starts_with("other"));
+                assert_eq!(find_first(path).as_ref(), first, "{}", path.display());
+            }
+        }
+        let split_zip = dir.join("set.z01");
+        assert_eq!(find_set(&split_zip), [split_zip.as_path()]);
+        assert_eq!(find_first(&split_zip), None);
+    }
+
+    #[test]
+    fn a_later_volume_finds_a_self_extracting_first_only_where_it_is_an_archive() {
+        let dir = crate::scratch::case("volume-set-sfx-first");
+        let stubbed = [&[0; 64][..], crate::detect::RAR50_SIGNATURE].concat();
+        for (first, later) in [
+            ("part.part1.exe", "part.part2.rar"),
+            ("part.part1.sfx", "part.part2.rar"),
+            ("old.exe", "old.r00"),
+        ] {
+            touch(&dir, &[later]);
+            let (first, later) = (dir.join(first), dir.join(later));
+            fs::write(&first, b"MZ some other program").unwrap();
+            assert_eq!(find_set(&later), [later.as_path()]);
+            assert_eq!(find_first(&later), None);
+            fs::write(&first, &stubbed).unwrap();
+            assert_eq!(find_set(&later), [first.clone(), later.clone()]);
+            assert_eq!(find_first(&later).as_ref(), Some(&first));
+            // Not where a `.rar` starts the set, though named itself it does.
+            let plain = first.with_extension("rar");
+            fs::write(&plain, []).unwrap();
+            assert_eq!(find_set(&later), [plain.clone(), later.clone()]);
+            assert_eq!(find_first(&later).as_ref(), Some(&plain));
+            assert_eq!(find_set(&first), [first.clone(), later.clone()]);
+            fs::remove_file(plain).unwrap();
+            fs::remove_file(first).unwrap();
+        }
+    }
+
+    #[test]
+    fn going_back_to_the_first_volume_needs_every_name_between() {
+        let among = |volume: &str, files: &[&str]| {
+            find_first_among(Path::new(volume), files.iter().map(OsString::from))
+                .map(|first| first.into_os_string().into_string().unwrap())
+        };
+        let first = |name: &str| Some(name.to_string());
+        let set = ["set.part1.rar", "set.part2.rar", "set.part3.rar"];
+        assert_eq!(among("dir/set.part3.rar", &set), first("dir/set.part1.rar"));
+        assert_eq!(among("set.part1.rar", &set), None);
+        assert_eq!(among("set.part3.rar", &[set[0], set[2]]), None);
+        assert_eq!(among("set.part3.rar", &set[1..]), None);
+        // RAR goes on from the first volume's own digits and case.
+        assert_eq!(
+            among("a.part02.rar", &["a.part1.rar", "a.part02.rar"]),
+            None
+        );
+        assert_eq!(among("a.r00", &["a.RAR", "a.r00"]), None);
+        assert_eq!(
+            find_first_among(
+                Path::new("a.part10.rar"),
+                (1..=10).map(|part| format!("a.part{part}.rar").into())
+            ),
+            Some(PathBuf::from("a.part1.rar"))
+        );
+        assert_eq!(among("a.r01", &["a.exe", "a.r00", "a.r01"]), first("a.exe"));
+        // Where the file system ignores case, a volume may not be listed as it was named.
+        assert_eq!(among("SET.PART2.rar", &set), first("set.part1.rar"));
+        assert_eq!(among("set.txt", &set), None);
     }
 }

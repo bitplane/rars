@@ -1,7 +1,7 @@
 //! The `Extracting` and `Testing` lines of `unrars`, with unrar's running
 //! percentage.
 
-use super::{display_name, lock, Backslash, Out};
+use super::{display_name, later_volume, lock, Backslash, Out};
 use rars::Archive;
 use std::io::Write;
 use std::path::Path;
@@ -117,7 +117,7 @@ impl Progress {
         if archive.is_volume() {
             // As unrar does, count the volumes there are now.
             for index in 1.. {
-                match archive.volume_path(path, index) {
+                match later_volume(archive, path, index) {
                     Some(later) if later.is_file() => total += file_size(&later),
                     _ => break,
                 }
@@ -174,6 +174,13 @@ impl Progress {
             ended: false,
             exhausted: false,
         });
+    }
+
+    /// The size a member not reached yet is stored with.
+    pub(super) fn unpacked_size(&self, member: &[u8]) -> u64 {
+        let state = lock(&self.state);
+        let index = state.upcoming(member);
+        index.map_or(0, |index| state.spans[index].unpacked)
     }
 
     /// A member with no data to show, such as a directory, in one line.
@@ -414,12 +421,16 @@ impl Progress {
 impl ProgressState {
     /// Moves on to `member`, the next of the volume's members by that name.
     fn reach(&mut self, member: &[u8]) -> Option<Span> {
+        let index = self.upcoming(member)?;
+        self.cursor = index + 1;
+        Some(self.spans[index].clone())
+    }
+
+    fn upcoming(&self, member: &[u8]) -> Option<usize> {
         let found = self.spans[self.cursor.min(self.spans.len())..]
             .iter()
             .position(|span| !span.split_before && span.name == member)?;
-        let index = self.cursor + found;
-        self.cursor = index + 1;
-        Some(self.spans[index].clone())
+        Some(self.cursor + found)
     }
 }
 

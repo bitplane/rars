@@ -263,9 +263,15 @@ fn legacy_link_overwrite_and_colliding_paths_use_shared_publication_rules() {
         .unwrap();
     fs::write(&archive, builder.to_bytes().unwrap()).unwrap();
     let out = root.join("collision");
-    let result = extract(&archive, &out, &["--overwrite=always"]);
+    let result = extract(&archive, &out, &[]);
     assert!(!result.status.success());
     assert_eq!(fs::read(out.join("same")).unwrap(), b"keep");
+    let out = root.join("replaced");
+    process::succeeded(extract(&archive, &out, &["--overwrite=always"]));
+    assert_eq!(
+        fs::read_link(out.join("same")).unwrap(),
+        Path::new("target")
+    );
 }
 
 #[cfg(unix)]

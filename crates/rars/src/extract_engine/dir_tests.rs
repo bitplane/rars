@@ -117,37 +117,20 @@ fn a_directory_over_a_file_a_member_wrote_is_refused() {
             let root = crate::scratch::case("dir-extraction-directory-over-file");
             let mut outputs = outputs(&root, mode(OverwritePolicy::Always));
             write(&mut outputs, &file("taken"), b"file");
-            let opened = outputs.open(&dir("taken"));
-            if crate::output_tree::AVAILABLE {
-                // Repeats may land under `Always`, so publishing it finds the file.
-                drop(opened.unwrap());
-                outputs.settle(Settled::Verified).unwrap();
-                let settled = outputs.settle(Settled::Verified);
-                let finished = outputs.finish(Ok(()));
-                let error = settled
-                    .err()
-                    .or(finished.err().map(|stopped| stopped.error))
-                    .expect("the directory is refused");
-                assert_eq!(
-                    error.kind(),
-                    crate::ErrorKind::Io,
-                    "threads={threads}: {error}"
-                );
-            } else {
-                // Without an output tree members stage at their own paths, so
-                // the directory can't stage where the unsettled file is.
-                let Err(error) = opened else {
-                    panic!("threads={threads}: the directory opened");
-                };
-                assert!(
-                    matches!(error, crate::Error::InvalidHeader(message)
-                        if message.contains("same output path")),
-                    "threads={threads}: {error}"
-                );
-                outputs.settle(Settled::Verified).unwrap();
-                outputs.settle(Settled::Failed).unwrap();
-                outputs.finish(Ok(())).unwrap();
-            }
+            // Repeats may land under `Always`, so publishing it finds the file.
+            drop(outputs.open(&dir("taken")).unwrap());
+            outputs.settle(Settled::Verified).unwrap();
+            let settled = outputs.settle(Settled::Verified);
+            let finished = outputs.finish(Ok(()));
+            let error = settled
+                .err()
+                .or(finished.err().map(|stopped| stopped.error))
+                .expect("the directory is refused");
+            assert_eq!(
+                error.kind(),
+                crate::ErrorKind::Io,
+                "threads={threads}: {error}"
+            );
             assert_eq!(fs::read(root.join("taken")).unwrap(), b"file");
         });
     }
@@ -251,31 +234,25 @@ fn members_on_one_path_publish_in_archive_order() {
             capped(threads, || {
                 let root = crate::scratch::case("dir-extraction-repeats");
                 let mut outputs = outputs(&root, mode(overwrite));
-                let mut refused = None;
                 for (index, name) in ["x", "y", "x", "x"].into_iter().enumerate() {
-                    match outputs.open(&file(name)) {
-                        Ok(mut writer) => {
-                            writer.write_all(index.to_string().as_bytes()).unwrap();
-                            drop(writer);
-                            outputs.settle(Settled::Verified).unwrap();
-                        }
-                        Err(error) => {
-                            outputs.settle(Settled::Failed).unwrap();
-                            refused = Some(error.to_string());
-                            break;
-                        }
-                    }
+                    open_and_write(&mut outputs, &file(name), index.to_string().as_bytes());
                 }
-                outputs.finish(Ok(())).unwrap();
-                let context = format!("{overwrite:?} threads={threads}");
-                assert_eq!(listing(&root), ["x", "y"], "{context}");
-                if overwrite == OverwritePolicy::Always {
-                    assert_eq!(refused, None, "{context}");
-                    assert_eq!(fs::read(root.join("x")).unwrap(), b"3", "{context}");
+                let extracted = outputs.finish(Ok(())).unwrap();
+                let expected: &[(&str, &str)] = if overwrite == OverwritePolicy::Always {
+                    &[("y", "1"), ("x", "3")]
                 } else {
-                    let error = refused.expect("a repeat is refused under Rename");
-                    assert!(error.contains("same output path"), "{context}: {error}");
-                    assert_eq!(fs::read(root.join("x")).unwrap(), b"0", "{context}");
+                    &[("x", "0"), ("y", "1"), ("x(1)", "2"), ("x(2)", "3")]
+                };
+                let context = format!("{overwrite:?} threads={threads}");
+                let paths: Vec<_> = expected.iter().map(|(name, _)| root.join(name)).collect();
+                assert_eq!(extracted.paths, paths, "{context}");
+                assert_eq!(listing(&root).len(), expected.len(), "{context}");
+                for (name, data) in expected {
+                    assert_eq!(
+                        fs::read_to_string(root.join(name)).unwrap(),
+                        *data,
+                        "{context}"
+                    );
                 }
             });
         }
@@ -589,42 +566,78 @@ fn a_link_leading_outside_is_listed_under_its_stored_name() {
     );
 }
 
+/// A symlink planted where a member goes, before it opens or between its open
+/// and its publication.
 #[cfg(unix)]
 #[test]
-fn a_symlink_planted_in_a_directory_the_run_made_is_refused_as_one() {
+fn a_symlink_planted_at_a_destination_is_never_followed() {
     for overwrite in [
         OverwritePolicy::Never,
         OverwritePolicy::Always,
         OverwritePolicy::Rename,
     ] {
-        for (in_place, threads) in [false, true]
-            .into_iter()
-            .flat_map(|in_place| THREADS.map(|threads| (in_place, threads)))
-        {
-            let _cap = crate::parallel::ThreadCap::set(Some(threads));
-            let case = format!("{overwrite:?} in_place={in_place} threads={threads}");
-            let root = crate::scratch::case("dir-extraction-planted");
-            let victim = root.with_extension("victim");
-            fs::write(&victim, b"victim").unwrap();
-            let mut planted = mode(overwrite);
-            planted.in_place = in_place;
-            let mut outputs = outputs(&root, planted);
-            open_and_write(&mut outputs, &file("d/one"), b"one");
-            // As a `volumes` iterator in Python can, once what is queued is in place.
-            outputs.publish_waiter()();
-            std::os::unix::fs::symlink(&victim, root.join("d/two")).unwrap();
-            let error = match outputs.open(&file("d/two")) {
-                Ok(_) => panic!("{case}: the member opened"),
-                Err(error) => error,
-            };
-            outputs.settle(Settled::Failed).unwrap();
-            outputs.finish(Ok(())).unwrap();
-            assert_eq!(
-                error.kind(),
-                crate::ErrorKind::UnsafePath,
-                "{case}: {error}"
-            );
-            assert_eq!(fs::read(&victim).unwrap(), b"victim", "{case}");
+        for (in_place, opened_first) in [(false, false), (false, true), (true, false)] {
+            for threads in THREADS {
+                let _cap = crate::parallel::ThreadCap::set(Some(threads));
+                let case = format!(
+                    "{overwrite:?} in_place={in_place} opened_first={opened_first} threads={threads}"
+                );
+                let root = crate::scratch::case("dir-extraction-planted");
+                let victim = root.with_extension("victim");
+                fs::write(&victim, b"victim").unwrap();
+                let mut planted = mode(overwrite);
+                planted.in_place = in_place;
+                let mut outputs = outputs(&root, planted);
+                open_and_write(&mut outputs, &file("d/one"), b"one");
+                // As a `volumes` iterator in Python can, once what is queued is in place.
+                outputs.publish_waiter()();
+                let two = root.join("d/two");
+                let plant = || std::os::unix::fs::symlink(&victim, &two).unwrap();
+                if !opened_first {
+                    plant();
+                }
+                let failed = match outputs.open(&file("d/two")) {
+                    Ok(mut writer) => {
+                        writer.write_all(b"two").unwrap();
+                        drop(writer);
+                        if opened_first {
+                            plant();
+                        }
+                        outputs.settle(Settled::Verified).err()
+                    }
+                    Err(error) => {
+                        outputs.settle(Settled::Failed).unwrap();
+                        Some(error)
+                    }
+                };
+                let finished = outputs.finish(Ok(()));
+                let failed = failed.or(finished.err().map(|stopped| stopped.error));
+                match overwrite {
+                    OverwritePolicy::Never => {
+                        let error = failed.expect("the member is refused");
+                        if !opened_first {
+                            assert_eq!(
+                                error.kind(),
+                                crate::ErrorKind::UnsafePath,
+                                "{case}: {error}"
+                            );
+                        }
+                    }
+                    OverwritePolicy::Always => {
+                        assert!(failed.is_none(), "{case}: {failed:?}");
+                        assert!(!fs::symlink_metadata(&two).unwrap().is_symlink(), "{case}");
+                        assert_eq!(fs::read(&two).unwrap(), b"two", "{case}");
+                    }
+                    OverwritePolicy::Rename => {
+                        assert!(failed.is_none(), "{case}: {failed:?}");
+                        assert_eq!(fs::read(root.join("d/two(1)")).unwrap(), b"two", "{case}");
+                    }
+                }
+                if overwrite != OverwritePolicy::Always {
+                    assert_eq!(fs::read_link(&two).unwrap(), victim, "{case}");
+                }
+                assert_eq!(fs::read(&victim).unwrap(), b"victim", "{case}");
+            }
         }
     }
 }
@@ -817,6 +830,78 @@ fn publishing_leaves_the_calling_thread_only_where_members_open_one_at_a_time() 
                     [b'x'; 64],
                     "{version} {case}"
                 );
+            }
+        }
+    }
+}
+
+/// Whether a file symlink, a directory symlink and a junction could be made to
+/// `outside`; an account without the right to make symlinks can't.
+#[cfg(windows)]
+fn plant_windows_link(kind: &str, outside: &Path, link: &Path) -> bool {
+    match kind {
+        "file symlink" => std::os::windows::fs::symlink_file(outside.join("victim"), link).is_ok(),
+        "directory symlink" => std::os::windows::fs::symlink_dir(outside, link).is_ok(),
+        _ => std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, outside])
+            .output()
+            .is_ok_and(|output| output.status.success()),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_link_where_a_member_goes_is_replaced_not_followed() {
+    for kind in ["file symlink", "directory symlink", "junction"] {
+        for overwrite in [
+            OverwritePolicy::Never,
+            OverwritePolicy::Always,
+            OverwritePolicy::Rename,
+        ] {
+            for in_place in [false, true] {
+                let case = format!("{kind} {overwrite:?} in_place={in_place}");
+                let scratch = crate::scratch::case("dir-extraction-windows-links");
+                let outside = scratch.join("outside");
+                fs::create_dir(&outside).unwrap();
+                fs::write(outside.join("victim"), b"victim").unwrap();
+                let root = scratch.join("out");
+                fs::create_dir(&root).unwrap();
+                let link = root.join("l.txt");
+                if !plant_windows_link(kind, &outside, &link) {
+                    eprintln!("can't make a {kind} here; skipping");
+                    continue;
+                }
+                assert!(fs::symlink_metadata(&link).unwrap().is_symlink(), "{case}");
+                let mut options = mode(overwrite);
+                options.in_place = in_place;
+                let mut outputs = outputs(&root, options);
+                if overwrite == OverwritePolicy::Never {
+                    let error = refused(outputs.open(&file("l.txt")));
+                    assert!(error.contains("crosses symlink"), "{case}: {error}");
+                    outputs.settle(Settled::Failed).unwrap();
+                } else {
+                    open_and_write(&mut outputs, &file("l.txt"), b"new");
+                }
+                outputs.finish(Ok(())).unwrap();
+                let replaced = overwrite == OverwritePolicy::Always;
+                assert_eq!(
+                    fs::symlink_metadata(&link).unwrap().is_symlink(),
+                    !replaced,
+                    "{case}"
+                );
+                if overwrite != OverwritePolicy::Never {
+                    let written = if replaced { "l.txt" } else { "l(1).txt" };
+                    let found = fs::read(root.join(written)).unwrap_or_else(|error| {
+                        panic!(
+                            "{case}: {error}, {:?}",
+                            fs::symlink_metadata(root.join(written))
+                        )
+                    });
+                    assert_eq!(found, b"new", "{case}");
+                }
+                assert_eq!(listing(&outside), ["victim"], "{case}");
+                assert_eq!(fs::read(outside.join("victim")).unwrap(), b"victim");
             }
         }
     }

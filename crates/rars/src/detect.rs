@@ -1,5 +1,6 @@
 use crate::version::ArchiveFamily;
 use aho_corasick::AhoCorasick;
+use std::io::Read;
 use std::sync::OnceLock;
 
 pub const RAR13_SIGNATURE: &[u8; 4] = b"RE~^";
@@ -49,6 +50,19 @@ fn signatures_searcher() -> &'static AhoCorasick {
 fn signatures_searcher_only_15_plus() -> &'static AhoCorasick {
     static INSTANCE: OnceLock<AhoCorasick> = OnceLock::new();
     INSTANCE.get_or_init(|| AhoCorasick::new(&SIGNATURES[..2]).unwrap())
+}
+
+/// [`find_archive_start`] in a file, reading no more of it than the scan may cover.
+pub fn find_archive_start_in_file(
+    path: &std::path::Path,
+) -> std::io::Result<Option<ArchiveSignature>> {
+    let mut prefix = Vec::new();
+    std::io::Read::take(
+        std::fs::File::open(path)?,
+        (SFX_SCAN_LIMIT + MAX_SIGNATURE_LEN) as u64,
+    )
+    .read_to_end(&mut prefix)?;
+    Ok(find_archive_start(&prefix, SFX_SCAN_LIMIT))
 }
 
 pub fn find_archive_start(input: &[u8], max_scan: usize) -> Option<ArchiveSignature> {

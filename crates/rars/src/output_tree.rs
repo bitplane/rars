@@ -108,20 +108,6 @@ pub fn never_created() -> std::io::Error {
     std::io::Error::other("the staged file could not be created")
 }
 
-impl std::io::Write for DeferredFile {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.file()?.write(buf)
-    }
-
-    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        self.file()?.write_all(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file()?.flush()
-    }
-}
-
 #[cfg(any(
     target_vendor = "apple",
     target_os = "linux",
@@ -259,6 +245,21 @@ mod imp {
             })
         }
 
+        /// Creates a new file in the place of the symlink `name` here, which
+        /// is removed and never followed. Anything put there meanwhile is refused.
+        pub fn replace_symlink(&self, name: &OsStr, mode: u32) -> std::io::Result<std::fs::File> {
+            if self.entry(name)? == TreeEntry::Symlink {
+                rustix::fs::unlinkat(self.0.as_fd(), name, AtFlags::empty())?;
+            }
+            self.create_file(name, mode).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    crate::output_staging::refused_in_place()
+                } else {
+                    error
+                }
+            })
+        }
+
         /// What `name` here is, without following a symlink.
         pub fn entry(&self, name: &OsStr) -> std::io::Result<TreeEntry> {
             let Some(stat) = lstat_at(self.0.as_fd(), name)? else {
@@ -390,11 +391,18 @@ mod imp {
     }
 
     /// Whether a rename failed for want of support rather than because of what is there.
-    fn unsupported(error: &std::io::Error) -> bool {
-        matches!(
-            error.raw_os_error().map(Errno::from_raw_os_error),
-            Some(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)
-        )
+    pub(super) fn unsupported(error: &std::io::Error) -> bool {
+        // Linux has one number for the last two, which a pattern can't name twice.
+        let without = [
+            Errno::XDEV,
+            Errno::INVAL,
+            Errno::NOSYS,
+            Errno::OPNOTSUPP,
+            Errno::NOTSUP,
+        ];
+        error
+            .raw_os_error()
+            .is_some_and(|error| without.contains(&Errno::from_raw_os_error(error)))
     }
 
     fn timespec(time: SystemTime) -> Timespec {
@@ -584,18 +592,14 @@ mod imp {
             })
         }
 
-        /// The identity of what `relative` names, following a final symlink as
-        /// [`FileIdentity::of`] does. `None` when it does not exist.
+        /// The identity of what is at `relative`, a final symlink's own as
+        /// [`FileIdentity::of_entry`] gives. `None` when nothing is there.
         pub fn identity_of(&mut self, relative: &Path) -> crate::Result<Option<FileIdentity>> {
             let (parts, name) = split(relative)?;
             let Some((parent, _)) = self.dir(&parts, false)? else {
                 return Ok(None);
             };
-            match rustix::fs::statat(parent, name, AtFlags::empty()) {
-                Ok(stat) => Ok(Some(identity(&stat))),
-                Err(Errno::NOENT) => Ok(None),
-                Err(error) => Err(std::io::Error::from(error).into()),
-            }
+            Ok(lstat_at(parent, name)?.map(|stat| identity(&stat)))
         }
 
         /// Creates the directory `relative` and any missing parents.
@@ -622,14 +626,6 @@ mod imp {
             let (directory, identity) =
                 self.walk(&parts, true)?.expect("created directories exist");
             Ok((FileDir(Arc::clone(directory)), *identity))
-        }
-
-        /// Creates a new file at `relative`, and any missing parents. An
-        /// existing entry of any kind fails with `AlreadyExists`.
-        pub fn create_file(&mut self, relative: &Path) -> crate::Result<std::fs::File> {
-            let (parts, name) = split(relative)?;
-            let (parent, _) = self.dir(&parts, true)?.expect("created parents exist");
-            Ok(create_file_at(parent, name, 0o666)?)
         }
     }
 
@@ -774,6 +770,10 @@ mod unsupported {
             match self.0 {}
         }
 
+        pub fn replace_symlink(&self, _name: &OsStr, _mode: u32) -> std::io::Result<std::fs::File> {
+            match self.0 {}
+        }
+
         pub fn entry(&self, _name: &OsStr) -> std::io::Result<TreeEntry> {
             match self.0 {}
         }
@@ -848,10 +848,6 @@ mod unsupported {
         pub fn parent_dir(&mut self, _relative: &Path) -> crate::Result<(FileDir, FileIdentity)> {
             match self.0 {}
         }
-
-        pub fn create_file(&mut self, _relative: &Path) -> crate::Result<std::fs::File> {
-            match self.0 {}
-        }
     }
 }
 
@@ -867,6 +863,18 @@ mod unsupported {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_rename_the_file_system_lacks_is_told_from_one_that_failed() {
+        use rustix::io::Errno;
+        // macOS numbers the first two apart.
+        for lacks in [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS, Errno::INVAL] {
+            assert!(imp::unsupported(&lacks.into()), "{lacks}");
+        }
+        for failed in [Errno::EXIST, Errno::ACCESS, Errno::NOSPC] {
+            assert!(!imp::unsupported(&failed.into()), "{failed}");
+        }
+    }
 
     #[test]
     fn walks_refuse_symlinks_and_the_forbidden_directory() {
@@ -888,25 +896,30 @@ mod tests {
                 ))
             )
         };
+        let create = |tree: &mut OutputTree, path: &str| {
+            let path = Path::new(path);
+            let (dir, _) = tree.parent_dir(path)?;
+            crate::Result::Ok(dir.create_file(path.file_name().unwrap(), 0o666)?)
+        };
         assert_eq!(tree.lstat(Path::new("link")).unwrap(), TreeEntry::Symlink);
         assert!(crosses(tree.lstat(Path::new("link/file")).map(drop)));
-        assert!(crosses(tree.create_file(Path::new("link/file")).map(drop)));
+        assert!(crosses(create(&mut tree, "link/file").map(drop)));
         assert!(crosses(tree.create_dirs(Path::new("link/dir")).map(drop)));
         assert!(matches!(
-            tree.create_file(Path::new("storage/file")),
+            create(&mut tree, "storage/file"),
             Err(crate::Error::InvalidHeader(
                 "archive path conflicts with extraction storage"
             ))
         ));
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 
-        tree.create_file(Path::new("a/b/file")).unwrap();
+        create(&mut tree, "a/b/file").unwrap();
         assert!(matches!(
             tree.lstat(Path::new("a/b/file")).unwrap(),
             TreeEntry::Other(_)
         ));
         assert!(matches!(
-            tree.create_file(Path::new("a/b/file")),
+            create(&mut tree, "a/b/file"),
             Err(crate::Error::Io(error)) if error.kind == std::io::ErrorKind::AlreadyExists
         ));
         assert_eq!(
@@ -980,6 +993,25 @@ mod tests {
             dir.entry(OsStr::new("missing")).unwrap(),
             TreeEntry::Missing
         );
+
+        // A symlink gives way to a new file. Anything else there, as when it
+        // was swapped after it was looked at, is refused and left alone.
+        std::os::unix::fs::symlink(outside.join("target"), root.join("a/b/taken")).unwrap();
+        dir.replace_symlink(OsStr::new("taken"), 0o600)
+            .unwrap()
+            .write_all(b"new")
+            .unwrap();
+        assert_eq!(fs::read(root.join("a/b/taken")).unwrap(), b"new");
+        for name in ["hard", "fifo", "file"] {
+            let refused = dir.replace_symlink(OsStr::new(name), 0o600).map(drop);
+            assert!(
+                refused
+                    .is_err_and(|error| error.to_string().contains("refusing to write in place")),
+                "{name}"
+            );
+        }
+        assert_eq!(fs::read(root.join("a/b/file")).unwrap(), b"old contents");
+        assert_eq!(fs::read(outside.join("target")).unwrap(), b"outside");
 
         // Numbered creation steps past any entry, a symlink included.
         let mut renames = RenameCounters::default();

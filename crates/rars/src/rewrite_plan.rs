@@ -1,10 +1,13 @@
 //! A builder that writes an existing archive again, for bindings to edit before writing.
 
 use crate::builder::CopiedData;
+use crate::extract_engine::{walk_selected_volumes, Arriving, VolumeSet};
+use crate::output_links::is_legacy_symlink_member;
 use crate::{
     filename, Archive, ArchiveFamily, ArchiveMemberDetail, ArchiveReadOptions, ArchiveVersion,
     AttrSource, Builder, EntrySource, Error, Result, RewriteStaging,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// A member of a rewrite builder whose payload is still to be read from the
@@ -46,12 +49,12 @@ impl Archive {
             .map(|volume| {
                 Ok((
                     volume.member_comments_with_options(options)?,
-                    volume.legacy_symlink_targets_with_options(options)?,
                     volume.member_comment_encryption(),
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
         let members = self.volume_set_members(later_volumes)?;
+        let mut links = self.set_symlink_targets(later_volumes, &members, options)?;
         let inner = if preserve {
             self.preserving_builder(password)?
         } else {
@@ -64,10 +67,10 @@ impl Archive {
             .allow_duplicate_names(true);
         let mut payloads = Vec::new();
         for (member_index, set_member) in members.into_iter().enumerate() {
-            let (comments, links, encrypted) = &mut read[set_member.volume_index];
+            let (comments, encrypted) = &mut read[set_member.volume_index];
             let at = set_member.index_in_volume;
             let comment = comments[at].take();
-            let legacy_link = links[at].take();
+            let legacy_link = links.remove(&member_index);
             let comment_encrypted = encrypted[at];
             let member = set_member.member;
             let legacy_unicode_name = match &member.detail {
@@ -93,6 +96,8 @@ impl Archive {
                 .transpose()?;
             let link = member.supported_redirection().cloned();
             let retained_link = link.as_ref().map(|_| member.clone());
+            // A BeOS member with a symlink's mode is the file extraction writes.
+            let symlink_mode = member.is_legacy_unix_symlink();
             let info = member.meta;
             // A builder mode is Unix metadata, not generic archive attributes.
             // Reuse extraction's host rules: e.g. legacy host 1 is DOS, but
@@ -106,18 +111,7 @@ impl Archive {
                 Some(name) => name,
                 None => info.name.clone(),
             };
-            let unix_type = info.file_attr & 0o170000;
-            let unsupported_type = attr_source == AttrSource::Unix
-                && !matches!(unix_type, 0 | 0o100000)
-                && !(info.is_directory && unix_type == 0o040000);
-            let reparse_point = attr_source == AttrSource::Dos && info.file_attr & 0x400 != 0;
-            if link.is_none()
-                && legacy_link.is_none()
-                && (info.is_redirection
-                    || unsupported_type
-                    || reparse_point
-                    || (info.is_directory && info.unpacked_size != 0))
-            {
+            if link.is_none() && !symlink_mode && crate::rewrite::special_entry(&info) {
                 return Err(Error::UnrewritableEntry { name: info.name });
             }
             let mode = (attr_source == AttrSource::Unix).then_some(if legacy_preservation {
@@ -184,6 +178,38 @@ impl Archive {
             }
         }
         Ok((builder.allow_duplicate_names(false), payloads))
+    }
+
+    /// The targets of the legacy symlinks among `members`, this set's, by their place there.
+    fn set_symlink_targets(
+        &self,
+        later_volumes: &[Archive],
+        members: &[crate::rewrite_staging::VolumeSetMember],
+        options: ArchiveReadOptions<'_>,
+    ) -> Result<HashMap<usize, Vec<u8>>> {
+        let links: Vec<usize> = (0..members.len())
+            .filter(|&index| is_legacy_symlink_member(&members[index].member.meta))
+            .collect();
+        let selected = links.iter().copied().collect();
+        let mut targets = Vec::new();
+        walk_selected_volumes(
+            VolumeSet::Arriving(Arriving {
+                first: self,
+                later: &mut later_volumes.iter().cloned().map(Ok),
+            }),
+            // A link passed over would leave the rest under the wrong members.
+            ArchiveReadOptions {
+                member_errors: None,
+                ..options
+            },
+            &selected,
+            &mut |_, _| unreachable!("only links are selected"),
+            &mut |_, link| {
+                targets.push(link.target().to_vec());
+                Ok(())
+            },
+        )?;
+        Ok(links.into_iter().zip(targets).collect())
     }
 
     /// As [`Archive::rewrite_builder`] with `preserve`, for this archive alone,

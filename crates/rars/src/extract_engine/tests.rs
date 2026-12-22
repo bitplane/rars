@@ -1,3 +1,4 @@
+use super::staged::open_output_writer;
 #[cfg(any(
     target_vendor = "apple",
     target_os = "linux",
@@ -5,8 +6,8 @@
     target_os = "freebsd"
 ))]
 use super::staged::StagedFile;
-use super::staged::{checked_output_path, open_output_writer};
 use super::*;
+use crate::filename::checked_output_path;
 use crate::{ArchiveFamily, Error, ExtractedEntryMeta};
 use std::collections::HashMap;
 
@@ -24,7 +25,7 @@ fn output_relative_path(name: &[u8]) -> crate::Result<PathBuf> {
 }
 
 fn rar50_entry_name(name: &[u8], host_os: u64) -> Vec<u8> {
-    crate::output_links::rar50_native_name(name, host_os == HOST5_UNIX)
+    crate::output_links::rar50_name_bytes(name, host_os != HOST5_UNIX, cfg!(unix)).into_owned()
 }
 
 fn rar50_output_relative_path(name: &[u8], host_os: u64) -> crate::Result<PathBuf> {
@@ -58,14 +59,14 @@ fn a_path_reserved_twice_is_refused() {
     let file = root.join("plain.txt");
     let mut state = ExtractEngine::new(
         &root,
-        OverwritePolicy::Always,
+        OverwritePolicy::Never,
         false,
         false,
         ArchiveFamily::Rar50Plus,
     );
-    state.reserve_output_path(file.clone()).unwrap();
+    state.reserve_output_path(&file, b"plain.txt").unwrap();
     assert!(matches!(
-        state.reserve_output_path(file),
+        state.reserve_output_path(&file, b"plain.txt"),
         Err(Error::InvalidHeader(
             "multiple archive entries map to the same output path"
         ))
@@ -100,8 +101,9 @@ fn kept_unverified_outputs_stay_in_place_when_a_run_stops() {
     std::io::Write::write_all(&mut cut, b"cu").unwrap();
     drop(cut);
 
-    let ended = state.abandon();
+    let (ended, finished) = state.abandon();
 
+    finished.unwrap();
     assert_eq!(ended.left_in_place, [root.join("broken"), root.join("cut")]);
     assert_eq!(fs::read(root.join("broken")).unwrap(), b"broken");
     assert_eq!(fs::read(root.join("cut")).unwrap(), b"cu");
@@ -526,7 +528,7 @@ fn create_rar50_redirection(
         overwrite,
         created,
         &mut Default::default(),
-        None,
+        0o666,
     )
     .map(|(path, made)| (path, made.is_file()))
 }
@@ -720,7 +722,7 @@ fn rar50_redirections_reject_colliding_output_names() {
         let dir = scratch("rar50-redirection-collision");
         let mut state = ExtractEngine::new(
             &dir,
-            OverwritePolicy::Always,
+            OverwritePolicy::Never,
             false,
             false,
             ArchiveFamily::Rar50Plus,
@@ -913,6 +915,153 @@ fn restore_output_metadata_updates_file_and_directory_times() {
     ];
 
     restore_output_metadata(&outputs).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn one_output_that_cant_be_restored_leaves_no_other_unrestored() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, UNIX_EPOCH};
+    let root = scratch("restore-past-a-failure");
+    fs::write(root.join("file"), b"payload").unwrap();
+    fs::create_dir(root.join("dir")).unwrap();
+    let output = |name: &str, directory| ExtractedOutput {
+        name: name.as_bytes().to_vec(),
+        stored: std::path::PathBuf::new(),
+        path: root.join(name),
+        meta: ExtractedEntryMeta::new(
+            name.as_bytes().to_vec(),
+            Some(crate::Timestamp::from_unix_seconds(1_704_067_200)),
+            if directory { 0o040700 } else { 0o100600 },
+            directory,
+        )
+        .with_attr_source(crate::AttrSource::Unix),
+        restore_metadata: true,
+        restore_mode: true,
+        restore_time: true,
+    };
+
+    let error = restore_output_metadata(&[
+        output("gone", false),
+        output("file", false),
+        output("dir", true),
+    ])
+    .unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    for (name, mode) in [("file", 0o600), ("dir", 0o700)] {
+        let metadata = fs::metadata(root.join(name)).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, mode, "{name}");
+        assert_eq!(
+            metadata.modified().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(1_704_067_200),
+            "{name}"
+        );
+    }
+}
+
+/// Neither where it stages nor in place is a copy readable by others on the way to its own mode.
+#[cfg(unix)]
+#[test]
+fn a_file_copy_is_created_with_its_own_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    for in_place in [false, true] {
+        let root = scratch("copy-created-mode");
+        let mut state = ExtractEngine::new(
+            &root,
+            OverwritePolicy::Never,
+            in_place,
+            false,
+            ArchiveFamily::Rar50Plus,
+        );
+        let meta = |name: &str| {
+            ExtractedEntryMeta::new(name.as_bytes().to_vec(), None, 0o100600, false)
+                .with_attr_source(crate::AttrSource::Unix)
+        };
+        write_verified(&mut state, &meta("file"), b"private");
+        let copy = crate::ExtractedLink::FileCopy { target: b"file" };
+        state.create_link(&meta("copy"), copy).unwrap();
+        let made = &state.unpublished.back().unwrap().staged;
+        let mode = fs::metadata(made).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "in place: {in_place}");
+    }
+}
+
+/// The copy that stands in for a hard link keeps what a link would share.
+#[cfg(unix)]
+#[test]
+fn a_hard_link_the_file_system_refuses_becomes_a_copy_with_its_sources_metadata() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    crate::output_links::NO_HARD_LINKS.set(true);
+    for in_place in [false, true] {
+        for overwrite in [
+            OverwritePolicy::Never,
+            OverwritePolicy::Always,
+            OverwritePolicy::Rename,
+        ] {
+            let context = format!("in place: {in_place}, {overwrite:?}");
+            let root = scratch("hard-link-copy");
+            let mut state =
+                ExtractEngine::new(&root, overwrite, in_place, false, ArchiveFamily::Rar50Plus);
+            let meta = |name: &str, modified, mode| {
+                let modified = Some(crate::Timestamp::from_unix_seconds(modified));
+                ExtractedEntryMeta::new(name.as_bytes().to_vec(), modified, mode, false)
+                    .with_attr_source(crate::AttrSource::Unix)
+            };
+            write_verified(
+                &mut state,
+                &meta("file", 1_000_000_000, 0o100600),
+                b"private",
+            );
+            let link = |target| crate::ExtractedLink::HardLink { target };
+            // A header can claim more for the link than its source has.
+            let open = meta("copy", 1_500_000_000, 0o100666);
+            state.create_link(&open, link(b"file")).unwrap();
+            let made = &state.unpublished.back().unwrap().staged;
+            let mode = fs::metadata(made).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{context}");
+
+            let symlink = crate::ExtractedLink::Symlink {
+                target: b"file",
+                directory: false,
+            };
+            state
+                .create_link(&meta("sym", 0, 0o120777), symlink)
+                .unwrap();
+            let error = state.create_link(&meta("through", 0, 0), link(b"sym"));
+            assert!(error.is_err(), "{context}");
+
+            fs::write(root.join("taken"), b"keep").unwrap();
+            let taken = state.create_link(&meta("taken", 0, 0), link(b"file"));
+            assert_eq!(
+                taken.is_err(),
+                overwrite == OverwritePolicy::Never,
+                "{context}"
+            );
+
+            let outputs = state.publish().unwrap();
+            restore_output_metadata(&outputs).unwrap();
+            assert!(!root.join("through").exists(), "{context}");
+            let kept = fs::read(root.join("taken")).unwrap();
+            assert_eq!(
+                kept == b"keep",
+                overwrite != OverwritePolicy::Always,
+                "{context}"
+            );
+            assert_eq!(
+                fs::read(root.join("copy")).unwrap(),
+                b"private",
+                "{context}"
+            );
+            for name in ["file", "copy"] {
+                let metadata = fs::metadata(root.join(name)).unwrap();
+                assert_eq!(metadata.nlink(), 1, "{context}: {name}");
+                assert_eq!(metadata.mode() & 0o777, 0o600, "{context}: {name}");
+                assert_eq!(metadata.mtime(), 1_000_000_000, "{context}: {name}");
+            }
+        }
+    }
+    crate::output_links::NO_HARD_LINKS.set(false);
 }
 
 #[cfg(unix)]
@@ -1334,12 +1483,45 @@ fn an_entry_planted_in_a_directory_made_by_the_run_is_never_written_through() {
 }
 
 #[test]
-fn never_refuses_with_the_hint_when_one_is_given() {
+fn a_link_with_no_usable_name_is_counted_and_reported_as_a_file_is() {
+    let root = scratch("unnamed-link");
+    let warned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&warned);
+    let mut state = ExtractEngine::new(
+        &root,
+        OverwritePolicy::Never,
+        false,
+        false,
+        ArchiveFamily::Rar50Plus,
+    );
+    state.warn_to(Box::new(move |warning| {
+        assert!(matches!(warning, Warning::Unnamed), "{warning:?}");
+        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }));
+    let meta = ExtractedEntryMeta::new(b"x/..".to_vec(), None, 0, false);
+    write_verified(&mut state, &meta, b"data");
+    let links = [
+        crate::ExtractedLink::Symlink {
+            target: b"y",
+            directory: false,
+        },
+        crate::ExtractedLink::HardLink { target: b"y" },
+    ];
+    for link in links {
+        state.create_link(&meta, link).unwrap();
+    }
+    assert_eq!(state.skipped_unnamed(), 3);
+    assert_eq!(warned.load(std::sync::atomic::Ordering::Relaxed), 3);
+    assert!(state.publish().unwrap().is_empty());
+}
+
+#[test]
+fn never_refuses_naming_the_path_and_the_hint_when_one_is_given() {
     let root = scratch("exists-hint");
     fs::write(root.join("taken"), b"keep").unwrap();
     for (hint, expected) in [
-        (None, "File exists"),
-        (Some("; try Rename"), "already exists; try Rename"),
+        (None, "taken already exists"),
+        (Some("; try Rename"), "taken already exists; try Rename"),
     ] {
         let mut state = ExtractEngine::new(
             &root,

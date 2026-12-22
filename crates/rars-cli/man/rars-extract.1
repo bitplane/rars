@@ -12,7 +12,7 @@ Extract archive contents
 .SH OPTIONS
 .TP
 \fB\-p\fR, \fB\-\-password\fR \fI<PASSWORD>\fR
-Archive password (visible in process list \[u2014] prefer \-\-password\-file or the TTY prompt)
+Archive password, or "\-" to read it from stdin (visible in process list \[u2014] prefer \-\-password\-file or the TTY prompt)
 .TP
 \fB\-\-threads\fR \fI<N>\fR
 Worker threads for parallel compression and extraction (default: all available cores)
@@ -21,18 +21,18 @@ Worker threads for parallel compression and extraction (default: all available c
 Read password from file ("\-" for stdin); trailing newlines are stripped
 .TP
 \fB\-\-progress\fR \fI<PROGRESS>\fR [default: auto]
-Progress reporting mode for long\-running operations
+When to report progress on stderr; info has none to report
 .br
 
 .br
 \fIPossible values:\fR
 .RS 14
 .IP \(bu 2
-auto
+auto: On a terminal; add and delete also report milestones elsewhere
 .IP \(bu 2
-always
+always: On a terminal or not
 .IP \(bu 2
-never
+never: Not at all
 .RE
 .TP
 \fB\-\-legacy\-name\-encoding\fR \fI<ENCODING>\fR

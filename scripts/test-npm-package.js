@@ -4,6 +4,7 @@ import "./test-npm-api.mjs";
 import "./test-npm-errors.mjs";
 import "./test-npm-client.mjs";
 import "./test-npm-node.mjs";
+import "./test-npm-local-times.mjs";
 import "./test-npm-salvage.mjs";
 import "./test-npm-extract-modes.mjs";
 import "./test-npm-extract-behaviour.mjs";
@@ -608,14 +609,48 @@ await check("Node path input and atomic file output work", async () => {
     assert.deepEqual(volumeArchive.volumePaths, paths);
     const [extracted] = await volumeArchive.extractAll(path.join(directory, "from-set"));
     assert.equal((await readFile(extracted)).length, 180000);
-    const later = await RarArchive.open(paths[1]);
-    assert.deepEqual(later.volumePaths, [paths[1]]);
-    later.close();
+    // Any volume's path opens the set, unless told to read just that file.
+    for (const part of paths) {
+      const whole = await RarArchive.open(part);
+      assert.deepEqual(whole.volumePaths, paths);
+      assert.equal(whole.volumeIndex, 0);
+      assert.equal((await whole.entries[0].bytes()).length, 180000);
+      whole.close();
+    }
+    const alone = await RarArchive.open(paths[1], { firstVolumeOnly: true });
+    assert.deepEqual(alone.volumePaths, [paths[1]]);
+    assert.equal(alone.volumeIndex, 1);
+    alone.close();
+    const firstAlone = await RarArchive.open(paths[0], { firstVolumeOnly: true });
+    assert.deepEqual(firstAlone.volumePaths, [paths[0]]);
+    firstAlone.close();
+    await assert.rejects(RarArchive.open(paths[1], { firstVolumeOnly: "yes" }),
+      (error) => error instanceof RarError && error.code === "INVALID_OPTION");
+    // A self-extracting first volume counts only if it is one.
+    const [start, ...rest] = paths;
+    const stub = start.replace(/\.rar$/, ".exe");
+    const startBytes = await readFile(start);
+    await rm(start);
+    await writeFile(stub, "MZ some other program");
+    const cutOff = await RarArchive.open(paths[1]);
+    assert.deepEqual(cutOff.volumePaths, [paths[1]]);
+    cutOff.close();
+    await writeFile(stub, Buffer.concat([Buffer.from("MZ"), Buffer.alloc(4096), startBytes]));
+    const selfExtracting = await RarArchive.open(paths[1]);
+    assert.deepEqual(selfExtracting.volumePaths, [stub, ...rest]);
+    selfExtracting.close();
+    await rm(stub);
+    await writeFile(start, "not an archive");
+    await assert.rejects(RarArchive.open(paths[1]),
+      (error) => error instanceof RarError && error.details.path === start && error.message.includes(start));
+    await writeFile(start, startBytes);
     const legacy = await new RarWriter({ version: "rar29", level: 0, volumeSize: 64 * 1024 })
       .add("large.bin", new Uint8Array(180000).fill(9)).writeTo(path.join(directory, "old.rar"));
     assert.deepEqual(legacy.map((file) => path.basename(file)), ["old.rar", "old.r00", "old.r01"]);
     const legacyArchive = await RarArchive.open(legacy[0]);
     assert.deepEqual(legacyArchive.volumePaths, legacy);
+    await writeFile(path.join(directory, "old.z01"), "a split zip's");
+    assert.deepEqual((await RarArchive.open(legacy[2])).volumePaths, legacy);
     assert.equal((await legacyArchive.entries[0].bytes()).length, 180000);
     assert.equal(await isRarFile(paths[0]), true);
   } finally {

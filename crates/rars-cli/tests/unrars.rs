@@ -207,6 +207,54 @@ fn keeps_or_replaces_existing_files() {
     assert_eq!(fs::read(dir.join("out/a.txt")).unwrap(), b"hello\n");
 }
 
+/// Issue #1224: on a terminal, unrar's question decides instead.
+#[cfg(unix)]
+#[test]
+fn asks_on_a_terminal_before_overwriting() {
+    let dir = scratch::case("unrars-overwrite-tty");
+    let time = Some(rars::Timestamp::from_unix_seconds(1_700_000_000));
+    let archive = |file: &str, members: &[(&str, &str)], link: bool| {
+        let mut builder = Builder::new(ArchiveVersion::Rar50)
+            .store(true)
+            .allow_duplicate_names(true);
+        for (name, data) in members {
+            builder
+                .add_bytes(
+                    name.as_bytes().to_vec(),
+                    data.as_bytes().to_vec(),
+                    time,
+                    None,
+                )
+                .unwrap();
+        }
+        if link {
+            builder
+                .add_unix_symlink(b"link.txt".to_vec(), b"a.txt".to_vec(), false, time, None)
+                .unwrap();
+        }
+        fs::write(dir.join(file), builder.to_bytes().unwrap()).unwrap();
+    };
+    let abc = ["a.txt", "b.txt", "c.txt"].map(|name| (name, format!("new {name}\n")));
+    let abc = [0, 1, 2].map(|index| (abc[index].0, abc[index].1.as_str()));
+    archive("abc.rar", &abc, false);
+    archive("abc2.rar", &abc, false);
+    archive("repeat.rar", &[abc[0], ("a.txt", "again\n")], false);
+    archive("links.rar", &abc[..1], true);
+    let output = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/test_cli_tty.py"))
+        .arg(env!("CARGO_BIN_EXE_unrars"))
+        .arg("overwrite")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+}
+
 #[test]
 fn e_drops_paths_and_or_renames_beside_existing_files() {
     let dir = scratch::case("unrars-flat");
@@ -1015,6 +1063,91 @@ fn a_set_named_by_a_later_volume_starts_at_the_first() {
     assert_eq!(fs::read(dir.join("out/big.bin")).unwrap(), payload());
 }
 
+/// Issue #1236: unrar goes back to the first volume of every format, a
+/// self-extracting one too, and only through volumes that are there.
+#[test]
+fn a_later_volume_goes_back_as_unrar_does() {
+    let dir = scratch::case("unrars-later-volumes");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures");
+    for (from, first, later) in [
+        ("rar13", "MULTIVOL.RAR", "MULTIVOL.R02"),
+        ("rar15_40/rar154", "random.rar", "random.r01"),
+        (
+            "rar15_40/rar300",
+            "stored_multivol_rar300.rar",
+            "stored_multivol_rar300.r01",
+        ),
+        ("rar50", "multivol.part1.rar", "multivol.part3.rar"),
+    ] {
+        let output = unrars(&fixtures.join(from), &["t", later]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        let start = format!("\nTesting archive {later}\n\nTesting archive {first}\n\nTesting  ");
+        assert!(text.contains(&start), "{text}");
+        assert!(text.ends_with("All OK\n"), "{text}");
+    }
+
+    write_set(&dir);
+    let first = fs::read(dir.join("set.part1.rar")).unwrap();
+    fs::remove_file(dir.join("set.part1.rar")).unwrap();
+    write_stubbed(&dir, "set.part1.exe", 64, false, &first);
+    let output = unrars(&dir, &["x", "set.part3.rar", "sfx/"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Extracting from set.part1.exe"));
+    assert_eq!(fs::read(dir.join("sfx/big.bin")).unwrap(), payload());
+
+    fs::write(dir.join("set.part1.rar"), &first).unwrap();
+    fs::remove_file(dir.join("set.part2.rar")).unwrap();
+    let output = unrars(&dir, &["x", "set.part3.rar", "gap/"]);
+    assert_ne!(output.status.code(), Some(0));
+    assert!(
+        !stdout(&output).contains("set.part1"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+/// Issue #1236: a volume that starts with a whole member is read from there.
+#[test]
+fn a_later_volume_starting_with_a_whole_member_is_read_from_there() {
+    let dir = scratch::case("unrars-whole-member-volume");
+    for len in 3970..4096 {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        for (name, len) in [(&b"a.bin"[..], len), (b"b.bin", 5000)] {
+            builder
+                .add_bytes(name.to_vec(), vec![7; len], None, None)
+                .unwrap();
+        }
+        let volumes = builder.volume_size(Some(4096)).build_volumes(None).unwrap();
+        for (index, bytes) in volumes.iter().enumerate() {
+            fs::write(dir.join(format!("set.part{}.rar", index + 1)), bytes).unwrap();
+        }
+        let second = rars::ArchiveReader::read_path(dir.join("set.part2.rar")).unwrap();
+        if second.members().next().unwrap().meta.is_split_before {
+            continue;
+        }
+        let output = unrars(&dir, &["x", "set.part2.rar", "out/"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(files_under(&dir.join("out")), ["b.bin"]);
+        // The volumes after it are its own followers, not the first's.
+        let text = stdout(&output);
+        assert_eq!(text.matches("set.part2.rar").count(), 1, "{text}");
+        assert_eq!(text.matches("set.part3.rar").count(), 1, "{text}");
+        let listed = stdout(&unrars(&dir, &["l", "-v", "set.part2.rar"]));
+        assert_eq!(listed.matches("Archive: ").count(), 2, "{listed}");
+        fs::remove_file(dir.join("set.part3.rar")).unwrap();
+        let output = unrars(&dir, &["t", "set.part2.rar"]);
+        assert_eq!(output.status.code(), Some(6));
+        let errors = stderr(&output);
+        assert!(
+            errors.contains("Cannot find volume set.part3.rar"),
+            "{errors}"
+        );
+        return;
+    }
+    panic!("no size puts the second member at the start of a volume");
+}
+
 /// Issue #566: `l -v` lists each volume in turn, then a grand total, and
 /// the Details line gives the volume's number.
 #[test]
@@ -1621,7 +1754,11 @@ fn windows_host_link_targets_are_windows_paths() {
 
     let output = unrars(&dir, &["x", "-idq", "up.rar", "up/"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert!(stderr(&output).contains(r"'..\x'"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(" lnk -> ../x link."),
+        "{}",
+        stderr(&output)
+    );
     assert!(fs::symlink_metadata(dir.join("up/lnk")).is_err());
 
     let output = unrars(&dir, &["x", "-idq", "-ola", "up.rar", "all/"]);
@@ -1635,6 +1772,97 @@ fn windows_host_link_targets_are_windows_paths() {
     let output = unrars(&dir, &["x", "-idq", "in.rar", "in/"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(link("in").unwrap().as_os_str(), &*native("sub/x"));
+}
+
+/// A link that `-ol` leaves out is an error as unrar words and counts it, on
+/// stderr, and `-inul` silences it.
+#[test]
+fn a_skipped_link_is_reported_as_unrar_reports_it() {
+    let dir = scratch::case("unrars-skipped-link");
+    let mut builder = builder(None);
+    builder
+        .add_unix_symlink(b"sub/up".to_vec(), b"../../x".to_vec(), false, None, None)
+        .unwrap();
+    builder.write_to_path(&dir.join("l.rar"), None).unwrap();
+    let message = "Skipping the potentially unsafe sub/up -> ../../x link. For archives from a \
+                   trustworthy source use -ola to extract it anyway.\n";
+    for (switches, errors) in [
+        (&["-idc"][..], message),
+        (&["-idq"], message),
+        // The name shown is the whole one.
+        (&["-idq", "-apsub"], message),
+        (&["-inul"], ""),
+    ] {
+        let mut args = vec!["x", "-o+"];
+        args.extend(switches);
+        args.extend(["l.rar", "out/"]);
+        let output = unrars(&dir, &args);
+        assert_eq!(output.status.code(), Some(1), "{switches:?}");
+        assert_eq!(stderr(&output), errors, "{switches:?}");
+        let text = stdout(&output);
+        if switches == ["-idc"] {
+            assert!(text.ends_with("\nTotal errors: 1\n"), "{text}");
+        } else {
+            assert_eq!(text, "", "{switches:?}");
+        }
+    }
+    let output = unrars(&dir, &["x", "-o+", "-ierr", "-idc", "l.rar", "out/"]);
+    assert_eq!(stdout(&output), "");
+    let text = stderr(&output);
+    assert!(text.contains(message), "{text}");
+    assert!(text.ends_with("\nTotal errors: 1\n"), "{text}");
+}
+
+/// unrar tries to create the destination itself for a member with no name,
+/// and passes over it where there is none, or with `-o-`.
+#[test]
+fn a_member_with_no_name_is_reported_as_unrar_reports_it() {
+    let dir = scratch::case("unrars-no-name");
+    let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+    for name in ["a.txt", "b.txt"] {
+        builder
+            .add_bytes(name.into(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+    }
+    let mut bytes = builder.to_bytes().unwrap();
+    let archive = rars::rar15_40::Archive::parse(&bytes).unwrap();
+    let first = archive.files().next().unwrap().block.offset;
+    let size = usize::from(u16::from_le_bytes([bytes[first + 5], bytes[first + 6]]));
+    let name = first + 32;
+    assert_eq!(&bytes[name..name + 5], b"a.txt");
+    bytes[name] = 0;
+    let crc = rars::crc32::crc32(&bytes[first + 2..first + size]) as u16;
+    bytes[first..first + 2].copy_from_slice(&crc.to_le_bytes());
+    fs::write(dir.join("n.rar"), bytes).unwrap();
+
+    let message = "Cannot create out/\nIs a directory\nDirectory with such name already exists\n";
+    for (switches, code, errors) in [
+        (&["-o+", "-idc", "n.rar", "out/"][..], 9, message),
+        (&["-o+", "-idq", "n.rar", "out/"], 9, message),
+        (&["-o+", "-inul", "n.rar", "out/"], 9, ""),
+        (&["-o-", "-idc", "n.rar", "kept/"], 0, ""),
+        (&["-o+", "-idc", "n.rar"], 0, ""),
+    ] {
+        let mut args = vec!["x"];
+        args.extend(switches);
+        let output = unrars(&dir, &args);
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        assert_eq!(stderr(&output), errors, "{args:?}");
+        let text = stdout(&output);
+        if switches.contains(&"-idc") {
+            let end = if code == 0 {
+                "All OK\n"
+            } else {
+                "Total errors: 1\n"
+            };
+            assert!(text.ends_with(end), "{args:?}: {text}");
+        } else {
+            assert_eq!(text, "", "{args:?}");
+        }
+    }
+    for path in ["out/b.txt", "kept/b.txt", "b.txt"] {
+        assert_eq!(fs::read(dir.join(path)).unwrap(), b"hello\n", "{path}");
+    }
 }
 
 /// Issue #568: `-ierr` sends every message to stderr, listings included;
@@ -2764,6 +2992,127 @@ fn comments_show_as_unrar_shows_them() {
         tested.starts_with(&format!("{shown}\nTesting archive c.rar\n")),
         "{tested:?}"
     );
+}
+
+/// A damaged archive comment is reported in unrar's words before the members,
+/// and fails the run after them. Only a bare listing doesn't read it.
+#[test]
+fn a_corrupt_comment_fails_the_run() {
+    let dir = scratch::case("unrars-corrupt-comment");
+    const COMMENT: &[u8] = b"a comment to damage\n";
+    let cmt = "\nERROR: Corrupt CMT data block\nThe archive comment is corrupt\n";
+    // What the comment's data follows. Before RAR 3 it is in the main header,
+    // stored here, and later in a block named CMT.
+    for (version, before, message) in [
+        (
+            ArchiveVersion::Rar20,
+            &COMMENT[..2],
+            "\nThe archive comment is corrupt\n",
+        ),
+        (ArchiveVersion::Rar29, b"CMT", cmt),
+        (ArchiveVersion::Rar50, b"CMT", cmt),
+    ] {
+        let path = dir.join("c.rar");
+        let mut builder = Builder::new(version)
+            .store(true)
+            .comment(Some(COMMENT.to_vec()));
+        builder
+            .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+        builder.write_to_path(&path, None).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        let found = bytes.windows(before.len()).position(|at| at == before);
+        bytes[found.unwrap() + before.len() + 5] ^= 1;
+        fs::write(&path, bytes).unwrap();
+
+        for args in [
+            &["t", "-idc", "c.rar"][..],
+            &["x", "-idc", "-o+", "c.rar", "out/"],
+            &["p", "c.rar"],
+            &["l", "-idc", "c.rar"],
+            &["vt", "-idc", "c.rar"],
+        ] {
+            let output = unrars(&dir, args);
+            let case = format!("{version:?} {args:?}");
+            assert_eq!(output.status.code(), Some(3), "{case}");
+            assert_eq!(stderr(&output), message, "{case}");
+            let text = stdout(&output);
+            assert!(!text.contains("Archive comment"), "{case}: {text}");
+            assert!(!text.contains("All OK"), "{case}: {text}");
+            assert_eq!(
+                text.contains("Total errors: 1\n"),
+                matches!(args[0], "t" | "x"),
+                "{case}: {text}"
+            );
+        }
+        let output = unrars(&dir, &["t", "-inul", "c.rar"]);
+        assert_eq!(output.status.code(), Some(3), "{version:?}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        let output = unrars(&dir, &["lb", "c.rar"]);
+        assert_eq!(output.status.code(), Some(0), "{version:?}");
+        assert_eq!(stdout(&output), "a.txt\n");
+    }
+}
+
+/// A RAR 2.9 archive whose comment is encrypted, before a member that isn't.
+fn write_encrypted_comment(path: &Path, comment: &[u8], password: &[u8]) {
+    let bytes = rars::rar15_40::write_stored_archive(
+        &[
+            (b"CMT".as_slice(), comment, Some(password)),
+            (b"a.txt", b"hello\n", None),
+        ]
+        .map(|(name, data, password)| rars::rar15_40::StoredEntry {
+            name,
+            data,
+            file_time: 0,
+            file_attr: 0,
+            host_os: 3,
+            password,
+            file_comment: None,
+        }),
+        rars::rar15_40::WriterOptions::new(ArchiveVersion::Rar29, rars::FeatureSet::store_only()),
+    );
+    let mut bytes = bytes.unwrap();
+    // A comment's service block has the layout of a file block.
+    let archive = rars::rar15_40::Archive::parse(&bytes).unwrap();
+    let block = archive.files().find(|file| file.name == b"CMT").unwrap();
+    let block = block.block.offset;
+    assert_eq!(bytes[block + 2], 0x74);
+    bytes[block + 2] = 0x7a;
+    let size = usize::from(u16::from_le_bytes([bytes[block + 5], bytes[block + 6]]));
+    let crc = rars::crc32::crc32(&bytes[block + 2..block + size]) as u16;
+    bytes[block..block + 2].copy_from_slice(&crc.to_le_bytes());
+    fs::write(path, bytes).unwrap();
+}
+
+/// unrar calls an encrypted comment corrupt without the right password, and
+/// counts that as an error only if it was given a password or `-p-`.
+#[test]
+fn an_encrypted_comment_needs_its_password() {
+    let dir = scratch::case("unrars-encrypted-comment");
+    write_encrypted_comment(&dir.join("c.rar"), b"a note\n", b"secret");
+    let locked = "\nThe archive comment is corrupt\n";
+    let wrong = "\nERROR: Corrupt CMT data block\nThe archive comment is corrupt\n";
+    for command in ["t", "l"] {
+        for (password, code, message) in [
+            (None, 0, locked),
+            (Some("-p-"), 3, wrong),
+            (Some("-pwrong"), 3, wrong),
+            (Some("-psecret"), 0, ""),
+        ] {
+            let mut args = vec![command, "-idc"];
+            args.extend(password);
+            args.push("c.rar");
+            let output = unrars(&dir, &args);
+            assert_eq!(output.status.code(), Some(code), "{args:?}");
+            assert_eq!(stderr(&output), message, "{args:?}");
+            assert_eq!(
+                stdout(&output).starts_with("\nArchive comment:\na note\n"),
+                message.is_empty(),
+                "{args:?}"
+            );
+        }
+    }
 }
 
 /// `-o-` and `-o+` over existing files and repeated paths, in a RAR 2.9
@@ -3925,4 +4274,42 @@ fn rar3_extended_times_are_listed_as_unrar_lists_them() {
     assert!(text.contains(lines), "{text}");
     let text = stdout(&unrars(&dir, &["l", "-idc", "times.rar"]));
     assert!(text.contains("  2026-12-04 00:24  a.txt\n"), "{text}");
+}
+
+#[test]
+fn times_before_1970_and_after_2106_are_listed_and_restored() {
+    let dir = scratch::case("unrars-wide-times");
+    let times = [("a.txt", -301_233_600), ("b.txt", 7_272_417_600)];
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    for (name, seconds) in times {
+        let time = Some(rars::Timestamp::from_unix_seconds(seconds));
+        builder
+            .add_bytes(name.into(), b"hello\n".to_vec(), time, None)
+            .unwrap();
+    }
+    fs::write(dir.join("wide.rar"), builder.to_bytes().unwrap()).unwrap();
+
+    // Noon in the middle of June, so the zone moves neither the month nor the ten days.
+    for command in ["l", "v"] {
+        let text = stdout(&unrars(&dir, &[command, "-idc", "wide.rar"]));
+        assert!(text.contains("  1960-06-1"), "{text}");
+        assert!(text.contains("  2200-06-1"), "{text}");
+    }
+    let text = stdout(&unrars(&dir, &["lt", "-idc", "wide.rar"]));
+    assert!(text.contains(" mtime: 1960-06-1"), "{text}");
+    assert!(text.contains(" mtime: 2200-06-1"), "{text}");
+
+    let output = unrars(&dir, &["x", "-idc", "wide.rar", "out/"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    for (name, seconds) in times {
+        let modified = fs::metadata(dir.join("out").join(name))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            rars::Timestamp::try_from(modified).unwrap(),
+            rars::Timestamp::from_unix_seconds(seconds),
+            "{name}"
+        );
+    }
 }

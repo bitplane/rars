@@ -251,6 +251,20 @@ pub fn checked_output_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// As [`checked_output_path`], but a symlink at the last component is
+/// reported, not refused: for a caller that replaces it or goes beside it and
+/// never follows it.
+pub(crate) fn checked_output_entry(root: &Path, relative: &Path) -> Result<(PathBuf, bool)> {
+    let mut parents = relative.components();
+    let Some(Component::Normal(name)) = parents.next_back() else {
+        return Err(Error::UnsafePath("unsafe archive path"));
+    };
+    let path = checked_output_path(root, parents.as_path())?.join(name);
+    let symlink =
+        std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+    Ok((path, symlink))
+}
+
 /// Encode native Unix filename bytes as a RAR5 UTF-8 name.
 ///
 /// Valid UTF-8 is unchanged unless it contains the reserved U+FFFE marker.

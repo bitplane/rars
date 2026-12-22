@@ -202,7 +202,7 @@ def test_extractall_refuses_to_follow_a_symlinked_directory(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
-def test_extractall_refuses_to_write_through_a_symlinked_file(tmp_path):
+def test_extractall_never_writes_through_a_symlinked_file(tmp_path):
     guarded = tmp_path / "guarded.txt"
     guarded.write_bytes(b"do not overwrite\n")
 
@@ -213,6 +213,10 @@ def test_extractall_refuses_to_write_through_a_symlinked_file(tmp_path):
     archive = rars.RarFile(hostile_archive(b"member.txt"))
 
     with pytest.raises(rars.UnsafeArchivePath):
-        archive.extractall(out, overwrite=True)
+        archive.extractall(out)
+    assert (out / "member.txt").is_symlink()
 
+    archive.extractall(out, overwrite=True)
+    assert not (out / "member.txt").is_symlink()
+    assert (out / "member.txt").is_file()
     assert guarded.read_bytes() == b"do not overwrite\n"

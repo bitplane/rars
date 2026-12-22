@@ -1,5 +1,6 @@
 //! Format-neutral times, RAR5's own time record, and legacy extended times.
 
+use crate::timestamp::{FILETIME_TICKS_PER_SECOND, FILETIME_UNIX_EPOCH_SECONDS};
 use crate::{Error, Result};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -137,6 +138,9 @@ pub enum RecordTime {
     WindowsFiletime(u64),
 }
 
+const FILETIME_UNIX_EPOCH: i128 =
+    FILETIME_UNIX_EPOCH_SECONDS as i128 * FILETIME_TICKS_PER_SECOND as i128;
+
 impl RecordTime {
     pub fn unix_nanoseconds(self) -> i128 {
         match self {
@@ -144,7 +148,7 @@ impl RecordTime {
                 seconds,
                 nanoseconds,
             } => i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds),
-            Self::WindowsFiletime(ticks) => (i128::from(ticks) - 116_444_736_000_000_000) * 100,
+            Self::WindowsFiletime(ticks) => (i128::from(ticks) - FILETIME_UNIX_EPOCH) * 100,
         }
     }
 }
@@ -197,7 +201,7 @@ impl TimeRecord {
                         ));
                     }
                     let ticks = (value / 100)
-                        .checked_add(116_444_736_000_000_000)
+                        .checked_add(FILETIME_UNIX_EPOCH)
                         .and_then(|ticks| u64::try_from(ticks).ok())
                         .ok_or(Error::InvalidArgument("timestamp exceeds FILETIME range"))?;
                     RecordTime::WindowsFiletime(ticks)
@@ -318,13 +322,7 @@ impl TimeRecord {
         let flags = u16::from_le_bytes(raw.get(..2).ok_or_else(invalid)?.try_into().unwrap());
         let mut at = 2;
         let mut times = [None; 3];
-        // Fourth legacy slot is archival time. It has no RAR5 counterpart.
-        if flags & 8 != 0 {
-            return Err(Error::InvalidArgument(
-                "legacy archival time has no supported RAR5 representation",
-            ));
-        }
-        for (index, slot) in times.iter_mut().enumerate() {
+        for index in 0..4 {
             let mode = (flags >> (12 - index * 4)) & 15;
             if mode & 8 == 0 {
                 continue;
@@ -346,6 +344,10 @@ impl TimeRecord {
             if ticks >= 10_000_000 {
                 return Err(invalid());
             }
+            // The fourth is the archival time, which nothing but this record can hold.
+            let Some(slot) = times.get_mut(index) else {
+                continue;
+            };
             let time = crate::timestamp::extracted_system_time(
                 crate::ArchiveFamily::Rar15To40,
                 Some(seconds),
@@ -574,17 +576,20 @@ mod tests {
     }
 
     #[test]
-    fn archival_time_is_preserved_natively_but_cannot_be_converted_to_rar5() {
+    fn archival_time_is_preserved_natively_and_dropped_by_conversion() {
         // Legacy extended-time flags place archival time in the low nibble.
         let mut raw = 0x0008u16.to_le_bytes().to_vec();
         raw.extend(0x5022_1882u32.to_le_bytes());
         validate_legacy_extended_times(&raw).unwrap();
+        assert_eq!(TimeRecord::legacy(&raw, None).unwrap(), None);
+        raw[1] |= 0x80;
+        let dos = Some(0x5022_1882);
         assert_eq!(
-            TimeRecord::legacy(&raw, None),
-            Err(Error::InvalidArgument(
-                "legacy archival time has no supported RAR5 representation"
-            ))
+            TimeRecord::legacy(&raw, dos).unwrap(),
+            TimeRecord::legacy(&0x8000u16.to_le_bytes(), dos).unwrap()
         );
+        raw.pop();
+        assert!(TimeRecord::legacy(&raw, dos).is_err());
     }
 
     #[test]

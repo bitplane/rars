@@ -1,6 +1,4 @@
-use super::volumes::{
-    walk_selected_volumes, walk_volumes, Segment, VolumeSelection, VolumeSet, Volumes,
-};
+use super::volumes::{walk_selected_volumes, walk_volumes, Segment, VolumeSet, Volumes};
 use super::{restore_output_metadata, ExtractEngine, Warning};
 use crate::extract_dir::{ExtractedDir, SkippedLink};
 use crate::member_batches::Settles;
@@ -33,7 +31,7 @@ pub struct DirMode {
 pub struct DirExtraction<'a> {
     engine: ExtractEngine<'a>,
     skipped_links: Arc<Mutex<Vec<SkippedLink>>>,
-    /// Flattened under `Always`: a member that replaced an earlier one is listed once.
+    /// Under `Always`: a member that replaced an earlier one is listed once.
     listed_once: bool,
 }
 
@@ -52,7 +50,7 @@ impl<'a> DirExtraction<'a> {
         engine.refuse_decoded_repeats();
         engine.look_in_made_directories();
         if mode.overwrite == OverwritePolicy::Always {
-            engine.allow_overwrite_repeats();
+            engine.allow_overwrite_aliases();
         }
         if !mode.restore_times {
             engine.ignore_times();
@@ -77,7 +75,7 @@ impl<'a> DirExtraction<'a> {
         Self {
             engine,
             skipped_links,
-            listed_once: mode.flatten && mode.overwrite == OverwritePolicy::Always,
+            listed_once: mode.overwrite == OverwritePolicy::Always,
         }
     }
 
@@ -96,9 +94,8 @@ impl<'a> DirExtraction<'a> {
     pub fn finish(mut self, result: crate::Result<()>) -> Result<ExtractedDir, Stopped> {
         let (ended, result) = match result.and_then(|()| self.engine.queued_failure()) {
             Err(error) => {
-                let ended = self.engine.abandon();
-                // The extraction error wins over one restoring what verified.
-                let _ = restore_output_metadata(&ended.published);
+                // The extraction error wins over one ending the run.
+                let (ended, _) = self.engine.abandon();
                 (ended, Err(error))
             }
             Ok(()) => {
@@ -247,15 +244,15 @@ pub fn extract_volumes(
     })
 }
 
-/// [`extract_volumes`] for the members `select` chooses.
+/// [`extract_volumes`] for the members in `selected`.
 pub fn extract_selected_volumes(
     set: VolumeSet<'_>,
     read: crate::ArchiveReadOptions<'_>,
-    select: &VolumeSelection<'_>,
+    selected: &HashSet<usize>,
     outputs: &Mutex<impl Outputs + Send>,
 ) -> crate::Result<()> {
     settle_volumes(read, outputs, |read, open, link| {
-        walk_selected_volumes(set, read, select, &mut |_, meta| open(meta), link)
+        walk_selected_volumes(set, read, selected, &mut |_, meta| open(meta), link)
     })
 }
 

@@ -30,8 +30,9 @@ pub struct ExtractDirOptions<'a> {
     /// member the handler carries on past keeps what was delivered for it,
     /// under its own name, unless it failed on its password.
     pub read: ArchiveReadOptions<'a>,
-    /// What to do with a file already at a destination. [`OverwritePolicy::Never`]
-    /// by default.
+    /// What to do with a file already at a destination, whether it was there
+    /// before or an earlier member with the same name was written to it.
+    /// [`OverwritePolicy::Never`] by default.
     pub overwrite: OverwritePolicy,
     /// Gives each file and directory the modification time the archive
     /// records, once extraction ends. On by default. Symbolic links keep
@@ -170,7 +171,11 @@ impl Archive {
     /// or climbs out with `..` is written inside it under what is left of its
     /// name, as RAR does: `../a/b` and `/a/b` go to `a/b`. One with nothing left,
     /// such as `a/..`, is passed over; a bare `..`, and one whose path crosses a
-    /// symbolic link already there, are refused with [`Error::UnsafePath`].
+    /// symbolic link already there, are refused with [`Error::UnsafePath`]. A
+    /// symbolic link at the destination itself is never followed:
+    /// [`OverwritePolicy::Always`] replaces the link and leaves its target
+    /// alone, [`OverwritePolicy::Rename`] goes beside it, and
+    /// [`OverwritePolicy::Never`], or a directory member, refuses it.
     /// Directories are created as needed. Each file is written
     /// to private storage inside `dir` and moved to its destination once it
     /// verifies, so a member that fails leaves nothing at its destination; an
@@ -184,8 +189,9 @@ impl Archive {
     /// [`ExtractDirOptions::symlinks`] says, by default only when their target
     /// stays inside `dir`, else they are left out and listed in
     /// [`ExtractedDir::skipped_links`]. A hard link or file copy whose
-    /// target was not extracted earlier fails as its own member. Where the
-    /// platform can't create a symbolic link, the call fails.
+    /// target was not extracted earlier fails as its own member. On a file
+    /// system without hard links, a copy of the target is made instead. Where
+    /// the platform can't create a symbolic link, the call fails.
     ///
     /// A member that fails ends the call with its error, leaving the members
     /// before it in place, unless `options.read` has a member error handler;

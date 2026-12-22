@@ -10,6 +10,7 @@ use crate::{display_text, lock};
 use rars::extract_engine::{Arriving, ExtractEngine};
 use rars::output_links::Settled;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ErrorKind};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
@@ -20,6 +21,8 @@ use zeroize::Zeroizing;
 
 mod progress;
 use progress::{Counted, Opened, Progress};
+mod question;
+use question::{Question, Stopped};
 
 // Exit codes, as unrar returns them.
 const OK: i32 = 0;
@@ -33,6 +36,7 @@ const NO_FILES: i32 = 10;
 const BAD_PASSWORD: i32 = 11;
 const READ_ERROR: i32 = 12;
 const BAD_ARCHIVE: i32 = 13;
+const QUIT: i32 = 255;
 
 #[doc(hidden)]
 pub fn unrars_main() {
@@ -160,7 +164,7 @@ enum ListStyle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Overwrite {
-    /// unrar asks; without a terminal to ask on, existing files are kept.
+    /// See [`Question`]; without a terminal to ask on, existing files are kept.
     Ask,
     Always,
     Never,
@@ -525,6 +529,8 @@ Switches
   -o-     Keep existing files
   -or     Rename extracted files that would overwrite
   -y      Overwrite existing files unless -o- or -or was given
+          With none of these, ask about each file already there, or keep
+          them all if stdin is not a terminal
   -p<pwd> Use this password; -p- for none; -p alone to be asked
   -kb     Keep broken extracted files
   -ver    Extract older file versions too
@@ -643,6 +649,8 @@ struct Tally {
     /// The run reads more than one archive, so a listing passes over files
     /// that aren't archives without a word.
     several: bool,
+    /// What the run has been told about files already there.
+    question: Question,
 }
 
 impl Tally {
@@ -650,6 +658,16 @@ impl Tally {
     /// `gap` is the blank lines unrar leaves before saying so.
     fn abort(&mut self, out: Out, gap: &str) {
         self.stop(out, "Read error in the file stdin", READ_ERROR, gap);
+    }
+
+    /// Stops the run as the caller asked. An error or warning before it still
+    /// gives the exit code.
+    fn quit(&mut self, out: Out) {
+        out.info("Program aborted");
+        if self.code == OK {
+            self.code = QUIT;
+        }
+        self.aborted = true;
     }
 
     /// Stops the run on `error`, as unrar does on a later volume it finds
@@ -738,6 +756,7 @@ fn run(invocation: &Invocation) -> i32 {
     }
     let mut tally = Tally {
         several: paths.len() > 1,
+        question: Question::new(invocation.overwrite, std::io::stdin().is_terminal()),
         ..Tally::default()
     };
     // Volumes already read as part of a set an earlier archive started.
@@ -844,13 +863,18 @@ fn run_archive(
         }
     };
     let listing = matches!(invocation.command, Command::List { .. });
-    // Named by a later volume, a set is read from its first, as unrar does.
-    if !listing && archive.is_first_volume() == Some(false) {
-        let first = first_volume(&path, &archive).filter(|first| first.is_file());
-        if let Some(first) = first {
+    // Named by a volume that starts inside a member, a set is read from its
+    // first volume; one that starts with a whole member is read from there,
+    // both as unrar does.
+    let continues = archive
+        .members()
+        .next()
+        .is_some_and(|member| member.meta.is_split_before);
+    if !listing && archive.is_volume() && continues {
+        if let Some(first) = rars::volume_name::find_first(&path) {
             match open_archive(out, &first, password, may_ask) {
                 Err(StdinClosed) => return tally.abort(out, "\n\n"),
-                Ok(Ok(first_archive)) if first_archive.is_first_volume() == Some(true) => {
+                Ok(Ok(first_archive)) if first_archive.is_first_volume() != Some(false) => {
                     // unrar names the volume it was given before going back.
                     match invocation.command {
                         Command::Extract { .. } => {
@@ -872,15 +896,17 @@ fn run_archive(
         }
     }
     let path = path.as_path();
+    // The archive comment, then the first volume's line, come before any
+    // password prompt for a member, as unrar prints them.
+    let comment_failed = invocation.command != Command::List(ListStyle::Bare)
+        && report_comment(
+            invocation,
+            out,
+            path,
+            &archive,
+            password.as_deref().map(Vec::as_slice),
+        );
     if !listing {
-        // The archive comment, then the first volume's line, come before
-        // any password prompt for a member, as unrar prints them.
-        if matches!(invocation.command, Command::Extract { .. } | Command::Test) {
-            let given = password.as_deref().map(Vec::as_slice);
-            if let Some(comment) = comment_text(path, &archive, given) {
-                out.info(&format!("\nArchive comment:\n{comment}"));
-            }
-        }
         announce(out, invocation.command, path);
     }
     if may_ask && !listing && password.is_none() {
@@ -923,23 +949,12 @@ fn run_archive(
             read,
         ),
     }
-}
-
-/// The first volume of the set a later volume belongs to, named as RAR names
-/// it beside that volume.
-fn first_volume(path: &Path, archive: &Archive) -> Option<PathBuf> {
-    match archive.volume_naming() {
-        rars::volume_name::VolumeNaming::Part => {
-            let width = rars::volume_name::part_width(path)?;
-            rars::volume_name::part_style(path, 0, width)
-        }
-        rars::volume_name::VolumeNaming::Old => {
-            let upper = path
-                .extension()
-                .and_then(|extension| extension.as_encoded_bytes().first())
-                .is_some_and(u8::is_ascii_uppercase);
-            Some(path.with_extension(if upper { "RAR" } else { "rar" }))
-        }
+    // Last, as a wrong password for a member sets unrar's exit code over the
+    // damaged comment it has already reported.
+    if comment_failed {
+        // A listing doesn't count its errors.
+        tally.errors += usize::from(!listing);
+        tally.fail(CHECKSUM);
     }
 }
 
@@ -1202,7 +1217,7 @@ impl Totals {
 }
 
 /// Lists an archive and, with `-v`, each later volume of its set in turn,
-/// then their grand total. The archive comment comes first.
+/// then their grand total.
 fn list_volumes(
     invocation: &Invocation,
     out: Out,
@@ -1212,11 +1227,6 @@ fn list_volumes(
     style: ListStyle,
     tally: &mut Tally,
 ) {
-    if style != ListStyle::Bare {
-        if let Some(comment) = comment_text(path, &archive, password) {
-            out.print(format_args!("\nArchive comment:\n{comment}\n"));
-        }
-    }
     let mut totals = Totals::default();
     let mut listed = 0;
     let mut next = Some((path.to_path_buf(), archive.clone()));
@@ -1232,9 +1242,7 @@ fn list_volumes(
         if !invocation.all_volumes || !volume.is_volume() {
             break;
         }
-        let Some(later) = archive
-            .volume_path(path, listed)
-            .filter(|later| later.is_file())
+        let Some(later) = later_volume(&archive, path, listed).filter(|later| later.is_file())
         else {
             break;
         };
@@ -1272,22 +1280,68 @@ fn list_volumes(
     }
 }
 
+/// Shows the archive comment, which `p` only checks, or says it is corrupt.
+/// Returns whether that counts as an error.
+fn report_comment(
+    invocation: &Invocation,
+    out: Out,
+    path: &Path,
+    archive: &Archive,
+    password: Option<&[u8]>,
+) -> bool {
+    let error = match comment_text(path, archive, password) {
+        Ok(comment) => {
+            match (invocation.command, comment) {
+                (Command::Print, _) | (_, None) => {}
+                (Command::List(_), Some(comment)) => {
+                    out.print(format_args!("\nArchive comment:\n{comment}\n"));
+                }
+                (_, Some(comment)) => out.info(&format!("\nArchive comment:\n{comment}")),
+            }
+            return false;
+        }
+        Err(error) => error,
+    };
+    // unrar calls a comment it has no password for corrupt too, but counts no
+    // error for it, unless `-p-` said there is none.
+    let counted =
+        error.kind() != ErrorKind::PasswordRequired || invocation.password == PasswordSwitch::Never;
+    // A comment from before RAR 3 is part of the main header, not a block.
+    let in_header = matches!(
+        archive,
+        Archive::Rar15To40(archive)
+            if archive.blocks.iter().any(|block| matches!(block, rars::rar15_40::Block::Comment(_)))
+    );
+    if counted && !in_header {
+        out.error("\nERROR: Corrupt CMT data block\nThe archive comment is corrupt");
+    } else {
+        out.error("\nThe archive comment is corrupt");
+    }
+    counted
+}
+
 /// The archive comment as unrar shows it: control codes as they are, except
 /// escape, which shows as `'\033'`, and the C1 controls, which show as `?`,
 /// so the comment can't drive a terminal.
-fn comment_text(path: &Path, archive: &Archive, password: Option<&[u8]>) -> Option<String> {
+fn comment_text(
+    path: &Path,
+    archive: &Archive,
+    password: Option<&[u8]>,
+) -> rars::Result<Option<String>> {
     let comment = match archive.family() {
         // unrar takes nothing, the comment included, from a RAR 1.3 main
         // header it calls corrupt.
-        rars::ArchiveFamily::Rar13 if !archive.header_damage().is_empty() => return None,
-        rars::ArchiveFamily::Rar13 => {
-            let (bytes, _) = read_window(path, archive.sfx_offset() as u64, RAR13_REACH)?;
-            rar13_comment(&bytes)?
-        }
+        rars::ArchiveFamily::Rar13 if !archive.header_damage().is_empty() => None,
+        rars::ArchiveFamily::Rar13 => read_window(path, archive.sfx_offset() as u64, RAR13_REACH)
+            .and_then(|(bytes, _)| rar13_comment(&bytes)),
         _ => {
             let options = ArchiveReadOptions::with_optional_password(password);
-            archive.comment_with_options(options).ok()??
+            archive.test_comment_with_options(options)?;
+            archive.comment_with_options(options)?
         }
+    };
+    let Some(comment) = comment else {
+        return Ok(None);
     };
     let text = match archive.family() {
         // unrar shows a RAR 5 comment up to its first byte that isn't UTF-8.
@@ -1297,7 +1351,7 @@ fn comment_text(path: &Path, archive: &Archive, password: Option<&[u8]>) -> Opti
             .map_or_else(String::new, |chunk| chunk.valid().to_string()),
         family => utf16_comment(family, &comment).unwrap_or_else(|| unrar_text(&comment, true)),
     };
-    Some(shown_comment(&text))
+    Ok(Some(shown_comment(&text)))
 }
 
 /// Escape as unrar shows it, and C1 controls (U+0080–U+009F) as `?`: some
@@ -1372,16 +1426,9 @@ fn list_locked_headers(out: Out, path: &Path) {
 
 /// The signature an archive starts with, past any SFX stub.
 fn archive_signature(path: &Path) -> Option<rars::ArchiveSignature> {
-    std::fs::File::open(path)
-        .and_then(|file| {
-            use std::io::Read;
-            let mut prefix = Vec::new();
-            file.take((rars::SFX_SCAN_LIMIT + 8) as u64)
-                .read_to_end(&mut prefix)?;
-            Ok(prefix)
-        })
+    rars::detect::find_archive_start_in_file(path)
         .ok()
-        .and_then(|prefix| rars::find_archive_start(&prefix, rars::SFX_SCAN_LIMIT))
+        .flatten()
 }
 
 /// Lists one archive or volume, returning what the files that start in it
@@ -1525,9 +1572,7 @@ fn calendar_time(
 
 /// A time as `lt` shows it: local calendar fields and nanoseconds.
 fn technical_time(time: rars::Timestamp) -> Option<String> {
-    let seconds = u32::try_from(time.unix_seconds()).ok()?;
-    let (year, month, day, hour, minute, second) =
-        rars::StoredTimestamp::UnixSeconds(seconds).local_calendar_fields()?;
+    let (year, month, day, hour, minute, second) = time.local_calendar_fields()?;
     let nanoseconds = time.nanoseconds();
     Some(format!(
         "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02},{nanoseconds:09}"
@@ -1901,16 +1946,16 @@ impl Backslash {
 }
 
 /// A member's name as unrar shows it and matches masks against it.
-fn unrar_name(name: &[u8], backslash: Backslash) -> std::borrow::Cow<'_, [u8]> {
+fn unrar_name(name: &[u8], backslash: Backslash) -> Cow<'_, [u8]> {
     let replacement = match backslash {
         Backslash::Separator => b'/',
         Backslash::Underscore => b'_',
-        Backslash::Kept => return std::borrow::Cow::Borrowed(name),
+        Backslash::Kept => return Cow::Borrowed(name),
     };
     if !name.contains(&b'\\') {
-        return std::borrow::Cow::Borrowed(name);
+        return Cow::Borrowed(name);
     }
-    std::borrow::Cow::Owned(
+    Cow::Owned(
         name.iter()
             .map(|&byte| if byte == b'\\' { replacement } else { byte })
             .collect(),
@@ -2208,6 +2253,14 @@ fn wildcard(mask: &[u8], name: &[u8]) -> bool {
     mask[m..].iter().all(|&byte| byte == b'*')
 }
 
+/// The volume `after` places on from the one at `path`, which need not be the first.
+fn later_volume(archive: &Archive, path: &Path, after: usize) -> Option<PathBuf> {
+    let own = rars::volume_name::parse(path)
+        .and_then(|name| name.index)
+        .filter(|&index| archive.volume_path(path, index).as_deref() == Some(path));
+    archive.volume_path(path, own.unwrap_or(0) + after)
+}
+
 /// Extracts, tests or prints, reading later volumes as the members reach them.
 fn run_members(
     invocation: &Invocation,
@@ -2244,7 +2297,7 @@ fn run_members(
     let progress = Arc::new(Progress::new(out, invocation.percentages, path, archive));
     let volume_progress = Arc::clone(&progress);
     let volumes = std::iter::from_fn(move || {
-        let next = archive.volume_path(path, index)?;
+        let next = later_volume(archive, path, index)?;
         volume_progress.volume_wanted();
         if pause {
             match ask_for_volume(out, &next) {
@@ -2286,14 +2339,16 @@ fn run_members(
     let failures = Failures::new(&wanted, archive, path);
     let result = match command {
         Command::Extract { .. } => extract(
-            invocation, out, archive, volumes, options, &failures, &progress,
+            invocation,
+            archive,
+            volumes,
+            options,
+            &failures,
+            &progress,
+            &tally.question,
         ),
-        _ => test_or_print(command, archive, volumes, options, &failures, &progress).map(|()| {
-            Extracted {
-                warnings: false,
-                all_kept: false,
-            }
-        }),
+        _ => test_or_print(command, archive, volumes, options, &failures, &progress)
+            .map(|()| Extracted { all_kept: false }),
     };
     // A split member a missing volume cut short, which unrar reports too.
     let refused = refused.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -2320,7 +2375,7 @@ fn run_members(
         tally.fail(failures.code.into_inner());
     }
     match result {
-        Ok(Extracted { warnings, all_kept }) => {
+        Ok(Extracted { all_kept }) => {
             let later = truncated
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -2333,7 +2388,7 @@ fn run_members(
             if header_errors > 0 {
                 tally.fail(CHECKSUM);
             }
-            if truncated || warnings {
+            if truncated {
                 tally.fail(WARNING);
             }
             if wanted.matched.into_inner() > 0 && !all_kept {
@@ -2341,6 +2396,10 @@ fn run_members(
             }
         }
         Err(_) if stdin_closed.into_inner() => tally.abort(out, ""),
+        Err(_) if tally.question.stopped().is_some() => match tally.question.stopped() {
+            Some(Stopped::Quit) => tally.quit(out),
+            _ => tally.abort(out, "\n"),
+        },
         Err(_) if refused.is_some() => {
             let volume = refused.as_deref().unwrap_or(path);
             // unrar keeps `p`'s output to the members' data.
@@ -2411,9 +2470,7 @@ fn ask_for_volume(out: Out, next: &Path) -> Answer {
 }
 
 struct Extracted {
-    /// Finished with a warning, such as a link it left out.
-    warnings: bool,
-    /// Nothing was written: `-o-` kept every selected file that was already
+    /// Nothing was written: `-o-` or an answer kept every selected file that was already
     /// there, or a member's name left nothing to write it under.
     all_kept: bool,
 }
@@ -2427,7 +2484,7 @@ struct Failures<'r> {
     archive: &'r Archive,
     path: &'r Path,
     count: AtomicUsize,
-    /// The exit code of the first.
+    /// The exit code of the first, unless that was only a warning.
     code: AtomicI32,
     /// One of our own callbacks failed, and its error ends the run.
     callback_failed: AtomicBool,
@@ -2476,11 +2533,18 @@ impl<'r> Failures<'r> {
             member.meta.is_encrypted,
             error,
         );
-        let _ = self
-            .code
-            .compare_exchange(OK, code, Ordering::Relaxed, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
+        self.count(code);
         Failure::Report(line)
+    }
+
+    /// Counts an error that gives the run `code`.
+    fn count(&self, code: i32) {
+        for before in [OK, WARNING] {
+            let _ = self
+                .code
+                .compare_exchange(before, code, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Notes that one of our callbacks failed, so its error is not gone past.
@@ -2500,18 +2564,22 @@ impl<'r> Failures<'r> {
 
 fn extract<V>(
     invocation: &Invocation,
-    out: Out,
     archive: &Archive,
     mut volumes: V,
     options: ArchiveReadOptions<'_>,
     failures: &Failures<'_>,
     progress: &Arc<Progress>,
+    question: &Question,
 ) -> rars::Result<Extracted>
 where
     V: Iterator<Item = rars::Result<Archive>> + Send,
 {
-    let policy = match invocation.overwrite {
+    let out = progress.out;
+    // Asked before a member's output opens, so what opens is to be written.
+    let asks = question.asks();
+    let policy = match question.answer() {
         Overwrite::Always => OverwritePolicy::Always,
+        Overwrite::Ask if asks => OverwritePolicy::Always,
         Overwrite::Never | Overwrite::Ask => OverwritePolicy::Never,
         Overwrite::Rename => OverwritePolicy::Rename,
     };
@@ -2523,7 +2591,18 @@ where
         invocation.command == (Command::Extract { flat: true }),
         archive.family(),
     );
-    crate::output::print_engine_warnings(&mut state);
+    // Without a name, unrar tries to create the destination itself as a file.
+    // It says nothing where there is none to name, or where `-o-` keeps it.
+    let nameless = shown(&destination.join(""));
+    let quiet = nameless.is_empty() || invocation.overwrite == Overwrite::Never;
+    state.warn_to(Box::new(move |warning| {
+        if !quiet && matches!(warning, rars::extract_engine::Warning::Unnamed) {
+            out.error(&format!(
+                "Cannot create {nameless}\nIs a directory\nDirectory with such name already exists"
+            ));
+            failures.count(CREATE);
+        }
+    }));
     if invocation.keep_broken {
         state.keep_unverified_in_place();
     }
@@ -2542,9 +2621,9 @@ where
             selected(&invocation.marked, &name)
         }));
     }
-    // As with unrar, a later member on the same path replaces an earlier one,
-    // as `-ap` can make happen.
-    state.allow_overwrite_repeats();
+    // As with unrar, a later member replaces an earlier one the file system
+    // takes for the same name.
+    state.allow_overwrite_aliases();
     if policy == OverwritePolicy::Rename {
         // A renamed member's line ends as it is published.
         state.publish_on_calling_thread();
@@ -2610,6 +2689,21 @@ where
         };
         progress.start("Extracting", member, &output.meta.name, shown, how);
     };
+    // The member as it is to be written, unless a file already there stays.
+    let wanted_over = |state: &mut ExtractEngine<'_>,
+                       meta: &rars::ExtractedEntryMeta,
+                       may_rename: bool|
+     -> rars::Result<Option<rars::ExtractedEntryMeta>> {
+        let member = question::Member {
+            stored: &meta.name,
+            size: progress.unpacked_size(&meta.name),
+            flat: invocation.command == (Command::Extract { flat: true }),
+            may_rename,
+            family: archive.family(),
+        };
+        let written = written(invocation, meta).into_owned();
+        question.settle(state, &destination, member, written, out)
+    };
     let result = rars::output_links::settle_in_order(
         options.with_member_error_handler(&handler),
         |meta| {
@@ -2621,7 +2715,18 @@ where
                 progress.pass(&meta.name);
                 return Ok(state.pass_over());
             }
-            let written = written(invocation, meta);
+            let written = if asks {
+                let wanted = wanted_over(&mut state, meta, true);
+                match failures.callback(wanted.map_err(|error| state.refuse(error)))? {
+                    Some(written) => Cow::Owned(written),
+                    None => {
+                        progress.pass(&meta.name);
+                        return Ok(state.pass_over());
+                    }
+                }
+            } else {
+                written(invocation, meta)
+            };
             let missing = lock(&made).missing(&written);
             let before = state.opened();
             let writer = failures.callback(state.open_settled(&written))?;
@@ -2637,6 +2742,14 @@ where
                 progress.pass(&meta.name);
                 return Ok(());
             }
+            let shown_target = display_name(
+                link.target(),
+                match link {
+                    rars::ExtractedLink::WindowsSymlink { .. }
+                    | rars::ExtractedLink::Junction { .. } => Backslash::Separator,
+                    _ => Backslash::Kept,
+                },
+            );
             let link = match link {
                 rars::ExtractedLink::HardLink { target } => rars::ExtractedLink::HardLink {
                     target: invocation.output_name(target),
@@ -2647,11 +2760,32 @@ where
                 link => link,
             };
             let mut state = lock(&state);
-            let written = written(invocation, meta);
+            let written = if asks {
+                // As with unrar, only a member with data of its own can go elsewhere.
+                let may_rename = matches!(link, rars::ExtractedLink::FileCopy { .. });
+                match failures.callback(wanted_over(&mut state, meta, may_rename))? {
+                    Some(written) => Cow::Owned(written),
+                    None => {
+                        progress.pass(&meta.name);
+                        return Ok(());
+                    }
+                }
+            } else {
+                written(invocation, meta)
+            };
             let missing = lock(&made).missing(&written);
             let before = state.opened();
+            let skipped = state.skipped_links();
             failures.callback(state.create_link(&written, link))?;
             opened(&state, before, &meta.name, true, missing);
+            if state.skipped_links() > skipped {
+                out.error(&format!(
+                    "Skipping the potentially unsafe {} -> {shown_target} link. For archives from a \
+                     trustworthy source use -ola to extract it anyway.",
+                    display_name(&meta.name, Backslash::of_extracted(archive.family(), meta)),
+                ));
+                failures.count(WARNING);
+            }
             Ok(())
         },
         |_, outcome| {
@@ -2679,21 +2813,19 @@ where
             )
         },
     );
-    let result = result.and_then(|()| lock(&state).queued_failure());
-    if let Err(error) = result {
-        let _ = lock(&state).publish_verified_and_wait();
+    let mut state = state
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(error) = result.and_then(|()| state.queued_failure()) {
+        // The extraction error wins over one ending the run.
+        let _ = state.abandon();
         return Err(error);
     }
     progress.settle();
-    let state = state
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let skipped_links = state.skipped_links();
-    let passed_over = state.kept_existing() + state.skipped_unnamed();
+    let passed_over = state.kept_existing() + question.take_kept() + state.skipped_unnamed();
     let outputs = state.publish()?;
     restore_output_metadata(&outputs)?;
     Ok(Extracted {
-        warnings: skipped_links > 0,
         all_kept: passed_over > 0 && outputs.iter().all(|output| output.meta.is_directory),
     })
 }
@@ -2804,14 +2936,14 @@ impl MadeDirectories {
 fn written<'m>(
     invocation: &Invocation,
     meta: &'m rars::ExtractedEntryMeta,
-) -> std::borrow::Cow<'m, rars::ExtractedEntryMeta> {
+) -> Cow<'m, rars::ExtractedEntryMeta> {
     let name = invocation.output_name(&meta.name);
     if name.len() == meta.name.len() {
-        return std::borrow::Cow::Borrowed(meta);
+        return Cow::Borrowed(meta);
     }
     let mut meta = meta.clone();
     meta.name = name.to_vec();
-    std::borrow::Cow::Owned(meta)
+    Cow::Owned(meta)
 }
 
 fn test_or_print<V>(
@@ -2920,9 +3052,7 @@ fn report_failure(out: Out, archive: &Archive, path: &Path, error: &rars::Error)
     let member = rars::output_staging::failed_entry_name(error)
         .map(|name| display_name(name, Backslash::of_name(archive, name)));
     if let Some(index) = missing_volume(error) {
-        let name = archive
-            .volume_path(path, index)
-            .unwrap_or_else(|| path.to_path_buf());
+        let name = later_volume(archive, path, index).unwrap_or_else(|| path.to_path_buf());
         out.error(&format!("Cannot find volume {}", shown(&name)));
         return MISSING_VOLUME;
     }
@@ -2934,7 +3064,7 @@ fn report_failure(out: Out, archive: &Archive, path: &Path, error: &rars::Error)
 
 /// What unrar says about a member it failed on, and the exit code it gives.
 ///
-/// `archive` and `path` are the first volume's, to name a damaged later one by.
+/// `archive` and `path` are the volume's read first, to name a damaged later one by.
 fn member_error_line(
     archive: &Archive,
     path: &Path,
@@ -2951,7 +3081,7 @@ fn member_error_line(
                 format!("{member:<20} - checksum error")
             };
             // unrar first names the volume whose packed data failed its own checksum.
-            match damaged_volume(error).and_then(|index| archive.volume_path(path, index)) {
+            match damaged_volume(error).and_then(|index| later_volume(archive, path, index)) {
                 Some(volume) => (
                     format!(
                         "{member:<20} : packed data checksum error in volume {}\n{line}",

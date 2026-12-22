@@ -8,7 +8,7 @@ use sinks::SyncCapture;
 
 use rars::extract_engine::{
     extract_selected_volumes, extract_volumes, walk_selected_volumes, walk_volumes, Arriving,
-    DirExtraction, DirMode, VolumeSelection, VolumeSet,
+    DirExtraction, DirMode, VolumeSet,
 };
 use rars::output_staging::OverwritePolicy;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind};
@@ -60,14 +60,14 @@ fn parse(volumes: Vec<Vec<u8>>) -> Vec<Archive> {
         .collect()
 }
 
-fn walk(set: VolumeSet<'_>, select: Option<&VolumeSelection<'_>>) -> Members {
+fn walk(set: VolumeSet<'_>, select: Option<&HashSet<usize>>) -> Members {
     try_walk(set, ArchiveReadOptions::new(), select).unwrap()
 }
 
 fn try_walk(
     set: VolumeSet<'_>,
     read: ArchiveReadOptions<'_>,
-    select: Option<&VolumeSelection<'_>>,
+    select: Option<&HashSet<usize>>,
 ) -> rars::Result<Members> {
     // Keyed by the index the walk numbers each member with.
     let members = Mutex::new(BTreeMap::new());
@@ -120,11 +120,7 @@ fn opened_and_arriving_sets_number_and_extract_every_member_alike() {
 #[test]
 fn a_selection_stops_asking_for_volumes_once_its_last_member_verifies() {
     let (expected, volumes) = build_set(ArchiveVersion::Rar50);
-    let chosen = HashSet::from([0]);
-    let selection = VolumeSelection {
-        members: &chosen,
-        last_volume: None,
-    };
+    let selection = HashSet::from([0]);
     let mut pulled = 0;
     let mut later = volumes[1..]
         .iter()
@@ -180,11 +176,7 @@ fn the_last_chosen_member_failing_its_check_fails_the_selection() {
         let chosen = usize::from(version.family() == rars::ArchiveFamily::Rar50Plus);
         corrupt_in_a_later_volume(&mut bytes, &expected[chosen]);
         let volumes = parse(bytes);
-        let members = HashSet::from([chosen]);
-        let selection = VolumeSelection {
-            members: &members,
-            last_volume: None,
-        };
+        let selection = HashSet::from([chosen]);
         let mut later = volumes[1..].iter().cloned().map(Ok);
         let arriving = VolumeSet::Arriving(Arriving {
             first: &volumes[0],
@@ -290,11 +282,7 @@ fn a_later_member_refused_before_it_opens_does_not_fail_a_finished_selection() {
             .map(|member| member.meta.name)
             .collect()
     };
-    let chosen = HashSet::from([1]);
-    let selection = VolumeSelection {
-        members: &chosen,
-        last_volume: None,
-    };
+    let selection = HashSet::from([1]);
     for (set, second) in [(bytes, b"m2"), (duplicated, b"m1")] {
         let volumes = parse(set);
         assert_eq!(names(&volumes)[2], second);
@@ -359,11 +347,7 @@ fn a_selection_leaves_unchosen_whole_members_of_a_non_solid_set_undecoded() {
     bytes[0][at] ^= 1;
     let volumes = parse(bytes);
     let last = expected.len() - 1;
-    let chosen = HashSet::from([last]);
-    let selection = VolumeSelection {
-        members: &chosen,
-        last_volume: None,
-    };
+    let selection = HashSet::from([last]);
     let mut wanted = numbered(&expected);
     wanted.retain(|&index, _| index == last);
     assert_eq!(walk(VolumeSet::Opened(&volumes), Some(&selection)), wanted);
@@ -372,11 +356,7 @@ fn a_selection_leaves_unchosen_whole_members_of_a_non_solid_set_undecoded() {
         [Some(expected[last].clone())]
     );
 
-    let damaged = HashSet::from([0]);
-    let selection = VolumeSelection {
-        members: &damaged,
-        last_volume: None,
-    };
+    let selection = HashSet::from([0]);
     let error = try_walk(
         VolumeSet::Opened(&volumes),
         ArchiveReadOptions::new(),

@@ -1,6 +1,10 @@
 use crate::cli::RepairArgs;
 use crate::password::{classify_rars_error, with_password_prompt};
-use crate::volumes::{infer_part_index, parse_rar3_rev_volume, path_has_extension};
+use crate::progress::CliProgress;
+use crate::volumes::{
+    infer_part_index, parse_rar3_rev_volume, path_has_extension, refuse_existing,
+    refuse_existing_set,
+};
 use crate::{resolve_password_args, CliError, CliResult};
 use rars::crc32::crc32;
 use rars::rar15_40::Rev3VolumeState;
@@ -9,23 +13,32 @@ use rars::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn cmd_repair(args: RepairArgs) -> CliResult<()> {
+pub(crate) fn cmd_repair(args: RepairArgs, progress: CliProgress) -> CliResult<()> {
     let mut password = resolve_password_args(&args.password)?;
     let paths = args.paths;
     if paths.len() > 2 {
         if password.is_some() {
             return Err("REV repair does not use archive passwords".into());
         }
-        return cmd_repair_volumes(&paths);
+        progress.spinner("Repairing volumes");
+        cmd_repair_volumes(&paths, args.overwrite, &progress)?;
+        progress.finish("Repair complete");
+        return Ok(());
+    }
+    if !args.overwrite {
+        refuse_existing(&paths[1])?;
     }
     let report = with_password_prompt(&mut password, |password| {
+        progress.spinner("Repairing archive");
         rars::ArchiveReader::repair_path_to_path_with_options(
             &paths[0],
             &paths[1],
             rars::ArchiveReadOptions::with_optional_password(password),
         )
+        .inspect_err(|_| progress.clear())
     })?
     .map_err(|error| repair_error(&paths[0], error))?;
+    progress.finish("Repair complete");
     print_repair_report(&paths[1], report);
     Ok(())
 }
@@ -62,20 +75,52 @@ fn print_repair_report(path: &Path, report: rars::RecoveryRepairReport) {
     }
 }
 
-fn cmd_repair_volumes(paths: &[PathBuf]) -> CliResult<()> {
+fn cmd_repair_volumes(paths: &[PathBuf], overwrite: bool, progress: &CliProgress) -> CliResult<()> {
     let input_paths = &paths[..paths.len() - 1];
     for path in input_paths {
         if path_has_extension(path, "rev") {
             let bytes = fs::read(path)?;
             if rars::rar50::Rev5Volume::parse(&bytes).is_ok() {
-                return cmd_repair_rev5(paths);
+                return cmd_repair_rev5(paths, overwrite, progress);
             }
         }
     }
-    cmd_repair_rev3(paths)
+    cmd_repair_rev3(paths, overwrite, progress)
 }
 
-fn cmd_repair_rev5(paths: &[PathBuf]) -> CliResult<()> {
+/// Checks the names a repair of `total` volumes writes, before it writes any.
+/// Returns the volumes an older, longer set would leave past them, to remove
+/// once they are written.
+fn check_repaired_names(
+    name: impl Fn(usize) -> PathBuf,
+    total: usize,
+    overwrite: bool,
+) -> CliResult<Vec<PathBuf>> {
+    if overwrite {
+        return Ok(rars::old_volumes::leftover_volumes(
+            |index| Some(name(index)),
+            total,
+            None,
+        )?);
+    }
+    (0..total).try_for_each(|index| refuse_existing(&name(index)))?;
+    refuse_existing_set(&name(0))?;
+    Ok(Vec::new())
+}
+
+fn remove_leftovers(leftovers: &[PathBuf]) -> CliResult<()> {
+    for path in leftovers {
+        fs::remove_file(path).map_err(|error| {
+            format!(
+                "failed to remove '{}', left from the set replaced: {error}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn cmd_repair_rev5(paths: &[PathBuf], overwrite: bool, progress: &CliProgress) -> CliResult<()> {
     // Invariant: cmd_repair dispatches here only after checking at least two paths.
     let out_dir = PathBuf::from(paths.last().expect("outdir"));
     fs::create_dir_all(&out_dir)?;
@@ -113,7 +158,14 @@ fn cmd_repair_rev5(paths: &[PathBuf]) -> CliResult<()> {
         }
     }
 
+    let data_count = usize::from(first.data_count);
+    let leftovers = check_repaired_names(
+        |index| repaired_volume_path(&out_dir, &data_inputs, index, data_count),
+        data_count,
+        overwrite,
+    )?;
     rars::rar50::repair_rev5_volumes_to(&slots, &recovery, |index, bytes| {
+        progress.clear();
         let path =
             repaired_volume_path(&out_dir, &data_inputs, index, usize::from(first.data_count));
         rars::publish::write_file(&path, bytes)?;
@@ -126,10 +178,10 @@ fn cmd_repair_rev5(paths: &[PathBuf]) -> CliResult<()> {
         Ok(())
     })
     .map_err(|err| CliError::general(format!("failed to repair RAR 5 REV volume set: {err}")))?;
-    Ok(())
+    remove_leftovers(&leftovers)
 }
 
-fn cmd_repair_rev3(paths: &[PathBuf]) -> CliResult<()> {
+fn cmd_repair_rev3(paths: &[PathBuf], overwrite: bool, progress: &CliProgress) -> CliResult<()> {
     // Invariant: cmd_repair dispatches here only after checking at least two paths.
     let out_dir = PathBuf::from(paths.last().expect("outdir"));
     fs::create_dir_all(&out_dir)?;
@@ -172,11 +224,17 @@ fn cmd_repair_rev3(paths: &[PathBuf]) -> CliResult<()> {
         .iter()
         .map(|(index, bytes)| (*index, bytes.as_slice()))
         .collect();
+    let leftovers = check_repaired_names(
+        |index| repaired_volume_path(&out_dir, &data_inputs, index, data_count),
+        data_count,
+        overwrite,
+    )?;
     rars::rar15_40::repair_rev3_volumes_with_states_to(
         &slots,
         recovery_count,
         &recovery,
         |index, state, bytes| {
+            progress.clear();
             let path = repaired_volume_path(&out_dir, &data_inputs, index, data_count);
             rars::publish::write_file(&path, bytes)?;
             let path = path.display();
@@ -191,7 +249,7 @@ fn cmd_repair_rev3(paths: &[PathBuf]) -> CliResult<()> {
         },
     )
     .map_err(|err| CliError::general(format!("failed to repair RAR 3 REV volume set: {err}")))?;
-    Ok(())
+    remove_leftovers(&leftovers)
 }
 
 fn repaired_volume_path(
@@ -236,6 +294,10 @@ fn repaired_volume_path(
 mod tests {
     use super::*;
 
+    fn cmd_repair(args: RepairArgs) -> CliResult<()> {
+        super::cmd_repair(args, CliProgress::new(crate::cli::ProgressMode::Never))
+    }
+
     const RAR50_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 
     fn fixture(family: &str, name: &str) -> PathBuf {
@@ -245,14 +307,74 @@ mod tests {
             .join(name)
     }
 
-    fn repair_set(paths: Vec<PathBuf>) -> CliResult<()> {
-        cmd_repair(RepairArgs {
+    fn args(paths: Vec<PathBuf>, overwrite: bool) -> RepairArgs {
+        RepairArgs {
             password: crate::cli::PasswordArgs {
                 password: None,
                 password_file: None,
             },
+            overwrite,
             paths,
-        })
+        }
+    }
+
+    fn repair_set(paths: Vec<PathBuf>) -> CliResult<()> {
+        cmd_repair(args(paths, false))
+    }
+
+    #[test]
+    fn a_volume_repair_replaces_a_set_only_when_asked_and_leaves_none_of_its_volumes() {
+        for (family, inputs, outputs, longer) in [
+            (
+                "rar50",
+                [1, 3, 4, 5]
+                    .map(|index| format!("multivol_rev.part{index}.rar"))
+                    .to_vec(),
+                5,
+                "multivol_rev.part1.rev",
+            ),
+            (
+                "rar15_40",
+                [1, 3, 4]
+                    .map(|index| format!("rar300/rev_oldstyle.part{index}.rar"))
+                    .to_vec(),
+                4,
+                "rar300/rev_oldstyle.part4_2_1.rev",
+            ),
+        ] {
+            let root = crate::scratch::case("repair-overwrites-a-set");
+            let out = root.join("out");
+            fs::create_dir(&out).unwrap();
+            let mut paths: Vec<_> = inputs.iter().map(|name| fixture(family, name)).collect();
+            paths.push(fixture(family, longer));
+            paths.push(out.clone());
+            let base = if family == "rar50" {
+                "multivol_rev"
+            } else {
+                "rev_oldstyle"
+            };
+            let part = |index: usize| out.join(format!("{base}.part{index}.rar"));
+
+            // Past the volumes the repair writes, but read as part of them.
+            let stray = part(outputs + 1);
+            fs::write(&stray, b"not a volume").unwrap();
+            for overwrite in [false, true] {
+                let error = cmd_repair(args(paths.clone(), overwrite)).unwrap_err();
+                assert!(error.to_string().contains(&stray.display().to_string()));
+                assert_eq!(fs::read(&stray).unwrap(), b"not a volume");
+                assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+            }
+            fs::remove_file(&stray).unwrap();
+
+            cmd_repair(args(paths.clone(), false)).unwrap();
+            fs::write(part(2), b"existing").unwrap();
+            let error = cmd_repair(args(paths.clone(), false)).unwrap_err();
+            assert!(error.to_string().contains("--overwrite"), "{error}");
+            assert_eq!(fs::read(part(2)).unwrap(), b"existing");
+            cmd_repair(args(paths, true)).unwrap();
+            assert_ne!(fs::read(part(2)).unwrap(), b"existing");
+            assert_eq!(fs::read_dir(&out).unwrap().count(), outputs);
+        }
     }
 
     #[test]
@@ -432,6 +554,7 @@ mod tests {
                 password: Some("secret".into()),
                 password_file: None,
             },
+            overwrite: false,
             paths: paths.clone(),
         })
         .unwrap_err();
@@ -486,6 +609,7 @@ mod tests {
                     password: encrypted.then(|| "secret".into()),
                     password_file: None,
                 },
+                overwrite: true,
                 paths: vec![input.clone(), output.clone()],
             })
             .unwrap();
@@ -497,6 +621,7 @@ mod tests {
                     password: encrypted.then(|| "secret".into()),
                     password_file: None,
                 },
+                overwrite: true,
                 paths: vec![output, input.clone()],
             })
             .unwrap();
@@ -516,6 +641,7 @@ mod tests {
                 password: None,
                 password_file: Some(root.join("missing-password")),
             },
+            overwrite: true,
             paths: vec![input.clone(), output.clone()],
         })
         .is_err());
@@ -610,7 +736,7 @@ mod tests {
             fs::write(blocked.join("keep"), b"keep").unwrap();
             let mut paths: Vec<_> = names.iter().map(|name| fixture(family, name)).collect();
             paths.push(out.clone());
-            let error = repair_set(paths).unwrap_err().to_string();
+            let error = cmd_repair(args(paths, true)).unwrap_err().to_string();
             assert!(error.contains("failed to repair RAR"));
             assert_eq!(fs::read(blocked.join("keep")).unwrap(), b"keep");
             assert_eq!(fs::read_dir(out).unwrap().count(), 1);
@@ -626,13 +752,7 @@ mod tests {
     }
 
     fn repair(input: &Path, output: &Path) -> CliResult<()> {
-        cmd_repair(RepairArgs {
-            password: crate::cli::PasswordArgs {
-                password: None,
-                password_file: None,
-            },
-            paths: vec![input.to_path_buf(), output.to_path_buf()],
-        })
+        cmd_repair(args(vec![input.to_path_buf(), output.to_path_buf()], true))
     }
 
     fn destinations(root: &Path, input: &Path) -> Vec<PathBuf> {
@@ -706,6 +826,10 @@ mod tests {
             .filter(|path| **path != input)
             .chain(std::iter::once(&input))
         {
+            let before = fs::read(output).unwrap();
+            let error = repair_set(vec![input.clone(), output.clone()]).unwrap_err();
+            assert!(error.to_string().contains("--overwrite"), "{error}");
+            assert_eq!(fs::read(output).unwrap(), before);
             repair(&input, output).unwrap();
             assert_eq!(fs::read(output).unwrap(), original);
             if output != &input {

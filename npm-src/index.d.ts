@@ -165,7 +165,8 @@ export interface RarWriterOptions {
 }
 
 export interface RarEntryOptions {
-  /** A Date, or Unix seconds as `fs.utimes` takes them. */
+  /** A Date, or Unix seconds as `fs.utimes` takes them. Versions before RAR 5 store it as
+   * wall-clock time in this machine's time zone. */
   mtime?: Date | number;
   /** A comment attached to this member. */
   comment?: string | Uint8Array;
@@ -217,7 +218,8 @@ export class RarEntry {
   readonly nameBytes: Uint8Array;
   readonly size: number;
   readonly compressedSize: number;
-  /** Times named as `fs.Stats` names them; absent where the archive records none. */
+  /** Times named as `fs.Stats` names them; absent where the archive records none. Archives
+   * before RAR 5 hold wall-clock times, which are read in this machine's time zone. */
   readonly mtime?: Date;
   readonly atime?: Date;
   readonly birthtime?: Date;
@@ -276,8 +278,13 @@ export class RarArchive {
    * `onMemberError` can't be combined with a member in a later volume of a set.
    */
   readMany(members: Iterable<RarEntry | RarName>, options?: ReadOptions & MemberErrorOptions): Promise<Uint8Array[]>;
-  /** The archive comment, or undefined when there is none; rejects with the reason when it can't be read. */
+  /**
+   * The archive comment, or undefined when there is none; rejects with the reason when it can't be
+   * read. Only a RAR 1.5-4 comment's checksum is checked, so a damaged RAR 5 one can come back
+   * altered.
+   */
   readComment(options?: ReadOptions): Promise<Uint8Array | undefined>;
+  /** Reads every member and checks it. The archive comment isn't tested. */
   test(options?: ReadOptions & MemberErrorOptions): Promise<void>;
   close(): void;
 }

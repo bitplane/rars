@@ -16,7 +16,9 @@ _rars() {
     local context curcontext="$curcontext" state line
     _arguments "${_arguments_options[@]}" : \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
@@ -44,16 +46,18 @@ _arguments "${_arguments_options[@]}" : \
 '--rar50-scratch-dir=[Directory for RAR5 filtered decoding above the buffering threshold]:PATH:_files' \
 '--rar50-scratch-bytes=[Maximum temporary bytes for RAR5 scratch decoding]:SIZE:_default' \
 '--rar50-filter-memory-limit=[Maximum workspace per RAR5 scratch filter]:SIZE:_default' \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \
 '-v[Show all raw block/header fields (the developer-style dump)]' \
 '--verbose[Show all raw block/header fields (the developer-style dump)]' \
-'-h[Print help]' \
-'--help[Print help]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
 '--version[Print version]' \
 '*::paths -- One or more archive paths:_files' \
@@ -61,8 +65,8 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (test)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--legacy-name-encoding=[Source encoding for legacy names without Unicode (e.g. cp850 or detect)]:ENCODING:_default' \
 '--max-rar50-buffered-member-bytes=[Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)]:SIZE:_default' \
@@ -77,10 +81,12 @@ _arguments "${_arguments_options[@]}" : \
 '--rar50-scratch-bytes=[Maximum temporary bytes for RAR5 scratch decoding]:SIZE:_default' \
 '--rar50-filter-memory-limit=[Maximum workspace per RAR5 scratch filter]:SIZE:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \
-'-h[Print help]' \
-'--help[Print help]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
 '--version[Print version]' \
 '*::paths -- Archive path (first volume of a multi-part set), optionally followed by sibling parts:_files' \
@@ -88,8 +94,8 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (extract)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--legacy-name-encoding=[Source encoding for legacy names without Unicode (e.g. cp850 or detect)]:ENCODING:_default' \
 '--max-rar50-buffered-member-bytes=[Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)]:SIZE:_default' \
@@ -113,7 +119,9 @@ skip\:"None"))' \
 zone\:"The security zone alone, leaving out the download URLs"
 everything\:"The whole Zone.Identifier stream, download URLs included"))' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \
 '--in-place[Write each file at its destination instead of staging it; a failed or cut-off member'\''s file is removed]' \
 '--keep-broken[Keep a damaged member'\''s file with what could be read of it, like unrar -kb; implies --in-place]' \
@@ -128,8 +136,8 @@ everything\:"The whole Zone.Identifier stream, download URLs included"))' \
 ;;
 (x)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--legacy-name-encoding=[Source encoding for legacy names without Unicode (e.g. cp850 or detect)]:ENCODING:_default' \
 '--max-rar50-buffered-member-bytes=[Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)]:SIZE:_default' \
@@ -153,7 +161,9 @@ skip\:"None"))' \
 zone\:"The security zone alone, leaving out the download URLs"
 everything\:"The whole Zone.Identifier stream, download URLs included"))' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--allow-rar3-vm[Run RAR 3 VM filter programs other than the six standard ones. Off by default\: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust]' \
 '--in-place[Write each file at its destination instead of staging it; a failed or cut-off member'\''s file is removed]' \
 '--keep-broken[Keep a damaged member'\''s file with what could be read of it, like unrar -kb; implies --in-place]' \
@@ -168,13 +178,16 @@ everything\:"The whole Zone.Identifier stream, download URLs included"))' \
 ;;
 (repair)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
-'-h[Print help]' \
-'--help[Print help]' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
+'--overwrite[Replace the repaired archive or volumes if they exist, instead of refusing]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
 '--version[Print version]' \
 '*::paths -- Either <archive> <repaired-archive>, or <rar-parts-and-rev-files...> <outdir>:_files' \
@@ -182,8 +195,8 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (add)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--format=[Target archive format (default\: rar50, the modern widely-compatible format)]:FORMAT:(rar14 rar15 rar20 rar29 rar30 rar40 rar50 rar70)' \
 '--level=[Compression level (0..5; 0 implies --store)]:LEVEL:_default' \
@@ -206,12 +219,15 @@ _arguments "${_arguments_options[@]}" : \
 '--archive-prefix=[Store every input under this directory in the archive, like rar -ap]:DIR:_files' \
 '--legacy-name-encoding=[Code page of the existing archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--store[Store files without compression (equivalent to --level 0)]' \
 '--solid[Use solid compression (treats inputs as one continuous stream)]' \
 '--encrypt-headers[Encrypt archive headers (RAR 3.x/4.x and RAR 5+) (requires --password)]' \
 '--quick-open[Emit a quick-open service block (RAR 5+ only)]' \
 '--blake2sp[Store a BLAKE2sp hash of each file beside its CRC32 (RAR 5+ only)]' \
+'--overwrite[Replace the volume set if it exists, instead of refusing]' \
 '(--e8e9-filter)--e8-filter[E8 x86 call filter (RAR 2.9+)]' \
 '--e8e9-filter[E8E9 x86 call/jump filter (RAR 2.9+)]' \
 '--itanium-filter[Itanium filter (RAR 2.9/3.x/4.x only)]' \
@@ -229,8 +245,8 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (a)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--format=[Target archive format (default\: rar50, the modern widely-compatible format)]:FORMAT:(rar14 rar15 rar20 rar29 rar30 rar40 rar50 rar70)' \
 '--level=[Compression level (0..5; 0 implies --store)]:LEVEL:_default' \
@@ -253,12 +269,15 @@ _arguments "${_arguments_options[@]}" : \
 '--archive-prefix=[Store every input under this directory in the archive, like rar -ap]:DIR:_files' \
 '--legacy-name-encoding=[Code page of the existing archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '--store[Store files without compression (equivalent to --level 0)]' \
 '--solid[Use solid compression (treats inputs as one continuous stream)]' \
 '--encrypt-headers[Encrypt archive headers (RAR 3.x/4.x and RAR 5+) (requires --password)]' \
 '--quick-open[Emit a quick-open service block (RAR 5+ only)]' \
 '--blake2sp[Store a BLAKE2sp hash of each file beside its CRC32 (RAR 5+ only)]' \
+'--overwrite[Replace the volume set if it exists, instead of refusing]' \
 '(--e8e9-filter)--e8-filter[E8 x86 call filter (RAR 2.9+)]' \
 '--e8e9-filter[E8E9 x86 call/jump filter (RAR 2.9+)]' \
 '--itanium-filter[Itanium filter (RAR 2.9/3.x/4.x only)]' \
@@ -276,15 +295,17 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (delete)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--temp-dir=[Directory for temporary compressed payloads]:PATH:_files' \
 '-T+[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
 '--files-from=[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
 '--legacy-name-encoding=[Code page of the archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \
@@ -295,15 +316,17 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (d)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--temp-dir=[Directory for temporary compressed payloads]:PATH:_files' \
 '-T+[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
 '--files-from=[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
 '--legacy-name-encoding=[Code page of the archive'\''s legacy names without Unicode (e.g. cp437 or detect)]:ENCODING:_default' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
-'--progress=[Progress reporting mode for long-running operations]:PROGRESS:(auto always never)' \
+'--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
+always\:"On a terminal or not"
+never\:"Not at all"))' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 '-V[Print version]' \

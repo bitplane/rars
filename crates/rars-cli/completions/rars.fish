@@ -25,9 +25,9 @@ function __fish_rars_using_subcommand
 end
 
 complete -c rars -n "__fish_rars_needs_command" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
-complete -c rars -n "__fish_rars_needs_command" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
-always\t''
-never\t''"
+complete -c rars -n "__fish_rars_needs_command" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
+always\t'On a terminal or not'
+never\t'Not at all'"
 complete -c rars -n "__fish_rars_needs_command" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_needs_command" -s V -l version -d 'Print version'
 complete -c rars -n "__fish_rars_needs_command" -f -a "info" -d 'Display archive metadata'
@@ -51,17 +51,17 @@ complete -c rars -n "__fish_rars_using_subcommand info" -l max-header-bytes -d '
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-scratch-dir -d 'Directory for RAR5 filtered decoding above the buffering threshold' -r -F
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-scratch-bytes -d 'Maximum temporary bytes for RAR5 scratch decoding' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-filter-memory-limit -d 'Maximum workspace per RAR5 scratch filter' -r
-complete -c rars -n "__fish_rars_using_subcommand info" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand info" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand info" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
-complete -c rars -n "__fish_rars_using_subcommand info" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
-always\t''
-never\t''"
+complete -c rars -n "__fish_rars_using_subcommand info" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
+always\t'On a terminal or not'
+never\t'Not at all'"
 complete -c rars -n "__fish_rars_using_subcommand info" -l allow-rar3-vm -d 'Run RAR 3 VM filter programs other than the six standard ones. Off by default: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust'
 complete -c rars -n "__fish_rars_using_subcommand info" -s v -l verbose -d 'Show all raw block/header fields (the developer-style dump)'
-complete -c rars -n "__fish_rars_using_subcommand info" -s h -l help -d 'Print help'
+complete -c rars -n "__fish_rars_using_subcommand info" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand info" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand test" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand test" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand test" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand test" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand test" -l max-rar50-buffered-member-bytes -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
@@ -76,13 +76,13 @@ complete -c rars -n "__fish_rars_using_subcommand test" -l rar50-scratch-dir -d 
 complete -c rars -n "__fish_rars_using_subcommand test" -l rar50-scratch-bytes -d 'Maximum temporary bytes for RAR5 scratch decoding' -r
 complete -c rars -n "__fish_rars_using_subcommand test" -l rar50-filter-memory-limit -d 'Maximum workspace per RAR5 scratch filter' -r
 complete -c rars -n "__fish_rars_using_subcommand test" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
-complete -c rars -n "__fish_rars_using_subcommand test" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
-always\t''
-never\t''"
+complete -c rars -n "__fish_rars_using_subcommand test" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
+always\t'On a terminal or not'
+never\t'Not at all'"
 complete -c rars -n "__fish_rars_using_subcommand test" -l allow-rar3-vm -d 'Run RAR 3 VM filter programs other than the six standard ones. Off by default: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust'
-complete -c rars -n "__fish_rars_using_subcommand test" -s h -l help -d 'Print help'
+complete -c rars -n "__fish_rars_using_subcommand test" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand test" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand extract" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand extract" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand extract" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand extract" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand extract" -l max-rar50-buffered-member-bytes -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
@@ -106,9 +106,9 @@ complete -c rars -n "__fish_rars_using_subcommand extract" -l mark-of-the-web -d
 zone\t'The security zone alone, leaving out the download URLs'
 everything\t'The whole Zone.Identifier stream, download URLs included'"
 complete -c rars -n "__fish_rars_using_subcommand extract" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
-complete -c rars -n "__fish_rars_using_subcommand extract" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
-always\t''
-never\t''"
+complete -c rars -n "__fish_rars_using_subcommand extract" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
+always\t'On a terminal or not'
+never\t'Not at all'"
 complete -c rars -n "__fish_rars_using_subcommand extract" -l allow-rar3-vm -d 'Run RAR 3 VM filter programs other than the six standard ones. Off by default: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust'
 complete -c rars -n "__fish_rars_using_subcommand extract" -l in-place -d 'Write each file at its destination instead of staging it; a failed or cut-off member\'s file is removed'
 complete -c rars -n "__fish_rars_using_subcommand extract" -l keep-broken -d 'Keep a damaged member\'s file with what could be read of it, like unrar -kb; implies --in-place'
@@ -116,7 +116,7 @@ complete -c rars -n "__fish_rars_using_subcommand extract" -l flatten -d 'Write 
 complete -c rars -n "__fish_rars_using_subcommand extract" -l ignore-attributes -d 'Set no file or directory modes, like unrar -ai: files are created 0666 and directories 0777, less the umask; times are still restored'
 complete -c rars -n "__fish_rars_using_subcommand extract" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand extract" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand x" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand x" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand x" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand x" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand x" -l max-rar50-buffered-member-bytes -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
@@ -140,9 +140,9 @@ complete -c rars -n "__fish_rars_using_subcommand x" -l mark-of-the-web -d 'What
 zone\t'The security zone alone, leaving out the download URLs'
 everything\t'The whole Zone.Identifier stream, download URLs included'"
 complete -c rars -n "__fish_rars_using_subcommand x" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
-complete -c rars -n "__fish_rars_using_subcommand x" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
-always\t''
-never\t''"
+complete -c rars -n "__fish_rars_using_subcommand x" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
+always\t'On a terminal or not'
+never\t'Not at all'"
 complete -c rars -n "__fish_rars_using_subcommand x" -l allow-rar3-vm -d 'Run RAR 3 VM filter programs other than the six standard ones. Off by default: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust'
 complete -c rars -n "__fish_rars_using_subcommand x" -l in-place -d 'Write each file at its destination instead of staging it; a failed or cut-off member\'s file is removed'
 complete -c rars -n "__fish_rars_using_subcommand x" -l keep-broken -d 'Keep a damaged member\'s file with what could be read of it, like unrar -kb; implies --in-place'
@@ -150,15 +150,16 @@ complete -c rars -n "__fish_rars_using_subcommand x" -l flatten -d 'Write every 
 complete -c rars -n "__fish_rars_using_subcommand x" -l ignore-attributes -d 'Set no file or directory modes, like unrar -ai: files are created 0666 and directories 0777, less the umask; times are still restored'
 complete -c rars -n "__fish_rars_using_subcommand x" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand x" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand repair" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand repair" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand repair" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand repair" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
-complete -c rars -n "__fish_rars_using_subcommand repair" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
-always\t''
-never\t''"
-complete -c rars -n "__fish_rars_using_subcommand repair" -s h -l help -d 'Print help'
+complete -c rars -n "__fish_rars_using_subcommand repair" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
+always\t'On a terminal or not'
+never\t'Not at all'"
+complete -c rars -n "__fish_rars_using_subcommand repair" -l overwrite -d 'Replace the repaired archive or volumes if they exist, instead of refusing'
+complete -c rars -n "__fish_rars_using_subcommand repair" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand repair" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand add" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand add" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand add" -l format -d 'Target archive format (default: rar50, the modern widely-compatible format)' -r -f -a "rar14\t''
 rar15\t''
@@ -186,14 +187,15 @@ complete -c rars -n "__fish_rars_using_subcommand add" -s T -l files-from -d 'Re
 complete -c rars -n "__fish_rars_using_subcommand add" -l archive-prefix -d 'Store every input under this directory in the archive, like rar -ap' -r -F
 complete -c rars -n "__fish_rars_using_subcommand add" -l legacy-name-encoding -d 'Code page of the existing archive\'s legacy names without Unicode (e.g. cp437 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
-complete -c rars -n "__fish_rars_using_subcommand add" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
-always\t''
-never\t''"
+complete -c rars -n "__fish_rars_using_subcommand add" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
+always\t'On a terminal or not'
+never\t'Not at all'"
 complete -c rars -n "__fish_rars_using_subcommand add" -l store -d 'Store files without compression (equivalent to --level 0)'
 complete -c rars -n "__fish_rars_using_subcommand add" -l solid -d 'Use solid compression (treats inputs as one continuous stream)'
 complete -c rars -n "__fish_rars_using_subcommand add" -l encrypt-headers -d 'Encrypt archive headers (RAR 3.x/4.x and RAR 5+) (requires --password)'
 complete -c rars -n "__fish_rars_using_subcommand add" -l quick-open -d 'Emit a quick-open service block (RAR 5+ only)'
 complete -c rars -n "__fish_rars_using_subcommand add" -l blake2sp -d 'Store a BLAKE2sp hash of each file beside its CRC32 (RAR 5+ only)'
+complete -c rars -n "__fish_rars_using_subcommand add" -l overwrite -d 'Replace the volume set if it exists, instead of refusing'
 complete -c rars -n "__fish_rars_using_subcommand add" -l e8-filter -d 'E8 x86 call filter (RAR 2.9+)'
 complete -c rars -n "__fish_rars_using_subcommand add" -l e8e9-filter -d 'E8E9 x86 call/jump filter (RAR 2.9+)'
 complete -c rars -n "__fish_rars_using_subcommand add" -l itanium-filter -d 'Itanium filter (RAR 2.9/3.x/4.x only)'
@@ -203,7 +205,7 @@ complete -c rars -n "__fish_rars_using_subcommand add" -l no-filter -d 'Skip fil
 complete -c rars -n "__fish_rars_using_subcommand add" -l ppmd -d 'Use the PPMd compression algorithm (RAR 2.9/3.x/4.x only)'
 complete -c rars -n "__fish_rars_using_subcommand add" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand add" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand a" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand a" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand a" -l format -d 'Target archive format (default: rar50, the modern widely-compatible format)' -r -f -a "rar14\t''
 rar15\t''
@@ -231,14 +233,15 @@ complete -c rars -n "__fish_rars_using_subcommand a" -s T -l files-from -d 'Read
 complete -c rars -n "__fish_rars_using_subcommand a" -l archive-prefix -d 'Store every input under this directory in the archive, like rar -ap' -r -F
 complete -c rars -n "__fish_rars_using_subcommand a" -l legacy-name-encoding -d 'Code page of the existing archive\'s legacy names without Unicode (e.g. cp437 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
-complete -c rars -n "__fish_rars_using_subcommand a" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
-always\t''
-never\t''"
+complete -c rars -n "__fish_rars_using_subcommand a" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
+always\t'On a terminal or not'
+never\t'Not at all'"
 complete -c rars -n "__fish_rars_using_subcommand a" -l store -d 'Store files without compression (equivalent to --level 0)'
 complete -c rars -n "__fish_rars_using_subcommand a" -l solid -d 'Use solid compression (treats inputs as one continuous stream)'
 complete -c rars -n "__fish_rars_using_subcommand a" -l encrypt-headers -d 'Encrypt archive headers (RAR 3.x/4.x and RAR 5+) (requires --password)'
 complete -c rars -n "__fish_rars_using_subcommand a" -l quick-open -d 'Emit a quick-open service block (RAR 5+ only)'
 complete -c rars -n "__fish_rars_using_subcommand a" -l blake2sp -d 'Store a BLAKE2sp hash of each file beside its CRC32 (RAR 5+ only)'
+complete -c rars -n "__fish_rars_using_subcommand a" -l overwrite -d 'Replace the volume set if it exists, instead of refusing'
 complete -c rars -n "__fish_rars_using_subcommand a" -l e8-filter -d 'E8 x86 call filter (RAR 2.9+)'
 complete -c rars -n "__fish_rars_using_subcommand a" -l e8e9-filter -d 'E8E9 x86 call/jump filter (RAR 2.9+)'
 complete -c rars -n "__fish_rars_using_subcommand a" -l itanium-filter -d 'Itanium filter (RAR 2.9/3.x/4.x only)'
@@ -248,25 +251,25 @@ complete -c rars -n "__fish_rars_using_subcommand a" -l no-filter -d 'Skip filte
 complete -c rars -n "__fish_rars_using_subcommand a" -l ppmd -d 'Use the PPMd compression algorithm (RAR 2.9/3.x/4.x only)'
 complete -c rars -n "__fish_rars_using_subcommand a" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand a" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand delete" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand delete" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand delete" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand delete" -l temp-dir -d 'Directory for temporary compressed payloads' -r -F
 complete -c rars -n "__fish_rars_using_subcommand delete" -s T -l files-from -d 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)' -r -F
 complete -c rars -n "__fish_rars_using_subcommand delete" -l legacy-name-encoding -d 'Code page of the archive\'s legacy names without Unicode (e.g. cp437 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand delete" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
-complete -c rars -n "__fish_rars_using_subcommand delete" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
-always\t''
-never\t''"
+complete -c rars -n "__fish_rars_using_subcommand delete" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
+always\t'On a terminal or not'
+never\t'Not at all'"
 complete -c rars -n "__fish_rars_using_subcommand delete" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand delete" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand d" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand d" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand d" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand d" -l temp-dir -d 'Directory for temporary compressed payloads' -r -F
 complete -c rars -n "__fish_rars_using_subcommand d" -s T -l files-from -d 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)' -r -F
 complete -c rars -n "__fish_rars_using_subcommand d" -l legacy-name-encoding -d 'Code page of the archive\'s legacy names without Unicode (e.g. cp437 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand d" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
-complete -c rars -n "__fish_rars_using_subcommand d" -l progress -d 'Progress reporting mode for long-running operations' -r -f -a "auto\t''
-always\t''
-never\t''"
+complete -c rars -n "__fish_rars_using_subcommand d" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
+always\t'On a terminal or not'
+never\t'Not at all'"
 complete -c rars -n "__fish_rars_using_subcommand d" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand d" -s V -l version -d 'Print version'

@@ -395,8 +395,14 @@ fn symlinks_already_in_the_directory_are_not_followed() {
 
     let error = through_dir.extract_to_dir(&out, &overwrite).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UnsafePath);
-    let error = through_file.extract_to_dir(&out, &overwrite).unwrap_err();
+    let error = through_file
+        .extract_to_dir(&out, &ExtractDirOptions::new())
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UnsafePath);
+    through_file.extract_to_dir(&out, &overwrite).unwrap();
+    let member = out.join("member.txt");
+    assert!(!fs::symlink_metadata(&member).unwrap().is_symlink());
+    assert_eq!(fs::read(&member).unwrap(), b"owned");
 
     assert_eq!(fs::read(outside.join("file.txt")).unwrap(), b"keep");
 }

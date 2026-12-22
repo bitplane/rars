@@ -79,16 +79,25 @@ fn files_from_reads_the_list_from_stdin() {
 }
 
 #[test]
-fn files_from_and_password_file_cannot_both_read_stdin() {
+fn files_from_and_a_password_cannot_both_read_stdin() {
     let root = scratch::case("add-files-from-stdin-twice");
-    let output = rars()
-        .args(["a", "-T", "-", "--password-file", "-"])
-        .arg(root.join("out.rar"))
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(!root.join("out.rar").exists());
+    for command in ["add", "delete"] {
+        for flag in ["--password-file", "--password"] {
+            let output = rars()
+                .args([command, "-T", "-", flag, "-"])
+                .arg(root.join("out.rar"))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{command}: {stderr}");
+            assert!(
+                stderr.contains(&format!("--files-from and {flag} cannot both read stdin")),
+                "{command}: {stderr}"
+            );
+            assert!(!root.join("out.rar").exists());
+        }
+    }
 }
 
 #[test]
@@ -890,4 +899,60 @@ fn adding_to_a_legacy_archive_with_a_recovery_record_rebuilds_the_record() {
             file("two.bin", &noise(30_000, 2)),
         ]
     );
+}
+
+#[test]
+fn an_archive_with_the_longest_name_can_be_changed() {
+    let root = scratch::case("add-long-name");
+    inputs(&root);
+    // 255 bytes is the longest name most file systems allow.
+    let archive = root.join(format!("{}.rar", "n".repeat(251)));
+    let change = |command: &str, file: &str| {
+        succeeded(
+            rars()
+                .current_dir(root.join("src"))
+                .arg(command)
+                .arg(&archive)
+                .arg(file)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    };
+    change("add", "one.txt");
+    change("add", "two.txt");
+    assert_eq!(names(&archive), ["one.txt", "two.txt"]);
+    change("delete", "one.txt");
+    assert_eq!(names(&archive), ["two.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_change_through_a_symlink_reaches_the_archive_it_leads_to() {
+    let root = scratch::case("add-through-symlink");
+    inputs(&root);
+    let real = root.join("elsewhere/real.rar");
+    fs::create_dir(root.join("elsewhere")).unwrap();
+    let link = root.join("link.rar");
+    std::os::unix::fs::symlink("elsewhere/real.rar", &link).unwrap();
+    let change = |command: &str, archive: &Path, files: &[&str]| {
+        succeeded(
+            rars()
+                .current_dir(root.join("src"))
+                .arg(command)
+                .arg(archive)
+                .args(files)
+                .output()
+                .unwrap(),
+        );
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    };
+    change("add", &real, &["one.txt"]);
+    change("add", &link, &["two.txt"]);
+    assert_eq!(names(&real), ["one.txt", "two.txt"]);
+    change("delete", &link, &["one.txt"]);
+    assert_eq!(names(&real), ["two.txt"]);
+    assert_eq!(fs::read_dir(root.join("elsewhere")).unwrap().count(), 1);
+    change("delete", &link, &["two.txt"]);
+    assert!(!real.exists());
 }

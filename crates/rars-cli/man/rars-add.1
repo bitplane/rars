@@ -14,7 +14,7 @@ An existing archive keeps its members and its settings, apart from any \-\-solid
 .SH OPTIONS
 .TP
 \fB\-p\fR, \fB\-\-password\fR \fI<PASSWORD>\fR
-Archive password (visible in process list \[u2014] prefer \-\-password\-file or the TTY prompt)
+Archive password, or "\-" to read it from stdin (visible in process list \[u2014] prefer \-\-password\-file or the TTY prompt)
 .TP
 \fB\-\-threads\fR \fI<N>\fR
 Worker threads for parallel compression and extraction (default: all available cores)
@@ -23,18 +23,18 @@ Worker threads for parallel compression and extraction (default: all available c
 Read password from file ("\-" for stdin); trailing newlines are stripped
 .TP
 \fB\-\-progress\fR \fI<PROGRESS>\fR [default: auto]
-Progress reporting mode for long\-running operations
+When to report progress on stderr; info has none to report
 .br
 
 .br
 \fIPossible values:\fR
 .RS 14
 .IP \(bu 2
-auto
+auto: On a terminal; add and delete also report milestones elsewhere
 .IP \(bu 2
-always
+always: On a terminal or not
 .IP \(bu 2
-never
+never: Not at all
 .RE
 .TP
 \fB\-\-format\fR \fI<FORMAT>\fR
@@ -114,6 +114,11 @@ Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0\-4.
 .TP
 \fB\-\-volume\-size\fR \fI<SIZE>\fR
 Split archive into volumes of this size
+.TP
+\fB\-\-overwrite\fR
+Replace the volume set if it exists, instead of refusing
+
+Volumes of the old set past the new one\*(Aqs last are removed if they clearly belong to it. If that isn\*(Aqt clear, nothing is replaced. Encrypted headers are read with the password given for the new set.
 .TP
 \fB\-\-delta\-filter\fR \fI<CHANNELS>\fR
 Delta filter with the given channel count (RAR 2.9+)

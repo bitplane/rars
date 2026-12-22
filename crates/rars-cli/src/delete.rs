@@ -4,20 +4,12 @@ use crate::append;
 use crate::cli::DeleteArgs;
 use crate::error::{CliError, CliResult};
 use crate::input;
-use crate::password::password_bytes;
+use crate::password::{self, password_bytes};
 use crate::progress::CliProgress;
-use std::fs;
 use std::path::Path;
 
 pub(crate) fn cmd_delete(args: DeleteArgs, progress: CliProgress) -> CliResult<()> {
-    let stdin = Path::new("-");
-    if args.files_from.as_deref() == Some(stdin)
-        && args.password.password_file.as_deref() == Some(stdin)
-    {
-        return Err(CliError::usage(
-            "--files-from and --password-file cannot both read stdin",
-        ));
-    }
+    password::refuse_shared_stdin(args.files_from.as_deref(), &args.password)?;
     let mut password = crate::resolve_password_args(&args.password)?;
     let mut paths = args.names;
     if let Some(list) = &args.files_from {
@@ -52,8 +44,8 @@ pub(crate) fn cmd_delete(args: DeleteArgs, progress: CliProgress) -> CliResult<(
     if builder.is_empty() {
         // The archive is read before it goes, so a wrong password or an
         // archive rars cannot carry over still leaves it alone.
-        drop((existing, builder));
-        fs::remove_file(&archive_path).map_err(|error| {
+        drop(builder);
+        existing.delete().map_err(|error| {
             format!(
                 "failed to delete '{}', which has no members left: {error}",
                 archive_path.display()
@@ -75,7 +67,6 @@ pub(crate) fn cmd_delete(args: DeleteArgs, progress: CliProgress) -> CliResult<(
     progress.spinner("Preparing archive");
     existing.write_over(
         builder,
-        &archive_path,
         password_bytes(&password),
         temp_dir.unwrap_or(Path::new(".")),
         |builder, path| builder.write_to_path_with_resources(path, &resources, Some(&progress)),

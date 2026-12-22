@@ -5,13 +5,25 @@
 //! facade assembled by `scripts/build-npm.sh`; wasm-bindgen classes are not
 //! exposed from the npm package.
 
-use rars_rs::extract_engine::{walk_selected_volumes, walk_volumes, VolumeSelection, VolumeSet};
+use rars_rs::extract_engine::{walk_selected_volumes, walk_volumes, VolumeSet};
 use rars_rs::filename::LegacyNameEncoding;
 use rars_rs::{ArchiveVersion, Builder};
 use wasm_bindgen::prelude::*;
 
 mod member_errors;
 mod progress;
+
+/// RAR 1.3 to 4.x times are local, and only JavaScript knows the zone here. Runs
+/// as the module is instantiated.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[wasm_bindgen(start)]
+fn use_host_time_zone() {
+    rars_rs::timestamp::set_local_offset_source(|unix_seconds| {
+        let date = js_sys::Date::new(&JsValue::from_f64(unix_seconds as f64 * 1000.0));
+        // Minutes west of UTC.
+        (date.get_timezone_offset() * -60.0) as i32
+    });
+}
 
 /// The `rars` version this module was built from, so a page can report which
 /// encoder wrote an archive.
@@ -82,6 +94,16 @@ pub fn volume_names(first_name: &str, total: usize, version: &str) -> Result<Vec
                 })
         })
         .collect()
+}
+
+/// The name of the first volume of the set in which `name` is a later one, from the names in
+/// its folder; undefined when it is not there, or a volume between them isn't. One that isn't
+/// named `.rar` may be some other program.
+#[wasm_bindgen(js_name = firstVolumeName)]
+pub fn first_volume_name(name: &str, files: Vec<String>) -> Option<String> {
+    let files = files.into_iter().map(Into::into);
+    rars_rs::volume_name::find_first_among(std::path::Path::new(name), files)
+        .map(|first| first.to_string_lossy().into_owned())
 }
 
 /// Whether `prefix` starts with a RAR signature.
@@ -1047,6 +1069,12 @@ impl RarFile {
         let archives = volumes.as_deref().unwrap_or(&self.archives);
         let family = archives[0].family();
         let encoding = options.legacy_name_encoding;
+        // The host Node runs on, which this build can't tell.
+        let rules = if posix {
+            rars_rs::filename::NameRules::ANY
+        } else {
+            rars_rs::filename::NameRules::WINDOWS
+        };
         let tree = JsTree(read_link);
         let raised: RefCell<Option<JsValue>> = RefCell::new(None);
         let skipped_symlinks: RefCell<HashSet<String>> = RefCell::default();
@@ -1081,7 +1109,7 @@ impl RarFile {
         };
         let describe =
             |meta: &rars_rs::ExtractedEntryMeta| -> rars_rs::Result<Option<(js_sys::Object, String, String)>> {
-                let Some((stored, path)) = output_paths(meta, family, encoding, flatten, posix)? else {
+                let Some((stored, path)) = output_paths(meta, family, encoding, flatten, rules)? else {
                     return Ok(None);
                 };
                 let entry = js_sys::Object::new();
@@ -1130,10 +1158,11 @@ impl RarFile {
                     link,
                     family,
                     flatten,
+                    rules,
                 )?;
                 let target = match target {
                     None if symlinks == SymlinkPolicy::All => {
-                        rars_rs::output_links::stored_symlink_target(link, family)
+                        rars_rs::output_links::stored_symlink_target(link, family, rules)
                     }
                     target => target,
                 };
@@ -1184,10 +1213,7 @@ impl RarFile {
                             later: &mut *later,
                         }),
                         options,
-                        &VolumeSelection {
-                            members,
-                            last_volume: None,
-                        },
+                        members,
                         &mut |_, meta| open(meta),
                         &mut link,
                     )
@@ -1610,25 +1636,17 @@ fn slash_path(path: &std::path::Path) -> String {
 }
 
 /// The member's stored and output paths, `/`-separated, as the library's extraction maps
-/// them for the host Node runs on. They differ only when flattening. `None` when nothing is
+/// them under `rules`. They differ only when flattening. `None` when nothing is
 /// left of the name.
 fn output_paths(
     meta: &rars_rs::ExtractedEntryMeta,
     family: rars_rs::ArchiveFamily,
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
     flatten: bool,
-    posix: bool,
+    rules: rars_rs::filename::NameRules,
 ) -> rars_rs::Result<Option<(String, String)>> {
-    let Some((_, stored)) = rars_rs::extract_engine::member_output_path(
-        meta,
-        family,
-        encoding,
-        if posix {
-            rars_rs::filename::NameRules::ANY
-        } else {
-            rars_rs::filename::NameRules::WINDOWS
-        },
-    )?
+    let Some((_, stored)) =
+        rars_rs::extract_engine::member_output_path(meta, family, encoding, rules)?
     else {
         return Ok(None);
     };
@@ -2300,14 +2318,22 @@ fn opt_timestamp(options: &JsValue, key: &str) -> Result<Option<rars_rs::Timesta
     let Some(seconds) = opt_number(options, key)? else {
         return Ok(None);
     };
-    let nanoseconds = (seconds * 1e9).round();
-    if !nanoseconds.is_finite() || nanoseconds.abs() >= 1e36 {
+    if !seconds.is_finite() || seconds.abs() >= 1e19 {
         return Err(binding_error(
             "INVALID_OPTION",
             &format!("{key} must be Unix seconds"),
         ));
     }
-    rars_rs::Timestamp::from_unix_nanoseconds(nanoseconds as i128)
+    let whole = seconds.floor();
+    // Split first: a double can't hold the nanoseconds of a far-off time. Outside
+    // 1970 to 2106 a time is stored in steps of 100 nanoseconds.
+    let step = if (0.0..=f64::from(u32::MAX)).contains(&whole) {
+        1.0
+    } else {
+        100.0
+    };
+    let nanoseconds = ((seconds - whole) * 1e9 / step).round() * step;
+    rars_rs::Timestamp::from_unix_nanoseconds(whole as i128 * 1_000_000_000 + nanoseconds as i128)
         .map(Some)
         .ok_or_else(|| binding_error("INVALID_OPTION", &format!("{key} is out of range")))
 }

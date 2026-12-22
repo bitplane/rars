@@ -226,10 +226,18 @@ pub(crate) fn check_legacy_size(
     size: u64,
     mode: LinkMode,
 ) -> Result<()> {
-    if mode == LinkMode::Emit && legacy_meta_is_link(meta) && size > LEGACY_TARGET_LIMIT {
+    if mode == LinkMode::Emit && legacy_meta_is_link(meta) {
+        return check_legacy_target_size(size, &meta.name);
+    }
+    Ok(())
+}
+
+/// Refuses a target by its header's size, before any of it is decoded into memory.
+pub(crate) fn check_legacy_target_size(size: u64, name: &[u8]) -> Result<()> {
+    if size > LEGACY_TARGET_LIMIT {
         return Err(
             Error::InvalidHeader("legacy symbolic link target exceeds 64 KiB")
-                .at_entry(meta.name.clone(), "reading link target"),
+                .at_entry(name.to_vec(), "reading link target"),
         );
     }
     Ok(())

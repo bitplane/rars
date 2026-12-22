@@ -247,7 +247,7 @@ def test_in_place_needs_no_write_permission_on_the_directory(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX links and FIFOs")
-@pytest.mark.parametrize("kind", ["hard link", "symlink", "fifo"])
+@pytest.mark.parametrize("kind", ["hard link", "fifo"])
 def test_in_place_refuses_to_write_through_anything_but_a_lone_file(tmp_path, kind):
     victim = tmp_path / "victim"
     victim.write_bytes(b"victim\n")
@@ -256,8 +256,6 @@ def test_in_place_refuses_to_write_through_anything_but_a_lone_file(tmp_path, ki
     target = out / "file.txt"
     if kind == "hard link":
         os.link(victim, target)
-    elif kind == "symlink":
-        target.symlink_to(victim)
     else:
         os.mkfifo(target)
     archive = archive_of(**{"file.txt": b"archive bytes"})
@@ -269,6 +267,21 @@ def test_in_place_refuses_to_write_through_anything_but_a_lone_file(tmp_path, ki
     assert not blocked
 
     assert isinstance(outcome["error"], (OSError, rars.UnsafeArchivePath))
+    assert victim.read_bytes() == b"victim\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+def test_in_place_replaces_a_symlink_and_leaves_its_target_alone(tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"victim\n")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "file.txt").symlink_to(victim)
+
+    archive_of(**{"file.txt": b"archive bytes"}).extractall(out, overwrite=True, in_place=True)
+
+    assert not (out / "file.txt").is_symlink()
+    assert (out / "file.txt").read_bytes() == b"archive bytes"
     assert victim.read_bytes() == b"victim\n"
 
 

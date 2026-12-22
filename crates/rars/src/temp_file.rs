@@ -34,15 +34,17 @@ pub(crate) fn create_named_with_sequence<C>(
     mut admit: impl FnMut(usize) -> Result<C>,
     mut next_sequence: impl FnMut() -> u64,
 ) -> Result<(PathBuf, File, C)> {
-    let (prefix, overflow, collision) = match kind {
+    let (prefix, what, overflow, collision) = match kind {
         TemporaryKind::Spool => (
             ".rars-spool",
+            "temporary file",
             "spool path capacity overflows",
             "could not allocate a unique rars spool file",
         ),
         #[cfg(any(feature = "write", feature = "recovery"))]
         TemporaryKind::Archive => (
             ".rars-writing",
+            "temporary archive",
             "temporary path capacity overflows",
             "could not allocate a unique archive temporary file",
         ),
@@ -86,19 +88,14 @@ pub(crate) fn create_named_with_sequence<C>(
                 return Ok((path, file, path_charge));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            #[cfg(any(feature = "write", feature = "recovery"))]
-            Err(error) if kind == TemporaryKind::Archive => {
-                // Say where: the caller named the archive, not this file.
+            Err(error) => {
+                // Say where: the caller named a directory or the archive, not this file.
                 return Err(std::io::Error::new(
                     error.kind(),
-                    format!(
-                        "failed to create temporary archive '{}': {error}",
-                        path.display()
-                    ),
+                    format!("failed to create {what} '{}': {error}", path.display()),
                 )
                 .into());
             }
-            Err(error) => return Err(error.into()),
         }
     }
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, collision).into())
@@ -157,13 +154,27 @@ impl Drop for TemporaryFile {
     }
 }
 
-#[cfg(all(test, unix, any(feature = "write", feature = "recovery")))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn a_spool_that_cant_be_created_names_its_path() {
+        let missing = crate::scratch::case("temporary-missing-directory").join("missing");
+        let error = TemporaryFile::create(&missing).err().unwrap();
+        let shown = error.to_string();
+        let path = missing.join(".rars-spool").display().to_string();
+        assert!(shown.contains(&path), "{shown}");
+        assert!(
+            matches!(error, Error::Io(io) if io.kind == std::io::ErrorKind::NotFound),
+            "{shown}"
+        );
+    }
+
+    #[cfg(all(unix, any(feature = "write", feature = "recovery")))]
+    #[test]
     fn creation_permissions_preserve_private_spools_and_default_archives() {
+        use std::os::unix::fs::PermissionsExt;
         let root = crate::scratch::case("temporary-creation-permissions");
         let reference = File::create(root.join("reference")).unwrap();
         let default_mode = reference.metadata().unwrap().permissions().mode() & 0o777;

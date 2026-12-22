@@ -156,7 +156,8 @@ impl Archive {
     }
 
     /// Decode the native target bytes carried as a legacy Unix symlink payload.
-    /// This never follows a filesystem link. Payload integrity is checked.
+    /// This never follows a filesystem link. Payload integrity is checked, and a
+    /// target larger than 64 KiB is refused before decoding.
     pub fn legacy_symlink_target_at(
         &self,
         index: usize,
@@ -182,10 +183,12 @@ impl Archive {
         if !member.is_legacy_unix_symlink() {
             return Ok(None);
         }
+        let meta = &member.meta;
+        crate::extraction_links::check_legacy_target_size(meta.unpacked_size, &meta.name)?;
         let target = self
             .read_member_at_with_options(index, options)?
             .ok_or(crate::Error::EntryNotFound)?;
-        crate::extraction_links::validate_legacy_target(&target, &member.meta.name)?;
+        crate::extraction_links::validate_legacy_target(&target, &meta.name)?;
         Ok(Some(target))
     }
 
@@ -196,7 +199,8 @@ impl Archive {
     ///
     /// Independent non-link payloads are skipped. Solid predecessors through the
     /// last link are decoded and verified, but discarded. All collected targets
-    /// must pass integrity and target validation before any are returned. Targets
+    /// must pass integrity and target validation before any are returned, and one
+    /// larger than 64 KiB is refused before anything is decoded. Targets
     /// are retained in memory; this password-only helper uses default extraction
     /// policies and does not retain limits supplied during parsing.
     pub fn legacy_symlink_targets(
@@ -226,6 +230,10 @@ impl Archive {
         else {
             return Ok((0..members.len()).map(|_| None).collect());
         };
+        for member in members.iter().filter(|m| m.is_legacy_unix_symlink()) {
+            let meta = &member.meta;
+            crate::extraction_links::check_legacy_target_size(meta.unpacked_size, &meta.name)?;
+        }
         let mut targets: Vec<Option<SharedBuffer>> = (0..members.len()).map(|_| None).collect();
         let solid = legacy.main.is_solid();
         let mut index = 0;
