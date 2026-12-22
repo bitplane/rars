@@ -126,7 +126,7 @@ fn legacy_header_encryption_requires_password_before_member_io_or_output() {
         &mut output,
     )
     .unwrap_err();
-    assert!(matches!(error, Error::UnsupportedWriterOption { .. }));
+    assert_eq!(error, Error::NeedPassword);
     assert!(output.is_empty());
 }
 
@@ -315,6 +315,20 @@ fn legacy_resource_limits_fail_before_opening_a_member_or_writing_output() {
             "aggregate managed-memory limit",
         ),
     ] {
+        let error = rar15_40::write_volumes_to(
+            &entries,
+            options,
+            MemberCoding::Stored,
+            1024,
+            &mut rar15_40::CollectedVolumes::new(),
+            &resources,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::UnsupportedFamilyFeature { feature, .. } if feature == expected_feature),
+            "{error}"
+        );
         let mut output = Vec::new();
         let error = rar15_40::write_streaming_archive_to(
             &entries,
@@ -436,7 +450,7 @@ fn legacy_volume_preflight_rejects_unsupported_options_and_empty_payloads() {
     };
     assert!(matches!(
         rar15_40::write_stored_volumes(no_password, encrypted, 8),
-        Err(Error::UnsupportedWriterOption { .. })
+        Err(Error::NeedPassword)
     ));
     assert_eq!(
         rar15_40::write_stored_volumes(entry, encrypted, 0)

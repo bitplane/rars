@@ -1541,6 +1541,10 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
             (rars::WriterOption::TempDir, temp_dir.is_some()),
         ],
     )?;
+    if let Some(size) = dictionary_size {
+        rars::write_plan::validate_dictionary_size(target, size as u64)
+            .map_err(|error| CliError::usage(error.to_string()))?;
+    }
     // Before anything that asks which filter was requested: with two of them
     // asked for, "which one" has no answer, and the two helpers rank them
     // differently, so the format check would name a flag it had not looked at.

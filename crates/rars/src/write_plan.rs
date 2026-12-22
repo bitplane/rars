@@ -295,6 +295,16 @@ pub fn validate_compression_level(target: ArchiveVersion, level: Option<u8>) -> 
     }
 }
 
+/// Refuses a dictionary size this format's headers cannot record.
+pub fn validate_dictionary_size(target: ArchiveVersion, size: u64) -> Result<()> {
+    validate_option(target, WriterOption::DictionarySize, PlanShape::new())?;
+    if target.family() == ArchiveFamily::Rar50Plus {
+        crate::rar50::write::validate_dictionary_size(target, size)
+    } else {
+        crate::rar15_40::validate_dictionary_size(size)
+    }
+}
+
 /// Refuses an option this format cannot honour for this shape of archive.
 pub fn validate_option(
     target: ArchiveVersion,

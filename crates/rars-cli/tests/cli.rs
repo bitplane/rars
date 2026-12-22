@@ -6188,6 +6188,20 @@ fn rar5_explicit_filters_combine_with_the_rest_of_the_writer() {
 /// conventions without anyone noticing.
 const REJECTED_COMBINATIONS: &[(&[&str], &str)] = &[
     (
+        &["--format", "rar29", "--dict-size", "192k"],
+        "error: invalid argument: RAR 1.5-4.x dictionary size must be one of 64K, 128K, 256K, \
+         512K, 1M, 2M, or 4M",
+    ),
+    (
+        &["--format", "rar50", "--dict-size", "192k"],
+        "error: invalid argument: RAR 5 v0 dictionary size must be a power-of-two multiple of \
+         128 KiB",
+    ),
+    (
+        &["--format", "rar70", "--dict-size", "0"],
+        "error: invalid argument: RAR 5 dictionary size must be non-zero",
+    ),
+    (
         &["--format", "rar14", "--dict-size", "512k"],
         "error: --dict-size is not supported by --format rar14; use --format rar15, \
          --format rar20, --format rar29, --format rar30, --format rar40, --format rar50 \

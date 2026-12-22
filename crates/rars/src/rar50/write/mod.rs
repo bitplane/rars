@@ -28,6 +28,7 @@ mod plan;
 mod volume_body_tests;
 #[cfg(test)]
 use filter_policy::encode_options_for_level;
+pub(crate) use filter_policy::validate_dictionary_size;
 use filter_policy::{
     compression_method_for_level, dictionary_size_for_options, encode_option_candidates_for_level,
     filter_policy_for_level, filter_policy_walk_bytes, rar50_algorithm_version,

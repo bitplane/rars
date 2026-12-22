@@ -51,7 +51,7 @@ pub use crate::write_plan::MemberCoding;
 pub use extract::extract_volumes_to;
 use extract::{DecoderSession, DecryptingReader, PackedReader};
 #[cfg(feature = "write")]
-pub(crate) use write::write_retained_volumes_to;
+pub(crate) use write::{validate_dictionary_size, write_retained_volumes_to};
 #[cfg(feature = "write")]
 pub(crate) use write::{
     write_archive_with_retained_metadata, CopiedMember, RetainedFileEntry, RetainedMemberMetadata,

@@ -393,7 +393,7 @@ pub(super) fn fitted_dictionary_workspace(level: u8, dictionary: u64) -> Result<
     Ok(super::plan::block_admission(code, options, u64::MAX, true))
 }
 
-pub(super) fn validate_dictionary_size(target: crate::ArchiveVersion, size: u64) -> Result<()> {
+pub(crate) fn validate_dictionary_size(target: crate::ArchiveVersion, size: u64) -> Result<()> {
     match target {
         crate::ArchiveVersion::Rar50 => dictionary_size_fields(0, size).map(|_| ()),
         crate::ArchiveVersion::Rar70 => dictionary_size_fields(0, size)

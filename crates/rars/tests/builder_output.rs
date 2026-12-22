@@ -101,9 +101,7 @@ fn single_output_rejects_volume_metadata_before_opening_a_source() {
         .unwrap();
     assert_eq!(
         builder.to_bytes().unwrap_err(),
-        rars::Error::InvalidArgument(
-            "archive metadata settings require the RAR5/7 streaming writer"
-        )
+        rars::Error::InvalidArgument("archive lock flag is not supported in volume output")
     );
 }
 
@@ -138,9 +136,11 @@ fn volume_builder_refuses_quick_open_before_source_io() {
         .unwrap();
     assert_eq!(
         builder.build_volumes(None).unwrap_err(),
-        rars::Error::InvalidArgument(
-            "archive metadata settings are not supported in volume output"
-        )
+        rars::Error::UnsupportedWriterOption {
+            target: ArchiveVersion::Rar50,
+            option: rars::WriterOption::Feature(rars::Feature::QuickOpen),
+            because: None,
+        }
     );
 }
 
@@ -275,26 +275,230 @@ fn encrypted_headers_take_the_archive_password() {
 #[test]
 #[cfg(feature = "encryption")]
 fn missing_header_password_fails_before_reading_a_source() {
-    let mut builder = Builder::new(ArchiveVersion::Rar50)
-        .store(true)
-        .header_encryption(true);
-    builder
-        .add_source(
-            b"file".to_vec(),
-            EntrySource::from_opener(7, || panic!("password error must precede source I/O")),
-            None,
-            None,
-        )
-        .unwrap();
-    assert_eq!(builder.to_bytes().unwrap_err(), rars::Error::NeedPassword);
-    let mut output = Vec::new();
-    assert_eq!(
+    for format in [
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar30,
+        ArchiveVersion::Rar40,
+        ArchiveVersion::Rar50,
+        ArchiveVersion::Rar70,
+    ] {
+        let mut builder = Builder::new(format).store(true).header_encryption(true);
         builder
-            .write_to(&mut output, &rars::WriterResources::default(), None)
-            .unwrap_err(),
-        rars::Error::NeedPassword
-    );
-    assert!(output.is_empty());
+            .add_source(
+                b"file".to_vec(),
+                EntrySource::from_opener(7, || panic!("password error must precede source I/O")),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(builder.to_bytes().unwrap_err(), rars::Error::NeedPassword);
+        let mut output = Vec::new();
+        assert_eq!(
+            builder
+                .write_to(&mut output, &rars::WriterResources::default(), None)
+                .unwrap_err(),
+            rars::Error::NeedPassword
+        );
+        assert!(output.is_empty());
+        assert_eq!(
+            builder
+                .volume_size(Some(1024))
+                .build_volumes(None)
+                .unwrap_err(),
+            rars::Error::NeedPassword
+        );
+    }
+}
+
+/// A caller matching on the error can name the option whatever the format.
+#[test]
+fn every_format_refuses_an_archive_option_by_name() {
+    use rars::{Feature, PlanShape, WriterOption};
+
+    for format in ArchiveVersion::ALL {
+        for volume_size in [None, Some(1024)] {
+            let shape = PlanShape::new().volumes(volume_size.is_some());
+            for option in [
+                WriterOption::Feature(Feature::QuickOpen),
+                WriterOption::Feature(Feature::Blake2sp),
+                WriterOption::ArchiveMetadata,
+                WriterOption::ArchiveComment,
+            ] {
+                let builder = Builder::new(format).store(true).volume_size(volume_size);
+                let mut builder = match option {
+                    WriterOption::Feature(Feature::QuickOpen) => builder.quick_open(true),
+                    WriterOption::Feature(_) => builder.blake2sp(true),
+                    WriterOption::ArchiveMetadata => {
+                        builder.archive_name(Some(b"original.rar".to_vec()))
+                    }
+                    _ => builder.comment(Some(b"comment".to_vec())),
+                };
+                builder
+                    .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
+                    .unwrap();
+                let result = match volume_size {
+                    Some(_) => builder.build_volumes(None).map(drop),
+                    None => builder.to_bytes().map(drop),
+                };
+                let expected = if rars::supports(format, option, shape) {
+                    Ok(())
+                } else {
+                    Err(rars::Error::UnsupportedWriterOption {
+                        target: format,
+                        option,
+                        because: None,
+                    })
+                };
+                assert_eq!(result, expected, "{format} {volume_size:?} {option:?}");
+            }
+        }
+    }
+}
+
+/// Members of a RAR 1.5 to 4.x set take passwords of their own, as they do in
+/// a single archive. A RAR 1.3 set has no encryption to give one.
+#[test]
+#[cfg(feature = "encryption")]
+fn legacy_volume_members_keep_their_own_passwords() {
+    let members: [(&[u8], Option<&[u8]>); 4] = [
+        (b"one", Some(b"first")),
+        (b"plain", None),
+        (b"two", Some(b"second")),
+        (b"shared", Some(b"archive")),
+    ];
+    let data = |name: &[u8]| crate::data::noise(u32::from(name[0]), 3000);
+    for format in [
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar30,
+        ArchiveVersion::Rar40,
+    ] {
+        for store in [false, true] {
+            let mut builder = Builder::new(format)
+                .store(store)
+                .password(Some(b"archive".to_vec()))
+                .volume_size(Some(1024));
+            for (name, password) in members {
+                builder
+                    .add_bytes(name.to_vec(), data(name), None, None)
+                    .unwrap();
+                if name != b"shared" {
+                    builder
+                        .set_entry_encryption(name, password.map(<[u8]>::to_vec), None)
+                        .unwrap();
+                }
+            }
+            let volumes = builder.build_volumes(None).unwrap();
+            assert!(volumes.len() > 1, "{format} {store}");
+            let root = scratch::case("legacy-volume-passwords");
+            let paths = builder
+                .write_volumes_to_path(
+                    &root.join("set.rar"),
+                    false,
+                    &rars::WriterResources::default(),
+                    None,
+                )
+                .unwrap();
+            let archives: Vec<_> = volumes
+                .iter()
+                .map(|volume| ArchiveReader::read(volume).unwrap())
+                .collect();
+            for (index, (name, password)) in members.into_iter().enumerate() {
+                assert_eq!(
+                    rars::read_volume_member_at(&archives, index, password)
+                        .unwrap()
+                        .unwrap(),
+                    data(name),
+                    "{format} {store}"
+                );
+                let printed = std::process::Command::new("unrar")
+                    .args(["p", "-inul"])
+                    .arg(password.map_or("-p-".into(), |password| {
+                        format!("-p{}", String::from_utf8_lossy(password))
+                    }))
+                    .arg(&paths[0])
+                    .arg(String::from_utf8_lossy(name).as_ref())
+                    .output();
+                match printed {
+                    Ok(result) => assert!(result.stdout == data(name), "{format} {store} {index}"),
+                    Err(error) => eprintln!("skipping unrar check: {error}"),
+                }
+                if password.is_some() {
+                    assert_eq!(
+                        rars::read_volume_member_at(&archives, index, None)
+                            .unwrap_err()
+                            .kind(),
+                        rars::ErrorKind::PasswordRequired,
+                        "{format} {store}"
+                    );
+                }
+            }
+        }
+    }
+
+    let mut old = Builder::new(ArchiveVersion::Rar14).volume_size(Some(1024));
+    old.add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
+        .unwrap();
+    old.set_entry_encryption(b"file", Some(b"password".to_vec()), None)
+        .unwrap();
+    assert!(matches!(
+        old.build_volumes(None),
+        Err(rars::Error::UnsupportedWriterOption {
+            option: rars::WriterOption::Password,
+            ..
+        })
+    ));
+}
+
+/// The headers take the archive's password, never a member's, in a volume set
+/// as in a single archive.
+#[test]
+#[cfg(feature = "encryption")]
+fn encrypted_legacy_headers_take_the_archive_password() {
+    let write = |volume_size, member_password: Option<&[u8]>| {
+        let mut builder = Builder::new(ArchiveVersion::Rar30)
+            .store(true)
+            .password(Some(b"pw".to_vec()))
+            .header_encryption(true)
+            .volume_size(volume_size);
+        builder
+            .add_bytes(b"file".to_vec(), vec![7; 3000], None, None)
+            .unwrap();
+        builder
+            .set_entry_encryption(b"file", member_password.map(<[u8]>::to_vec), None)
+            .unwrap();
+        match volume_size {
+            Some(_) => builder.build_volumes(None),
+            None => builder.to_bytes().map(|bytes| vec![bytes]),
+        }
+    };
+    for volume_size in [None, Some(1024)] {
+        assert_eq!(
+            write(volume_size, Some(b"xx")).unwrap_err(),
+            rars::Error::InvalidArgument(
+                "RAR 3.x header-encrypted writer needs one shared password"
+            ),
+            "{volume_size:?}"
+        );
+        for (member_password, encrypted) in [(None, false), (Some(b"pw".as_slice()), true)] {
+            let parts = write(volume_size, member_password).unwrap();
+            assert_eq!(parts.len() > 1, volume_size.is_some());
+            for part in &parts {
+                let archive = ArchiveReader::read_with_options(
+                    part,
+                    rars::ArchiveReadOptions::with_password(b"pw"),
+                )
+                .unwrap();
+                assert!(
+                    archive
+                        .members()
+                        .all(|member| member.meta.is_encrypted == encrypted),
+                    "{volume_size:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -428,9 +632,10 @@ fn volume_builder_rejects_unsupported_settings_before_opening_sources() {
         .unwrap();
     assert!(matches!(
         commented.build_volumes(None),
-        Err(rars::Error::InvalidArgument(
-            "RAR 5 volume comments are not supported"
-        ))
+        Err(rars::Error::UnsupportedWriterOption {
+            option: rars::WriterOption::ArchiveComment,
+            ..
+        })
     ));
 
     let mut locked = Builder::new(ArchiveVersion::Rar50)
@@ -443,7 +648,7 @@ fn volume_builder_rejects_unsupported_settings_before_opening_sources() {
     assert!(matches!(
         locked.build_volumes(None),
         Err(rars::Error::InvalidArgument(
-            "archive metadata settings are not supported in volume output"
+            "archive lock flag is not supported in volume output"
         ))
     ));
 
@@ -528,7 +733,7 @@ fn legacy_builder_rejects_modern_streaming_outputs_before_creating_files() {
     assert!(matches!(
         builder.write_volumes_to(&mut sink, &quota, None),
         Err(rars::Error::UnsupportedFamilyFeature {
-            feature: "managed writer memory policy",
+            feature: "aggregate managed-memory limit",
             ..
         })
     ));
@@ -540,7 +745,7 @@ fn legacy_builder_rejects_modern_streaming_outputs_before_creating_files() {
     assert!(matches!(
         builder.write_to_path_with_resources(&destination, &limited, None),
         Err(rars::Error::UnsupportedFamilyFeature {
-            feature: "aggregate managed memory quota",
+            feature: "aggregate managed-memory limit",
             ..
         })
     ));

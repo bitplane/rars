@@ -909,27 +909,8 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
         if let MemberCoding::Filtered(policy) = &self.coding {
             validate_rar29_filter_policy(policy, options.method)?;
         }
-        let header_password = if options.features.header_encryption {
-            validate_header_encrypted_archive_options(
-                options.target,
-                self.explicit_header_password.is_some()
-                    || members.iter().any(|member| member.password.is_some()),
-            )?;
-            Some(if let Some(password) = self.explicit_header_password {
-                header_encryption_password(
-                    std::iter::once(Some(password)).chain(
-                        members
-                            .iter()
-                            .filter_map(|member| member.password)
-                            .map(Some),
-                    ),
-                )?
-            } else {
-                header_encryption_password(members.iter().map(|member| member.password))?
-            })
-        } else {
-            None
-        };
+        let header_password =
+            shared_header_password(options, self.explicit_header_password, members)?;
         // RAR encrypts the comment whenever headers are encrypted.
         self.archive_comment_password = self.archive_comment_password.or(header_password);
         self.header_key = header_password.map(HeaderKey::derive).transpose()?;
@@ -4445,22 +4426,6 @@ fn validate_plan(
     Ok(())
 }
 
-/// Cross-flag rules: relations between options rather than per-option
-/// capability, so they are checked after the capability table has had its say.
-fn validate_header_encrypted_archive_options(
-    target: ArchiveVersion,
-    has_password: bool,
-) -> Result<()> {
-    if !has_password {
-        return Err(Error::UnsupportedWriterOption {
-            target,
-            option: WriterOption::Feature(crate::Feature::HeaderEncryption),
-            because: Some("without a password"),
-        });
-    }
-    Ok(())
-}
-
 /// RAR 2.9 levels, as the LZ parse each one runs.
 ///
 /// Each level parses at least as well as the one below.
@@ -4639,6 +4604,10 @@ fn dictionary_size_for_options(options: WriterOptions) -> Result<usize> {
 
 fn dictionary_flags_for_options(options: WriterOptions) -> Result<u16> {
     dictionary_flags_for_size(dictionary_size_for_options(options)?)
+}
+
+pub(crate) fn validate_dictionary_size(size: u64) -> Result<()> {
+    dictionary_flags_for_size(usize::try_from(size).unwrap_or(usize::MAX)).map(|_| ())
 }
 
 fn dictionary_flags_for_size(size: usize) -> Result<u16> {
@@ -5178,6 +5147,27 @@ fn encode_file_comment(comment: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     write_comment_header(&mut out, comment)?;
     Ok(out)
+}
+
+/// The password encrypted headers are locked with: the archive's own, or the
+/// one its members share. `None` when the headers stay readable.
+fn shared_header_password<'a>(
+    options: WriterOptions,
+    explicit: Option<&'a [u8]>,
+    members: &[Member<'a>],
+) -> Result<Option<&'a [u8]>> {
+    if !options.features.header_encryption {
+        return Ok(None);
+    }
+    let passwords = members.iter().map(|member| member.password);
+    match explicit {
+        // Members left unencrypted don't stand in the way of the archive's own.
+        Some(_) => header_encryption_password(
+            std::iter::once(explicit).chain(passwords.filter(Option::is_some)),
+        ),
+        None => header_encryption_password(passwords),
+    }
+    .map(Some)
 }
 
 fn header_encryption_password<'a>(

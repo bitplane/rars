@@ -102,6 +102,7 @@ pub(crate) fn write_retained_volumes_to(
     options: WriterOptions,
     coding: MemberCoding,
     archive_comment: Option<&[u8]>,
+    header_password: Option<&[u8]>,
     volume_size: usize,
     sink: &mut dyn VolumeSink,
     resources: &WriterResources,
@@ -113,11 +114,37 @@ pub(crate) fn write_retained_volumes_to(
         ));
     }
     let members: Vec<_> = entries.iter().map(Member::from_builder_entry).collect();
-    split_members(
+    split_locked_members(
         &members,
         options,
         &coding,
         archive_comment,
+        header_password,
+        volume_size,
+        sink,
+        resources,
+        progress,
+    )
+}
+
+/// Encrypted headers take the members' shared password.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn split_members(
+    members: &[Member<'_>],
+    options: WriterOptions,
+    coding: &MemberCoding,
+    archive_comment: Option<&[u8]>,
+    volume_size: usize,
+    sink: &mut dyn VolumeSink,
+    resources: &WriterResources,
+    progress: Option<&dyn WriteProgress>,
+) -> Result<()> {
+    split_locked_members(
+        members,
+        options,
+        coding,
+        archive_comment,
+        None,
         volume_size,
         sink,
         resources,
@@ -126,18 +153,20 @@ pub(crate) fn write_retained_volumes_to(
 }
 
 /// Members larger than [`stream_members_above`] are coded into the volumes
-/// as they are read.
+/// as they are read. `header_password` is the archive's own, if it has one.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn split_members(
+fn split_locked_members(
     members: &[Member<'_>],
     mut options: WriterOptions,
     coding: &MemberCoding,
     archive_comment: Option<&[u8]>,
+    header_password: Option<&[u8]>,
     volume_size: usize,
     sink: &mut dyn VolumeSink,
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<()> {
+    crate::write_stream::refuse_managed_memory(resources, options.target.family())?;
     let stream_above = stream_members_above();
     let control =
         crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
@@ -186,17 +215,7 @@ pub(super) fn split_members(
     let total_bytes = sizes
         .iter()
         .fold(0u64, |total, &size| total.saturating_add(size));
-    let header_password = if options.features.header_encryption {
-        validate_header_encrypted_archive_options(
-            options.target,
-            members.iter().any(|member| member.password.is_some()),
-        )?;
-        Some(header_encryption_password(
-            members.iter().map(|member| member.password),
-        )?)
-    } else {
-        None
-    };
+    let header_password = shared_header_password(options, header_password, members)?;
     let header_key = std::cell::OnceCell::new();
     let mut data_keys = DataKeys::default();
     if total_bytes == 0 {
