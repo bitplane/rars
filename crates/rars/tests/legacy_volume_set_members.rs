@@ -456,3 +456,76 @@ fn a_split_member_keeps_its_flags_and_needs_its_password() {
         }
     }
 }
+
+/// A member is held from when it starts until its last fragment is written,
+/// so starts less finishes is how many a set holds at once. One already coded
+/// is charged for its packed form alone, which lets the next one in early.
+#[cfg(all(
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+#[test]
+fn a_memory_limit_bounds_the_members_a_set_holds() {
+    use rars::WriteProgressEvent;
+    use std::sync::Mutex;
+
+    let entries: Vec<_> = (0..12)
+        .map(|index| file(&format!("m{index:02}.bin"), bytes(60_000, index + 1)))
+        .collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .unwrap();
+    let write = |entries: &[StreamingEntry], target, resources: &WriterResources| {
+        // The members held now, and the most there have been.
+        let held = Mutex::new((0usize, 0usize));
+        let report = |event: WriteProgressEvent<'_>| {
+            let mut held = held.lock().unwrap();
+            match event {
+                WriteProgressEvent::EntryStarted { .. } => held.0 += 1,
+                WriteProgressEvent::EntryFinished { .. } => held.0 -= 1,
+                _ => {}
+            }
+            held.1 = held.1.max(held.0);
+        };
+        let mut sink = CollectedVolumes::new();
+        pool.install(|| {
+            write_volumes_to(
+                entries,
+                WriterOptions::new(target, FeatureSet::store_only()).with_compression_level(3),
+                MemberCoding::Compressed,
+                100_000,
+                &mut sink,
+                resources,
+                Some(&report),
+            )
+        })
+        .unwrap();
+        let most = held.lock().unwrap().1;
+        (sink.take(), most)
+    };
+    for target in [
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+    ] {
+        let one = WriterResources::new(u64::MAX);
+        write(&entries[..1], target, &one);
+        let one = one.workspace_peak();
+
+        let roomy = WriterResources::new(u64::MAX);
+        let (expected, unlimited) = write(&entries, target, &roomy);
+        assert!(expected.len() > 2, "{target:?}");
+        assert!(roomy.workspace_peak() > one * 2, "{target:?}");
+
+        let limit = one + one / 2;
+        let tight = WriterResources::default().with_memory_limit(limit);
+        let (volumes, limited) = write(&entries, target, &tight);
+        assert!(
+            limited < unlimited,
+            "{target:?}: {limited} held, {unlimited} without a limit"
+        );
+        assert!(tight.workspace_peak() <= limit, "{target:?}");
+        assert!(volumes == expected, "{target:?}: the limit changed the set");
+    }
+}

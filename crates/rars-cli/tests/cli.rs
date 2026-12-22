@@ -6240,6 +6240,12 @@ const REJECTED_COMBINATIONS: &[(&[&str], &str)] = &[
          or --format rar70",
     ),
     (
+        &["--format", "rar14", "--volume-size", "1m", "--memory-limit", "64m"],
+        "error: --memory-limit is not supported by --format rar14 (in a volume set); use --format rar15, \
+         --format rar20, --format rar29, --format rar30, --format rar40, --format rar50 \
+         or --format rar70",
+    ),
+    (
         &["--format", "rar15", "--volume-size", "1m", "--temp-dir", "."],
         "error: --temp-dir is not supported by --format rar15 (in a volume set); use --format rar14, \
          --format rar50 or --format rar70",
@@ -6309,6 +6315,14 @@ fn add_accepts_flags_that_ask_for_what_already_happens() {
         vec!["--format", "rar14", "--solid"],
         // The legacy writers stream, so a budget bounds them too.
         vec!["--format", "rar29", "--memory-limit", "64m"],
+        vec![
+            "--format",
+            "rar29",
+            "--memory-limit",
+            "64m",
+            "--volume-size",
+            "1m",
+        ],
         // RAR 2.9 does search, so turning it off is a real request.
         vec!["--format", "rar29", "--no-filter"],
     ]

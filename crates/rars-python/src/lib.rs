@@ -436,7 +436,8 @@ struct WriterResources {
     /// version; the CLI's `--memory-limit`. The default is 256 MiB plus 160 MiB
     /// for each thread past the first, up to a quarter of memory on Linux.
     /// Lowering it runs fewer members at once; below 256 MiB it also plans
-    /// smaller jobs, which can change the archive written.
+    /// smaller jobs, which can change the archive written. `RarBuilder` refuses
+    /// it for RAR 1.3 and 1.4 volume sets, which hold one member.
     #[pyo3(get)]
     max_workspace_bytes: Option<u64>,
 }
@@ -3162,6 +3163,14 @@ impl RarBuilder {
                 ));
             }
         }
+        if solid {
+            refuse_unless(rars_rs::write_plan::WriterOption::Feature(
+                rars_rs::Feature::Solid,
+            ))?;
+        }
+        if password.is_some() {
+            refuse_unless(rars_rs::write_plan::WriterOption::Password)?;
+        }
         if encrypt_headers {
             if password.is_none() {
                 return Err(PyValueError::new_err("encrypt_headers needs a password"));
@@ -3180,6 +3189,9 @@ impl RarBuilder {
         }
         if resources.is_some_and(|resources| resources.max_memory_bytes.is_some()) {
             refuse_unless(rars_rs::write_plan::WriterOption::MaxMemory)?;
+        }
+        if resources.is_some_and(|resources| resources.max_workspace_bytes.is_some()) {
+            refuse_unless(rars_rs::write_plan::WriterOption::MemoryLimit)?;
         }
         if volume_size == Some(0) {
             return Err(PyValueError::new_err("volume_size must be more than 0"));

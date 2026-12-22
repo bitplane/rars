@@ -129,3 +129,27 @@ def test_a_recovery_archive_written_to_a_path_matches_its_bytes(tmp_path, encryp
         assert archive.read("member0") == random.Random(0).randbytes(100000)
     if not encrypt_headers:
         assert path.read_bytes() == builder.to_bytes()
+
+
+@pytest.mark.parametrize("format", ALL_VERSIONS)
+def test_the_constructor_refuses_what_the_version_cannot_write(format):
+    old = format in ("rar13", "rar14")
+    budget = rars.WriterResources(max_workspace_bytes=256 << 20)
+    for options, message in [
+        (dict(resources=budget), "cannot write a memory limit in a volume set"),
+        (dict(password="secret"), "in a volume set"),
+    ]:
+        rars.RarBuilder(format, **options)
+        if old:
+            with pytest.raises(ValueError, match=message):
+                rars.RarBuilder(format, volume_size=100_000, **options)
+        else:
+            rars.RarBuilder(format, volume_size=100_000, **options)
+
+    # RAR 5 marks a stored archive solid; the older writers refuse to.
+    rars.RarBuilder(format, solid=True)
+    if format in ("rar50", "rar70"):
+        rars.RarBuilder(format, level=0, solid=True)
+    else:
+        with pytest.raises(ValueError, match="cannot write solid compression"):
+            rars.RarBuilder(format, level=0, solid=True)

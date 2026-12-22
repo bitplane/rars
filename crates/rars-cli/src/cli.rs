@@ -281,9 +281,7 @@ pub(crate) struct AddArgs {
     /// At 256m or above, the budget only affects how much work runs at once.
     /// Below 256m it can also change the archive by planning smaller jobs.
     ///
-    /// Left unset rather than defaulted here, so a volume set below RAR 5, which
-    /// is still built in memory, can tell an explicit request from a default and
-    /// refuse the one it cannot honour.
+    /// Not available for RAR 1.3 and 1.4 volume sets, which hold a single file.
     #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
     pub memory_limit: Option<usize>,
     /// Hard managed-allocation ceiling for RAR5/7, separate from estimated workspace
