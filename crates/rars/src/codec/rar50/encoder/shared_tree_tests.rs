@@ -55,10 +55,8 @@ fn bytes(blocks: &Buffer<Buffer<u8>>) -> Vec<Vec<u8>> {
 /// Runs of two windows code on one tree what each codes on its own, however
 /// many threads there are, with the tree handed on from the runs before, and
 /// where a run starts off the grid of noise cells the one before counted.
-#[test]
-fn runs_on_one_tree_code_as_they_do_alone() {
+fn code_as_they_do_alone(options: EncodeOptions) {
     let allowance = Allowance::default();
-    let options = options();
     let coding = BlockCoding::new(0, options, &allowance);
     // The second window's runs are cut off the grid.
     let windows = [input(5 * RUN + 9000, 1), input(3 * RUN, 2)];
@@ -90,7 +88,8 @@ fn runs_on_one_tree_code_as_they_do_alone() {
             let mut handed = None;
             let adopted = adopted_trees();
             for group in [0..3, 3..ranges.len()] {
-                let from = ranges[group.start].1.start.saturating_sub(RUN);
+                let from = ranges[group.start].1.start;
+                let from = from.saturating_sub(options.max_match_distance);
                 let runs: Vec<_> = group
                     .clone()
                     .map(|index| {
@@ -129,6 +128,22 @@ fn runs_on_one_tree_code_as_they_do_alone() {
             assert!(coded == alone, "{threads} threads changed a run");
         });
     }
+}
+
+#[test]
+fn runs_on_one_tree_code_as_they_do_alone() {
+    code_as_they_do_alone(options());
+}
+
+/// A cut deep enough for descents to follow the trail of the one before.
+#[test]
+fn deep_runs_on_one_tree_code_as_they_do_alone() {
+    let options = EncodeOptions {
+        max_match_distance: 16 * KIB * KIB,
+        max_match_candidates: 128,
+        ..options()
+    };
+    code_as_they_do_alone(options.with_nice_match_length(512).with_tree_impatience(0));
 }
 
 /// What a shared tree and its matches are charged for holds them on data

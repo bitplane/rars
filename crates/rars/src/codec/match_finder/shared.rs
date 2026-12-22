@@ -10,8 +10,11 @@
 //! back once the run's last chunk is searched, and the next run's first chunk
 //! puts the positions in again.
 
+mod trail;
+
+use self::trail::Trail;
 use super::{
-    owned_positions, resolve, Cut, HashShares, Links, Son, TreeJournal, TreeMatchFinder,
+    owned_positions, resolve, Cut, Descent, HashShares, Links, Son, TreeJournal, TreeMatchFinder,
     WindowIndex, NO_LINK, NO_POSITION, TREE_MAX_RUNS,
 };
 use crate::codec::noise::{NoiseScan, Stride, StrideVerdicts, BYTE_RUN};
@@ -193,6 +196,45 @@ impl ShareRuns {
     }
 }
 
+/// What a share finds, written down position by position.
+struct Report<'a> {
+    runs: ShareRuns,
+    split: &'a Split,
+    share: usize,
+    /// Where the chunk's positions start.
+    start: usize,
+    allowance: &'a Allowance,
+}
+
+impl Report<'_> {
+    /// Has `search` add what it finds at `pos` to the runs.
+    #[inline(always)]
+    fn search(
+        &mut self,
+        pos: usize,
+        search: impl FnOnce(&mut Buffer<(u32, u32)>) -> Result<()>,
+    ) -> Result<()> {
+        let out = self.runs.open(self.allowance)?;
+        let before = out.len();
+        search(out)?;
+        let found = out.len() - before;
+        if found != 0 {
+            let mark = self.share * Split::COUNTS + found;
+            self.split.marks[pos - self.start].store(mark as u8, Relaxed);
+        }
+        Ok(())
+    }
+}
+
+/// How a share goes about its descents, none of which changes what they find
+/// or the tree they leave.
+#[derive(Clone, Copy, Debug)]
+struct Manner {
+    /// Whether descents inside a run of one byte follow each other's
+    /// [`Trail`].
+    trails: bool,
+}
+
 impl TreeMatchFinder {
     /// Readies the tree for the shares of `chunk`, once every share of the
     /// chunk before it is done.
@@ -219,16 +261,44 @@ impl TreeMatchFinder {
         share: usize,
         allowance: &Allowance,
     ) -> Result<ShareRuns> {
+        let manner = Manner {
+            trails: Trail::worthwhile(chunk),
+        };
+        self.search_share_as(manner, chunk, split, share, allowance)
+    }
+
+    fn search_share_as(
+        &self,
+        manner: Manner,
+        chunk: &Chunk<'_>,
+        split: &Split,
+        share: usize,
+        allowance: &Allowance,
+    ) -> Result<ShareRuns> {
         debug_assert!(split.shares() == 1 || chunk.positions.len() <= self.room());
         match &self.son {
-            Links::Wide(son) => self.search_share_in(son, chunk, split, share, allowance),
-            Links::Narrow(son) => self.search_share_in(son, chunk, split, share, allowance),
+            Links::Wide(son) => self.search_share_in(son, manner, chunk, split, share, allowance),
+            Links::Narrow(son) => self.search_share_in(son, manner, chunk, split, share, allowance),
         }
+    }
+
+    /// Starts the descent of the chunk's position `pos`.
+    #[inline(always)]
+    fn start_in(&self, chunk: &Chunk<'_>, pos: usize, hash: usize) -> Descent {
+        self.start(
+            pos,
+            hash,
+            (chunk.input.len() - pos).min(chunk.nice),
+            pos.min(chunk.max_distance),
+            chunk.cut,
+            pos.saturating_sub(self.reach).max(chunk.oldest),
+        )
     }
 
     fn search_share_in<S: Son>(
         &self,
         son: &S,
+        manner: Manner,
         chunk: &Chunk<'_>,
         split: &Split,
         share: usize,
@@ -266,19 +336,25 @@ impl TreeMatchFinder {
             block = last;
         }
 
-        let mut runs = ShareRuns::new(chunk, split.shares());
+        let start = chunk.positions.start;
+        let mut report = Report {
+            runs: ShareRuns::new(chunk, split.shares()),
+            split,
+            share,
+            start,
+            allowance,
+        };
+        // A chunk of history reports nothing.
+        let reports = chunk.blocks.is_some();
+        let mut trail = (reports && manner.trails).then(Trail::new);
         let mut journal = TreeJournal::new(allowance);
         let mut noise = NoiseScan::with_cells(chunk.cells);
         let mut judging = NoiseScan::with_cells(chunk.cells);
         let end = chunk.end();
-        let start = chunk.positions.start;
-        let mark = |pos: usize, found: usize| {
-            split.marks[pos - start].store((share * Split::COUNTS + found) as u8, Relaxed);
-        };
         let whole = [chunk.positions.end];
         let mut from = start;
         for &to in chunk.blocks.unwrap_or(&whole) {
-            runs.mark_block();
+            report.runs.mark_block();
             let to = to.min(end);
             while from < to {
                 let block = from;
@@ -319,16 +395,18 @@ impl TreeMatchFinder {
                         self.byte_run(input, pos, hash, to.min(chunk.taken_back), judged, chunk);
                     if through > pos {
                         self.put_byte_run(son, hash, pos, through);
-                        if chunk.blocks.is_some() {
+                        if reports {
                             for at in pos..through {
-                                runs.open(allowance)?.push_admitted((chunk.nice as u32, 1));
-                                mark(at, 1);
+                                report.search(at, |out| {
+                                    out.push_admitted((chunk.nice as u32, 1));
+                                    Ok(())
+                                })?;
                             }
                         }
                         from = through;
                         break;
                     }
-                    if chunk.blocks.is_none() {
+                    if !reports {
                         self.descend_in::<true, _>(
                             son,
                             input,
@@ -343,21 +421,31 @@ impl TreeMatchFinder {
                         continue;
                     }
                     let reach = pos.min(chunk.max_distance);
-                    let out = runs.open(allowance)?;
-                    let before = out.len();
                     if pos >= chunk.taken_back {
-                        self.journaled(
-                            son,
-                            input,
-                            pos,
-                            len_limit(pos),
-                            reach,
-                            chunk.cut,
-                            lowest(pos),
-                            out,
-                            &mut journal,
-                        )?;
-                    } else {
+                        report.search(pos, |out| {
+                            self.journaled(
+                                son,
+                                input,
+                                pos,
+                                len_limit(pos),
+                                reach,
+                                chunk.cut,
+                                lowest(pos),
+                                out,
+                                &mut journal,
+                            )
+                        })?;
+                        continue;
+                    }
+                    if let Some(trail) = &mut trail {
+                        if let Some(left) = trail.left(chunk, pos) {
+                            report.search(pos, |out| {
+                                trail.descend(self, son, chunk, (pos, hash, left), out)
+                            })?;
+                            continue;
+                        }
+                    }
+                    report.search(pos, |out| {
                         self.descend_in::<true, _>(
                             son,
                             input,
@@ -367,18 +455,14 @@ impl TreeMatchFinder {
                             reach,
                             chunk.cut,
                             lowest(pos),
-                            Some(&mut *out),
-                        )?;
-                    }
-                    let found = out.len() - before;
-                    if found != 0 {
-                        mark(pos, found);
-                    }
+                            Some(out),
+                        )
+                    })?;
                 }
             }
         }
         self.take_back(journal);
-        Ok(runs)
+        Ok(report.runs)
     }
 
     /// Where the positions from `pos` end, before `end`, at which one byte
