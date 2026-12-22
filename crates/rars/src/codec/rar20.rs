@@ -27,7 +27,8 @@ use super::lz_slots::{
 };
 use super::packed_window::DRAINED;
 use super::workspace::{Allowance, Buffer};
-use super::{Error, Result, RAR20_ENDED_EARLY};
+use super::{Error, HeldBack, Result, RAR20_ENDED_EARLY};
+use crate::crc32::Crc32;
 use std::io::{Read, Write};
 
 const MAIN_COUNT: usize = 298;
@@ -46,6 +47,10 @@ const STREAM_CHUNK: usize = 256 * 1024;
 // The most history a streamed member holds: the window, up to a quarter
 // window not yet trimmed, and the chunk being decoded.
 const STREAM_HISTORY: usize = MAX_HISTORY + MAX_HISTORY / 4 + STREAM_CHUNK;
+
+// The most bits that pad a stream: its last byte's, and up to a cipher block's.
+const PADDING_BITS: usize = 7;
+const ENCRYPTED_PADDING_BITS: usize = 127;
 
 // RAR 7.12 and UnRAR 7.20 read an old offset never set as a distance past
 // every adjustment and before the stream: a repeat of it zero-fills a match
@@ -131,6 +136,8 @@ pub(crate) struct Reader20State {
     in_block: bool,
     output: Buffer<u8>,
     base_offset: usize,
+    /// Set for an encrypted member, whose packed data fills whole blocks.
+    pub(crate) encrypted: bool,
     // Bit position to look for the padding at: where the window refills, then
     // the last bits of the packed data.
     watch_at: usize,
@@ -140,12 +147,14 @@ pub(crate) struct Reader20State {
     end: usize,
 }
 
-/// What a step can change, kept where only the zero bits that pad the last
-/// byte were left. Too few are left to read tables from.
+/// What a step can change, kept where only padding may have been left.
 #[derive(Debug, Clone, Copy)]
 struct Tail {
     pos: usize,
+    bit_pos: usize,
     in_block: bool,
+    audio_block: bool,
+    channels: usize,
     cur_channel: usize,
     audio: [AudioState; MAX_CHANNELS],
     channel_delta: i32,
@@ -176,6 +185,7 @@ impl Reader20State {
             in_block: false,
             output: Buffer::new(allowance),
             base_offset: 0,
+            encrypted: false,
             watch_at: 0,
             tails: Buffer::new(allowance),
             end: 0,
@@ -211,6 +221,7 @@ impl Reader20State {
             in_block: self.in_block,
             output: Buffer::copied(&self.output[drain..], &self.output.allowance())?,
             base_offset: self.base_offset + drain,
+            encrypted: self.encrypted,
             watch_at: 0,
             tails: Buffer::copied(&self.tails, &self.output.allowance())?,
             end: self.end,
@@ -238,15 +249,12 @@ impl Reader20State {
         out: &mut impl Write,
     ) -> Result<()> {
         let result = self.decode_member_holding_back(input, output_size, out);
-        self.keep_whole(out)?;
+        self.keep(result.is_err(), out)?;
         result
     }
 
-    /// Decodes a member. The zero bits that pad its last byte can decode as
-    /// symbols, so one with a wrong declared size may have [`ends`](Self::ends)
-    /// to choose from by its checksum. It then has only written the bytes
-    /// before the first of them: [`end_at`](Self::end_at) or
-    /// [`keep_whole`](Self::keep_whole) writes the rest.
+    /// Decodes a member, but for the bytes after the first of its
+    /// [`ends`](HeldBack::ends).
     pub(crate) fn decode_member_holding_back(
         &mut self,
         input: &mut impl Read,
@@ -262,7 +270,8 @@ impl Reader20State {
             .ok_or(Error::InvalidData("RAR 2.0 output size overflows"))?;
         let src: &mut dyn Read = input;
         self.bits = BitReader::streaming(&self.output.allowance());
-        self.tails.clear();
+        self.drop_tails();
+        self.end = start;
         self.bits.top_up(src)?;
         if !self.in_block && self.bits.remaining_bytes_from_current() > 0 {
             self.read_tables().map_err(truncated)?;
@@ -278,7 +287,13 @@ impl Reader20State {
             let rest = target.saturating_sub(self.current_pos());
             let total = (len + rest).min(STREAM_HISTORY).max(len + next);
             self.output.reserve_up_to(total, STREAM_HISTORY)?;
-            let result = self.decode_until(end, src).map_err(truncated);
+            let result = self.decode_until(end, src).map_err(|error| match error {
+                // Padding need not decode.
+                Error::InvalidData(_) if self.tails.first().is_some_and(|t| t.pos > start) => {
+                    RAR20_ENDED_EARLY
+                }
+                error => truncated(error),
+            });
             self.end = self.current_pos().min(end);
             match result {
                 // The packed data holds no more of this member. Write what it
@@ -292,7 +307,7 @@ impl Reader20State {
                     result?;
                 }
                 Err(error) => {
-                    self.tails.clear();
+                    self.drop_tails();
                     if self.read_control.salvage() {
                         // Salvage delivers what decoded before the failure.
                         out.write_all(self.raw_range(flushed, self.end))
@@ -307,51 +322,18 @@ impl Reader20State {
                 self.trim_history(flushed, flushed);
             }
         }
-        self.read_last_tables(src)?;
+        match self.read_last_tables(src) {
+            // Padding need not decode.
+            Err(Error::InvalidData(_)) if !self.tails.is_empty() => {}
+            result => result?,
+        }
+        if self.tails.is_empty() {
+            // New tables have dropped the ends.
+            out.write_all(self.raw_range(flushed, self.end))
+                .map_err(Error::from)?;
+        }
         self.keep_overrun()?;
         self.finish_history();
-        Ok(())
-    }
-
-    /// How many places the last member may end at, short of all that decoded.
-    pub(crate) fn ends(&self) -> usize {
-        self.tails.len()
-    }
-
-    /// The bytes held back: up to end `index`, or all of them.
-    pub(crate) fn held_back(&self, index: Option<usize>) -> &[u8] {
-        let Some(first) = self.tails.first() else {
-            return &[];
-        };
-        self.raw_range(
-            first.pos,
-            index.map_or(self.end, |index| self.tails[index].pos),
-        )
-    }
-
-    /// Ends the last member after all that decoded.
-    pub(crate) fn keep_whole(&mut self, out: &mut impl Write) -> Result<()> {
-        out.write_all(self.held_back(None)).map_err(Error::from)?;
-        self.tails.clear();
-        Ok(())
-    }
-
-    /// Ends the last member at end `index`, and drops what the steps after it
-    /// decoded from the padding.
-    pub(crate) fn end_at(&mut self, index: usize, out: &mut impl Write) -> Result<()> {
-        out.write_all(self.held_back(Some(index)))
-            .map_err(Error::from)?;
-        let tail = self.tails[index];
-        self.tails.clear();
-        self.output.truncate(tail.pos - self.base_offset);
-        self.pending_match = None;
-        self.in_block = tail.in_block;
-        self.cur_channel = tail.cur_channel;
-        self.audio = tail.audio;
-        self.channel_delta = tail.channel_delta;
-        self.old_offsets = tail.old_offsets;
-        self.last_offset = tail.last_offset;
-        self.last_length = tail.last_length;
         Ok(())
     }
 
@@ -361,25 +343,42 @@ impl Reader20State {
     fn watch(&mut self, src: &mut dyn Read) -> Result<()> {
         self.bits.top_up(src)?;
         self.watch_at = if self.bits.refill_at == DRAINED {
-            self.note_tail(self.current_pos());
-            (self.bits.input.len() * 8).saturating_sub(7)
+            self.note_tail(self.current_pos())?;
+            (self.bits.input.len() * 8).saturating_sub(self.padding_bits())
         } else {
             self.bits.refill_at
         };
         Ok(())
     }
 
-    /// Keeps the state, with the output ending at `pos`, if only padding is
-    /// left. The member's last steps may be all zeros too, so each place
-    /// where that holds may be its end. One the workspace has no room for is
-    /// not offered.
-    fn note_tail(&mut self, pos: usize) {
-        if !self.bits.only_zero_padding_left() {
-            return;
+    fn padding_bits(&self) -> usize {
+        if self.encrypted {
+            ENCRYPTED_PADDING_BITS
+        } else {
+            PADDING_BITS
         }
-        let _ = self.tails.try_push(Tail {
+    }
+
+    /// Frees the ends, which an encrypted member may have over 100 of.
+    fn drop_tails(&mut self) {
+        if !self.tails.is_empty() {
+            self.tails = Buffer::new(&self.output.allowance());
+        }
+    }
+
+    /// Keeps the state, with the output ending at `pos`, if only padding may
+    /// be left: the member may end there. An end the workspace has no room for
+    /// is not offered.
+    fn note_tail(&mut self, pos: usize) -> Result<()> {
+        if self.bits.input.len() * 8 > self.bits.bit_pos + self.padding_bits() {
+            return Ok(());
+        }
+        let noted = self.tails.try_push(Tail {
             pos,
+            bit_pos: self.bits.bit_pos,
             in_block: self.in_block,
+            audio_block: self.audio_block,
+            channels: self.channels,
             cur_channel: self.cur_channel,
             audio: self.audio,
             channel_delta: self.channel_delta,
@@ -387,6 +386,10 @@ impl Reader20State {
             last_offset: self.last_offset,
             last_length: self.last_length,
         });
+        match noted {
+            Err(Error::WorkspaceLimitExceeded(_)) => Ok(()),
+            noted => noted,
+        }
     }
 
     /// Looks for the padding among the literals of a burst that began at
@@ -398,7 +401,7 @@ impl Reader20State {
         }
         let end = std::mem::replace(&mut self.bits.bit_pos, bit_pos);
         while self.bits.bit_pos < end {
-            self.note_tail(pos);
+            self.note_tail(pos)?;
             self.main.decode(&mut self.bits)?;
             pos += 1;
         }
@@ -415,47 +418,90 @@ impl Reader20State {
     /// size is short of its stream would otherwise leave a solid successor
     /// starting from the middle of it.
     ///
-    /// The run-on is kept only if it ends cleanly, where only the zero bits
-    /// that pad the last byte are left. Damage that has thrown the decoder
-    /// out of step with the stream usually ends some other way, and then the
-    /// declared size is the better guess at where the next member starts.
+    /// `fits` says whether the member's checksum matches if this many bytes
+    /// with this CRC32 follow the declared ones. If it never does, the run-on
+    /// is kept only if it ends cleanly, where only the zero bits that pad the
+    /// last byte are left. Damage that has thrown the decoder out of step with
+    /// the stream usually ends some other way, and then the declared size is
+    /// the better guess at where the next member starts. A cipher block's
+    /// zeros don't count: any stream ends cleanly in those.
     ///
     /// Returns whether the stream went on cleanly past the declared size.
-    pub(crate) fn run_on(&mut self, input: &mut impl Read) -> bool {
+    pub(crate) fn run_on(
+        &mut self,
+        input: &mut impl Read,
+        fits: impl Fn(u32, u64) -> bool,
+    ) -> bool {
+        const RUN_ON_CHUNK: usize = 64 * 1024;
         let allowance = self.output.allowance();
         let bits = std::mem::replace(&mut self.bits, BitReader::with_allowance(&allowance));
         let saved = self.try_clone().ok();
         self.bits = bits;
         let control = self.read_control.clone();
         let src: &mut dyn Read = &mut control.reader(input);
-        let mut decoded = false;
-        let clean = loop {
-            if self.pending_match.is_none() {
-                if self.bits.top_up(src).is_err() {
-                    break false;
-                }
-                if self.bits.only_zero_padding_left() {
-                    break true;
-                }
+        // The last match's bytes past the declared size are in the window.
+        let declared_end = self.end;
+        let overrun_end = self.current_pos();
+        let mut crc = Crc32::new();
+        let mut checked = declared_end;
+        self.drop_tails();
+        loop {
+            let ended = self
+                .decode_until(self.current_pos().saturating_add(RUN_ON_CHUNK), src)
+                .is_err();
+            let ready = self.tails.first().map_or(self.current_pos(), |t| t.pos);
+            crc.update(self.raw_range(checked, ready));
+            checked = ready;
+            if ended {
+                break;
             }
-            let pos = self.current_pos();
-            if self.decode_until(pos + 1, src).is_err() || self.current_pos() == pos {
-                break false;
+            if checked.saturating_sub(MAX_HISTORY) >= self.base_offset + MAX_HISTORY / 4 {
+                self.trim_history(checked, checked);
             }
-            decoded = true;
-            if pos.saturating_sub(MAX_HISTORY) >= self.base_offset + MAX_HISTORY / 4 {
-                self.trim_history(pos, pos);
-            }
+        }
+        let fitting = self.tails.iter().position(|tail| {
+            let mut crc = crc;
+            crc.update(self.raw_range(checked, tail.pos));
+            fits(crc.finish(), (tail.pos - declared_end) as u64)
+        });
+        let padded = || {
+            self.tails
+                .iter()
+                .position(|tail| self.bits.ends_in_zeros(tail.bit_pos))
         };
+        if let Some(end) = fitting.or_else(padded) {
+            let went_on = fitting.is_some() || self.tails[end].pos > overrun_end;
+            self.go_back(end);
+            self.finish_history();
+            return went_on;
+        }
+        self.drop_tails();
         match saved {
-            Some(saved) if !clean => *self = saved,
+            Some(saved) => *self = saved,
             // Nothing of this member may reach the next one's output.
-            _ => {
+            None => {
                 let _ = self.keep_overrun();
                 self.finish_history();
             }
         }
-        clean && decoded
+        false
+    }
+
+    /// Goes back to end `index`.
+    fn go_back(&mut self, index: usize) {
+        let tail = self.tails[index];
+        self.drop_tails();
+        self.output.truncate(tail.pos - self.base_offset);
+        self.pending_match = None;
+        self.in_block = tail.in_block;
+        self.audio_block = tail.audio_block;
+        self.channels = tail.channels;
+        self.cur_channel = tail.cur_channel;
+        self.audio = tail.audio;
+        self.channel_delta = tail.channel_delta;
+        self.old_offsets = tail.old_offsets;
+        self.last_offset = tail.last_offset;
+        self.last_length = tail.last_length;
     }
 
     fn decode_until(&mut self, target: usize, src: &mut dyn Read) -> Result<()> {
@@ -483,7 +529,9 @@ impl Reader20State {
         self.audio_block = bit_field & 0x8000 != 0;
         let keep_tables = bit_field & 0x4000 != 0;
         self.bits.read_bits(2)?;
-        if !keep_tables {
+        // Padding can read as the end of a block, and then as tables that
+        // don't parse. An end before it still needs the old ones.
+        if !keep_tables && self.tails.is_empty() {
             self.levels = [0; OLD_LEVEL_COUNT];
         }
 
@@ -506,7 +554,8 @@ impl Reader20State {
             let symbol = level_decoder.decode(&mut self.bits)?;
             match symbol {
                 0..=15 => {
-                    new_levels[pos] = (self.levels[pos].wrapping_add(symbol as u8)) & 0x0f;
+                    let old = if keep_tables { self.levels[pos] } else { 0 };
+                    new_levels[pos] = old.wrapping_add(symbol as u8) & 0x0f;
                     pos += 1;
                 }
                 16 => {
@@ -529,6 +578,11 @@ impl Reader20State {
             }
         }
 
+        // An end keeps no tables, so it can't come before new ones.
+        self.drop_tails();
+        if !keep_tables {
+            self.levels = [0; OLD_LEVEL_COUNT];
+        }
         // A block replaces only the lengths it read, a run past the table
         // included. An LZ block between two audio blocks leaves the later
         // channels' lengths for the next block's deltas to build on.
@@ -860,7 +914,9 @@ impl Reader20State {
     fn finish_history(&mut self) {
         // Amortize window moves across small members using existing capacity.
         if self.output.len().saturating_sub(MAX_HISTORY) >= HISTORY_TRIM_BATCH {
-            let current = self.current_pos();
+            // The member may still go back to its first end.
+            let first = self.tails.first().map(|tail| tail.pos);
+            let current = first.unwrap_or(self.current_pos());
             self.trim_history(current, current);
         }
     }
@@ -873,6 +929,34 @@ impl Reader20State {
         let drain = keep_from - self.base_offset;
         self.output.discard_prefix(drain);
         self.base_offset = keep_from;
+    }
+}
+
+impl HeldBack for Reader20State {
+    fn ends(&self) -> usize {
+        self.tails.len()
+    }
+
+    fn held_back(&self, end: Option<usize>) -> [&[u8]; 2] {
+        let Some(first) = self.tails.first() else {
+            return [&[]; 2];
+        };
+        let end = end.map_or(self.end, |end| self.tails[end].pos);
+        [self.raw_range(first.pos, end), &[]]
+    }
+
+    fn end_at(&mut self, end: usize, out: &mut dyn Write) -> Result<()> {
+        out.write_all(self.held_back(Some(end))[0])
+            .map_err(Error::from)?;
+        self.go_back(end);
+        Ok(())
+    }
+
+    fn keep(&mut self, _ended_early: bool, out: &mut dyn Write) -> Result<()> {
+        out.write_all(self.held_back(None)[0])
+            .map_err(Error::from)?;
+        self.drop_tails();
+        Ok(())
     }
 }
 
@@ -985,11 +1069,11 @@ impl BitReader {
         self.input.len().saturating_sub(self.bit_pos / 8)
     }
 
-    /// Whether all that is left of the packed data is the zero bits that pad
-    /// its last byte.
-    fn only_zero_padding_left(&self) -> bool {
-        let left = (self.input.len() * 8).saturating_sub(self.bit_pos);
-        self.refill_at == DRAINED && left < 8 && self.peek_bits(left as u8) == Ok(0)
+    /// Whether all the packed data holds from bit `at` on is the zero bits
+    /// that pad its last byte.
+    fn ends_in_zeros(&self, at: usize) -> bool {
+        let left = (self.input.len() * 8).saturating_sub(at);
+        left == 0 || left < 8 && self.input[self.input.len() - 1] << (8 - left) == 0
     }
 }
 

@@ -721,6 +721,65 @@ fn rar20_padding_is_not_decoded_for_a_declared_size_that_is_too_large() {
     }
 }
 
+/// RAR 1.54 leaves noise in the bits after a member's last symbol, up to a
+/// whole byte of it.
+#[test]
+fn rar154_members_read_whole_when_they_declare_too_large_a_size() {
+    let bytes = std::fs::read(fixture("rar15_40/rar154/doc_154_best.rar")).unwrap();
+    let options = ArchiveReadOptions::new();
+    let expected = extract(&ArchiveReader::read(&bytes).unwrap(), options).unwrap();
+    assert_eq!(expected.len(), 17);
+    for index in 0..expected.len() {
+        for delta in [1, 100] {
+            let mut shifted = bytes.clone();
+            shift_declared_size(&mut shifted, index, delta);
+            let outputs = extract(&ArchiveReader::read(&shifted).unwrap(), options).unwrap();
+            assert!(outputs == expected, "member {index} {delta:+}");
+        }
+    }
+}
+
+/// An encrypted RAR 2.0 stream is padded to whole cipher blocks of 16 bytes,
+/// which can decode as many more symbols.
+#[test]
+#[cfg(feature = "encryption")]
+fn an_encrypted_rar20_member_whose_declared_size_is_wrong_leaves_the_rest_readable() {
+    let expected = members();
+    let mut builder = Builder::new(ArchiveVersion::Rar20)
+        .solid(true)
+        .password(Some(b"password".to_vec()));
+    for (name, data) in &expected {
+        builder
+            .add_bytes(name.clone(), data.clone(), None, None)
+            .unwrap();
+    }
+    let whole = builder.to_bytes().unwrap();
+    for delta in [-3000, -10, -1, 1, 10, 3000] {
+        for salvage in [false, true] {
+            let mut bytes = whole.clone();
+            shift_declared_size(&mut bytes, 2, delta);
+            let archive = ArchiveReader::read_owned(bytes).unwrap();
+            let failures = Failures::default();
+            let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
+            let options = ArchiveReadOptions::with_password(b"password")
+                .with_salvage(salvage)
+                .with_member_error_handler(&handler);
+            let outputs = extract(&archive, options).unwrap();
+            let failed: &[&[u8]] = if delta < 0 { &[b"m2.txt"] } else { &[] };
+            assert_eq!(failures.names(), failed, "{delta:+} salvage={salvage}");
+            for ((name, data), (seen, output)) in expected.iter().zip(&outputs) {
+                assert_eq!(name, seen);
+                let cut = if name == b"m2.txt" { delta.min(0) } else { 0 };
+                let len = (data.len() as i64 + cut) as usize;
+                assert!(
+                    output == &data[..len],
+                    "{delta:+} salvage={salvage} {name:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Issue #488: a member whose stream ends before its declared size, but whose
 /// checksum matches what it produced, passes. With strict sizes, as `rars
 /// test` asks for, it is reported with what it decoded, and the members after

@@ -32,6 +32,11 @@ impl Crc32 {
         !self.value
     }
 
+    /// Goes on from data whose finished CRC32 is `crc`.
+    pub(crate) const fn after(crc: u32) -> Self {
+        Self { value: !crc }
+    }
+
     /// Continues with a run whose own CRC32 is `crc`, of the length `shift` was built for.
     pub(crate) fn append(&mut self, shift: &Crc32Shift, crc: u32) {
         // Feeding a run is affine in the register, so the finished CRC of

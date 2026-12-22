@@ -509,7 +509,8 @@ impl Decoder15 {
         let result = verify(checksum);
         if result.is_err() {
             let state = self.state.as_mut().expect("the member was decoded by it");
-            let ran_past = state.run_on(input);
+            // Any run-on's 16-bit checksum matches too easily to go by.
+            let ran_past = state.run_on(input, |_, _| false);
             // The noise a wrong password gives can end like that by chance,
             // so an encrypted member keeps the error that says so.
             if ran_past && !entry.is_encrypted() && self.read_control.salvage() {
