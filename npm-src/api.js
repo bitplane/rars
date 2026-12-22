@@ -184,7 +184,7 @@ export function createApi(runtime) {
       this.volumeIndex = metadata.volumeIndex;
       this.isFirstVolume = metadata.isFirstVolume;
       this.volumeNaming = metadata.volumeNaming;
-      // What salvage read past or left out; see ReadOptions.salvage.
+      // What salvage read past or left out; see OpenOptions.salvage.
       this.truncation = metadata.truncation === undefined ? undefined : Object.freeze(metadata.truncation);
       this.headerDamage = Object.freeze((metadata.headerDamage ?? []).map(Object.freeze));
       this.incompleteMembers = Object.freeze((metadata.incompleteMembers ?? []).map(Object.freeze));

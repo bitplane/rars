@@ -11,7 +11,7 @@
 //! daylight offsets and the rule for switching between them, for each year, as
 //! Windows reports them. That is the zone Python's `time.localtime` uses there
 //! too. Only the instant-to-offset direction is asked of Windows; the reverse
-//! is worked out here by [`offset_for_local_from`], so it is the same code on
+//! is worked out here by `offset_for_local_from`, so it is the same code on
 //! every platform's tests.
 //!
 //! Bare WebAssembly can't reach the zone at all, so the embedder supplies that

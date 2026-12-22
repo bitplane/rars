@@ -68,8 +68,8 @@ pub(crate) fn dictionary_reach(sizes: impl IntoIterator<Item = u64>, solid: bool
 }
 
 /// What kind of archive is being built. Capability answers depend on this as
-/// well as on the format: RAR 5 will write a file comment into a stored archive
-/// but not a compressed one, for instance.
+/// well as on the format: RAR 2.0 to 4.x take a recovery record in a single
+/// archive but not in a volume set, for instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct PlanShape {

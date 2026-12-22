@@ -49,8 +49,7 @@ pub trait VolumeSink {
 ///
 /// The point of the sink is that a caller need not, so this is for the callers
 /// that want the bytes back anyway: the Python bindings hand Python a list, and
-/// tests inspect what was written. Four hand-rolled copies of it had grown up,
-/// and only two of them checked that volumes arrived in order.
+/// tests inspect what was written. Volumes have to arrive in order.
 #[derive(Debug, Default)]
 pub struct CollectedVolumes {
     volumes: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,

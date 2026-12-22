@@ -1120,12 +1120,7 @@ impl<'a> Rar50Writer<'a> {
     }
 }
 
-/// Everything this writer refuses, in one place, before anything is written.
-///
-/// This replaced a six-by-two matrix of near-identical checks, one per shape of
-/// member the builder accepts. Each built a set of allowed features and compared
-/// it with the request, and several built it by assigning a flag to itself,
-/// which accepted the flag whatever it said.
+/// Refuses options this writer can't take, before anything is written.
 fn validate_plan(options: WriterOptions, shape: PlanShape, explicit_filter: bool) -> Result<()> {
     if options.target.family() != crate::version::ArchiveFamily::Rar50Plus {
         return Err(Error::UnsupportedVersion(options.target));

@@ -28,7 +28,7 @@ pub(crate) struct Reporting(());
 
 impl Reporting {
     /// Starts reporting to `callback`, or returns `None` without one, when a
-    /// failed member ends the call as before.
+    /// failed member ends the call.
     pub(crate) fn start(
         callback: Option<js_sys::Function>,
         encoding: Option<rars_rs::filename::LegacyNameEncoding>,

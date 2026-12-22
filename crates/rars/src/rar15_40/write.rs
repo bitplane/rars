@@ -4663,8 +4663,6 @@ fn rar20_solid_encode_options(options: WriterOptions) -> Result<Rar20EncodeOptio
     Ok(encode)
 }
 
-/// RAR 1.5 levels. Level 5 takes the priced parse RAR 1.4's level 5 has,
-/// since the two formats share the coder.
 /// The smallest and largest dictionary worth declaring for a target.
 ///
 /// RAR 1.5 and older ignore the field: their decoders have a fixed window, and
@@ -4745,7 +4743,6 @@ fn dictionary_flags_for_size(size: usize) -> Result<u16> {
     Ok((bits as u16) << 5)
 }
 
-// Callers have passed `validate_plan`, including compression-level validation.
 /// Whether a solid chain is running once this member is written, so the next
 /// compressed one is flagged as continuing it.
 ///
@@ -4754,8 +4751,8 @@ fn dictionary_flags_for_size(size: usize) -> Result<u16> {
 /// readers pass over an empty payload without advancing their decoder.
 /// RAR 2.9 does code an empty member, though, and its bytes move the encoder
 /// on, so like RAR's own writer the member after it continues the chain.
-/// Flagging that member as a fresh start sent it as a continuation of tables
-/// no reader had, whenever the empty member was the first in the chain.
+/// Flagged as a fresh start after an empty member that opened the chain, it
+/// would continue tables no reader has.
 pub(super) fn solid_chain_runs_on(
     running: bool,
     is_directory: bool,
@@ -11541,7 +11538,7 @@ mod tests {
 
     /// A noise member is stored on what its samples say, on every path a
     /// member can take: whole, streamed and split into volumes. What compresses
-    /// is coded as before, and every member comes back.
+    /// is still coded, and every member comes back.
     #[test]
     fn independent_noise_is_stored_from_its_samples_on_every_path() {
         let kinds = sampled_kinds();

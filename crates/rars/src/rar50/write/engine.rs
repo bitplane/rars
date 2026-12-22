@@ -2126,7 +2126,6 @@ fn produce_stored(
     crate::write_stream::check_source_length(&mut *reader, source.len, source.len, CHANGED)
 }
 
-/// Computes the recovery record over `prefix` and writes its service block.
 /// Length of the recovery block [`write_recovery_service`] writes over
 /// `prefix_len` bytes, header included.
 fn recovery_block_len(
@@ -2157,6 +2156,7 @@ fn recovery_block_len(
     }
 }
 
+/// Computes the recovery record over `prefix` and writes its service block.
 fn write_recovery_service(
     recovery_percent: u64,
     prefix: &mut Spool,

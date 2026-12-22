@@ -2458,7 +2458,6 @@ impl RarFile {
         Ok(self.whole.get_or_init(|| whole))
     }
 
-    /// A set's later volumes are read here, as their headers describe the set's members.
     /// The rest of the set a rewrite reads, after this first volume.
     fn rewrite_volumes(
         &self,
@@ -3291,7 +3290,6 @@ impl RarBuilder {
     /// `password` reads the source; without one, a `RarFile` source's own is used.
     /// Preservation reuses it for encrypted output; conversion removes encryption.
     /// Input files, and a file object `source`, must remain open and unchanged until writing completes.
-    #[staticmethod]
     /// Payload staging happens afresh during each write. staging_dir defaults
     /// to the output directory (current directory for to_bytes); max_staged_bytes
     /// defaults to the retained payloads' combined declared uncompressed size.
@@ -3306,6 +3304,7 @@ impl RarBuilder {
     /// volumes taken from `volumes` as in `extractall`, else found by name. They are
     /// all read before this returns. Writing decodes every staged member up to the
     /// last one kept, removed ones included, so those must still be readable.
+    #[staticmethod]
     #[pyo3(signature = (source, *, password = None, options = None, volumes = None, cancellation = None, preserve = true, staging_dir = None, max_staged_bytes = None))]
     #[allow(clippy::too_many_arguments)]
     fn from_archive(
@@ -5167,7 +5166,6 @@ fn archive_base_name(path: &Path) -> PyResult<Vec<u8>> {
         .map_err(map_error)
 }
 
-/// Only the file being opened can be "not a RAR"; a non-RAR later volume is a broken set.
 /// A file object's own exception, which reached the core only as an `io::Error`.
 fn raised_by_file(error: &rars_rs::Error) -> Option<PyErr> {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
@@ -5184,6 +5182,7 @@ fn raised_by_file(error: &rars_rs::Error) -> Option<PyErr> {
     None
 }
 
+/// Only the file being opened can be "not a RAR"; a non-RAR later volume is a broken set.
 fn map_open_error(error: rars_rs::Error) -> PyErr {
     if let Some(raised) = raised_by_file(&error) {
         return raised;

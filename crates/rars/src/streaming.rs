@@ -1106,7 +1106,7 @@ impl MemoryPermit {
     }
 
     /// Hands back all but `bytes` of the charge, once the work that needed the
-    /// rest is done. A permit never grows.
+    /// rest is done. It never grows the charge.
     pub(crate) fn shrink_to(&mut self, bytes: u64) {
         if bytes >= self.bytes {
             return;

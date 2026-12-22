@@ -4,12 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-require_command() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    echo "missing required command: $1" >&2
-    exit 1
-  fi
-}
+. scripts/reference-common.sh
 
 require_command cargo
 require_command python3
@@ -47,10 +42,6 @@ noise = random.Random(5).randbytes(6144)
 Path(sys.argv[1]).write_bytes(noise[:4096])
 Path(sys.argv[2]).write_bytes(noise[2048:])
 PY
-
-run_rars_add() {
-  cargo run -p rars-cli --quiet -- a "$@"
-}
 
 run_rars_add --format rar50 --store "$tmpdir/stored.rar" "$payload"
 run_rars_add --format rar50 --store --file-comment "RAR5 generated file comment" \

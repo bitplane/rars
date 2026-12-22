@@ -4,12 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-require_command() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    echo "missing required command: $1" >&2
-    exit 1
-  fi
-}
+. scripts/reference-common.sh
 
 require_command cargo
 require_command dosbox-x
@@ -57,10 +52,6 @@ for _ in range(32 * 1024):
     binary.append(state & 0xFF)
 (root / "BINARY.BIN").write_bytes(binary)
 PY
-
-run_rars_add() {
-  cargo run -p rars-cli --quiet -- a "$@"
-}
 
 run_rars_add --format rar14 --level 5 "$tmpdir/T.RAR" "$tmpdir/TEXT.TXT"
 run_rars_add --format rar14 --level 5 "$tmpdir/R.RAR" "$tmpdir/REPEAT.BIN"

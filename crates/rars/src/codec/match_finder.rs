@@ -1773,8 +1773,8 @@ impl<S: Son> Son for Journaled<'_, S> {
 struct HashShares {
     /// Share `s` owns the buckets from `bounds[s]` up to `bounds[s + 1]`.
     bounds: Vec<usize>,
-    /// Which range the busiest share owns. It is numbered share 0, which
-    /// [`crate::parallel::spread`] keeps on the calling thread.
+    /// Which range the busiest share owns. It is numbered share 0, so that a
+    /// search can start it first.
     heaviest: usize,
 }
 

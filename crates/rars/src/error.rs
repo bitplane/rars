@@ -249,12 +249,12 @@ pub enum Error {
         limit: u64,
         required: u64,
     },
-    /// Retained rewrite payload bytes, excluding decoder and writer workspace.
     /// A member a rewrite cannot carry over: a special file, or a link or
     /// directory whose type or contents the writer cannot reproduce.
     UnrewritableEntry {
         name: Vec<u8>,
     },
+    /// Retained rewrite payload bytes, excluding decoder and writer workspace.
     RewriteStagingLimitExceeded {
         limit: u64,
         required: u64,

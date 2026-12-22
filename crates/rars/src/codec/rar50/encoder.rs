@@ -1298,7 +1298,7 @@ struct NormalizedFilterSpec {
 }
 
 /// Transforms a run of streaming blocks in place and returns each block's
-/// filter records, for [`streaming_blocks_with_records`].
+/// filter records.
 ///
 /// A solid run can hold the ends and starts of several members, which
 /// `segments` describes as [`filter_cells_in_place`] takes them. `filters` are

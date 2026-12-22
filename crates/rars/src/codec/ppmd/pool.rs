@@ -4,9 +4,9 @@
 //
 // A zeroed `Vec` keeps that promise while the allocator maps a fresh block,
 // but allocators keep freed blocks this large for reuse and clear them in
-// full when they hand them back. With glibc, once the first pool was freed
-// every later one came back cleared, so each worker testing PPMd members held
-// the whole declared size, 25 MiB at RAR 3's default (#553). On Unix and
+// full when they hand them back. With glibc that is every pool after the first
+// freed one, so each worker testing PPMd members would hold the whole declared
+// size, 25 MiB at RAR 3's default (#553). On Unix and
 // Windows the pool is therefore an anonymous mapping of its own, made by
 // `memmap2`: pages are committed when the model first touches them and all of
 // them are returned when it is dropped. Elsewhere it stays a zeroed `Vec`.

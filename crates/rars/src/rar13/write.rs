@@ -1716,8 +1716,8 @@ fn split_member(
     work.check()
 }
 
-/// Packs a volume member as the in-memory volume writer always did: on its
-/// own even in a solid set, and stored if packing did not help.
+/// Packs a volume member on its own even in a solid set, and stores it if
+/// packing did not help.
 fn pack_volume_member<'a>(
     member: &Member<'a>,
     unpacked_size: usize,

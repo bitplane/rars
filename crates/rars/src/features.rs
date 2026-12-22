@@ -2,9 +2,8 @@
 ///
 /// Only choices that cannot be read off the data itself live here. Whether an
 /// archive has a comment, a password, per-file comments or a recovery record is
-/// decided by whether a comment, a password or a percentage was supplied, so
-/// carrying separate flags for those only created a way for the two to
-/// disagree, which is a bug the writer then had to check for.
+/// decided by whether a comment, a password or a percentage was supplied: a
+/// flag beside it could only disagree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FeatureSet {

@@ -273,7 +273,7 @@ thread_local! {
 }
 
 /// The size a compressed member is coded above as it is read. Tests lower it
-/// on their own thread with [`StreamAbove::set`], so a member streams without
+/// on their own thread with `StreamAbove::set`, so a member streams without
 /// coding 64 MiB in a debug build; read it on the calling thread, never on a
 /// worker.
 pub(crate) fn stream_members_above() -> u64 {
