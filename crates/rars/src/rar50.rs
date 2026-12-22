@@ -1297,6 +1297,7 @@ impl Archive {
         let mut layout = match recovery::record_layout(
             &|range| Ok(stored[range].to_vec()),
             stored.len(),
+            None,
             control,
         ) {
             Ok(layout) => layout,
@@ -1819,8 +1820,12 @@ pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Sen
             return Err(Error::UnsupportedSignature);
         }
         let read = |range| source.read_range(range);
-        let layout =
-            recovery::record_layout(&|range| read(range).map_err(Into::into), len, &control)?;
+        let layout = recovery::record_layout(
+            &|range| read(range).map_err(Into::into),
+            len,
+            None,
+            &control,
+        )?;
         // The whole-archive repair refuses these too.
         if layout.protected_size > len || layout.record.start < layout.protected_size {
             return Err(recovery::Error::BadRecoveryChunk.into());

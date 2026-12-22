@@ -1363,57 +1363,27 @@ pub(crate) fn repair_inline_recovery_archive_with_report(
 ) -> Result<(Vec<u8>, crate::RecoveryRepairReport)> {
     let control = &options.control;
     check_repair(control)?;
-    let chunks = select_record_chunks(
-        find_inline_recovery_chunks_with_control(input, control)?,
+    let RecordLayout {
+        plan,
+        protected_size,
+        record,
+        recovery_data,
+        available,
+    } = record_layout(
+        &|range| Ok(input[range].to_vec()),
+        input.len(),
         options.record_range.clone(),
+        control,
     )?;
-    let first = chunks.first().ok_or(Error::BadRecoveryChunk)?;
-    let plan = first.chunk.plan;
-    let protected_size =
-        usize::try_from(first.chunk.protected_size).map_err(|_| Error::PlanOverflow)?;
-    if protected_size > input.len() {
+    if protected_size > input.len() || record.start < protected_size {
         return Err(Error::BadRecoveryChunk);
     }
-    let mut recovery_data = Vec::with_capacity(
-        chunks
-            .iter()
-            .map(|found| found.chunk.plan.shard_size as usize)
-            .sum(),
-    );
-    for found in &chunks {
-        check_repair(control)?;
-        append_inline_recovery_chunk(input, found, &mut recovery_data);
-    }
+    let expected = plan.recovery_shards;
+    let record_end = record.end;
     let original_prefix = &input[..protected_size];
     let repaired_prefix =
         repair_inline_recovery_prefix_with_control(input, protected_size, &recovery_data, control)?;
     let data_repaired = repaired_prefix != original_prefix;
-    let mut indices = chunks
-        .iter()
-        .map(|found| found.chunk.shard_index)
-        .collect::<Vec<_>>();
-    indices.sort_unstable();
-    indices.dedup();
-    let available = indices.len() as u64;
-    let expected = plan.recovery_shards;
-    let record_start = chunks
-        .iter()
-        .filter_map(|found| {
-            let distance = found
-                .chunk
-                .shard_index
-                .checked_mul(plan.shard_size as usize)?;
-            found.offset.checked_sub(distance)
-        })
-        .min()
-        .ok_or(Error::BadRecoveryChunk)?;
-    if record_start < protected_size {
-        return Err(Error::BadRecoveryChunk);
-    }
-    let payload_len = usize::try_from(plan.payload_size()?).map_err(|_| Error::PlanOverflow)?;
-    let record_end = record_start
-        .checked_add(payload_len)
-        .ok_or(Error::PlanOverflow)?;
 
     // Splicing the repaired prefix back in is the floor. Whatever happens to
     // the record itself, the caller still gets the data repair.
@@ -1430,7 +1400,7 @@ pub(crate) fn repair_inline_recovery_archive_with_report(
         match rebuild_inline_recovery_record_with_control(
             input,
             &repaired_prefix,
-            record_start..record_end,
+            record,
             plan,
             control,
         ) {
@@ -1534,8 +1504,7 @@ fn admit_record_rebuild(plan: InlineRecoveryPlan, input_len: u64) -> Result<()> 
     )
 }
 
-/// Where a recovery record lies within the chunks that hold it, found as the
-/// whole-archive repair finds them.
+/// Where a recovery record lies within the bytes searched for its chunks.
 pub(crate) struct RecordLayout {
     pub(crate) plan: InlineRecoveryPlan,
     pub(crate) protected_size: usize,
@@ -1550,15 +1519,18 @@ pub(crate) struct RecordLayout {
 pub(crate) type ReadRange<'a> = &'a dyn Fn(std::ops::Range<usize>) -> Result<Vec<u8>>;
 
 /// Lays out the record in the `len` bytes `read` serves (a recovery
-/// service's stored payload, or a whole archive), choosing chunks as
-/// [`repair_inline_recovery_archive_with_report`] does. Holds only the
-/// chunks found.
+/// service's stored payload, or a whole archive). `record_range` is where a
+/// parsed archive says the record is. Holds only the chunks found.
 pub(crate) fn record_layout(
     read: ReadRange<'_>,
     len: usize,
+    record_range: Option<std::ops::Range<usize>>,
     control: &crate::read_control::ReadControl,
 ) -> Result<RecordLayout> {
-    let found = select_record_chunks(find_inline_recovery_chunks_in(read, len, control)?, None)?;
+    let found = select_record_chunks(
+        find_inline_recovery_chunks_in(read, len, control)?,
+        record_range,
+    )?;
     let first = found.first().ok_or(Error::BadRecoveryChunk)?;
     let plan = first.chunk.plan;
     let protected_size =
@@ -1607,15 +1579,7 @@ pub(crate) fn record_rebuild_admitted(
     input_len: u64,
 ) -> bool {
     admit_record_rebuild(plan, input_len).is_ok()
-        && plan
-            .data_shards
-            .checked_mul(8)
-            .and_then(|bytes| RAR5_RECOVERY_CHUNK_FIXED_HEADER_SIZE.checked_add(bytes))
-            == Some(plan.header_size)
-        && plan.header_size.checked_add(plan.group_count) == Some(plan.shard_size)
-        && u32::try_from(plan.shard_size).is_ok()
-        && u16::try_from(plan.data_shards).is_ok()
-        && u16::try_from(plan.recovery_shards).is_ok()
+        && check_streamable_plan(plan).is_ok()
         && body_len <= plan.group_count.saturating_mul(plan.data_shards)
 }
 
@@ -1779,14 +1743,6 @@ fn recovery_chunk_at(
 
 fn find_recovery_marker(input: &[u8]) -> Option<usize> {
     memchr::memmem::find(input, b"{RB}")
-}
-
-fn append_inline_recovery_chunk(input: &[u8], found: &FoundInlineRecoveryChunk, out: &mut Vec<u8>) {
-    // The scanner parsed this complete u32-sized shard from input[start..].
-    let shard_size = found.chunk.plan.shard_size as usize;
-    let start = found.offset;
-    let end = start + shard_size;
-    out.extend_from_slice(&input[start..end]);
 }
 
 /// Reconstruct equally padded data shards from available recovery rows.
