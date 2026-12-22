@@ -2,11 +2,13 @@
 
 import random
 import zlib
+from pathlib import Path
 
 import pytest
 import rars
 
 
+FIXTURES = Path(__file__).resolve().parents[2] / "crates/rars/tests/fixtures"
 FORMATS = ["rar20", "rar29", "rar50"]  # RAR 1.5 to 4.x and 5 or later
 MEMBERS = {
     f"m{index}.bin": random.Random(446 + index).randbytes(3000) for index in range(3)
@@ -358,6 +360,37 @@ def test_a_damaged_header_is_read_past_and_listed(tmp_path, format):
         "M1.bin": MEMBERS["m1.bin"],
         "m2.bin": MEMBERS["m2.bin"],
     }
+
+
+@pytest.mark.parametrize("format", FORMATS)
+def test_a_header_that_does_not_parse_is_resynced_past(format):
+    whole = build(format)
+    data = bytearray(whole)
+    start = whole.index(MEMBERS["m0.bin"]) + 3000  # m1.bin's header
+    if format == "rar50":
+        data[start + 4 : start + 16] = b"\xff" * 12
+    else:
+        data[start + 5 : start + 7] = (3).to_bytes(2, "little")  # smaller than any header
+
+    archive = rars.RarFile(bytes(data), salvage=True)
+    assert archive.namelist() == ["m0.bin", "m2.bin"]
+    [damage] = archive.header_damage
+    assert damage.kind is rars.HeaderDamageKind.RESYNCED
+    assert damage.offset == start
+    archive.testrar()
+
+
+def test_a_member_read_from_its_quick_open_copy_is_listed_as_that():
+    data = bytearray((FIXTURES / "rar50/with_quickopen.rar").read_bytes())
+    names = rars.RarFile(bytes(data)).namelist()
+    start = 23  # The first member's header, after the 8-byte signature and a 15-byte main header.
+    data[start + 4 : start + 16] = b"\xff" * 12
+
+    archive = rars.RarFile(bytes(data), salvage=True)
+    assert archive.namelist() == names
+    kinds = [damage.kind for damage in archive.header_damage]
+    assert kinds == [rars.HeaderDamageKind.RESYNCED, rars.HeaderDamageKind.QUICK_OPEN_COPY]
+    archive.testrar()
 
 
 def test_a_member_that_runs_past_its_declared_size_gets_its_declared_bytes():
