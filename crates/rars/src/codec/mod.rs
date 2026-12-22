@@ -66,7 +66,7 @@ pub enum Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceLimitError {
     pub limit: u64,
-    /// Capacity required by this owner, including a simultaneous replacement.
+    /// What the limit would have to be: the bytes in use and those asked for.
     pub required: u64,
     pub used: u64,
 }
@@ -87,7 +87,7 @@ impl std::fmt::Display for Error {
             ),
             Self::WorkspaceLimitExceeded(details) => {
                 write!(f,
-                "codec workspace limit {} exceeded: owner requires {} bytes with {} bytes in use",
+                "codec workspace limit {} bytes exceeded (requires {}; {} bytes already in use)",
                 details.limit, details.required, details.used)
             }
             Self::Io(error) => write!(f, "{error}"),

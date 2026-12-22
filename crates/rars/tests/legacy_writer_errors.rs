@@ -55,6 +55,7 @@ fn encrypted_legacy_volumes_preserve_non_utf8_password_failure_context() {
                 error.root_cause(),
                 &Error::Rar30Crypto(rars::crypto::rar30::Error::NonUtf8Password)
             );
+            assert_eq!(error.kind(), rars::ErrorKind::InvalidArgument);
             assert_eq!(
                 error.entry_context(),
                 Some((b"member".as_slice(), "encrypting volume member"))

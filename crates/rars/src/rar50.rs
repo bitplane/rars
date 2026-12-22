@@ -2645,19 +2645,7 @@ fn derive_keys<'a>(
 
 #[cfg(feature = "encryption")]
 pub(crate) fn map_rar50_crypto_error(error: crate::crypto::rar50::Error) -> Error {
-    match error {
-        crate::crypto::rar50::Error::FeatureDisabled => Error::FeatureDisabled {
-            feature: "encryption",
-        },
-        crate::crypto::rar50::Error::KdfCountTooLarge => Error::UnsupportedFeature {
-            version: crate::version::ArchiveVersion::Rar50,
-            feature: "RAR 5 KDF count",
-        },
-        crate::crypto::rar50::Error::BadPassword => Error::WrongPasswordOrCorruptData,
-        crate::crypto::rar50::Error::UnalignedInput => {
-            Error::InvalidHeader("RAR 5 AES input is not block aligned")
-        }
-    }
+    Error::from(error)
 }
 
 fn read_array_at<const N: usize>(input: &[u8], pos: &mut usize, end: usize) -> Result<[u8; N]> {

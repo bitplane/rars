@@ -28,10 +28,10 @@ pub(crate) struct Charge {
     pub(super) allowance: Limited,
     pub(super) bytes: u64,
 }
-fn refusal(limit: u64, required: u64, used: u64) -> Error {
+fn refusal(limit: u64, asked: u64, used: u64) -> Error {
     Error::WorkspaceLimitExceeded(Box::new(crate::codec::WorkspaceLimitError {
         limit,
-        required,
+        required: used.saturating_add(asked),
         used,
     }))
 }
@@ -110,13 +110,13 @@ impl Limited {
         }
         Ok(())
     }
-    fn take(&self, bytes: u64, required: u64) -> Result<()> {
+    fn take(&self, bytes: u64) -> Result<()> {
         let Some(ledger) = &self.ledger else {
             return Ok(());
         };
         let mut used = ledger.used.lock().unwrap();
         if bytes > ledger.limit - *used {
-            return Err(refusal(ledger.limit, required, *used));
+            return Err(refusal(ledger.limit, bytes, *used));
         }
         *used += bytes;
         Ok(())
@@ -142,7 +142,7 @@ impl Charge {
             return Ok(());
         }
         if bytes > self.bytes {
-            self.allowance.take(bytes - self.bytes, bytes)?;
+            self.allowance.take(bytes - self.bytes)?;
         } else {
             self.allowance.release(self.bytes - bytes);
         }
@@ -168,7 +168,7 @@ mod tests {
         let mut right = Buffer::filled(48, 9u8, &worker).unwrap();
         assert_eq!(ledger.available(), 0);
         assert!(
-            matches!(worker.check_capacity(1), Err(Error::WorkspaceLimitExceeded(e)) if (e.limit, e.required, e.used) == (128, 1, 128))
+            matches!(worker.check_capacity(1), Err(Error::WorkspaceLimitExceeded(e)) if (e.limit, e.required, e.used) == (128, 129, 128))
         );
         assert!(right.resize(49, 0).is_err());
         assert_eq!(&*right, &[9u8; 48]);

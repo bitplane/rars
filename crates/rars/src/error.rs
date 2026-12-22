@@ -105,6 +105,8 @@ impl LimitKind {
 pub struct LimitDetail {
     pub kind: LimitKind,
     pub limit: u64,
+    /// The least the limit would have to be for the refused step: what it asked
+    /// for, on top of `used` where that is tracked. Later steps can need more.
     pub required: u64,
     /// What was already in use when the limit refused more, where the limit tracks it.
     pub used: Option<u64>,
@@ -807,7 +809,11 @@ impl Error {
             Self::Cancelled | Self::Codec(crate::codec::Error::Cancelled) => ErrorKind::Cancelled,
             Self::EntryNotFound => ErrorKind::EntryNotFound,
             Self::DuplicateEntry => ErrorKind::DuplicateEntry,
-            Self::InputSymlink | Self::InvalidArgument(_) => ErrorKind::InvalidArgument,
+            Self::InputSymlink
+            | Self::InvalidArgument(_)
+            | Self::Rar30Crypto(crate::crypto::rar30::Error::NonUtf8Password) => {
+                ErrorKind::InvalidArgument
+            }
             Self::UnsafePath(_) => ErrorKind::UnsafePath,
             Self::SourceChanged(_) => ErrorKind::SourceChanged,
             Self::WriterFailure(_) => ErrorKind::WriterFailure,
@@ -887,12 +893,18 @@ impl From<crate::crypto::rar30::Error> for Error {
 
 impl From<crate::crypto::rar50::Error> for Error {
     fn from(error: crate::crypto::rar50::Error) -> Self {
-        if error == crate::crypto::rar50::Error::FeatureDisabled {
-            return Self::FeatureDisabled {
+        use crate::crypto::rar50::Error as Crypto;
+        match error {
+            Crypto::FeatureDisabled => Self::FeatureDisabled {
                 feature: "encryption",
-            };
+            },
+            Crypto::KdfCountTooLarge => Self::UnsupportedFeature {
+                version: ArchiveVersion::Rar50,
+                feature: "RAR 5 KDF count",
+            },
+            Crypto::BadPassword => Self::WrongPasswordOrCorruptData,
+            Crypto::UnalignedInput => Self::InvalidHeader("RAR 5 AES input is not block aligned"),
         }
-        Self::Rar50Crypto(error)
     }
 }
 
@@ -1553,14 +1565,20 @@ mod tests {
     }
 
     #[test]
-    fn rar50_crypto_errors_remain_in_source_chain() {
-        let error = Error::from(crate::crypto::rar50::Error::UnalignedInput);
-
-        assert_eq!(error.to_string(), "RAR 5 AES input is not block aligned");
+    fn rar50_crypto_errors_convert_to_the_errors_callers_match_on() {
+        use crate::crypto::rar50::Error as Crypto;
         assert_eq!(
-            std::error::Error::source(&error).map(ToString::to_string),
-            Some("RAR 5 AES input is not block aligned".to_string())
+            Error::from(Crypto::BadPassword),
+            Error::WrongPasswordOrCorruptData
         );
+        for (error, kind) in [
+            (Crypto::KdfCountTooLarge, ErrorKind::UnsupportedFeature),
+            (Crypto::FeatureDisabled, ErrorKind::UnsupportedFeature),
+            (Crypto::BadPassword, ErrorKind::BadPassword),
+            (Crypto::UnalignedInput, ErrorKind::InvalidArchive),
+        ] {
+            assert_eq!(Error::from(error).kind(), kind);
+        }
     }
 
     #[test]
@@ -1667,18 +1685,6 @@ mod tests {
     }
 
     #[test]
-    fn rar50_crypto_errors_render_messages_through_from_conversion() {
-        assert_eq!(
-            Error::from(crate::crypto::rar50::Error::KdfCountTooLarge).to_string(),
-            "RAR 5 KDF count is too large"
-        );
-        assert_eq!(
-            Error::from(crate::crypto::rar50::Error::BadPassword).to_string(),
-            "wrong password or corrupt encrypted data"
-        );
-    }
-
-    #[test]
     fn codec_invalid_data_display_uses_inner_message() {
         assert_eq!(
             Error::from(crate::codec::Error::InvalidData("bad symbol")).to_string(),
@@ -1695,14 +1701,6 @@ mod tests {
             }
             .to_string(),
             "feature recovery repair for RAR 1.3/1.4 archives is not supported by RAR 1.3/1.4",
-        );
-    }
-
-    #[test]
-    fn rar50_crypto_unaligned_input_display_uses_named_message() {
-        assert_eq!(
-            Error::from(crate::crypto::rar50::Error::UnalignedInput).to_string(),
-            "RAR 5 AES input is not block aligned"
         );
     }
 }
