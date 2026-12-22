@@ -2331,6 +2331,83 @@ fn rejects_wrong_password() {
     assert!(stderr.contains("wrong password or corrupt encrypted data"));
 }
 
+/// Issue #1193: a RAR 5 archive opens with a password that fits some of its members.
+#[test]
+fn a_password_that_opens_some_members_reads_those_and_reports_the_rest() {
+    let root = scratch("mixed-passwords");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("mixed.rar");
+    let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar50).store(true);
+    for (name, password) in [("one", Some("AAA")), ("two", Some("BBB")), ("plain", None)] {
+        builder
+            .add_bytes(name.into(), name.into(), None, None)
+            .unwrap();
+        builder
+            .set_entry_encryption(name.as_bytes(), password.map(Into::into), None)
+            .unwrap();
+    }
+    fs::write(&path, builder.to_bytes().unwrap()).unwrap();
+    let run = |command: &str, password: &str| {
+        let mut rars = rars();
+        rars.args([command, "--password", password]).arg(&path);
+        if command == "x" {
+            rars.arg(root.join(password));
+        }
+        rars.output().unwrap()
+    };
+
+    for (password, opened, refused) in [("AAA", "one", "two"), ("BBB", "two", "one")] {
+        let output = run("info", password);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(stdout(&output).contains(refused));
+
+        let output = run("test", password);
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(stdout(&output), format!("OK {opened}\nOK plain\n"));
+        let errors = stderr(&output);
+        assert!(errors.contains(&format!("'{refused}'")), "{errors}");
+        assert!(!errors.contains(&format!("'{opened}'")), "{errors}");
+        assert!(
+            errors.contains("the password is wrong for 1 member(s)"),
+            "{errors}"
+        );
+
+        let output = run("x", password);
+        assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+        let out = root.join(password);
+        assert_eq!(fs::read(out.join(opened)).unwrap(), opened.as_bytes());
+        assert_eq!(fs::read(out.join("plain")).unwrap(), b"plain");
+        assert!(!out.join(refused).exists());
+    }
+
+    // The member kept has to be read to be written again.
+    let before = fs::read(&path).unwrap();
+    let output = rars()
+        .args(["delete", "--password", "AAA"])
+        .arg(&path)
+        .arg("one")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    for command in ["info", "test", "x", "delete"] {
+        let mut rars = rars();
+        rars.args([command, "--password", "neither"]).arg(&path);
+        match command {
+            "x" => _ = rars.arg(root.join("neither")),
+            "delete" => _ = rars.args(["one", "two", "plain"]),
+            _ => {}
+        }
+        let output = rars.output().unwrap();
+        assert_eq!(output.status.code(), Some(3), "{command}");
+        assert_eq!(stdout(&output), "", "{command}");
+        assert_wrong_password(&output);
+        assert!(!root.join("neither").exists());
+        assert!(path.exists());
+    }
+}
+
 #[test]
 fn a_climbing_name_is_extracted_inside_as_unrar_does() {
     let dir = scratch("unsafe-extract");

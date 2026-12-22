@@ -224,6 +224,10 @@ pub struct ArchiveReadOptions<'a> {
     /// core extraction callbacks retain original names; use `filename::decoded_name`.
     pub legacy_name_encoding: Option<filename::LegacyNameEncoding>,
     /// Password bytes used for encrypted headers or payloads.
+    ///
+    /// A wrong one fails opening only when the headers are encrypted.
+    /// Otherwise each member it doesn't open fails as it is read, since a RAR
+    /// archive can hold members with different passwords.
     pub password: Option<&'a [u8]>,
     /// Cooperative cancellation for this parsing, extraction or repair call. Parsing
     /// does not retain the token for later extraction. A cancelled token stays
@@ -531,6 +535,11 @@ impl<'a> ArchiveReadOptions<'a> {
     /// across volumes, except when the volume holding the member's end can
     /// still be read: its remaining volumes are read past, and the handler can
     /// carry on to the members after it.
+    ///
+    /// A RAR 5 member encrypted with another password fails with
+    /// [`Error::WrongMemberPassword`] if the password given fits any member of
+    /// the archive, and with [`Error::WrongPasswordOrCorruptData`] if it fits
+    /// none. [`Error::ends_extraction`] tells the failures worth stopping for.
     ///
     /// Parsing with a handler also reads an archive whose file is cut short
     /// inside a member's data or file header, up to that member, and records
@@ -6476,18 +6485,29 @@ mod tests {
     #[cfg(feature = "encryption")]
     #[test]
     fn read_session_reports_a_wrong_password_on_every_volume() {
-        for stem in ["encrypted_multivol", "header_encrypted_stored_multivol"] {
-            let mut session =
-                crate::read_session::ReadSession::new(ArchiveReadOptions::with_password(b"wrong"));
-            for part in 1..=3 {
-                let error = session
-                    .read_path(rar50_fixture(&format!("{stem}.part{part}.rar")))
-                    .unwrap_err();
-                assert!(
-                    matches!(error.root_cause(), Error::WrongPasswordOrCorruptData),
-                    "{stem} part {part}: {error:?}"
-                );
-            }
+        let options = ArchiveReadOptions::with_password(b"wrong");
+        let mut session = crate::read_session::ReadSession::new(options);
+        for part in 1..=3 {
+            let name = format!("header_encrypted_stored_multivol.part{part}.rar");
+            let error = session.read_path(rar50_fixture(&name)).unwrap_err();
+            assert!(
+                matches!(error.root_cause(), Error::WrongPasswordOrCorruptData),
+                "{name}: {error:?}"
+            );
+        }
+
+        // With readable headers, opening leaves it to whoever reads the member.
+        let mut session = crate::read_session::ReadSession::new(options);
+        let volumes: Vec<_> = (1..=3)
+            .map(|part| {
+                let name = format!("encrypted_multivol.part{part}.rar");
+                session.read_path(rar50_fixture(&name)).unwrap()
+            })
+            .collect();
+        for password in [Some(&b"wrong"[..]), None] {
+            let options = ArchiveReadOptions::with_optional_password(password);
+            let error = test_volumes_with_options(&volumes, options).unwrap_err();
+            assert_eq!(error.root_cause(), &Error::WrongPasswordOrCorruptData);
         }
     }
 }

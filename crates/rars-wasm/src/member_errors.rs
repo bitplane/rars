@@ -81,13 +81,14 @@ impl Drop for Reporting {
 }
 
 /// Gives the callback the error, naming the member, and carries on unless it
-/// throws. A wrong password or an I/O error ends the call, as in Python and the CLI.
+/// throws. A password that opens nothing or an I/O error ends the call, as in
+/// Python and the CLI.
 fn handle(
     member: &rars_rs::ArchiveMember,
     error: &rars_rs::Error,
 ) -> rars_rs::Result<rars_rs::ExtractionErrorAction> {
     use rars_rs::{ErrorKind, ExtractionErrorAction as Action};
-    if matches!(error.kind(), ErrorKind::BadPassword | ErrorKind::Io) {
+    if error.ends_extraction() {
         return Ok(Action::Abort);
     }
     // Taken out of the slot so the callback runs with nothing borrowed.

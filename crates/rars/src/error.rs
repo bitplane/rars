@@ -297,6 +297,10 @@ pub enum Error {
     Io(IoError),
     NeedPassword,
     WrongPasswordOrCorruptData,
+    /// The password doesn't open this member, though it fits another in the
+    /// archive. Only a member error handler is given this; it stands in for
+    /// [`Self::WrongPasswordOrCorruptData`].
+    WrongMemberPassword,
     /// The operation was cancelled by a token or progress callback.
     Cancelled,
     CrcMismatch {
@@ -464,6 +468,9 @@ impl std::fmt::Display for Error {
             Self::WrongPasswordOrCorruptData => {
                 write!(f, "wrong password or corrupt encrypted data")
             }
+            Self::WrongMemberPassword => {
+                f.write_str("wrong password for this member, though it fits others in the archive")
+            }
             Self::Cancelled => f.write_str("operation cancelled"),
             Self::CrcMismatch { expected, actual } => {
                 write!(
@@ -558,6 +565,38 @@ impl Error {
     pub fn contexts(&self) -> impl Iterator<Item = &Self> {
         std::iter::successors(Some(self), |error| error.context_source())
             .take_while(|error| error.context_source().is_some())
+    }
+
+    /// Swaps the root cause, keeping the context around it.
+    pub(crate) fn with_root_cause(self, root: Self) -> Self {
+        match self {
+            Self::AtArchiveOffset { offset, source } => {
+                source.with_root_cause(root).at_archive_offset(offset)
+            }
+            Self::AtEntry {
+                name,
+                operation,
+                source,
+            } => source.with_root_cause(root).at_entry(name, operation),
+            Self::InVolume { index, source } => Self::InVolume {
+                index,
+                source: Box::new(source.with_root_cause(root)),
+            },
+            _ => root,
+        }
+    }
+
+    /// Whether a member that failed with this is a reason to stop, rather
+    /// than carry on to the next: an I/O error, the caller's own output
+    /// included, or a password not known to open anything in the archive. A
+    /// [member error handler](crate::ArchiveReadOptions::with_member_error_handler)
+    /// can abort on it, as `rars` does.
+    pub fn ends_extraction(&self) -> bool {
+        match self.kind() {
+            ErrorKind::Io => true,
+            ErrorKind::BadPassword => !matches!(self.root_cause(), Self::WrongMemberPassword),
+            _ => false,
+        }
     }
 
     fn context_source(&self) -> Option<&Self> {
@@ -729,6 +768,7 @@ impl Error {
             | Self::UnrewritableEntry { .. } => ErrorKind::UnsupportedFeature,
             Self::NeedPassword => ErrorKind::PasswordRequired,
             Self::WrongPasswordOrCorruptData
+            | Self::WrongMemberPassword
             | Self::Rar50Crypto(crate::crypto::rar50::Error::BadPassword) => ErrorKind::BadPassword,
             Self::CrcMismatch { .. } | Self::Crc32Mismatch { .. } | Self::HashMismatch { .. } => {
                 ErrorKind::ChecksumMismatch
@@ -1213,6 +1253,7 @@ mod tests {
         let cases = [
             (Error::NeedPassword, ErrorKind::PasswordRequired),
             (Error::WrongPasswordOrCorruptData, ErrorKind::BadPassword),
+            (Error::WrongMemberPassword, ErrorKind::BadPassword),
             (
                 Error::Rar50Crypto(crate::crypto::rar50::Error::BadPassword),
                 ErrorKind::BadPassword,

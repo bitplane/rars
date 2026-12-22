@@ -1747,10 +1747,20 @@ mod tests {
             )
             .unwrap();
             assert_eq!(extracted, 6, "{case}");
-            assert!(
-                super::super::Archive::parse_with_password(&parts[0], Some(b"wrong")).is_err(),
-                "{case}"
-            );
+            // Only encrypted headers need the password to open the archive.
+            match super::super::Archive::parse_with_password(&parts[0], Some(b"wrong")) {
+                Err(_) => assert!(header_encryption, "{case}"),
+                Ok(first) => {
+                    assert!(!header_encryption, "{case}");
+                    let wrong = crate::ArchiveReadOptions::with_password(b"wrong");
+                    let mut volumes = volumes;
+                    volumes[0] = first;
+                    super::super::extract_volumes_to(&volumes, wrong, |_| {
+                        Ok(Box::new(std::io::sink()))
+                    })
+                    .unwrap_err();
+                }
+            }
         }
     }
 

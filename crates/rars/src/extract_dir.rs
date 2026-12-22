@@ -3,7 +3,7 @@
 use crate::extract_engine::{DirExtraction, DirMode};
 use crate::extraction_control::ExtractionErrorAction;
 use crate::output_staging::OverwritePolicy;
-use crate::{Archive, ArchiveMember, ArchiveReadOptions, Error, ErrorKind, Result};
+use crate::{Archive, ArchiveMember, ArchiveReadOptions, Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -24,9 +24,9 @@ pub struct ExtractDirOptions<'a> {
     ///
     /// With [`ArchiveReadOptions::with_member_error_handler`], a member that
     /// fails is offered to the handler, and when it carries on, the member's
-    /// output is dropped. A wrong password or an I/O error, such as an
-    /// existing file `overwrite` refuses, still ends the call without
-    /// reaching the handler. With [`ArchiveReadOptions::salvage`] as well, a
+    /// output is dropped. An error that [`Error::ends_extraction`], such as an
+    /// existing file `overwrite` refuses or a password that opens nothing in
+    /// the archive, still ends the call without reaching the handler. With [`ArchiveReadOptions::salvage`] as well, a
     /// member the handler carries on past keeps what was delivered for it,
     /// under its own name, unless it failed on its password.
     pub read: ArchiveReadOptions<'a>,
@@ -240,7 +240,7 @@ fn extract_into(
         let Some(caller) = caller else {
             return Ok(ExtractionErrorAction::Abort);
         };
-        if matches!(error.kind(), ErrorKind::BadPassword | ErrorKind::Io) {
+        if error.ends_extraction() {
             return Ok(ExtractionErrorAction::Abort);
         }
         (caller.0)(member, error)

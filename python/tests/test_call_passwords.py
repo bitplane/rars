@@ -84,6 +84,55 @@ def test_a_call_password_wins_in_later_volumes(tmp_path):
     assert archive.read("large.bin") == bytes(range(256)) * 64
 
 
+@pytest.mark.parametrize("format", FORMATS)
+def test_a_wrong_open_password_is_reported_by_the_calls_that_need_it(tmp_path, format):
+    archive = rars.RarFile(encrypted(format), password="wrong")
+    assert archive.namelist() == ["file"]
+    for call in calls(archive, tmp_path, None).values():
+        with pytest.raises(rars.BadPassword):
+            call()
+    assert archive.read("file", password="right") == PAYLOAD
+
+
+def file_blocks(name, password):
+    """A one-member archive's main header, file block and 8-byte end block."""
+    builder = rars.RarBuilder(version="rar50", level=0, password=password)
+    builder.add_bytes(name.encode(), name)
+    data = builder.to_bytes()
+    # The signature, the main header's CRC32 and its one-byte size.
+    start = 8 + 4 + 1 + data[12]
+    return data[:start], data[start:-8], data[-8:]
+
+
+def two_passwords():
+    head, two, end = file_blocks("two", "mine")
+    return head + file_blocks("one", "other")[1] + two + file_blocks("three", "other")[1] + end
+
+
+def test_members_with_another_password_go_to_on_member_error(tmp_path):
+    archive = rars.RarFile(two_passwords(), password="mine")
+    assert archive.read("two") == b"two"
+    failed = []
+    archive.testrar(on_member_error=failed.append)
+    assert [(type(error), error.member) for error in failed] == [
+        (rars.BadPassword, "one"),
+        (rars.BadPassword, "three"),
+    ]
+    failed.clear()
+    written = archive.extractall(tmp_path, on_member_error=failed.append)
+    assert [path.name for path in written] == ["two"]
+    assert [error.member for error in failed] == ["one", "three"]
+    with pytest.raises(rars.BadPassword):
+        archive.testrar()
+
+    # One that opens nothing still ends the call.
+    failed.clear()
+    with pytest.raises(rars.BadPassword):
+        archive.testrar(password="neither", on_member_error=failed.append)
+    assert failed == []
+    assert rars.check_password(two_passwords(), ["mine", "other"]).correct is None
+
+
 @pytest.mark.parametrize("name", ["header_rar300_password.rar", "header_rar420_password.rar"])
 def test_a_wrong_password_on_rar4_header_encryption_raises_at_open(name):
     with pytest.raises(rars.BadPassword):

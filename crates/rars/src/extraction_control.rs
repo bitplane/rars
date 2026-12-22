@@ -1,4 +1,5 @@
 use crate::{ArchiveMember, ArchiveReadOptions, Error, Result};
+use std::cell::Cell;
 use std::io::Write;
 
 /// Decision made before a member's payload is admitted or decoded.
@@ -83,6 +84,37 @@ pub(crate) enum Resume {
     Solid,
 }
 
+/// Whether a run's password is known to open something in the archive, which
+/// tells one member it doesn't open from a password that is wrong throughout.
+#[derive(Default)]
+pub(crate) struct PasswordProof(Cell<bool>);
+
+impl PasswordProof {
+    /// Asks `fits` about the archive, or a set's next volume, unless the
+    /// password is proven already or no handler will be asked about a member.
+    pub(crate) fn seek(
+        &self,
+        options: &ArchiveReadOptions<'_>,
+        asks_handler: bool,
+        fits: impl FnOnce(&[u8]) -> bool,
+    ) {
+        if self.0.get() || !asks_handler {
+            return;
+        }
+        if let Some(password) = options.password {
+            self.0.set(fits(password));
+        }
+    }
+
+    /// What a failed member's error says once the password is taken into account.
+    fn weigh(&self, error: Error) -> Error {
+        if self.0.get() && matches!(error.root_cause(), Error::WrongPasswordOrCorruptData) {
+            return error.with_root_cause(Error::WrongMemberPassword);
+        }
+        error
+    }
+}
+
 /// `None` when the member succeeded. Otherwise asks a handler whether to carry
 /// on past it: the one passed to [`crate::Archive::extract_with_control_and_errors`],
 /// which refuses solid members, or else the one in the read options. With
@@ -92,9 +124,10 @@ pub(crate) fn finish_member(
     options: ArchiveReadOptions<'_>,
     member: impl FnOnce() -> ArchiveMember,
     solid: bool,
+    proof: &PasswordProof,
     result: Result<()>,
 ) -> Result<Option<Resume>> {
-    finish(handler, options, member, solid, result, false)
+    finish(handler, options, member, solid, proof, result, false)
 }
 
 /// [`finish_member`] for a member split across volumes, once the volume
@@ -104,12 +137,13 @@ pub(crate) fn finish_split_member(
     options: ArchiveReadOptions<'_>,
     member: impl FnOnce() -> ArchiveMember,
     solid: bool,
+    proof: &PasswordProof,
     error: Error,
 ) -> Result<Resume> {
     if error.kind() == crate::ErrorKind::ResourceLimit {
         return Err(error);
     }
-    finish(&mut None, options, member, solid, Err(error), true)
+    finish(&mut None, options, member, solid, proof, Err(error), true)
         .map(|resume| resume.expect("a failed member resumes or fails"))
 }
 
@@ -118,6 +152,7 @@ fn finish(
     options: ArchiveReadOptions<'_>,
     member: impl FnOnce() -> ArchiveMember,
     solid: bool,
+    proof: &PasswordProof,
     result: Result<()>,
     split: bool,
 ) -> Result<Option<Resume>> {
@@ -142,6 +177,7 @@ fn finish(
     if !split && (member.meta.is_split_before || member.meta.is_split_after) {
         return Err(error);
     }
+    let error = proof.weigh(error);
     let action = match (handler.as_mut(), options.member_errors) {
         (Some(handler), _) => handler(&member, &error)?,
         (None, Some(MemberErrorHandler(handler))) => handler(&member, &error)?,
@@ -160,9 +196,10 @@ fn finish(
 pub(crate) fn finish_independent(
     options: ArchiveReadOptions<'_>,
     member: impl FnOnce() -> ArchiveMember,
+    proof: &PasswordProof,
     result: Result<()>,
 ) -> Result<()> {
-    finish_member(&mut None, options, member, false, result).map(|_| ())
+    finish_member(&mut None, options, member, false, proof, result).map(|_| ())
 }
 
 /// Whether a worker's error is held for the member error handler, to be

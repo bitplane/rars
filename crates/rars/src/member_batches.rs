@@ -482,6 +482,7 @@ fn write_on_workers<F: Sequential>(
     open: &mut OpenOn<'_, F::Meta>,
     mut links: Links<'_>,
     settling: &Settling<'_, F::Meta>,
+    proof: &crate::extraction_control::PasswordProof,
 ) -> Result<usize> {
     use crate::extraction_control::{finish_independent, holds_for_handler};
     let options = run.options;
@@ -551,7 +552,7 @@ fn write_on_workers<F: Sequential>(
                 Written::Unopened(result) => result,
                 Written::Opened(meta, result) => settling.settle(&meta, result),
             };
-            finish_independent(options, || F::member(file), result)
+            finish_independent(options, || F::member(file), proof, result)
         },
     )?;
     Ok(members.len())
@@ -580,6 +581,10 @@ pub(crate) trait Family: Sync {
     type File: Sync;
     type Meta: Clone + Send;
 
+    /// Whether `password` is known to open an encrypted member, whichever one is read.
+    fn password_fits(&self, _password: &[u8], _options: &crate::ArchiveReadOptions<'_>) -> bool {
+        false
+    }
     /// What the family alone needs one session in archive order for, as a solid chain does.
     fn needs_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool;
     /// Where outputs settle when members can't open on the workers.
@@ -809,7 +814,12 @@ pub(crate) fn extract_parallel<'f, F: Sequential>(
 where
     F::File: 'f,
 {
-    use crate::extraction_control::{finish_independent, holds_for_handler};
+    use crate::extraction_control::{finish_independent, holds_for_handler, PasswordProof};
+    let proof = PasswordProof::default();
+    proof.seek(&options, options.member_errors.is_some(), |password| {
+        family.password_fits(password, &options)
+    });
+    let proof = &proof;
     let allowance = options.reader_allowance();
     let on_workers = settling.filter(|_| opens_on_workers(&allowance));
     let run = Run {
@@ -836,6 +846,7 @@ where
                     &mut **open,
                     links.reborrow(),
                     settling,
+                    proof,
                 );
             }
             run.allowance.batches(
@@ -853,13 +864,15 @@ where
                     let published = decoded.and_then(|decoded| {
                         family.publish(file, decoded, run, &mut ***open, links.reborrow())
                     });
-                    finish_independent(options, || F::member(file), settled(settling, published))
+                    let settled = settled(settling, published);
+                    finish_independent(options, || F::member(file), proof, settled)
                 },
             )
         },
         |(open, links), file| {
             let extracted = family.inline(file, run, &mut **open, links.reborrow());
-            finish_independent(options, || F::member(file), settled(settling, extracted))
+            let settled = settled(settling, extracted);
+            finish_independent(options, || F::member(file), proof, settled)
         },
     )?;
     options.check_cancelled()
@@ -1180,12 +1193,18 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
     let _read_ahead = family.bound_read_ahead(selector.is_some() && !solid);
     let mut lane = lane(&budget);
     let files = family.files();
+    let proof = crate::extraction_control::PasswordProof::default();
+    let asks_handler = on_error.is_some() || options.member_errors.is_some();
+    proof.seek(&options, asks_handler, |password| {
+        family.password_fits(password, &options)
+    });
     let mut finish = |file: &F::File,
                       result,
                       session: &mut F::Session<'o>,
                       budget: &crate::output_limit::OutputBudget| {
         use crate::extraction_control::{finish_member, Resume};
-        match finish_member(&mut on_error, options, || F::member(file), solid, result)? {
+        let member = || F::member(file);
+        match finish_member(&mut on_error, options, member, solid, &proof, result)? {
             Some(Resume::Fresh) => *session = fresh(&budget.control),
             Some(Resume::Solid) => F::passed_over(session),
             None => {}

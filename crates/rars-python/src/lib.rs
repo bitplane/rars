@@ -644,11 +644,9 @@ impl MemberErrors {
         member: &rars_rs::ArchiveMember,
         error: &rars_rs::Error,
     ) -> rars_rs::Result<rars_rs::ExtractionErrorAction> {
-        // A wrong password or an I/O error, our own output included, ends the call, as in the CLI.
-        if matches!(
-            error.kind(),
-            rars_rs::ErrorKind::BadPassword | rars_rs::ErrorKind::Io
-        ) {
+        // A password that opens nothing or an I/O error, our own output included, ends the
+        // call, as in the CLI.
+        if error.ends_extraction() {
             return Ok(rars_rs::ExtractionErrorAction::Abort);
         }
         let name = match member.decoded_name(self.encoding) {
@@ -1370,6 +1368,11 @@ impl RarFile {
     /// `options` cover opening and are the defaults for every later call; a call's own
     /// `options` replace them whole. `cancellation` covers opening alone.
     ///
+    /// A wrong `password` raises `BadPassword` here only when the headers are
+    /// encrypted. Otherwise reading a member it doesn't open raises it, since
+    /// members can have different passwords; `check_password` tells beforehand
+    /// whether a password fits.
+    ///
     /// With `legacy_name_encoding="detect"`, opening reads the available
     /// volume headers to choose one encoding for their legacy filenames.
     ///
@@ -1821,8 +1824,8 @@ impl RarFile {
     ///
     /// `on_member_error` carries on past members that fail, calling it with each
     /// error, its `member` set to the member's name. Raise from it to stop
-    /// instead. A wrong password or an I/O error still stops the call, as do
-    /// split members of a set with a volume missing; see `salvage`.
+    /// instead. A password that opens nothing in the archive or an I/O error
+    /// still stops the call, as do split members of a set with a volume missing; see `salvage`.
     #[pyo3(signature = (*, password = None, options = None, progress = None, cancellation = None, volumes = None, on_member_error = None))]
     #[allow(clippy::too_many_arguments)] // Python keyword arguments.
     fn testrar(
@@ -3739,6 +3742,7 @@ fn probe_source(
 }
 
 /// Candidates are taken one at a time, and none after the first proved correct.
+/// A candidate is correct only if it fits every encrypted member.
 #[pyfunction]
 #[pyo3(signature = (source, candidates, *, options = None, cancellation = None))]
 fn check_password(

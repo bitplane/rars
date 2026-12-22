@@ -623,3 +623,77 @@ fn short_in_one_archive(data: &[u8]) -> Error {
     let archive = ArchiveReader::read_owned(bytes).unwrap();
     archive.test(None).unwrap_err().root_cause().clone()
 }
+
+/// Six stored RAR 5 members, every other one encrypted with `other`.
+#[cfg(feature = "encryption")]
+fn two_passwords(volume_size: Option<usize>) -> Vec<Archive> {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .password(Some(b"mine".to_vec()))
+        .volume_size(volume_size);
+    for index in 0..6 {
+        let name = format!("m{index}").into_bytes();
+        builder
+            .add_bytes(name.clone(), vec![index; 700], None, None)
+            .unwrap();
+        if index % 2 == 0 {
+            builder
+                .set_entry_encryption(&name, Some(b"other".to_vec()), None)
+                .unwrap();
+        }
+    }
+    let volumes = match volume_size {
+        Some(_) => builder.build_volumes(None).unwrap(),
+        None => vec![builder.to_bytes().unwrap()],
+    };
+    volumes
+        .into_iter()
+        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
+        .collect()
+}
+
+/// Issue #1193: the members a password doesn't open go to the handler, and
+/// their error says whether it opens any.
+#[test]
+#[cfg(feature = "encryption")]
+fn members_with_another_password_are_reported_one_by_one() {
+    for (case, volumes) in [
+        ("single", two_passwords(None)),
+        ("set", two_passwords(Some(1500))),
+    ] {
+        assert_eq!(volumes.len() > 1, case == "set", "{case}");
+        for threads in [1, 2, 8] {
+            for (password, failed, error) in [
+                (b"mine", [0, 2, 4].as_slice(), Error::WrongMemberPassword),
+                (b"none", [0].as_slice(), Error::WrongPasswordOrCorruptData),
+            ] {
+                let case = format!("{case} threads={threads} password={password:?}");
+                let failures = Mutex::new(Vec::new());
+                let handler = |member: &ArchiveMember, error: &Error| {
+                    failures
+                        .lock()
+                        .unwrap()
+                        .push((member.meta.name.clone(), error.root_cause().clone()));
+                    Ok(if error.ends_extraction() {
+                        ExtractionErrorAction::Abort
+                    } else {
+                        ExtractionErrorAction::Continue
+                    })
+                };
+                let options = ArchiveReadOptions::with_password(password)
+                    .with_threads(threads)
+                    .with_member_error_handler(&handler);
+                let result = match volumes.as_slice() {
+                    [archive] => archive.test_with_options(options),
+                    volumes => rars::test_volumes_with_options(volumes, options),
+                };
+                assert_eq!(result.is_ok(), failed.len() > 1, "{case}");
+                let expected: Vec<_> = failed
+                    .iter()
+                    .map(|index| (format!("m{index}").into_bytes(), error.clone()))
+                    .collect();
+                assert_eq!(failures.into_inner().unwrap(), expected, "{case}");
+            }
+        }
+    }
+}

@@ -666,6 +666,7 @@ impl FileHeader {
         match error {
             Error::FeatureDisabled { .. }
             | Error::NeedPassword
+            | Error::WrongMemberPassword
             | Error::UnsupportedSignature
             | Error::UnsupportedVersion(_)
             | Error::UnsupportedFeature { .. }
