@@ -216,7 +216,7 @@ pub(super) fn encode_options_for_level(
         Error::InvalidArgument("RAR 5 dictionary size exceeds this platform's address space")
     })?;
     Ok(EncodeOptions::new(candidates)
-        // Level 1 takes the best match at each position as it comes, over two
+        // Level 1 takes the best match at each position as it comes, over four
         // chain candidates and the remembered distances, and searches no
         // filters ([`filter_policy_for_level`]). It is the rung that exists to
         // be quick.

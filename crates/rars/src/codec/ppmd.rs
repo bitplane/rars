@@ -1471,8 +1471,8 @@ impl RangeEncoder {
 ///
 /// The state is boxed. Its tables come to about 19 KB, and a chain moves the
 /// model through several calls and holds a trial's best beside the current
-/// one; unoptimised, each move took its own copy on the stack, and a solid
-/// archive overflowed the 1 MiB main thread Windows gives the CLI.
+/// one. Unoptimised, each move is a copy on the stack, too much for the 1 MiB
+/// main thread Windows gives the CLI.
 #[derive(Debug, Clone)]
 #[cfg(any(test, feature = "write"))]
 pub struct PpmdModel {

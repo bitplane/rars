@@ -3613,14 +3613,6 @@ fn service_block_next(block: &BlockHeader, next: Result<usize>) -> Result<Option
     }
 }
 
-/// The block whose header the end of the file cuts short, read from the bytes
-/// left at its start, `rest`, which begins at file offset `offset`. A file
-/// header whose member is lost stays `TooShort` unless `salvage` is set, and a
-/// header that does fit, so failed for another reason, stays `TooShort`.
-///
-/// Fewer than seven bytes is a cut too, but too few to trust the type byte:
-/// old self-extractors often end in a few bytes that are no header at all. Only
-/// an end block is named then, and nothing is an error.
 /// What a salvaging walk keeps to resync past a header that doesn't parse.
 struct Salvage {
     resync: Resync,
@@ -3758,6 +3750,14 @@ fn resync_confirm(
     Ok(at.checked_add(total).is_some_and(|end| end <= archive_len))
 }
 
+/// The block whose header the end of the file cuts short, read from the bytes
+/// left at its start, `rest`, which begins at file offset `offset`. A file
+/// header whose member is lost stays `TooShort` unless `salvage` is set, and a
+/// header that does fit, so failed for another reason, stays `TooShort`.
+///
+/// Fewer than seven bytes is a cut too, but too few to trust the type byte:
+/// old self-extractors often end in a few bytes that are no header at all. Only
+/// an end block is named then, and nothing is an error.
 fn cut_block_header(rest: &[u8], offset: usize, salvage: bool) -> Result<Truncation> {
     let Some(&[size_low, size_high]) = rest.get(5..7) else {
         let block = match rest.get(2) {

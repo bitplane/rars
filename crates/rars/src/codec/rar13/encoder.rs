@@ -483,10 +483,8 @@ impl Unpack15Encoder {
         // Everything the decoder drops at a member boundary has to be dropped
         // here too. The adaptive tables carry across a solid run, but the
         // short-LZ literal run does not: `Unpack15::init_member` clears it for
-        // every member, solid or not. Leaving it set here made the encoder
-        // write a break bit at the start of the next member that no decoder
-        // was going to read, and one stray bit desynchronises the rest of the
-        // archive.
+        // every member, solid or not. Left set, it would put a break bit at
+        // the start of the next member that no decoder reads.
         self.l_count = 0;
         MemberState {
             finder: Rar13MatchFinder::new(),

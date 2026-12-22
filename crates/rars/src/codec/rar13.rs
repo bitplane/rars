@@ -176,12 +176,8 @@ struct DecodeTokenStats {
 impl Reader15State {
     /// A decoder ready to read either a fresh member or a solid continuation.
     ///
-    /// The starting state comes from `reset_non_solid` rather than being
-    /// hand-copied, because the two drifted: the tables `init_huff` fills were
-    /// left zeroed here. Nothing noticed while every archive opened with a
-    /// non-solid member, since that member resets them before the first symbol
-    /// is read. A first member carrying the solid flag skips the reset and
-    /// decoded against zeroes.
+    /// It starts reset because a first member carrying the solid flag skips the
+    /// reset, and would decode against zeroed tables.
     pub(crate) fn with_allowance(allowance: &Allowance) -> Result<Self> {
         let mut decoder = Self {
             read_control: crate::read_control::ReadControl::default(),

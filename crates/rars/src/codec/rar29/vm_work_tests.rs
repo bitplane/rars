@@ -177,7 +177,7 @@ fn many_filters_over_single_bytes_are_refused_within_the_budget() {
     assert_eq!(spent(&decoder), VM_WORK_MEMBER_FLOOR + VM_WORK_PER_BYTE);
 }
 
-/// Runs within the budget decode as before, and one run may still reach the
+/// Runs within the budget decode, and one run may still reach the
 /// per-run limit when its block pays for it.
 #[test]
 fn programs_within_the_budget_still_run() {
@@ -194,8 +194,7 @@ fn programs_within_the_budget_still_run() {
     assert_eq!(decoder.decode_non_solid_member(&packed, len).unwrap(), data);
     assert_eq!(spent(&decoder), (10 * len + 1) as u64 + 101);
 
-    // 128 KiB pays for a whole run, which fails on the per-run limit as it
-    // always did.
+    // 128 KiB pays for a whole run, which fails on the per-run limit.
     let len = 128 * 1024;
     assert!(VM_WORK_PER_BYTE * len as u64 >= MAX_INSTRUCTIONS as u64);
     let packed =

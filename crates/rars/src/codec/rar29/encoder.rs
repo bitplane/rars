@@ -1876,8 +1876,8 @@ fn blocks_per_segment(reach: usize, block_size: usize) -> usize {
 /// `filters_for` gives the coded filter records a piece declares, from its
 /// start and end and the segment's records. It is called once per piece, in
 /// order, so it may carry state from one piece to the next. `levels` is the
-/// table the reader holds before the first piece, as for [`code_block`], and
-/// is left holding the last coded piece's.
+/// table the reader holds before the first piece, and is left holding the last
+/// coded piece's.
 fn for_each_block(
     input: &mut dyn Segments,
     options: EncodeOptions,
@@ -1989,7 +1989,7 @@ fn for_each_block(
     Ok(ControlFlow::Continue(()))
 }
 
-/// One parsed piece and what [`code_block`] needs besides the reader's table.
+/// One parsed piece and what coding it needs besides the reader's table.
 struct BlockToCode {
     tokens: Vec<EncodeToken>,
     state: EncoderMatchState,
@@ -1999,7 +1999,7 @@ struct BlockToCode {
     more_blocks_follow: bool,
 }
 
-/// Codes consecutive pieces side by side, to the bytes [`code_block`] gives coding them in turn.
+/// Codes consecutive pieces side by side, to the bytes coding them in turn gives.
 ///
 /// A piece's table is counted from its own tokens alone. The previous piece
 /// only decides how that table is written, outright or as a delta against the
@@ -2196,7 +2196,7 @@ fn code_block(
     Ok(packed)
 }
 
-/// [`code_block`] with the block's table already counted by [`table_lengths_for_tokens`].
+/// Codes a block whose table [`table_lengths_for_tokens`] has counted.
 fn code_block_with_table(
     tokens: &[EncodeToken],
     state: EncoderMatchState,
@@ -4067,7 +4067,8 @@ fn best_ppmd_match(
     walk.best
 }
 
-/// [`best_ppmd_match`] at each position from `start`, one per slot of `out`.
+/// The longest escape match at each position from `start`, one per slot of
+/// `out`, nearest first on a tie and out of [`MAX_MATCH_CANDIDATES`] at most.
 /// Returns how many slots, from the first, hold their position's result.
 ///
 /// A chain walk is a run of dependent loads into links and input too large

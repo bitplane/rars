@@ -32,7 +32,6 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// The format names `RarBuilder` accepts, newest last.
 /// Tries `candidates` in order against one volume, stopping at the first proved correct.
 /// Returns `{ correct, undetermined, needsPassword, headersEncrypted }`, with candidates
 /// given by their index in `candidates`.

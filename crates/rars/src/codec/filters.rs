@@ -10,10 +10,10 @@ pub(crate) struct DeltaErrorMessages {
 /// Channel ceiling on the decode side.
 ///
 /// RAR 5 cannot exceed 32: its filter record stores `channels - 1` in five
-/// bits. The RAR 2.9 VM takes the count from register R[0] instead, and the
+/// bits. The RAR 2.9 VM takes the count from register `R[0]` instead, and the
 /// reference decoder accepts up to 1024 there, so a decoder that stops at 32
 /// refuses archives the official tools extract. The bound still has to exist,
-/// because R[0] is a full 32-bit value from the archive.
+/// because `R[0]` is a full 32-bit value from the archive.
 pub(crate) const MAX_DELTA_CHANNELS: usize = 1024;
 
 const GENERIC_DELTA_MESSAGES: DeltaErrorMessages = DeltaErrorMessages {

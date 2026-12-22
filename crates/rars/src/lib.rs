@@ -300,9 +300,11 @@ pub struct ArchiveReadOptions<'a> {
     /// is read ahead at most. A solid archive's later members are read ahead
     /// up to three more than there are workers, while their packed input and
     /// decoded operations stay under about 12 MiB; one larger member is still
-    /// taken. Buffered members of an archive that is not solid, readers with
-    /// `max_reader_workspace_bytes` and calls made from inside the thread pool
-    /// decode serially. Needs the `parallel` feature.
+    /// taken, and none are for a call made from inside the thread pool.
+    /// Members decoded side by side share one set of workers. Buffered members
+    /// of an archive that is not solid, and readers with
+    /// `max_reader_workspace_bytes` or `salvage`, decode serially. Needs the
+    /// `parallel` feature.
     pub rar50_decode_workers: Option<usize>,
     /// Caps one extraction or test's members decoded side by side, and a large
     /// RAR5/7 member's block decoders (see `rar50_decode_workers`). 0 or 1 keeps
@@ -641,7 +643,7 @@ impl<'a> ArchiveReadOptions<'a> {
     /// verified when its output was opened and the handler was not called for
     /// it, and salvaged when the handler was called after its output was
     /// opened. A member that fails before any of it is decoded, such as one
-    /// needing a password or above a limit, gets no bytes, as before.
+    /// needing a password or above a limit, gets no bytes.
     ///
     /// Bytes past the point of damage are whatever the decoder made of the
     /// damaged stream; only the bytes before it are the member's own. Test

@@ -1,7 +1,6 @@
 //! BLAKE2sp, the RAR 5 file hash. `blake2s_simd` picks SSE4.1 or AVX2 at run
-//! time; the portable eight-lane code this replaced ran a tenth as fast on
-//! baseline x86-64, slower than reading a stored member. It has no ARM
-//! backend, so aarch64 compresses all eight leaves at once with NEON instead.
+//! time. It has no ARM backend, so aarch64 compresses all eight leaves at once
+//! with NEON instead.
 
 const OUT_BYTES: usize = 32;
 

@@ -28,8 +28,8 @@ const SAMPLES: u64 = 16;
 /// megabyte of the cheapest coding.
 pub(crate) const SAMPLE_LEN: usize = 64 * 1024;
 
-/// Members smaller than this are coded and compared afterwards, as before. A
-/// probe of a smaller member would cost as much as coding it.
+/// Members smaller than this are coded and compared afterwards: a probe would
+/// cost as much as coding them.
 pub(crate) const MIN_MEMBER: u64 = 1024 * 1024;
 
 /// The member is stored when its samples, coded alone, save less than this

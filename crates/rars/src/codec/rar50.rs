@@ -1984,11 +1984,11 @@ impl StreamedHistory {
         Ok(self.bytes)
     }
 
-    /// Grows the allocation itself so no second copy is resident; true if it moved.
-    /// Grows the ring in place to exactly `capacity` bytes. Unwrapping it
-    /// first means the allocator can extend it, rather than a fresh ring
-    /// holding a copy of the old one while it is filled. Kept out of line so
-    /// the hot path that checks for room stays small enough to inline.
+    /// Grows the ring in place to exactly `capacity` bytes; true if its bytes
+    /// moved. Unwrapping it first means the allocator can extend it, rather
+    /// than a fresh ring holding a copy of the old one while it is filled.
+    /// Kept out of line so the hot path that checks for room stays small
+    /// enough to inline.
     #[cold]
     #[inline(never)]
     fn grow(&mut self, capacity: usize) -> Result<bool> {

@@ -936,13 +936,13 @@ impl Archive {
         self.source.range_reader(range)
     }
 
-    /// Where the file ends early, when it is cut short after its last whole
-    /// member, such as inside the recovery record or before the end block.
     /// The header damage a salvaging parse read past, in file order.
     pub fn header_damage(&self) -> &[crate::HeaderDamage] {
         &self.damage
     }
 
+    /// Where the file ends early, when it is cut short after its last whole
+    /// member, such as inside the recovery record or before the end block.
     pub fn truncation(&self) -> Option<&Truncation> {
         self.truncation.as_ref()
     }

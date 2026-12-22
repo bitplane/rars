@@ -80,9 +80,7 @@ enum EntryAttributes {
 ///
 /// The bytes are either held directly or fetched from an [`EntrySource`] when
 /// the writer reaches the member. Held bytes are shared with the RAR5/7 writer,
-/// not copied. Sources are what keep a large archive off the heap. Legacy
-/// single archives pass sources to the per-member writers;
-/// legacy volume collection still materializes its one input.
+/// not copied. Sources are what keep a large archive off the heap.
 #[derive(Debug, Clone)]
 struct BuilderEntry {
     id: usize,
@@ -471,14 +469,14 @@ impl Builder {
         self
     }
 
-    /// Split the output into volumes of at most this many bytes.
-    /// [`build_volumes`](Self::build_volumes) requires it; the single-archive
-    /// entry points refuse to run while it is set.
     /// Whether a volume size is set, so the output is a volume set.
     pub fn splits_into_volumes(&self) -> bool {
         self.volume_size.is_some()
     }
 
+    /// Split the output into volumes of at most this many bytes.
+    /// [`build_volumes`](Self::build_volumes) requires it; the single-archive
+    /// entry points refuse to run while it is set.
     pub fn volume_size(mut self, size: Option<usize>) -> Self {
         self.volume_size = size;
         self
@@ -2066,9 +2064,8 @@ impl Builder {
     }
 
     /// Whether to look for a data filter, which the archive has to be able to
-    /// carry. One answer for every RAR 5 path: when the streaming writer worked
-    /// this out for itself, an archive built from bytes came out unfiltered and
-    /// larger than the same archive built from files.
+    /// carry. Every RAR 5 path asks here, so that an archive built from bytes
+    /// is filtered as the same archive built from files is.
     fn rar50_filter_policy(&self) -> rar50::FilterPolicy {
         if self.store {
             rar50::FilterPolicy::None
