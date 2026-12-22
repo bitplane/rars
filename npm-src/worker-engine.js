@@ -65,6 +65,8 @@ function metadata(archive, password, options) {
       atime: info.atime === undefined ? undefined : info.atime * 1000,
       birthtime: info.birthtime === undefined ? undefined : info.birthtime * 1000,
       crc32: info.crc,
+      hostOs: info.hostOs,
+      fileAttr: info.fileAttr,
       isDirectory: info.isDirectory,
       isEncrypted: info.isEncrypted,
       isStored: info.isStored,

@@ -562,6 +562,7 @@ impl RarFile {
     ) -> Result<RarFile, JsValue> {
         let password = password_bytes(password)?;
         let options = read_options(password.as_deref(), &settings)?;
+        let mut session = rars_rs::read_session::ReadSession::new(options);
         let mut archives = Vec::with_capacity(volumes.length() as usize);
         for (index, value) in volumes.iter().enumerate() {
             if !value.is_instance_of::<js_sys::Uint8Array>() {
@@ -571,8 +572,7 @@ impl RarFile {
                 ));
             }
             let data = js_sys::Uint8Array::unchecked_from_js(value).to_vec();
-            let volume = rars_rs::ArchiveReader::read_owned_with_options(data, options);
-            archives.push(volume.map_err(|error| match index {
+            archives.push(session.read_owned(data).map_err(|error| match index {
                 0 => js_error(error),
                 _ => js_error(rars_rs::Error::InVolume {
                     index,

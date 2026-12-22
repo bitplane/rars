@@ -535,6 +535,17 @@ await check("directories, links and every time round-trip", async () => {
   assert.throws(() => new RarWriter().addDirectory("a").addDirectory("a"), (error) => error.code === "DUPLICATE_ENTRY");
 });
 
+await check("entries carry the stored host and attributes", async () => {
+  // RAR 1.4 records no host and this writer gives it DOS attributes, whatever the mode.
+  for (const [format, unixHost, attr] of [["rar14", undefined, 0x20], ["rar29", 3, 0o100640], ["rar50", 1, 0o100640]]) {
+    const archive = await RarArchive.open(await new RarWriter({ version: format, level: 0 })
+      .add("unix", HELLO, { mode: 0o640 }).add("dos", HELLO).bytes());
+    assert.deepEqual(archive.entries.map((entry) => [entry.hostOs, entry.fileAttr]),
+      [[unixHost, attr], [unixHost && 0, 0x20]], format);
+    archive.close();
+  }
+});
+
 await check("member comments round-trip", async () => {
   for (const format of ["rar15", "rar29", "rar50"]) {
     const bytes = await new RarWriter({ version: format, level: 0 })
