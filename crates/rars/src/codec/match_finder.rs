@@ -146,11 +146,6 @@ impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
     }
 
     #[cfg(feature = "write")]
-    pub(crate) fn bytes_for_window(window: usize) -> u64 {
-        Self::bytes_with_hash_bits(window, Self::HASH_BITS)
-    }
-
-    #[cfg(feature = "write")]
     fn bytes_with_hash_bits(window: usize, hash_bits: u32) -> u64 {
         let links = window
             .max(1)

@@ -24,13 +24,14 @@ struct Reprice {
 }
 
 struct Reference {
+    seeded: bool,
     selected: Vec<EncodeToken>,
     passes: usize,
     reprices: Vec<Reprice>,
     selected_pass: usize,
 }
 
-// Independent original three-pass pipeline, including its strict winner and
+// Independent three-pass pipeline, including its strict winner and
 // earlier-winner-on-tie behavior. It deliberately does not stop on equal tables.
 fn reference_pipeline(
     combined: &[u8],
@@ -43,16 +44,23 @@ fn reference_pipeline(
     let mut collector = OptimalCollector::new(combined, block.start, options);
     let matches = collector.collect(combined, block.clone(), options).unwrap();
     let mut workspace = OptimalWorkspace::new(&allowance);
-    let mut tokens = optimal_tokens_in_workspace(
-        combined,
-        block.clone(),
-        options,
-        distance_size,
-        None,
-        &matches,
-        &mut workspace,
-    )
-    .unwrap();
+    let mut tokens = Buffer::new(&allowance);
+    // The seed prices nothing, so it is not a pass the counter sees.
+    let seeded = !matches.runs.is_empty();
+    if seeded {
+        seed_tokens(combined, block.clone(), options, &matches, &mut tokens).unwrap();
+    } else {
+        tokens = optimal_tokens_in_workspace(
+            combined,
+            block.clone(),
+            options,
+            distance_size,
+            None,
+            &matches,
+            &mut workspace,
+        )
+        .unwrap();
+    }
     let mut passes = 1;
     let mut lengths =
         table_lengths_with_allowance(&tokens, filters, distance_size, &allowance).unwrap();
@@ -105,6 +113,7 @@ fn reference_pipeline(
         tokens = next;
     }
     Reference {
+        seeded,
         selected: best.unwrap_or(tokens).into_vec(),
         passes,
         reprices,
@@ -140,7 +149,8 @@ fn compare_pipeline(
     let (reference, reference_passes) = count_passes(|| {
         reference_pipeline(combined, block.clone(), options, distance_size, filters)
     });
-    assert_eq!(reference.passes, reference_passes);
+    let seeds = usize::from(reference.seeded);
+    assert_eq!(reference.passes, reference_passes + seeds);
     let (actual, actual_passes) = count_passes(|| {
         encode_tokens_with_allowance(
             combined,
@@ -162,6 +172,7 @@ fn compare_pipeline(
         options.max_match_candidates,
         filters.len()
     );
+    let actual_passes = actual_passes + seeds;
     assert!(actual_passes <= reference.passes);
     let expected_full: Vec<_> = filters
         .iter()
@@ -186,7 +197,7 @@ fn compare_pipeline(
 fn equal_tables_with_changed_tokens_skip_a_real_pricing_pass() {
     // The first Huffman-priced pass chooses a different token sequence, but
     // generates exactly the same four tables, so no third pass is priced.
-    let input = generated_noise(92, 256, 2);
+    let input = generated_noise(11, 128, 4);
     let options = EncodeOptions::new(16).with_optimal_parse(true);
     for version in [0, 1] {
         let (reference, actual_passes) =
@@ -201,8 +212,8 @@ fn equal_tables_with_changed_tokens_skip_a_real_pricing_pass() {
             reference.reprices[0].best_bits_before
         );
         if version == 0 {
-            assert_eq!(reference.reprices[0].best_bits_before, 575);
-            assert_eq!(reference.reprices[0].bits, 572);
+            assert_eq!(reference.reprices[0].best_bits_before, 428);
+            assert_eq!(reference.reprices[0].bits, 425);
         }
         assert_eq!(reference.selected_pass, 1);
     }
@@ -214,7 +225,7 @@ fn convergence_preserves_the_earlier_winner_on_ties_and_losses() {
     let mut saw_final_tie = false;
     let mut saw_final_loss = false;
     for version in [0, 1] {
-        for seed in 0..128 {
+        for seed in (0..128).chain([165, 961]) {
             let input = generated_noise(seed, 256, 2);
             let (reference, _) = compare_pipeline(&input, 0..input.len(), options, version, &[]);
             let last = reference.reprices.last().unwrap();
@@ -224,7 +235,7 @@ fn convergence_preserves_the_earlier_winner_on_ties_and_losses() {
             }
             // A first-pass tie must not displace the earlier winner, while
             // the later strict improvement must still be selected.
-            if version == 0 && seed == 3 {
+            if version == 0 && seed == 961 {
                 assert!(reference.reprices[0].changed);
                 assert_eq!(
                     reference.reprices[0].bits,
@@ -234,7 +245,7 @@ fn convergence_preserves_the_earlier_winner_on_ties_and_losses() {
             }
             // A losing reprice followed by an improvement must not leave the
             // earlier retained stream in place after that improvement.
-            if version == 0 && seed == 1 {
+            if version == 0 && seed == 165 {
                 assert!(reference.reprices[0].bits > reference.reprices[0].best_bits_before);
                 assert!(reference.reprices[1].bits < reference.reprices[1].best_bits_before);
                 assert_eq!(reference.selected_pass, 2);

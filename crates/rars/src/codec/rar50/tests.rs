@@ -1513,8 +1513,9 @@ fn repricing_keeps_the_smallest_actual_block_including_filters() {
         assert_eq!(selected_bits, parsed.header.payload_bits);
         let mut collector = OptimalCollector::new(&data, 0, options);
         let matches = collector.collect(&data, 0..data.len(), options).unwrap();
-        let mut pass =
-            optimal_tokens(&data, 0..data.len(), options, distances, None, &matches).unwrap();
+        let mut seed = Buffer::new(&Allowance::default());
+        seed_tokens(&data, 0..data.len(), options, &matches, &mut seed).unwrap();
+        let mut pass = seed.into_vec();
         for _ in 0..OPTIMAL_PARSE_PASSES {
             let lengths = table_lengths_with_filters(&pass, &filters, distances).unwrap();
             assert!(
@@ -1756,7 +1757,7 @@ fn collected_optimal_tokens(
 fn should_lazy_emit_literal(
     input: &[u8],
     pos: usize,
-    finder: &Rar50MatchFinder,
+    links: &ChainLinks,
     options: EncodeOptions,
     state: &EncoderMatchState,
     distance_size: usize,
@@ -1766,7 +1767,7 @@ fn should_lazy_emit_literal(
         input,
         pos,
         input.len(),
-        finder,
+        links,
         options,
         state,
         distance_size,
@@ -2464,10 +2465,7 @@ fn cost_aware_match_selection_prefers_repeat_distance_token() {
     input[pos..pos + 8].copy_from_slice(pattern);
     input[pos + 8] = b'X';
 
-    let mut finder = test_match_finder(input.len());
-    for candidate in 0..pos {
-        finder.insert(&input, candidate);
-    }
+    let links = test_links(&input);
     let state = EncoderMatchState {
         reps: [30, 0, 0, 0],
         last_length: 8,
@@ -2477,7 +2475,7 @@ fn cost_aware_match_selection_prefers_repeat_distance_token() {
         &input,
         pos,
         input.len(),
-        &finder,
+        &links,
         EncodeOptions::default(),
         &state,
         DISTANCE_TABLE_SIZE_50,
@@ -2499,10 +2497,7 @@ fn lazy_parser_uses_match_cost_not_only_match_length() {
     input[pos - 30] = b'x';
     input[pos..pos + 9].copy_from_slice(b"ABCDEFGHI");
 
-    let mut finder = test_match_finder(input.len());
-    for candidate in 0..pos {
-        finder.insert(&input, candidate);
-    }
+    let links = test_links(&input);
     let state = EncoderMatchState {
         reps: [30, 0, 0, 0],
         last_length: 8,
@@ -2511,7 +2506,7 @@ fn lazy_parser_uses_match_cost_not_only_match_length() {
         &input,
         pos,
         input.len(),
-        &finder,
+        &links,
         EncodeOptions::default(),
         &state,
         DISTANCE_TABLE_SIZE_50,
@@ -2522,7 +2517,7 @@ fn lazy_parser_uses_match_cost_not_only_match_length() {
     assert!(should_lazy_emit_literal(
         &input,
         pos,
-        &finder,
+        &links,
         EncodeOptions::default().with_lazy_matching(true),
         &state,
         DISTANCE_TABLE_SIZE_50,
@@ -2540,16 +2535,13 @@ fn lazy_parser_uses_bounded_cost_lookahead() {
     input[pos - 80..pos - 70].copy_from_slice(b"CDEFGHIJKL");
     input[pos..pos + 12].copy_from_slice(b"ABCDEFGHIJKL");
 
-    let mut finder = test_match_finder(input.len());
-    for candidate in 0..pos {
-        finder.insert(&input, candidate);
-    }
+    let links = test_links(&input);
     let state = EncoderMatchState::default();
     let current = best_match(
         &input,
         pos,
         input.len(),
-        &finder,
+        &links,
         EncodeOptions::default(),
         &state,
         DISTANCE_TABLE_SIZE_50,
@@ -2560,7 +2552,7 @@ fn lazy_parser_uses_bounded_cost_lookahead() {
     assert!(!should_lazy_emit_literal(
         &input,
         pos,
-        &finder,
+        &links,
         EncodeOptions::default()
             .with_lazy_matching(true)
             .with_lazy_lookahead(1),
@@ -2571,7 +2563,7 @@ fn lazy_parser_uses_bounded_cost_lookahead() {
     assert!(should_lazy_emit_literal(
         &input,
         pos,
-        &finder,
+        &links,
         EncodeOptions::default()
             .with_lazy_matching(true)
             .with_lazy_lookahead(2),
@@ -2591,16 +2583,13 @@ fn lazy_parser_charges_for_skipped_literals() {
     input[pos - 80..pos - 71].copy_from_slice(b"CDEFGHIJK");
     input[pos..pos + 12].copy_from_slice(b"ABCDEFGHIJKL");
 
-    let mut finder = test_match_finder(input.len());
-    for candidate in 0..pos {
-        finder.insert(&input, candidate);
-    }
+    let links = test_links(&input);
     let state = EncoderMatchState::default();
     let current = best_match(
         &input,
         pos,
         input.len(),
-        &finder,
+        &links,
         EncodeOptions::default(),
         &state,
         DISTANCE_TABLE_SIZE_50,
@@ -2611,7 +2600,7 @@ fn lazy_parser_charges_for_skipped_literals() {
         &input,
         pos + 2,
         input.len(),
-        &finder,
+        &links,
         EncodeOptions::default(),
         &state,
         DISTANCE_TABLE_SIZE_50,
@@ -2623,7 +2612,7 @@ fn lazy_parser_charges_for_skipped_literals() {
     assert!(!should_lazy_emit_literal(
         &input,
         pos,
-        &finder,
+        &links,
         EncodeOptions::default()
             .with_lazy_matching(true)
             .with_lazy_lookahead(2),
@@ -2636,10 +2625,7 @@ fn lazy_parser_charges_for_skipped_literals() {
 #[test]
 fn lazy_match_lookahead_stops_at_the_member_boundary() {
     let input = b"abcdef";
-    let mut finder = test_match_finder(input.len());
-    for pos in 0..4 {
-        finder.insert(input, pos);
-    }
+    let links = test_links(input);
     let current = MatchCandidate {
         length: 4,
         distance: 1,
@@ -2651,7 +2637,7 @@ fn lazy_match_lookahead_stops_at_the_member_boundary() {
             input,
             4,
             input.len(),
-            &finder,
+            &links,
             EncodeOptions::default()
                 .with_lazy_matching(true)
                 .with_lazy_lookahead(4),

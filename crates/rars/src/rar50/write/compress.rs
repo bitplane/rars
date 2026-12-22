@@ -25,12 +25,15 @@ use super::filter_policy::{
     within_filter_reach,
 };
 use super::FilterPolicy;
+use crate::codec::byte_stats::byte_counts;
+use crate::codec::chain_links::ChainLinks;
 use crate::codec::packed_chain::{PackedMatchFinder, SharedPackedIndex};
 use crate::codec::rar50::EncodeOptions;
 use crate::codec::rar50::{
     ample_shared_matches, code_runs_on_shared_tree, filter_streaming_blocks_in_place,
     least_shared_matches, shared_tree_bytes, streaming_blocks_handing_on,
-    streaming_blocks_with_finder, BlockCoding, BlockSplitter, EncodeFilter, HandedTree, TreeRun,
+    streaming_blocks_with_finder, BlockCoding, BlockSplitter, EncodeFilter, HandedTree, RunFinder,
+    TreeRun,
 };
 use crate::codec::workspace::{Allowance, Buffer};
 use crate::crc32::Crc32;
@@ -38,6 +41,7 @@ use crate::rar50::blake2sp;
 use crate::streaming::Spool;
 use crate::MemberCoding;
 use crate::{EntrySource, Error, Result, WriterResources};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -254,6 +258,8 @@ struct SharedRun {
     offset: usize,
     /// The run's coded blocks, once it was coded on the wave's shared tree.
     coded: Option<Buffer<Buffer<u8>>>,
+    /// The group's links over `window`, for the lazy and greedy parses.
+    links: Option<std::sync::Arc<ChainLinks>>,
 }
 
 /// The most a shared window holds. A packed index keeps positions in 32 bits
@@ -290,6 +296,10 @@ const SHARED_WINDOW_LIMIT: usize = u32::MAX as usize / 6;
 /// With `on_shared_tree`, every run that searches a tree goes into a window
 /// here, alone or not, to be coded from the wave's one tree
 /// ([`code_on_shared_tree`]).
+///
+/// The lazy and greedy parses' runs all go into a window that is linked once
+/// ([`ChainLinks`]). They take their history from it, so only the first of a
+/// group needs its own.
 fn share_member_windows(
     jobs: &mut [BlockJob],
     plan: &CompressPlan,
@@ -298,9 +308,7 @@ fn share_member_windows(
     allowance: &Allowance,
 ) -> Result<()> {
     let options = plan.encode_options;
-    if !options.optimal_parse {
-        return Ok(());
-    }
+    let lazy = !options.optimal_parse;
     let dictionary = options.max_match_distance;
     let own_window = |job: &BlockJob| job.start.min(dictionary) + job.data().len();
     let searches_tree = |job: &BlockJob| {
@@ -310,7 +318,7 @@ fn share_member_windows(
     let shareable = |job: &BlockJob| {
         let plain = job.filters.is_empty() && job.records.is_none();
         let (window, start) = (own_window(job), job.start.min(dictionary));
-        (on_shared_tree && searches_tree(job))
+        lazy || (on_shared_tree && searches_tree(job))
             || (plain || start != 0)
                 && (searches_tree(job)
                     || crate::codec::rar50::packed_index_fits(window, start, options))
@@ -336,10 +344,13 @@ fn share_member_windows(
         for index in runs.into_iter().chain(std::iter::once(usize::MAX)) {
             let joins = index != usize::MAX && shareable(&jobs[index]) && {
                 match group.last() {
-                    None => own_window(&jobs[index]) <= SHARED_WINDOW_LIMIT,
+                    None => lazy || own_window(&jobs[index]) <= SHARED_WINDOW_LIMIT,
+                    // Links have no limit of their own, and a lazy run left
+                    // out of its member's group has no history.
                     Some(&last) => {
                         next_to(&jobs[last], &jobs[index])
-                            && window_len + jobs[index].data().len() <= SHARED_WINDOW_LIMIT
+                            && (lazy
+                                || window_len + jobs[index].data().len() <= SHARED_WINDOW_LIMIT)
                     }
                 }
             };
@@ -352,7 +363,7 @@ fn share_member_windows(
                 group.push(index);
                 continue;
             }
-            let alone = |&only: &usize| on_shared_tree && searches_tree(&jobs[only]);
+            let alone = |&only: &usize| lazy || on_shared_tree && searches_tree(&jobs[only]);
             if group.len() > 1 || group.first().is_some_and(alone) {
                 groups.push((std::mem::take(&mut group), window_len));
             }
@@ -398,12 +409,15 @@ fn share_group(
     let first = &group[0];
     let offset = first.offset - first.start.min(dictionary);
     let alone = group.len() == 1 && first.start <= dictionary;
+    let mut filled = 0;
     let mut window = if alone {
         // Its own window is already the group's.
         std::mem::replace(&mut group[0].window, Buffer::new(allowance))
     } else {
-        let mut window = Buffer::with_capacity(window_len, allowance)?;
-        window.extend_from_slice(&first.history()[first.start.saturating_sub(dictionary)..])?;
+        let mut window = Buffer::filled(window_len, 0u8, allowance)?;
+        let history = &first.history()[first.start.saturating_sub(dictionary)..];
+        window[..history.len()].copy_from_slice(history);
+        filled = history.len();
         window
     };
     let mut bounds = Vec::with_capacity(group.len());
@@ -413,15 +427,14 @@ fn share_group(
     #[cfg(debug_assertions)]
     let mut histories = Vec::with_capacity(group.len());
     for job in group.iter_mut() {
-        debug_assert!(!job.history_pending);
-        let start = if alone {
-            job.start
+        debug_assert!(!job.history_pending || !options.optimal_parse);
+        let start = if alone { job.start } else { filled };
+        let end = if alone {
+            window.len()
         } else {
-            let start = window.len();
-            window.extend_from_slice(job.data())?;
-            start
+            start + job.data().len()
         };
-        let end = window.len();
+        filled = end;
         // Where the run's own collector would start: at the run, never past
         // where the run's window can insert.
         at.push(start.min(end.saturating_sub(3)));
@@ -433,8 +446,6 @@ fn share_group(
             let history = &job.history()[job.start.saturating_sub(dictionary)..];
             Buffer::copied(history, allowance)?
         });
-        job.window = Buffer::new(allowance);
-        job.start = 0;
     }
 
     // Filtered runs are filtered where they lie, each on its own thread, as
@@ -457,6 +468,9 @@ fn share_group(
     }
     crate::parallel::for_each_mut(&mut pieces, |_, piece| {
         let job = piece.job;
+        if !alone {
+            piece.bytes.copy_from_slice(job.data());
+        }
         if !job.filters.is_empty() {
             piece.filtered = Some(job.filter_in_place(piece.bytes, allowance));
         }
@@ -465,6 +479,10 @@ fn share_group(
         .into_iter()
         .map(|piece| piece.filtered.transpose())
         .collect::<crate::codec::Result<Vec<_>>>()?;
+    for job in group.iter_mut() {
+        job.window = Buffer::new(allowance);
+        job.start = 0;
+    }
 
     #[cfg(debug_assertions)]
     for (history, &(start, _)) in histories.iter().zip(&bounds) {
@@ -478,7 +496,8 @@ fn share_group(
         .iter()
         .map(|&(start, end)| {
             let skip = start.saturating_sub(dictionary);
-            !crate::codec::rar50::searches_tree(end - skip, start - skip, options)
+            options.optimal_parse
+                && !crate::codec::rar50::searches_tree(end - skip, start - skip, options)
         })
         .collect();
     let chain_at: Vec<usize> = at
@@ -500,6 +519,12 @@ fn share_group(
         SharedPackedIndex::finders_over(&window[index_start..], &chain_at, allowance)?
     }
     .into_iter();
+    let links = if options.optimal_parse {
+        None
+    } else {
+        let links = ChainLinks::build(&window, 0..window.len(), dictionary, allowance)?;
+        Some(std::sync::Arc::new(links))
+    };
     let window = std::sync::Arc::new(window);
     let runs = group.iter_mut().zip(bounds).zip(chains).zip(filtered);
     for (((job, (start, end)), chain), filtered) in runs {
@@ -512,6 +537,7 @@ fn share_group(
             index_start,
             filtered,
             offset,
+            links: links.clone(),
             coded: None,
         });
     }
@@ -708,6 +734,10 @@ fn next_solid_run_searches_tree(plan: &CompressPlan, placed: u64, remaining: u64
         && crate::codec::rar50::searches_tree(history.saturating_add(run), history, options)
 }
 
+/// A chunk read from a member and its byte counts, which decide which block it
+/// goes in.
+type Chunk = (Buffer<u8>, [u32; 256]);
+
 /// A member being read, and the packed bytes it has produced so far.
 struct MemberStream {
     member: usize,
@@ -722,8 +752,12 @@ struct MemberStream {
     packed_len: u64,
     /// Members go out in order, so one waits for its last block to be packed.
     done: bool,
-    /// A chunk read to decide a block boundary and not used by that block.
-    pushback: Buffer<u8>,
+    /// Chunks read and not in a block yet: the rest of the run being read, or
+    /// the one that decided where its last block ends.
+    ahead: VecDeque<Chunk>,
+    /// How many bytes `ahead` holds.
+    ahead_len: usize,
+    allowance: Allowance,
     /// How much of the member has gone into jobs so far.
     placed: usize,
     crc: Crc32,
@@ -759,7 +793,9 @@ impl MemberStream {
             straight: false,
             packed_len: 0,
             done: size == 0,
-            pushback: Buffer::new(allowance),
+            ahead: VecDeque::with_capacity(0),
+            ahead_len: 0,
+            allowance: allowance.clone(),
             placed: 0,
             crc: Crc32::new(),
             hash: blake2sp.then(blake2sp::Hasher::new),
@@ -768,12 +804,12 @@ impl MemberStream {
 
     /// Whether this member has anything left, read or unread.
     fn has_more(&self) -> bool {
-        self.remaining != 0 || !self.pushback.is_empty()
+        self.remaining != 0 || !self.ahead.is_empty()
     }
 
     /// Bytes not yet in a job.
     fn unread(&self) -> u64 {
-        self.remaining + self.pushback.len() as u64
+        self.remaining + self.ahead_len as u64
     }
 
     fn packed(&mut self) -> &mut Spool {
@@ -1514,6 +1550,7 @@ struct WaveWorkspace {
 }
 
 impl WaveWorkspace {
+    /// `opens` says the job is the first in the wave of its stream.
     /// `filter_pieces` are the lengths of the pieces the job's filters are
     /// searched in, empty when it searches none.
     #[allow(clippy::too_many_arguments)]
@@ -1522,12 +1559,13 @@ impl WaveWorkspace {
         options: EncodeOptions,
         len: u64,
         history: u64,
+        opens: bool,
         block: usize,
         filter_pieces: impl IntoIterator<Item = u64>,
         tree_chunk_size: Option<usize>,
         on_shared_tree: Option<SharedTreeJob>,
     ) -> Self {
-        use crate::codec::rar50::{lazy_parse_workspace, MAX_LZ_BLOCK_SIZE};
+        use crate::codec::rar50::{shared_lazy_workspace, MAX_LZ_BLOCK_SIZE};
         let cap = if tree_chunk_size.is_some() {
             // A run can start with a non-power-of-two block and grow from it.
             len.saturating_mul(2)
@@ -1539,13 +1577,6 @@ impl WaveWorkspace {
             .min(usize::try_from(len).unwrap_or(usize::MAX));
         let window = len.saturating_add(history);
         let reach = window.min(options.max_match_distance as u64);
-        let scratch = |reach: u64, block: usize| {
-            if options.optimal_parse {
-                super::block_job_lz_workspace(reach, block, options.parse_passes)
-            } else {
-                lazy_parse_workspace(options, usize::try_from(reach).unwrap_or(usize::MAX), block)
-            }
-        };
         // While the coordinator builds windows, the assembled jobs can still
         // own their original histories and their run buffers.
         let assembly = cap
@@ -1558,9 +1589,16 @@ impl WaveWorkspace {
                 .filter(|&piece| piece > 0)
                 .map(|piece| filter_search_workspace(options, piece)),
         );
-        // Optimal coding's window term includes room beside the finder links.
-        // Lazy coding explicitly adds the window, which it owns per job.
-        let coding = if let Some(SharedTreeJob { opens }) = on_shared_tree {
+        let coding = if !options.optimal_parse {
+            // Its part of the shared window and links, a batch of its blocks,
+            // and what it packs to.
+            let history = if opens { history } else { 0 };
+            let bytes = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+            shared_lazy_workspace(options, bytes(len), bytes(history), block)
+                .saturating_add(len)
+                .saturating_add(history)
+                .saturating_add(cap.saturating_mul(2))
+        } else if on_shared_tree.is_some() {
             // Its part of the shared window, and what it packs to.
             let history = if opens { history } else { 0 };
             len.saturating_add(cap).saturating_add(history)
@@ -1582,11 +1620,10 @@ impl WaveWorkspace {
                     .max(cap.saturating_add(history))
             }
         } else {
-            scratch(reach, block).saturating_add(if options.optimal_parse {
-                len.saturating_add(cap)
-            } else {
-                window.saturating_add(cap.saturating_mul(2))
-            })
+            // The window term includes room beside the finder links.
+            super::block_job_lz_workspace(reach, block, options.parse_passes)
+                .saturating_add(len)
+                .saturating_add(cap)
         };
         Self {
             assembly: self.assembly.saturating_add(assembly),
@@ -1594,7 +1631,7 @@ impl WaveWorkspace {
             piece_searches: self.piece_searches,
             coding: self.coding.saturating_add(coding),
             tree_window: match on_shared_tree {
-                Some(_) => self.tree_window.max(reach),
+                Some(SharedTreeJob) => self.tree_window.max(reach),
                 None => self.tree_window,
             },
             carried: self.carried,
@@ -1637,11 +1674,7 @@ impl WaveWorkspace {
 
 /// A job whose run is coded on its wave's shared tree.
 #[derive(Clone, Copy)]
-struct SharedTreeJob {
-    /// Whether it is the first in the wave of its stream, whose history the
-    /// shared window opens with.
-    opens: bool,
-}
+struct SharedTreeJob;
 
 #[derive(Default)]
 struct BlockWave {
@@ -1662,13 +1695,12 @@ impl BlockWave {
         plan: &CompressPlan,
         len: u64,
         history: u64,
-        opens: bool,
     ) -> Option<SharedTreeJob> {
         let options = plan.encode_options;
         let window = usize::try_from(len.saturating_add(history)).ok()?;
         let start = usize::try_from(history).ok()?;
         (self.on_shared_tree && crate::codec::rar50::searches_tree(window, start, options))
-            .then_some(SharedTreeJob { opens })
+            .then_some(SharedTreeJob)
     }
 
     /// Admits a job of up to `len` bytes behind `history`. `opens` says it is
@@ -1701,10 +1733,11 @@ impl BlockWave {
                     options,
                     len,
                     history,
+                    opens,
                     crate::codec::rar50::MAX_LZ_BLOCK_SIZE,
                     (0..filter_pieces).map(|_| len.min(filter_search_bytes() as u64)),
                     single_pass_tree_chunk(plan, filter_runs, min_len, history),
-                    wave.shared_tree_job(plan, len, history, opens),
+                    wave.shared_tree_job(plan, len, history),
                 )
                 .peak(options, retained, crate::parallel::threads() as u64)
         };
@@ -1820,7 +1853,12 @@ impl BlockWave {
         opens: bool,
     ) {
         let mut block = crate::codec::rar50::MAX_LZ_BLOCK_SIZE;
-        if !plan.encode_options.optimal_parse && (plan.solid || !filter_runs) {
+        // Several threads code a run's blocks side by side, up to as many bytes
+        // of them as one block may be.
+        if !plan.encode_options.optimal_parse
+            && (plan.solid || !filter_runs)
+            && !crate::parallel::may_nest()
+        {
             let mut start = 0;
             block = job
                 .blocks
@@ -1835,11 +1873,12 @@ impl BlockWave {
         }
         let searched = filter_runs && plan.filter_policy == FilterPolicy::Auto;
         let len = job.data().len() as u64;
-        let on_shared_tree = self.shared_tree_job(plan, len, history, opens);
+        let on_shared_tree = self.shared_tree_job(plan, len, history);
         self.workspace = std::mem::take(&mut self.workspace).add_job(
             plan.encode_options,
             len,
             history,
+            opens,
             block,
             filter_pieces(job)
                 .filter(|_| searched)
@@ -2296,6 +2335,8 @@ fn compress_independent_members(
         straight,
         ..
     } = *coding;
+    // The lazy parses' runs share their windows, and with them the history.
+    let lazy = !plan.encode_options.optimal_parse;
     let group_capacity = batch_capacity.min(source_preparation_window(sources));
     let mut group_start = 0;
     while group_start < sources.len() {
@@ -2399,11 +2440,11 @@ fn compress_independent_members(
                 // it in the wave has yet to choose its filters. Otherwise the
                 // job takes the member's history, and gives back what the
                 // next job needs once it is read.
-                let pending = filter_runs && !opens;
+                let pending = (lazy || filter_runs) && !opens;
                 let mut job = BlockJob::new(
                     (!pending)
                         .then(|| std::mem::replace(&mut histories[member], Buffer::new(allowance))),
-                    history as usize,
+                    if lazy && pending { 0 } else { history as usize },
                     len.min(job_run_bound(plan)),
                     offsets[member],
                     carry
@@ -2425,17 +2466,18 @@ fn compress_independent_members(
                         })?;
                         job.window.grow_exact(job.window.len() + unread)?;
                     }
+                    let wanted = run.saturating_sub(job.data().len());
                     job.append(
-                        read_block(stream, plan.block_size, advance)
+                        read_block(stream, plan.block_size, wanted, advance)
                             .map_err(|error| error_context(stream.member, error))?,
                     )?;
                     job.blocks
                         .push((member, job.data().len(), !stream.has_more()));
                 }
-                job.fit(history as usize)?;
+                job.fit(if lazy && pending { 0 } else { history as usize })?;
                 wave.record(&job, plan, filter_runs, history, opens);
                 offsets[member] += job.data().len();
-                if filter_runs {
+                if filter_runs || lazy {
                     // Histories are kept below, once the filters are known.
                 } else if stream.has_more() {
                     histories[member] =
@@ -2467,7 +2509,7 @@ fn compress_independent_members(
                     choose_run_filters(&mut jobs, coding)?;
                 }
             }
-            if filter_runs {
+            if filter_runs && !lazy {
                 for job in jobs.iter_mut() {
                     let (member, _, _) = job.blocks[0];
                     let last = job.blocks.last().is_some_and(|&(_, _, last)| last);
@@ -2503,6 +2545,20 @@ fn compress_independent_members(
 
             let matches = wave.shared_matches(plan);
             share_member_windows(&mut jobs, plan, false, matches.is_some(), allowance)?;
+            if lazy {
+                // Only the last member of a wave can have runs left. What the
+                // next one reaches back to is the end of its window, filtered.
+                if let Some(job) = jobs.last() {
+                    let (member, _, last) = job.blocks[job.blocks.len() - 1];
+                    let shared = job.shared.as_ref().expect("every lazy run is shared");
+                    if !last {
+                        let dictionary = plan.encode_options.max_match_distance;
+                        let window = &shared.window[..shared.end];
+                        let from = window.len().saturating_sub(dictionary);
+                        histories[member] = Buffer::copied(&window[from..], allowance)?;
+                    }
+                }
+            }
             let tree = compress_wave(jobs, matches, coding, &mut streams, consume)?;
             carried = tree.zip(hands_on).and_then(|(tree, member)| {
                 let permit = wave.into_carried(&tree)?;
@@ -2638,8 +2694,9 @@ fn compress_solid_chain(
                 };
                 opens |= goes_straight(stream);
                 let start = job.data().len();
+                let wanted = run_size(plan).saturating_sub(start);
                 job.append(
-                    read_block(stream, plan.block_size, advance)
+                    read_block(stream, plan.block_size, wanted, advance)
                         .map_err(|error| error_context(stream.member, error))?,
                 )?;
                 job.blocks
@@ -2779,33 +2836,90 @@ fn hand_on_opening(
 /// One chunk, then further chunks while the data is not moving, which is the
 /// same question [`BlockSplitter`] answers for the buffered writer. Both have
 /// to reach the same answer or the same input packs to two different archives.
+///
+/// `wanted` is how much of the run is left to read, this block and any after.
 fn read_block(
     stream: &mut MemberStream,
     block_size: usize,
+    wanted: usize,
     progress: &dyn CompressionProgress,
 ) -> Result<Buffer<u8>> {
     if !stream.started {
         progress.started(stream.member, stream.input_size);
         stream.started = true;
     }
-    let mut data = read_chunk(stream, block_size, progress)?;
+    let (mut data, counts) = next_chunk(stream, block_size, wanted, progress)?;
     let mut splitter = BlockSplitter::new();
-    splitter.accept(&data);
+    splitter.accept_counted(&counts, data.len());
     while stream.has_more() {
-        let next = read_chunk(stream, block_size, progress)?;
-        if !splitter.try_extend(&next) {
+        if stream.ahead.is_empty() {
             // Deciding needs the chunk in hand, so this reads one further than
-            // it keeps. Hand it back for the next block rather than seeking
-            // backwards, which an `EntryReader` cannot always do.
-            stream.pushback = next;
+            // it may keep. It waits for the next block, since an
+            // `EntryReader` cannot always seek backwards.
+            read_ahead(
+                stream,
+                block_size,
+                wanted.saturating_sub(data.len()),
+                progress,
+            )?;
+        }
+        let (next, counts) = stream.ahead.front().expect("a chunk was read");
+        if !splitter.try_extend_counted(counts, next.len()) {
             break;
         }
+        let (next, _) = next_chunk(stream, block_size, 0, progress)?;
         data.extend_from_slice(&next)?;
     }
     Ok(data)
 }
 
-/// Reads one chunk, preferring anything a previous read put back.
+/// The next chunk of the member, the first of `wanted` bytes to be read.
+fn next_chunk(
+    stream: &mut MemberStream,
+    block_size: usize,
+    wanted: usize,
+    progress: &dyn CompressionProgress,
+) -> Result<Chunk> {
+    if progress.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    if stream.ahead.is_empty() {
+        read_ahead(stream, block_size, wanted, progress)?;
+    }
+    let chunk = stream.ahead.pop_front().expect("a chunk was read");
+    stream.ahead_len -= chunk.0.len();
+    Ok(chunk)
+}
+
+/// The most chunks read at once.
+const CHUNKS_AHEAD: usize = 16;
+
+/// Reads chunks of up to `wanted` bytes between them, or one, and counts their
+/// bytes side by side. With one thread there is no gain in more than one.
+fn read_ahead(
+    stream: &mut MemberStream,
+    block_size: usize,
+    wanted: usize,
+    progress: &dyn CompressionProgress,
+) -> Result<()> {
+    let most = if crate::parallel::threads() > 1 {
+        (wanted / block_size).clamp(1, CHUNKS_AHEAD)
+    } else {
+        1
+    };
+    let mut chunks: Vec<Chunk> = Vec::with_capacity(most);
+    while chunks.len() < most && stream.remaining != 0 {
+        chunks.push((read_chunk(stream, block_size, progress)?, [0; 256]));
+    }
+    crate::parallel::for_each_mut(&mut chunks, |_, (chunk, counts)| {
+        *counts = byte_counts(chunk);
+    });
+    stream.ahead_len += chunks.iter().map(|(chunk, _)| chunk.len()).sum::<usize>();
+    stream.ahead.extend(chunks);
+    Ok(())
+}
+
+/// Reads one chunk.
 fn read_chunk(
     stream: &mut MemberStream,
     block_size: usize,
@@ -2814,15 +2928,9 @@ fn read_chunk(
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    if !stream.pushback.is_empty() {
-        return Ok({
-            let empty = Buffer::new(&stream.pushback.allowance());
-            std::mem::replace(&mut stream.pushback, empty)
-        });
-    }
     let wanted = usize::try_from(stream.remaining.min(block_size as u64))
         .map_err(|_| Error::InvalidArgument("RAR 5 block size overflows usize"))?;
-    let mut data = Buffer::filled(wanted, 0u8, &stream.pushback.allowance())?;
+    let mut data = Buffer::filled(wanted, 0u8, &stream.allowance)?;
     // Solid planning can retain every member, but only the current input
     // needs a reader. Release it at EOF, even when a block has pushback.
     if stream.reader.is_none() {
@@ -3194,6 +3302,7 @@ fn encode_shared_block_job(
         filtered,
         offset,
         coded,
+        links,
     } = shared.expect("dispatched as a shared run");
     let coding = &plan.block_coding(allowance);
     let mut block_done = |bytes: usize| progress.advance(bytes as u64);
@@ -3206,7 +3315,16 @@ fn encode_shared_block_job(
         (None, Some(finder)) => streaming_blocks_with_finder(
             &window[index_start..end],
             start - index_start,
-            finder,
+            RunFinder::Packed(finder),
+            cuts,
+            records,
+            coding,
+            Some(&mut block_done),
+        )?,
+        (None, None) if links.is_some() => streaming_blocks_with_finder(
+            &window[..end],
+            start,
+            RunFinder::Links(links.expect("just seen")),
             cuts,
             records,
             coding,
@@ -3993,9 +4111,10 @@ mod tests {
         let allowance = Allowance::limited(8);
         let mut stream =
             MemberStream::new(0, &source, 8, true, &resources, &|_| true, &allowance).unwrap();
-        stream.pushback = read_chunk(&mut stream, 4, &|_| true).unwrap();
+        read_ahead(&mut stream, 4, 4, &|_| true).unwrap();
         assert_eq!(allowance.used(), 4);
-        let first = read_chunk(&mut stream, 4, &|_| true).unwrap();
+        assert_eq!(stream.unread(), 8);
+        let (first, _) = next_chunk(&mut stream, 4, 4, &|_| true).unwrap();
         assert_eq!(&*first, b"abcd");
         assert_eq!(allowance.used(), 4);
         assert_eq!(stream.remaining, 4);
@@ -4441,7 +4560,7 @@ mod tests {
             let allowance = Allowance::limited(128);
             let mut stream =
                 MemberStream::new(0, &source, 8, true, &resources, &|_| true, &allowance).unwrap();
-            let error = read_block(&mut stream, 4, &|_| true).unwrap_err();
+            let error = read_block(&mut stream, 4, 4, &|_| true).unwrap_err();
             assert!(matches!(error, Error::Io(_) | Error::SourceChanged(_)));
             drop(stream);
             assert_eq!(allowance.used(), 0);
@@ -5090,11 +5209,11 @@ mod tests {
         let at = |member| starts.iter().position(|&index| index == member).unwrap();
         assert!(at(2) < at(1), "{starts:?}");
 
-        // Captured from the writer before members in runs looked ahead.
+        // What each member packs to alone.
         let fingerprints = [
-            (156, 0x4d9e_9ba6, false),
+            (159, 0xffa0_6aa9, false),
             (0, 0, true),
-            (2_126_960, 0x8f44_4877, false),
+            (2_128_115, 0xcf7d_00f0, false),
             (0, 0, true),
         ];
         for ((_, member), expected) in handed.iter_mut().zip(fingerprints) {

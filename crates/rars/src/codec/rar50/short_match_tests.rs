@@ -1,3 +1,4 @@
+use super::short_matches::SHORT_BLOCK;
 use super::short_matches::{ShortMatches, THREE_REACH, TWO_REACH};
 use super::*;
 
@@ -202,71 +203,172 @@ fn the_shortest_path_parse_writes_short_matches_that_decode() {
     );
 }
 
-/// In a small block the codes for short matches can cost more than they save.
+/// The bytes `tokens` stand for, after `history`.
+fn replay(history: &[u8], tokens: &[EncodeToken]) -> Vec<u8> {
+    let mut out = history.to_vec();
+    for token in tokens {
+        match *token {
+            EncodeToken::Literal(byte) => out.push(byte),
+            EncodeToken::Match { length, distance } => {
+                for _ in 0..length {
+                    out.push(out[out.len() - distance]);
+                }
+            }
+            EncodeToken::Filter(_) => unreachable!("a parse writes no filters"),
+        }
+    }
+    out.split_off(history.len())
+}
+
 #[test]
-fn a_small_blocks_first_pass_takes_no_short_matches() {
-    let options = EncodeOptions::new(8).with_optimal_parse(true);
-    for (bytes, expected) in [
-        (GUESSED_SHORT_BLOCK - 1, false),
-        (GUESSED_SHORT_BLOCK, true),
+fn seed_tokens_can_all_be_coded_and_stand_for_their_block() {
+    let mut far = noise(7, 300_000, 256);
+    // Matches of four bytes and up, from further back than each length bonus.
+    for (at, back) in [(0x2000, 300), (0x5000, 0x4000), (0x46000, 0x45000)] {
+        for index in 0..200 {
+            let to = at + index * 40;
+            let length = 4 + index % 4;
+            far.copy_within(to - back..to - back + length, to);
+        }
+    }
+    for data in [
+        integers(20_000),
+        noise(4, 40_000, 40),
+        noise(6, 5_000, 2),
+        vec![0; 50_000],
+        far,
     ] {
-        let data = &integers(GUESSED_SHORT_BLOCK)[..bytes];
-        let matches = OptimalCollector::new(data, 0, options)
-            .collect(data, 0..bytes, options)
-            .unwrap();
-        let mut workspace = OptimalWorkspace::new(&Allowance::default());
-        let tokens = optimal_tokens_in_workspace(
-            data,
-            0..bytes,
-            options,
-            DISTANCE_TABLE_SIZE_50,
-            None,
-            &matches,
-            &mut workspace,
-        )
-        .unwrap();
-        let short = short_tokens(&tokens, DISTANCE_TABLE_SIZE_50);
-        assert_eq!(
-            short.as_flattened().iter().any(|&count| count > 0),
-            expected
-        );
+        for (start, end) in [
+            (0, data.len()),
+            (0, 3),
+            (0, 1000),
+            (4000, data.len()),
+            (4000, 4000 + SHORT_BLOCK),
+            (4000, 4000 + SHORT_BLOCK - 1),
+        ] {
+            if end > data.len() {
+                continue;
+            }
+            let options = EncodeOptions::new(8).with_optimal_parse(true);
+            let matches = OptimalCollector::new(&data, start, options)
+                .collect(&data, start..end, options)
+                .unwrap();
+            let mut tokens = Buffer::new(&Allowance::default());
+            seed_tokens(&data, start..end, options, &matches, &mut tokens).unwrap();
+            assert!(replay(&data[..start], &tokens) == data[start..end]);
+            // Counting them codes every match.
+            let short = short_tokens(&tokens, DISTANCE_TABLE_SIZE_50);
+            if end - start < SHORT_BLOCK {
+                assert_eq!(short, [[0; 2]; 2], "a small block takes no short matches");
+            }
+        }
     }
 }
 
-/// The workspace is charged by the most bits a byte can take, which every
-/// code being fifteen bits long gives.
 #[test]
-fn no_match_costs_more_bits_than_its_bytes_are_charged() {
-    let longest = [15u8; MAIN_TABLE_SIZE];
-    let prices = TokenPrices {
-        lengths: LengthSlices {
-            main: &longest,
-            distance: &longest[..DISTANCE_TABLE_SIZE_70],
-            align: &longest[..ALIGN_TABLE_SIZE],
-            length: &longest[..LENGTH_TABLE_SIZE],
-        },
-    };
-    let state = EncoderMatchState {
-        reps: [5; 4],
-        last_length: 0,
-    };
-    let farthest = 1usize << 30;
-    let options = EncodeOptions::new(8)
-        .with_optimal_parse(true)
-        .with_max_match_distance(farthest);
-    for distance in (0..=30).flat_map(|bits| [(1 << bits) - 1, 1 << bits, (1 << bits) + 1]) {
-        for length in 2..=MAX_ENCODER_MATCH_LENGTH {
-            if distance == 0 || distance > farthest {
-                continue;
-            }
-            let Ok(bits) = prices.match_cost(&state, length, distance, DISTANCE_TABLE_SIZE_70)
-            else {
-                continue;
+fn the_seed_of_a_block_large_enough_takes_short_matches() {
+    let options = EncodeOptions::new(8).with_optimal_parse(true);
+    let data = [integers(SHORT_BLOCK), noise(4, 100_000, 24)].concat();
+    let matches = OptimalCollector::new(&data, 0, options)
+        .collect(&data, 0..data.len(), options)
+        .unwrap();
+    let mut tokens = Buffer::new(&Allowance::default());
+    seed_tokens(&data, 0..data.len(), options, &matches, &mut tokens).unwrap();
+    let [twos, threes] = short_tokens(&tokens, DISTANCE_TABLE_SIZE_50);
+    assert!(
+        twos[1] > 100 && threes[0] > 100 && threes[1] > 100,
+        "{twos:?} {threes:?}"
+    );
+}
+
+/// Records that repeat best at a distance no single match shows to be worth
+/// changing to.
+#[test]
+fn the_seed_changes_to_the_distance_records_keep_to() {
+    let mut data = Vec::new();
+    for index in 0..700u32 {
+        data.extend_from_slice(b"abc");
+        data.push((index as u8).wrapping_mul(37));
+        data.extend_from_slice(b" near same-hash decoy ");
+        data.extend_from_slice(&index.to_le_bytes());
+    }
+    let options = EncodeOptions::new(8).with_optimal_parse(true);
+    let matches = OptimalCollector::new(&data, 0, options)
+        .collect(&data, 0..data.len(), options)
+        .unwrap();
+    let mut tokens = Buffer::new(&Allowance::default());
+    seed_tokens(&data, 0..data.len(), options, &matches, &mut tokens).unwrap();
+    let settled = &tokens[tokens.len() - 400..];
+    assert!(
+        settled.iter().all(|token| match *token {
+            EncodeToken::Match { distance, .. } => distance == 256 * 30,
+            _ => true,
+        }),
+        "{:?}",
+        &settled[..8]
+    );
+}
+
+/// A member is linked a stretch at a time where its caller has not linked it.
+#[test]
+fn blocks_parse_alike_over_their_own_links_and_the_whole_windows() {
+    let mut data = Vec::new();
+    for index in 0..60_000u32 {
+        data.extend_from_slice(&(index.wrapping_mul(2_654_435_761) >> 21).to_le_bytes());
+        data.extend_from_slice([&b"left "[..], b"right ", b"up\n"][index as usize % 3]);
+    }
+    for (candidates, greedy) in [(4, true), (8, false)] {
+        let options = EncodeOptions::new(candidates)
+            .with_greedy(greedy)
+            .with_lazy_matching(!greedy)
+            .with_max_match_distance(100_000);
+        let allowance = Allowance::default();
+        let links = ChainLinks::build(&data, 0..data.len(), 100_000, &allowance).unwrap();
+        for start in [0, 65_536, 262_144] {
+            let block = start..start + 65_536;
+            let parse = |search| {
+                encode_lz_block_in_window(
+                    &data,
+                    block.clone(),
+                    search,
+                    0,
+                    &[],
+                    options,
+                    false,
+                    None,
+                )
+                .unwrap()
             };
-            assert!(
-                bits as u64 <= unfiltered_payload_bytes(options, length as u64) * 8,
-                "{bits} bits for {length} bytes from {distance} back"
+            assert_eq!(
+                parse(MemberSearch::Fresh),
+                parse(MemberSearch::Lazy(&links)),
+                "greedy {greedy}, from {start}"
             );
         }
+    }
+}
+
+#[test]
+fn a_member_linked_in_stretches_matches_back_into_the_one_before() {
+    let mut state = 5u32;
+    let half: Vec<u8> = (0..800_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let data = [&half[..], &half].concat();
+    for greedy in [true, false] {
+        let options = EncodeOptions::new(8)
+            .with_greedy(greedy)
+            .with_max_match_distance(1 << 20);
+        assert!(data.len() > linked_stretch(options));
+        let packed = encode_lz_member_with_options(&data, 0, options).unwrap();
+        // The copy costs next to nothing.
+        assert!(
+            packed.len() < half.len() * 21 / 20,
+            "greedy {greedy}: {} bytes",
+            packed.len()
+        );
     }
 }

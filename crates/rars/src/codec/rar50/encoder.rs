@@ -7,6 +7,7 @@ use super::lanes::{Lanes8, RecentDistances};
 use super::*;
 use crate::codec::bit_writer;
 use crate::codec::byte_stats::byte_counts;
+use crate::codec::chain_links::ChainLinks;
 use crate::codec::huffman::{level_tokens_against, CodeTable, LevelToken};
 use crate::codec::lazy_parse::{self, MatchCandidate};
 #[cfg(test)]
@@ -20,18 +21,20 @@ type Rar50MatchFinder = match_finder::MatchFinder<4>;
 type Rar50TreeMatchFinder = match_finder::TreeMatchFinder;
 use match_finder::shared::StretchLinks;
 
+mod seed;
 mod shared_tree;
 mod short_matches;
+use seed::seed_tokens;
 pub(crate) use shared_tree::{
     ample_shared_matches, code_runs_on_shared_tree, least_shared_matches, shared_tree_bytes,
     TreeRun,
 };
-use short_matches::ShortMatches;
+use short_matches::{ShortMatches, ShortSearch};
 
 #[cfg(test)]
-fn test_match_finder(window: usize) -> Rar50MatchFinder {
-    Rar50MatchFinder::with_allowance(window, &Allowance::default())
-        .expect("unlimited finder allocation")
+fn test_links(input: &[u8]) -> ChainLinks {
+    ChainLinks::build(input, 0..input.len(), input.len(), &Allowance::default())
+        .expect("unlimited links allocation")
 }
 
 const MAX_ENCODER_MATCH_OFFSET: usize = DEFAULT_DICTIONARY_SIZE;
@@ -115,10 +118,15 @@ impl BlockSplitter {
 
     /// Folds a chunk into the open block.
     pub(crate) fn accept(&mut self, chunk: &[u8]) {
-        for (ours, theirs) in self.counts.iter_mut().zip(byte_counts(chunk)) {
+        self.accept_counted(&byte_counts(chunk), chunk.len());
+    }
+
+    /// [`Self::accept`] for a chunk of `len` bytes by its [`byte_counts`].
+    pub(crate) fn accept_counted(&mut self, counts: &[u32; 256], len: usize) {
+        for (ours, theirs) in self.counts.iter_mut().zip(counts) {
             *ours += theirs;
         }
-        self.total += chunk.len() as u64;
+        self.total += len as u64;
     }
 
     /// Starts a new block.
@@ -134,40 +142,41 @@ impl BlockSplitter {
     /// two platforms whose `log2` disagree in the last bit.
     /// An accepted chunk is folded into the block; refusal leaves it unchanged.
     pub(crate) fn try_extend(&mut self, chunk: &[u8]) -> bool {
-        let Some(counts) = self.extension_counts(chunk) else {
-            return false;
-        };
-        // The decision already counted every byte. Fold those counts instead
-        // of scanning an accepted chunk a second time through accept().
-        for (ours, theirs) in self.counts.iter_mut().zip(counts) {
-            *ours += theirs;
+        self.has_room(chunk.len()) && self.try_extend_counted(&byte_counts(chunk), chunk.len())
+    }
+
+    /// [`Self::try_extend`] for a chunk of `len` bytes by its [`byte_counts`].
+    pub(crate) fn try_extend_counted(&mut self, counts: &[u32; 256], len: usize) -> bool {
+        let extends = self.extends_counted(counts, len);
+        if extends {
+            self.accept_counted(counts, len);
         }
-        self.total += chunk.len() as u64;
-        true
+        extends
     }
 
     #[cfg(test)]
     pub(crate) fn extends(&self, chunk: &[u8]) -> bool {
-        self.extension_counts(chunk).is_some()
+        self.extends_counted(&byte_counts(chunk), chunk.len())
     }
 
-    fn extension_counts(&self, chunk: &[u8]) -> Option<[u32; 256]> {
+    /// Whether the open block may take `len` bytes more, whatever they are.
+    fn has_room(&self, len: usize) -> bool {
+        self.total != 0 && len != 0 && self.total + len as u64 <= MAX_LZ_BLOCK_SIZE as u64
+    }
+
+    fn extends_counted(&self, counts: &[u32; 256], len: usize) -> bool {
+        if !self.has_room(len) {
+            return false;
+        }
         let open = self.total;
-        if open == 0 || chunk.is_empty() {
-            return None;
-        }
-        if open + chunk.len() as u64 > MAX_LZ_BLOCK_SIZE as u64 {
-            return None;
-        }
-        let counts = byte_counts(chunk);
-        let chunk_len = chunk.len() as u64;
+        let chunk_len = len as u64;
         // How many of the chunk's bytes the open block's distribution places
         // wrongly. Both sides are scaled by `open` so neither divides early.
         let mut misplaced = 0u64;
         for (theirs, ours) in counts.iter().zip(&self.counts) {
             misplaced += (u64::from(*theirs) * open).abs_diff(u64::from(*ours) * chunk_len);
         }
-        (misplaced / open <= chunk_len / BLOCK_DRIFT_DIVISOR).then_some(counts)
+        misplaced / open <= chunk_len / BLOCK_DRIFT_DIVISOR
     }
 }
 
@@ -533,7 +542,9 @@ pub struct EncodeOptions {
     /// A match this long is taken without searching or pricing the positions
     /// it covers. Held between 8 and the longest match the encoder emits.
     pub nice_match_length: usize,
-    /// How many times the optimal parse prices each block, at least once.
+    /// How many passes the optimal parse makes over each block, at least one.
+    /// With more than one, the first is a quick walk that only gives the
+    /// second code lengths to price with.
     pub parse_passes: usize,
     /// Parse greedily: take the best match at each position, searching only
     /// the remembered distances and `max_match_candidates` chain positions,
@@ -1166,27 +1177,30 @@ pub(crate) fn streaming_blocks_handing_on(
 /// packed index ([`packed_index_fits`]) shares one, so never a run that starts
 /// its member.
 ///
+/// Links have none of these limits. They cover the whole window whichever run
+/// asks, and any lazy or greedy run may use them.
+///
 /// A filtered run passes the blocks and records [`filter_run_in_place`] gave
 /// it, over a window already holding its filtered bytes. Its own encode,
 /// [`encode_filtered_run`], parses those blocks with the same collector.
 pub(crate) fn streaming_blocks_with_finder(
     window: &[u8],
     start: usize,
-    finder: crate::codec::packed_chain::PackedMatchFinder,
+    finder: RunFinder,
     blocks: &[(usize, bool)],
     records: Option<&[Buffer<EncodeFilter>]>,
     coding: &BlockCoding<'_>,
     block_done: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Buffer<Buffer<u8>>> {
-    if start > window.len() || !coding.options.optimal_parse {
+    if start > window.len() {
         return Err(Error::InvalidData(
-            "RAR 5 shared finder needs an optimal parse within its window",
+            "RAR 5 run starts past its shared window",
         ));
     }
     streaming_blocks_from(
         window,
         start,
-        Some(RunFinder::Packed(finder)),
+        Some(finder),
         false,
         blocks,
         records,
@@ -1237,6 +1251,8 @@ fn streaming_blocks_from(
             collector.hand_on_from(combined, start, options, allowance)?;
         }
         SharedMemberSearch::Optimal(collector)
+    } else if let Some(RunFinder::Links(links)) = finder {
+        SharedMemberSearch::Lazy(Some(links))
     } else {
         SharedMemberSearch::new(combined, start, options, allowance)?
     };
@@ -1760,21 +1776,32 @@ fn code_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
     mut progress: Option<&mut dyn FnMut(usize) -> bool>,
     emit: &mut dyn FnMut(Range<usize>, Buffer<u8>) -> Result<()>,
 ) -> Result<()> {
-    match search {
-        SharedMemberSearch::Optimal(collector) if crate::parallel::may_nest() => {
-            return pipelined_optimal_blocks(
+    let collector = match search {
+        SharedMemberSearch::Lazy(links) => {
+            return linked_lazy_blocks(
                 combined,
+                start,
                 blocks,
-                collector,
+                links.as_deref(),
                 coding,
-                &mut |block, packed| {
-                    let done = block.end - start;
-                    emit(block, packed)?;
-                    report_through(&mut progress, done)
-                },
+                progress,
+                emit,
             );
         }
-        _ => {}
+        SharedMemberSearch::Optimal(collector) => collector,
+    };
+    if crate::parallel::may_nest() {
+        return pipelined_optimal_blocks(
+            combined,
+            blocks,
+            collector,
+            coding,
+            &mut |block, packed| {
+                let done = block.end - start;
+                emit(block, packed)?;
+                report_through(&mut progress, done)
+            },
+        );
     }
     for (block, records, is_last) in blocks {
         let completed = block.start - start;
@@ -1786,7 +1813,7 @@ fn code_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
         let packed = encode_lz_block_with_allowance(
             combined,
             block.clone(),
-            search.borrow(),
+            MemberSearch::Optimal(collector),
             &records,
             is_last,
             coding,
@@ -1795,6 +1822,92 @@ fn code_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
         emit(block, packed)?;
     }
     Ok(())
+}
+
+/// [`code_blocks`] for the lazy and greedy parses, which only read `links` and
+/// so take the blocks side by side.
+///
+/// Without links over all of `combined`, a stretch of blocks is linked at a
+/// time, so what the links take is bounded by the dictionary and not by the
+/// member.
+fn linked_lazy_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
+    combined: &[u8],
+    start: usize,
+    blocks: impl Iterator<Item = (Range<usize>, R, bool)>,
+    links: Option<&ChainLinks>,
+    coding: &BlockCoding<'_>,
+    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
+    emit: &mut dyn FnMut(Range<usize>, Buffer<u8>) -> Result<()>,
+) -> Result<()> {
+    let reach = coding.options.max_match_distance;
+    let mut blocks = blocks.peekable();
+    // Blocks that follow one another, up to `room` bytes of them or one.
+    fn take<R>(
+        blocks: &mut std::iter::Peekable<impl Iterator<Item = (Range<usize>, R, bool)>>,
+        room: usize,
+    ) -> Vec<(Range<usize>, R, bool)> {
+        let mut taken: Vec<(Range<usize>, R, bool)> = Vec::new();
+        while let Some(next) = blocks.next_if(|(block, _, _)| {
+            taken
+                .first()
+                .is_none_or(|(first, _, _)| block.end - first.start <= room)
+        }) {
+            taken.push(next);
+        }
+        taken
+    }
+    loop {
+        let stretch = take(&mut blocks, linked_stretch(coding.options));
+        let (Some((first, _, _)), Some((last, _, _))) = (stretch.first(), stretch.last()) else {
+            return Ok(());
+        };
+        let own;
+        let links = match links {
+            Some(links) => links,
+            None => {
+                let window = first.start.saturating_sub(reach)..last.end;
+                own = ChainLinks::build(combined, window, reach, coding.allowance)?;
+                &own
+            }
+        };
+        let mut stretch = stretch.into_iter().peekable();
+        loop {
+            // As much as one block may be, so a run's blocks take no more
+            // between them than it is charged for one.
+            let batch = take(&mut stretch, MAX_LZ_BLOCK_SIZE);
+            if batch.is_empty() {
+                break;
+            }
+            let (packed, failure) =
+                crate::parallel::map_prefix(batch, |(block, records, is_last)| {
+                    encode_lz_block_with_allowance(
+                        combined,
+                        block.clone(),
+                        MemberSearch::Lazy(links),
+                        &records,
+                        is_last,
+                        coding,
+                        None,
+                    )
+                    .map(|packed| (block, packed))
+                });
+            for (block, packed) in packed {
+                let done = block.end - start;
+                emit(block, packed)?;
+                report_through(&mut progress, done)?;
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// How many bytes of blocks are linked at a time where the caller has not
+/// linked them all: a dictionary, so that no history is linked more than
+/// twice.
+fn linked_stretch(options: EncodeOptions) -> usize {
+    options.max_match_distance.max(MAX_LZ_BLOCK_SIZE)
 }
 
 /// How many bytes of blocks the pipelined parse holds at once, collected or
@@ -1989,20 +2102,41 @@ fn finder_window(options: EncodeOptions, reach: usize) -> usize {
     options.max_match_distance.min(reach).max(LZ_BLOCK_SIZE)
 }
 
-/// Chain links and heads, one block of tokens, Huffman tables and the payload.
+/// Chain links, one block of tokens, Huffman tables and the payload.
 /// The framed block copies the payload after the tokens have been released.
+///
+/// `window` is what the links cover, history and all.
 pub(crate) fn lazy_parse_workspace(options: EncodeOptions, window: usize, block: usize) -> u64 {
-    let finder = finder_window(options, window);
+    let stretch = linked_stretch(options).max(block);
+    let (links, ends) = ChainLinks::bytes_for_window(
+        window.min(stretch.saturating_add(options.max_match_distance)),
+    );
+    links.saturating_add(ends.max(lazy_block_workspace(options, block)))
+}
+
+/// [`lazy_parse_workspace`] without the links, for blocks of up to `block`
+/// bytes between them.
+fn lazy_block_workspace(options: EncodeOptions, block: usize) -> u64 {
+    let blocks = block.div_ceil(LZ_BLOCK_SIZE).max(1) as u64;
     let tokens = block.max(4).next_power_of_two() as u64 * size_of::<PackedToken>() as u64;
-    let tables = huffman_workspace();
     let payload = unfiltered_payload_bytes(options, block as u64);
-    Rar50MatchFinder::bytes_for_window(finder)
-        .saturating_add(tables)
-        .saturating_add(
-            tokens
-                .saturating_add(payload)
-                .max(payload.saturating_mul(2)),
-        )
+    huffman_workspace().saturating_mul(blocks).saturating_add(
+        tokens
+            .saturating_add(payload)
+            .max(payload.saturating_mul(2)),
+    )
+}
+
+/// What a run of `run` bytes adds to a window that is linked for all its runs
+/// at once, with `history` more of the window where it is the first.
+pub(crate) fn shared_lazy_workspace(
+    options: EncodeOptions,
+    run: usize,
+    history: usize,
+    block: usize,
+) -> u64 {
+    let (links, ends) = ChainLinks::bytes_for_window(run.saturating_add(history));
+    links.saturating_add(ends.max(lazy_block_workspace(options, block)))
 }
 
 fn huffman_workspace() -> u64 {
@@ -2021,10 +2155,11 @@ fn unfiltered_payload_bytes(options: EncodeOptions, bytes: u64) -> u64 {
     let (distance_slot, _) = distance_slot_for_valid_match(options.max_match_distance.max(1));
     let distance_bits = distance_slot_bit_count_valid(distance_slot) as u64;
     let mut bits_per_byte = 15u64.max((3 * 15 + distance_bits.saturating_sub(4)).div_ceil(4));
-    if options.optimal_parse {
-        // Two bytes at a fresh distance spend more on each: three codes, and
-        // the two bits of the distance that no code covers.
-        bits_per_byte = bits_per_byte.max((3 * 15 + 2u64).div_ceil(2));
+    if !options.optimal_parse {
+        // The other parses take shorter matches near by without pricing them:
+        // two bytes for two symbols and three more bits, or three bytes for
+        // three symbols and three more bits.
+        bits_per_byte = bits_per_byte.max(17);
     }
     bytes.saturating_mul(bits_per_byte).div_ceil(8)
 }
@@ -2087,32 +2222,12 @@ fn member_finder_with_allowance(
     Ok(finder)
 }
 
-/// A finder holding everything a parse of `block` may reach back to, and
-/// nothing older.
-fn seeded_finder(
-    combined: &[u8],
-    block: std::ops::Range<usize>,
-    options: EncodeOptions,
-    allowance: &Allowance,
-) -> Result<Rar50MatchFinder> {
-    // Sized to what this block can actually reach, not to the maximum distance,
-    // so the first blocks of a member do not clear a window the data is not yet
-    // long enough to fill.
-    let behind = block.start.min(options.max_match_distance);
-    let mut finder =
-        Rar50MatchFinder::with_allowance(behind + (block.end - block.start), allowance)?;
-    for pos in block.start - behind..block.start {
-        finder.insert(combined, pos);
-    }
-    Ok(finder)
-}
-
 /// The search state a member shares across its blocks, when it has any.
 enum MemberSearch<'a> {
     /// Nothing shared: the block builds what it needs and drops it.
     Fresh,
-    /// The member's chain finder, which the lazy path feeds block by block.
-    Lazy(&'a mut Rar50MatchFinder),
+    /// Links over all the block may reach back to.
+    Lazy(&'a ChainLinks),
     /// The member's match collector, which the optimal parse feeds block by
     /// block.
     Optimal(&'a mut OptimalCollector),
@@ -2136,6 +2251,8 @@ pub(crate) enum RunFinder {
     Packed(crate::codec::packed_chain::PackedMatchFinder),
     /// The tree a run that searches one would have seeded.
     Tree(RunTree),
+    /// The links of the group's window, for the lazy and greedy parses.
+    Links(std::sync::Arc<ChainLinks>),
 }
 
 /// What the links of one window slot take in a tree over a window of
@@ -2191,7 +2308,7 @@ fn collector_at(
         Some(RunFinder::Tree(run)) => {
             OptimalCollector::with_tree(combined, at, run, options, allowance)
         }
-        None => OptimalCollector::with_allowance(combined, at, options, allowance),
+        _ => OptimalCollector::with_allowance(combined, at, options, allowance),
     }
 }
 
@@ -2199,7 +2316,8 @@ fn collector_at(
 // not worth a box.
 #[allow(clippy::large_enum_variant)]
 enum SharedMemberSearch {
-    Lazy(Rar50MatchFinder),
+    /// Over the whole window, where the run's group has linked it.
+    Lazy(Option<std::sync::Arc<ChainLinks>>),
     Optimal(OptimalCollector),
 }
 
@@ -2215,17 +2333,8 @@ impl SharedMemberSearch {
                 combined, start, options, allowance,
             )?)
         } else {
-            Self::Lazy(member_finder_with_allowance(
-                combined, start, options, allowance,
-            )?)
+            Self::Lazy(None)
         })
-    }
-
-    fn borrow(&mut self) -> MemberSearch<'_> {
-        match self {
-            Self::Lazy(finder) => MemberSearch::Lazy(finder),
-            Self::Optimal(collector) => MemberSearch::Optimal(collector),
-        }
     }
 }
 
@@ -2282,7 +2391,7 @@ impl BlockMatches {
 /// One match finder for a member's whole optimal parse, and the walk that asks
 /// it about each block once.
 ///
-/// The parse prices each block [`OPTIMAL_PARSE_PASSES`] times, but nothing the
+/// The parse prices each block more than once at most levels, but nothing the
 /// finder answers depends on the prices. Collecting the answers first and
 /// replaying them lets every pass after the first skip the finder entirely.
 ///
@@ -3002,8 +3111,7 @@ fn encode_lz_block_in_window(
     progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Vec<u8>> {
     let allowance = match &search {
-        MemberSearch::Fresh => Allowance::default(),
-        MemberSearch::Lazy(finder) => finder.allowance(),
+        MemberSearch::Fresh | MemberSearch::Lazy(_) => Allowance::default(),
         MemberSearch::Optimal(collector) => match &collector.finder {
             CollectorFinder::Packed(finder) => finder.allowance(),
             CollectorFinder::Tree(finder, _) => finder.allowance(),
@@ -3722,22 +3830,6 @@ impl OptimalWorkspace {
 /// floor and nine is what real blocks measure.
 const ESTIMATED_LITERAL_COST: i32 = 9;
 
-/// What the first pass's guess adds to a match of two or three bytes at a
-/// remembered distance. Few passes follow it, and one that finds tables built
-/// for more of these than pay keeps to them: guessed at the price of longer
-/// matches, they cost arrays of small integers more than they save.
-const GUESSED_SHORT_REPEAT: usize = 6;
-
-/// The same for one at a fresh distance, which would otherwise be guessed to
-/// cost less than literals that a block's own table codes in fewer bits.
-const GUESSED_SHORT_FRESH: usize = 4;
-
-/// The least bytes in a block whose first pass takes matches of two and three
-/// bytes at all. In a smaller one the codes they need can cost more than they
-/// save, and the passes after the first take them only where they are worth an
-/// unused symbol's price.
-const GUESSED_SHORT_BLOCK: usize = 16 * 1024;
-
 /// The price of a position no path has reached yet. Prices are signed so the
 /// parse compares them with plain signed vector compares. A path costs at most
 /// 15 bits a byte, which keeps every price of a block of up to
@@ -3745,8 +3837,8 @@ const GUESSED_SHORT_BLOCK: usize = 16 * 1024;
 const UNREACHED: i32 = i32::MAX / 2;
 const _: () = assert!(MAX_LZ_BLOCK_SIZE * 64 < UNREACHED as usize);
 
-/// How many times the optimal parse runs over a block. The first pass guesses
-/// prices; the rest reprice against the tables the pass before produced.
+/// How many passes the optimal parse makes over a block. The first is
+/// [`seed_tokens`]; the rest price against the tables the pass before produced.
 const OPTIMAL_PARSE_PASSES: usize = 3;
 
 /// What a symbol the first pass never used is assumed to cost. Reaching for
@@ -3825,10 +3917,6 @@ impl TokenPrices<'_> {
 struct OptimalMatchPrices {
     /// What a fresh distance's match length costs, by encoded length.
     new_lengths: LengthCosts,
-    /// What the length of a fresh match of two and of three bytes costs, by the
-    /// distance's length bonus. Longer matches can be coded as those lengths
-    /// too, and the first pass prices them apart.
-    short_fresh_lengths: [[i32; 2]; 2],
     /// `new_lengths` for the [`RELAX_GROUP`] shortest lengths, four and up, by
     /// the distance's length bonus. A length the bonus leaves too short to
     /// code costs [`UNREACHED`].
@@ -3913,20 +4001,9 @@ impl OptimalMatchPrices {
                 TokenPrices::code(prices.lengths.main[262 + slot])
             })
         });
-        let mut repeat_lengths = length_costs(|slot| {
+        let repeat_lengths = length_costs(|slot| {
             prices.map_or(0, |prices| TokenPrices::code(prices.lengths.length[slot]))
         });
-        // Within two bytes' reach the distance has no length bonus. Within
-        // three's it may have one, of a byte.
-        let mut short_fresh_lengths = [[new_lengths[2], new_lengths[3]], [0, new_lengths[2]]]
-            .map(|costs| costs.map(i32::from));
-        if prices.is_none() {
-            repeat_lengths[2] += GUESSED_SHORT_REPEAT as u8;
-            repeat_lengths[3] += GUESSED_SHORT_REPEAT as u8;
-            for cost in short_fresh_lengths.as_flattened_mut() {
-                *cost += GUESSED_SHORT_FRESH as i32;
-            }
-        }
         let repeats: [i32; 4] = std::array::from_fn(|index| {
             prices.map_or(5, |prices| {
                 TokenPrices::code(prices.lengths.main[258 + index]) as i32
@@ -3962,7 +4039,6 @@ impl OptimalMatchPrices {
                 })
             }),
             new_lengths,
-            short_fresh_lengths,
             short_repeat_lengths: std::array::from_fn(|lane| i32::from(repeat_lengths[lane + 4])),
             repeat_lengths,
             repeats,
@@ -4027,7 +4103,7 @@ impl OptimalMatchPrices {
         }
         if fresh != 0 {
             let run = self.fresh(recent, 0, fresh);
-            let price = run.base + self.short_fresh_lengths[run.bonus][length - 2];
+            let price = run.base + i32::from(self.new_lengths[length - run.bonus]);
             if price < best.0 {
                 best = (price, fresh);
             }
@@ -4551,8 +4627,8 @@ fn price_optimal_paths_with_state<const RING: bool>(
     let mut known_distance = 0usize;
     let mut known_end = 0usize;
     let mut near = NearArrivals::none();
-    let mut short_matches = (prices.is_some() || span >= GUESSED_SHORT_BLOCK)
-        .then(|| ShortMatches::new(combined, start));
+    // Guessed prices are too rough to tell which short matches pay.
+    let mut short_matches = prices.is_some().then(|| ShortMatches::new(combined, start));
     let mut paths = Arrivals {
         price,
         length: arrive_length,
@@ -4978,8 +5054,7 @@ fn encode_tokens_with_progress(
     progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Buffer<EncodeToken>> {
     let allowance = match &search {
-        MemberSearch::Fresh => Allowance::default(),
-        MemberSearch::Lazy(finder) => finder.allowance().clone(),
+        MemberSearch::Fresh | MemberSearch::Lazy(_) => Allowance::default(),
         MemberSearch::Optimal(collector) => match &collector.finder {
             CollectorFinder::Packed(finder) => finder.allowance(),
             CollectorFinder::Tree(finder, _) => finder.allowance().clone(),
@@ -5147,19 +5222,20 @@ fn lazy_tokens<T: From<EncodeToken>>(
     let start = block.start;
     let end = block.end;
 
-    let mut own;
-    let finder = match search {
-        MemberSearch::Lazy(finder) => finder,
+    let own;
+    let links = match search {
+        MemberSearch::Lazy(links) => links,
         _ => {
-            own = seeded_finder(combined, start..end, options, allowance)?;
-            &mut own
+            let reach = options.max_match_distance;
+            own = ChainLinks::build(combined, start.saturating_sub(reach)..end, reach, allowance)?;
+            &own
         }
     };
     if options.parses_greedily() {
         return greedy_tokens(
             combined,
             block,
-            finder,
+            links,
             options,
             distance_size,
             progress,
@@ -5167,21 +5243,24 @@ fn lazy_tokens<T: From<EncodeToken>>(
         );
     }
     let mut tokens = Buffer::new(allowance);
+    let mut short = ShortSearch::new(combined, &block, options, true);
     let mut pos = start;
     let mut state = EncoderMatchState::default();
     let mut next_report = 0usize;
     let mut pending_match: Option<MatchCandidate> = None;
-    // The scan decides only where the chain is walked; every position still
-    // goes into it.
+    // The scan decides only where matches are searched for beyond the
+    // remembered distances.
     let mut noise = NoiseScan::with_cells(start);
     while pos < end {
+        // Whether the search for this position walked its chain.
+        let mut chain = true;
         let candidate = pending_match.take().or_else(|| {
-            let chain = !noise.skips(combined, pos);
+            chain = !noise.skips(combined, pos);
             best_match_with(
                 combined,
                 pos,
                 end,
-                finder,
+                links,
                 options,
                 &state,
                 distance_size,
@@ -5193,7 +5272,7 @@ fn lazy_tokens<T: From<EncodeToken>>(
                 combined,
                 pos,
                 end,
-                finder,
+                links,
                 options,
                 &state,
                 distance_size,
@@ -5202,7 +5281,6 @@ fn lazy_tokens<T: From<EncodeToken>>(
             );
             if emit_literal {
                 tokens.push(T::from(EncodeToken::Literal(combined[pos])))?;
-                finder.insert(combined, pos);
                 pos += 1;
                 pending_match = cached_next;
                 continue;
@@ -5212,13 +5290,19 @@ fn lazy_tokens<T: From<EncodeToken>>(
             } = candidate;
             tokens.push(T::from(EncodeToken::Match { length, distance }))?;
             state.remember(length, distance);
-            for history_pos in pos..pos + length {
-                finder.insert(combined, history_pos);
-            }
+            pos += length;
+        } else if let Some((length, distance)) = chain
+            .then(|| {
+                let max_distance = pos.min(options.max_match_distance);
+                short.at(combined, pos, end - pos, &state, max_distance)
+            })
+            .flatten()
+        {
+            tokens.push(T::from(EncodeToken::Match { length, distance }))?;
+            state.remember(length, distance);
             pos += length;
         } else {
             tokens.push(T::from(EncodeToken::Literal(combined[pos])))?;
-            finder.insert(combined, pos);
             pos += 1;
         }
         let consumed = pos - start;
@@ -5238,11 +5322,6 @@ fn lazy_tokens<T: From<EncodeToken>>(
     Ok(tokens)
 }
 
-/// How many positions after a match's first the greedy parse puts into the
-/// finder. The rest of a long match is stepped over unhashed, which costs
-/// about a quarter of a percent on binaries and buys a tenth of the time.
-const GREEDY_INSERTED_PER_MATCH: usize = 16;
-
 /// The least score a greedy match must beat to be taken over a literal. A four
 /// byte match whose estimated cost is 16 bits or more goes out as literals,
 /// which leaves the next position free to start a longer one.
@@ -5253,14 +5332,17 @@ const GREEDY_MIN_SCORE: isize = 48;
 /// crossed in a fraction of the searches.
 const GREEDY_MISS_SHIFT: u32 = 7;
 
+/// After this many positions in a row without a match, the greedy parse stops
+/// looking for ones under four bytes.
+const GREEDY_SHORT_MISSES: usize = 32;
+
 /// The greedy parse: at each position the best of the remembered distances and
-/// the first `max_match_candidates` positions in the hash chain, taken without
-/// looking ahead. Matches enter the finder only partly; see
-/// [`GREEDY_INSERTED_PER_MATCH`].
+/// the first `max_match_candidates` positions of the hash chain, taken without
+/// looking ahead, or a shorter match at a remembered distance.
 fn greedy_tokens<T: From<EncodeToken>>(
     combined: &[u8],
     block: Range<usize>,
-    finder: &mut Rar50MatchFinder,
+    links: &ChainLinks,
     options: EncodeOptions,
     distance_size: usize,
     mut progress: Option<&mut dyn FnMut(usize) -> bool>,
@@ -5269,6 +5351,7 @@ fn greedy_tokens<T: From<EncodeToken>>(
     let start = block.start;
     let end = block.end;
     let mut tokens = Buffer::new(allowance);
+    let mut short = ShortSearch::new(combined, &block, options, false);
     let mut pos = start;
     let mut state = EncoderMatchState::default();
     let mut next_report = 0usize;
@@ -5279,14 +5362,15 @@ fn greedy_tokens<T: From<EncodeToken>>(
     while pos < end {
         if pos >= searchable_end || end - pos < 4 {
             tokens.push(T::from(EncodeToken::Literal(combined[pos])))?;
-            finder.insert(combined, pos);
             pos += 1;
             continue;
         }
         let max_length = (end - pos).min(MAX_ENCODER_MATCH_LENGTH);
         let max_distance = pos.min(options.max_match_distance);
         let here = word(pos);
-        let mut candidate = finder.insert_and_first(combined, pos);
+        let mut candidate = pos;
+        let mut step = links.back(pos);
+        let mut distance;
         let mut best = None;
         for &distance in &state.reps {
             if distance != 0 && distance <= max_distance && word(pos - distance) == here {
@@ -5295,8 +5379,9 @@ fn greedy_tokens<T: From<EncodeToken>>(
             }
         }
         let mut checked = 0;
-        while candidate != match_finder::NO_POSITION && checked < options.max_match_candidates {
-            let distance = pos - candidate;
+        while step != 0 && checked < options.max_match_candidates {
+            candidate -= step;
+            distance = pos - candidate;
             if distance > max_distance {
                 break;
             }
@@ -5305,9 +5390,7 @@ fn greedy_tokens<T: From<EncodeToken>>(
                 let length = match_length(combined, pos, distance, max_length);
                 consider_match_candidate(&mut best, &state, distance_size, length, distance);
             }
-            if checked < options.max_match_candidates {
-                candidate = finder.previous(candidate);
-            }
+            step = links.back(candidate);
         }
         match best {
             Some(MatchCandidate {
@@ -5317,14 +5400,21 @@ fn greedy_tokens<T: From<EncodeToken>>(
             }) if score > GREEDY_MIN_SCORE => {
                 tokens.push(T::from(EncodeToken::Match { length, distance }))?;
                 state.remember(length, distance);
-                let inserted_end = (pos + length)
-                    .min(pos + 1 + GREEDY_INSERTED_PER_MATCH)
-                    .min(searchable_end);
-                finder.insert_run(combined, pos + 1..inserted_end);
                 pos += length;
                 misses = 0;
             }
             _ => {
+                if misses < GREEDY_SHORT_MISSES {
+                    if let Some((length, distance)) =
+                        short.at(combined, pos, end - pos, &state, max_distance)
+                    {
+                        tokens.push(T::from(EncodeToken::Match { length, distance }))?;
+                        state.remember(length, distance);
+                        pos += length;
+                        misses += 1;
+                        continue;
+                    }
+                }
                 misses += 1;
                 let skipped = 1 + (misses >> GREEDY_MISS_SHIFT).min(end - pos - 1);
                 for &byte in &combined[pos..pos + skipped] {
@@ -5370,30 +5460,33 @@ fn optimal_tokens_for_matches<'a>(
         tokens: [tokens, next, best],
     } = scratch;
     let allowance = &workspace.price.allowance();
-    // The prices come from the Huffman tables, and the tables come from
-    // the parse, so the first pass has to guess. Each pass after it prices
-    // against what the pass before actually produced.
-    price_optimal_tokens::<EncodeToken, false>(
-        combined,
-        block.clone(),
-        options,
-        distance_size,
-        None,
-        matches,
-        workspace,
-        tokens,
-    )?;
-    let (mut tokens, mut next, mut best) = (tokens, next, best);
-    let mut lengths =
-        table_lengths_with_allowance(tokens, initial_filters, distance_size, allowance)?;
-    let mut best_bits = token_stream_bits(tokens, initial_filters, &lengths, distance_size)?;
-    // Without a collected match, every pass produces the same literals. Keep
-    // the first tables and stream validation before skipping the equal reparse.
+    // Without a collected match, every pass produces the same literals.
     let passes = if matches.runs.is_empty() {
         1
     } else {
         options.parse_passes.max(1)
     };
+    // The prices come from the Huffman tables, and the tables come from
+    // the parse. Each pass prices against what the pass before produced, and
+    // the first only has to give the next one tables. A lone one has to guess.
+    if passes > 1 {
+        seed_tokens(combined, block.clone(), options, matches, tokens)?;
+    } else {
+        price_optimal_tokens::<EncodeToken, false>(
+            combined,
+            block.clone(),
+            options,
+            distance_size,
+            None,
+            matches,
+            workspace,
+            tokens,
+        )?;
+    }
+    let (mut tokens, mut next, mut best) = (tokens, next, best);
+    let mut lengths =
+        table_lengths_with_allowance(tokens, initial_filters, distance_size, allowance)?;
+    let mut best_bits = token_stream_bits(tokens, initial_filters, &lengths, distance_size)?;
     let mut kept_best = false;
     for _ in 1..passes {
         let prices = TokenPrices {
@@ -5449,7 +5542,7 @@ fn lazy_match_decision(
     input: &[u8],
     pos: usize,
     end: usize,
-    finder: &Rar50MatchFinder,
+    links: &ChainLinks,
     options: EncodeOptions,
     state: &EncoderMatchState,
     distance_size: usize,
@@ -5461,7 +5554,7 @@ fn lazy_match_decision(
     }
     lazy_parse::defer(pos, end, options.lazy_lookahead, current, |at| {
         let chain = !noise.skips(input, at);
-        best_match_with(input, at, end, finder, options, state, distance_size, chain)
+        best_match_with(input, at, end, links, options, state, distance_size, chain)
     })
 }
 
@@ -5470,12 +5563,12 @@ fn best_match(
     input: &[u8],
     pos: usize,
     end: usize,
-    finder: &Rar50MatchFinder,
+    links: &ChainLinks,
     options: EncodeOptions,
     state: &EncoderMatchState,
     distance_size: usize,
 ) -> Option<MatchCandidate> {
-    best_match_with(input, pos, end, finder, options, state, distance_size, true)
+    best_match_with(input, pos, end, links, options, state, distance_size, true)
 }
 
 /// The best match at `pos`, from the remembered distances and, when `chain`
@@ -5485,7 +5578,7 @@ fn best_match_with(
     input: &[u8],
     pos: usize,
     end: usize,
-    finder: &Rar50MatchFinder,
+    links: &ChainLinks,
     options: EncodeOptions,
     state: &EncoderMatchState,
     distance_size: usize,
@@ -5496,9 +5589,8 @@ fn best_match_with(
     if options.max_match_candidates == 0 || max_distance == 0 || max_length < 4 {
         return None;
     }
-    let mut best = None;
+    let mut best: Option<MatchCandidate> = None;
 
-    let mut checked = 0usize;
     for distance in state.reps {
         // Remembered matches were admitted under this same distance limit at
         // an earlier position, so only unfilled repeat slots need skipping.
@@ -5514,30 +5606,33 @@ fn best_match_with(
         }
     }
 
-    if chain {
-        let mut candidate = finder.first(input, pos);
-        while candidate != match_finder::NO_POSITION {
-            let distance = pos - candidate;
-            if distance > max_distance {
+    if chain && best.is_none_or(|best| best.length < max_length) {
+        // A candidate further back only improves on the best so far when it is
+        // longer. The last four bytes of what that takes are compared first.
+        let probe_at = |best: Option<MatchCandidate>| best.map_or(0, |best| best.length - 3);
+        let word = |at: usize| u32::from_le_bytes(input[at..at + 4].try_into().unwrap());
+        let mut offset = probe_at(best);
+        let mut wanted = word(pos + offset);
+        let mut candidate = pos;
+        for _ in 0..options.max_match_candidates {
+            let step = links.back(candidate);
+            candidate -= step;
+            if step == 0 || pos - candidate > max_distance {
                 break;
             }
-            checked += 1;
-            // A candidate can only improve on the current best when it matches at
-            // least one byte past the best length, so probe that byte first.
-            let best_length = best.map_or(0, |best: MatchCandidate| best.length);
-            if best_length == 0 || input[candidate + best_length] == input[pos + best_length] {
-                let length = match_length(input, pos, distance, max_length);
-                consider_match_candidate(&mut best, state, distance_size, length, distance);
+            if word(candidate + offset) != wanted {
+                continue;
             }
+            let distance = pos - candidate;
+            let length = match_length(input, pos, distance, max_length);
+            consider_match_candidate(&mut best, state, distance_size, length, distance);
             if let Some(best) = best {
                 if best.length == max_length || best.length >= options.nice() {
                     break;
                 }
             }
-            if checked >= options.max_match_candidates {
-                break;
-            }
-            candidate = finder.previous(candidate);
+            offset = probe_at(best);
+            wanted = word(pos + offset);
         }
     }
     best
@@ -5587,9 +5682,7 @@ fn estimated_match_cost(
         .any(|&repeat_distance| repeat_distance == distance && repeat_distance != 0)
     {
         let (length_slot, _) = length_slot_for_match(length)?;
-        return Ok(5
-            + usize::from(length_slot_extra_bits(length_slot))
-            + if length < 4 { GUESSED_SHORT_REPEAT } else { 0 });
+        return Ok(5 + usize::from(length_slot_extra_bits(length_slot)));
     }
 
     let (distance_slot, _) = distance_slot_for_match(distance, distance_size)?;
@@ -5599,8 +5692,7 @@ fn estimated_match_cost(
     let (length_slot, _) = length_slot_for_match(encoded_length)?;
     Ok(10
         + usize::from(length_slot_extra_bits(length_slot))
-        + distance_slot_bit_count(distance_slot)?
-        + if length < 4 { GUESSED_SHORT_FRESH } else { 0 })
+        + distance_slot_bit_count(distance_slot)?)
 }
 
 fn length_slot_for_match(length: usize) -> Result<(usize, usize)> {
