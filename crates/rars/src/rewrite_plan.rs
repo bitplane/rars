@@ -3,6 +3,7 @@
 use crate::builder::CopiedData;
 use crate::extract_engine::{walk_selected_volumes, Arriving, VolumeSet};
 use crate::output_links::is_legacy_symlink_member;
+use crate::volume_order::VolumeOrder;
 use crate::{
     filename, Archive, ArchiveFamily, ArchiveMemberDetail, ArchiveReadOptions, ArchiveVersion,
     AttrSource, Builder, EntrySource, Error, Result, RewriteStaging,
@@ -54,6 +55,9 @@ impl Archive {
             })
             .collect::<Result<Vec<_>>>()?;
         let members = self.volume_set_members(later_volumes)?;
+        if !options.salvage {
+            self.check_whole_set(later_volumes)?;
+        }
         let mut links = self.set_symlink_targets(later_volumes, &members, options)?;
         let inner = if preserve {
             self.preserving_builder(password)?
@@ -178,6 +182,20 @@ impl Archive {
             }
         }
         Ok((builder.allow_duplicate_names(false), payloads))
+    }
+
+    /// Refuses a set with a volume missing where no member is split, which its members don't show.
+    fn check_whole_set(&self, later_volumes: &[Archive]) -> Result<()> {
+        let mut order = VolumeOrder::after(self);
+        for (index, volume) in later_volumes.iter().enumerate() {
+            order
+                .next(volume)
+                .map_err(|error| error.in_volume(index + 1))?;
+        }
+        if later_volumes.last().unwrap_or(self).has_next_volume() == Some(true) {
+            return Err(Error::MissingVolume.in_volume(later_volumes.len() + 1));
+        }
+        Ok(())
     }
 
     /// The targets of the legacy symlinks among `members`, this set's, by their place there.

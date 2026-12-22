@@ -103,7 +103,9 @@ mod parallel;
 mod parse_budget;
 mod parse_source;
 mod partial_volumes;
-pub use partial_volumes::{drop_incomplete_members, IncompleteMember, MissingPart};
+pub use partial_volumes::{
+    drop_incomplete_members, drop_leading_fragment, IncompleteMember, MissingPart,
+};
 #[doc(hidden)]
 pub mod password_check;
 #[cfg(any(feature = "write", feature = "recovery"))]

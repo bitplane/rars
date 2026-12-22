@@ -1048,6 +1048,205 @@ fn volume_set_staging_passes_over_a_damaged_member_that_is_not_wanted() {
     );
 }
 
+/// A set of `first`, `large` and `last`, with `large` split over it and damaged in volume 2.
+fn damaged_set(version: ArchiveVersion, solid: bool) -> Vec<Vec<u8>> {
+    let mut builder = Builder::new(version).solid(solid).volume_size(Some(8192));
+    for (name, data) in [
+        (&b"first"[..], b"first payload".to_vec()),
+        (b"large", xorshift(20_000, 5)),
+        (b"last", b"last payload".to_vec()),
+    ] {
+        builder
+            .add_bytes(name.to_vec(), data, None, Some(0o100644))
+            .unwrap();
+    }
+    let mut volumes = builder.build_volumes(None).unwrap();
+    assert!(volumes.len() > 2);
+    volumes[1][4096] ^= 1;
+    volumes
+}
+
+/// Rewrites a set to one RAR 5 archive at `output`, without the member named `dropped`.
+fn rewrite_set(volumes: &[Vec<u8>], dropped: &[u8], output: &std::path::Path) -> rars::Result<()> {
+    let root = scratch::case("rewrite-set-without");
+    let options = ArchiveReadOptions::default();
+    let volumes: Vec<_> = volumes
+        .iter()
+        .map(|bytes| ArchiveReader::read_owned(bytes.clone()).unwrap())
+        .collect();
+    let (first, later) = volumes.split_first().unwrap();
+    let (mut builder, mut payloads) = first.rewrite_builder(later, options, false)?;
+    let ids: Vec<_> = builder
+        .member_ids()
+        .zip(builder.names())
+        .filter(|&(_, name)| name == dropped)
+        .map(|(id, _)| id)
+        .collect();
+    builder.remove_by_ids(&ids)?;
+    payloads.retain(|payload| !ids.contains(&payload.id));
+    first.with_rewrite_payloads(
+        later,
+        &payloads,
+        options,
+        &RewriteStaging {
+            directory: root.to_path_buf(),
+            max_staged_bytes: u64::MAX,
+        },
+        None,
+        &mut builder,
+        |builder| builder.write_to_path(output, None),
+    )
+}
+
+#[test]
+fn a_damaged_split_member_that_is_not_wanted_is_passed_over() {
+    let root = scratch::case("rewrite-damaged-split");
+    let output = root.join("out.rar");
+    for version in [
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let mut volumes = damaged_set(version, false);
+        let link = version == ArchiveVersion::Rar29;
+        if link {
+            // Conversion reads the links before it knows what is wanted.
+            edit_legacy_header(volumes.last_mut().unwrap(), b"last", |header| {
+                header[28..32].copy_from_slice(&0o120777u32.to_le_bytes());
+            });
+        }
+        rewrite_set(&volumes, b"large", &output).unwrap();
+        let written = ArchiveReader::read_path(&output).unwrap();
+        let names: Vec<_> = written.members().map(|m| m.meta.name.clone()).collect();
+        assert_eq!(names, [&b"first"[..], b"last"], "{version}");
+        assert_eq!(
+            written.read_member(b"first", None).unwrap().unwrap(),
+            b"first payload"
+        );
+        if link {
+            let last = written.members().nth(1).unwrap();
+            let target = &last.supported_redirection().unwrap().target_name;
+            assert_eq!(target, b"last payload");
+        } else {
+            let last = written.read_member(b"last", None).unwrap().unwrap();
+            assert_eq!(last, b"last payload", "{version}");
+        }
+
+        let volumes: Vec<_> = volumes
+            .into_iter()
+            .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
+            .collect();
+        assert_eq!(
+            rars::read_volume_members_at(&volumes, &[2, 0], None).unwrap(),
+            [
+                Some(b"last payload".to_vec()),
+                Some(b"first payload".to_vec())
+            ],
+            "{version}"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn a_split_member_that_is_not_wanted_needs_no_password() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let mut builder = Builder::new(version).volume_size(Some(8192));
+        for (name, data) in [
+            (&b"locked"[..], xorshift(20_000, 5)),
+            (b"open", b"open payload".to_vec()),
+        ] {
+            builder.add_bytes(name.to_vec(), data, None, None).unwrap();
+        }
+        builder
+            .set_entry_encryption(b"locked", Some(b"password".to_vec()), None)
+            .unwrap();
+        let volumes: Vec<_> = builder
+            .build_volumes(None)
+            .unwrap()
+            .into_iter()
+            .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
+            .collect();
+        assert_eq!(
+            rars::read_volume_members_at(&volumes, &[1], None).unwrap(),
+            [Some(b"open payload".to_vec())],
+            "{version}"
+        );
+        let error = rars::read_volume_members_at(&volumes, &[0], None).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PasswordRequired, "{version}");
+    }
+}
+
+/// Three volumes of one whole member each, so no split shows that one is missing.
+fn set_without_splits(version: ArchiveVersion) -> Vec<Vec<u8>> {
+    (7900..8192)
+        .find_map(|len| {
+            let mut builder = Builder::new(version).store(true).volume_size(Some(8192));
+            for name in [b"a", b"b", b"c"] {
+                builder
+                    .add_bytes(name.to_vec(), xorshift(len, 7), None, None)
+                    .unwrap();
+            }
+            let volumes = builder.build_volumes(None).unwrap();
+            let whole = volumes.len() == 3
+                && volumes.iter().all(|bytes| {
+                    let volume = ArchiveReader::read_owned(bytes.clone()).unwrap();
+                    let members: Vec<_> = volume.members().collect();
+                    matches!(&members[..], [member]
+                        if !member.meta.is_split_before && !member.meta.is_split_after)
+                });
+            whole.then_some(volumes)
+        })
+        .expect("a size that fills a volume")
+}
+
+#[test]
+fn a_damaged_set_is_rewritten_whole_or_not_at_all() {
+    let root = scratch::case("rewrite-damaged-set");
+    let output = root.join("out.rar");
+    let refused = |volumes: &[Vec<u8>], dropped: &[u8], case: &str| {
+        std::fs::write(&output, b"as it was").unwrap();
+        let error = rewrite_set(volumes, dropped, &output).unwrap_err();
+        assert_eq!(std::fs::read(&output).unwrap(), b"as it was", "{case}");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "{case}");
+        error
+    };
+    for version in [
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        for (solid, dropped) in [(false, &b"first"[..]), (true, b"first"), (true, b"large")] {
+            let case = format!(
+                "{version}, solid={solid}, dropped {}",
+                dropped.escape_ascii()
+            );
+            let volumes = damaged_set(version, solid);
+            let error = refused(&volumes, dropped, &case);
+            assert_eq!(error.kind(), ErrorKind::ChecksumMismatch, "{case}: {error}");
+            assert_eq!(error.volume_index(), Some(1), "{case}: {error}");
+            assert!(error.to_string().contains("'large'"), "{case}: {error}");
+
+            let error = refused(&volumes[..volumes.len() - 1], dropped, &case);
+            assert_eq!(*error.root_cause(), Error::MissingVolume, "{case}");
+            assert_eq!(error.volume_index(), Some(volumes.len() - 1), "{case}");
+        }
+    }
+    // RAR 1.5 and 2.0 volumes have no end block to say that another follows.
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let case = version.to_string();
+        let mut volumes = set_without_splits(version);
+        let error = refused(&volumes[..2], b"a", &case);
+        assert_eq!(*error.root_cause(), Error::MissingVolume, "{case}");
+        assert_eq!(error.volume_index(), Some(2), "{case}");
+        volumes.remove(1);
+        let error = refused(&volumes, b"c", &case);
+        assert_eq!(*error.root_cause(), Error::VolumeOutOfOrder, "{case}");
+        assert_eq!(error.volume_index(), Some(1), "{case}");
+    }
+}
+
 /// The link comes after a member split across volumes, which its solid history needs whole.
 #[test]
 fn a_solid_legacy_set_with_a_symlink_is_converted() {
