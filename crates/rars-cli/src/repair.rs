@@ -1,6 +1,7 @@
 use crate::cli::RepairArgs;
 use crate::password::{classify_rars_error, with_password_prompt};
 use crate::progress::CliProgress;
+use crate::stdout::say;
 use crate::volumes::{refuse_existing, refuse_existing_set};
 use crate::{interrupt, resolve_password_args, CliError, CliResult};
 use rars::{Error, VolumeRepair, VolumeRepairState};
@@ -65,9 +66,9 @@ fn print_repair_report(path: &Path, report: rars::RecoveryRepairReport) {
         actions.push("rebuilt archive end");
     }
     if actions.is_empty() {
-        println!("no repair needed; wrote {path}");
+        say!("no repair needed; wrote {path}");
     } else {
-        println!("{}; wrote {path}", actions.join(", "));
+        say!("{}; wrote {path}", actions.join(", "));
     }
 }
 
@@ -108,11 +109,11 @@ fn cmd_repair_volumes(paths: &[PathBuf], overwrite: bool, progress: &CliProgress
             rars::publish::write_file(&path, volume.data)?;
             let path = path.display();
             match volume.state {
-                VolumeRepairState::Rebuilt => println!("repaired {path}"),
+                VolumeRepairState::Rebuilt => say!("repaired {path}"),
                 VolumeRepairState::Unchecked => {
-                    println!("copied {path} unchecked: nothing in the set can verify it")
+                    say!("copied {path} unchecked: nothing in the set can verify it")
                 }
-                _ => println!("copied {path}"),
+                _ => say!("copied {path}"),
             }
             Ok(())
         })

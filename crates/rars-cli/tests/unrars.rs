@@ -3,8 +3,13 @@
 // Tests still build archives with the deprecated per-family writers and parsers.
 #![allow(deprecated)]
 
+#[cfg(unix)]
+#[path = "support/closed_pipe.rs"]
+mod closed_pipe;
 #[path = "support/scratch.rs"]
 mod scratch;
+#[cfg(unix)]
+use closed_pipe::{into_closed_pipe, write_archive_with_long_output};
 use rars::{ArchiveVersion, Builder};
 use std::ffi::OsStr;
 use std::fs;
@@ -2787,57 +2792,13 @@ fn listings_show_rar5_times_in_local_time() {
     }
 }
 
-/// Runs `unrars` with stdout piped, reads `keep` bytes of it, then closes
-/// the pipe, as `| head -c` does. Returns the exit code and stderr.
-#[cfg(unix)]
-fn unrars_into_closed_pipe(dir: &Path, args: &[&str], keep: usize) -> (Option<i32>, String) {
-    use std::io::Read;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_unrars"))
-        .current_dir(dir)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut kept = vec![0; keep];
-    stdout.read_exact(&mut kept).unwrap();
-    drop(stdout);
-    let output = child.wait_with_output().unwrap();
-    (output.status.code(), stderr(&output))
-}
-
 /// Issue #574: a reader that closes stdout early ends the run quietly, with
 /// the status a shell gives a process SIGPIPE kills, never a panic.
-///
-/// Every command must write well past any pipe buffer (64 KiB by default,
-/// up to 1 MiB on a resized Linux pipe), or it can finish and exit 0 before
-/// the reader closes the pipe (#591). The names alone come to about 4 MB.
 #[cfg(unix)]
 #[test]
 fn a_closed_stdout_ends_the_run_quietly() {
     let dir = scratch::case("unrars-broken-pipe");
-    let big: Vec<u8> = (0..4_000_000u32).map(|n| (n * 13 % 251) as u8).collect();
-    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
-    builder
-        .add_bytes(b"big.bin".to_vec(), big, None, None)
-        .unwrap();
-    // Long names rather than more members: the builder's duplicate check is
-    // quadratic. Components stay short of eCryptfs' 143-byte name limit, and
-    // the index comes first so that check stops early.
-    let pad = "n".repeat(100);
-    for index in 0..10_000 {
-        builder
-            .add_bytes(
-                format!("many/{index:05}/{pad}/{pad}/{pad}/{pad}.txt").into_bytes(),
-                b"x\n".to_vec(),
-                None,
-                None,
-            )
-            .unwrap();
-    }
-    builder.write_to_path(&dir.join("big.rar"), None).unwrap();
+    write_archive_with_long_output(&dir.join("big.rar"));
     for args in [
         &["p", "-inul", "big.rar", "big.bin"][..],
         &["p", "big.rar", "big.bin"],
@@ -2847,7 +2808,7 @@ fn a_closed_stdout_ends_the_run_quietly() {
         &["t", "big.rar"],
         &["x", "-o+", "big.rar", "out/"],
     ] {
-        let (code, errors) = unrars_into_closed_pipe(&dir, args, 100);
+        let (code, errors) = into_closed_pipe(env!("CARGO_BIN_EXE_unrars"), &dir, args, 100);
         assert_eq!(code, Some(141), "{args:?}: {errors}");
         assert!(errors.is_empty(), "{args:?}: {errors}");
     }

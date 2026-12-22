@@ -17,6 +17,7 @@ mod output;
 mod password;
 mod progress;
 mod repair;
+mod stdout;
 mod unrars;
 use rars::timestamp as time;
 pub use unrars::{unrars_main, unrars_run};
@@ -50,6 +51,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use stdout::say;
 use time::format_filetime_utc;
 use volumes::{refuse_existing_set, sort_volume_paths, split_at_gaps};
 
@@ -58,7 +60,20 @@ const RAR50_STRUCTURAL_RR_WARNING: &str =
 
 #[doc(hidden)]
 pub fn rars_main() {
-    if let Err(err) = run() {
+    let cli = cli::parse();
+    let only_prints = matches!(cli.command, Command::Info(_) | Command::Test(_));
+    let result = run(cli);
+    let unwritten = stdout::finish();
+    if only_prints && stdout::closed() {
+        std::process::exit(stdout::BROKEN_PIPE);
+    }
+    let result = result.and_then(|()| match unwritten {
+        Some(err) => Err(CliError::general(format!(
+            "failed to write to stdout: {err}"
+        ))),
+        None => Ok(()),
+    });
+    if let Err(err) = result {
         eprintln!("error: {err}");
         std::process::exit(err.exit_code());
     }
@@ -82,8 +97,7 @@ impl From<rars::Error> for CliError {
     }
 }
 
-fn run() -> CliResult<()> {
-    let cli = cli::parse();
+fn run(cli: cli::Cli) -> CliResult<()> {
     configure_threads(cli.threads)?;
     match cli.command {
         Command::Info(args) => cmd_info(args),
@@ -163,7 +177,7 @@ fn cmd_info(args: InfoArgs) -> CliResult<()> {
             let path = path_display.as_ref();
             let family = archive.family();
             if args.verbose {
-                println!("{path}: {family:?} at offset {}", archive.sfx_offset());
+                say!("{path}: {family:?} at offset {}", archive.sfx_offset());
             } else {
                 print_terse_header(path, &archive);
             }
@@ -206,9 +220,9 @@ fn print_terse_header(path: &str, archive: &DetectedArchive) {
     };
     let sfx_offset = archive.sfx_offset();
     if sfx_offset > 0 {
-        println!("{path}: {label} (SFX, payload at offset {sfx_offset})");
+        say!("{path}: {label} (SFX, payload at offset {sfx_offset})");
     } else {
-        println!("{path}: {label}");
+        say!("{path}: {label}");
     }
 }
 
@@ -236,12 +250,12 @@ fn print_comment(indent: &str, bytes: &[u8]) {
         return;
     }
     if rendered.contains('\n') {
-        println!("{indent}Comment:");
+        say!("{indent}Comment:");
         for line in rendered.lines() {
-            println!("{indent}  {line}");
+            say!("{indent}  {line}");
         }
     } else {
-        println!("{indent}Comment: {rendered}");
+        say!("{indent}Comment: {rendered}");
     }
 }
 
@@ -265,9 +279,9 @@ where
         .max()
         .expect("entry table is nonempty")
         .max(6);
-    println!("  {:>size_w$}  {:>pack_w$}  Name", "Size", "Packed");
+    say!("  {:>size_w$}  {:>pack_w$}  Name", "Size", "Packed");
     for (unp, pack, name) in &rows {
-        println!("  {unp:>size_w$}  {pack:>pack_w$}  {name}");
+        say!("  {unp:>size_w$}  {pack:>pack_w$}  {name}");
     }
 }
 
@@ -328,10 +342,10 @@ fn info_terse(
         _ => None,
     } {
         if let Some(name) = &metadata.name {
-            println!("  Archive name: {}", display_bytes_lossy(name));
+            say!("  Archive name: {}", display_bytes_lossy(name));
         }
         if let Some(creation_time) = metadata.creation_time {
-            println!("  Created: {}", format_filetime_utc(creation_time));
+            say!("  Created: {}", format_filetime_utc(creation_time));
         }
     }
     if let Some(comment) = comment {
@@ -362,7 +376,7 @@ fn info_terse(
                 .map(|sub| format!("{:?}", sub.kind))
                 .collect();
             if !kinds.is_empty() {
-                println!("  Subblocks: {}", kinds.join(", "));
+                say!("  Subblocks: {}", kinds.join(", "));
             }
         }
         DetectedArchive::Rar50Plus(archive) => {
@@ -373,7 +387,7 @@ fn info_terse(
                 .map(|service| service_label(&service.name))
                 .collect();
             if !names.is_empty() {
-                println!("  Services: {}", names.join(", "));
+                say!("  Services: {}", names.join(", "));
             }
         }
         _ => {}
@@ -387,12 +401,14 @@ fn info_rar13_verbose(
     comment: Option<&[u8]>,
     options: ArchiveReadOptions<'_>,
 ) -> CliResult<()> {
-    println!(
+    say!(
         "  rar13 main: flags={:#04x} head_size={} sfx_offset={}",
-        archive.main.flags, archive.main.head_size, archive.sfx_offset
+        archive.main.flags,
+        archive.main.head_size,
+        archive.sfx_offset
     );
     if archive.main.has_archive_comment() {
-        println!(
+        say!(
             "  archive comment extension: {} bytes{}",
             archive.main.extra.len(),
             if archive.main.has_packed_comment() {
@@ -403,20 +419,20 @@ fn info_rar13_verbose(
         );
     }
     if let Some(comment) = comment {
-        println!("  comment: {}", display_bytes_lossy(comment));
+        say!("  comment: {}", display_bytes_lossy(comment));
     }
     if let Some(av) = archive
         .authenticity_verification()
         .map_err(|err| format!("failed to parse authenticity verification in '{path}': {err}"))?
     {
-        println!(
+        say!(
             "  authenticity verification: structural size={} cipher_body={} status=not-cryptographically-verified",
             av.size,
             av.cipher_body.len()
         );
     }
     for (index, entry) in archive.entries.iter().enumerate() {
-        println!(
+        say!(
             "  #{index}: {} pack={} unp={} method={} flags={:#04x} attr={:#04x} checksum={:#06x}",
             display_legacy_name(&entry.name, false, options.legacy_name_encoding)?,
             entry.header.pack_size,
@@ -432,7 +448,7 @@ fn info_rar13_verbose(
                 display_text(entry.name_lossy())
             )
         })? {
-            println!("    comment: {}", display_bytes_lossy(&comment));
+            say!("    comment: {}", display_bytes_lossy(&comment));
         }
     }
     Ok(())
@@ -444,15 +460,17 @@ fn info_rar15_40_verbose(
     comment: Option<&[u8]>,
     options: ArchiveReadOptions<'_>,
 ) -> CliResult<()> {
-    println!(
+    say!(
         "  rar15-40 main: flags={:#06x} head_size={} sfx_offset={}",
-        archive.main.flags, archive.main.head_size, archive.sfx_offset
+        archive.main.flags,
+        archive.main.head_size,
+        archive.sfx_offset
     );
     if let Some(comment) = comment {
-        println!("  comment: {}", display_bytes_lossy(comment));
+        say!("  comment: {}", display_bytes_lossy(comment));
     }
     for (index, file) in archive.files().enumerate() {
-        println!(
+        say!(
             "  #{index}: {} pack={} unp={} method={:#04x} flags={:#06x} attr={:#010x} crc={:#010x} ver={}",
             display_legacy_name(&file.name, file.name_is_unicode(), options.legacy_name_encoding)?,
             file.pack_size,
@@ -469,11 +487,11 @@ fn info_rar15_40_verbose(
                 display_text(file.name_lossy())
             )
         })? {
-            println!("    comment: {}", display_bytes_lossy(&comment));
+            say!("    comment: {}", display_bytes_lossy(&comment));
         }
     }
     for sub in archive.new_subs() {
-        println!(
+        say!(
             "  subblock: {:?} {} pack={} unp={} method={:#04x} flags={:#06x}",
             sub.kind,
             display_text(sub.name_lossy()),
@@ -498,23 +516,25 @@ fn service_label(name: &[u8]) -> String {
 }
 
 fn info_rar50_verbose(archive: &rars::rar50::Archive, comment: Option<&[u8]>) -> CliResult<()> {
-    println!(
+    say!(
         "  rar50 main: flags={:#06x} header_size={} sfx_offset={}",
-        archive.main.archive_flags, archive.main.block.header_size, archive.sfx_offset
+        archive.main.archive_flags,
+        archive.main.block.header_size,
+        archive.sfx_offset
     );
     if let Some(metadata) = archive.main.archive_metadata() {
         if let Some(name) = &metadata.name {
-            println!("  archive name: {}", display_bytes_lossy(name));
+            say!("  archive name: {}", display_bytes_lossy(name));
         }
         if let Some(creation_time) = metadata.creation_time {
-            println!(
+            say!(
                 "  archive creation time: {} ({creation_time:#018x})",
                 format_filetime_utc(creation_time)
             );
         }
     }
     if let Some(comment) = comment {
-        println!("  comment: {}", display_bytes_lossy(comment));
+        say!("  comment: {}", display_bytes_lossy(comment));
     }
     for (index, file) in archive.files().enumerate() {
         let compression_info = file.decoded_compression_info().map_err(|err| {
@@ -523,7 +543,7 @@ fn info_rar50_verbose(archive: &rars::rar50::Archive, comment: Option<&[u8]>) ->
                 display_text(file.name_lossy())
             )
         })?;
-        println!(
+        say!(
             "  #{index}: {} pack={} unp={} algo={} method={} solid={} dict={} flags={:#06x} attr={:#010x} crc={}",
             display_text(file.name_lossy()),
             file.packed_size(),
@@ -539,7 +559,7 @@ fn info_rar50_verbose(archive: &rars::rar50::Archive, comment: Option<&[u8]>) ->
                 .unwrap_or_else(|| "none".to_string())
         );
         if let Some(redirection) = &file.redirection {
-            println!(
+            say!(
                 "       redirection: type={} flags={:#x} target={}",
                 redirection.redirection_type,
                 redirection.flags,
@@ -553,7 +573,7 @@ fn info_rar50_verbose(archive: &rars::rar50::Archive, comment: Option<&[u8]>) ->
             suppressed_archive_cmt = false;
             continue;
         }
-        println!(
+        say!(
             "  service: {} pack={} unp={} flags={:#06x}",
             display_text(service.name_lossy()),
             service.packed_size(),
@@ -880,7 +900,7 @@ fn test_volume_run(
     let handler = |member: &rars::ArchiveMember, error: &rars::Error| damaged.handle(member, error);
     let tested = |meta: &rars::ExtractedEntryMeta| {
         damaged.testing(meta);
-        Ok(())
+        stdout::check()
     };
     let verified = || damaged.verified();
     ensure_password_for_archives_extract(archives, password)?;
@@ -1147,23 +1167,29 @@ fn cmd_extract(mut args: ExtractArgs, progress: &Arc<ReadProgress>) -> CliResult
     drop(held);
     progress.finish();
     // Buffered, so the listing is a few writes rather than one per entry.
-    let listed =
-        |err: std::io::Error| CliError::general(format!("failed to list extracted entries: {err}"));
-    let mut listing = std::io::BufWriter::new(std::io::stdout().lock());
-    for output in &outputs {
-        match output.path.strip_prefix(&out_dir) {
-            Ok(relative) if relative != output.stored => writeln!(
-                listing,
-                "x {} -> {}",
-                display_bytes_lossy(&output.name),
-                relative.display()
-            ),
-            _ => writeln!(listing, "x {}", display_bytes_lossy(&output.name)),
+    let list = || -> std::io::Result<()> {
+        let mut listing = std::io::BufWriter::new(std::io::stdout().lock());
+        for output in &outputs {
+            match output.path.strip_prefix(&out_dir) {
+                Ok(relative) if relative != output.stored => writeln!(
+                    listing,
+                    "x {} -> {}",
+                    display_bytes_lossy(&output.name),
+                    relative.display()
+                ),
+                _ => writeln!(listing, "x {}", display_bytes_lossy(&output.name)),
+            }?;
         }
-        .map_err(listed)?;
+        listing.flush()
+    };
+    // The files are all there, so a reader that has gone is no failure.
+    if let Err(err) = list().inspect_err(stdout::note_error) {
+        if !stdout::closed() {
+            return Err(CliError::general(format!(
+                "failed to list extracted entries: {err}"
+            )));
+        }
     }
-    listing.flush().map_err(listed)?;
-    drop(listing);
     passed_over.password_result(&paths)?;
     if skipped_links > 0 {
         return Err(CliError::general(format!(

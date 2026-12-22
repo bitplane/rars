@@ -506,8 +506,12 @@ pub(crate) fn parse() -> Cli {
             let message = err.to_string();
             match err.kind() {
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                    print!("{message}");
-                    std::process::exit(0);
+                    crate::stdout::write(format_args!("{message}"));
+                    let failed = crate::stdout::finish();
+                    if let Some(err) = &failed {
+                        eprintln!("error: failed to write to stdout: {err}");
+                    }
+                    std::process::exit(i32::from(failed.is_some()));
                 }
                 _ => {
                     eprint!("{message}");

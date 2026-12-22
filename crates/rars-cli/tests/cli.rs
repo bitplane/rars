@@ -1,6 +1,9 @@
 // Tests still build archives with the deprecated per-family writers and parsers.
 #![allow(deprecated)]
 
+#[cfg(unix)]
+#[path = "support/closed_pipe.rs"]
+mod closed_pipe;
 #[path = "support/process.rs"]
 mod process;
 #[path = "support/scratch.rs"]
@@ -7639,5 +7642,50 @@ fn legacy_volume_sets_hold_several_inputs_including_rar_sets() {
                 .unwrap();
             assert!(result.status.success(), "{format}: {}", stderr(&result));
         }
+    }
+}
+
+/// Commands that only print stop quietly, with the status a shell gives a
+/// process SIGPIPE kills. Those that write files finish them.
+#[cfg(unix)]
+#[test]
+fn a_closed_stdout_never_panics() {
+    let dir = scratch::case("rars-broken-pipe");
+    closed_pipe::write_archive_with_long_output(&dir.join("big.rar"));
+    for (args, expected) in [
+        (&["info", "big.rar"][..], 141),
+        (&["test", "big.rar"], 141),
+        (&["x", "big.rar", "out"], 0),
+    ] {
+        let program = env!("CARGO_BIN_EXE_rars");
+        let (code, errors) = closed_pipe::into_closed_pipe(program, &dir, args, 100);
+        assert_eq!(code, Some(expected), "{args:?}: {errors}");
+        assert!(errors.is_empty(), "{args:?}: {errors}");
+    }
+    assert_eq!(fs::read_dir(dir.join("out/many")).unwrap().count(), 10_000);
+}
+
+/// Output that couldn't be written is an error, not a success.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_behind_stdout_is_an_error() {
+    let archive = fixture_rar15_40("rar300/rev_oldstyle.part1.rar");
+    for args in [&["info"][..], &["--help"]] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rars"));
+        command.args(args);
+        if args == ["info"] {
+            command.arg(&archive);
+        }
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let output = command.stdout(full).output().unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {errors}");
+        assert!(
+            errors.starts_with("error: failed to write to stdout: No space left"),
+            "{args:?}: {errors}"
+        );
     }
 }

@@ -1,4 +1,5 @@
 use crate::progress::ReadProgress;
+use crate::stdout::say;
 use rars::{Archive as DetectedArchive, ExtractedEntryMeta};
 use std::path::Path;
 
@@ -10,7 +11,7 @@ pub(crate) fn print_ok_entry(entry: &ExtractedEntryMeta) {
 }
 
 pub(crate) fn print_ok_name(name: &[u8], is_directory: bool) {
-    println!(
+    say!(
         "OK {}{}",
         display_archive_bytes(name),
         if is_directory { "/" } else { "" }
