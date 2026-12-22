@@ -2142,6 +2142,20 @@ struct Wanted<'i> {
     older: Mutex<HashSet<Vec<u8>>>,
     /// Members chosen so far that the command makes something of.
     matched: AtomicUsize,
+    named: Mutex<Named>,
+    /// A chosen member is being read: it hasn't verified or failed yet.
+    reading: AtomicBool,
+}
+
+/// What a run has found of the files it names.
+#[derive(Default)]
+struct Named {
+    /// The masks a file has been found for, by their place in the command.
+    masks: HashSet<usize>,
+    /// Files found: a name given twice waits for a second, as unrar does.
+    files: usize,
+    /// A mask names a directory, whose contents may be anywhere.
+    directory: bool,
 }
 
 impl<'i> Wanted<'i> {
@@ -2151,7 +2165,38 @@ impl<'i> Wanted<'i> {
             family,
             older: Mutex::default(),
             matched: AtomicUsize::new(0),
+            named: Mutex::default(),
+            reading: AtomicBool::new(false),
         }
+    }
+
+    /// Whether every mask is the plain name of a file and each has been
+    /// found, so the run wants nothing more. unrar only counts the files, so
+    /// two of one name make it leave out another it was to extract.
+    fn all_found(&self) -> bool {
+        let masks = &self.invocation.masks;
+        let named = lock(&self.named);
+        !named.directory && named.files >= masks.len().max(1) && named.masks.len() == masks.len()
+    }
+
+    /// Notes a member the run wants, for [`Self::all_found`].
+    fn found(&self, name: &[u8], backslash: Backslash, directory: bool) {
+        let name = &unrar_name(name, backslash);
+        let mut named = lock(&self.named);
+        let mut found = false;
+        for (index, mask) in self.invocation.masks.iter().enumerate() {
+            if !has_wildcard(mask) && same_bytes(&trimmed_mask(mask), name) {
+                named.masks.insert(index);
+                found = true;
+            }
+        }
+        named.directory |= found && directory;
+        named.files += usize::from(found);
+    }
+
+    /// Whether the run is done with an archive or set part way through it.
+    fn done(&self) -> bool {
+        self.all_found() && !self.reading.load(Ordering::Relaxed)
     }
 
     /// Notes the older copies of files in a volume, before its members are read.
@@ -2175,7 +2220,11 @@ impl<'i> Wanted<'i> {
     /// `e`, `-ep` and `p` make nothing of a directory, so it doesn't count:
     /// with only directories chosen, unrar has no files to extract.
     fn choose(&self, meta: &rars::ExtractedEntryMeta) -> bool {
-        let wanted = self.wants(&meta.name, Backslash::of_extracted(self.family, meta));
+        let backslash = Backslash::of_extracted(self.family, meta);
+        let wanted = !self.all_found() && self.wants(&meta.name, backslash);
+        if wanted {
+            self.found(&meta.name, backslash, meta.is_directory);
+        }
         let nothing_made = meta.is_directory
             && matches!(
                 self.invocation.command,
@@ -2202,23 +2251,28 @@ fn selected(masks: &[Vec<u8>], name: &[u8]) -> bool {
     if masks.is_empty() {
         return true;
     }
-    masks.iter().any(|mask| {
-        // Only Windows reads a backslash in a mask as a separator.
-        let mut mask: Vec<u8> = mask
-            .iter()
-            .map(|&byte| {
-                if cfg!(windows) && byte == b'\\' {
-                    b'/'
-                } else {
-                    byte
-                }
-            })
-            .collect();
-        while mask.len() > 1 && mask.ends_with(b"/") {
-            mask.pop();
-        }
-        mask_selects(&mask, name)
-    })
+    masks
+        .iter()
+        .any(|mask| mask_selects(&trimmed_mask(mask), name))
+}
+
+/// A mask as a path without a separator at its end.
+fn trimmed_mask(mask: &[u8]) -> Vec<u8> {
+    // Only Windows reads a backslash in a mask as a separator.
+    let mut mask: Vec<u8> = mask
+        .iter()
+        .map(|&byte| {
+            if cfg!(windows) && byte == b'\\' {
+                b'/'
+            } else {
+                byte
+            }
+        })
+        .collect();
+    while mask.len() > 1 && mask.ends_with(b"/") {
+        mask.pop();
+    }
+    mask
 }
 
 fn mask_selects(mask: &[u8], name: &[u8]) -> bool {
@@ -2327,6 +2381,10 @@ fn run_members(
     let progress = Arc::new(Progress::new(out, invocation.percentages, path, archive));
     let volume_progress = Arc::clone(&progress);
     let volumes = std::iter::from_fn(move || {
+        if later_wanted.done() {
+            volume_progress.volume_wanted();
+            return None;
+        }
         let next = later_volume(archive, path, index)?;
         volume_progress.volume_wanted();
         if pause {
@@ -2584,20 +2642,41 @@ impl<'r> Failures<'r> {
         }
     }
 
+    /// Notes that the member being read has verified.
+    fn verified(&self) {
+        self.uncreatable.store(false, Ordering::Relaxed);
+        self.wanted.reading.store(false, Ordering::Relaxed);
+    }
+
+    /// A walk that ended for want of a volume the run had no more use for ended well.
+    fn walked(&self, result: rars::Result<()>) -> rars::Result<()> {
+        result.or_else(|error| {
+            if missing_volume(&error).is_some() && self.wanted.done() {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+    }
+
     /// Counts a member that failed if the run wants it, giving its error line.
     fn fail(&self, member: &rars::ArchiveMember, error: &rars::Error) -> Failure {
         // Reading the archive or writing the output failing ends the run.
         if self.callback_failed.load(Ordering::Relaxed) || error.kind() == ErrorKind::Io {
             return Failure::Abort;
         }
+        let read = self.wanted.reading.swap(false, Ordering::Relaxed);
         if self.uncreatable.swap(false, Ordering::Relaxed) {
             return Failure::Unwanted;
         }
-        if !self
-            .wanted
-            .wants(&member.meta.name, Backslash::of_meta(&member.meta))
-        {
-            return Failure::Unwanted;
+        let backslash = Backslash::of_meta(&member.meta);
+        if !read {
+            // As for a password that doesn't fit it.
+            if self.wanted.all_found() || !self.wanted.wants(&member.meta.name, backslash) {
+                return Failure::Unwanted;
+            }
+            let directory = member.meta.is_directory;
+            self.wanted.found(&member.meta.name, backslash, directory);
         }
         // It may have failed before its output opened.
         self.wanted.matched.fetch_add(1, Ordering::Relaxed);
@@ -2745,7 +2824,7 @@ where
     };
     // A link opens nothing to settle, but has a line.
     let verified = || {
-        failures.uncreatable.store(false, Ordering::Relaxed);
+        failures.verified();
         progress.settle();
         Ok(())
     };
@@ -2820,6 +2899,7 @@ where
                 progress.pass(&meta.name);
                 return Ok(state.pass_over());
             }
+            failures.wanted.reading.store(true, Ordering::Relaxed);
             let written = if asks {
                 let wanted = wanted_over(&mut state, meta, true);
                 match failures.callback(wanted.map_err(|error| state.refuse(error)))? {
@@ -2923,7 +3003,9 @@ where
     let mut state = state
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Err(error) = result.and_then(|()| failures.creating(&made, None, state.queued_failure()))
+    if let Err(error) = failures
+        .walked(result)
+        .and_then(|()| failures.creating(&made, None, state.queued_failure()))
     {
         // The extraction error wins over one ending the run.
         let _ = state.abandon();
@@ -3183,10 +3265,11 @@ where
         Ok(rars::ExtractionErrorAction::Continue)
     };
     let verified = || {
+        failures.verified();
         progress.settle();
         Ok(())
     };
-    rars::extract_engine::walk_volumes(
+    let result = rars::extract_engine::walk_volumes(
         Arriving {
             first: archive,
             later: &mut volumes,
@@ -3197,6 +3280,7 @@ where
         &mut |_, meta| {
             check_stdout()?;
             let chosen = visit(meta, false);
+            failures.wanted.reading.store(chosen, Ordering::Relaxed);
             Ok(if chosen && command == Command::Print {
                 Box::new(PrintedMember) as Box<dyn Write>
             } else {
@@ -3210,7 +3294,8 @@ where
             visit(meta, true);
             Ok(())
         },
-    )
+    );
+    failures.walked(result)
 }
 
 /// Says that an archive ends early, as unrar does, after its members are done.

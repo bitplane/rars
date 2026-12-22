@@ -1159,6 +1159,130 @@ fn write_set(dir: &Path) -> usize {
     volumes.len()
 }
 
+/// Issue #1337: once every file named has been found, later volumes aren't
+/// asked for, so none is missed.
+#[test]
+fn a_volume_past_the_last_file_named_is_not_asked_for() {
+    let dir = scratch::case("unrars-stops-early");
+    let count = write_set(&dir);
+    let last = format!("set.part{count}.rar");
+    let run = |args: &[&str]| {
+        let output = unrars(&dir, args);
+        (output.status.code(), stdout(&output), stderr(&output))
+    };
+    fs::rename(dir.join("set.part2.rar"), dir.join("kept.rar")).unwrap();
+    for (command, out) in [("x", Some("x/")), ("e", Some("e/")), ("t", None)] {
+        for threads in ["1", "2", "8"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_unrars"))
+                .current_dir(&*dir)
+                .env("RAYON_NUM_THREADS", threads)
+                .args([command, "-y", "set.part1.rar", "a.txt"])
+                .args(out)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{command}: {output:?}");
+            assert_eq!(stderr(&output), "", "{command}");
+            assert!(stdout(&output).contains("All OK"), "{command}");
+        }
+        if let Some(out) = out {
+            assert_eq!(files_under(&dir.join(out)), ["a.txt"]);
+        }
+    }
+    let printed = (Some(0), "hello\n".to_string(), String::new());
+    assert_eq!(run(&["p", "-inul", "set.part1.rar", "a.txt"]), printed);
+    // Excluding what isn't named changes nothing.
+    let (code, _, errors) = run(&["t", "-xz.txt", "set.part1.rar", "a.txt"]);
+    assert_eq!((code, errors.as_str()), (Some(0), ""));
+
+    let missing = "Cannot find volume set.part2.rar";
+    for more in [
+        &[][..],
+        &["*.txt"],
+        &["a.*"],
+        &["a.txt", "*.none"],
+        &["a.txt", "a.txt"],
+        &["a.txt", "none"],
+        &["a.txt", "z.txt"],
+        &["a.txt", "big.bin"],
+        &["a.txt", "-xa.txt"],
+        &["a.txt", "z.txt", "-na.txt"],
+        &["-na.txt"],
+        &["big.bin"],
+        &["none"],
+    ] {
+        let (code, _, errors) = run(&[&["t", "set.part1.rar"], more].concat());
+        assert_eq!(code, Some(6), "{more:?}: {errors}");
+        assert!(errors.contains(missing), "{more:?}: {errors}");
+    }
+
+    // The member that runs through the volumes is wanted to its end.
+    fs::rename(dir.join("kept.rar"), dir.join("set.part2.rar")).unwrap();
+    let (code, text, _) = run(&["x", "set.part1.rar", "big.bin", "a.txt", "big/"]);
+    assert_eq!(code, Some(0));
+    assert!(text.contains("... big.bin") || text.contains("...         big.bin"));
+    assert_eq!(fs::read(dir.join("big/big.bin")).unwrap(), payload());
+    fs::remove_file(dir.join(&last)).unwrap();
+    let (code, _, errors) = run(&["t", "set.part1.rar", "big.bin"]);
+    assert_eq!(code, Some(6));
+    assert!(errors.contains(&format!("Cannot find volume {last}")));
+}
+
+/// The same where a solid stream or an older format reads the volumes, and
+/// an error in the file named is still told.
+#[test]
+fn a_legacy_volume_past_the_last_file_named_is_not_asked_for() {
+    for solid in [false, true] {
+        let dir = scratch::case("unrars-stops-early-legacy");
+        let names = write_legacy_set(&dir, !solid, solid, None);
+        fs::remove_file(dir.join(&names[1])).unwrap();
+        let output = unrars(&dir, &["t", "set.rar", "a.txt"]);
+        assert_eq!(output.status.code(), Some(0), "{solid}: {output:?}");
+        let output = unrars(&dir, &["t", "set.rar", "a.txt", "z.txt"]);
+        assert_eq!(output.status.code(), Some(6), "{solid}: {output:?}");
+    }
+    let dir = scratch::case("unrars-stops-early-damaged");
+    write_set(&dir);
+    let first = dir.join("set.part1.rar");
+    let mut bytes = fs::read(&first).unwrap();
+    let at = bytes.windows(6).position(|window| window == b"hello\n");
+    bytes[at.unwrap()] ^= 1;
+    fs::write(&first, bytes).unwrap();
+    fs::remove_file(dir.join("set.part2.rar")).unwrap();
+    let output = unrars(&dir, &["x", "set.part1.rar", "a.txt", "out/"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(stderr(&output), "a.txt                - checksum error\n");
+}
+
+/// Once every file named has been found, a later one of its name is left
+/// out, as unrar does; but no name found twice hides another.
+#[test]
+fn a_later_file_of_a_name_already_found_is_left_out() {
+    let dir = scratch::case("unrars-found-names");
+    rar5_by_hand(
+        &dir.join("a.rar"),
+        &[
+            (b"a", b"1", b"", 0),
+            (b"a", b"2", b"", 0),
+            (b"d/b", b"3", b"", 0),
+            (b"a", b"4", b"", 0),
+        ],
+    );
+    for (names, printed) in [
+        (&["a"][..], "1"),
+        (&["a", "a"], "12"),
+        (&["a", "d/b"], "123"),
+        (&["d/b"], "3"),
+        (&["d"], "3"),
+        (&["a*"], "124"),
+        (&["a", "none"], "124"),
+        (&[], "1234"),
+    ] {
+        let output = unrars(&dir, &[&["p", "-inul", "a.rar"], names].concat());
+        assert_eq!(output.status.code(), Some(0), "{names:?}: {output:?}");
+        assert_eq!(output.stdout, printed.as_bytes(), "{names:?}");
+    }
+}
+
 /// Issue #566: `-vp` asks before each later volume and waits for the answer
 /// on stdin, terminal or not.
 #[test]
