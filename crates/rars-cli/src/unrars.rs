@@ -2338,12 +2338,8 @@ fn run_members(
         Command::Extract { .. } => extract(
             invocation, out, archive, volumes, options, &failures, &progress,
         ),
-        _ => test_or_print(command, archive, volumes, options, &failures, &progress).map(|()| {
-            Extracted {
-                warnings: false,
-                all_kept: false,
-            }
-        }),
+        _ => test_or_print(command, archive, volumes, options, &failures, &progress)
+            .map(|()| Extracted { all_kept: false }),
     };
     // A split member a missing volume cut short, which unrar reports too.
     let refused = refused.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -2370,7 +2366,7 @@ fn run_members(
         tally.fail(failures.code.into_inner());
     }
     match result {
-        Ok(Extracted { warnings, all_kept }) => {
+        Ok(Extracted { all_kept }) => {
             let later = truncated
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -2383,7 +2379,7 @@ fn run_members(
             if header_errors > 0 {
                 tally.fail(CHECKSUM);
             }
-            if truncated || warnings {
+            if truncated {
                 tally.fail(WARNING);
             }
             if wanted.matched.into_inner() > 0 && !all_kept {
@@ -2461,8 +2457,6 @@ fn ask_for_volume(out: Out, next: &Path) -> Answer {
 }
 
 struct Extracted {
-    /// Finished with a warning, such as a link it left out.
-    warnings: bool,
     /// Nothing was written: `-o-` kept every selected file that was already
     /// there, or a member's name left nothing to write it under.
     all_kept: bool,
@@ -2477,7 +2471,7 @@ struct Failures<'r> {
     archive: &'r Archive,
     path: &'r Path,
     count: AtomicUsize,
-    /// The exit code of the first.
+    /// The exit code of the first, unless that was only a warning.
     code: AtomicI32,
     /// One of our own callbacks failed, and its error ends the run.
     callback_failed: AtomicBool,
@@ -2526,11 +2520,18 @@ impl<'r> Failures<'r> {
             member.meta.is_encrypted,
             error,
         );
-        let _ = self
-            .code
-            .compare_exchange(OK, code, Ordering::Relaxed, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
+        self.count(code);
         Failure::Report(line)
+    }
+
+    /// Counts an error that gives the run `code`.
+    fn count(&self, code: i32) {
+        for before in [OK, WARNING] {
+            let _ = self
+                .code
+                .compare_exchange(before, code, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Notes that one of our callbacks failed, so its error is not gone past.
@@ -2573,7 +2574,18 @@ where
         invocation.command == (Command::Extract { flat: true }),
         archive.family(),
     );
-    crate::output::print_engine_warnings(&mut state);
+    // Without a name, unrar tries to create the destination itself as a file.
+    // It says nothing where there is none to name, or where `-o-` keeps it.
+    let nameless = shown(&destination.join(""));
+    let quiet = nameless.is_empty() || invocation.overwrite == Overwrite::Never;
+    state.warn_to(Box::new(move |warning| {
+        if !quiet && matches!(warning, rars::extract_engine::Warning::Unnamed) {
+            out.error(&format!(
+                "Cannot create {nameless}\nIs a directory\nDirectory with such name already exists"
+            ));
+            failures.count(CREATE);
+        }
+    }));
     if invocation.keep_broken {
         state.keep_unverified_in_place();
     }
@@ -2687,6 +2699,14 @@ where
                 progress.pass(&meta.name);
                 return Ok(());
             }
+            let shown_target = display_name(
+                link.target(),
+                match link {
+                    rars::ExtractedLink::WindowsSymlink { .. }
+                    | rars::ExtractedLink::Junction { .. } => Backslash::Separator,
+                    _ => Backslash::Kept,
+                },
+            );
             let link = match link {
                 rars::ExtractedLink::HardLink { target } => rars::ExtractedLink::HardLink {
                     target: invocation.output_name(target),
@@ -2700,8 +2720,17 @@ where
             let written = written(invocation, meta);
             let missing = lock(&made).missing(&written);
             let before = state.opened();
+            let skipped = state.skipped_links();
             failures.callback(state.create_link(&written, link))?;
             opened(&state, before, &meta.name, true, missing);
+            if state.skipped_links() > skipped {
+                out.error(&format!(
+                    "Skipping the potentially unsafe {} -> {shown_target} link. For archives from a \
+                     trustworthy source use -ola to extract it anyway.",
+                    display_name(&meta.name, Backslash::of_extracted(archive.family(), meta)),
+                ));
+                failures.count(WARNING);
+            }
             Ok(())
         },
         |_, outcome| {
@@ -2738,12 +2767,10 @@ where
     let state = state
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let skipped_links = state.skipped_links();
     let passed_over = state.kept_existing() + state.skipped_unnamed();
     let outputs = state.publish()?;
     restore_output_metadata(&outputs)?;
     Ok(Extracted {
-        warnings: skipped_links > 0,
         all_kept: passed_over > 0 && outputs.iter().all(|output| output.meta.is_directory),
     })
 }

@@ -1621,7 +1621,11 @@ fn windows_host_link_targets_are_windows_paths() {
 
     let output = unrars(&dir, &["x", "-idq", "up.rar", "up/"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert!(stderr(&output).contains(r"'..\x'"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(" lnk -> ../x link."),
+        "{}",
+        stderr(&output)
+    );
     assert!(fs::symlink_metadata(dir.join("up/lnk")).is_err());
 
     let output = unrars(&dir, &["x", "-idq", "-ola", "up.rar", "all/"]);
@@ -1635,6 +1639,97 @@ fn windows_host_link_targets_are_windows_paths() {
     let output = unrars(&dir, &["x", "-idq", "in.rar", "in/"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(link("in").unwrap().as_os_str(), &*native("sub/x"));
+}
+
+/// A link that `-ol` leaves out is an error as unrar words and counts it, on
+/// stderr, and `-inul` silences it.
+#[test]
+fn a_skipped_link_is_reported_as_unrar_reports_it() {
+    let dir = scratch::case("unrars-skipped-link");
+    let mut builder = builder(None);
+    builder
+        .add_unix_symlink(b"sub/up".to_vec(), b"../../x".to_vec(), false, None, None)
+        .unwrap();
+    builder.write_to_path(&dir.join("l.rar"), None).unwrap();
+    let message = "Skipping the potentially unsafe sub/up -> ../../x link. For archives from a \
+                   trustworthy source use -ola to extract it anyway.\n";
+    for (switches, errors) in [
+        (&["-idc"][..], message),
+        (&["-idq"], message),
+        // The name shown is the whole one.
+        (&["-idq", "-apsub"], message),
+        (&["-inul"], ""),
+    ] {
+        let mut args = vec!["x", "-o+"];
+        args.extend(switches);
+        args.extend(["l.rar", "out/"]);
+        let output = unrars(&dir, &args);
+        assert_eq!(output.status.code(), Some(1), "{switches:?}");
+        assert_eq!(stderr(&output), errors, "{switches:?}");
+        let text = stdout(&output);
+        if switches == ["-idc"] {
+            assert!(text.ends_with("\nTotal errors: 1\n"), "{text}");
+        } else {
+            assert_eq!(text, "", "{switches:?}");
+        }
+    }
+    let output = unrars(&dir, &["x", "-o+", "-ierr", "-idc", "l.rar", "out/"]);
+    assert_eq!(stdout(&output), "");
+    let text = stderr(&output);
+    assert!(text.contains(message), "{text}");
+    assert!(text.ends_with("\nTotal errors: 1\n"), "{text}");
+}
+
+/// unrar tries to create the destination itself for a member with no name,
+/// and passes over it where there is none, or with `-o-`.
+#[test]
+fn a_member_with_no_name_is_reported_as_unrar_reports_it() {
+    let dir = scratch::case("unrars-no-name");
+    let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+    for name in ["a.txt", "b.txt"] {
+        builder
+            .add_bytes(name.into(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+    }
+    let mut bytes = builder.to_bytes().unwrap();
+    let archive = rars::rar15_40::Archive::parse(&bytes).unwrap();
+    let first = archive.files().next().unwrap().block.offset;
+    let size = usize::from(u16::from_le_bytes([bytes[first + 5], bytes[first + 6]]));
+    let name = first + 32;
+    assert_eq!(&bytes[name..name + 5], b"a.txt");
+    bytes[name] = 0;
+    let crc = rars::crc32::crc32(&bytes[first + 2..first + size]) as u16;
+    bytes[first..first + 2].copy_from_slice(&crc.to_le_bytes());
+    fs::write(dir.join("n.rar"), bytes).unwrap();
+
+    let message = "Cannot create out/\nIs a directory\nDirectory with such name already exists\n";
+    for (switches, code, errors) in [
+        (&["-o+", "-idc", "n.rar", "out/"][..], 9, message),
+        (&["-o+", "-idq", "n.rar", "out/"], 9, message),
+        (&["-o+", "-inul", "n.rar", "out/"], 9, ""),
+        (&["-o-", "-idc", "n.rar", "kept/"], 0, ""),
+        (&["-o+", "-idc", "n.rar"], 0, ""),
+    ] {
+        let mut args = vec!["x"];
+        args.extend(switches);
+        let output = unrars(&dir, &args);
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        assert_eq!(stderr(&output), errors, "{args:?}");
+        let text = stdout(&output);
+        if switches.contains(&"-idc") {
+            let end = if code == 0 {
+                "All OK\n"
+            } else {
+                "Total errors: 1\n"
+            };
+            assert!(text.ends_with(end), "{args:?}: {text}");
+        } else {
+            assert_eq!(text, "", "{args:?}");
+        }
+    }
+    for path in ["out/b.txt", "kept/b.txt", "b.txt"] {
+        assert_eq!(fs::read(dir.join(path)).unwrap(), b"hello\n", "{path}");
+    }
 }
 
 /// Issue #568: `-ierr` sends every message to stderr, listings included;
