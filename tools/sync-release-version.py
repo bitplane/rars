@@ -28,14 +28,15 @@ def main() -> None:
         rf"\g<1>{version}\g<2>",
         "[project] version",
     )
-    # The independent reader consumer has its own lockfile, which cargo-release
-    # does not touch. CI checks it with --locked.
-    replace_once(
-        root / "scripts/reader-consumer/Cargo.lock",
-        r'^(name = "rars"\nversion = ")[^"]+(")$',
-        rf"\g<1>{version}\g<2>",
-        "reader consumer rars lock entry",
-    )
+    # The independent reader consumer and the fuzz targets have lockfiles of
+    # their own, which cargo-release does not touch. CI checks them with --locked.
+    for lockfile in ("scripts/reader-consumer/Cargo.lock", "fuzz/Cargo.lock"):
+        replace_once(
+            root / lockfile,
+            r'^(name = "rars"\nversion = ")[^"]+(")$',
+            rf"\g<1>{version}\g<2>",
+            "rars lock entry",
+        )
 
     # Producer records contain the library version, including inside recovery
     # parity and the legacy volume fingerprints. Refresh the byte fixtures once,

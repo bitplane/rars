@@ -16,5 +16,7 @@ fuzz_target!(|data: &[u8]| {
     packed.push(2);
     packed.extend_from_slice(&data[2..]);
     let mut decoder = Unpack29::new();
+    // Off by default, but a PPMd block can carry a program too.
+    decoder.allow_vm_programs(true);
     let _ = decoder.decode_non_solid_member(&packed, output_size);
 });
