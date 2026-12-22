@@ -844,13 +844,18 @@ fn run_archive(
         }
     };
     let listing = matches!(invocation.command, Command::List { .. });
-    // Named by a later volume, a set is read from its first, as unrar does.
-    if !listing && archive.is_first_volume() == Some(false) {
-        let first = first_volume(&path, &archive).filter(|first| first.is_file());
-        if let Some(first) = first {
+    // Named by a volume that starts inside a member, a set is read from its
+    // first volume; one that starts with a whole member is read from there,
+    // both as unrar does.
+    let continues = archive
+        .members()
+        .next()
+        .is_some_and(|member| member.meta.is_split_before);
+    if !listing && archive.is_volume() && continues {
+        if let Some(first) = rars::volume_name::find_first(&path) {
             match open_archive(out, &first, password, may_ask) {
                 Err(StdinClosed) => return tally.abort(out, "\n\n"),
-                Ok(Ok(first_archive)) if first_archive.is_first_volume() == Some(true) => {
+                Ok(Ok(first_archive)) if first_archive.is_first_volume() != Some(false) => {
                     // unrar names the volume it was given before going back.
                     match invocation.command {
                         Command::Extract { .. } => {
@@ -931,24 +936,6 @@ fn run_archive(
         // A listing doesn't count its errors.
         tally.errors += usize::from(!listing);
         tally.fail(CHECKSUM);
-    }
-}
-
-/// The first volume of the set a later volume belongs to, named as RAR names
-/// it beside that volume.
-fn first_volume(path: &Path, archive: &Archive) -> Option<PathBuf> {
-    match archive.volume_naming() {
-        rars::volume_name::VolumeNaming::Part => {
-            let width = rars::volume_name::part_width(path)?;
-            rars::volume_name::part_style(path, 0, width)
-        }
-        rars::volume_name::VolumeNaming::Old => {
-            let upper = path
-                .extension()
-                .and_then(|extension| extension.as_encoded_bytes().first())
-                .is_some_and(u8::is_ascii_uppercase);
-            Some(path.with_extension(if upper { "RAR" } else { "rar" }))
-        }
     }
 }
 
@@ -1236,9 +1223,7 @@ fn list_volumes(
         if !invocation.all_volumes || !volume.is_volume() {
             break;
         }
-        let Some(later) = archive
-            .volume_path(path, listed)
-            .filter(|later| later.is_file())
+        let Some(later) = later_volume(&archive, path, listed).filter(|later| later.is_file())
         else {
             break;
         };
@@ -1422,16 +1407,9 @@ fn list_locked_headers(out: Out, path: &Path) {
 
 /// The signature an archive starts with, past any SFX stub.
 fn archive_signature(path: &Path) -> Option<rars::ArchiveSignature> {
-    std::fs::File::open(path)
-        .and_then(|file| {
-            use std::io::Read;
-            let mut prefix = Vec::new();
-            file.take((rars::SFX_SCAN_LIMIT + 8) as u64)
-                .read_to_end(&mut prefix)?;
-            Ok(prefix)
-        })
+    rars::detect::find_archive_start_in_file(path)
         .ok()
-        .and_then(|prefix| rars::find_archive_start(&prefix, rars::SFX_SCAN_LIMIT))
+        .flatten()
 }
 
 /// Lists one archive or volume, returning what the files that start in it
@@ -2256,6 +2234,14 @@ fn wildcard(mask: &[u8], name: &[u8]) -> bool {
     mask[m..].iter().all(|&byte| byte == b'*')
 }
 
+/// The volume `after` places on from the one at `path`, which need not be the first.
+fn later_volume(archive: &Archive, path: &Path, after: usize) -> Option<PathBuf> {
+    let own = rars::volume_name::parse(path)
+        .and_then(|name| name.index)
+        .filter(|&index| archive.volume_path(path, index).as_deref() == Some(path));
+    archive.volume_path(path, own.unwrap_or(0) + after)
+}
+
 /// Extracts, tests or prints, reading later volumes as the members reach them.
 fn run_members(
     invocation: &Invocation,
@@ -2292,7 +2278,7 @@ fn run_members(
     let progress = Arc::new(Progress::new(out, invocation.percentages, path, archive));
     let volume_progress = Arc::clone(&progress);
     let volumes = std::iter::from_fn(move || {
-        let next = archive.volume_path(path, index)?;
+        let next = later_volume(archive, path, index)?;
         volume_progress.volume_wanted();
         if pause {
             match ask_for_volume(out, &next) {
@@ -2995,9 +2981,7 @@ fn report_failure(out: Out, archive: &Archive, path: &Path, error: &rars::Error)
     let member = rars::output_staging::failed_entry_name(error)
         .map(|name| display_name(name, Backslash::of_name(archive, name)));
     if let Some(index) = missing_volume(error) {
-        let name = archive
-            .volume_path(path, index)
-            .unwrap_or_else(|| path.to_path_buf());
+        let name = later_volume(archive, path, index).unwrap_or_else(|| path.to_path_buf());
         out.error(&format!("Cannot find volume {}", shown(&name)));
         return MISSING_VOLUME;
     }
@@ -3009,7 +2993,7 @@ fn report_failure(out: Out, archive: &Archive, path: &Path, error: &rars::Error)
 
 /// What unrar says about a member it failed on, and the exit code it gives.
 ///
-/// `archive` and `path` are the first volume's, to name a damaged later one by.
+/// `archive` and `path` are the volume's read first, to name a damaged later one by.
 fn member_error_line(
     archive: &Archive,
     path: &Path,
@@ -3026,7 +3010,7 @@ fn member_error_line(
                 format!("{member:<20} - checksum error")
             };
             // unrar first names the volume whose packed data failed its own checksum.
-            match damaged_volume(error).and_then(|index| archive.volume_path(path, index)) {
+            match damaged_volume(error).and_then(|index| later_volume(archive, path, index)) {
                 Some(volume) => (
                     format!(
                         "{member:<20} : packed data checksum error in volume {}\n{line}",

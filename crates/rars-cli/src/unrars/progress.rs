@@ -1,7 +1,7 @@
 //! The `Extracting` and `Testing` lines of `unrars`, with unrar's running
 //! percentage.
 
-use super::{display_name, lock, Backslash, Out};
+use super::{display_name, later_volume, lock, Backslash, Out};
 use rars::Archive;
 use std::io::Write;
 use std::path::Path;
@@ -117,7 +117,7 @@ impl Progress {
         if archive.is_volume() {
             // As unrar does, count the volumes there are now.
             for index in 1.. {
-                match archive.volume_path(path, index) {
+                match later_volume(archive, path, index) {
                     Some(later) if later.is_file() => total += file_size(&later),
                     _ => break,
                 }

@@ -5,7 +5,7 @@
 //! volumes by name, so they would take them for part of the new one.
 
 use crate::output_staging::FileIdentity;
-use crate::volume_name::{self, VolumeNaming};
+use crate::volume_name;
 use crate::{Archive, ArchiveReadOptions, ArchiveReader, Result};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -49,7 +49,12 @@ pub fn leftover_volumes(
     }
     // The second volume's name, unlike the first's, always tells the set's.
     if let Some(second) = name(1) {
-        for path in namesakes(&second) {
+        // Any other file a reader takes for one of the set's volumes.
+        let beside = volume_name::find_set(&second).into_iter().filter(|path| {
+            fs::symlink_metadata(path).is_ok()
+                && !volume_name::parse(path).is_some_and(|name| name.self_extracting)
+        });
+        for path in beside {
             let known = path.file_name().is_some_and(|name| names.contains(name))
                 // Another case of the same name, where the file system ignores it.
                 || FileIdentity::of(&path).is_ok_and(|file| files.contains(&file));
@@ -88,39 +93,6 @@ fn unknown(path: &Path) -> crate::Error {
     .into()
 }
 
-/// The files beside `volume` that a reader takes for volumes of its set.
-fn namesakes(volume: &Path) -> Vec<PathBuf> {
-    let Some(set) = volume_name::parse(volume) else {
-        return Vec::new();
-    };
-    let directory = volume
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    // A directory that can't be listed can still be written to.
-    let Ok(entries) = fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    let mut found: Vec<_> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            volume_name::parse(path).is_some_and(|name| {
-                name.base == set.base
-                    && name.naming == set.naming
-                    && !name.self_extracting
-                    // Past .r99 only an unbroken run is one set, so .z01 can be
-                    // a split zip's.
-                    && name.index.is_some_and(|index| {
-                        name.naming == VolumeNaming::Part || index <= 100
-                    })
-            })
-        })
-        .collect();
-    found.sort();
-    found
-}
-
 /// Whether `volume` holds the next part of the member that `previous` ends in.
 fn goes_on(previous: &Archive, volume: &Archive) -> bool {
     let (Some(cut), Some(rest)) = (previous.members().last(), volume.members().next()) else {
@@ -140,6 +112,7 @@ fn goes_on(previous: &Archive, volume: &Archive) -> bool {
 #[cfg(all(test, feature = "write"))]
 mod tests {
     use super::*;
+    use crate::volume_name::VolumeNaming;
     use crate::{ArchiveVersion, Builder};
 
     /// A set of one incompressible member, named from `first`.

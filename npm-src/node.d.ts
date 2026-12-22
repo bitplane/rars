@@ -9,12 +9,19 @@ export type NodeRarInput = RarInput | string | URL;
 export type VolumeSource = Iterable<NodeRarInput> | AsyncIterable<NodeRarInput>;
 export type NodePath = string | URL;
 
+/** Options for `RarArchive.open()` in Node. */
+export interface NodeOpenOptions extends OpenOptions {
+  /** Read just the file given, whichever volume of a set it is, rather than the set it is in. */
+  firstVolumeOnly?: boolean;
+}
+
 export class RarArchive {
   /**
-   * A first volume's path brings the later volumes found beside it, until one is missing. A
-   * later volume's path opens that volume alone, where the `rars` command reads the whole set.
+   * The path of any volume of a set opens the whole set. A later volume's goes back to the first,
+   * as long as it and every volume between them are beside it, and the volumes after it are found
+   * by name until one is missing. `firstVolumeOnly` opens the one file.
    */
-  static open(input: NodeRarInput | readonly NodeRarInput[], options?: OpenOptions): Promise<RarArchive>;
+  static open(input: NodeRarInput | readonly NodeRarInput[], options?: NodeOpenOptions): Promise<RarArchive>;
   readonly entries: readonly import("./base.js").RarEntry[];
   /** Resolved source encoding for legacy names, or null when raw bytes are used. */
   readonly legacyNameEncoding: string | null;
@@ -29,7 +36,7 @@ export class RarArchive {
   readonly isFirstVolume?: boolean;
   /** How the set names its volume files. */
   readonly volumeNaming: "part" | "old";
-  /** The files opened, when opened from paths: a first volume's path brings the later ones found beside it. */
+  /** The files opened, when opened from paths, the set found from one volume's path included. */
   readonly volumePaths?: readonly string[];
   /**
    * The archive comment; undefined when there is none, or when it is encrypted or damaged and

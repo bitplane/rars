@@ -350,7 +350,13 @@ class RarFile:
         volumes: list[_Source] | tuple[_Source, ...] | None = None,
         salvage: bool = False,
     ) -> Self:
-        """`salvage=True` reads what survives. Opening reads past damaged headers (see
+        """Given the path of any volume of a set, reads the whole set: a later volume's path
+        opens the first, as long as it and every volume between them are beside it, and
+        the volumes after it are found by name when a call needs them. With `volumes` the
+        set is `source` and those. `first_volume_only=True` reads just the file given,
+        whichever volume it is.
+
+        `salvage=True` reads what survives. Opening reads past damaged headers (see
         `header_damage`), lists a member the file is cut short inside (see `truncation`),
         and reads a volume set that begins late or ends early, leaving out the split
         members it holds only part of (see `incomplete_members`). Every later call
@@ -360,10 +366,6 @@ class RarFile:
         A wrong `password` raises `BadPassword` here only when the headers are encrypted.
         Otherwise reading a member it doesn't open raises it, since members can have
         different passwords; `check_password` tells beforehand whether a password fits.
-
-        The path of a set's first volume brings the later ones found beside it, unless
-        `first_volume_only=True`. A later volume's path opens that volume alone, where the
-        `rars` and `unrars` commands read the whole set.
 
         `mode` may only be `"r"`, as `RarFile` only reads; `RarBuilder` writes."""
     @property

@@ -1015,6 +1015,91 @@ fn a_set_named_by_a_later_volume_starts_at_the_first() {
     assert_eq!(fs::read(dir.join("out/big.bin")).unwrap(), payload());
 }
 
+/// Issue #1236: unrar goes back to the first volume of every format, a
+/// self-extracting one too, and only through volumes that are there.
+#[test]
+fn a_later_volume_goes_back_as_unrar_does() {
+    let dir = scratch::case("unrars-later-volumes");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures");
+    for (from, first, later) in [
+        ("rar13", "MULTIVOL.RAR", "MULTIVOL.R02"),
+        ("rar15_40/rar154", "random.rar", "random.r01"),
+        (
+            "rar15_40/rar300",
+            "stored_multivol_rar300.rar",
+            "stored_multivol_rar300.r01",
+        ),
+        ("rar50", "multivol.part1.rar", "multivol.part3.rar"),
+    ] {
+        let output = unrars(&fixtures.join(from), &["t", later]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        let start = format!("\nTesting archive {later}\n\nTesting archive {first}\n\nTesting  ");
+        assert!(text.contains(&start), "{text}");
+        assert!(text.ends_with("All OK\n"), "{text}");
+    }
+
+    write_set(&dir);
+    let first = fs::read(dir.join("set.part1.rar")).unwrap();
+    fs::remove_file(dir.join("set.part1.rar")).unwrap();
+    write_stubbed(&dir, "set.part1.exe", 64, false, &first);
+    let output = unrars(&dir, &["x", "set.part3.rar", "sfx/"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Extracting from set.part1.exe"));
+    assert_eq!(fs::read(dir.join("sfx/big.bin")).unwrap(), payload());
+
+    fs::write(dir.join("set.part1.rar"), &first).unwrap();
+    fs::remove_file(dir.join("set.part2.rar")).unwrap();
+    let output = unrars(&dir, &["x", "set.part3.rar", "gap/"]);
+    assert_ne!(output.status.code(), Some(0));
+    assert!(
+        !stdout(&output).contains("set.part1"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+/// Issue #1236: a volume that starts with a whole member is read from there.
+#[test]
+fn a_later_volume_starting_with_a_whole_member_is_read_from_there() {
+    let dir = scratch::case("unrars-whole-member-volume");
+    for len in 3970..4096 {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        for (name, len) in [(&b"a.bin"[..], len), (b"b.bin", 5000)] {
+            builder
+                .add_bytes(name.to_vec(), vec![7; len], None, None)
+                .unwrap();
+        }
+        let volumes = builder.volume_size(Some(4096)).build_volumes(None).unwrap();
+        for (index, bytes) in volumes.iter().enumerate() {
+            fs::write(dir.join(format!("set.part{}.rar", index + 1)), bytes).unwrap();
+        }
+        let second = rars::ArchiveReader::read_path(dir.join("set.part2.rar")).unwrap();
+        if second.members().next().unwrap().meta.is_split_before {
+            continue;
+        }
+        let output = unrars(&dir, &["x", "set.part2.rar", "out/"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(files_under(&dir.join("out")), ["b.bin"]);
+        // The volumes after it are its own followers, not the first's.
+        let text = stdout(&output);
+        assert_eq!(text.matches("set.part2.rar").count(), 1, "{text}");
+        assert_eq!(text.matches("set.part3.rar").count(), 1, "{text}");
+        let listed = stdout(&unrars(&dir, &["l", "-v", "set.part2.rar"]));
+        assert_eq!(listed.matches("Archive: ").count(), 2, "{listed}");
+        fs::remove_file(dir.join("set.part3.rar")).unwrap();
+        let output = unrars(&dir, &["t", "set.part2.rar"]);
+        assert_eq!(output.status.code(), Some(6));
+        let errors = stderr(&output);
+        assert!(
+            errors.contains("Cannot find volume set.part3.rar"),
+            "{errors}"
+        );
+        return;
+    }
+    panic!("no size puts the second member at the start of a volume");
+}
+
 /// Issue #566: `l -v` lists each volume in turn, then a grand total, and
 /// the Details line gives the volume's number.
 #[test]

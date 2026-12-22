@@ -18,54 +18,16 @@ pub(crate) fn sort_volume_paths(paths: &mut [PathBuf]) {
     });
 }
 
-pub(crate) fn discover_sibling_volumes(first_path: &Path) -> Vec<PathBuf> {
-    let first = Path::new(first_path);
-    let parent = first
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let Some(first_key) = volume_name_key(first) else {
-        return vec![first_path.to_path_buf()];
-    };
-    let Ok(entries) = fs::read_dir(parent) else {
-        return vec![first_path.to_path_buf()];
-    };
-    let mut paths = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if volume_name_key(&path) == Some(first_key) && volume_sort_key(&path).is_some() {
-            paths.push(path);
-        }
-    }
-    // A self-extracting first volume names the set without matching the scan.
-    if paths.is_empty() || volume_sort_key(first).is_none() {
-        paths.push(first_path.to_path_buf());
-    }
-    sort_volume_paths(&mut paths);
-    // Only a set that reaches .r99 goes on to .s00, so a stray .s01 or a
-    // split zip's .z01 beside a short set is not one of its volumes.
-    let mut previous = None;
-    paths.retain(|path| {
-        let index = volume_name::parse(path)
-            .filter(|name| name.naming == VolumeNaming::Old)
-            .and_then(|name| name.index);
-        match index {
-            Some(index) if index > 100 && previous != Some(index - 1) => false,
-            Some(index) => {
-                previous = Some(index);
-                true
-            }
-            None => true,
-        }
-    });
-    paths
-}
-
 /// Refuses to write a set whose first volume is `first` where a set of that
 /// name has volumes already, even ones the new set would not reach.
 pub(crate) fn refuse_existing_set(first: &Path) -> CliResult<()> {
-    discover_sibling_volumes(first)
+    volume_name::find_set(first)
         .iter()
+        // One that starts the set there now is not in the new set's way.
+        .filter(|path| {
+            path.as_path() == first
+                || !volume_name::parse(path).is_some_and(|name| name.self_extracting)
+        })
         .try_for_each(|path| refuse_existing(path))
 }
 
@@ -103,8 +65,8 @@ fn missing_between(before: &Path, after: &Path) -> Option<(PathBuf, PathBuf)> {
     if volume_name_key(before)? != volume_name_key(after)? {
         return None;
     }
-    let first = volume_sort_key(before)?.checked_add(1)?;
-    let last = volume_sort_key(after)?.checked_sub(1)?;
+    let first = volume_name::parse(before)?.index?.checked_add(1)?;
+    let last = volume_name::parse(after)?.index?.checked_sub(1)?;
     if first > last {
         return None;
     }
@@ -120,8 +82,7 @@ fn volume_name_key(path: &Path) -> Option<(VolumeNaming, &[u8])> {
     volume_name::parse(path).map(|name| (name.naming, name.base))
 }
 
-/// The volume's place in its set; a self-extracting first volume has none, so a
-/// directory scan never picks up `.exe` files.
+/// The volume's place in its set; a self-extracting first volume has none.
 fn volume_sort_key(path: &Path) -> Option<usize> {
     volume_name::parse(path)
         .filter(|name| !name.self_extracting)?
@@ -326,82 +287,6 @@ mod tests {
     }
 
     #[test]
-    fn discovery_starts_from_a_self_extracting_first_volume() {
-        let dir = crate::scratch::case("volume-discovery-sfx");
-        for name in [
-            "set.part1.sfx",
-            "set.part2.rar",
-            "set.part3.rar",
-            "old.exe",
-            "old.r00",
-            "old.r01",
-            "OLD.EXE",
-            "other.part2.rar",
-        ] {
-            fs::write(dir.join(name), []).unwrap();
-        }
-        assert_eq!(
-            discover_sibling_volumes(&dir.join("set.part1.sfx")),
-            ["set.part1.sfx", "set.part2.rar", "set.part3.rar"].map(|name| dir.join(name))
-        );
-        assert_eq!(
-            discover_sibling_volumes(&dir.join("old.exe")),
-            ["old.exe", "old.r00", "old.r01"].map(|name| dir.join(name))
-        );
-        let lone = dir.join("lone.exe");
-        assert_eq!(discover_sibling_volumes(&lone), vec![lone]);
-    }
-
-    #[test]
-    fn discovery_takes_letters_past_r_only_when_the_set_reaches_them() {
-        let dir = crate::scratch::case("volume-discovery-rolled-letters");
-        let mut long = vec![dir.join("long.rar")];
-        long.extend((1..=102).map(|index| volume_part_path(&dir.join("long.rar"), index).unwrap()));
-        for path in &long {
-            fs::write(path, []).unwrap();
-        }
-        for name in ["short.rar", "short.r00", "short.s01", "short.z01"] {
-            fs::write(dir.join(name), []).unwrap();
-        }
-        assert_eq!(discover_sibling_volumes(&dir.join("long.rar")), long);
-        assert_eq!(
-            discover_sibling_volumes(&dir.join("short.rar")),
-            vec![dir.join("short.rar"), dir.join("short.r00")]
-        );
-    }
-
-    #[test]
-    fn discovery_falls_back_and_excludes_invalid_part_numbers() {
-        let dir = crate::scratch::case("volume-discovery-fallbacks");
-        for name in [
-            "set.part1.rar",
-            "set.part02.rar",
-            "set.part0.rar",
-            "set.partx.rar",
-            "set.part999999999999999999999999999999.rar",
-            "other.part1.rar",
-        ] {
-            fs::write(dir.join(name), []).unwrap();
-        }
-        assert_eq!(
-            discover_sibling_volumes(&dir.join("set.part1.rar")),
-            vec![dir.join("set.part1.rar"), dir.join("set.part02.rar")]
-        );
-        for path in [
-            dir.join("not-a-volume.bin"),
-            dir.join("absent.rar"),
-            dir.join("missing-parent/set.rar"),
-            PathBuf::from("/"),
-        ] {
-            assert_eq!(discover_sibling_volumes(&path), vec![path]);
-        }
-        assert_eq!(
-            discover_sibling_volumes(Path::new("not-a-volume.bin")),
-            vec![PathBuf::from("not-a-volume.bin")]
-        );
-    }
-
-    #[test]
     fn malformed_suffixes_and_equal_indices_have_deterministic_order() {
         for name in [
             "x",
@@ -487,6 +372,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn volume_name_key_preserves_base_case() {
+        for (name, naming, base) in [
+            ("setup.rar", VolumeNaming::Old, "setup"),
+            ("Setup.rar", VolumeNaming::Old, "Setup"),
+            ("setup.R00", VolumeNaming::Old, "setup"),
+            ("setup.part1.rar", VolumeNaming::Part, "setup"),
+        ] {
+            assert_eq!(
+                volume_name_key(Path::new(name)),
+                Some((naming, base.as_bytes())),
+                "{name}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn native_volume_names_remain_distinct() {
@@ -513,55 +414,13 @@ mod tests {
             fs::write(path, []).unwrap();
         }
         assert_eq!(
-            discover_sibling_volumes(&first),
+            volume_name::find_set(&first),
             vec![first.clone(), second.clone()]
         );
         assert_eq!(
             volume_name::for_writing(&first, VolumeNaming::Part, 1, 2).unwrap(),
             second
         );
-        assert_eq!(discover_sibling_volumes(&other), vec![other]);
-    }
-
-    #[test]
-    fn volume_name_key_preserves_base_case() {
-        for (name, naming, base) in [
-            ("setup.rar", VolumeNaming::Old, "setup"),
-            ("Setup.rar", VolumeNaming::Old, "Setup"),
-            ("setup.R00", VolumeNaming::Old, "setup"),
-            ("setup.part1.rar", VolumeNaming::Part, "setup"),
-        ] {
-            assert_eq!(
-                volume_name_key(Path::new(name)),
-                Some((naming, base.as_bytes())),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn discover_sibling_volumes_does_not_merge_case_distinct_bases() {
-        let dir = crate::scratch::case("rars-volume-case");
-        let lower = dir.join("setup.rar");
-        let upper = dir.join("Setup.rar");
-        fs::write(&lower, []).unwrap();
-        fs::write(&upper, []).unwrap();
-
-        let discovered = discover_sibling_volumes(&lower);
-
-        assert_eq!(discovered, vec![lower]);
-    }
-
-    #[test]
-    fn discover_sibling_volumes_does_not_merge_part_and_plain_rar_names() {
-        let dir = crate::scratch::case("rars-volume-style");
-        let plain = dir.join("setup.rar");
-        let part = dir.join("setup.part1.rar");
-        fs::write(&plain, []).unwrap();
-        fs::write(&part, []).unwrap();
-
-        let discovered = discover_sibling_volumes(&plain);
-
-        assert_eq!(discovered, vec![plain]);
+        assert_eq!(volume_name::find_set(&other), vec![other]);
     }
 }

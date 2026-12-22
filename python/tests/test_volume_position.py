@@ -133,7 +133,7 @@ def test_a_volume_knows_how_its_set_is_named(name, naming):
 @pytest.mark.parametrize("format, first", [("rar50", "set.part01.rar"), ("rar29", "set.rar")])
 def test_a_middle_volume_lists_the_member_it_continues(tmp_path, format, first):
     paths = write_set(tmp_path, format, first)
-    with rars.RarFile(paths[2]) as archive:
+    with rars.RarFile(paths[2], first_volume_only=True) as archive:
         [member] = archive.infolist()
         assert member.filename == "large.bin"
         assert member.is_split_before and member.is_split_after
@@ -159,6 +159,7 @@ def boundary_set(tmp_path):
 
 def test_a_later_volume_starting_on_a_member_is_not_taken_for_the_first(tmp_path):
     paths = boundary_set(tmp_path)
+    paths[0].unlink()
     with rars.RarFile(paths[1]) as later:
         assert later.volume_index == 1
         assert later.is_first_volume is False

@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use time::format_filetime_utc;
-use volumes::{discover_sibling_volumes, refuse_existing_set, sort_volume_paths, split_at_gaps};
+use volumes::{refuse_existing_set, sort_volume_paths, split_at_gaps};
 
 const RAR50_STRUCTURAL_RR_WARNING: &str =
     "warning: RAR 5 recovery writer emits validation-ready RR metadata; WinRAR recovery layout matching is not expected";
@@ -973,7 +973,7 @@ fn test_archive_comment(
 /// The volumes `test` and `x` read: the named archive's whole set, or the paths given, in volume order.
 fn volume_set_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     if paths.len() == 1 {
-        let discovered = discover_sibling_volumes(&paths[0]);
+        let discovered = rars::volume_name::find_set(&paths[0]);
         if discovered.len() > 1 {
             return discovered;
         }

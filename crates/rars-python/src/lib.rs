@@ -1414,7 +1414,15 @@ impl RarFile {
         let cancellation = options.and_then(|options| options.cancellation.as_ref());
         let file = match archive_input(source, cancellation)? {
             ArchiveInput::Bytes(bytes) => Self::from_bytes(py, bytes, password, options)?,
-            ArchiveInput::Path(path) => Self::from_path(py, path, password, options)?,
+            ArchiveInput::Path(path) => {
+                let file = Self::from_path(py, path, password, options)?;
+                // Volumes given follow the one given.
+                if first_volume_only || volumes.is_some() {
+                    file
+                } else {
+                    file.at_first_volume(py, options)?
+                }
+            }
             ArchiveInput::Reader(reader) => Self::parse(py, password, options, |options| {
                 rars_rs::ArchiveReader::read_reader_with_options(reader, options)
             })?,
@@ -2888,6 +2896,33 @@ impl RarFile {
         Ok(file)
     }
 
+    /// This volume, or the first of its set where that and every volume between them are beside it.
+    fn at_first_volume(self, py: Python<'_>, options: Option<&ReadOptions>) -> PyResult<Self> {
+        if !self.archive.is_volume() || self.archive.is_first_volume() == Some(true) {
+            return Ok(self);
+        }
+        let path = self.path.as_deref();
+        let Some(path) = path.and_then(rars_rs::volume_name::find_first) else {
+            return Ok(self);
+        };
+        let first =
+            Self::from_path(py, path.clone(), self.password.clone(), options).map_err(|error| {
+                // The caller named another file.
+                let error = if error.is_instance_of::<Error>(py) {
+                    let message = format!("{}: {}", error.value(py), path.display());
+                    PyErr::from_type(error.get_type(py), message)
+                } else {
+                    error
+                };
+                with_attribute(py, error, "path", path)
+            })?;
+        // A file of another set may have the name.
+        let starts = first.archive.is_volume()
+            && starts_set(&first.archive)
+            && first.archive.family() == self.archive.family();
+        Ok(if starts { first } else { self })
+    }
+
     fn parse(
         py: Python<'_>,
         password: Option<Vec<u8>>,
@@ -3792,6 +3827,7 @@ fn check_password(
         .map(|archive| -> PyResult<Py<RarFile>> {
             let mut file = RarFile::parse(py, password, options, |_| Ok(archive))?;
             file.path = path;
+            let mut file = file.at_first_volume(py, options)?;
             file.detect_opened_encoding(py, options)?;
             Py::new(py, file)
         })

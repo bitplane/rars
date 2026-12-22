@@ -5655,6 +5655,30 @@ fn a_gap_in_old_style_volume_names_is_reported_as_the_volumes_missing() {
 }
 
 #[test]
+fn a_gap_after_a_self_extracting_first_volume_is_reported_from_any_volume() {
+    let source = scratch("partial-set-sfx-source");
+    let (volumes, _) = partial_set_fixture(&source, "rar15");
+    let root = scratch("partial-set-sfx");
+    let mut first = b"MZ".to_vec();
+    first.resize(64, 0);
+    first.extend(fs::read(&volumes[0]).unwrap());
+    fs::write(root.join("set.exe"), first).unwrap();
+    for name in ["set.r00", "set.r02"] {
+        fs::copy(source.join(name), root.join(name)).unwrap();
+    }
+    fs::write(root.join("set.z01"), b"a split zip's").unwrap();
+    let outputs = ["set.exe", "set.r00", "set.r02"].map(|name| {
+        let test = rars().arg("test").arg(root.join(name)).output().unwrap();
+        assert!(!test.status.success(), "{name}: {}", stdout(&test));
+        (stdout(&test), stderr(&test))
+    });
+    let missing = format!("volume '{}' is missing", root.join("set.r01").display());
+    assert!(outputs[0].1.contains(&missing), "{}", outputs[0].1);
+    assert_eq!(outputs[1], outputs[0]);
+    assert_eq!(outputs[2], outputs[0]);
+}
+
+#[test]
 fn a_gap_that_no_member_crosses_only_warns() {
     for format in ["rar15", "rar29", "rar50"] {
         let root = scratch("partial-set-clean-gap");

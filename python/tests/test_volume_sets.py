@@ -285,7 +285,7 @@ def test_extractall_members_takes_just_those_from_a_set(tmp_path, given):
 
 def volume_ending(paths, name):
     for index, path in enumerate(paths):
-        with rars.RarFile(path) as volume:
+        with rars.RarFile(path, first_volume_only=True) as volume:
             info = volume.infolist()[0]
             if info.filename == name and info.is_split_before and not info.is_split_after:
                 return index

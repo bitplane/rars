@@ -87,7 +87,7 @@ def test_an_archive_opened_from_bytes_has_no_volume_paths():
 
 def test_a_later_volume_cannot_list_the_set(tmp_path):
     paths = write_set(tmp_path, "rar50", "set.part01.rar")
-    with rars.RarFile(paths[1]) as archive:
+    with rars.RarFile(paths[1], first_volume_only=True) as archive:
         with pytest.raises(ValueError, match="first volume"):
             archive.volume_paths()
 
