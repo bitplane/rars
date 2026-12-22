@@ -171,7 +171,11 @@ impl Archive {
     /// or climbs out with `..` is written inside it under what is left of its
     /// name, as RAR does: `../a/b` and `/a/b` go to `a/b`. One with nothing left,
     /// such as `a/..`, is passed over; a bare `..`, and one whose path crosses a
-    /// symbolic link already there, are refused with [`Error::UnsafePath`].
+    /// symbolic link already there, are refused with [`Error::UnsafePath`]. A
+    /// symbolic link at the destination itself is never followed:
+    /// [`OverwritePolicy::Always`] replaces the link and leaves its target
+    /// alone, [`OverwritePolicy::Rename`] goes beside it, and
+    /// [`OverwritePolicy::Never`], or a directory member, refuses it.
     /// Directories are created as needed. Each file is written
     /// to private storage inside `dir` and moved to its destination once it
     /// verifies, so a member that fails leaves nothing at its destination; an

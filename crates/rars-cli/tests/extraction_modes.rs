@@ -16,6 +16,7 @@ use std::process::{Command, Output};
 
 const SYMLINK: u64 = 1;
 const HARD_LINK: u64 = 4;
+const FILE_COPY: u64 = 5;
 const MTIME: u32 = 1_600_000_000;
 
 fn archive(path: &Path) {
@@ -497,7 +498,6 @@ fn directory_modes_lose_what_the_umask_clears_and_file_modes_do_not() {
 /// A link or copy may repeat an earlier member's name, its own target's too.
 #[test]
 fn links_repeating_a_name_go_by_the_overwrite_policy() {
-    const FILE_COPY: u64 = 5;
     let root = scratch::case("cli-repeated-links");
     let rar = root.join("links.rar");
     for (case, kind, target) in [
@@ -537,6 +537,235 @@ fn links_repeating_a_name_go_by_the_overwrite_policy() {
                     if renames { 3 } else { 2 },
                     "{context}"
                 );
+            }
+        }
+    }
+}
+
+fn listing(out: &Path) -> Vec<(String, String)> {
+    let mut found: Vec<_> = fs::read_dir(out)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let holds = match fs::read_link(&path) {
+                Ok(target) => format!("-> {}", target.display()),
+                Err(_) if path.is_dir() => "directory".to_string(),
+                Err(_) => fs::read_to_string(&path).unwrap(),
+            };
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            (name, holds)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Symlinks already where a file, a symlink, a hard link and a copy go: to a
+/// file outside, to a directory outside, to an output of this run and to
+/// nothing.
+#[test]
+fn a_symlink_where_a_member_goes_is_replaced_or_kept_but_never_followed() {
+    let root = scratch::case("cli-existing-symlinks");
+    let rar = root.join("links.rar");
+    write_entries(
+        &rar,
+        &[
+            unix_file("a", 0o640),
+            unix_file("file", 0o400),
+            link("copy", FILE_COPY, "a"),
+            link("hard", HARD_LINK, "a"),
+            link("soft", SYMLINK, "a"),
+        ],
+    );
+    let outside = root.join("outside");
+    let names = ["copy", "file", "hard", "soft"];
+    let lay_out = |target: &str| {
+        let _ = fs::remove_dir_all(root.join("out"));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir(root.join("out")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("victim"), "victim").unwrap();
+        fs::set_permissions(outside.join("victim"), fs::Permissions::from_mode(0o644)).unwrap();
+        for name in names {
+            std::os::unix::fs::symlink(target, root.join("out").join(name)).unwrap();
+        }
+    };
+    let entry = |name: &str, holds: &str| (name.to_string(), holds.to_string());
+    let commands = [
+        ("always", vec!["rars", "extract", "--overwrite=always"]),
+        (
+            "always",
+            vec!["rars", "extract", "--overwrite=always", "--in-place"],
+        ),
+        ("always", vec!["unrars", "x", "-idq", "-o+"]),
+        ("rename", vec!["rars", "extract", "--overwrite=rename"]),
+        (
+            "rename",
+            vec!["rars", "extract", "--overwrite=rename", "--in-place"],
+        ),
+        ("rename", vec!["unrars", "x", "-idq", "-or"]),
+        ("skip", vec!["unrars", "x", "-idq", "-o-"]),
+        ("never", vec!["rars", "extract"]),
+        ("never", vec!["rars", "extract", "--in-place"]),
+    ];
+    for target in ["../outside/victim", "../outside", "a", "missing"] {
+        for (policy, command) in &commands {
+            for threads in ["1", "2", "8"] {
+                lay_out(target);
+                let binary = if command[0] == "rars" {
+                    env!("CARGO_BIN_EXE_rars")
+                } else {
+                    env!("CARGO_BIN_EXE_unrars")
+                };
+                let output = Command::new(binary)
+                    .current_dir(&root)
+                    .env("RAYON_NUM_THREADS", threads)
+                    .args(&command[1..])
+                    .args(["links.rar", "out/"])
+                    .output()
+                    .unwrap();
+                let context = format!("{target} {command:?} {threads}: {output:?}");
+                assert_eq!(
+                    output.status.code(),
+                    Some(i32::from(*policy == "never")),
+                    "{context}"
+                );
+                let old = format!("-> {target}");
+                let mut expected = vec![entry("a", "payload")];
+                for name in names {
+                    let made = if name == "soft" { "-> a" } else { "payload" };
+                    match *policy {
+                        "always" => expected.push(entry(name, made)),
+                        "rename" => {
+                            expected.push(entry(name, &old));
+                            expected.push(entry(&format!("{name}(1)"), made));
+                        }
+                        _ => expected.push(entry(name, &old)),
+                    }
+                }
+                expected.sort();
+                assert_eq!(listing(&root.join("out")), expected, "{context}");
+                assert_eq!(listing(&outside), [entry("victim", "victim")], "{context}");
+                assert_eq!(mode(&outside.join("victim")), 0o644, "{context}");
+                if *policy != "never" {
+                    assert_eq!(mode(&root.join("out/a")), 0o640, "{context}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_symlink_where_a_directory_goes_is_refused() {
+    let root = scratch::case("cli-directory-over-symlink");
+    let rar = root.join("dir.rar");
+    write_entries(&rar, &[directory("d", 0o040700), unix_file("d/f", 0o644)]);
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    for args in [
+        &["--overwrite=always"][..],
+        &["--overwrite=always", "--in-place"],
+        &["--overwrite=rename"],
+        &["--overwrite=rename", "--in-place"],
+        &[],
+    ] {
+        let out = root.join("out");
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir(&out).unwrap();
+        std::os::unix::fs::symlink("../outside", out.join("d")).unwrap();
+        let output = extract(&rar, &out, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("crosses symlink"),
+            "{output:?}"
+        );
+        assert_eq!(listing(&outside), [], "{args:?}");
+        assert_eq!(
+            fs::read_link(out.join("d")).unwrap(),
+            Path::new("../outside")
+        );
+    }
+}
+
+/// Members that make a link, replace it and store below it, with every link
+/// made as stored. Nothing lands outside, and a link that was there before
+/// the run is only ever replaced by a member of its own name.
+#[test]
+fn links_replaced_in_one_run_never_lead_a_member_outside() {
+    let root = scratch::case("cli-replaced-links");
+    let rar = root.join("links.rar");
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("f"), "victim").unwrap();
+    let up = "../outside";
+    let cases: [(&str, Vec<rars::rar50::ArchiveEntry>); 5] = [
+        (
+            "a file over the link, then below it",
+            vec![
+                link("l", SYMLINK, "../outside/f"),
+                unix_file("l", 0o600),
+                unix_file("l/f", 0o600),
+            ],
+        ),
+        (
+            "the link made again, then a file below it",
+            vec![
+                link("l", SYMLINK, "x"),
+                link("l", SYMLINK, up),
+                unix_file("l/f", 0o600),
+            ],
+        ),
+        (
+            "a directory, a link in its place, then a file below",
+            vec![
+                directory("l", 0o040700),
+                link("l", SYMLINK, up),
+                unix_file("l/f", 0o600),
+            ],
+        ),
+        (
+            "a late mode, then a link in the file's place",
+            vec![unix_file("l", 0o200), link("l", SYMLINK, "../outside/f")],
+        ),
+        (
+            "a link, a directory in its place, then a link again",
+            vec![
+                link("l", SYMLINK, up),
+                directory("l", 0o040700),
+                link("l", SYMLINK, up),
+                unix_file("l/f", 0o600),
+            ],
+        ),
+    ];
+    let before = mode(&outside.join("f"));
+    for (case, entries) in &cases {
+        write_entries(&rar, entries);
+        for existing in [false, true] {
+            for policy in ["--overwrite=always", "--overwrite=rename"] {
+                for place in [&[][..], &["--in-place"]] {
+                    let out = root.join("out");
+                    let _ = fs::remove_dir_all(&out);
+                    fs::create_dir(&out).unwrap();
+                    if existing {
+                        std::os::unix::fs::symlink(up, out.join("l")).unwrap();
+                    }
+                    let args = [&[policy, "--symlinks=all"], place].concat();
+                    let output = extract(&rar, &out, &args);
+                    let context = format!("{case} {existing} {args:?}: {output:?}");
+                    assert_eq!(
+                        listing(&outside),
+                        [("f".to_string(), "victim".to_string())],
+                        "{context}"
+                    );
+                    assert_eq!(mode(&outside.join("f")), before, "{context}");
+                    if existing && policy == "--overwrite=rename" {
+                        assert_eq!(
+                            fs::read_link(out.join("l")).unwrap(),
+                            Path::new(up),
+                            "{context}"
+                        );
+                    }
+                }
             }
         }
     }

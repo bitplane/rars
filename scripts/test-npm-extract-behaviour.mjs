@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -49,6 +49,8 @@ async function layOut(root, existing = {}) {
     const file = path.join(root, ...name.split("/"));
     if (typeof entry === "object" && entry.directory) {
       await mkdir(file, { recursive: true });
+    } else if (typeof entry === "object" && entry.symlink) {
+      await symlink(entry.symlink, file);
     } else {
       await mkdir(path.dirname(file), { recursive: true });
       await writeFile(file, entry);
@@ -56,9 +58,20 @@ async function layOut(root, existing = {}) {
   }
 }
 
+// Every path under `directory`, without entering links to directories, as `readdir` would.
+async function walk(directory, prefix = "") {
+  const names = [];
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const name = path.join(prefix, entry.name);
+    names.push(name);
+    if (entry.isDirectory()) names.push(...await walk(path.join(directory, entry.name), name));
+  }
+  return names;
+}
+
 async function observed(root, expected) {
   const found = {};
-  for (const name of (await readdir(root, { recursive: true })).sort()) {
+  for (const name of (await walk(root)).sort()) {
     const relative = name.split(path.sep).join("/");
     if (relative.startsWith(".rars-extract")) continue;
     const file = path.join(root, name);

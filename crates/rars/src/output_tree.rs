@@ -259,6 +259,21 @@ mod imp {
             })
         }
 
+        /// Creates a new file in the place of the symlink `name` here, which
+        /// is removed and never followed. Anything put there meanwhile is refused.
+        pub fn replace_symlink(&self, name: &OsStr, mode: u32) -> std::io::Result<std::fs::File> {
+            if self.entry(name)? == TreeEntry::Symlink {
+                rustix::fs::unlinkat(self.0.as_fd(), name, AtFlags::empty())?;
+            }
+            self.create_file(name, mode).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    crate::output_staging::refused_in_place()
+                } else {
+                    error
+                }
+            })
+        }
+
         /// What `name` here is, without following a symlink.
         pub fn entry(&self, name: &OsStr) -> std::io::Result<TreeEntry> {
             let Some(stat) = lstat_at(self.0.as_fd(), name)? else {
@@ -584,18 +599,14 @@ mod imp {
             })
         }
 
-        /// The identity of what `relative` names, following a final symlink as
-        /// [`FileIdentity::of`] does. `None` when it does not exist.
+        /// The identity of what is at `relative`, a final symlink's own as
+        /// [`FileIdentity::of_entry`] gives. `None` when nothing is there.
         pub fn identity_of(&mut self, relative: &Path) -> crate::Result<Option<FileIdentity>> {
             let (parts, name) = split(relative)?;
             let Some((parent, _)) = self.dir(&parts, false)? else {
                 return Ok(None);
             };
-            match rustix::fs::statat(parent, name, AtFlags::empty()) {
-                Ok(stat) => Ok(Some(identity(&stat))),
-                Err(Errno::NOENT) => Ok(None),
-                Err(error) => Err(std::io::Error::from(error).into()),
-            }
+            Ok(lstat_at(parent, name)?.map(|stat| identity(&stat)))
         }
 
         /// Creates the directory `relative` and any missing parents.
@@ -771,6 +782,10 @@ mod unsupported {
         }
 
         pub fn open_in_place(&self, _name: &OsStr, _mode: u32) -> std::io::Result<InPlaceFile> {
+            match self.0 {}
+        }
+
+        pub fn replace_symlink(&self, _name: &OsStr, _mode: u32) -> std::io::Result<std::fs::File> {
             match self.0 {}
         }
 
@@ -980,6 +995,25 @@ mod tests {
             dir.entry(OsStr::new("missing")).unwrap(),
             TreeEntry::Missing
         );
+
+        // A symlink gives way to a new file. Anything else there, as when it
+        // was swapped after it was looked at, is refused and left alone.
+        std::os::unix::fs::symlink(outside.join("target"), root.join("a/b/taken")).unwrap();
+        dir.replace_symlink(OsStr::new("taken"), 0o600)
+            .unwrap()
+            .write_all(b"new")
+            .unwrap();
+        assert_eq!(fs::read(root.join("a/b/taken")).unwrap(), b"new");
+        for name in ["hard", "fifo", "file"] {
+            let refused = dir.replace_symlink(OsStr::new(name), 0o600).map(drop);
+            assert!(
+                refused
+                    .is_err_and(|error| error.to_string().contains("refusing to write in place")),
+                "{name}"
+            );
+        }
+        assert_eq!(fs::read(root.join("a/b/file")).unwrap(), b"old contents");
+        assert_eq!(fs::read(outside.join("target")).unwrap(), b"outside");
 
         // Numbered creation steps past any entry, a symlink included.
         let mut renames = RenameCounters::default();

@@ -112,6 +112,26 @@ impl FileIdentity {
         }
     }
 
+    /// The identity of `path` itself, a final symlink included.
+    pub fn of_entry(path: &Path) -> std::io::Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self((metadata.dev(), metadata.ino())))
+        }
+        #[cfg(not(unix))]
+        {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Self::of(path);
+            };
+            if !metadata.is_symlink() {
+                return Self::of(path);
+            }
+            Ok(Self(fs::canonicalize(parent)?.join(name)))
+        }
+    }
+
     /// The identity of a path [`ExtractionStaging::reject_alias`] resolved.
     pub fn resolved(resolved: PathBuf) -> std::io::Result<Self> {
         #[cfg(unix)]
@@ -225,6 +245,45 @@ impl RenameCounters {
         }
         Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into())
     }
+}
+
+/// Refuses a symlink where a member goes unless the member replaces it or goes
+/// beside it. A directory would have to be reached through it.
+pub(crate) fn check_symlink_at_destination(
+    directory: bool,
+    overwrite: OverwritePolicy,
+) -> crate::Result<()> {
+    if directory || overwrite == OverwritePolicy::Never {
+        return Err(Error::UnsafePath("unsafe archive path crosses symlink"));
+    }
+    Ok(())
+}
+
+/// Where a member goes, refusing a symlink on the way and, as
+/// [`check_symlink_at_destination`] says, one already there.
+pub(crate) fn checked_destination_path(
+    root: &Path,
+    relative: &Path,
+    directory: bool,
+    overwrite: OverwritePolicy,
+) -> crate::Result<PathBuf> {
+    let (path, symlink) = crate::filename::checked_output_entry(root, relative)?;
+    if symlink {
+        check_symlink_at_destination(directory, overwrite)?;
+    }
+    Ok(path)
+}
+
+/// Removes a symlink or junction, not what it points at.
+pub(crate) fn remove_symlink(path: &Path) -> std::io::Result<()> {
+    // Windows removes a link to a directory as a directory.
+    fs::remove_file(path).or_else(|error| {
+        if cfg!(windows) {
+            fs::remove_dir(path)
+        } else {
+            Err(error)
+        }
+    })
 }
 
 /// Where a member goes in flat mode: straight under the output directory.
@@ -357,6 +416,11 @@ pub fn open_in_place(
         OverwritePolicy::Never => return Ok((path.to_path_buf(), options.open(path)?)),
         OverwritePolicy::Rename => return renames.claim(path, |path| options.open(path)),
         OverwritePolicy::Always => {}
+    }
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) {
+        remove_symlink(path)?;
+        // Exclusive, so a link put back meanwhile is refused, not followed.
+        return Ok((path.to_path_buf(), options.open(path)?));
     }
     Ok((path.to_path_buf(), replace_in_place(path)?))
 }
@@ -496,6 +560,17 @@ fn publish_verified_output_with_rename(
         })
         .map(|()| false)
     };
+    // Windows won't rename over a link to a directory.
+    #[cfg(windows)]
+    if overwrite == OverwritePolicy::Always {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if fs::symlink_metadata(destination).is_ok_and(|found| {
+            found.is_symlink() && found.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+        }) {
+            fs::remove_dir(destination)?;
+        }
+    }
     let (published, moved) = match overwrite {
         OverwritePolicy::Never => (destination.to_path_buf(), publish(destination)?),
         OverwritePolicy::Rename => renames.claim(destination, publish)?,

@@ -1,3 +1,4 @@
+use super::staged::open_output_writer;
 #[cfg(any(
     target_vendor = "apple",
     target_os = "linux",
@@ -5,8 +6,8 @@
     target_os = "freebsd"
 ))]
 use super::staged::StagedFile;
-use super::staged::{checked_output_path, open_output_writer};
 use super::*;
+use crate::filename::checked_output_path;
 use crate::{ArchiveFamily, Error, ExtractedEntryMeta};
 use std::collections::HashMap;
 

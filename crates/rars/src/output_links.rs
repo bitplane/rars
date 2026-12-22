@@ -624,25 +624,36 @@ fn path_steps(path: &Path) -> Option<Vec<Step>> {
         .collect()
 }
 
-/// `..` may only leave a directory holding the link or a followed link: any other could still become a link.
+/// Whether every `..` comes first, where it leaves a directory holding the
+/// link. After a name it would leave whatever that name is by then: a later
+/// member can make it a link, or point the link there elsewhere.
+fn climbs_first(steps: &[Step]) -> bool {
+    steps
+        .iter()
+        .skip_while(|step| matches!(step, Step::Up))
+        .all(|step| matches!(step, Step::Down(_)))
+}
+
+/// Whether following `steps` from the directory `start`, through the links on
+/// the way, never leaves `root`, whatever later members make of those links.
 fn stays_inside(
     tree: &dyn OutputTree,
     root: &Path,
     start: Vec<OsString>,
     steps: &[Step],
 ) -> std::io::Result<bool> {
+    if !climbs_first(steps) {
+        return Ok(false);
+    }
     let mut at = start;
-    let mut stable = at.len();
     let mut todo: Vec<Step> = steps.iter().rev().cloned().collect();
     let mut hops = 0;
     while let Some(step) = todo.pop() {
         match step {
             Step::Up => {
-                if at.is_empty() || at.len() > stable {
+                if at.pop().is_none() {
                     return Ok(false);
                 }
-                at.pop();
-                stable = at.len();
             }
             Step::Down(name) => {
                 at.push(name);
@@ -654,11 +665,10 @@ fn stays_inside(
                     if hops > 40 {
                         return Ok(false);
                     }
-                    let Some(next) = path_steps(&next) else {
+                    let Some(next) = path_steps(&next).filter(|next| climbs_first(next)) else {
                         return Ok(false);
                     };
                     at.pop();
-                    stable = at.len();
                     todo.extend(next.into_iter().rev());
                 }
             }
@@ -707,7 +717,9 @@ pub fn create_link_output(
         | ExtractedLink::WindowsSymlink { .. }
         | ExtractedLink::Junction { .. } => None,
     };
-    let checked = |root: &Path| crate::filename::checked_output_path(root, relative);
+    let checked = |root: &Path| {
+        crate::output_staging::checked_destination_path(root, relative, false, overwrite)
+    };
     let mut out_path = checked(out_dir)?;
     fs::create_dir_all(
         out_path
@@ -756,8 +768,13 @@ pub fn create_link_output(
     Ok((out_path, made))
 }
 
-/// Whether two paths name one directory entry, which two hard links to one file don't.
+/// Whether two paths name one directory entry, which two hard links to one file
+/// don't, nor a symlink and what it points at.
 fn is_same_path(left: &Path, right: &Path) -> bool {
+    let symlink = |path| fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink());
+    if symlink(left) || symlink(right) {
+        return left == right;
+    }
     matches!(
         (fs::canonicalize(left), fs::canonicalize(right)),
         (Ok(left), Ok(right)) if left == right
@@ -785,7 +802,9 @@ fn prepare_link_destination(path: &Path, overwrite: OverwritePolicy) -> std::io:
             )),
             OverwritePolicy::Rename => Ok(()),
             OverwritePolicy::Always => {
-                if metadata.is_dir() {
+                if metadata.is_symlink() {
+                    crate::output_staging::remove_symlink(path)
+                } else if metadata.is_dir() {
                     fs::remove_dir(path)
                 } else {
                     fs::remove_file(path)
@@ -1071,6 +1090,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy, None);
+    }
+
+    /// A later member can point `k` at `../..`, which would take a target
+    /// climbing out of it to `root`'s parent.
+    #[test]
+    fn a_target_climbing_out_of_an_earlier_link_is_refused() {
+        let root = crate::scratch::case("links-climb-after-link");
+        fs::create_dir_all(root.join("d/e")).unwrap();
+        symlink("..", root.join("d/e/k")).unwrap();
+        assert_eq!(check(&root, "d/e/s", b"k/../x"), None);
+        assert_eq!(check(&root, "d/e/s", b"k/x"), Some(PathBuf::from("k/x")));
+        symlink("k/../x", root.join("d/e/via")).unwrap();
+        assert_eq!(check(&root, "d/e/s", b"via"), None);
     }
 
     #[test]

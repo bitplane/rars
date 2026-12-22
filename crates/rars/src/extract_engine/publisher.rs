@@ -1,7 +1,8 @@
 use super::staged::{self as output, ExtractedOutput};
 use crate::in_flight::InFlight;
-use crate::output_staging::{refused_output, FileIdentity, RenameCounters};
+use crate::output_staging::{check_symlink_at_destination, refused_output};
 use crate::output_staging::{ExtractionStaging, OverwritePolicy};
+use crate::output_staging::{FileIdentity, RenameCounters};
 use crate::output_tree::OutputTree;
 use crate::publish_queue::{PublishQueue, PublishStep};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -48,6 +49,8 @@ pub(crate) struct Unpublished {
     pub(crate) pending: Option<Pending>,
     /// A link made by path, published by path.
     pub(crate) redirection: bool,
+    /// The link is a symlink or junction.
+    pub(crate) symlink: bool,
     /// For a hard link, where its target was when the link was made.
     pub(crate) hardlink_target: Option<PathBuf>,
     /// A directory whose existing time is taken just before it is published.
@@ -81,6 +84,8 @@ pub(crate) struct PublishState {
     renames: RenameCounters,
     outputs: Vec<ExtractedOutput>,
     identities: HashSet<FileIdentity>,
+    /// Where symlinks and junctions this run made were published.
+    symlinks: HashSet<PathBuf>,
     /// Where staged outputs were published, once a hard link may need to find one.
     published_paths: Option<HashMap<PathBuf, PathBuf>>,
     /// Where each stored path's latest output is now, for links to resolve.
@@ -111,6 +116,7 @@ impl PublishState {
             renames: Default::default(),
             outputs: Vec::new(),
             identities: HashSet::new(),
+            symlinks: HashSet::new(),
             published_paths: None,
             created_paths: None,
             in_place_modes: HashMap::new(),
@@ -195,6 +201,11 @@ impl PublishState {
         self.identities.contains(identity)
     }
 
+    /// Whether this run published a symlink at `path`.
+    pub(crate) fn published_symlink(&self, path: &Path) -> bool {
+        self.symlinks.contains(path)
+    }
+
     /// Whether this run published `identity`, or made it as a directory.
     pub(crate) fn made_here(&self, identity: &FileIdentity) -> bool {
         self.identities.contains(identity)
@@ -269,7 +280,7 @@ impl PublishState {
                 Some(Pending::InPlaceDirectory(identity)) => {
                     self.identities.insert(identity);
                 }
-                _ => self.record_identity(&next.staged)?,
+                _ => self.record_identity(&next.staged),
             }
             return Ok(());
         }
@@ -445,14 +456,26 @@ impl PublishState {
             .path
             .strip_prefix(&self.out_dir)
             .map_err(|_| crate::Error::InvalidHeader("unsafe archive path"))?;
-        let destination = output::checked_output_path(&self.out_dir, relative)
-            .map_err(|error| refused_output(error, name))?;
-        // The alias check resolves the destination already when it exists.
+        let directory = output.meta.is_directory;
+        let checked = || -> crate::Result<(PathBuf, bool)> {
+            let (path, symlink) = crate::filename::checked_output_entry(&self.out_dir, relative)?;
+            if symlink {
+                check_symlink_at_destination(directory, self.overwrite)?;
+            }
+            Ok((path, symlink))
+        };
+        let (destination, symlink) = checked().map_err(|error| refused_output(error, name))?;
         let existing = match &self.staging {
+            // Resolving a symlink would say where it leads.
+            Some(staging) if symlink => {
+                staging.reject_alias(destination.parent().expect("validated path has parent"))?;
+                FileIdentity::of_entry(&destination).ok()
+            }
+            // The alias check resolves the destination already when it exists.
             Some(staging) => staging
                 .reject_alias(&destination)?
                 .and_then(|resolved| FileIdentity::resolved(resolved).ok()),
-            None => FileIdentity::of(&destination).ok(),
+            None => FileIdentity::of_entry(&destination).ok(),
         };
         if let Some(identity) = existing {
             // By path, the directories made for an earlier member's path aren't
@@ -477,8 +500,7 @@ impl PublishState {
             fs::create_dir_all(&destination)?;
         } else {
             fs::create_dir_all(destination.parent().expect("validated path has parent"))?;
-            output::checked_output_path(&self.out_dir, relative)
-                .map_err(|error| refused_output(error, name))?;
+            checked().map_err(|error| refused_output(error, name))?;
             if self.overwrite == OverwritePolicy::Always && next.redirection {
                 match fs::symlink_metadata(&destination) {
                     Ok(metadata) if metadata.is_dir() => fs::remove_dir(&destination)?,
@@ -504,17 +526,14 @@ impl PublishState {
             next.output.path = published;
         }
         let destination = next.output.path.clone();
-        self.record_identity(&destination)
+        self.record_identity(&destination);
+        Ok(())
     }
 
-    // Symlinks may be dangling; their destination entries were reserved on open.
-    fn record_identity(&mut self, destination: &Path) -> crate::Result<()> {
-        if let Ok(identity) = FileIdentity::of(destination) {
-            if !fs::symlink_metadata(destination)?.file_type().is_symlink() {
-                self.identities.insert(identity);
-            }
+    fn record_identity(&mut self, destination: &Path) {
+        if let Ok(identity) = FileIdentity::of_entry(destination) {
+            self.identities.insert(identity);
         }
-        Ok(())
     }
 }
 
@@ -528,6 +547,11 @@ impl PublishStep for PublishState {
 
     fn publish(&mut self, mut next: Unpublished) -> crate::Result<()> {
         self.publish_one(&mut next)?;
+        if next.symlink {
+            self.symlinks.insert(next.output.path.clone());
+        } else if !self.symlinks.is_empty() {
+            self.symlinks.remove(&next.output.path);
+        }
         if let Some(zone) = &next.directory_zone {
             crate::motw::stamp(&next.output.path, zone);
         }

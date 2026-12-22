@@ -69,7 +69,8 @@ export class RarArchive {
   /**
    * Extracts entries under `directory` in one pass and returns the files written. Each is
    * written only once verified. `overwrite` is false (refuse an existing file), true, or
-   * "rename" (write beside it as name(N).ext). Members that repeat a name are refused, the
+   * "rename" (write beside it as name(N).ext); a symlink there is replaced itself, never
+   * followed. Members that repeat a name are refused, the
    * last kept, or numbered the same way; `flatten` drops stored directories;
    * `restoreTimes` (default true) sets modification times. `restoreModes` (default true)
    * sets the Unix modes the archive records, a directory's less the umask, and 0o444 on a

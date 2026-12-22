@@ -4,7 +4,8 @@ mod staged;
 mod volumes;
 
 use crate::output_links::{create_link_output, link_source_path};
-use crate::output_staging::{refused_output, ExtractionStaging, FileIdentity, OverwritePolicy};
+use crate::output_staging::{check_symlink_at_destination, refused_output};
+use crate::output_staging::{ExtractionStaging, FileIdentity, OverwritePolicy};
 use crate::output_tree::{OutputTree, TreeEntry};
 pub use dir::{
     extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
@@ -509,6 +510,10 @@ impl<'a> ExtractEngine<'a> {
         if self.passed_over(meta, &destination, existing.as_ref()) {
             return Ok(Box::new(std::io::sink()));
         }
+        if existing == Some(TreeEntry::Symlink) {
+            check_symlink_at_destination(meta.is_directory, self.overwrite)
+                .map_err(|error| staged::refused_path(error, &meta.name))?;
+        }
         self.claim_flat_name(&relative, &meta.name)?;
         self.reserve_output_path(&destination, &meta.name)?;
         // Staged, the members before this one may not be published yet: the
@@ -605,6 +610,7 @@ impl<'a> ExtractEngine<'a> {
             staged,
             pending,
             redirection: false,
+            symlink: false,
             hardlink_target: None,
             time_on_publish: !self.in_place && self.keep_directory_time,
             // As macOS's own extractors do, so a bundle is checked as a whole;
@@ -640,10 +646,14 @@ impl<'a> ExtractEngine<'a> {
         }
         let relative = self.output_relative(&stored);
         self.replace_made_links(&relative, false)?;
-        let destination = staged::checked_output_path(self.out_dir, &relative)
+        let (destination, symlink) = crate::filename::checked_output_entry(self.out_dir, &relative)
             .map_err(|error| refused_output(error, &meta.name))?;
         if self.passed_over(meta, &destination, None) {
             return Ok(());
+        }
+        if symlink {
+            check_symlink_at_destination(false, self.overwrite)
+                .map_err(|error| refused_output(error, &meta.name))?;
         }
         let target = match crate::output_links::link_target(
             self.out_dir,
@@ -682,7 +692,8 @@ impl<'a> ExtractEngine<'a> {
         }
         self.claim_flat_name(&relative, &meta.name)?;
         self.reserve_output_path(&destination, &meta.name)?;
-        self.prepare_staged_path(&destination, false, None)?;
+        let existing = symlink.then_some(TreeEntry::Symlink);
+        self.prepare_staged_path(&destination, false, existing.as_ref())?;
         let mut staging = self.staging_root();
         if !self.in_place {
             staging.push(STAGED_LINKS);
@@ -744,6 +755,7 @@ impl<'a> ExtractEngine<'a> {
             staged: path,
             pending: None,
             redirection: true,
+            symlink: made == crate::output_links::MadeLink::Symlink,
             hardlink_target,
             time_on_publish: false,
             directory_zone: None,
@@ -783,9 +795,11 @@ impl<'a> ExtractEngine<'a> {
         self.publisher.publish_failure()?;
         for link in crossed.into_iter().rev() {
             let path = self.out_dir.join(&link);
-            if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-                // A directory symlink on Windows is removed as a directory.
-                fs::remove_file(&path).or_else(|_| fs::remove_dir(&path))?;
+            // Renamed, the run's link went beside one that isn't its own.
+            if self.publisher.state().published_symlink(&path)
+                && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_symlink())
+            {
+                crate::output_staging::remove_symlink(&path)?;
             }
             self.made_links.remove(&link);
         }
@@ -836,11 +850,12 @@ impl<'a> ExtractEngine<'a> {
                 && self.overwrite == OverwritePolicy::Always)
     }
 
-    /// Where a member goes, refusing a symlink on the way. With the output
-    /// directory open by descriptor, also what is there now; except in a
-    /// directory this run made, where nothing was before it began. There a
-    /// path this run used already is caught as it is reserved, or as it is
-    /// published, which refuses anything else put there meanwhile.
+    /// Where a member goes, refusing a symlink on the way, and whether a
+    /// symlink is there now. With the output directory open by descriptor,
+    /// also what else is there; except in a directory this run made, where
+    /// nothing was before it began. There a path this run used already is
+    /// caught as it is reserved, or as it is published, which never follows
+    /// anything else put there meanwhile.
     fn checked_destination(
         &mut self,
         relative: &Path,
@@ -973,10 +988,13 @@ impl<'a> ExtractEngine<'a> {
             };
             let ours = match existing {
                 Some(TreeEntry::Directory(identity) | TreeEntry::Other(identity)) => ours(identity),
-                Some(_) => false,
-                None => FileIdentity::of(destination).is_ok_and(|identity| {
-                    ours(&identity) || self.publisher.state().published_at(&identity, destination)
-                }),
+                Some(TreeEntry::Missing) => false,
+                Some(TreeEntry::Symlink) | None => {
+                    FileIdentity::of_entry(destination).is_ok_and(|identity| {
+                        ours(&identity)
+                            || self.publisher.state().published_at(&identity, destination)
+                    })
+                }
             };
             if ours && !self.publisher.state().may_replace(destination, directory) {
                 return Err(crate::Error::InvalidHeader(
@@ -999,10 +1017,18 @@ impl<'a> ExtractEngine<'a> {
             self.publisher.state().start_staging(staging, by_descriptor);
         }
         // The output tree refused the storage on its walk to the destination.
-        if existing.is_none() {
+        let resolvable = match existing {
+            None => Some(destination),
+            // Resolving it would say where it leads.
+            Some(TreeEntry::Symlink) => destination.parent(),
+            Some(_) => None,
+        };
+        if let Some(path) = resolvable {
             let publisher = self.publisher.state();
-            let staging = publisher.staging().expect("staging exists");
-            staging.reject_alias(destination)?;
+            publisher
+                .staging()
+                .expect("staging exists")
+                .reject_alias(path)?;
         }
         let root = self.staging_at.as_deref().expect("staging exists");
         if destination.starts_with(root) {
@@ -1015,9 +1041,9 @@ impl<'a> ExtractEngine<'a> {
 
     /// Opens a member at its destination, relative to the output directory
     /// opened by descriptor, by the overwrite policy. Never follows a
-    /// symlink, and never writes through a hard link or anything but a
-    /// regular file. `existing` is what [`Self::checked_destination`] found
-    /// there. Returns where it was opened.
+    /// symlink, though `Always` replaces one, and never writes through a hard
+    /// link or anything but a regular file. `existing` is what
+    /// [`Self::checked_destination`] found there. Returns where it was opened.
     fn open_in_place(
         &mut self,
         relative: &Path,
@@ -1082,6 +1108,7 @@ impl<'a> ExtractEngine<'a> {
             }
             OverwritePolicy::Always => {
                 let created = match existing {
+                    Some(TreeEntry::Symlink) => Some(dir.replace_symlink(name, mode)?),
                     Some(TreeEntry::Missing) => match dir.create_file(name, mode) {
                         Ok(file) => Some(file),
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1216,7 +1243,8 @@ impl<'a> ExtractEngine<'a> {
     }
 }
 
-/// What is at `relative`, refusing a symlink on the way; by path without a tree.
+/// What is at `relative`, refusing a symlink on the way. Without a tree it
+/// goes by path, and finds only a symlink.
 fn look_at_destination(
     out_dir: &Path,
     relative: &Path,
@@ -1224,22 +1252,15 @@ fn look_at_destination(
     everywhere: bool,
 ) -> crate::Result<(PathBuf, Option<TreeEntry>)> {
     let Some(tree) = tree else {
-        return Ok((
-            crate::filename::checked_output_path(out_dir, relative)?,
-            None,
-        ));
+        let (path, symlink) = crate::filename::checked_output_entry(out_dir, relative)?;
+        return Ok((path, symlink.then_some(TreeEntry::Symlink)));
     };
     let entry = if everywhere {
         tree.lstat(relative)?
     } else {
         tree.lstat_unless_created(relative)?
     };
-    match entry {
-        TreeEntry::Symlink => Err(crate::Error::UnsafePath(
-            "unsafe archive path crosses symlink",
-        )),
-        entry => Ok((out_dir.join(relative), Some(entry))),
-    }
+    Ok((out_dir.join(relative), Some(entry)))
 }
 
 /// The output directory walked apart from the publisher's, so a look never

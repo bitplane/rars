@@ -459,8 +459,9 @@ class RarFile:
         was delivered for it, unless it failed on its password.
         `restore_modes` sets the recorded modes on Unix, and 0o444 on a DOS read-only file.
         `overwrite` is False (the default) to refuse an existing file, True to replace it,
-        or `"rename"` to write beside it as `name(N).ext`. Members that repeat a name are
-        likewise refused, the last kept, or numbered.
+        or `"rename"` to write beside it as `name(N).ext`. A symlink there is replaced itself,
+        never followed. Members that repeat a name are likewise refused, the last kept, or
+        numbered.
         `symlinks` chooses which symlinks and junctions are made, `"inside"` by default; see
         `Symlinks`.
         `mark_of_the_web` chooses what of the archive's Mark of the Web each extracted file

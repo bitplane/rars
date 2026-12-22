@@ -24,7 +24,9 @@ pub(crate) fn open_output_writer(
     overwrite: OverwritePolicy,
     renames: &mut crate::output_staging::RenameCounters,
 ) -> crate::Result<(PathBuf, Box<dyn std::io::Write + Send>)> {
-    let mut out_path = checked_output_path(out_dir, relative)?;
+    let checked =
+        || crate::output_staging::checked_destination_path(out_dir, relative, directory, overwrite);
+    let mut out_path = checked()?;
     if directory {
         fs::create_dir_all(&out_path)?;
         return Ok((out_path, Box::new(std::io::sink())));
@@ -34,7 +36,7 @@ pub(crate) fn open_output_writer(
             .parent()
             .expect("validated output path has a parent"),
     )?;
-    out_path = checked_output_path(out_dir, relative)?;
+    out_path = checked()?;
     let (out_path, file) = crate::output_staging::open_in_place(&out_path, overwrite, renames)?;
     Ok((out_path, Box::new(file)))
 }
@@ -217,10 +219,6 @@ impl Drop for StagedFile {
             .early_set
             .store(set.is_ok(), std::sync::atomic::Ordering::Release);
     }
-}
-
-pub(crate) fn checked_output_path(out_dir: &Path, rel: &Path) -> crate::Result<PathBuf> {
-    crate::filename::checked_output_path(out_dir, rel)
 }
 
 /// Names the member an unsafe path belongs to; the walks' own errors don't.

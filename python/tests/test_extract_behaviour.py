@@ -54,6 +54,8 @@ def lay_out(root, existing):
         path = root / name
         if isinstance(entry, dict) and entry.get("directory"):
             path.mkdir(parents=True, exist_ok=True)
+        elif isinstance(entry, dict) and "symlink" in entry:
+            path.symlink_to(entry["symlink"])
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(entry)
