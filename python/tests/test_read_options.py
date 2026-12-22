@@ -84,6 +84,20 @@ def test_cancelled_reader_operations_do_no_output_work(tmp_path, method, empty_s
     assert archive.read("first") == b"first"
 
 
+def test_a_cancelled_test_takes_none_of_the_volumes(tmp_path):
+    builder = rars.RarBuilder(level=0, volume_size=1000)
+    builder.add_bytes(b"x" * 3000, "file")
+    first, *later = builder.write(tmp_path / "set.rar")
+    volumes = iter(later)
+    token = rars.CancellationToken()
+    token.cancel()
+    with pytest.raises(rars.Cancelled):
+        rars.RarFile(first).testrar(
+            volumes=volumes, cancellation=token,
+            options=rars.ReadOptions(legacy_name_encoding="detect"))
+    assert list(volumes) == later
+
+
 def test_options_are_immutable_reusable_and_preserve_password_handling():
     builder = rars.RarBuilder(password="secret")
     builder.add_bytes(b"encrypted payload", "file")
