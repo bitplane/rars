@@ -128,9 +128,10 @@ fn shares_find_what_one_thread_finds() {
             .iter()
             .map(|run| alone(&input, run, reach, nice, cut))
             .collect();
-        // An impatient descent leaves no trail to follow.
-        let manners = [false, true]
-            .map(|trails| Manner { trails })
+        // One descent at a time, then pausing before every node, and only
+        // before a few. An impatient descent leaves no trail to follow.
+        let manners = [(None, false), (Some(0), true), (Some(30_000), false)]
+            .map(|(far, trails)| Manner { far, trails })
             .into_iter()
             .filter(|manner| !manner.trails || cut.impatience == 0);
         let layouts = [

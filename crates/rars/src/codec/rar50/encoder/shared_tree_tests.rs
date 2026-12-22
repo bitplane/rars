@@ -135,7 +135,8 @@ fn runs_on_one_tree_code_as_they_do_alone() {
     code_as_they_do_alone(options());
 }
 
-/// A cut deep enough for descents to follow the trail of the one before.
+/// A window and a cut deep enough for shares to take descents in turns and to
+/// follow the trail of the one before.
 #[test]
 fn deep_runs_on_one_tree_code_as_they_do_alone() {
     let options = EncodeOptions {

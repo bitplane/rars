@@ -10,8 +10,10 @@
 //! back once the run's last chunk is searched, and the next run's first chunk
 //! puts the positions in again.
 
+mod interleave;
 mod trail;
 
+use self::interleave::Interleaved;
 use self::trail::Trail;
 use super::{
     owned_positions, resolve, Cut, Descent, HashShares, Links, Son, TreeJournal, TreeMatchFinder,
@@ -230,6 +232,10 @@ impl Report<'_> {
 /// or the tree they leave.
 #[derive(Clone, Copy, Debug)]
 struct Manner {
+    /// How far back a node has to be for the thread to take up another
+    /// descent while it loads ([`Interleaved`]), or `None` to take one
+    /// descent at a time.
+    far: Option<usize>,
     /// Whether descents inside a run of one byte follow each other's
     /// [`Trail`].
     trails: bool,
@@ -262,6 +268,7 @@ impl TreeMatchFinder {
         allowance: &Allowance,
     ) -> Result<ShareRuns> {
         let manner = Manner {
+            far: Interleaved::worthwhile(self, chunk),
             trails: Trail::worthwhile(chunk),
         };
         self.search_share_as(manner, chunk, split, share, allowance)
@@ -275,7 +282,10 @@ impl TreeMatchFinder {
         share: usize,
         allowance: &Allowance,
     ) -> Result<ShareRuns> {
-        debug_assert!(split.shares() == 1 || chunk.positions.len() <= self.room());
+        // One descent at a time keeps to the window's own slots.
+        debug_assert!(
+            (split.shares() == 1 && manner.far.is_none()) || chunk.positions.len() <= self.room()
+        );
         match &self.son {
             Links::Wide(son) => self.search_share_in(son, manner, chunk, split, share, allowance),
             Links::Narrow(son) => self.search_share_in(son, manner, chunk, split, share, allowance),
@@ -347,6 +357,7 @@ impl TreeMatchFinder {
         // A chunk of history reports nothing.
         let reports = chunk.blocks.is_some();
         let mut trail = (reports && manner.trails).then(Trail::new);
+        let mut interleaved = manner.far.filter(|_| reports).map(Interleaved::new);
         let mut journal = TreeJournal::new(allowance);
         let mut noise = NoiseScan::with_cells(chunk.cells);
         let mut judging = NoiseScan::with_cells(chunk.cells);
@@ -354,6 +365,9 @@ impl TreeMatchFinder {
         let whole = [chunk.positions.end];
         let mut from = start;
         for &to in chunk.blocks.unwrap_or(&whole) {
+            if let Some(interleaved) = &mut interleaved {
+                interleaved.finish(self, son, chunk, &mut report)?;
+            }
             report.runs.mark_block();
             let to = to.min(end);
             while from < to {
@@ -391,6 +405,14 @@ impl TreeMatchFinder {
                         Stride::Clear => stride_end,
                         _ => pos,
                     };
+                    if let Some(interleaved) = &mut interleaved {
+                        // Descents inside a run of one byte all have one hash.
+                        if pos < chunk.taken_back && !in_byte_run(input, pos) {
+                            interleaved.push(self, son, chunk, (pos, hash), &mut report)?;
+                            continue;
+                        }
+                        interleaved.finish(self, son, chunk, &mut report)?;
+                    }
                     let through =
                         self.byte_run(input, pos, hash, to.min(chunk.taken_back), judged, chunk);
                     if through > pos {
@@ -461,6 +483,9 @@ impl TreeMatchFinder {
                 }
             }
         }
+        if let Some(interleaved) = &mut interleaved {
+            interleaved.finish(self, son, chunk, &mut report)?;
+        }
         self.take_back(journal);
         Ok(report.runs)
     }
@@ -487,10 +512,10 @@ impl TreeMatchFinder {
         chunk: &Chunk<'_>,
     ) -> usize {
         const LEAST: usize = 8;
-        let word = |at: usize| input.get(at..at + 8);
-        if pos == 0 || word(pos - 1) != word(pos) {
+        if !in_byte_run(input, pos) {
             return pos;
         }
+        let word = |at: usize| input.get(at..at + 8);
         let (repeats, end) = if judged >= pos + LEAST {
             (chunk.nice, end.min(judged))
         } else {
@@ -527,6 +552,14 @@ impl TreeMatchFinder {
             son.hang(newest, to + side, son.child(pos, pos - 1, from + side));
         }
     }
+}
+
+/// Whether the byte before `pos` repeats for eight more, or too few follow to
+/// say.
+#[inline(always)]
+fn in_byte_run(input: &[u8], pos: usize) -> bool {
+    let word = |at: usize| input.get(at..at + 8);
+    pos > 0 && word(pos - 1) == word(pos)
 }
 
 /// A [`WindowIndex`] that says, for each position of a chunk, which earlier
