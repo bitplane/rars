@@ -93,6 +93,9 @@ jobs:
           cargo fmt --all -- --check
           cargo fmt --manifest-path scripts/reader-consumer/Cargo.toml -- --check
 
+      - name: Coverage report script
+        run: python3 -m unittest discover -s scripts
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
