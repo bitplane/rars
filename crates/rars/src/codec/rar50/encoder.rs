@@ -1396,14 +1396,29 @@ pub(crate) fn encode_owned_member(
     coding: &BlockCoding<'_>,
     progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Buffer<u8>> {
+    encode_member_after(data, &[], filters, coding, progress)
+}
+
+/// One member, with `filters` when it has any. `history` is what the window
+/// already holds, so it is filtered bytes wherever earlier members were
+/// filtered.
+fn encode_member_after(
+    data: &[u8],
+    history: &[u8],
+    filters: Option<&[crate::FilterSpec]>,
+    coding: &BlockCoding<'_>,
+    progress: Option<&mut dyn FnMut(usize) -> bool>,
+) -> Result<Buffer<u8>> {
     match filters {
-        None => encode_member_with_allowance(data, &[], coding, progress),
-        Some(filters) => EncoderState::new(coding.options, coding.allowance).encode(
-            data,
-            coding.algorithm_version,
-            Some(filters),
-            progress,
-        ),
+        None => encode_member_with_allowance(data, history, coding, progress),
+        Some(filters) if data.len() > LZ_BLOCK_SIZE => {
+            encode_filtered_run(data, filters, history, 0, true, coding, progress)
+        }
+        Some(filters) => {
+            let (filtered, records) =
+                filtered_member_with_allowance(data, filters, coding.allowance)?;
+            encode_filtered_member_with_allowance(&filtered, history, &records, coding, progress)
+        }
     }
 }
 
@@ -2801,27 +2816,18 @@ impl EncoderState {
     ) -> Result<Buffer<u8>> {
         let allowance = self.history.allowance();
         let coding = &BlockCoding::new(version, self.options, &allowance);
-        let packed = match filters {
-            None => encode_member_with_allowance(input, &self.history, coding, progress)?,
-            Some(filters) if input.len() > LZ_BLOCK_SIZE => {
-                encode_filtered_run(input, filters, &self.history, 0, true, coding, progress)?
-            }
-            Some(filters) => {
-                let (filtered, records) =
-                    filtered_member_with_allowance(input, filters, &allowance)?;
-                encode_filtered_member_with_allowance(
-                    &filtered,
-                    &self.history,
-                    &records,
-                    coding,
-                    progress,
-                )?
-            }
-        };
+        let packed = encode_member_after(input, &self.history, filters, coding, progress)?;
         // Commit history only after the encode and its callback succeed. The
         // packed result remains charged while any history growth is admitted.
-        self.history
-            .remember(input, self.options.max_match_distance)?;
+        // A decoder's window holds a filtered member as it was coded, before
+        // the filters are undone.
+        let filtered = filters
+            .map(|filters| filtered_run_bytes(input, filters, 0, &allowance))
+            .transpose()?;
+        self.history.remember(
+            filtered.as_deref().unwrap_or(input),
+            self.options.max_match_distance,
+        )?;
         Ok(packed)
     }
 }

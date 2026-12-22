@@ -315,7 +315,10 @@ fn filtered_state_owns_transform_scratch_history_and_outputs() {
                         .encode(&data[..size], version, Some(&filters), None)
                         .unwrap();
                     assert_eq!(&*packed, expected);
-                    assert_eq!(&*state.history, &data[size.saturating_sub(8192)..size]);
+                    let coded =
+                        filtered_run_bytes(&data[..size], &filters, 0, &Allowance::default())
+                            .unwrap();
+                    assert_eq!(&*state.history, &coded[size.saturating_sub(8192)..]);
                     drop(packed);
                     let history_charge = allowance.used();
                     assert!(history_charge >= state.history.len() as u64);
@@ -3887,6 +3890,60 @@ fn a_solid_filtered_member_matches_history_from_every_block() {
         against_history.len(),
         alone = alone.len(),
     );
+}
+
+/// The members after a filtered one match against its bytes as they were
+/// coded, which is what the decoder's window holds.
+#[test]
+fn members_after_a_filtered_one_decode() {
+    // A call, a jump and an ARM branch in every twelve bytes, so each filter
+    // changes them.
+    let code = |len: usize| -> Vec<u8> {
+        (0..len.div_ceil(12) as u32)
+            .flat_map(|at| {
+                let [low, high, ..] = (at % 251).to_le_bytes();
+                [0xe8, low, high, 0, 0, 0xe9, low, 1, 0, 0, 0x10, 0xeb]
+            })
+            .take(len)
+            .collect()
+    };
+    // One block, and several.
+    for len in [LZ_BLOCK_SIZE / 2, 3 * LZ_BLOCK_SIZE + 100] {
+        let data = code(len);
+        for kind in [
+            crate::FilterKind::E8,
+            crate::FilterKind::E8E9,
+            crate::FilterKind::Arm,
+            crate::FilterKind::Delta { channels: 3 },
+        ] {
+            let whole = [crate::FilterSpec::whole(kind)];
+            let part = [crate::FilterSpec::range(kind, 1200..len / 2)];
+            assert!(
+                *filtered_run_bytes(&data, &whole, 0, &Allowance::default()).unwrap() != *data,
+                "{kind:?} leaves the member alone"
+            );
+            for filters in [&whole, &part] {
+                let mut encoder = Unpack50Encoder::with_options(
+                    EncodeOptions::new(16).with_max_match_distance(1024 * 1024),
+                );
+                let mut decoder = Unpack50Decoder::new();
+                for (index, filters) in [Some(filters), None, None].into_iter().enumerate() {
+                    let packed = match filters {
+                        Some(filters) => encoder.encode_member_with_filters(&data, 0, filters),
+                        None => encoder.encode_member(&data, 0),
+                    }
+                    .unwrap();
+                    let decoded = decoder
+                        .decode_member(&packed, 0, len, index != 0, DecodeMode::Lz)
+                        .unwrap();
+                    assert!(
+                        decoded == data,
+                        "member {index} after {kind:?}, {len} bytes"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
