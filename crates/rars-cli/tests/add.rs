@@ -900,3 +900,59 @@ fn adding_to_a_legacy_archive_with_a_recovery_record_rebuilds_the_record() {
         ]
     );
 }
+
+#[test]
+fn an_archive_with_the_longest_name_can_be_changed() {
+    let root = scratch::case("add-long-name");
+    inputs(&root);
+    // 255 bytes is the longest name most file systems allow.
+    let archive = root.join(format!("{}.rar", "n".repeat(251)));
+    let change = |command: &str, file: &str| {
+        succeeded(
+            rars()
+                .current_dir(root.join("src"))
+                .arg(command)
+                .arg(&archive)
+                .arg(file)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    };
+    change("add", "one.txt");
+    change("add", "two.txt");
+    assert_eq!(names(&archive), ["one.txt", "two.txt"]);
+    change("delete", "one.txt");
+    assert_eq!(names(&archive), ["two.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_change_through_a_symlink_reaches_the_archive_it_leads_to() {
+    let root = scratch::case("add-through-symlink");
+    inputs(&root);
+    let real = root.join("elsewhere/real.rar");
+    fs::create_dir(root.join("elsewhere")).unwrap();
+    let link = root.join("link.rar");
+    std::os::unix::fs::symlink("elsewhere/real.rar", &link).unwrap();
+    let change = |command: &str, archive: &Path, files: &[&str]| {
+        succeeded(
+            rars()
+                .current_dir(root.join("src"))
+                .arg(command)
+                .arg(archive)
+                .args(files)
+                .output()
+                .unwrap(),
+        );
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    };
+    change("add", &real, &["one.txt"]);
+    change("add", &link, &["two.txt"]);
+    assert_eq!(names(&real), ["one.txt", "two.txt"]);
+    change("delete", &link, &["one.txt"]);
+    assert_eq!(names(&real), ["two.txt"]);
+    assert_eq!(fs::read_dir(root.join("elsewhere")).unwrap().count(), 1);
+    change("delete", &link, &["two.txt"]);
+    assert!(!real.exists());
+}

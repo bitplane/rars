@@ -1,4 +1,4 @@
-const { parentPort } = require("node:worker_threads");
+const { parentPort, threadId } = require("node:worker_threads");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
@@ -58,11 +58,19 @@ function linkOrCopy(source, target) {
   return false;
 }
 
+let temporaries = 0;
+// A new name beside `target`. It leaves out the target's own, which can be as long as the
+// file system allows.
+function temporaryBeside(target) {
+  const name = `.rars-${process.pid}-${threadId}-${Date.now()}-${temporaries++}.tmp`;
+  return path.join(path.dirname(target), name);
+}
+
 async function writeAtomic(target, bytes, overwrite) {
   if (!overwrite) await refuseExisting(target);
-  const temporary = `${target}.rars-${process.pid}-${Date.now()}.tmp`;
+  const temporary = temporaryBeside(target);
   try {
-    await fs.writeFile(temporary, bytes);
+    await fs.writeFile(temporary, bytes, { flag: "wx" });
     if (overwrite) {
       await fs.rename(temporary, target);
       return;
@@ -93,7 +101,6 @@ let probes = 0;
 // the rest. Reading the umask itself means setting it, which races every thread creating
 // files.
 function keptDirectoryBits(fsSync, parent) {
-  const { threadId } = require("node:worker_threads");
   for (let attempt = 0; attempt < 16; attempt++) {
     const probe = path.join(parent, `.rars-mode-${process.pid}-${threadId}-${probes++}`);
     try {
@@ -257,7 +264,7 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
         return;
       }
       fsSync.mkdirSync(path.dirname(target), { recursive: true });
-      const temporary = `${target}.rars-${process.pid}-${Date.now()}.tmp`;
+      const temporary = temporaryBeside(target);
       try {
         const descriptor = fsSync.openSync(temporary, "wx");
         try {

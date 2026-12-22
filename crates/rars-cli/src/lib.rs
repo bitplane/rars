@@ -1730,7 +1730,6 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         existing.replace_same_named(&mut builder, legacy_name_encoding)?;
         existing.write_over(
             builder,
-            &archive_path,
             password_bytes(&password),
             temp_dir
                 .as_deref()

@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 /// An archive being changed, and the payloads its kept members still need.
 pub(crate) struct Existing {
+    /// Where the archive is, past any symbolic link it was opened through.
+    path: PathBuf,
     archive: Archive,
     payloads: Vec<RewritePayload>,
     kept: usize,
@@ -71,8 +73,15 @@ pub(crate) fn open(
         })
     })?;
     let kept = builder.len();
+    // Renaming a new copy over a link would leave the archive itself as it was.
+    let path = if fs::symlink_metadata(path)?.is_symlink() {
+        fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
     Ok((
         Existing {
+            path,
             archive,
             payloads,
             kept,
@@ -229,19 +238,26 @@ impl Existing {
             .collect()
     }
 
-    /// Writes the archive to a file beside `path`, then moves it over `path`.
-    /// The kept members are read from the original as the copy is written, so
+    /// Deletes the archive, once no member is left to keep.
+    pub(crate) fn delete(self) -> std::io::Result<()> {
+        // Closed first: Windows will not delete a file that is open.
+        drop(self.archive);
+        fs::remove_file(self.path)
+    }
+
+    /// Writes the archive to a file beside the one it was read from, then
+    /// moves it over that. The kept members are read from the original as the copy is written, so
     /// the original is not touched until the copy is complete.
     pub(crate) fn write_over(
         self,
         mut builder: Builder,
-        path: &Path,
         password: Option<&[u8]>,
         staging_directory: &Path,
         write: impl FnOnce(&Builder, &Path) -> rars::Result<()>,
         map_error: impl FnOnce(rars::Error) -> CliError,
     ) -> CliResult<()> {
-        let pending_path = pending_path(path)?;
+        let path = self.path;
+        let pending_path = pending_path(&path)?;
         let mut pending = Pending(Some(pending_path.clone()));
         let staging = rars::RewriteStaging {
             directory: staging_directory.to_path_buf(),
@@ -261,8 +277,8 @@ impl Existing {
         drop(builder);
         drop(self.archive);
         written.map_err(map_error)?;
-        fs::set_permissions(&pending_path, fs::metadata(path)?.permissions())?;
-        fs::rename(&pending_path, path).map_err(|error| {
+        fs::set_permissions(&pending_path, fs::metadata(&path)?.permissions())?;
+        fs::rename(&pending_path, &path).map_err(|error| {
             format!(
                 "failed to replace '{}' with its updated copy: {error}",
                 path.display()
@@ -284,12 +300,22 @@ impl Drop for Pending {
     }
 }
 
+/// Makes an empty file beside `path` for its copy to replace. Its name leaves
+/// out the archive's, which can be as long as the file system allows, so only
+/// making it says that no other process has it.
 fn pending_path(path: &Path) -> CliResult<PathBuf> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("archive path '{}' has no file name", path.display()))?;
-    let mut pending = std::ffi::OsString::from(".");
-    pending.push(name);
-    pending.push(format!(".rars-add-{}.tmp", std::process::id()));
-    Ok(path.with_file_name(pending))
+    let mut attempt = 0;
+    loop {
+        let name = format!(".rars-add-{}-{attempt}.tmp", std::process::id());
+        let pending = path.with_file_name(name);
+        match fs::File::create_new(&pending) {
+            Ok(_) => return Ok(pending),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 128 => {
+                attempt += 1;
+            }
+            Err(error) => {
+                return Err(format!("failed to create '{}': {error}", pending.display()).into())
+            }
+        }
+    }
 }
