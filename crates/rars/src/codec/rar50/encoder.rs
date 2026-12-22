@@ -260,22 +260,18 @@ pub(crate) fn packed_most(input_size: u64) -> u64 {
         .saturating_mul(BLOCK_MOST + 2 * TOKEN_MOST)
 }
 
-/// The most bytes one filter record is given to cover. A longer filtered range
-/// goes out as several records.
-const MAX_FILTER_BLOCK_LENGTH: usize = 0x3ffff;
-
-/// The most bytes a member's filter record covers.
+/// The most bytes one filter record covers.
 ///
-/// A member's filters are cut at every multiple of this from the start of the
-/// data, and each piece is a record (see [`filter_cells_in_place`]). Blocks
-/// are cut on the same grid, so no piece straddles one. A reader holds a
+/// Filters are cut at every multiple of this from the start of each block,
+/// and each piece is a record (see [`filter_cells_in_place`]). A reader holds a
 /// record's bytes twice while it filters them, so this sets how much filter
 /// memory it needs, and readers can be given a limit on it. WinRAR 7.12
 /// writes no longer record.
 const FILTER_CELL: usize = LZ_BLOCK_SIZE;
 
-const _: () =
-    assert!(FILTER_CELL <= MAX_FILTER_BLOCK_LENGTH && LZ_BLOCK_SIZE.is_multiple_of(FILTER_CELL));
+// A member's blocks are whole cells but for its last, so its cells lie the
+// same whether they are counted from a block or from the member's start.
+const _: () = assert!(LZ_BLOCK_SIZE.is_multiple_of(FILTER_CELL));
 
 /// The most channels a RAR 5 delta filter record can name. The count is written
 /// as five bits biased by one, so this is what the format can say, not a policy.
@@ -1058,7 +1054,9 @@ pub(crate) fn filtered_run_bytes(
     allowance: &Allowance,
 ) -> Result<Buffer<u8>> {
     let mut filtered = Buffer::copied(data, allowance)?;
-    filter_cells_in_place(&mut filtered, filters, file_offset, allowance)?;
+    let filters = normalized_filter_specs(data.len(), filters, allowance)?;
+    let run = [(0..data.len(), file_offset)];
+    filter_cells_in_place(&mut filtered, [data.len()], &filters, &run, allowance)?;
     Ok(filtered)
 }
 
@@ -1212,8 +1210,8 @@ type FilteredBlocks = Buffer<(Range<usize>, Buffer<EncodeFilter>)>;
 /// The blocks are the ones the member would be cut into unfiltered (see
 /// [`MemberBlocks`]), judged on the bytes as they were before the transform,
 /// as the streaming writer judges them when it reads the member. The
-/// transform is [`filter_cells_in_place`]'s, which does not depend on where
-/// the blocks fall, so a filter costs its member no blocks of its own, only
+/// transform is [`filter_cells_in_place`]'s, which comes out the same wherever
+/// these blocks fall, so a filter costs its member no blocks of its own, only
 /// a few bytes of record for each [`FILTER_CELL`] it covers.
 fn filter_blocks_in_place(
     data: &mut [u8],
@@ -1223,61 +1221,72 @@ fn filter_blocks_in_place(
 ) -> Result<FilteredBlocks> {
     // Every cut is decided before any byte is transformed.
     let cuts = Buffer::collect(MemberBlocks::new(data, 0), allowance)?;
-    let mut records = filter_cells_in_place(data, filters, file_offset, allowance)?
-        .into_iter()
-        .peekable();
+    let filters = normalized_filter_specs(data.len(), filters, allowance)?;
+    let run = [(0..data.len(), file_offset)];
+    let ends = cuts.iter().map(|block| block.end);
+    let records = filter_cells_in_place(data, ends, &filters, &run, allowance)?;
     let mut blocks = Buffer::with_capacity(cuts.len(), allowance)?;
-    for block in cuts {
-        let mut own = Buffer::new(allowance);
-        // Blocks are cut on the cell grid, so a cell's records all fall in
-        // one block.
-        while let Some(record) = records.next_if(|record| record.offset < block.end) {
-            own.push(EncodeFilter {
-                offset: record.offset - block.start,
-                ..record
-            })?;
-        }
-        blocks.push_admitted((block, own));
+    for block in cuts.into_iter().zip(records) {
+        blocks.push_admitted(block);
     }
     Ok(blocks)
 }
 
-/// Transforms `data`, which starts `file_offset` bytes into its member, one
-/// [`FILTER_CELL`] at a time. Each filter is cut at every multiple of a cell
-/// from the start of `data`, and each piece converts on its own and gets a
-/// record of its own, which is how the decoder undoes it: an x86 call or a
-/// delta plane that straddles a cut converts on each side separately.
-/// Returns the records, with offsets into `data`, in the order the decoder
-/// meets them.
+/// Transforms `data` one [`FILTER_CELL`] of a block at a time. Each filter is
+/// cut at every multiple of a cell from the start of the block, and at the
+/// block's end, and each piece converts on its own and gets a record of its
+/// own, which is how the decoder undoes it: an x86 call or a delta plane that
+/// straddles a cut converts on each side separately. Returns each block's
+/// records, with offsets into the block, in the order the decoder meets them.
+///
+/// `ends` is where each block ends in `data`, and the next one starts.
+/// `segments` says where each member's bytes lie in `data` and how far into
+/// the member they start, since a filter converts by position in its own file.
+/// Each filter lies inside one segment.
 fn filter_cells_in_place(
     data: &mut [u8],
-    filters: &[crate::FilterSpec],
-    file_offset: usize,
+    ends: impl IntoIterator<Item = usize>,
+    filters: &[NormalizedFilterSpec],
+    segments: &[(Range<usize>, usize)],
     allowance: &Allowance,
-) -> Result<Buffer<EncodeFilter>> {
-    let filters = normalized_filter_specs(data.len(), filters, allowance)?;
+) -> Result<Buffer<Buffer<EncodeFilter>>> {
+    let mut placed = Buffer::with_capacity(filters.len(), allowance)?;
+    for filter in filters {
+        let Some((segment, file_offset)) = segments.iter().find(|(segment, _)| {
+            segment.start <= filter.range.start && filter.range.end <= segment.end
+        }) else {
+            return Err(Error::InvalidData("RAR 5 filter straddles two members"));
+        };
+        placed.push_admitted(file_offset + (filter.range.start - segment.start));
+    }
     let mut records = Buffer::new(allowance);
-    for cell_start in (0..data.len()).step_by(FILTER_CELL) {
-        let cell_end = (cell_start + FILTER_CELL).min(data.len());
-        for filter in filters.iter() {
-            let start = filter.range.start.max(cell_start);
-            let end = filter.range.end.min(cell_end);
-            if start >= end {
-                continue;
+    let mut block_start = 0usize;
+    for block_end in ends {
+        let mut own = Buffer::new(allowance);
+        for cell_start in (block_start..block_end).step_by(FILTER_CELL) {
+            let cell_end = (cell_start + FILTER_CELL).min(block_end);
+            for (filter, &file_offset) in filters.iter().zip(placed.iter()) {
+                let start = filter.range.start.max(cell_start);
+                let end = filter.range.end.min(cell_end);
+                if start >= end {
+                    continue;
+                }
+                let (filter_type, channels) = encode_filter_data(
+                    filter.kind,
+                    &mut data[start..end],
+                    file_offset + (start - filter.range.start),
+                    allowance,
+                )?;
+                own.push(EncodeFilter {
+                    offset: start - block_start,
+                    length: end - start,
+                    filter_type,
+                    channels,
+                })?;
             }
-            let (filter_type, channels) = encode_filter_data(
-                filter.kind,
-                &mut data[start..end],
-                file_offset + start,
-                allowance,
-            )?;
-            records.push(EncodeFilter {
-                offset: start,
-                length: end - start,
-                filter_type,
-                channels,
-            })?;
         }
+        records.push(own)?;
+        block_start = block_end;
     }
     Ok(records)
 }
@@ -1291,13 +1300,9 @@ struct NormalizedFilterSpec {
 /// Transforms a run of streaming blocks in place and returns each block's
 /// filter records, for [`streaming_blocks_with_records`].
 ///
-/// A solid run can hold the ends and starts of several members. `segments`
-/// says where each member's bytes lie in `data` and how far into the member
-/// they start, since a filter converts by position in its own file and not in
-/// the stream. `filters` are ranged over `data`, each inside one segment.
-///
-/// A record covers bytes of one block and no more than a record can describe,
-/// so a filter is cut at both, as [`filter_blocks_in_place`] cuts it.
+/// A solid run can hold the ends and starts of several members, which
+/// `segments` describes as [`filter_cells_in_place`] takes them. `filters` are
+/// ranged over `data`, each inside one segment.
 pub(crate) fn filter_streaming_blocks_in_place(
     data: &mut [u8],
     blocks: &[(usize, bool)],
@@ -1314,45 +1319,8 @@ pub(crate) fn filter_streaming_blocks_in_place(
             .all(|pair| pair[0].range.end <= pair[1].range.start),
         "solid filter ranges overlap"
     );
-    let mut placed = Buffer::with_capacity(filters.len(), allowance)?;
-    for filter in filters.iter() {
-        let Some((segment, file_offset)) = segments.iter().find(|(segment, _)| {
-            segment.start <= filter.range.start && filter.range.end <= segment.end
-        }) else {
-            return Err(Error::InvalidData(
-                "RAR 5 solid filter does not lie in one member",
-            ));
-        };
-        placed.push_admitted(file_offset + (filter.range.start - segment.start));
-    }
-    let mut records = Buffer::with_capacity(blocks.len(), allowance)?;
-    let mut block_start = 0usize;
-    for &(block_end, _) in blocks {
-        let mut block_records = Buffer::new(allowance);
-        for (filter, &file_offset) in filters.iter().zip(placed.iter()) {
-            let mut start = filter.range.start.max(block_start);
-            let end = filter.range.end.min(block_end);
-            while start < end {
-                let piece_end = (start + MAX_FILTER_BLOCK_LENGTH).min(end);
-                let (filter_type, channels) = encode_filter_data(
-                    filter.kind,
-                    &mut data[start..piece_end],
-                    file_offset + (start - filter.range.start),
-                    allowance,
-                )?;
-                block_records.push(EncodeFilter {
-                    offset: start - block_start,
-                    length: piece_end - start,
-                    filter_type,
-                    channels,
-                })?;
-                start = piece_end;
-            }
-        }
-        records.push_admitted(block_records);
-        block_start = block_end;
-    }
-    Ok(records)
+    let ends = blocks.iter().map(|&(end, _)| end);
+    filter_cells_in_place(data, ends, &filters, segments, allowance)
 }
 
 fn normalized_filter_specs(

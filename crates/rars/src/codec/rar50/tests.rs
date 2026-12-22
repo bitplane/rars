@@ -3087,7 +3087,7 @@ fn filter_stage_leaves_filters_it_cannot_hold_to_the_caller() {
 }
 
 /// A solid run filters each member's bytes from the member's own offset, in
-/// records cut at the run's blocks and at what one record can describe.
+/// records cut at the run's blocks and at every cell of a block.
 #[test]
 fn a_solid_run_filters_each_member_where_it_lies() {
     let allowance = Allowance::default();
@@ -3132,7 +3132,7 @@ fn a_solid_run_filters_each_member_where_it_lies() {
     let mut block_start = 0;
     for (block, &(block_end, _)) in records.iter().zip(&blocks) {
         for record in block.iter() {
-            assert!(record.length <= MAX_FILTER_BLOCK_LENGTH);
+            assert!(record.length <= FILTER_CELL);
             let range = block_start + record.offset..block_start + record.offset + record.length;
             assert!(range.end <= block_end, "a record leaves its block");
             let (segment, file_offset) = segments
@@ -3161,8 +3161,11 @@ fn a_solid_run_filters_each_member_where_it_lies() {
     assert_eq!(covered, 300 * 1024 - 10_000 + 200 * 1024 + 400 * 1024);
     assert!(data == expected);
     assert!(data != code);
-    // The 400 KiB delta range is more than one record can describe.
-    assert!(records[3].len() >= 2);
+    // The 400 KiB delta range starts with its block, so it fills six cells
+    // and part of a seventh.
+    let lengths: Vec<_> = records[3].iter().map(|record| record.length).collect();
+    assert_eq!(lengths[..6], [FILTER_CELL; 6]);
+    assert_eq!(lengths[6..], [400 * 1024 - 6 * FILTER_CELL]);
     // The first member's tail is far into its file: converted from the
     // start of the run instead, its calls would come out differently.
     let (from_zero, _) = filtered_lz_member(
