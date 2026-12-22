@@ -200,6 +200,7 @@ impl Archive {
             // A link passed over would leave the rest under the wrong members.
             ArchiveReadOptions {
                 member_errors: None,
+                member_verified: None,
                 ..options
             },
             &selected,

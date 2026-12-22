@@ -285,21 +285,14 @@ impl Progress {
     /// Ends the open line for its member's error, which follows on stderr,
     /// with the percentage its data reaches, as unrar has read it all by
     /// then. `quiet` leaves out the line of a member none of whose data was
-    /// read. The line open may be another member's, verified before `member`
-    /// failed without opening.
-    pub(super) fn fail(&self, member: &[u8], quiet: bool) {
+    /// read. A member that verifies ends its own line first.
+    pub(super) fn fail(&self, quiet: bool) {
         let mut state = lock(&self.state);
-        match state.line.take() {
-            Some(line) if line.member == member && quiet && !line.begun => {}
-            Some(mut line) if line.member == member => {
-                self.show(&mut line, true);
-                if !line.ended {
-                    self.out.progress(format_args!("\n"));
-                }
-            }
-            line => {
-                state.line = line;
-                self.settle_line(&mut state);
+        let line = state.line.take();
+        if let Some(mut line) = line.filter(|line| line.begun || !quiet) {
+            self.show(&mut line, true);
+            if !line.ended {
+                self.out.progress(format_args!("\n"));
             }
         }
     }

@@ -393,9 +393,10 @@ pub struct ArchiveReadOptions<'a> {
     pub salvage: bool,
     /// Set by [`Self::with_member_error_handler`].
     pub(crate) member_errors: Option<extraction_control::MemberErrorHandler<'a>>,
+    /// Set by [`Self::with_member_verified`].
+    pub(crate) member_verified: Option<extraction_control::MemberVerified<'a>>,
     /// Fail a RAR 5 member the password doesn't open before its output is
-    /// opened, for callers that keep a failed member's output: opening it in
-    /// place would already have emptied the file there.
+    /// opened: opening it in place would already have emptied the file there.
     pub(crate) password_before_open: bool,
 }
 
@@ -564,6 +565,28 @@ impl<'a> ArchiveReadOptions<'a> {
     {
         self.member_errors = Some(extraction_control::MemberErrorHandler(handler));
         self
+    }
+
+    /// Calls `verified` as each member verifies, on the calling thread and in
+    /// archive order, once its output is closed and before anything is asked or
+    /// reported about the member after it. An error it returns is the member's
+    /// own. A member decoded only for the ones after it counts too; one skipped
+    /// or failed doesn't.
+    ///
+    /// So an error, the handler's or the call's own, is about the member opened
+    /// last only if this hasn't been called since. Names can't tell: they repeat.
+    #[doc(hidden)]
+    pub fn with_member_verified<F>(mut self, verified: &'a F) -> Self
+    where
+        F: Fn() -> Result<()> + Sync,
+    {
+        self.member_verified = Some(extraction_control::MemberVerified(verified));
+        self
+    }
+
+    pub(crate) fn tell_verified(&self) -> Result<()> {
+        self.member_verified
+            .map_or(Ok(()), |verified| (verified.0)())
     }
 
     /// Whether a member error handler or salvage is set, so parsing reads up

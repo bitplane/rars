@@ -670,8 +670,6 @@ struct MemberErrors {
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
     /// What the callback raised, which the call raises instead.
     raised: Mutex<Option<PyErr>>,
-    /// Members gone past, whose output is not to be published.
-    failed: Mutex<Vec<Vec<u8>>>,
     /// `keep_broken=True`: a failed member's output is published, unless it
     /// failed on its password, before any of it was decoded.
     keep_broken: bool,
@@ -693,7 +691,6 @@ impl MemberErrors {
             callback: callback.clone().unbind(),
             encoding,
             raised: Mutex::new(None),
-            failed: Mutex::new(Vec::new()),
             keep_broken,
         }))
     }
@@ -728,17 +725,7 @@ impl MemberErrors {
             self.callback.call1(py, (exception.value(py),)).map(drop)
         });
         match called {
-            Ok(()) => {
-                let kept = self.keep_broken
-                    && !matches!(
-                        error.kind(),
-                        rars_rs::ErrorKind::PasswordRequired | rars_rs::ErrorKind::BadPassword
-                    );
-                if !kept {
-                    lock(&self.failed).push(member.meta.name.clone());
-                }
-                Ok(rars_rs::ExtractionErrorAction::Continue)
-            }
+            Ok(()) => Ok(rars_rs::ExtractionErrorAction::Continue),
             Err(raised) => {
                 *lock(&self.raised) = Some(raised);
                 Ok(rars_rs::ExtractionErrorAction::Abort)
@@ -2764,7 +2751,6 @@ impl RarFile {
         if on_member_error.is_some() {
             self.resolve_call_encoding(py, volumes, &mut options, false)?;
         }
-        let salvage = options.salvage;
         let member_errors =
             MemberErrors::new(on_member_error, options.legacy_name_encoding, false)?;
         let handler = |member: &rars_rs::ArchiveMember, error: &rars_rs::Error| {
@@ -2796,20 +2782,7 @@ impl RarFile {
             })
             .map_err(map_error)
         };
-        let mut data = finished(&progress, MemberErrors::finish(&member_errors, data))?;
-        // Without salvage, what a failed member wrote before the failure was found isn't its own.
-        if let Some(errors) = member_errors.as_ref().filter(|_| !salvage) {
-            let failed = lock(&errors.failed);
-            for (bytes, &index) in data.iter_mut().zip(indices) {
-                let name = &self.info_at(py, index)?.orig_filename_bytes;
-                if failed.iter().any(|failed| **failed == **name) {
-                    if let Some(bytes) = bytes {
-                        bytes.clear();
-                    }
-                }
-            }
-        }
-        Ok(data)
+        finished(&progress, MemberErrors::finish(&member_errors, data))
     }
 
     fn resolve_index(&self, py: Python<'_>, member: &Bound<'_, PyAny>) -> PyResult<usize> {

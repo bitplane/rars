@@ -57,6 +57,16 @@ impl std::fmt::Debug for MemberErrorHandler<'_> {
     }
 }
 
+/// What [`ArchiveReadOptions::with_member_verified`] sets.
+#[derive(Clone, Copy)]
+pub(crate) struct MemberVerified<'a>(pub(crate) &'a (dyn Fn() -> Result<()> + Sync));
+
+impl std::fmt::Debug for MemberVerified<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MemberVerified(..)")
+    }
+}
+
 /// Whether a resource limit belongs only to the member which raised it.
 ///
 /// Continuing is safe only when the next member starts from fresh decoder
@@ -181,7 +191,7 @@ fn finish(
     result: Result<()>,
     split: bool,
 ) -> Result<Option<Resume>> {
-    let Err(error) = result else {
+    let Err(error) = result.and_then(|()| options.tell_verified()) else {
         proof.verified(&options, member);
         return Ok(None);
     };

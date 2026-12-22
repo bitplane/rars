@@ -635,6 +635,14 @@ impl Ended {
             .retain(|path| std::fs::symlink_metadata(path).is_ok());
         self
     }
+
+    /// Leaves out what was published at one of the paths `removed` and isn't there now.
+    pub(crate) fn without(mut self, removed: &HashSet<PathBuf>) -> Self {
+        self.published.retain(|output| {
+            !removed.contains(&output.path) || std::fs::symlink_metadata(&output.path).is_ok()
+        });
+        self
+    }
 }
 
 impl Publisher {

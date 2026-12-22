@@ -908,3 +908,121 @@ fn small_legacy_members_extract_alike_at_every_thread_count() {
         assert_eq!(run.3, expected_files(&sources, &[]));
     }
 }
+
+fn builder_with_repeats(entries: &[(&[u8], &[u8])]) -> Builder {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .allow_duplicate_names(true);
+    for &(name, data) in entries {
+        builder
+            .add_bytes(name.to_vec(), data.to_vec(), None, None)
+            .unwrap();
+    }
+    builder
+}
+
+/// A member that verified stays when a later one of its name fails, but where
+/// that one was already being written over it.
+#[test]
+fn a_member_stays_when_a_later_one_of_its_name_fails() {
+    let filler = vec![b'm'; 9000];
+    for length in [40, 9000] {
+        let broken: Vec<u8> = (0..length).map(|n| (n % 251) as u8).collect();
+        for encrypted in [false, true] {
+            for between in [false, true] {
+                let root = scratch::case("extraction-publish-failed-repeat");
+                let archive = root.join("archive.rar");
+                let mut entries: Vec<(&[u8], &[u8])> = vec![(b"a", b"first")];
+                if between {
+                    entries.push((b"m", &filler));
+                }
+                entries.push((b"a", &broken));
+                let at = entries.len() - 1;
+                entries.push((b"z", b"last"));
+                let mut builder = builder_with_repeats(&entries);
+                if encrypted {
+                    let id = builder.member_ids().nth(at).unwrap();
+                    builder
+                        .set_entry_encryption_by_id(id, Some(b"password".to_vec()), None)
+                        .unwrap();
+                }
+                let mut bytes = builder.to_bytes().unwrap();
+                if !encrypted {
+                    let place = bytes
+                        .windows(broken.len())
+                        .position(|window| window == broken)
+                        .unwrap();
+                    bytes[place + length / 2] ^= 1;
+                }
+                fs::write(&archive, bytes).unwrap();
+                for policy in ["never", "always", "rename"] {
+                    for place in [
+                        &[][..],
+                        &["--in-place"],
+                        &["--keep-broken"],
+                        &["--in-place", "--keep-broken"],
+                    ] {
+                        for threads in ["1", "2", "8"] {
+                            let overwrite = format!("--overwrite={policy}");
+                            let args = [
+                                &[
+                                    overwrite.as_str(),
+                                    "--threads",
+                                    threads,
+                                    "--max-rar50-buffered-member-bytes",
+                                    "4096",
+                                ],
+                                place,
+                            ]
+                            .concat();
+                            let out = root.join("out");
+                            let _ = fs::remove_dir_all(&out);
+                            let run = extract_tree(&archive, &out, &args);
+                            let case = format!(
+                                "length={length} encrypted={encrypted} between={between} \
+                                 {args:?}: {}",
+                                run.2
+                            );
+                            assert_ne!(run.0, Some(0), "{case}");
+                            let first = run.3.iter().find(|(name, _)| name == "a");
+                            let kept = first == Some(&("a".to_string(), b"first".to_vec()));
+                            // Already being written over it when it failed.
+                            let replaced = policy == "always"
+                                && !encrypted
+                                && (place.contains(&"--keep-broken")
+                                    || (place.contains(&"--in-place") && length == 9000));
+                            assert_eq!(kept, !replaced, "{case}: {first:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `test` says a member passed though the next one, of the same name, is locked.
+#[test]
+fn testing_reports_a_member_before_a_failing_one_of_its_name() {
+    let root = scratch::case("test-failed-repeat");
+    let archive = root.join("archive.rar");
+    let mut builder = builder_with_repeats(&[(b"a", b"first"), (b"a", b"second"), (b"z", b"last")]);
+    let id = builder.member_ids().nth(1).unwrap();
+    builder
+        .set_entry_encryption_by_id(id, Some(b"password".to_vec()), None)
+        .unwrap();
+    fs::write(&archive, builder.to_bytes().unwrap()).unwrap();
+    for threads in ["1", "2", "8"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rars"))
+            .args(["test", "--threads", threads])
+            .arg(&archive)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let listed = String::from_utf8_lossy(&output.stdout).into_owned();
+        let names: Vec<_> = listed
+            .lines()
+            .filter(|line| line.contains("OK") || line.contains("ok"))
+            .collect();
+        assert_eq!(names.len(), 2, "threads={threads}: {listed}");
+    }
+}

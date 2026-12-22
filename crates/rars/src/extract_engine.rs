@@ -129,6 +129,9 @@ pub struct ExtractEngine<'a> {
     made_links: HashSet<PathBuf>,
     /// Outputs written in place and dropped unverified: nothing removes them.
     dropped_in_place: Vec<PathBuf>,
+    /// Outputs written in place, unverified, and removed: an earlier member's
+    /// output they were written over is gone too.
+    removed_in_place: HashSet<PathBuf>,
     /// Outputs written in place and never verified are kept, not removed.
     keep_unverified: bool,
     skipped_links: usize,
@@ -201,6 +204,7 @@ impl<'a> ExtractEngine<'a> {
             staged_count: 0,
             created_modes: Default::default(),
             dropped_in_place: Vec::new(),
+            removed_in_place: HashSet::new(),
             keep_unverified: false,
             restore_modes: true,
             restore_times: true,
@@ -486,6 +490,8 @@ impl<'a> ExtractEngine<'a> {
     fn drop_in_place(&mut self, path: PathBuf) {
         if self.keep_unverified || fs::remove_file(&path).is_err() {
             self.dropped_in_place.push(path);
+        } else {
+            self.removed_in_place.insert(path);
         }
     }
 
@@ -1259,7 +1265,8 @@ impl<'a> ExtractEngine<'a> {
         let ended = self
             .publisher
             .abandon()
-            .left_in_place(self.dropped_in_place);
+            .left_in_place(self.dropped_in_place)
+            .without(&self.removed_in_place);
         let restored = restore_output_metadata(&ended.published).map_err(Into::into);
         (ended, published.and(restored))
     }
@@ -1279,7 +1286,9 @@ impl<'a> ExtractEngine<'a> {
         let queued = self.publish_verified();
         let (ended, finished) = self.publisher.finish();
         (
-            ended.left_in_place(self.dropped_in_place),
+            ended
+                .left_in_place(self.dropped_in_place)
+                .without(&self.removed_in_place),
             queued.and(finished),
         )
     }

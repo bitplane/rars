@@ -2684,9 +2684,14 @@ where
             Failure::Unwanted => return Ok(rars::ExtractionErrorAction::Continue),
             Failure::Report(line) => line,
         };
-        progress.fail(&member.meta.name, failures.refused(error));
+        progress.fail(failures.refused(error));
         out.error(&line);
         Ok(rars::ExtractionErrorAction::Continue)
+    };
+    // A link opens nothing to settle, but has a line.
+    let verified = || {
+        progress.settle();
+        Ok(())
     };
     let state = Mutex::new(state);
     let made = Mutex::new(MadeDirectories::new(
@@ -2749,12 +2754,12 @@ where
         question.settle(state, &destination, member, written, out)
     };
     let result = rars::output_links::settle_in_order(
-        options.with_member_error_handler(&handler),
+        options
+            .with_member_error_handler(&handler)
+            .with_member_verified(&verified),
         |meta| {
             let mut state = lock(&state);
             check_stdout().map_err(|error| state.refuse(error))?;
-            // The library has moved past the member before.
-            progress.settle();
             if !failures.wanted.choose(meta) {
                 progress.pass(&meta.name);
                 return Ok(state.pass_over());
@@ -2781,7 +2786,6 @@ where
             }) as Box<dyn Write + Send>)
         },
         |meta, link| {
-            progress.settle();
             if !failures.wanted.choose(meta) {
                 progress.pass(&meta.name);
                 return Ok(());
@@ -2866,7 +2870,6 @@ where
         let _ = state.abandon();
         return Err(error);
     }
-    progress.settle();
     let passed_over = state.kept_existing() + question.take_kept() + state.skipped_unnamed();
     let outputs = failures.creating(&made, None, state.publish())?;
     restore_output_metadata(&outputs)?;
@@ -3032,10 +3035,7 @@ fn test_or_print<V>(
 where
     V: Iterator<Item = rars::Result<Archive>> + Send,
 {
-    // A member has passed its checksum once the next one starts, or the run
-    // ends, with no error for it.
     let visit = |meta: &rars::ExtractedEntryMeta, link: bool| -> bool {
-        progress.settle();
         let chosen = failures.wanted.choose(meta);
         let shown = || display_name(&meta.name, Backslash::of_extracted(archive.family(), meta));
         if !chosen || command != Command::Test {
@@ -3053,18 +3053,24 @@ where
             Failure::Abort => return Ok(rars::ExtractionErrorAction::Abort),
             Failure::Unwanted => {}
             Failure::Report(line) => {
-                progress.fail(&member.meta.name, failures.refused(error));
+                progress.fail(failures.refused(error));
                 progress.out.error(&line);
             }
         }
         Ok(rars::ExtractionErrorAction::Continue)
+    };
+    let verified = || {
+        progress.settle();
+        Ok(())
     };
     rars::extract_engine::walk_volumes(
         Arriving {
             first: archive,
             later: &mut volumes,
         },
-        options.with_member_error_handler(&handler),
+        options
+            .with_member_error_handler(&handler)
+            .with_member_verified(&verified),
         &mut |_, meta| {
             check_stdout()?;
             let chosen = visit(meta, false);
@@ -3081,9 +3087,7 @@ where
             visit(meta, true);
             Ok(())
         },
-    )?;
-    progress.settle();
-    Ok(())
+    )
 }
 
 /// Says that an archive ends early, as unrar does, after its members are done.

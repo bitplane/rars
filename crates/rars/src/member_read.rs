@@ -3,6 +3,7 @@
 use crate::{Archive, ArchiveReadOptions, ExtractionDecision, Result, SharedBuffer};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Bytes = Arc<Mutex<Option<Vec<u8>>>>;
@@ -16,6 +17,8 @@ struct SelectedBuffer {
 struct ReadBatch {
     buffers: BTreeMap<usize, SelectedBuffer>,
     length: usize,
+    /// Members the selector was asked about: one that fails is the last of them.
+    asked: AtomicUsize,
 }
 
 impl ReadBatch {
@@ -34,7 +37,39 @@ impl ReadBatch {
         Self {
             buffers,
             length: indices.len(),
+            asked: AtomicUsize::new(0),
         }
+    }
+
+    /// The index of the member the selector is asked about.
+    fn ask(&self) -> usize {
+        self.asked.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Calls `caller` about a member that failed, and empties its buffer, which
+    /// holds nothing verified, unless salvaging.
+    fn failed(
+        &self,
+        options: &ArchiveReadOptions<'_>,
+        member: &crate::ArchiveMember,
+        error: &crate::Error,
+    ) -> Result<crate::ExtractionErrorAction> {
+        let Some(caller) = options.member_errors else {
+            return Ok(crate::ExtractionErrorAction::Abort);
+        };
+        let action = (caller.0)(member, error)?;
+        let index = self.asked.load(Ordering::Relaxed).checked_sub(1);
+        let buffer = index.and_then(|index| self.buffers.get(&index));
+        if let Some(buffer) = buffer.filter(|_| !options.salvage) {
+            let mut bytes = buffer
+                .bytes
+                .lock()
+                .expect("member buffer mutex is not poisoned");
+            if let Some(bytes) = bytes.as_mut() {
+                bytes.clear();
+            }
+        }
+        Ok(action)
     }
 
     fn contains(&self, index: usize) -> bool {
@@ -118,7 +153,11 @@ impl Archive {
     /// returning another copy of a selected payload does not decode it again or
     /// consume logical output quota again. Result buffers are caller output, not
     /// decoder workspace. No buffers are returned if any selected payload or
-    /// required predecessor fails. Cancellation is checked for empty selections.
+    /// required predecessor fails, unless a
+    /// [member error handler](ArchiveReadOptions::with_member_error_handler)
+    /// carries on past it: a selected member that failed then comes back empty,
+    /// or under [salvage](ArchiveReadOptions::with_salvage) with what was
+    /// delivered of it. Cancellation is checked for empty selections.
     pub fn read_members_at_with_options(
         &self,
         indices: &[usize],
@@ -148,7 +187,15 @@ impl Archive {
         let Some(mut selector) = IndexSelector::new(self, |index| batch.contains(index)) else {
             return Ok(batch.finish());
         };
-        self.extract_with_control(options, |member| {
+        let handler = |member: &crate::ArchiveMember, error: &crate::Error| {
+            batch.failed(&options, member, error)
+        };
+        let read = match options.member_errors {
+            Some(_) => options.with_member_error_handler(&handler),
+            None => options,
+        };
+        self.extract_with_control(read, |member| {
+            batch.ask();
             Ok(selector.decide(member, |index| {
                 wrap(
                     member,
@@ -253,7 +300,8 @@ pub fn read_volume_members_at(
 /// solid set or when split across volumes, where they are decoded and
 /// verified, and discarded output counts against shared quotas. Each payload is
 /// decoded once. Copies returned for repeated indices do not consume
-/// additional logical output quota. No result buffers escape on failure.
+/// additional logical output quota. No result buffers escape on failure, unless
+/// a handler carries on past it, as in [`Archive::read_members_at_with_options`].
 pub fn read_volume_members_at_with_options(
     archives: &[Archive],
     indices: &[usize],
@@ -266,10 +314,14 @@ pub fn read_volume_members_at_with_options(
         return Ok(batch.finish());
     };
     let solid = archives.first().is_some_and(Archive::is_solid);
-    let mut next = 0;
+    let handler =
+        |member: &crate::ArchiveMember, error: &crate::Error| batch.failed(&options, member, error);
+    let read = match options.member_errors {
+        Some(_) => options.with_member_error_handler(&handler),
+        None => options,
+    };
     let mut selector = |member: &crate::ArchiveMember| {
-        let index = next;
-        next += 1;
+        let index = batch.ask();
         let meta = &member.meta;
         if meta.has_payload() {
             if let Some(writer) = batch.writer(index) {
@@ -285,7 +337,7 @@ pub fn read_volume_members_at_with_options(
     };
     crate::extract_volume_set(
         archives,
-        options,
+        read,
         &mut |_| unreachable!("the selector supplies every writer"),
         crate::extraction_links::Links::AsPayload,
         Some(&mut selector),

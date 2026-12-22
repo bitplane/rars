@@ -164,13 +164,13 @@ where
             archive.extract_settled(options, open, &mut link, settled)
         });
     }
-    settle_walk(
+    settle_in_order(
         options,
         open,
         link,
         settled,
-        |read, state, open, link| match select {
-            Some(select) => extract_selected(archive, read, select, state, open, link),
+        |read, open, link| match select {
+            Some(select) => extract_selected(archive, read, select, open, link),
             None => archive.extract_with_links(read, open, link),
         },
     )
@@ -183,28 +183,6 @@ pub type MakeLink<'a> = dyn FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>)
 /// [`extract_settled`]'s settling for a walk it doesn't drive, such as a volume set; members open one at a time, as writing in place needs.
 pub fn settle_in_order<F, L, S, R>(
     options: crate::ArchiveReadOptions<'_>,
-    open: F,
-    link: L,
-    settled: S,
-    run: R,
-) -> Result<()>
-where
-    F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
-    L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
-    S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()> + Send,
-    R: for<'r> FnOnce(
-        crate::ArchiveReadOptions<'r>,
-        &mut OpenOutput<'_>,
-        &mut MakeLink<'_>,
-    ) -> Result<()>,
-{
-    settle_walk(options, open, link, settled, |read, _, open, link| {
-        run(read, open, link)
-    })
-}
-
-fn settle_walk<F, L, S, R>(
-    options: crate::ArchiveReadOptions<'_>,
     mut open: F,
     mut link: L,
     settled: S,
@@ -216,7 +194,6 @@ where
     S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()> + Send,
     R: for<'r> FnOnce(
         crate::ArchiveReadOptions<'r>,
-        &std::sync::Mutex<Settling<S>>,
         &mut OpenOutput<'_>,
         &mut MakeLink<'_>,
     ) -> Result<()>,
@@ -227,14 +204,18 @@ where
     });
     let caller = options.member_errors;
     let salvage = options.salvage;
+    // A member settles as it verifies, so one still open is the one that failed.
+    let verified = || {
+        lock(&state).settle(Settled::Verified)?;
+        options.tell_verified()
+    };
     let handler = |member: &crate::ArchiveMember, error: &Error| {
         let caller = caller.expect("installed only over the caller's handler");
-        let opened = lock(&state).opened_failed(&member.meta.name)?;
-        if opened && !salvage {
+        if !salvage {
             lock(&state).settle(Settled::Failed)?;
         }
         let action = (caller.0)(member, error)?;
-        if opened && salvage {
+        if salvage {
             let kept = action == crate::ExtractionErrorAction::Continue
                 && !matches!(
                     error.kind(),
@@ -251,37 +232,18 @@ where
     let mut read = match caller {
         Some(_) => options.with_member_error_handler(&handler),
         None => options,
-    };
-    read.password_before_open = salvage;
+    }
+    .with_member_verified(&verified);
+    read.password_before_open = true;
     let mut open = |meta: &crate::ExtractedEntryMeta| {
-        let mut state = lock(&state);
-        state.settle(Settled::Verified)?;
-        state.opened = Some(meta.clone());
-        drop(state);
+        lock(&state).opened = Some(meta.clone());
         open(meta).map(|writer| writer as Box<dyn std::io::Write>)
     };
-    let mut link = |meta: &crate::ExtractedEntryMeta, made: ExtractedLink<'_>| {
-        lock(&state).settle(Settled::Verified)?;
-        link(meta, made)
-    };
-    let result = run(read, &state, &mut open, &mut link);
+    let result = run(read, &mut open, &mut link);
     let mut state = state.into_inner().expect("settling lock poisoned");
-    match &result {
-        Ok(()) => state.settle(Settled::Verified)?,
-        Err(error) => {
-            // A later member's error means the one still open verified.
-            let outcome = match (
-                crate::output_staging::failed_entry_name(error),
-                &state.opened,
-            ) {
-                (Some(failed), Some(opened)) if failed != opened.name.as_slice() => {
-                    Settled::Verified
-                }
-                _ => Settled::Failed,
-            };
-            // The extraction's own error wins.
-            let _ = state.settle(outcome);
-        }
+    if result.is_err() {
+        // The extraction's own error wins.
+        let _ = state.settle(Settled::Failed);
     }
     result
 }
@@ -338,23 +300,13 @@ impl<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>> Settling<S> {
             None => Ok(()),
         }
     }
-
-    /// Whether the member named failed after opening; a different one still open has verified.
-    fn opened_failed(&mut self, name: &[u8]) -> Result<bool> {
-        match &self.opened {
-            Some(opened) if opened.name == name => Ok(true),
-            Some(_) => self.settle(Settled::Verified).map(|()| false),
-            None => Ok(false),
-        }
-    }
 }
 
-/// Extracts what `select` chooses, skipping the rest; a member settles once the next is asked about.
-fn extract_selected<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>>(
+/// Extracts what `select` chooses, skipping the rest.
+fn extract_selected(
     archive: &crate::Archive,
     read: crate::ArchiveReadOptions<'_>,
     select: &Select<'_>,
-    state: &std::sync::Mutex<Settling<S>>,
     open: &mut dyn FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write>>,
     link: &mut dyn FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
 ) -> Result<()> {
@@ -371,7 +323,6 @@ fn extract_selected<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>>
     let emitting = std::cell::Cell::new(false);
     let mut index = 0;
     let mut selector = |member: &crate::ArchiveMember| {
-        lock(state).settle(Settled::Verified)?;
         let current = index;
         index += 1;
         if current > last {
