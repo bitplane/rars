@@ -44,7 +44,6 @@ impl Shared {
         };
         let (ids, archives): (Vec<_>, Vec<_>) = Self::read_volumes(shared, volumes, missing)?
             .into_iter()
-            .map(|(_, id, archive)| (id, archive))
             .unzip();
         for link in links {
             let made = shared.make_link(&link, &ids, &archives);
@@ -112,6 +111,7 @@ impl Shared {
         let extract = |dir: &Path| {
             crate::extract_dir::extract_volume_runs_to_dir(
                 archives,
+                &mut std::iter::empty(),
                 dir,
                 &self.extract_options(),
                 &[run],

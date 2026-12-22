@@ -262,23 +262,29 @@ pub fn extract_selected_volumes(
     })
 }
 
-/// Members outside every run are never read, so their data may be missing.
+/// Members outside every run are never read, so their data may be missing. The last
+/// run goes on into the volumes `arriving` after `volumes`.
 #[cfg(any(unix, windows))]
 pub(crate) fn extract_volume_runs(
     volumes: &[crate::Archive],
+    arriving: &mut (dyn Iterator<Item = crate::Result<crate::Archive>> + Send),
     runs: &[crate::volume_extract::VolumeSelection],
     read: crate::ArchiveReadOptions<'_>,
     outputs: &Mutex<impl Outputs + Send>,
 ) -> crate::Result<()> {
     let outputs = &Mutex::new(PublishInline(outputs));
+    let Some((&last, runs)) = runs.split_last() else {
+        return Ok(());
+    };
     for &run in runs {
-        extract_run(volumes, run, read, outputs)?;
+        extract_run(volumes, &mut std::iter::empty(), run, read, outputs)?;
     }
-    Ok(())
+    extract_run(volumes, arriving, last, read, outputs)
 }
 
 fn extract_run(
     volumes: &[crate::Archive],
+    arriving: &mut (dyn Iterator<Item = crate::Result<crate::Archive>> + Send),
     run: crate::volume_extract::VolumeSelection,
     read: crate::ArchiveReadOptions<'_>,
     outputs: &Mutex<impl Outputs + Send>,
@@ -288,7 +294,7 @@ fn extract_run(
             .split_first()
             .ok_or(crate::Error::InvalidHeader("volume set is empty"))?;
         first.extract_volume_feed(
-            later.iter().cloned().map(Ok),
+            later.iter().cloned().map(Ok).chain(arriving),
             read,
             open,
             crate::extraction_links::Links::Emit(link),
@@ -310,6 +316,7 @@ fn extract_segments(
             Segment::Whole(archive) => extract_archive(&archive, read, None, outputs)?,
             Segment::Split { volume, file } => extract_run(
                 volumes,
+                &mut std::iter::empty(),
                 crate::volume_extract::VolumeSelection {
                     volume,
                     first_file: file,

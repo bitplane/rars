@@ -241,6 +241,7 @@ pub fn extract_volumes_to_dir(
 #[cfg(any(unix, windows))]
 pub(crate) fn extract_volume_runs_to_dir(
     volumes: &[Archive],
+    arriving: &mut (dyn Iterator<Item = Result<Archive>> + Send),
     dir: &Path,
     options: &ExtractDirOptions<'_>,
     runs: &[crate::volume_extract::VolumeSelection],
@@ -256,7 +257,7 @@ pub(crate) fn extract_volume_runs_to_dir(
                 .expect("outputs lock poisoned")
                 .made_before(made);
         }
-        crate::extract_engine::extract_volume_runs(volumes, runs, read, outputs)
+        crate::extract_engine::extract_volume_runs(volumes, arriving, runs, read, outputs)
     })
     .map_err(|stopped| {
         for path in stopped.written {

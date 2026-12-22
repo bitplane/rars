@@ -156,6 +156,8 @@ struct Shared {
     // Taken before `state`, never while holding it.
     #[cfg(feature = "encryption")]
     ciphers: Mutex<encrypted::Ciphers>,
+    // Held by `extract_rest`. Taken before `linking` and `state`.
+    extracting: Mutex<()>,
     // Held while links are made. Taken before `state`.
     linking: Mutex<()>,
     state: Mutex<State>,
@@ -301,9 +303,12 @@ enum Source {
 }
 
 struct Unmapped {
-    // The volumes in set order, read from their files.
+    // The set's first volumes, up to where nothing after them was mapped.
     archives: Vec<crate::Archive>,
-    // The runs of members the map did not place: those it does not know, and those it knows only part of.
+    // The volumes after those, as they arrive.
+    arriving: Arriving,
+    // The runs of members the map did not place: those it does not know, and those it
+    // knows only part of. The last goes on to the end of the set.
     runs: Vec<crate::volume_extract::VolumeSelection>,
     // The members it knows only part of, whose outputs are dropped once extracted.
     partial: Vec<MemberId>,
@@ -362,6 +367,7 @@ impl MappedExtraction {
                 keys: crate::key_cache::KeyCache::default(),
                 #[cfg(feature = "encryption")]
                 ciphers: Mutex::default(),
+                extracting: Mutex::default(),
                 linking: Mutex::default(),
                 state: Mutex::new(State::default()),
                 arrived: Condvar::new(),
@@ -519,19 +525,31 @@ impl MappedExtraction {
         Ok(self.shared.lock().status())
     }
 
-    /// Extracts what a permanent stop left unmapped, from the held bytes and journals; an error leaves none of it in place, so it can be called again after a repair.
+    /// Extracts what a permanent stop left unmapped, never reading what was mapped.
+    ///
+    /// May be called as soon as the set stops: it waits for the bytes it needs, so it is for a
+    /// thread that writes no volume. It returns once the set's last volume is extracted. RAR 1.3
+    /// to 2.x volumes don't say which is last, nor how long they are, so a set of those also
+    /// waits for [`finish`](Self::finish). Bytes still missing then are an error.
+    /// An error leaves none of it in place, so it may be called again after a repair.
     pub fn extract_rest(&self) -> crate::Result<crate::ExtractedDir> {
+        let _extracting = self
+            .shared
+            .extracting
+            .lock()
+            .expect("mapped extraction lock poisoned");
         self.shared.lock().flush()?;
         self.shared
             .retry()
             .map_err(|error| Error::from(error.error))?;
         Shared::recheck(&self.shared);
-        let rest = Shared::unmapped(&self.shared)?;
+        let mut rest = Shared::unmapped(&self.shared)?;
         Shared::link_if(&self.shared, State::links_ready, &Missing::Wait)?;
         let options = self.shared.extract_options();
         let made = self.shared.lock().made();
         let extracted = crate::extract_dir::extract_volume_runs_to_dir(
             &rest.archives,
+            &mut rest.arriving,
             &self.shared.out_dir,
             &options,
             &rest.runs,
@@ -939,9 +957,21 @@ impl Shared {
         Err(crate::output_staging::refused_output(error, name))
     }
 
-    // Each volume is read through the mapping, so a member mapped only in part reads whole from its output.
+    // Refuses a member that extraction would put in the temporary directory; it refuses any other bad name itself.
+    fn refuse_reserved_member(&self, member: &crate::ArchiveMember) -> crate::Result<()> {
+        let meta = crate::output_links::member_meta(member);
+        match stored_path(&meta, member.meta.family) {
+            Ok(Some((_, stored))) => self.refuse_reserved(&meta.name, &stored),
+            _ => Ok(()),
+        }
+    }
+
+    // Waits for the set's first volumes, up to the last the map placed a member of and
+    // then to the first member it did not. Each is read through the mapping, so a member
+    // mapped only in part reads whole from its output.
     fn unmapped(shared: &Arc<Self>) -> crate::Result<Unmapped> {
-        let volumes: Vec<VolumeId> = {
+        let mut by_volume: HashMap<VolumeId, Vec<(MemberId, bool)>> = HashMap::new();
+        {
             let state = shared.lock();
             // A size the caller got wrong says nothing about what the journals hold.
             if matches!(
@@ -952,28 +982,26 @@ impl Shared {
                     "the volume map has not stopped for good",
                 ));
             }
-            (0..state.volumes.len()).map(VolumeId::from_index).collect()
-        };
-        let order = Self::read_volumes(shared, volumes, &Missing::Wait)?;
-        if let Some(absent) = absent_volume(&order) {
-            return Err(Error::MissingVolume.in_volume(absent as usize));
-        }
-        let state = shared.lock();
-        let mut by_volume: HashMap<VolumeId, Vec<&MappedMember>> = HashMap::new();
-        for member in &state.known {
-            by_volume
-                .entry(member.id.volume())
-                .or_default()
-                .push(member);
+            for member in &state.known {
+                by_volume
+                    .entry(member.id.volume())
+                    .or_default()
+                    .push((member.id, member.ends));
+            }
         }
         for members in by_volume.values_mut() {
-            members.sort_by_key(|member| member.id.header_offset());
+            members.sort_by_key(|(member, _)| member.header_offset());
         }
+        let mut arriving = Arriving::new(shared);
+        let mut archives: Vec<crate::Archive> = Vec::new();
         let mut runs: Vec<crate::volume_extract::VolumeSelection> = Vec::new();
         let mut partial = Vec::new();
         let mut open = false;
-        for (volume, (_, id, archive)) in order.iter().enumerate() {
-            let mapped = by_volume.get(id).map_or(&[][..], Vec::as_slice);
+        while !open || !by_volume.is_empty() {
+            let Some((id, archive)) = arriving.volume()? else {
+                break;
+            };
+            let mapped = by_volume.remove(&id).unwrap_or_default();
             let mut ordinal = 0;
             for (file, member) in archive.members().enumerate() {
                 if member.meta.is_split_before {
@@ -981,25 +1009,21 @@ impl Shared {
                 }
                 // The map parses a volume's headers in order, so it knows the first of its members.
                 let chosen = match mapped.get(ordinal) {
-                    Some(known) if known.ends => false,
-                    Some(known) => {
-                        partial.push(known.id);
+                    Some((_, true)) => false,
+                    Some((known, false)) => {
+                        partial.push(*known);
                         true
                     }
                     None => true,
                 };
                 ordinal += 1;
                 if chosen {
-                    let meta = crate::output_links::member_meta(&member);
-                    // Extraction refuses any other bad name itself.
-                    if let Ok(Some((_, stored))) = stored_path(&meta, member.meta.family) {
-                        shared.refuse_reserved(&meta.name, &stored)?;
-                    }
+                    shared.refuse_reserved_member(&member)?;
                 }
                 match (chosen, open) {
                     (true, true) => runs.last_mut().expect("a run is open").members += 1,
                     (true, false) => runs.push(crate::volume_extract::VolumeSelection {
-                        volume,
+                        volume: archives.len(),
                         first_file: file,
                         members: 1,
                     }),
@@ -1007,10 +1031,14 @@ impl Shared {
                 }
                 open = chosen;
             }
+            archives.push(archive);
         }
-        drop(state);
+        if open {
+            runs.last_mut().expect("a run is open").members = usize::MAX;
+        }
         Ok(Unmapped {
-            archives: order.into_iter().map(|(.., archive)| archive).collect(),
+            archives,
+            arriving,
             runs,
             partial,
         })
@@ -1018,59 +1046,61 @@ impl Shared {
 
     // Only reading every volume's headers can say, as the map reads none past a stop.
     fn look_for_absent(shared: &Arc<Self>) {
-        let (volumes, arrivals) = {
-            let state = shared.lock();
-            let read = state.absent.is_some_and(|(at, _)| at == state.arrivals);
-            if read || !state.finished || state.extracted_rest || state.stop.is_none() {
-                return;
-            }
-            // Those need a repair whatever the headers say.
-            if state.has_holes() {
-                return;
-            }
-            let volumes = (0..state.volumes.len()).map(VolumeId::from_index).collect();
-            (volumes, state.arrivals)
-        };
+        let mut arriving = Arriving::new(shared);
+        let mut state = shared.lock();
+        let read = state.absent.is_some_and(|(at, _)| at == state.arrivals);
+        if read || !state.finished || state.extracted_rest || state.stop.is_none() {
+            return;
+        }
+        // Those need a repair whatever the headers say.
+        if state.has_holes() {
+            return;
+        }
         // One whose headers can't be read says nothing about the others.
-        let absent = Self::read_volumes(shared, volumes, &Missing::Fail(Arc::default()))
-            .is_ok_and(|order| absent_volume(&order).is_some());
-        shared.lock().absent = Some((arrivals, absent));
+        let absent = arriving.read_headers(&mut state).is_ok() && arriving.lacks_volume();
+        state.absent = Some((state.arrivals, absent));
     }
 
-    // Each volume's place in the set and headers, in set order.
     fn read_volumes(
         shared: &Arc<Self>,
         volumes: Vec<VolumeId>,
         missing: &Missing,
-    ) -> crate::Result<Vec<(u64, VolumeId, crate::Archive)>> {
+    ) -> crate::Result<Vec<(VolumeId, crate::Archive)>> {
         let mut order = Vec::new();
         for id in volumes {
             let len = shared.lock().volume_len(id);
-            let options = crate::ArchiveReadOptions {
-                password: shared.password.as_ref().map(Password::bytes),
-                ..Default::default()
-            };
-            let reader = VolumeReader {
-                shared: Arc::clone(shared),
-                id,
-                pos: 0,
-                len,
-                missing: missing.clone(),
-            };
-            let archive = crate::ArchiveReader::read_reader_with_options(reader, options)?;
-            let position = {
-                let map = &shared.lock().map;
-                map.position(id)
-                    .or(archive.volume_index())
-                    .or_else(|| map.named_position(id, &archive))
-            };
+            let archive = Self::read_volume_archive(shared, id, len, missing.clone())?;
+            let position = shared.lock().map.position(id).or(archive.volume_index());
             let position = position.ok_or(Error::InvalidArgument(
                 "a volume's place in the set is unknown",
             ))?;
             order.push((position, id, archive));
         }
         order.sort_by_key(|(position, ..)| *position);
-        Ok(order)
+        Ok(order
+            .into_iter()
+            .map(|(_, id, archive)| (id, archive))
+            .collect())
+    }
+
+    fn read_volume_archive(
+        shared: &Arc<Self>,
+        id: VolumeId,
+        len: u64,
+        missing: Missing,
+    ) -> crate::Result<crate::Archive> {
+        let options = crate::ArchiveReadOptions {
+            password: shared.password.as_ref().map(Password::bytes),
+            ..Default::default()
+        };
+        let reader = VolumeReader {
+            shared: Arc::clone(shared),
+            id,
+            pos: 0,
+            len,
+            missing,
+        };
+        crate::ArchiveReader::read_reader_with_options(reader, options)
     }
 
     fn extract_options(&self) -> crate::ExtractDirOptions<'_> {
@@ -2913,25 +2943,6 @@ fn stored_path(
     Ok(path.map(|(name, relative)| (name.into_owned(), relative)))
 }
 
-// The place in the set of the first volume missing from `order`.
-fn absent_volume(order: &[(u64, VolumeId, crate::Archive)]) -> Option<u64> {
-    let mut next = 0;
-    for (position, ..) in order {
-        if *position > next {
-            return Some(next);
-        }
-        next = position + 1;
-    }
-    let (.., last) = order.last()?;
-    // Volumes before RAR 2.9 don't say another follows, but a member that goes on does.
-    let goes_on = last.has_next_volume() == Some(true)
-        || last
-            .members()
-            .last()
-            .is_some_and(|member| member.meta.is_split_after);
-    goes_on.then_some(next)
-}
-
 fn total_len(member: &MappedMember) -> u64 {
     member.parts.iter().map(|part| part.len).sum()
 }
@@ -3067,6 +3078,164 @@ struct Placing {
     parts: Vec<crate::volume_map::MemberPart>,
     // Goes into the CRC32 of each record; 0 for a member that isn't encrypted.
     key_mark: u32,
+}
+
+// A stopped set's volumes in set order, each waited for until its place and its end are
+// known. The map took in nothing after it stopped, so another reads the headers.
+struct Arriving {
+    shared: Arc<Shared>,
+    headers: VolumeMap,
+    // How many volumes `headers` has, by the same ids.
+    volumes: usize,
+    position: u64,
+}
+
+impl Arriving {
+    fn new(shared: &Arc<Shared>) -> Self {
+        Self {
+            shared: Arc::clone(shared),
+            headers: VolumeMap::of_any_member(),
+            volumes: 0,
+            position: 0,
+        }
+    }
+
+    // The next volume; `None` past the last.
+    fn volume(&mut self) -> crate::Result<Option<(VolumeId, crate::Archive)>> {
+        let shared = Arc::clone(&self.shared);
+        let mut state = shared.lock();
+        let (id, len) = loop {
+            self.read_headers(&mut state)?;
+            if self.ends_before(self.position) {
+                return Ok(None);
+            }
+            if let Some(id) = self.volume_at(&state, self.position) {
+                let volume = &state.volumes[id.index()];
+                let len = volume
+                    .size
+                    .or_else(|| self.headers.len(id))
+                    .or(state.finished.then_some(volume.furthest));
+                if let Some(len) = len {
+                    break (id, len);
+                }
+            } else if state.finished {
+                // Only sets that never say which volume is last end where the volumes do.
+                let placed = (0..state.volumes.len())
+                    .map(VolumeId::from_index)
+                    .filter(|&id| state.volumes[id.index()].furthest > 0)
+                    .all(|id| (0..self.position).any(|at| self.volume_at(&state, at) == Some(id)));
+                if placed && self.headers.last_volume().is_none() {
+                    return Ok(None);
+                }
+                return Err(sealed().into());
+            }
+            state = shared
+                .arrived
+                .wait(state)
+                .expect("mapped extraction lock poisoned");
+        };
+        drop(state);
+        self.position += 1;
+        Ok(Some((
+            id,
+            Shared::read_volume_archive(&shared, id, len, Missing::Wait)?,
+        )))
+    }
+
+    // Volumes before RAR 2.9 don't say another follows, but a member that goes on does.
+    fn lacks_volume(&self) -> bool {
+        self.headers.lacks_volume() || self.headers.members().iter().any(|member| !member.ends)
+    }
+
+    fn ends_before(&self, position: u64) -> bool {
+        self.headers
+            .last_volume()
+            .and_then(|last| self.headers.position(last))
+            .is_some_and(|last| last < position)
+    }
+
+    fn volume_at(&self, state: &State, position: u64) -> Option<VolumeId> {
+        if !matches!(self.headers.stop(), Some(StopReason::Rar13 { .. })) {
+            return self.headers.volume_at(position);
+        }
+        // RAR 1.3 volumes record no place in their set, so only their names give one.
+        let mut named = (0..state.volumes.len())
+            .map(VolumeId::from_index)
+            .filter(|&id| {
+                let name = state.map.name_hint(id).map(Path::new);
+                name.and_then(crate::volume_name::parse)
+                    .and_then(|name| name.index)
+                    .is_some_and(|index| index as u64 == position)
+            });
+        named.next().filter(|_| named.next().is_none())
+    }
+
+    // Offers every header that has arrived, and fails on what no further byte can put right.
+    fn read_headers(&mut self, state: &mut State) -> crate::Result<()> {
+        for index in self.volumes..state.volumes.len() {
+            let hint = state.map.name_hint(VolumeId::from_index(index));
+            self.headers.add_volume(hint);
+        }
+        self.volumes = state.volumes.len();
+        loop {
+            let mut offered = false;
+            for (id, range) in self.headers.needed() {
+                let volume = &mut state.volumes[id.index()];
+                let Some(held) = volume.readable_run(range.start, range.end) else {
+                    continue;
+                };
+                let mut bytes = vec![0; (held.end - held.start) as usize];
+                volume.read(held.clone(), &mut bytes)?;
+                self.headers.offer(id, held.start, &bytes);
+                offered = true;
+            }
+            for need in self.headers.header_keys_needed() {
+                let Some(key) = self.shared.header_key(&need) else {
+                    return Err(if self.shared.password.is_none() {
+                        Error::NeedPassword
+                    } else {
+                        Error::WrongPasswordOrCorruptData
+                    });
+                };
+                self.headers.add_header_key(key);
+                offered = true;
+            }
+            if !offered {
+                break;
+            }
+        }
+        match self.headers.stop() {
+            None | Some(StopReason::HeaderChecksum { .. } | StopReason::Rar13 { .. }) => Ok(()),
+            Some(StopReason::NoSignature { .. }) => Err(Error::UnsupportedSignature),
+            Some(StopReason::DuplicateVolume { .. }) => Err(Error::InvalidHeader(
+                "two volumes record the same place in their set",
+            )),
+            Some(StopReason::MixedFormats { .. }) => Err(Error::InvalidHeader(
+                "the set's volumes are of different formats",
+            )),
+            Some(_) => Err(Error::InvalidHeader("a volume's header is invalid")),
+        }
+    }
+}
+
+impl Iterator for Arriving {
+    type Item = crate::Result<crate::Archive>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let volume = self.volume().and_then(|volume| {
+            let Some((_, archive)) = volume else {
+                return Ok(None);
+            };
+            for member in archive
+                .members()
+                .filter(|member| !member.meta.is_split_before)
+            {
+                self.shared.refuse_reserved_member(&member)?;
+            }
+            Ok(Some(archive))
+        });
+        volume.transpose()
+    }
 }
 
 fn sealed() -> io::Error {

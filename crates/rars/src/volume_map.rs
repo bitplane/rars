@@ -338,6 +338,8 @@ pub struct VolumeMap {
     by_position: BTreeMap<u64, VolumeId>,
     stopped: Option<StopReason>,
     header_keys: Vec<HeaderKey>,
+    // Reads on past members it can't place, to order a set's volumes and find where each ends.
+    any_member: bool,
 }
 
 // Each volume's unknown ranges and where its file parts start, to tell what a change placed.
@@ -419,6 +421,21 @@ enum HeaderLen {
 }
 
 impl VolumeMap {
+    /// A map that takes compressed, solid and otherwise encrypted members for placeable:
+    /// it says how a set's volumes are ordered and where they end, not what their data is.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn of_any_member() -> Self {
+        Self {
+            any_member: true,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn volume_at(&self, position: u64) -> Option<VolumeId> {
+        self.by_position.get(&position).copied()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -488,19 +505,6 @@ impl VolumeMap {
             let mut parts = volume.entries.iter().zip(&volume.starts);
             parts.any(|(entry, start)| matches!(entry.kind, Kind::File(_)) && start.is_none())
         })
-    }
-
-    // The position its name gives a volume that arrived after the map stopped reading headers.
-    #[cfg(any(unix, windows))]
-    pub(crate) fn named_position(&self, volume: VolumeId, archive: &crate::Archive) -> Option<u64> {
-        let crate::Archive::Rar15To40(legacy) = archive else {
-            return None;
-        };
-        hinted_position(
-            &legacy.main,
-            self.name_hint(volume)?,
-            archive.first_member_continues(),
-        )
     }
 
     /// Why the map stopped, if it has: a permanent stop, or else the first volume with a damaged header.
@@ -920,6 +924,7 @@ impl VolumeMap {
         at: u64,
         next: u64,
     ) -> Result<(), StopReason> {
+        let any_member = self.any_member;
         let volume = &mut self.volumes[id.0];
         let block = match block {
             rar50::MappedBlock::HeaderEncryption {
@@ -943,7 +948,7 @@ impl VolumeMap {
                 }
             }
             rar50::MappedBlock::Main(main) => {
-                if main.is_solid() {
+                if main.is_solid() && !any_member {
                     return Err(StopReason::Solid { volume: id });
                 }
                 volume.recorded = Some(if main.is_volume() {
@@ -960,14 +965,16 @@ impl VolumeMap {
         let kind = match &block {
             rar50::Block::File(file) => {
                 let encryption = rar50_encryption(file);
-                refuse(
-                    id,
-                    at,
-                    &file.name,
-                    file.encrypted && encryption.is_none(),
-                    file.is_solid(),
-                    file.is_stored(),
-                )?;
+                if !any_member {
+                    refuse(
+                        id,
+                        at,
+                        &file.name,
+                        file.encrypted && encryption.is_none(),
+                        file.is_solid(),
+                        file.is_stored(),
+                    )?;
+                }
                 Kind::File(FilePart {
                     name: file.name.clone(),
                     size: Some(file.unpacked_size),
@@ -1020,6 +1027,7 @@ impl VolumeMap {
         at: u64,
         next: u64,
     ) -> Result<(), StopReason> {
+        let any_member = self.any_member;
         let volume = &mut self.volumes[id.0];
         let block = match block {
             rar15_40::MappedBlock::Main(main, comment) => {
@@ -1031,7 +1039,7 @@ impl VolumeMap {
                         volume.header_crypt = Some(HeaderCrypt::Rar30);
                     }
                 }
-                if main.is_solid() {
+                if main.is_solid() && !any_member {
                     return Err(StopReason::Solid { volume: id });
                 }
                 if !main.is_volume() || main.is_first_volume() {
@@ -1049,14 +1057,16 @@ impl VolumeMap {
                 // RAR 1.5 and 2.0 ciphers can't start partway through, so only AES is mapped.
                 let encryption = (file.is_encrypted() && file.unp_ver >= 29)
                     .then_some(MemberEncryption::Rar30 { salt: file.salt });
-                refuse(
-                    id,
-                    at,
-                    &file.name,
-                    file.is_encrypted() && encryption.is_none(),
-                    file.is_solid(),
-                    file.is_stored(),
-                )?;
+                if !any_member {
+                    refuse(
+                        id,
+                        at,
+                        &file.name,
+                        file.is_encrypted() && encryption.is_none(),
+                        file.is_solid(),
+                        file.is_stored(),
+                    )?;
+                }
                 let last_part = !file.is_split_after();
                 let part = FilePart {
                     name: file.name.clone(),
@@ -1242,11 +1252,21 @@ impl Volume {
         let Headers::Rar15(main, _) = self.headers.as_ref()? else {
             return None;
         };
+        let name = volume_name::parse(std::path::Path::new(self.name_hint.as_deref()?))?;
+        let index = match (main.uses_new_numbering(), name.naming) {
+            (true, VolumeNaming::Part) => name.index?,
+            (true, VolumeNaming::Old) => return None,
+            (false, VolumeNaming::Part) => 0,
+            (false, VolumeNaming::Old) => name.index.unwrap_or(0),
+        };
         let continues = self.entries.iter().find_map(|entry| match &entry.kind {
             Kind::File(part) => Some(part.split_before),
             _ => None,
         });
-        hinted_position(main, self.name_hint.as_deref()?, continues == Some(true))
+        if index == 0 && continues == Some(true) {
+            return None;
+        }
+        Some(index as u64)
     }
 
     // Where the bytes the map waits on in this volume lie.
@@ -1300,18 +1320,6 @@ impl Volume {
         }
         unknown
     }
-}
-
-// The position a RAR 1.5 to 4 volume's name gives it, unless its first member `continues` another volume's.
-fn hinted_position(main: &rar15_40::MainHeader, name: &str, continues: bool) -> Option<u64> {
-    let name = volume_name::parse(std::path::Path::new(name))?;
-    let index = match (main.uses_new_numbering(), name.naming) {
-        (true, VolumeNaming::Part) => name.index?,
-        (true, VolumeNaming::Old) => return None,
-        (false, VolumeNaming::Part) => 0,
-        (false, VolumeNaming::Old) => name.index.unwrap_or(0),
-    };
-    (index > 0 || !continues).then_some(index as u64)
 }
 
 // The member the volume's last file part continues into the next volume, with
