@@ -347,10 +347,21 @@ impl DecoderSession<'_> {
                 }
             };
             let checked = walk.finish().map(|last| {
-                last.verify_integrity_with_keys(&data, decryptor.map(|decryptor| &decryptor.keys))
+                last.ended_early_result(
+                    &session.decoder,
+                    last.verify_integrity_with_keys(
+                        &data,
+                        decryptor.map(|decryptor| &decryptor.keys),
+                    ),
+                )
             });
             let verified = match checked {
                 Ok(Ok(())) => Ok(()),
+                // A whole member that strict sizes fail is still written.
+                Ok(Err(error @ Error::MemberEndedEarly { .. })) => {
+                    write(writer, &data)?;
+                    return Err(first.entry_error("verifying", error));
+                }
                 Ok(Err(error)) => {
                     Err(first.entry_error("verifying", walk.checksum_error().unwrap_or(error)))
                 }
@@ -408,8 +419,9 @@ impl DecoderSession<'_> {
                         last.unpacked_size,
                         decoder.ended_early().map(|decoded| decoded as u64),
                     )?;
+                    return sums.verify(last, decryptor);
                 }
-                sums.verify(last, decryptor)
+                last.ended_early_result(&decoder, sums.verify(last, decryptor))
             })
             .map_err(|error| match error {
                 // Sink/reader I/O and the intentional filter limit must retain their
@@ -425,6 +437,8 @@ impl DecoderSession<'_> {
                 {
                     error
                 }
+                // The member's own checksum matched, whatever its fragments' say.
+                Error::MemberEndedEarly { .. } if !size_unknown => error,
                 error => walk.checksum_error().unwrap_or(error),
             });
         // A failed member's history is kept for a caller that goes past it.

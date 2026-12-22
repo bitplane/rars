@@ -524,3 +524,102 @@ fn strict_sizes_report_a_member_whose_stream_ends_before_its_declared_size() {
         }
     }
 }
+
+/// Takes the CRC32 field out of RAR 5 member `index`'s header.
+fn strip_rar50_crc(bytes: &mut Vec<u8>, index: usize) {
+    let Archive::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
+        unreachable!("a RAR 5 archive");
+    };
+    let file = archive.files().nth(index).unwrap();
+    let block = &file.block;
+    let crc = file.data_crc32.unwrap().to_le_bytes();
+    let at = bytes[block.header_range.clone()]
+        .windows(4)
+        .position(|window| window == crc)
+        .unwrap();
+    // Every header here is under 128 bytes, so its size is one byte.
+    assert!(bytes[block.offset + 4] < 0x80);
+    bytes[block.offset + 4] -= 4;
+    bytes[block.header_range.start] &= !0x04;
+    bytes.drain(block.header_range.start + at..block.header_range.start + at + 4);
+    reseal_rar50(bytes, block);
+}
+
+/// Volume sets hold a member that ends early to the same rule as single archives.
+#[test]
+fn a_split_member_that_ends_before_its_declared_size_is_weighed_as_a_whole_one_is() {
+    let expected = members();
+    let (name, data) = &expected[0];
+    let len = data.len() as u64;
+    for version in [
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let rar50 = version == ArchiveVersion::Rar50;
+        for checksum in [true, false] {
+            if !checksum && !rar50 {
+                continue;
+            }
+            let mut builder = Builder::new(version).volume_size(Some(1200));
+            builder
+                .add_bytes(name.clone(), data.clone(), None, None)
+                .unwrap();
+            let mut volumes = builder.build_volumes(None).unwrap();
+            assert!(volumes.len() > 1, "{version:?}");
+            for bytes in &mut volumes {
+                shift_declared_size(bytes, 0, 10);
+                if !checksum {
+                    strip_rar50_crc(bytes, 0);
+                }
+            }
+            let volumes: Vec<Archive> = volumes
+                .into_iter()
+                .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
+                .collect();
+            for (strict, limit) in [(false, 1 << 20), (false, 100), (true, 1 << 20), (true, 100)] {
+                let case = format!("{version:?} checksum={checksum} strict={strict} limit={limit}");
+                let output = Arc::new(Mutex::new(Vec::new()));
+                let options = ArchiveReadOptions::new()
+                    .with_strict_member_sizes(strict)
+                    .with_max_rar50_buffered_member_bytes(limit);
+                let result = rars::extract_volumes_to_with_options(&volumes, options, |_| {
+                    Ok(Box::new(SyncCapture(output.clone())) as Box<dyn Write>)
+                });
+                match (checksum, strict) {
+                    (true, false) => result.unwrap(),
+                    (true, true) => assert_eq!(
+                        result.unwrap_err().root_cause(),
+                        &Error::MemberEndedEarly {
+                            declared: len + 10,
+                            decoded: len,
+                        },
+                        "{case}"
+                    ),
+                    (false, _) => assert_eq!(
+                        result.unwrap_err().root_cause(),
+                        &short_in_one_archive(data),
+                        "{case}"
+                    ),
+                }
+                if checksum {
+                    assert_eq!(&*output.lock().unwrap(), data, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// What a member that ends early without a checksum fails with in a single RAR 5 archive.
+fn short_in_one_archive(data: &[u8]) -> Error {
+    let mut builder = Builder::new(ArchiveVersion::Rar50);
+    builder
+        .add_bytes(b"m0.txt".to_vec(), data.to_vec(), None, None)
+        .unwrap();
+    let mut bytes = builder.to_bytes().unwrap();
+    shift_declared_size(&mut bytes, 0, 10);
+    strip_rar50_crc(&mut bytes, 0);
+    let archive = ArchiveReader::read_owned(bytes).unwrap();
+    archive.test(None).unwrap_err().root_cause().clone()
+}
