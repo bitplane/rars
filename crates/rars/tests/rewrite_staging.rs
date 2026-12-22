@@ -1178,6 +1178,75 @@ fn a_split_member_that_is_not_wanted_needs_no_password() {
     }
 }
 
+/// Three volumes of one whole member each, so no split shows that one is missing.
+fn set_without_splits(version: ArchiveVersion) -> Vec<Vec<u8>> {
+    (7900..8192)
+        .find_map(|len| {
+            let mut builder = Builder::new(version).store(true).volume_size(Some(8192));
+            for name in [b"a", b"b", b"c"] {
+                builder
+                    .add_bytes(name.to_vec(), xorshift(len, 7), None, None)
+                    .unwrap();
+            }
+            let volumes = builder.build_volumes(None).unwrap();
+            let whole = volumes.len() == 3
+                && volumes.iter().all(|bytes| {
+                    let volume = ArchiveReader::read_owned(bytes.clone()).unwrap();
+                    let members: Vec<_> = volume.members().collect();
+                    matches!(&members[..], [member]
+                        if !member.meta.is_split_before && !member.meta.is_split_after)
+                });
+            whole.then_some(volumes)
+        })
+        .expect("a size that fills a volume")
+}
+
+#[test]
+fn a_damaged_set_is_rewritten_whole_or_not_at_all() {
+    let root = scratch::case("rewrite-damaged-set");
+    let output = root.join("out.rar");
+    let refused = |volumes: &[Vec<u8>], dropped: &[u8], case: &str| {
+        std::fs::write(&output, b"as it was").unwrap();
+        let error = rewrite_set(volumes, dropped, &output).unwrap_err();
+        assert_eq!(std::fs::read(&output).unwrap(), b"as it was", "{case}");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "{case}");
+        error
+    };
+    for version in [
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        for (solid, dropped) in [(false, &b"first"[..]), (true, b"first"), (true, b"large")] {
+            let case = format!(
+                "{version}, solid={solid}, dropped {}",
+                dropped.escape_ascii()
+            );
+            let volumes = damaged_set(version, solid);
+            let error = refused(&volumes, dropped, &case);
+            assert_eq!(error.kind(), ErrorKind::ChecksumMismatch, "{case}: {error}");
+            assert_eq!(error.volume_index(), Some(1), "{case}: {error}");
+            assert!(error.to_string().contains("'large'"), "{case}: {error}");
+
+            let error = refused(&volumes[..volumes.len() - 1], dropped, &case);
+            assert_eq!(*error.root_cause(), Error::MissingVolume, "{case}");
+            assert_eq!(error.volume_index(), Some(volumes.len() - 1), "{case}");
+        }
+    }
+    // RAR 1.5 and 2.0 volumes have no end block to say that another follows.
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let case = version.to_string();
+        let mut volumes = set_without_splits(version);
+        let error = refused(&volumes[..2], b"a", &case);
+        assert_eq!(*error.root_cause(), Error::MissingVolume, "{case}");
+        assert_eq!(error.volume_index(), Some(2), "{case}");
+        volumes.remove(1);
+        let error = refused(&volumes, b"c", &case);
+        assert_eq!(*error.root_cause(), Error::VolumeOutOfOrder, "{case}");
+        assert_eq!(error.volume_index(), Some(1), "{case}");
+    }
+}
+
 /// The link comes after a member split across volumes, which its solid history needs whole.
 #[test]
 fn a_solid_legacy_set_with_a_symlink_is_converted() {
