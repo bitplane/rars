@@ -1,6 +1,6 @@
 use super::staged::{self as output, ExtractedOutput};
 use crate::in_flight::InFlight;
-use crate::output_staging::{check_symlink_at_destination, refused_output};
+use crate::output_staging::check_symlink_at_destination;
 use crate::output_staging::{ExtractionStaging, OverwritePolicy};
 use crate::output_staging::{FileIdentity, RenameCounters};
 use crate::output_tree::OutputTree;
@@ -359,8 +359,6 @@ impl PublishState {
         let relative = destination
             .strip_prefix(&self.out_dir)
             .map_err(|_| crate::Error::InvalidHeader("unsafe archive path"))?;
-        let name = &output.meta.name;
-        let refuse = |error| output::refused_path(error, name);
         let directory = output.meta.is_directory;
         let repeated = || {
             Err(crate::Error::InvalidHeader(
@@ -380,7 +378,7 @@ impl PublishState {
                     {
                         return repeated();
                     }
-                    return Err(refuse(error));
+                    return Err(error);
                 }
             };
             if !self.identities.insert(identity) && !may_replace {
@@ -390,7 +388,7 @@ impl PublishState {
         }
         // Only `Always` refuses here a file this run wrote.
         if refuses_aliases && !may_replace {
-            if let Some(identity) = out_tree.identity_of(relative).map_err(refuse)? {
+            if let Some(identity) = out_tree.identity_of(relative)? {
                 if self.identities.contains(&identity) || out_tree.created(&identity) {
                     return repeated();
                 }
@@ -429,14 +427,14 @@ impl PublishState {
                         "multiple archive entries map to the same output path",
                     )
                 }
-                error => refuse(error),
+                error => error,
             })?;
         let Some(published) = published else {
             return Ok(false);
         };
         // `Never` asks of a file in a later member's way whether it was ours.
         if refuses_aliases || self.overwrite == OverwritePolicy::Never {
-            if let Some(identity) = out_tree.identity_of(relative).map_err(refuse)? {
+            if let Some(identity) = out_tree.identity_of(relative)? {
                 self.identities.insert(identity);
             }
         }
@@ -464,7 +462,7 @@ impl PublishState {
             }
             Ok((path, symlink))
         };
-        let (destination, symlink) = checked().map_err(|error| refused_output(error, name))?;
+        let (destination, symlink) = checked().map_err(|error| error.unpublished(name))?;
         let existing = match &self.staging {
             // Resolving a symlink would say where it leads.
             Some(staging) if symlink => {
@@ -500,7 +498,7 @@ impl PublishState {
             fs::create_dir_all(&destination)?;
         } else {
             fs::create_dir_all(destination.parent().expect("validated path has parent"))?;
-            checked().map_err(|error| refused_output(error, name))?;
+            checked().map_err(|error| error.unpublished(name))?;
             if self.overwrite == OverwritePolicy::Always && next.redirection {
                 match fs::symlink_metadata(&destination) {
                     Ok(metadata) if metadata.is_dir() => fs::remove_dir(&destination)?,
@@ -546,7 +544,12 @@ impl PublishStep for PublishState {
     type Job = Unpublished;
 
     fn publish(&mut self, mut next: Unpublished) -> crate::Result<()> {
-        self.publish_one(&mut next)?;
+        self.publish_one(&mut next).map_err(|error| match error {
+            crate::Error::UnsafePath(_) | crate::Error::Io(_) => {
+                error.unpublished(&next.output.meta.name)
+            }
+            other => other,
+        })?;
         if next.symlink {
             self.symlinks.insert(next.output.path.clone());
         } else if !self.symlinks.is_empty() {

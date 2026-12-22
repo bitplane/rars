@@ -1406,12 +1406,12 @@ fn an_entry_planted_in_a_directory_made_by_the_run_is_never_written_through() {
 }
 
 #[test]
-fn never_refuses_with_the_hint_when_one_is_given() {
+fn never_refuses_naming_the_path_and_the_hint_when_one_is_given() {
     let root = scratch("exists-hint");
     fs::write(root.join("taken"), b"keep").unwrap();
     for (hint, expected) in [
-        (None, "File exists"),
-        (Some("; try Rename"), "already exists; try Rename"),
+        (None, "taken already exists"),
+        (Some("; try Rename"), "taken already exists; try Rename"),
     ] {
         let mut state = ExtractEngine::new(
             &root,

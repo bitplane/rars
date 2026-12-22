@@ -223,10 +223,10 @@ impl Drop for StagedFile {
     }
 }
 
-/// Names the member an unsafe path belongs to; the walks' own errors don't.
+/// Names the member an unsafe path or an I/O error belongs to.
 pub(crate) fn refused_path(error: Error, name: &[u8]) -> Error {
     match error {
-        Error::UnsafePath(_) => crate::output_staging::refused_output(error, name),
+        Error::UnsafePath(_) | Error::Io(_) => crate::output_staging::refused_output(error, name),
         other => other,
     }
 }

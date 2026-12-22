@@ -2094,6 +2094,40 @@ fn duplicate_archive_entries_go_by_the_overwrite_policy() {
 }
 
 #[test]
+fn a_refused_output_names_its_path_or_member() {
+    let root = scratch("refused-outputs");
+    let archive = root.join("below-a-file.rar");
+    let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar50);
+    for name in ["plain", "plain/below"] {
+        builder
+            .add_bytes(name.as_bytes().to_vec(), b"data".to_vec(), None, None)
+            .unwrap();
+    }
+    fs::write(&archive, builder.to_bytes().unwrap()).unwrap();
+    for in_place in [&[][..], &["--in-place"]] {
+        let extract = |out: &Path| {
+            let output = rars()
+                .arg("x")
+                .args(in_place)
+                .args([&archive, out])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+            stderr(&output)
+        };
+        let out = root.join(format!("out-{}", in_place.len()));
+        // The second member needs a directory where the first one's file is.
+        let errors = extract(&out);
+        assert!(errors.contains("'plain/below'"), "{errors}");
+        assert_eq!(fs::read(out.join("plain")).unwrap(), b"data");
+        // The first member's own output is in its way now.
+        let errors = extract(&out);
+        let taken = format!("{} already exists", out.join("plain").display());
+        assert!(errors.contains(&taken), "{errors}");
+    }
+}
+
+#[test]
 fn encrypted_volume_sets_require_a_password_before_testing_or_extraction() {
     for parts in [
         (1..=3)

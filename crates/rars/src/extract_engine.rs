@@ -144,7 +144,7 @@ pub struct ExtractEngine<'a> {
     /// Members outside this set are decoded but not written.
     selected: Option<Box<Selection<'a>>>,
     warn: Option<Box<Warn<'a>>>,
-    exists_hint: Option<&'static str>,
+    exists_hint: &'static str,
     /// A directory member with no time keeps the one already there.
     keep_directory_time: bool,
     refuse_decoded_repeats: bool,
@@ -215,7 +215,7 @@ impl<'a> ExtractEngine<'a> {
             kept_existing: 0,
             selected: None,
             warn: None,
-            exists_hint: None,
+            exists_hint: "",
             keep_directory_time: true,
             refuse_decoded_repeats: false,
             look_in_made_directories: false,
@@ -314,9 +314,9 @@ impl<'a> ExtractEngine<'a> {
         self.selected = Some(selected);
     }
 
-    /// `Never` refuses with "`<path>` already exists" and this, not the system's "File exists".
+    /// Follows "`<path>` already exists" when `Never` refuses a file.
     pub fn exists_hint(&mut self, hint: &'static str) {
-        self.exists_hint = Some(hint);
+        self.exists_hint = hint;
     }
 
     /// A directory member with no time of its own takes the time extraction leaves it.
@@ -504,15 +504,13 @@ impl<'a> ExtractEngine<'a> {
         let relative = self.output_relative(&stored);
         self.replace_made_links(&relative, meta.is_directory)?;
         self.wait_for_queued(&relative, meta.is_directory)?;
-        let (destination, existing) = self
-            .checked_destination(&relative)
-            .map_err(|error| staged::refused_path(error, &meta.name))?;
+        let refuse = |error| staged::refused_path(error, &meta.name);
+        let (destination, existing) = self.checked_destination(&relative).map_err(refuse)?;
         if self.passed_over(meta, &destination, existing.as_ref()) {
             return Ok(Box::new(std::io::sink()));
         }
         if existing == Some(TreeEntry::Symlink) {
-            check_symlink_at_destination(meta.is_directory, self.overwrite)
-                .map_err(|error| staged::refused_path(error, &meta.name))?;
+            check_symlink_at_destination(meta.is_directory, self.overwrite).map_err(refuse)?;
         }
         self.claim_flat_name(&relative, &meta.name)?;
         self.reserve_output_path(&destination, &meta.name)?;
@@ -565,8 +563,9 @@ impl<'a> ExtractEngine<'a> {
                 (None, path, staged.map(Pending::Staged), writer)
             }
             None if by_descriptor => {
-                let (path, pending, writer) =
-                    self.open_in_place(&relative, destination.clone(), meta, existing.as_ref())?;
+                let (path, pending, writer) = self
+                    .open_in_place(&relative, destination.clone(), meta, existing.as_ref())
+                    .map_err(refuse)?;
                 (Some(path.clone()), path, Some(pending), writer)
             }
             None => {
@@ -583,7 +582,8 @@ impl<'a> ExtractEngine<'a> {
                     meta.is_directory,
                     policy,
                     self.publisher.state().renames(),
-                )?;
+                )
+                .map_err(refuse)?;
                 // The only way files are created on Windows.
                 if let Some(zone) = self.zone_for(meta).filter(|_| !meta.is_directory) {
                     crate::motw::stamp(&path, zone);
@@ -971,10 +971,7 @@ impl<'a> ExtractEngine<'a> {
                     "multiple archive entries map to the same output path",
                 ));
             }
-            return Err(self.already_exists(
-                destination,
-                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "File exists"),
-            ));
+            return Err(self.already_exists(destination));
         }
         if self.in_place {
             // A collision would otherwise overwrite an earlier member before any check.
@@ -1054,16 +1051,15 @@ impl<'a> ExtractEngine<'a> {
     ) -> crate::Result<(PathBuf, Pending, Box<dyn Write + Send>)> {
         let mut publisher = self.publisher.state();
         let tree = publisher.opened_tree().expect("opened by in_place_tree");
-        let refuse = |error| staged::refused_path(error, &meta.name);
         if meta.is_directory {
-            let identity = tree.create_dirs(relative).map_err(refuse)?;
+            let identity = tree.create_dirs(relative)?;
             return Ok((
                 destination,
                 Pending::InPlaceDirectory(identity),
                 Box::new(std::io::sink()),
             ));
         }
-        let (dir, dir_identity) = tree.parent_dir(relative).map_err(refuse)?;
+        let (dir, dir_identity) = tree.parent_dir(relative)?;
         // Nothing was in a directory this run made before it began: a name
         // taken there was taken by this run, or by something racing it.
         let fresh = tree.created(&dir_identity) && !self.look_in_made_directories;
@@ -1089,15 +1085,15 @@ impl<'a> ExtractEngine<'a> {
                         return Err(repeated());
                     }
                     return Err(match dir.entry(name)? {
-                        TreeEntry::Symlink => refuse(crate::Error::UnsafePath(
-                            "unsafe archive path crosses symlink",
-                        )),
+                        TreeEntry::Symlink => {
+                            crate::Error::UnsafePath("unsafe archive path crosses symlink")
+                        }
                         TreeEntry::Directory(identity)
                             if self.publisher.state().made_here(&identity) =>
                         {
                             repeated()
                         }
-                        _ => self.already_exists(&destination, error),
+                        _ => self.already_exists(&destination),
                     });
                 }
                 Err(error) => return Err(error.into()),
@@ -1155,16 +1151,17 @@ impl<'a> ExtractEngine<'a> {
         Ok((path, pending, Box::new(writer)))
     }
 
-    /// `Never`'s refusal of what is at `destination`, with the hint if there is one.
-    fn already_exists(&self, destination: &Path, error: std::io::Error) -> crate::Error {
-        match self.exists_hint {
-            Some(hint) => std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("{} already exists{hint}", destination.display()),
-            )
-            .into(),
-            None => error.into(),
-        }
+    /// `Never`'s refusal of what is at `destination`, with the caller's hint.
+    fn already_exists(&self, destination: &Path) -> crate::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "{} already exists{}",
+                destination.display(),
+                self.exists_hint
+            ),
+        )
+        .into()
     }
 
     /// Staged outputs are always new files; in-place ones follow the caller's policy.
