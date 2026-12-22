@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Room for RAR 1.5-4's marker, largest main header and largest first encrypted header.
-const HEADER_PREFIX_LEN: usize = 7 + 65535 + 8 + 65536;
+pub(crate) const HEADER_PREFIX_LEN: usize = 7 + 65535 + 8 + 65536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordVerdict {

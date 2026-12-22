@@ -1,4 +1,4 @@
-use crate::{ArchiveMember, ArchiveReadOptions, Error, Result};
+use crate::{ArchiveFamily, ArchiveMember, ArchiveReadOptions, Error, Result};
 use std::cell::Cell;
 use std::io::Write;
 
@@ -106,12 +106,37 @@ impl PasswordProof {
         }
     }
 
-    /// What a failed member's error says once the password is taken into account.
-    fn weigh(&self, error: Error) -> Error {
-        if self.0.get() && matches!(error.root_cause(), Error::WrongPasswordOrCorruptData) {
-            return error.with_root_cause(Error::WrongMemberPassword);
+    /// Told of each member that verified, in archive order, so that what
+    /// follows is taken the same way at any thread count.
+    pub(crate) fn verified(
+        &self,
+        options: &ArchiveReadOptions<'_>,
+        member: impl FnOnce() -> ArchiveMember,
+    ) {
+        if self.0.get() || options.password.is_none() {
+            return;
         }
-        error
+        let meta = member().meta;
+        // A wrong password can get a few bytes right by chance.
+        self.0
+            .set(meta.is_encrypted && !meta.is_directory && meta.unpacked_size >= 4);
+    }
+
+    /// What a failed member's error says once the password is taken into
+    /// account. Only RAR 5 keeps a check that tells damage from another password.
+    fn weigh(&self, member: &ArchiveMember, error: Error) -> Error {
+        if !matches!(error.root_cause(), Error::WrongPasswordOrCorruptData) {
+            return error;
+        }
+        let error = match (self.0.get(), member.meta.family) {
+            (false, _) => error,
+            (true, ArchiveFamily::Rar50Plus) => error.with_root_cause(Error::WrongMemberPassword),
+            (true, _) => error.with_root_cause(Error::CorruptEncryptedData),
+        };
+        match error.entry_context() {
+            Some(_) => error,
+            None => error.at_entry(member.meta.name.clone(), "decoding"),
+        }
     }
 }
 
@@ -157,6 +182,7 @@ fn finish(
     split: bool,
 ) -> Result<Option<Resume>> {
     let Err(error) = result else {
+        proof.verified(&options, member);
         return Ok(None);
     };
     let explicit = handler.is_some();
@@ -177,7 +203,7 @@ fn finish(
     if !split && (member.meta.is_split_before || member.meta.is_split_after) {
         return Err(error);
     }
-    let error = proof.weigh(error);
+    let error = proof.weigh(&member, error);
     let action = match (handler.as_mut(), options.member_errors) {
         (Some(handler), _) => handler(&member, &error)?,
         (None, Some(MemberErrorHandler(handler))) => handler(&member, &error)?,

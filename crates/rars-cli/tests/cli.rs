@@ -2408,6 +2408,71 @@ fn a_password_that_opens_some_members_reads_those_and_reports_the_rest() {
     }
 }
 
+/// Issue #1194: one damaged member of an encrypted RAR 4 archive doesn't end the run.
+#[test]
+fn a_damaged_encrypted_rar4_member_is_reported_once_the_password_opened_one() {
+    let root = scratch("rar4-damaged-encrypted");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("damaged.rar");
+    let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar29)
+        .store(true)
+        .password(Some(b"right".to_vec()));
+    for name in ["one", "two", "three"] {
+        builder
+            .add_bytes(name.into(), deterministic_noise(2000), None, None)
+            .unwrap();
+    }
+    let intact = builder.to_bytes().unwrap();
+    let damage = |member: usize| {
+        let mut bytes = intact.clone();
+        let at = bytes.len() * (2 * member + 1) / 6;
+        bytes[at] ^= 1;
+        fs::write(&path, bytes).unwrap();
+    };
+
+    damage(1);
+    let output = rars()
+        .args(["test", "--password", "right"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "OK one\nOK three\n");
+    assert!(stderr(&output).contains("'two'"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("1 damaged member(s)"));
+
+    let extract = |out: &Path, keep: bool| {
+        let mut rars = rars();
+        rars.args(["x", "--password", "right"]);
+        if keep {
+            rars.arg("--keep-broken");
+        }
+        let output = rars.arg(&path).arg(out).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        for name in ["one", "three"] {
+            assert_eq!(fs::read(out.join(name)).unwrap(), deterministic_noise(2000));
+        }
+    };
+    extract(&root.join("out"), false);
+    assert!(!root.join("out/two").exists());
+    extract(&root.join("kept"), true);
+    assert_eq!(fs::read(root.join("kept/two")).unwrap().len(), 2000);
+
+    // The first member can't tell damage from a wrong password.
+    damage(0);
+    for password in ["right", "wrong"] {
+        let output = rars()
+            .args(["test", "--password", password])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "");
+        assert!(stderr(&output).contains("'one'"), "{}", stderr(&output));
+        assert_wrong_password(&output);
+    }
+}
+
 #[test]
 fn a_climbing_name_is_extracted_inside_as_unrar_does() {
     let dir = scratch("unsafe-extract");

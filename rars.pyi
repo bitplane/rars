@@ -466,8 +466,9 @@ class RarFile:
         on_member_error: _MemberErrorHandler | None = None,
     ) -> None:
         """`on_member_error` carries on past each member that fails, calling it with the
-        error, whose `member` names it; raise from it to stop. An I/O error still raises,
-        as does a wrong password unless a RAR 5 archive shows that it fits another member."""
+        error, whose `member` names it; raise from it to stop. An I/O error still raises.
+        So does a wrong password, unless it is known to open something else: any member of
+        a RAR 5 archive, or the headers or an earlier member of an older one."""
     @property
     def truncation(self) -> Truncation | None:
         """Where the file ends early, or None. With `salvage=True`, the first volume read that does."""

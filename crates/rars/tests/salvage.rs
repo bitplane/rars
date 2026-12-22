@@ -697,3 +697,146 @@ fn members_with_another_password_are_reported_one_by_one() {
         }
     }
 }
+
+/// Five encrypted legacy members of one size, with a byte of the `damaged` one flipped.
+#[cfg(feature = "encryption")]
+fn damaged_encrypted(builder: Builder, damaged: usize, volumes: bool) -> Vec<Vec<u8>> {
+    let mut builder = builder.password(Some(b"right".to_vec()));
+    // Noise, so that a solid archive's members stay the same size too.
+    let mut state = 0x1234_5678u32;
+    for index in 0..5 {
+        let data = (0..4000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        builder
+            .add_bytes(format!("m{index}").into_bytes(), data, None, None)
+            .unwrap();
+    }
+    let mut parts = if volumes {
+        builder.volume_size(Some(3000)).build_volumes(None).unwrap()
+    } else {
+        vec![builder.to_bytes().unwrap()]
+    };
+    // The headers are small beside the members, so this is inside the member's data.
+    let total: usize = parts.iter().map(Vec::len).sum();
+    let mut at = total * (2 * damaged + 1) / 10;
+    for part in &mut parts {
+        if at < part.len() {
+            part[at] ^= 1;
+            break;
+        }
+        at -= part.len();
+    }
+    parts
+}
+
+/// Issue #1194: RAR 1.3-4 can't tell a damaged member from a wrong password,
+/// so it counts as damage once the password has opened something.
+#[test]
+#[cfg(feature = "encryption")]
+fn a_damaged_encrypted_legacy_member_is_passed_over_once_the_password_is_proven() {
+    use ArchiveVersion::{Rar14, Rar20, Rar29};
+    let run = |parts: &[Vec<u8>], password: &[u8], threads: usize| {
+        let read = ArchiveReadOptions::with_password(password);
+        let archives: Vec<_> = parts
+            .iter()
+            .map(|part| {
+                // The headers may be encrypted, with the password the members have.
+                let right = ArchiveReadOptions::with_password(b"right");
+                ArchiveReader::read_owned_with_options(part.clone(), right).unwrap()
+            })
+            .collect();
+        let failures = Mutex::new(Vec::new());
+        let handler = |member: &ArchiveMember, error: &Error| {
+            assert_eq!(
+                error.entry_context().map(|(name, _)| name),
+                Some(member.meta.name.as_slice())
+            );
+            failures.lock().unwrap().push((
+                String::from_utf8(member.meta.name.clone()).unwrap(),
+                error.root_cause().clone(),
+            ));
+            Ok(if error.ends_extraction() {
+                ExtractionErrorAction::Abort
+            } else {
+                ExtractionErrorAction::Continue
+            })
+        };
+        let options = read
+            .with_threads(threads)
+            .with_member_error_handler(&handler);
+        let result = match archives.as_slice() {
+            [archive] => archive.test_with_options(options),
+            archives => rars::test_volumes_with_options(archives, options),
+        };
+        (result, failures.into_inner().unwrap())
+    };
+    let named = |name: &str, error: Error| (name.to_string(), error);
+    for version in [Rar14, Rar20, Rar29] {
+        for (solid, volumes, headers) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            // The RAR 1.4 writer puts one member in a set.
+            if (headers && version != Rar29) || (volumes && version == Rar14) {
+                continue;
+            }
+            let builder = || {
+                Builder::new(version)
+                    .store(!solid)
+                    .solid(solid)
+                    .header_encryption(headers)
+            };
+            for threads in [1, 2, 8] {
+                let case = format!(
+                    "{version:?} solid={solid} volumes={volumes} headers={headers} threads={threads}"
+                );
+
+                let parts = damaged_encrypted(builder(), 2, volumes);
+                let (result, failures) = run(&parts, b"right", threads);
+                result.unwrap_or_else(|error| panic!("{case}: {error}"));
+                assert_eq!(failures[0].0, "m2", "{case}");
+                assert_ne!(failures[0].1.kind(), rars::ErrorKind::BadPassword, "{case}");
+                if !volumes {
+                    // A set can blame the damaged part's own checksum instead.
+                    assert_eq!(failures[0].1, Error::CorruptEncryptedData, "{case}");
+                }
+                // Noise takes nothing from the solid members before it, except
+                // the state RAR 1.4's adaptive coder carries.
+                let lost: Vec<_> = if solid && version == Rar14 {
+                    ["m3", "m4"]
+                        .map(|name| named(name, Error::CorruptEncryptedData))
+                        .into()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(failures[1..], lost, "{case}");
+
+                let unproven = vec![named("m0", Error::WrongPasswordOrCorruptData)];
+                if !volumes {
+                    let parts = damaged_encrypted(builder(), 0, volumes);
+                    let (result, failures) = run(&parts, b"right", threads);
+                    if headers {
+                        result.unwrap();
+                        let damaged = vec![named("m0", Error::CorruptEncryptedData)];
+                        assert_eq!(failures, damaged, "{case}");
+                    } else {
+                        assert_eq!(result.unwrap_err().kind(), rars::ErrorKind::BadPassword);
+                        assert_eq!(failures, unproven, "{case}");
+                    }
+                }
+
+                // Headers opened with another password prove nothing about this one.
+                let (result, failures) = run(&parts, b"wrong", threads);
+                assert_eq!(result.unwrap_err().kind(), rars::ErrorKind::BadPassword);
+                assert_eq!(failures, unproven, "{case}");
+            }
+        }
+    }
+}

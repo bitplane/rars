@@ -539,7 +539,11 @@ impl<'a> ArchiveReadOptions<'a> {
     /// A RAR 5 member encrypted with another password fails with
     /// [`Error::WrongMemberPassword`] if the password given fits any member of
     /// the archive, and with [`Error::WrongPasswordOrCorruptData`] if it fits
-    /// none. [`Error::ends_extraction`] tells the failures worth stopping for.
+    /// none. RAR 1.3-4.x archives can't tell damage from a wrong password: once
+    /// the password has opened encrypted headers or an earlier member, one that
+    /// fails is taken for damaged, with [`Error::CorruptEncryptedData`], and
+    /// until then with [`Error::WrongPasswordOrCorruptData`].
+    /// [`Error::ends_extraction`] tells the failures worth stopping for.
     ///
     /// Parsing with a handler also reads an archive whose file is cut short
     /// inside a member's data or file header, up to that member, and records

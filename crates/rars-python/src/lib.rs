@@ -1824,8 +1824,8 @@ impl RarFile {
     ///
     /// `on_member_error` carries on past members that fail, calling it with each
     /// error, its `member` set to the member's name. Raise from it to stop
-    /// instead. A password that opens nothing in the archive or an I/O error
-    /// still stops the call, as do split members of a set with a volume missing; see `salvage`.
+    /// instead. A failure on a password that has opened nothing in the archive
+    /// or an I/O error still stops the call, as do split members of a set with a volume missing; see `salvage`.
     #[pyo3(signature = (*, password = None, options = None, progress = None, cancellation = None, volumes = None, on_member_error = None))]
     #[allow(clippy::too_many_arguments)] // Python keyword arguments.
     fn testrar(

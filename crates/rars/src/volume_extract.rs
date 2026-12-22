@@ -459,6 +459,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                     &mut links,
                 ) {
                     Ok(last) => {
+                        proof.verified(&options, || F::member(file));
                         resume = Some(last);
                         break;
                     }

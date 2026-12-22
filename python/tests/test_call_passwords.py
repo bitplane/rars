@@ -133,6 +133,28 @@ def test_members_with_another_password_go_to_on_member_error(tmp_path):
     assert rars.check_password(two_passwords(), ["mine", "other"]).correct is None
 
 
+def test_a_damaged_rar4_member_goes_to_on_member_error_once_the_password_is_proven():
+    builder = rars.RarBuilder(version="rar29", level=0, password="right")
+    for name in ["one", "two", "three"]:
+        builder.add_bytes(bytes(2000), name)
+    intact = builder.to_bytes()
+
+    def damaged(member):
+        data = bytearray(intact)
+        data[len(data) * (2 * member + 1) // 6] ^= 1
+        return rars.RarFile(bytes(data), password="right")
+
+    failed = []
+    damaged(1).testrar(on_member_error=failed.append)
+    assert [error.member for error in failed] == ["two"]
+    assert not isinstance(failed[0], rars.BadPassword)
+
+    failed.clear()
+    with pytest.raises(rars.BadPassword, match="one"):
+        damaged(0).testrar(on_member_error=failed.append)
+    assert failed == []
+
+
 @pytest.mark.parametrize("name", ["header_rar300_password.rar", "header_rar420_password.rar"])
 def test_a_wrong_password_on_rar4_header_encryption_raises_at_open(name):
     with pytest.raises(rars.BadPassword):

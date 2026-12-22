@@ -77,8 +77,8 @@ export interface MemberErrorOptions {
    * Called with each member that fails, instead of failing the call, which carries on
    * with the next. The error is the one the call would have thrown, with `member` set.
    * A member is verified when this was never called for it. An I/O error still fails the
-   * call, as does a wrong password unless a RAR 5 archive shows that it fits another
-   * member. Throwing from it fails the call with what it threw; the
+   * call. So does a wrong password, unless it is known to open something else: any member
+   * of a RAR 5 archive, or the headers or an earlier member of an older one. Throwing from it fails the call with what it threw; the
    * engine runs in a worker and doesn't wait for the callback, so by then it may have
    * gone on to later members. Reads return what was delivered for a failed member:
    * everything decoded before the failure under `salvage`, and nothing otherwise.

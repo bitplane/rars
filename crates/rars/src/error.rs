@@ -301,6 +301,11 @@ pub enum Error {
     /// archive. Only a member error handler is given this; it stands in for
     /// [`Self::WrongPasswordOrCorruptData`].
     WrongMemberPassword,
+    /// An encrypted member of a RAR 1.3-4.x archive is damaged, or has another
+    /// password than the one shown to open the archive's headers or an earlier
+    /// member. Only a member error handler is given this; it stands in for
+    /// [`Self::WrongPasswordOrCorruptData`].
+    CorruptEncryptedData,
     /// The operation was cancelled by a token or progress callback.
     Cancelled,
     CrcMismatch {
@@ -470,6 +475,9 @@ impl std::fmt::Display for Error {
             }
             Self::WrongMemberPassword => {
                 f.write_str("wrong password for this member, though it fits others in the archive")
+            }
+            Self::CorruptEncryptedData => {
+                f.write_str("corrupt data, or encrypted with another password")
             }
             Self::Cancelled => f.write_str("operation cancelled"),
             Self::CrcMismatch { expected, actual } => {
@@ -812,6 +820,7 @@ impl Error {
             | Self::MemberRanPastDeclaredSize { .. }
             | Self::MemberCutShort { .. }
             | Self::SolidHistoryLost
+            | Self::CorruptEncryptedData
             | Self::Codec(_)
             | Self::Rar3Recovery(_)
             | Self::Rar5Recovery(_)
@@ -1254,6 +1263,7 @@ mod tests {
             (Error::NeedPassword, ErrorKind::PasswordRequired),
             (Error::WrongPasswordOrCorruptData, ErrorKind::BadPassword),
             (Error::WrongMemberPassword, ErrorKind::BadPassword),
+            (Error::CorruptEncryptedData, ErrorKind::InvalidArchive),
             (
                 Error::Rar50Crypto(crate::crypto::rar50::Error::BadPassword),
                 ErrorKind::BadPassword,
