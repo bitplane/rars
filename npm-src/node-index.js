@@ -96,5 +96,6 @@ const runtime = Object.assign(createClient(spawnWorker), {
 });
 
 export const {
-  RarArchive, RarEntry, RarError, RarWriter, repair, isRarFile, isRarFileSfx, checkPassword, archiveVersions, version,
+  RarArchive, RarEntry, RarError, RarWriter, repair, repairVolumes, isRarFile, isRarFileSfx, checkPassword,
+  archiveVersions, version,
 } = createApi(runtime);

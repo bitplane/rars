@@ -740,7 +740,7 @@ export function createApi(runtime) {
     const output = operation.output == null ? undefined : runtime.prepareOutputPath(operation.output);
     const sources = await runtime.prepareArchiveSources(input);
     if (sources.length !== 1) {
-      throw new RarError("UNSUPPORTED_FEATURE", "repair currently accepts one archive volume");
+      throw new RarError("UNSUPPORTED_FEATURE", "repair takes one archive; repairVolumes takes a volume set");
     }
     return runtime.request("repair", {
       sources,
@@ -748,6 +748,19 @@ export function createApi(runtime) {
       output,
       overwrite,
     }, operation);
+  }
+
+  /** With `output` (Node), a directory, the volumes are written there and carry no `data`. */
+  async function repairVolumes(inputs, options) {
+    const operation = operationOptions(options);
+    const overwrite = operation.overwrite ?? false;
+    if (typeof overwrite !== "boolean") throw new TypeError("overwrite must be a boolean");
+    const output = operation.output == null ? undefined : runtime.prepareOutputPath(operation.output);
+    if (!Array.isArray(inputs)) throw new TypeError("expected an array of the set's files");
+    const names = inputs.map((input) =>
+      typeof File !== "undefined" && input instanceof File ? input.name : undefined);
+    const sources = await runtime.prepareArchiveSources(inputs);
+    return runtime.request("repairVolumes", { sources, names, output, overwrite }, operation);
   }
 
   runtime.setErrorFactory((error) => {
@@ -764,7 +777,7 @@ export function createApi(runtime) {
     RarEntry,
     RarError,
     RarWriter,
-    repair, isRarFile, isRarFileSfx, checkPassword,
+    repair, repairVolumes, isRarFile, isRarFileSfx, checkPassword,
     archiveVersions: ARCHIVE_VERSIONS,
     version: runtime.version,
   };

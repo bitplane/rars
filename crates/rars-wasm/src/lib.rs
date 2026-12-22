@@ -2267,6 +2267,63 @@ pub fn repair_detailed(data: Vec<u8>, password: Option<Password>) -> Result<Repa
     })
 }
 
+/// Rebuilds a volume set from its recovery volumes, given one file at a time.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct VolumeRepair {
+    inner: rars_rs::VolumeRepair,
+}
+
+#[wasm_bindgen]
+impl VolumeRepair {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a volume or a recovery volume, with its file name if it has one.
+    pub fn add(&mut self, name: Option<String>, data: Vec<u8>) -> Result<(), JsValue> {
+        self.inner
+            .add(name.as_deref().map(std::path::Path::new), data)
+            .map_err(js_error)
+    }
+
+    /// The file names of the repaired set, in order.
+    pub fn names(&self) -> Result<Vec<String>, JsValue> {
+        (0..self.inner.volume_count().map_err(js_error)?)
+            .map(|index| self.inner.volume_name(index).map_err(js_error))
+            .collect()
+    }
+
+    /// The recovery volumes too damaged to use, by their place among the files added.
+    #[wasm_bindgen(js_name = damagedRecovery)]
+    pub fn damaged_recovery(&self) -> Vec<u32> {
+        self.inner
+            .damaged_recovery()
+            .iter()
+            .map(|&(index, _)| index as u32)
+            .collect()
+    }
+
+    /// Every volume of the set in order, as `{ name, state, data }`.
+    pub fn repair(&self) -> Result<js_sys::Array, JsValue> {
+        let names = self.names()?;
+        let volumes = js_sys::Array::new();
+        self.inner
+            .repair_to(|repaired| {
+                let volume = js_sys::Object::new();
+                set_error_field(&volume, "name", &names[repaired.index].as_str().into());
+                set_error_field(&volume, "state", &repaired.state.name().into());
+                let data = js_sys::Uint8Array::from(repaired.data);
+                set_error_field(&volume, "data", &data);
+                volumes.push(&volume);
+                Ok(())
+            })
+            .map_err(js_error)?;
+        Ok(volumes)
+    }
+}
+
 /// A password is either a string, encoded as UTF-8, or the raw bytes. RAR 5
 /// stores UTF-8, so a string is the normal case; the byte form is for the older
 /// formats, where the password is whatever bytes the original writer used and

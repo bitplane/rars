@@ -172,6 +172,7 @@ mod volume_extract;
 #[cfg(feature = "write")]
 mod volume_files;
 pub mod volume_name;
+mod volume_repair;
 #[cfg(feature = "write")]
 mod volume_sink;
 #[cfg(feature = "write")]
@@ -216,6 +217,7 @@ pub use timestamp::StoredTimestamp;
 pub use truncation::{TruncatedBlock, Truncation};
 pub use version::{ArchiveFamily, ArchiveVersion};
 pub use volume_extract::detect_volume_legacy_name_encoding;
+pub use volume_repair::{RepairedVolume, VolumeRepair, VolumeRepairState};
 #[cfg(feature = "write")]
 pub use write_plan::{formats_supporting, supported_features, supports, MemberCoding, PlanShape};
 

@@ -162,3 +162,21 @@ export function repair(
   input: NodeRarInput,
   options?: OperationOptions & { output?: NodePath; overwrite?: boolean },
 ): Promise<import("./base.js").RepairResult>;
+/**
+ * Rebuilds the missing and damaged volumes of a set from its recovery volumes (`.rev`
+ * files), RAR 3 or RAR 5. `inputs` are the set's files in any order, volumes and recovery
+ * volumes alike, all held in memory. A recovery volume too damaged to use is left out, and
+ * named in the error when too much is missing without it.
+ *
+ * A path or a `File`'s name tells where a RAR 3 volume belongs; without one its headers are
+ * asked, unless they are encrypted. RAR 3 recovery volumes named like `set_4_2_1.rev` can't
+ * be used without their name. RAR 5 volumes are recognised by checksum.
+ *
+ * With `output`, a directory made if need be, the volumes are written there under their
+ * `name` and `data` is undefined; an existing file is refused, before anything is written,
+ * unless `overwrite: true`. Volumes a longer set there had past them are left alone.
+ */
+export function repairVolumes(
+  inputs: readonly NodeRarInput[],
+  options?: Omit<OperationOptions, "password"> & { output?: NodePath; overwrite?: boolean },
+): Promise<import("./base.js").VolumeRepairResult>;

@@ -20,6 +20,7 @@ use crate::truncation::{TruncatedBlock, Truncation};
 use crate::version::ArchiveFamily;
 #[cfg(any(feature = "write", feature = "recovery"))]
 use crate::ArchiveVersion;
+use crate::VolumeRepairState;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::ops::Range;
@@ -708,6 +709,7 @@ impl FileHeader {
             | Error::InvalidArgument(_)
             | Error::WriterFailure(_)
             | Error::RepairFallbackFailed { .. }
+            | Error::DamagedRecoveryVolumes { .. }
             | Error::EntryNotFound
             | Error::DuplicateEntry
             | Error::InputSymlink
@@ -2594,25 +2596,22 @@ fn newsub_recovery_data(
     control.finish(session.decode_file_data(archive, &recovery.file))
 }
 
-/// What a repair with RAR 3 recovery volumes did about one data volume.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Rev3VolumeState {
-    /// It was missing or damaged, and is built from the others.
-    Rebuilt,
-    /// It is the volume that was given, and passed a check.
-    Intact,
-    /// It is the volume that was given, and nothing could check it: its end
-    /// block has no CRC of the volume, or its headers are encrypted, and there
-    /// was no recovery volume to spare.
-    Unchecked,
-}
-
 /// Rebuilds missing and damaged volumes of a RAR 3.x or 4.x set from its
 /// recovery volumes, and hands every volume of the set to `write` in order.
 ///
-/// See [`repair_rev3_volumes_with_states_to`], which also says what was done
-/// about each volume.
+/// A volume given is damaged when it cannot be read as one, or does not match
+/// the CRC its end block may carry. A recovery volume no missing or damaged
+/// volume needs checks the rest: one alone shows that something is wrong, two
+/// also find the damaged volume. A volume that is not damaged is handed on as
+/// it was given.
+///
+/// Fails before the first write when more volumes are missing or damaged than
+/// can be rebuilt, or when the volumes do not match the recovery volumes and
+/// it is not clear which is wrong. A rebuilt volume with encrypted headers
+/// keeps the zeros that pad it to the length of a recovery volume.
+///
+/// [`crate::VolumeRepair`] reads the recovery volumes too, and says what was
+/// done about each volume.
 pub fn repair_rev3_volumes_to<F>(
     data_volumes: &[Option<&[u8]>],
     recovery_count: usize,
@@ -2630,27 +2629,14 @@ where
     )
 }
 
-/// Rebuilds missing and damaged volumes of a RAR 3.x or 4.x set from its
-/// recovery volumes, and hands every volume of the set to `write` in order.
-///
-/// A volume given is damaged when it cannot be read as one, or does not match
-/// the CRC its end block may carry. A recovery volume no missing or damaged
-/// volume needs checks the rest: one alone shows that something is wrong, two
-/// also find the damaged volume. A volume that is not damaged is handed on as
-/// it was given.
-///
-/// Fails before the first write when more volumes are missing or damaged than
-/// can be rebuilt, or when the volumes do not match the recovery volumes and
-/// it is not clear which is wrong. A rebuilt volume with encrypted headers
-/// keeps the zeros that pad it to the length of a recovery volume.
-pub fn repair_rev3_volumes_with_states_to<F>(
+pub(crate) fn repair_rev3_volumes_with_states_to<F>(
     data_volumes: &[Option<&[u8]>],
     recovery_count: usize,
     recovery_volumes: &[(usize, &[u8])],
     mut write: F,
 ) -> Result<()>
 where
-    F: FnMut(usize, Rev3VolumeState, &[u8]) -> Result<()>,
+    F: FnMut(usize, VolumeRepairState, &[u8]) -> Result<()>,
 {
     #[cfg(not(feature = "recovery"))]
     {
@@ -2665,11 +2651,11 @@ where
 
         let mut volumes = data_volumes.to_vec();
         let mut recovery = recovery_volumes.to_vec();
-        let mut states = vec![Rev3VolumeState::Rebuilt; volumes.len()];
+        let mut states = vec![VolumeRepairState::Rebuilt; volumes.len()];
         for (volume, state) in volumes.iter_mut().zip(&mut states) {
             match volume.map(|bytes| check_rev3_volume(bytes).0) {
-                Some(VolumeCheck::Intact) => *state = Rev3VolumeState::Intact,
-                Some(VolumeCheck::Unchecked) => *state = Rev3VolumeState::Unchecked,
+                Some(VolumeCheck::Intact) => *state = VolumeRepairState::Intact,
+                Some(VolumeCheck::Unchecked) => *state = VolumeRepairState::Unchecked,
                 Some(VolumeCheck::Damaged) => *volume = None,
                 None => {}
             }
@@ -2679,20 +2665,22 @@ where
         match spares {
             SpareCheck::NoSpare | SpareCheck::Agrees => {}
             // Every volume is known to be good, so it is a recovery volume that is not.
-            _ if states.iter().all(|&state| state == Rev3VolumeState::Intact) => {}
+            _ if states
+                .iter()
+                .all(|&state| state == VolumeRepairState::Intact) => {}
             SpareCheck::Damaged(position) if position >= volumes.len() => {
                 recovery.retain(|&(index, _)| index != position - volumes.len());
             }
-            SpareCheck::Damaged(index) if states[index] == Rev3VolumeState::Unchecked => {
+            SpareCheck::Damaged(index) if states[index] == VolumeRepairState::Unchecked => {
                 volumes[index] = None;
-                states[index] = Rev3VolumeState::Rebuilt;
+                states[index] = VolumeRepairState::Rebuilt;
             }
             _ => return Err(Rev3Error::VolumesDisagree.into()),
         }
         if spares != SpareCheck::NoSpare {
             for state in &mut states {
-                if *state == Rev3VolumeState::Unchecked {
-                    *state = Rev3VolumeState::Intact;
+                if *state == VolumeRepairState::Unchecked {
+                    *state = VolumeRepairState::Intact;
                 }
             }
         }
@@ -2717,6 +2705,82 @@ where
         }
         Ok(())
     }
+}
+
+/// The trailer of a new-style recovery volume: data volumes less one, recovery
+/// volumes less one, the volume's index, and a CRC of all before it.
+const REV3_TRAILER_LEN: usize = 7;
+
+/// A RAR 3.x or 4.x recovery volume (`.rev` file).
+#[derive(Debug)]
+pub(crate) struct Rev3Volume {
+    /// Its place among the recovery volumes, from 0.
+    pub(crate) index: usize,
+    pub(crate) recovery_count: usize,
+    pub(crate) data_count: usize,
+    /// The parity, as long as the file: a trailer is replaced with zeros.
+    pub(crate) payload: Vec<u8>,
+}
+
+impl Rev3Volume {
+    /// Whether `bytes` end in a new-style trailer whose CRC matches.
+    pub(crate) fn has_trailer(bytes: &[u8]) -> bool {
+        let Some((body, crc)) = bytes.split_last_chunk::<4>() else {
+            return false;
+        };
+        bytes.len() >= REV3_TRAILER_LEN && crc32(body) == u32::from_le_bytes(*crc)
+    }
+
+    /// Reads the volume's place from its trailer, or without one from an
+    /// old-style name such as `set_4_2_1.rev`: four data volumes, two recovery
+    /// volumes, the first of them.
+    pub(crate) fn parse(name: Option<&Path>, mut bytes: Vec<u8>) -> Result<Self> {
+        if Self::has_trailer(&bytes) {
+            let start = bytes.len() - REV3_TRAILER_LEN;
+            let trailer = &mut bytes[start..];
+            let [data, recovery, index] = [trailer[0], trailer[1], trailer[2]].map(usize::from);
+            trailer.fill(0);
+            return Ok(Self {
+                index,
+                recovery_count: recovery + 1,
+                data_count: data + 1,
+                payload: bytes,
+            });
+        }
+        let (data_count, recovery_count, number) =
+            name.and_then(old_style_rev_numbers)
+                .ok_or(Error::InvalidHeader(
+                    "recovery volume has no RAR 5 signature, valid RAR 3 trailer or old-style name",
+                ))?;
+        Ok(Self {
+            index: number - 1,
+            recovery_count,
+            data_count,
+            payload: bytes,
+        })
+    }
+}
+
+/// The three numbers that end an old-style `.rev` name, each from 1 to 255.
+/// A new-style name ends in one, so the date in `set_24_12_22.part1.rev` does
+/// not make a damaged one look like an old-style volume.
+fn old_style_rev_numbers(name: &Path) -> Option<(usize, usize, usize)> {
+    let stem = crate::filename::native_bytes(name.file_stem()?).ok()?;
+    let mut fields = stem.rsplitn(3, |&byte| byte == b'_');
+    let mut number = |digits_end: bool| {
+        let field = fields.next()?;
+        // The first number can follow a name straight on, as in `set.part4_2_1`.
+        let start = field.iter().rposition(|byte| !byte.is_ascii_digit());
+        let digits = match start {
+            Some(_) if !digits_end => return None,
+            Some(start) => &field[start + 1..],
+            None => field,
+        };
+        let number = std::str::from_utf8(digits).ok()?.parse::<u8>().ok()?;
+        (number != 0).then_some(usize::from(number))
+    };
+    let (index, recovery, data) = (number(false)?, number(false)?, number(true)?);
+    Some((data, recovery, index))
 }
 
 #[cfg(feature = "recovery")]
@@ -4017,6 +4081,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rev3_volumes_are_described_by_their_trailer_or_old_style_name() {
+        let parse = |name: &str, bytes: &[u8]| {
+            Rev3Volume::parse(Some(Path::new(name)), bytes.to_vec())
+                .map(|rev| (rev.index, rev.recovery_count, rev.data_count, rev.payload))
+        };
+        let mut bytes = b"recovery payload".to_vec();
+        bytes.extend_from_slice(&[3, 1, 1]);
+        let crc = crc32(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        let mut payload = b"recovery payload".to_vec();
+        payload.extend_from_slice(&[0; 7]);
+        assert_eq!(parse("unnamed.rev", &bytes), Ok((1, 2, 4, payload)));
+        bytes[0] ^= 1;
+        assert!(parse("unnamed.rev", &bytes).is_err());
+        assert_eq!(parse("set_4_2_1.rev", &bytes), Ok((0, 2, 4, bytes.clone())));
+        assert!(parse("unnamed.rev", b"short").is_err());
+        // Four zeros are their own CRC, but hold no trailer.
+        assert!(!Rev3Volume::has_trailer(&[0; 4]));
+        for (name, expected) in [
+            ("set_4_2_1.rev", Some((4, 2, 1))),
+            ("4_2_1.rev", Some((4, 2, 1))),
+            ("set9.part4_2_1.rev", Some((4, 2, 1))),
+            ("set_255_255_255.rev", Some((255, 255, 255))),
+            ("set_0_2_1.rev", None),
+            ("set_256_2_1.rev", None),
+            ("set_4_2.rev", None),
+            ("set.rev", None),
+            ("set_24_12_22.part1.rev", None),
+            ("set_4_2_1a.rev", None),
+            ("set__2_1.rev", None),
+            ("123.rev", None),
+            (".rev", None),
+            ("set_999999999999999999999999999999_2_1.rev", None),
+            ("/", None),
+        ] {
+            assert_eq!(old_style_rev_numbers(Path::new(name)), expected, "{name}");
+        }
+    }
+
     #[cfg(feature = "recovery")]
     fn rev_fixture(name: &str) -> Vec<u8> {
         std::fs::read(
@@ -4036,7 +4140,7 @@ mod tests {
     }
 
     #[cfg(feature = "recovery")]
-    type Repaired = Result<Vec<(Rev3VolumeState, Vec<u8>)>>;
+    type Repaired = Result<Vec<(VolumeRepairState, Vec<u8>)>>;
 
     /// Repairs a set, each recovery volume given with its index.
     #[cfg(feature = "recovery")]
@@ -4102,7 +4206,7 @@ mod tests {
     #[cfg(feature = "recovery")]
     fn rev3_repair_rebuilds_the_volumes_it_finds_damaged() {
         use crate::recovery::rar3::{recovery_volumes_for, Error as Rev3Error};
-        use Rev3VolumeState::{Intact, Rebuilt, Unchecked};
+        use crate::VolumeRepairState::{Intact, Rebuilt, Unchecked};
 
         let disagree = Err(Error::Rar3Recovery(Rev3Error::VolumesDisagree));
         let too_many = Err(Error::Rar3Recovery(Rev3Error::TooManyErasures));
@@ -4115,7 +4219,7 @@ mod tests {
             bad[1024] ^= 0x20;
             let checkable = style == "newstyle";
             let given = |second, last| [Some(refs[0]), second, Some(refs[2]), last];
-            let expect = |states: [Rev3VolumeState; 4]| -> Repaired {
+            let expect = |states: [VolumeRepairState; 4]| -> Repaired {
                 Ok(states.into_iter().zip(good.clone()).collect())
             };
             let alone = if checkable { Intact } else { Unchecked };
@@ -4174,7 +4278,7 @@ mod tests {
     #[cfg(feature = "recovery")]
     fn rev3_repair_keeps_volumes_with_encrypted_headers_as_given() {
         use crate::recovery::rar3::{recovery_volumes_for, Error as Rev3Error};
-        use Rev3VolumeState::{Intact, Rebuilt, Unchecked};
+        use crate::VolumeRepairState::{Intact, Rebuilt, Unchecked};
 
         let first = rev_fixture("header_encrypted_multivol_rar300.rar");
         let last = rev_fixture("header_encrypted_multivol_rar300.r00");

@@ -6207,6 +6207,52 @@ fn repairs_rar4_new_style_rev_missing_data_volume_set() {
     assert!(stdout(&test).contains("OK tmp\\rars-rar4-rev-gen\\payload.bin"));
 }
 
+#[test]
+fn a_volume_repair_warns_about_a_damaged_recovery_volume_and_goes_on() {
+    for (prefix, total, set) in [
+        ("multivol_rev", 5, fixture_rar50 as fn(&str) -> PathBuf),
+        ("rar300/rev_newstyle", 4, fixture_rar15_40),
+    ] {
+        let dir = scratch(&format!("repair-damaged-rev-{total}"));
+        let bad = dir.join("bad.part2.rev");
+        let good = fs::read(set(&format!("{prefix}.part2.rev"))).unwrap();
+        let mut flipped = good.clone();
+        flipped[good.len() - 100] ^= 1;
+        for (damage, bytes) in [("flipped", flipped), ("wrecked", vec![0; good.len()])] {
+            fs::write(&bad, bytes).unwrap();
+            let repair = |missing: &[usize]| {
+                let mut command = rars();
+                command.arg("repair").arg(&bad);
+                command.arg(set(&format!("{prefix}.part1.rev")));
+                for index in (1..=total).filter(|index| !missing.contains(index)) {
+                    command.arg(set(&format!("{prefix}.part{index}.rar")));
+                }
+                let out = dir.join(format!("{damage}-{}", missing.len()));
+                (command.arg(&out).output().unwrap(), out)
+            };
+            let named = format!("'{}'", bad.display());
+
+            let (output, out) = repair(&[2]);
+            assert!(output.status.success(), "{output:?}");
+            let warning = String::from_utf8_lossy(&output.stderr);
+            assert!(warning.starts_with("warning: "), "{warning}");
+            assert!(warning.contains(&named), "{warning}");
+            assert_eq!(fs::read_dir(&out).unwrap().count(), total);
+            let name = Path::new(prefix).file_name().unwrap().to_str().unwrap();
+            assert_eq!(
+                fs::read(out.join(format!("{name}.part2.rar"))).unwrap(),
+                fs::read(set(&format!("{prefix}.part2.rar"))).unwrap()
+            );
+
+            let (output, out) = repair(&[2, 3]);
+            assert!(!output.status.success(), "{output:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(error.matches(&named).count(), 2, "{error}");
+            assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        }
+    }
+}
+
 /// Runs a repair of a RAR 3 recovery volume set with one byte of part 2 wrong.
 fn repair_damaged_rev3_set(dir: &Path, style: &str, revs: &[&str]) -> std::process::Output {
     let damaged = dir.join(format!("rev_{style}.part2.rar"));
