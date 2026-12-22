@@ -34,11 +34,11 @@ Pinned by `writer_limits_table_matches_what_each_format_supports`.
 | `rar14` | single | yes | yes | no | no | yes | yes |
 | `rar14` | volumes | yes | no | no | no | no | yes |
 | `rar15` | single | yes | yes | no | no | yes | yes |
-| `rar15` | volumes | yes | yes | no | no | no | no |
+| `rar15` | volumes | yes | yes | no | no | yes | no |
 | `rar20` | single | yes | yes | no | yes | yes | yes |
-| `rar20` | volumes | yes | yes | no | no | no | no |
+| `rar20` | volumes | yes | yes | no | no | yes | no |
 | `rar40` | single | yes | yes | yes | yes | yes | yes |
-| `rar40` | volumes | yes | yes | yes | no | no | no |
+| `rar40` | volumes | yes | yes | yes | no | yes | no |
 | `rar50`, `rar70` | either | yes | yes | yes | yes | yes | yes |
 
 ## Memory
