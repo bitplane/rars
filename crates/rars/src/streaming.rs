@@ -453,13 +453,7 @@ impl WriterResources {
     /// write does not release storage still owned by an EntrySource or reader.
     /// Failed native cleanup retains its charge conservatively in this group.
     pub fn with_max_spool_bytes(mut self, limit: u64) -> Self {
-        self.spool_budget = Some(Arc::new(StorageBudget {
-            resource: StorageResource::LogicalBytes,
-            limit,
-            used: Mutex::new(0),
-            #[cfg(test)]
-            refusal: None,
-        }));
+        self.spool_budget = Some(StorageBudget::new(StorageResource::LogicalBytes, limit));
         self
     }
 
@@ -479,13 +473,7 @@ impl WriterResources {
     /// Configuring creates a fresh group, shared by subsequent resource clones.
     /// Logical spool lengths remain independently limited by `max_spool_bytes`.
     pub fn with_max_spool_memory_bytes(mut self, limit: u64) -> Self {
-        self.spool_memory_budget = Some(Arc::new(StorageBudget {
-            resource: StorageResource::PayloadMemory,
-            limit,
-            used: Mutex::new(0),
-            #[cfg(test)]
-            refusal: None,
-        }));
+        self.spool_memory_budget = Some(StorageBudget::new(StorageResource::PayloadMemory, limit));
         self
     }
 
@@ -500,13 +488,8 @@ impl WriterResources {
     /// legacy headers and coordinator records are outside this quota.
     /// Defaults to unlimited. Configuring creates a fresh group shared by clones.
     pub fn with_max_prepared_header_bytes(mut self, limit: u64) -> Self {
-        self.prepared_header_budget = Some(Arc::new(StorageBudget {
-            resource: StorageResource::PreparedHeaders,
-            limit,
-            used: Mutex::new(0),
-            #[cfg(test)]
-            refusal: None,
-        }));
+        self.prepared_header_budget =
+            Some(StorageBudget::new(StorageResource::PreparedHeaders, limit));
         self
     }
 
@@ -542,13 +525,7 @@ impl WriterResources {
     /// collectors, diagnostics and allocator overhead are outside this quota.
     /// This is not a total writer-memory cap.
     pub fn with_max_preparation_bytes(mut self, limit: u64) -> Self {
-        self.preparation_budget = Some(Arc::new(StorageBudget {
-            resource: StorageResource::Preparation,
-            limit,
-            used: Mutex::new(0),
-            #[cfg(test)]
-            refusal: None,
-        }));
+        self.preparation_budget = Some(StorageBudget::new(StorageResource::Preparation, limit));
         self
     }
 
@@ -748,6 +725,18 @@ struct StorageBudget {
     used: Mutex<u64>,
     #[cfg(test)]
     refusal: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>,
+}
+
+impl StorageBudget {
+    fn new(resource: StorageResource, limit: u64) -> Arc<Self> {
+        Arc::new(Self {
+            resource,
+            limit,
+            used: Mutex::new(0),
+            #[cfg(test)]
+            refusal: None,
+        })
+    }
 }
 
 #[derive(Debug)]
