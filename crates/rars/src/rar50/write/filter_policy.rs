@@ -4,7 +4,7 @@ use crate::codec::rar50::{BlockCoding, EncodeOptions};
 #[cfg(test)]
 use crate::codec::workspace::Allowance;
 use crate::codec::workspace::Buffer;
-use crate::filter_search::{encode_pass, EncodeProgress, OwnedSearch};
+use crate::filter_search::{encode_pass, EncodeProgress, OwnedSearch, SearchSettings};
 
 fn borrow_progress<'a>(
     progress: &'a mut Option<&mut dyn FnMut(EncodeProgress) -> bool>,
@@ -686,17 +686,15 @@ impl OwnedSearch for Rar50OwnedSearch {
     fn screened_kinds(&self, _: &[u8]) -> Result<Buffer<FilterKind>> {
         Ok(Buffer::collect(SCREENED_KINDS, &self.allowance)?)
     }
-    fn detects_x86(&self) -> bool {
-        true
-    }
-    fn prices_calls_alone(&self) -> bool {
-        self.piece
-    }
-    fn max_delta_channels(&self) -> usize {
-        crate::codec::rar50::MAX_DELTA_CHANNELS
-    }
-    fn table_scan_window(&self) -> usize {
-        RAR50_TABLE_SCAN_WINDOW
+    fn settings(&self) -> SearchSettings {
+        SearchSettings {
+            detects_x86: true,
+            prices_calls_alone: self.piece,
+            table_scan_window: RAR50_TABLE_SCAN_WINDOW,
+            exhaustive: self.exhaustive,
+            estimates: self.estimates,
+            ..SearchSettings::new(crate::codec::rar50::MAX_DELTA_CHANNELS)
+        }
     }
     /// One step down from the caller's parse: the lazy parse that seeds the
     /// shortest path, and below level 2, where that lazy parse is the real
@@ -709,12 +707,6 @@ impl OwnedSearch for Rar50OwnedSearch {
         } else {
             options.with_lazy_matching(false)
         }
-    }
-    fn exhaustive(&self) -> bool {
-        self.exhaustive
-    }
-    fn estimates(&self) -> bool {
-        self.estimates
     }
     fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8>> {
         if self.file_offset != 0 {
@@ -851,7 +843,7 @@ fn choose_owned_filter(
 }
 
 /// Whether the search at these settings judges filters by byte statistics
-/// rather than sample encodes (see [`OwnedSearch::estimates`]): levels 1 to 3.
+/// rather than sample encodes (see [`SearchSettings::estimates`]): levels 1 to 3.
 /// There the sample encodes cost about as much as packing the member, and on
 /// the bench classes the statistics pick filters that pack as small.
 fn estimated_search(options: EncodeOptions) -> bool {

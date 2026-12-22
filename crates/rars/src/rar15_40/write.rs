@@ -1573,18 +1573,20 @@ impl crate::filter_search::OwnedSearch for Rar29Search {
         Ok(Buffer::from_vec(kinds))
     }
 
-    fn detects_x86(&self) -> bool {
-        true
-    }
-
-    /// RAR 2.9 measures the E8-only filter only where a sample says the
-    /// jumps cost more.
-    fn prices_calls_alone(&self) -> bool {
-        false
-    }
-
-    fn exhaustive(&self) -> bool {
-        self.exhaustive
+    /// The VM filter splits a range into blocks it can address, and a delta
+    /// block holds whole records, so the channel count is bounded by the block
+    /// rather than by a field width the way RAR 5's is.
+    fn settings(&self) -> crate::filter_search::SearchSettings {
+        crate::filter_search::SearchSettings {
+            detects_x86: true,
+            table_scan_window: RAR29_TABLE_SCAN_WINDOW,
+            x86_region_sample_span: RAR29_X86_REGION_SAMPLE_SPAN,
+            exhaustive: self.exhaustive,
+            trusts_x86_scanner: self.effort == SearchEffort::Least,
+            ..crate::filter_search::SearchSettings::new(
+                crate::codec::rar29::MAX_VM_DELTA_FILTER_BLOCK_SIZE,
+            )
+        }
     }
 
     /// Unlike RAR 5, a greedy parse here really is cheaper, and it ranks
@@ -1598,25 +1600,6 @@ impl crate::filter_search::OwnedSearch for Rar29Search {
             ranking = ranking.with_block_size(block_size);
         }
         ranking
-    }
-
-    /// The VM filter splits a range into blocks it can address, and a delta
-    /// block holds whole records, so the channel count is bounded by the block
-    /// rather than by a field width the way RAR 5's is.
-    fn max_delta_channels(&self) -> usize {
-        crate::codec::rar29::MAX_VM_DELTA_FILTER_BLOCK_SIZE
-    }
-
-    fn table_scan_window(&self) -> usize {
-        RAR29_TABLE_SCAN_WINDOW
-    }
-
-    fn x86_region_sample_span(&self) -> usize {
-        RAR29_X86_REGION_SAMPLE_SPAN
-    }
-
-    fn trusts_x86_scanner(&self) -> bool {
-        self.effort == SearchEffort::Least
     }
 
     fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8>> {
@@ -6682,7 +6665,7 @@ mod tests {
     #[test]
     fn a_piece_search_encodes_nothing_longer_than_its_bound() {
         use crate::codec::workspace::{Allowance, Buffer};
-        use crate::filter_search::OwnedSearch;
+        use crate::filter_search::{OwnedSearch, SearchSettings};
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         struct Longest(super::Rar29Search, AtomicUsize);
         impl OwnedSearch for Longest {
@@ -6693,29 +6676,11 @@ mod tests {
             fn screened_kinds(&self, data: &[u8]) -> crate::Result<Buffer<FilterKind>> {
                 self.0.screened_kinds(data)
             }
-            fn detects_x86(&self) -> bool {
-                self.0.detects_x86()
-            }
-            fn prices_calls_alone(&self) -> bool {
-                self.0.prices_calls_alone()
-            }
-            fn max_delta_channels(&self) -> usize {
-                self.0.max_delta_channels()
-            }
-            fn table_scan_window(&self) -> usize {
-                self.0.table_scan_window()
-            }
-            fn x86_region_sample_span(&self) -> usize {
-                self.0.x86_region_sample_span()
+            fn settings(&self) -> SearchSettings {
+                self.0.settings()
             }
             fn screen_options(&self, options: Self::Options) -> Self::Options {
                 self.0.screen_options(options)
-            }
-            fn exhaustive(&self) -> bool {
-                self.0.exhaustive()
-            }
-            fn trusts_x86_scanner(&self) -> bool {
-                self.0.trusts_x86_scanner()
             }
             fn filtered_bytes(
                 &self,
