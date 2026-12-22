@@ -1,6 +1,7 @@
 use super::files::{read_at, remove_if_present};
 use super::{
-    MappedEvent, MappedMember, MemberFailure, OutputState, Shared, State, VolumeId, COPY_CHUNK,
+    MappedEvent, MappedMember, MemberFailure, Missing, OutputState, Shared, State, VolumeId,
+    COPY_CHUNK,
 };
 use crate::Error;
 use std::fs::{self, File};
@@ -12,7 +13,11 @@ const LINK_SCRATCH: &str = "links";
 
 impl Shared {
     // Makes the links waiting to be made, outside the state's lock, as reading them takes it.
-    pub(super) fn link_if(shared: &Arc<Self>, due: impl Fn(&State) -> bool) -> crate::Result<()> {
+    pub(super) fn link_if(
+        shared: &Arc<Self>,
+        due: impl Fn(&State) -> bool,
+        missing: &Missing,
+    ) -> crate::Result<()> {
         if !due(&shared.lock()) {
             return Ok(());
         }
@@ -37,7 +42,7 @@ impl Shared {
                 .collect();
             (links, volumes)
         };
-        let (ids, archives): (Vec<_>, Vec<_>) = Self::read_volumes(shared, volumes)?
+        let (ids, archives): (Vec<_>, Vec<_>) = Self::read_volumes(shared, volumes, missing)?
             .into_iter()
             .map(|(_, id, archive)| (id, archive))
             .unzip();

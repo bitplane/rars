@@ -2930,6 +2930,43 @@ fn every_kind_of_rar5_link_is_made_as_extractall_makes_it() {
 
 #[cfg(unix)]
 #[test]
+fn a_write_leaves_links_for_the_one_still_storing_their_headers() {
+    let archive = include_bytes!("../../tests/fixtures/rar50/flat_links.rar").to_vec();
+    let set = Set::new("mapped-links-gap", vec![archive], vec!["set.rar".into()]);
+    let (extraction, mapped) = set.open();
+    let bytes = &set.volumes[0];
+    let end = end_block(bytes).start as usize;
+    // As a write that has offered the end block to the map and not yet stored it.
+    extraction
+        .shared
+        .lock()
+        .map
+        .offer(mapped[0].id, end as u64, &bytes[end..]);
+
+    let other = MappedVolume {
+        shared: Arc::clone(&extraction.shared),
+        id: mapped[0].id,
+    };
+    let data = bytes[..end].to_vec();
+    let (done, returned) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(other.write_at(0, &data).is_ok()));
+    assert_eq!(
+        returned.recv_timeout(std::time::Duration::from_secs(20)),
+        Ok(true),
+        "the write waits for bytes"
+    );
+    assert!(links(&set.out()).is_empty());
+    assert!(!extraction.finish().unwrap().complete);
+
+    mapped[0].write_at(end as u64, &bytes[end..]).unwrap();
+
+    let status = extraction.status();
+    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_extracted_as_extractall_does(&set, "links");
+}
+
+#[cfg(unix)]
+#[test]
 fn legacy_symbolic_links_are_made_and_their_volume_still_reads_back() {
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar40] {
         let volumes = legacy_link_archive(version, None);
@@ -3398,6 +3435,91 @@ fn an_encrypted_read_overtaken_by_a_corrected_position_reads_as_received() {
         assert!(extraction.shared.during_read.lock().unwrap().is_none());
         assert!(bytes == volumes[target][..len], "volume {target}");
     }
+}
+
+fn volume_reader(extraction: &MappedExtraction, volume: &MappedVolume, len: usize) -> VolumeReader {
+    VolumeReader {
+        shared: Arc::clone(&extraction.shared),
+        id: volume.id(),
+        pos: 0,
+        len: len as u64,
+        missing: Missing::Wait,
+    }
+}
+
+#[test]
+fn a_reader_waiting_on_racing_writers_reads_each_volume_as_received() {
+    use std::io::Read;
+    let compressed = build(ArchiveVersion::Rar50, &mixed_members(), 3000, |builder| {
+        builder.store(false)
+    });
+    for (volumes, budget) in [
+        (rar5_set(), DEFAULT_HOLD_BUDGET),
+        (compressed.clone(), DEFAULT_HOLD_BUDGET),
+        (compressed, 700),
+    ] {
+        for seed in 1..6 {
+            let set = Set::new("mapped-waiting", volumes.clone(), names(&volumes));
+            let (extraction, mapped) = set.open();
+            extraction.set_hold_budget(budget);
+            // The last piece stays back, so the set completes and lets its journals go only once all is read.
+            let mut order = shuffled(pieces(&volumes, 97), seed);
+            let last = pieces(&volumes, 97).pop().unwrap();
+            order.retain(|&piece| piece != last);
+            std::thread::scope(|scope| {
+                for (index, volume) in volumes.iter().enumerate() {
+                    let ends = if index == last.0 {
+                        last.1 as usize
+                    } else {
+                        volume.len()
+                    };
+                    let mut reader = volume_reader(&extraction, &mapped[index], ends);
+                    scope.spawn(move || {
+                        let mut bytes = Vec::new();
+                        reader.read_to_end(&mut bytes).unwrap();
+                        assert!(bytes == volume[..ends], "volume {index}, seed {seed}");
+                    });
+                }
+                for thread in 0..3 {
+                    let (set, mapped, order) = (&set, &mapped, &order);
+                    scope.spawn(move || {
+                        let mine = order.iter().skip(thread).step_by(3).copied();
+                        set.write(mapped, &mine.collect::<Vec<_>>());
+                    });
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn a_waiting_read_returns_with_the_first_bytes_and_fails_once_finished() {
+    use std::io::{Read, Seek, SeekFrom};
+    let volumes = rar5_set();
+    let set = Set::new("mapped-waiting-first", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    let mut reader = volume_reader(&extraction, &mapped[1], volumes[1].len());
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let mut buffer = [0; 500];
+            reader.seek(SeekFrom::Start(1000)).unwrap();
+            let read = reader.read(&mut buffer).unwrap();
+            send.send(buffer[..read].to_vec()).unwrap();
+            // Nothing past them ever arrives.
+            assert!(reader.read(&mut buffer).is_err());
+            assert!(reader.read(&mut buffer).is_err());
+            reader.seek(SeekFrom::Start(1000)).unwrap();
+            assert_eq!(reader.read(&mut buffer).unwrap(), 40);
+        });
+        mapped[1].write_at(1500, &volumes[1][1500..1600]).unwrap();
+        assert!(receive
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err());
+        mapped[1].write_at(1000, &volumes[1][1000..1040]).unwrap();
+        assert_eq!(receive.recv().unwrap(), volumes[1][1000..1040]);
+        extraction.finish().unwrap();
+    });
 }
 
 #[test]

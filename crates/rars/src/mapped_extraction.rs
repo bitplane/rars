@@ -15,7 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 
 // Under the output directory, so a verified output is renamed into place without crossing a filesystem.
 const TEMPORARY_DIR: &str = ".rars-mapped";
@@ -159,6 +159,8 @@ struct Shared {
     // Held while links are made. Taken before `state`.
     linking: Mutex<()>,
     state: Mutex<State>,
+    // Told, with `state`, of every write that landed and of the extraction being sealed.
+    arrived: Condvar,
     #[cfg(test)]
     refuse_reservations: std::sync::atomic::AtomicBool,
     // Between a copy taking its bytes and writing them.
@@ -362,6 +364,7 @@ impl MappedExtraction {
                 ciphers: Mutex::default(),
                 linking: Mutex::default(),
                 state: Mutex::new(State::default()),
+                arrived: Condvar::new(),
                 #[cfg(test)]
                 refuse_reservations: Default::default(),
                 #[cfg(test)]
@@ -506,6 +509,7 @@ impl MappedExtraction {
         state.flush()?;
         state.finished = true;
         drop(state);
+        self.shared.arrived.notify_all();
         self.shared
             .retry()
             .map_err(|error| Error::from(error.error))?;
@@ -523,7 +527,7 @@ impl MappedExtraction {
             .map_err(|error| Error::from(error.error))?;
         Shared::recheck(&self.shared);
         let rest = Shared::unmapped(&self.shared)?;
-        Shared::link_if(&self.shared, State::links_ready)?;
+        Shared::link_if(&self.shared, State::links_ready, &Missing::Wait)?;
         let options = self.shared.extract_options();
         let made = self.shared.lock().made();
         let extracted = crate::extract_dir::extract_volume_runs_to_dir(
@@ -695,6 +699,7 @@ impl MappedVolume {
                 error: io::Error::new(io::ErrorKind::InvalidInput, "no volume is that long"),
             });
         }
+        let _landed = Landed(shared);
         let retried = shared.retry();
         let mut todo = Todo::default();
         let mut serials = Vec::new();
@@ -840,6 +845,15 @@ impl Failures {
     }
 }
 
+// Wakes what waits for bytes however a write ends, since a failed one may have landed in part.
+struct Landed<'s>(&'s Shared);
+
+impl Drop for Landed<'_> {
+    fn drop(&mut self) {
+        self.0.arrived.notify_all();
+    }
+}
+
 fn journal_runs(segments: &[Segment]) -> Vec<Range<u64>> {
     let mut runs = RangeSet::default();
     for segment in segments {
@@ -940,7 +954,7 @@ impl Shared {
             }
             (0..state.volumes.len()).map(VolumeId::from_index).collect()
         };
-        let order = Self::read_volumes(shared, volumes)?;
+        let order = Self::read_volumes(shared, volumes, &Missing::Wait)?;
         if let Some(absent) = absent_volume(&order) {
             return Err(Error::MissingVolume.in_volume(absent as usize));
         }
@@ -1018,8 +1032,8 @@ impl Shared {
             (volumes, state.arrivals)
         };
         // One whose headers can't be read says nothing about the others.
-        let absent =
-            Self::read_volumes(shared, volumes).is_ok_and(|order| absent_volume(&order).is_some());
+        let absent = Self::read_volumes(shared, volumes, &Missing::Fail(Arc::default()))
+            .is_ok_and(|order| absent_volume(&order).is_some());
         shared.lock().absent = Some((arrivals, absent));
     }
 
@@ -1027,6 +1041,7 @@ impl Shared {
     fn read_volumes(
         shared: &Arc<Self>,
         volumes: Vec<VolumeId>,
+        missing: &Missing,
     ) -> crate::Result<Vec<(u64, VolumeId, crate::Archive)>> {
         let mut order = Vec::new();
         for id in volumes {
@@ -1040,6 +1055,7 @@ impl Shared {
                 id,
                 pos: 0,
                 len,
+                missing: missing.clone(),
             };
             let archive = crate::ArchiveReader::read_reader_with_options(reader, options)?;
             let position = {
@@ -1063,10 +1079,16 @@ impl Shared {
         options
     }
 
+    // A header is known before the write that brought it has stored it, and that write may be waiting for `linking`.
     fn complete(shared: &Arc<Self>, finished: bool) -> crate::Result<()> {
-        Self::link_if(shared, |state| {
-            state.links_ready() && state.all_known() && state.at_end(finished)
-        })?;
+        let gap = Arc::default();
+        let due =
+            |state: &State| state.links_ready() && state.all_known() && state.at_end(finished);
+        let linked = Self::link_if(shared, due, &Missing::Fail(Arc::clone(&gap)));
+        if linked.is_err() && gap.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        linked?;
         shared.lock().complete_if_done(shared, finished)
     }
 
@@ -1870,6 +1892,36 @@ impl State {
             .size
             .or_else(|| self.map.len(id))
             .unwrap_or(volume.furthest)
+    }
+
+    // Where the received run of a volume from `pos` ends, cut at `end`; `pos` when nothing arrived there.
+    fn received_to(&self, id: VolumeId, pos: u64, end: u64) -> u64 {
+        let volume = &self.volumes[id.index()];
+        let mut to = pos;
+        for segment in self.map.place(id, pos, end - pos) {
+            let stop = segment.start + segment.len;
+            while to < stop {
+                let mut next = volume.hold.held_to(to, stop);
+                if let Some(run) = volume.journaled.run_from(to, stop) {
+                    next = next.max(run.end);
+                }
+                if let Place::Member { member, offset } = segment.place {
+                    if let Some(output) = self.outputs.get(&member) {
+                        let at = |pos: u64| offset + (pos - segment.start);
+                        if matches!(output.state, OutputState::Done(_)) {
+                            next = stop;
+                        } else if let Some(run) = output.written.run_from(at(to), at(stop)) {
+                            next = next.max(segment.start + (run.end - offset));
+                        }
+                    }
+                }
+                if next <= to {
+                    return to;
+                }
+                to = next;
+            }
+        }
+        to
     }
 
     // The generation of the output a member segment is placed in.
@@ -3017,16 +3069,59 @@ struct Placing {
     key_mark: u32,
 }
 
+fn sealed() -> io::Error {
+    io::Error::other("the extraction was finished before every byte arrived")
+}
+
+// What a read does whose first byte has not arrived.
+#[derive(Clone)]
+enum Missing {
+    // Waits for it, and fails if it is still missing once nothing more is coming.
+    Wait,
+    // Fails, setting the flag.
+    Fail(Arc<std::sync::atomic::AtomicBool>),
+}
+
 struct VolumeReader {
     shared: Arc<Shared>,
     id: VolumeId,
     pos: u64,
     len: u64,
+    missing: Missing,
 }
 
 impl io::Read for VolumeReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let take = (self.len.saturating_sub(self.pos)).min(buffer.len() as u64) as usize;
+        let end = self.len.min(self.pos + buffer.len() as u64);
+        if end <= self.pos {
+            return Ok(0);
+        }
+        let mut state = self.shared.lock();
+        let to = loop {
+            let to = state.received_to(self.id, self.pos, end);
+            if to > self.pos {
+                break to;
+            }
+            if let Missing::Fail(gap) = &self.missing {
+                gap.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(io::Error::other("volume bytes have not arrived"));
+            }
+            if state.finished {
+                return Err(sealed());
+            }
+            #[cfg(all(test, feature = "parallel"))]
+            assert!(
+                rayon::current_thread_index().is_none(),
+                "a pool thread waits for bytes"
+            );
+            state = self
+                .shared
+                .arrived
+                .wait(state)
+                .expect("mapped extraction lock poisoned");
+        };
+        drop(state);
+        let take = (to - self.pos) as usize;
         self.shared
             .read_volume(self.id, self.pos, &mut buffer[..take])?;
         self.pos += take as u64;
