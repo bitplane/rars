@@ -98,27 +98,6 @@ pub fn is_legacy_symlink_member(meta: &crate::ArchiveMemberMeta) -> bool {
         })
 }
 
-pub fn extract_arriving_with_links<V, F, L>(
-    first: &crate::Archive,
-    volumes: V,
-    options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
-    mut link: L,
-) -> Result<()>
-where
-    V: IntoIterator<Item = Result<crate::Archive>>,
-    V::IntoIter: Send,
-    F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write>>,
-    L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
-{
-    first.extract_arriving(
-        volumes,
-        options,
-        &mut open,
-        crate::extraction_links::Links::Emit(&mut link),
-    )
-}
-
 /// Extracts a RAR 5 archive as [`crate::Archive::extract_with_links`] does,
 /// except that outputs are `Send`: a member's output can be written and closed
 /// on a worker thread, and members after it opened before it is verified.

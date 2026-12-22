@@ -1020,6 +1020,67 @@ fn volume_set_staging_follows_split_members_into_later_volumes() {
 }
 
 #[test]
+fn volume_set_staging_passes_over_a_damaged_member_that_is_not_wanted() {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .volume_size(Some(8192));
+    for (name, data) in [
+        (&b"damaged"[..], b"damaged payload".to_vec()),
+        (b"large", xorshift(20_000, 5)),
+        (b"last", b"last payload".to_vec()),
+    ] {
+        builder.add_bytes(name.to_vec(), data, None, None).unwrap();
+    }
+    let mut volumes = builder.build_volumes(None).unwrap();
+    let at = volumes[0]
+        .windows(15)
+        .position(|bytes| bytes == b"damaged payload")
+        .unwrap();
+    volumes[0][at] ^= 1;
+    let mut volumes = volumes
+        .into_iter()
+        .map(|bytes| ArchiveReader::read_owned(bytes).unwrap());
+    let first = volumes.next().unwrap();
+    let later: Vec<_> = volumes.collect();
+    assert_eq!(
+        stage_from_set(&first, &later, &[1, 2]),
+        [xorshift(20_000, 5), b"last payload".to_vec()]
+    );
+}
+
+/// The link comes after a member split across volumes, which its solid history needs whole.
+#[test]
+fn a_solid_legacy_set_with_a_symlink_is_converted() {
+    let large = xorshift(12_000, 9);
+    let mut builder = Builder::new(ArchiveVersion::Rar29)
+        .solid(true)
+        .volume_size(Some(8192));
+    for (name, data) in [
+        (&b"large"[..], large.clone()),
+        (b"link", b"../target".to_vec()),
+        (b"last", b"last payload".to_vec()),
+    ] {
+        builder
+            .add_bytes(name.to_vec(), data, None, Some(0o100755))
+            .unwrap();
+    }
+    let mut volumes = builder.build_volumes(None).unwrap();
+    assert_eq!(volumes.len(), 2);
+    // The builder writes no symlink into a legacy set.
+    edit_legacy_header(&mut volumes[1], b"link", |header| {
+        header[28..32].copy_from_slice(&0o120777u32.to_le_bytes());
+    });
+    let [first, second] = [0, 1].map(|at| ArchiveReader::read_owned(volumes[at].clone()).unwrap());
+    let converted = rewritten(&first, &[second], false);
+    let link = converted.members().nth(1).unwrap();
+    let link = link.supported_redirection().unwrap();
+    assert_eq!(link.target_name, b"../target");
+    for (name, data) in [(&b"large"[..], &large[..]), (b"last", b"last payload")] {
+        assert_eq!(converted.read_member(name, None).unwrap().unwrap(), data);
+    }
+}
+
+#[test]
 fn volume_set_staging_matches_extraction_of_winrar_legacy_sets() {
     let fixtures =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rar15_40/rar300");
@@ -1687,6 +1748,10 @@ fn stored_archives_without_extended_times_keep_their_format() {
 
 /// Sets the host byte of the RAR 1.5-4.x file header named `name` and its CRC.
 fn set_legacy_host(archive: &mut [u8], name: &[u8], host: u8) {
+    edit_legacy_header(archive, name, |header| header[15] = host);
+}
+
+fn edit_legacy_header(archive: &mut [u8], name: &[u8], edit: impl FnOnce(&mut [u8])) {
     let mut at = 7;
     while at + 7 <= archive.len() {
         let kind = archive[at + 2];
@@ -1700,7 +1765,7 @@ fn set_legacy_host(archive: &mut [u8], name: &[u8], host: u8) {
         if kind == 0x74 {
             let name_size = usize::from(u16::from_le_bytes([archive[at + 26], archive[at + 27]]));
             if &archive[at + 32..at + 32 + name_size] == name {
-                archive[at + 15] = host;
+                edit(&mut archive[at..at + size]);
                 let crc = (rars::crc32::crc32(&archive[at + 2..at + size]) & 0xffff) as u16;
                 archive[at..at + 2].copy_from_slice(&crc.to_le_bytes());
                 return;
@@ -1737,6 +1802,8 @@ fn rewritten(source: &rars::Archive, later: &[rars::Archive], preserve: bool) ->
 /// Extraction makes only a Unix host's symlink mode a link.
 #[test]
 fn a_beos_member_with_a_symlinks_mode_is_rewritten_as_the_file_it_extracts_as() {
+    // No link target could hold a NUL.
+    let file = b"a file\0";
     for solid in [false, true] {
         let mut builder = Builder::new(ArchiveVersion::Rar29).solid(solid);
         for name in [&b"before"[..], b"beos", b"unix"] {
@@ -1745,8 +1812,13 @@ fn a_beos_member_with_a_symlinks_mode_is_rewritten_as_the_file_it_extracts_as() 
             } else {
                 0o120777
             };
+            let data = if name == b"beos" {
+                &file[..]
+            } else {
+                b"target"
+            };
             builder
-                .add_bytes(name.to_vec(), b"target".to_vec(), None, Some(mode))
+                .add_bytes(name.to_vec(), data.to_vec(), None, Some(mode))
                 .unwrap();
         }
         let mut bytes = builder.to_bytes().unwrap();
@@ -1757,10 +1829,7 @@ fn a_beos_member_with_a_symlinks_mode_is_rewritten_as_the_file_it_extracts_as() 
         let members: Vec<_> = converted.members().collect();
         assert!(!members[1].meta.is_redirection);
         assert_eq!(members[1].meta.file_attr, 0o100777);
-        assert_eq!(
-            converted.read_member(b"beos", None).unwrap().unwrap(),
-            b"target"
-        );
+        assert_eq!(converted.read_member(b"beos", None).unwrap().unwrap(), file);
         let link = members[2].supported_redirection().unwrap();
         assert_eq!(link.target_name, b"target");
     }

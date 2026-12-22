@@ -235,6 +235,8 @@ impl Archive {
 mod native {
     use super::*;
     use crate::atomic64::AtomicU64;
+    use crate::extraction_links::Links;
+    use crate::volume_extract::VolumeInput;
     use crate::{
         streaming::Spool, Error, ExtractionDecision, WriteOperation, WriteProgress,
         WriteProgressEvent, WriterResources,
@@ -527,7 +529,14 @@ mod native {
         if later_volumes.is_empty() {
             archive.extract_with_control(options, |_| visit())?;
         } else {
-            set_extract(archive, later_volumes, options, visit)?;
+            archive.extract_volume_feed(
+                later_volumes.iter().cloned().map(Ok),
+                options,
+                &mut |_| unreachable!("the selector supplies every writer"),
+                Links::AsPayload,
+                Some(&mut |_| visit()),
+                VolumeInput::ArrivingUpTo(last + 1),
+            )?;
         }
         if let Some(progress) = &progress {
             if let Some(entry) = pending.take() {
@@ -557,38 +566,6 @@ mod native {
                 Ok(spool.into_source())
             })
             .collect()
-    }
-
-    /// Set extraction can't skip or stop: unselected members decode into a sink, and a stop is an error discarded here.
-    fn set_extract(
-        archive: &Archive,
-        later_volumes: &[Archive],
-        options: ArchiveReadOptions<'_>,
-        visit: impl FnMut() -> Result<ExtractionDecision>,
-    ) -> Result<()> {
-        let visit = RefCell::new(visit);
-        let stopped = Cell::new(false);
-        let next = || -> Result<Box<dyn Write>> {
-            match (visit.borrow_mut())()? {
-                ExtractionDecision::Extract(sink) => Ok(sink),
-                ExtractionDecision::Skip => Ok(Box::new(std::io::sink())),
-                ExtractionDecision::Stop => {
-                    stopped.set(true);
-                    Err(Error::InvalidArgument("rewrite staging is complete"))
-                }
-            }
-        };
-        let result = crate::output_links::extract_arriving_with_links(
-            archive,
-            later_volumes.iter().cloned().map(Ok),
-            options,
-            |_| next(),
-            |_, _| next().map(drop),
-        );
-        match result {
-            Err(_) if stopped.get() => Ok(()),
-            result => result,
-        }
     }
 
     fn publish_pending(

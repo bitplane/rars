@@ -313,7 +313,7 @@ fn a_set_from_stdin_is_decoded_as_its_volumes_arrive() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&asked);
         let count = archives.len() - 1;
-        let later = archives[1..].iter().cloned().map(move |volume| {
+        let mut later = archives[1..].iter().cloned().map(move |volume| {
             // A caller asked for the last volume waits a while for it, as a
             // person at a prompt does, which gives output written on another
             // thread time to arrive.
@@ -329,14 +329,16 @@ fn a_set_from_stdin_is_decoded_as_its_volumes_arrive() {
             Ok(volume)
         });
         let output = Arc::new(Mutex::new(Vec::new()));
-        rars::output_links::extract_arriving_with_links(
-            &archives[0],
-            later,
+        rars::extract_engine::walk_volumes(
+            rars::extract_engine::Arriving {
+                first: &archives[0],
+                later: &mut later,
+            },
             // On one thread the decoder writes as it goes. With more, the
             // compressed member's output reaches the writer in larger pieces,
             // later, as it does for a member whose size is known.
             ArchiveReadOptions::with_optional_password(password).with_threads(1),
-            |_| {
+            &mut |_, _| {
                 struct Counted(Arc<AtomicUsize>, Arc<Mutex<Vec<u8>>>);
                 impl Write for Counted {
                     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -350,7 +352,7 @@ fn a_set_from_stdin_is_decoded_as_its_volumes_arrive() {
                 }
                 Ok(Box::new(Counted(Arc::clone(&written), Arc::clone(&output))))
             },
-            |_, _| Ok(()),
+            &mut |_, _| Ok(()),
         )
         .unwrap_or_else(|error| panic!("{case}: {error}"));
         assert!(*output.lock().unwrap() == data, "{case}");
