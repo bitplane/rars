@@ -4,20 +4,13 @@ use crate::append;
 use crate::cli::DeleteArgs;
 use crate::error::{CliError, CliResult};
 use crate::input;
-use crate::password::password_bytes;
+use crate::password::{self, password_bytes};
 use crate::progress::CliProgress;
 use std::fs;
 use std::path::Path;
 
 pub(crate) fn cmd_delete(args: DeleteArgs, progress: CliProgress) -> CliResult<()> {
-    let stdin = Path::new("-");
-    if args.files_from.as_deref() == Some(stdin)
-        && args.password.password_file.as_deref() == Some(stdin)
-    {
-        return Err(CliError::usage(
-            "--files-from and --password-file cannot both read stdin",
-        ));
-    }
+    password::refuse_shared_stdin(args.files_from.as_deref(), &args.password)?;
     let mut password = crate::resolve_password_args(&args.password)?;
     let mut paths = args.names;
     if let Some(list) = &args.files_from {

@@ -51,7 +51,7 @@ complete -c rars -n "__fish_rars_using_subcommand info" -l max-header-bytes -d '
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-scratch-dir -d 'Directory for RAR5 filtered decoding above the buffering threshold' -r -F
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-scratch-bytes -d 'Maximum temporary bytes for RAR5 scratch decoding' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l rar50-filter-memory-limit -d 'Maximum workspace per RAR5 scratch filter' -r
-complete -c rars -n "__fish_rars_using_subcommand info" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand info" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand info" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
 complete -c rars -n "__fish_rars_using_subcommand info" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
@@ -61,7 +61,7 @@ complete -c rars -n "__fish_rars_using_subcommand info" -l allow-rar3-vm -d 'Run
 complete -c rars -n "__fish_rars_using_subcommand info" -s v -l verbose -d 'Show all raw block/header fields (the developer-style dump)'
 complete -c rars -n "__fish_rars_using_subcommand info" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand info" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand test" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand test" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand test" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand test" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand test" -l max-rar50-buffered-member-bytes -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
@@ -82,7 +82,7 @@ never\t'Not at all'"
 complete -c rars -n "__fish_rars_using_subcommand test" -l allow-rar3-vm -d 'Run RAR 3 VM filter programs other than the six standard ones. Off by default: they are arbitrary bytecode from the archive and can use a lot of CPU time. Enable only for archives you trust'
 complete -c rars -n "__fish_rars_using_subcommand test" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand test" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand extract" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand extract" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand extract" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand extract" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand extract" -l max-rar50-buffered-member-bytes -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
@@ -116,7 +116,7 @@ complete -c rars -n "__fish_rars_using_subcommand extract" -l flatten -d 'Write 
 complete -c rars -n "__fish_rars_using_subcommand extract" -l ignore-attributes -d 'Set no file or directory modes, like unrar -ai: files are created 0666 and directories 0777, less the umask; times are still restored'
 complete -c rars -n "__fish_rars_using_subcommand extract" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand extract" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand x" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand x" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand x" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand x" -l legacy-name-encoding -d 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand x" -l max-rar50-buffered-member-bytes -d 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)' -r
@@ -150,7 +150,7 @@ complete -c rars -n "__fish_rars_using_subcommand x" -l flatten -d 'Write every 
 complete -c rars -n "__fish_rars_using_subcommand x" -l ignore-attributes -d 'Set no file or directory modes, like unrar -ai: files are created 0666 and directories 0777, less the umask; times are still restored'
 complete -c rars -n "__fish_rars_using_subcommand x" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand x" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand repair" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand repair" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand repair" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand repair" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
 complete -c rars -n "__fish_rars_using_subcommand repair" -l progress -d 'When to report progress on stderr; info has none to report' -r -f -a "auto\t'On a terminal; add and delete also report milestones elsewhere'
@@ -159,7 +159,7 @@ never\t'Not at all'"
 complete -c rars -n "__fish_rars_using_subcommand repair" -l overwrite -d 'Replace the repaired archive or volumes if they exist, instead of refusing'
 complete -c rars -n "__fish_rars_using_subcommand repair" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand repair" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand add" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand add" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand add" -l format -d 'Target archive format (default: rar50, the modern widely-compatible format)' -r -f -a "rar14\t''
 rar15\t''
@@ -205,7 +205,7 @@ complete -c rars -n "__fish_rars_using_subcommand add" -l no-filter -d 'Skip fil
 complete -c rars -n "__fish_rars_using_subcommand add" -l ppmd -d 'Use the PPMd compression algorithm (RAR 2.9/3.x/4.x only)'
 complete -c rars -n "__fish_rars_using_subcommand add" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand add" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand a" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand a" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand a" -l format -d 'Target archive format (default: rar50, the modern widely-compatible format)' -r -f -a "rar14\t''
 rar15\t''
@@ -251,7 +251,7 @@ complete -c rars -n "__fish_rars_using_subcommand a" -l no-filter -d 'Skip filte
 complete -c rars -n "__fish_rars_using_subcommand a" -l ppmd -d 'Use the PPMd compression algorithm (RAR 2.9/3.x/4.x only)'
 complete -c rars -n "__fish_rars_using_subcommand a" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand a" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand delete" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand delete" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand delete" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand delete" -l temp-dir -d 'Directory for temporary compressed payloads' -r -F
 complete -c rars -n "__fish_rars_using_subcommand delete" -s T -l files-from -d 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)' -r -F
@@ -262,7 +262,7 @@ always\t'On a terminal or not'
 never\t'Not at all'"
 complete -c rars -n "__fish_rars_using_subcommand delete" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c rars -n "__fish_rars_using_subcommand delete" -s V -l version -d 'Print version'
-complete -c rars -n "__fish_rars_using_subcommand d" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
+complete -c rars -n "__fish_rars_using_subcommand d" -s p -l password -d 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand d" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
 complete -c rars -n "__fish_rars_using_subcommand d" -l temp-dir -d 'Directory for temporary compressed payloads' -r -F
 complete -c rars -n "__fish_rars_using_subcommand d" -s T -l files-from -d 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)' -r -F

@@ -1357,14 +1357,7 @@ struct AddCommand {
 }
 
 fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
-    let stdin = Path::new("-");
-    if args.files_from.as_deref() == Some(stdin)
-        && args.password.password_file.as_deref() == Some(stdin)
-    {
-        return Err(CliError::usage(
-            "--files-from and --password-file cannot both read stdin",
-        ));
-    }
+    password::refuse_shared_stdin(args.files_from.as_deref(), &args.password)?;
     let password = resolve_password_args(&args.password)?;
     let target = args
         .format

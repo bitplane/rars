@@ -46,8 +46,8 @@ _arguments "${_arguments_options[@]}" : \
 '--rar50-scratch-dir=[Directory for RAR5 filtered decoding above the buffering threshold]:PATH:_files' \
 '--rar50-scratch-bytes=[Maximum temporary bytes for RAR5 scratch decoding]:SIZE:_default' \
 '--rar50-filter-memory-limit=[Maximum workspace per RAR5 scratch filter]:SIZE:_default' \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
 '--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
@@ -65,8 +65,8 @@ never\:"Not at all"))' \
 ;;
 (test)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--legacy-name-encoding=[Source encoding for legacy names without Unicode (e.g. cp850 or detect)]:ENCODING:_default' \
 '--max-rar50-buffered-member-bytes=[Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)]:SIZE:_default' \
@@ -94,8 +94,8 @@ never\:"Not at all"))' \
 ;;
 (extract)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--legacy-name-encoding=[Source encoding for legacy names without Unicode (e.g. cp850 or detect)]:ENCODING:_default' \
 '--max-rar50-buffered-member-bytes=[Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)]:SIZE:_default' \
@@ -136,8 +136,8 @@ never\:"Not at all"))' \
 ;;
 (x)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--legacy-name-encoding=[Source encoding for legacy names without Unicode (e.g. cp850 or detect)]:ENCODING:_default' \
 '--max-rar50-buffered-member-bytes=[Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)]:SIZE:_default' \
@@ -178,8 +178,8 @@ never\:"Not at all"))' \
 ;;
 (repair)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--threads=[Worker threads for parallel compression and extraction (default\: all available cores)]:N:_default' \
 '--progress=[When to report progress on stderr; info has none to report]:PROGRESS:((auto\:"On a terminal; add and delete also report milestones elsewhere"
@@ -195,8 +195,8 @@ never\:"Not at all"))' \
 ;;
 (add)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--format=[Target archive format (default\: rar50, the modern widely-compatible format)]:FORMAT:(rar14 rar15 rar20 rar29 rar30 rar40 rar50 rar70)' \
 '--level=[Compression level (0..5; 0 implies --store)]:LEVEL:_default' \
@@ -245,8 +245,8 @@ never\:"Not at all"))' \
 ;;
 (a)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--format=[Target archive format (default\: rar50, the modern widely-compatible format)]:FORMAT:(rar14 rar15 rar20 rar29 rar30 rar40 rar50 rar70)' \
 '--level=[Compression level (0..5; 0 implies --store)]:LEVEL:_default' \
@@ -295,8 +295,8 @@ never\:"Not at all"))' \
 ;;
 (delete)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--temp-dir=[Directory for temporary compressed payloads]:PATH:_files' \
 '-T+[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \
@@ -316,8 +316,8 @@ never\:"Not at all"))' \
 ;;
 (d)
 _arguments "${_arguments_options[@]}" : \
-'-p+[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
-'--password=[Archive password (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'-p+[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
+'--password=[Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)]:PASSWORD:_default' \
 '(-p --password)--password-file=[Read password from file ("-" for stdin); trailing newlines are stripped]:PATH:_files' \
 '--temp-dir=[Directory for temporary compressed payloads]:PATH:_files' \
 '-T+[Read more names from this file, one per line, like NAME arguments ("-" for stdin)]:PATH:_files' \

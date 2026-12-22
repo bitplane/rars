@@ -35,6 +35,27 @@ pub(crate) fn resolve_password(
     Ok(None)
 }
 
+/// Refuses a list of paths and a password that are both to come from stdin.
+pub(crate) fn refuse_shared_stdin(
+    files_from: Option<&Path>,
+    args: &crate::cli::PasswordArgs,
+) -> CliResult<()> {
+    let stdin = Path::new("-");
+    if files_from != Some(stdin) {
+        return Ok(());
+    }
+    let flag = if args.password.as_deref() == Some("-") {
+        "--password"
+    } else if args.password_file.as_deref() == Some(stdin) {
+        "--password-file"
+    } else {
+        return Ok(());
+    };
+    Err(CliError::usage(format!(
+        "--files-from and {flag} cannot both read stdin"
+    )))
+}
+
 fn read_password_value(value: &str) -> CliResult<Password> {
     if value == "-" {
         let mut bytes = Zeroizing::new(Vec::new());

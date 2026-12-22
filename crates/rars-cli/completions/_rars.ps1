@@ -51,8 +51,8 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             [CompletionResult]::new('--rar50-scratch-dir', '--rar50-scratch-dir', [CompletionResultType]::ParameterName, 'Directory for RAR5 filtered decoding above the buffering threshold')
             [CompletionResult]::new('--rar50-scratch-bytes', '--rar50-scratch-bytes', [CompletionResultType]::ParameterName, 'Maximum temporary bytes for RAR5 scratch decoding')
             [CompletionResult]::new('--rar50-filter-memory-limit', '--rar50-filter-memory-limit', [CompletionResultType]::ParameterName, 'Maximum workspace per RAR5 scratch filter')
-            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
-            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
             [CompletionResult]::new('--password-file', '--password-file', [CompletionResultType]::ParameterName, 'Read password from file ("-" for stdin); trailing newlines are stripped')
             [CompletionResult]::new('--threads', '--threads', [CompletionResultType]::ParameterName, 'Worker threads for parallel compression and extraction (default: all available cores)')
             [CompletionResult]::new('--progress', '--progress', [CompletionResultType]::ParameterName, 'When to report progress on stderr; info has none to report')
@@ -66,8 +66,8 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             break
         }
         'rars;test' {
-            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
-            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
             [CompletionResult]::new('--password-file', '--password-file', [CompletionResultType]::ParameterName, 'Read password from file ("-" for stdin); trailing newlines are stripped')
             [CompletionResult]::new('--legacy-name-encoding', '--legacy-name-encoding', [CompletionResultType]::ParameterName, 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)')
             [CompletionResult]::new('--max-rar50-buffered-member-bytes', '--max-rar50-buffered-member-bytes', [CompletionResultType]::ParameterName, 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)')
@@ -91,8 +91,8 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             break
         }
         'rars;extract' {
-            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
-            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
             [CompletionResult]::new('--password-file', '--password-file', [CompletionResultType]::ParameterName, 'Read password from file ("-" for stdin); trailing newlines are stripped')
             [CompletionResult]::new('--legacy-name-encoding', '--legacy-name-encoding', [CompletionResultType]::ParameterName, 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)')
             [CompletionResult]::new('--max-rar50-buffered-member-bytes', '--max-rar50-buffered-member-bytes', [CompletionResultType]::ParameterName, 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)')
@@ -123,8 +123,8 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             break
         }
         'rars;x' {
-            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
-            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
             [CompletionResult]::new('--password-file', '--password-file', [CompletionResultType]::ParameterName, 'Read password from file ("-" for stdin); trailing newlines are stripped')
             [CompletionResult]::new('--legacy-name-encoding', '--legacy-name-encoding', [CompletionResultType]::ParameterName, 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)')
             [CompletionResult]::new('--max-rar50-buffered-member-bytes', '--max-rar50-buffered-member-bytes', [CompletionResultType]::ParameterName, 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)')
@@ -155,8 +155,8 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             break
         }
         'rars;repair' {
-            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
-            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
             [CompletionResult]::new('--password-file', '--password-file', [CompletionResultType]::ParameterName, 'Read password from file ("-" for stdin); trailing newlines are stripped')
             [CompletionResult]::new('--threads', '--threads', [CompletionResultType]::ParameterName, 'Worker threads for parallel compression and extraction (default: all available cores)')
             [CompletionResult]::new('--progress', '--progress', [CompletionResultType]::ParameterName, 'When to report progress on stderr; info has none to report')
@@ -168,8 +168,8 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             break
         }
         'rars;add' {
-            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
-            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
             [CompletionResult]::new('--password-file', '--password-file', [CompletionResultType]::ParameterName, 'Read password from file ("-" for stdin); trailing newlines are stripped')
             [CompletionResult]::new('--format', '--format', [CompletionResultType]::ParameterName, 'Target archive format (default: rar50, the modern widely-compatible format)')
             [CompletionResult]::new('--level', '--level', [CompletionResultType]::ParameterName, 'Compression level (0..5; 0 implies --store)')
@@ -213,8 +213,8 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             break
         }
         'rars;a' {
-            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
-            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
             [CompletionResult]::new('--password-file', '--password-file', [CompletionResultType]::ParameterName, 'Read password from file ("-" for stdin); trailing newlines are stripped')
             [CompletionResult]::new('--format', '--format', [CompletionResultType]::ParameterName, 'Target archive format (default: rar50, the modern widely-compatible format)')
             [CompletionResult]::new('--level', '--level', [CompletionResultType]::ParameterName, 'Compression level (0..5; 0 implies --store)')
@@ -258,8 +258,8 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             break
         }
         'rars;delete' {
-            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
-            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
             [CompletionResult]::new('--password-file', '--password-file', [CompletionResultType]::ParameterName, 'Read password from file ("-" for stdin); trailing newlines are stripped')
             [CompletionResult]::new('--temp-dir', '--temp-dir', [CompletionResultType]::ParameterName, 'Directory for temporary compressed payloads')
             [CompletionResult]::new('-T', '-T ', [CompletionResultType]::ParameterName, 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)')
@@ -274,8 +274,8 @@ Register-ArgumentCompleter -Native -CommandName 'rars' -ScriptBlock {
             break
         }
         'rars;d' {
-            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
-            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('-p', '-p', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
+            [CompletionResult]::new('--password', '--password', [CompletionResultType]::ParameterName, 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)')
             [CompletionResult]::new('--password-file', '--password-file', [CompletionResultType]::ParameterName, 'Read password from file ("-" for stdin); trailing newlines are stripped')
             [CompletionResult]::new('--temp-dir', '--temp-dir', [CompletionResultType]::ParameterName, 'Directory for temporary compressed payloads')
             [CompletionResult]::new('-T', '-T ', [CompletionResultType]::ParameterName, 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)')

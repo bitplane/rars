@@ -47,8 +47,8 @@ set edit:completion:arg-completer[rars] = {|@words|
             cand --rar50-scratch-dir 'Directory for RAR5 filtered decoding above the buffering threshold'
             cand --rar50-scratch-bytes 'Maximum temporary bytes for RAR5 scratch decoding'
             cand --rar50-filter-memory-limit 'Maximum workspace per RAR5 scratch filter'
-            cand -p 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
-            cand --password 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
+            cand -p 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
+            cand --password 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
             cand --password-file 'Read password from file ("-" for stdin); trailing newlines are stripped'
             cand --threads 'Worker threads for parallel compression and extraction (default: all available cores)'
             cand --progress 'When to report progress on stderr; info has none to report'
@@ -61,8 +61,8 @@ set edit:completion:arg-completer[rars] = {|@words|
             cand --version 'Print version'
         }
         &'rars;test'= {
-            cand -p 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
-            cand --password 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
+            cand -p 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
+            cand --password 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
             cand --password-file 'Read password from file ("-" for stdin); trailing newlines are stripped'
             cand --legacy-name-encoding 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)'
             cand --max-rar50-buffered-member-bytes 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)'
@@ -85,8 +85,8 @@ set edit:completion:arg-completer[rars] = {|@words|
             cand --version 'Print version'
         }
         &'rars;extract'= {
-            cand -p 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
-            cand --password 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
+            cand -p 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
+            cand --password 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
             cand --password-file 'Read password from file ("-" for stdin); trailing newlines are stripped'
             cand --legacy-name-encoding 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)'
             cand --max-rar50-buffered-member-bytes 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)'
@@ -116,8 +116,8 @@ set edit:completion:arg-completer[rars] = {|@words|
             cand --version 'Print version'
         }
         &'rars;x'= {
-            cand -p 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
-            cand --password 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
+            cand -p 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
+            cand --password 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
             cand --password-file 'Read password from file ("-" for stdin); trailing newlines are stripped'
             cand --legacy-name-encoding 'Source encoding for legacy names without Unicode (e.g. cp850 or detect)'
             cand --max-rar50-buffered-member-bytes 'Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)'
@@ -147,8 +147,8 @@ set edit:completion:arg-completer[rars] = {|@words|
             cand --version 'Print version'
         }
         &'rars;repair'= {
-            cand -p 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
-            cand --password 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
+            cand -p 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
+            cand --password 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
             cand --password-file 'Read password from file ("-" for stdin); trailing newlines are stripped'
             cand --threads 'Worker threads for parallel compression and extraction (default: all available cores)'
             cand --progress 'When to report progress on stderr; info has none to report'
@@ -159,8 +159,8 @@ set edit:completion:arg-completer[rars] = {|@words|
             cand --version 'Print version'
         }
         &'rars;add'= {
-            cand -p 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
-            cand --password 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
+            cand -p 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
+            cand --password 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
             cand --password-file 'Read password from file ("-" for stdin); trailing newlines are stripped'
             cand --format 'Target archive format (default: rar50, the modern widely-compatible format)'
             cand --level 'Compression level (0..5; 0 implies --store)'
@@ -203,8 +203,8 @@ set edit:completion:arg-completer[rars] = {|@words|
             cand --version 'Print version'
         }
         &'rars;a'= {
-            cand -p 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
-            cand --password 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
+            cand -p 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
+            cand --password 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
             cand --password-file 'Read password from file ("-" for stdin); trailing newlines are stripped'
             cand --format 'Target archive format (default: rar50, the modern widely-compatible format)'
             cand --level 'Compression level (0..5; 0 implies --store)'
@@ -247,8 +247,8 @@ set edit:completion:arg-completer[rars] = {|@words|
             cand --version 'Print version'
         }
         &'rars;delete'= {
-            cand -p 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
-            cand --password 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
+            cand -p 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
+            cand --password 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
             cand --password-file 'Read password from file ("-" for stdin); trailing newlines are stripped'
             cand --temp-dir 'Directory for temporary compressed payloads'
             cand -T 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)'
@@ -262,8 +262,8 @@ set edit:completion:arg-completer[rars] = {|@words|
             cand --version 'Print version'
         }
         &'rars;d'= {
-            cand -p 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
-            cand --password 'Archive password (visible in process list — prefer --password-file or the TTY prompt)'
+            cand -p 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
+            cand --password 'Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)'
             cand --password-file 'Read password from file ("-" for stdin); trailing newlines are stripped'
             cand --temp-dir 'Directory for temporary compressed payloads'
             cand -T 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)'

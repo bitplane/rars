@@ -79,16 +79,25 @@ fn files_from_reads_the_list_from_stdin() {
 }
 
 #[test]
-fn files_from_and_password_file_cannot_both_read_stdin() {
+fn files_from_and_a_password_cannot_both_read_stdin() {
     let root = scratch::case("add-files-from-stdin-twice");
-    let output = rars()
-        .args(["a", "-T", "-", "--password-file", "-"])
-        .arg(root.join("out.rar"))
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(!root.join("out.rar").exists());
+    for command in ["add", "delete"] {
+        for flag in ["--password-file", "--password"] {
+            let output = rars()
+                .args([command, "-T", "-", flag, "-"])
+                .arg(root.join("out.rar"))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{command}: {stderr}");
+            assert!(
+                stderr.contains(&format!("--files-from and {flag} cannot both read stdin")),
+                "{command}: {stderr}"
+            );
+            assert!(!root.join("out.rar").exists());
+        }
+    }
 }
 
 #[test]

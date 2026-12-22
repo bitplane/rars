@@ -73,7 +73,7 @@ pub(crate) enum Command {
 
 #[derive(Args)]
 pub(crate) struct PasswordArgs {
-    /// Archive password (visible in process list — prefer --password-file or the TTY prompt)
+    /// Archive password, or "-" to read it from stdin (visible in process list — prefer --password-file or the TTY prompt)
     #[arg(short = 'p', long, value_name = "PASSWORD")]
     pub password: Option<String>,
     /// Read password from file ("-" for stdin); trailing newlines are stripped
