@@ -116,6 +116,7 @@ impl Shared {
                 &self.extract_options(),
                 &[run],
                 &made,
+                &mut |_| Ok(()),
             )
             .map(|extracted| extracted.paths.into_iter().next())
         };
@@ -137,7 +138,7 @@ impl Shared {
     }
 
     // A link's path on disk, which unlike any other member's may be a symbolic link already.
-    fn link_path(&self, stored: &Path) -> crate::Result<PathBuf> {
+    pub(super) fn link_path(&self, stored: &Path) -> crate::Result<PathBuf> {
         let parent = stored.parent().filter(|parent| parent != &Path::new(""));
         let parent = match parent {
             Some(parent) => crate::filename::checked_output_path(&self.out_dir, parent)?,

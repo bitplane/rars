@@ -10,12 +10,12 @@ use crate::output_links::{
 use crate::output_staging::{check_symlink_at_destination, refused_output};
 use crate::output_staging::{ExtractionStaging, FileIdentity, OverwritePolicy};
 use crate::output_tree::{OutputTree, TreeEntry};
-#[cfg(any(unix, windows))]
-pub(crate) use dir::extract_volume_runs;
 pub use dir::{
     extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
     Stopped,
 };
+#[cfg(any(unix, windows))]
+pub(crate) use dir::{extract_volume_runs, Listed};
 pub use publisher::{Ended, OutputKind, PublishReport, Uncreated, UncreatedReport};
 use publisher::{InPlace, Pending, Publisher, Staged, Unpublished};
 use staged::open_output_writer;

@@ -740,3 +740,26 @@ def test_a_closed_extraction_refuses_every_call_but_close(tmp_path):
             call()
     mapped[0].close()
     extraction.close()
+
+
+def test_closing_ends_an_extract_rest_that_waits_for_bytes(tmp_path):
+    text = b"compressible " * 200 + contents(5000, 21)
+    volumes, _ = build(tmp_path, [("a.bin", text)], level=3, volume_size=1000)
+    extraction = rars.MappedExtraction(tmp_path / "out")
+    volume = extraction.volume(tmp_path / "set.part1.rar")
+    volume.write(volumes[0], 0)
+    assert extraction.status().stop is not None
+    raised = []
+
+    def extract():
+        with pytest.raises(ValueError) as error:
+            extraction.extract_rest()
+        raised.append(error)
+
+    thread = threading.Thread(target=extract)
+    thread.start()
+    thread.join(0.1)
+    assert thread.is_alive()
+    extraction.close()
+    thread.join(10)
+    assert not thread.is_alive() and raised

@@ -22,6 +22,7 @@ const TEMPORARY_DIR: &str = ".rars-mapped";
 const COPY_CHUNK: u64 = 1 << 20;
 const JOURNAL_SUFFIX: &str = ".rars-journal";
 const SPILL_SUFFIX: &str = ".rars-spill";
+const EXTRACTED_SUFFIX: &str = ".rars-extracted";
 const DEFAULT_HOLD_BUDGET: u64 = 256 << 20;
 
 /// Extracts stored members while their volumes arrive, so no volume is ever written whole.
@@ -163,6 +164,8 @@ struct Shared {
     state: Mutex<State>,
     // Told, with `state`, of every write that landed and of the extraction being sealed.
     arrived: Condvar,
+    // A read gave up on bytes that will not arrive, since `extract_rest` began.
+    starved: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     refuse_reservations: std::sync::atomic::AtomicBool,
     // Between a copy taking its bytes and writing them.
@@ -201,6 +204,7 @@ struct State {
     unfinished: VecDeque<Work>,
     stop: Option<StopReason>,
     finished: bool,
+    closed: bool,
     complete: bool,
     // The journals are deleted: on completion while volumes arrive, else on `close`.
     released: bool,
@@ -307,6 +311,7 @@ struct Unmapped {
     archives: Vec<crate::Archive>,
     // The volumes after those, as they arrive.
     arriving: Arriving,
+    first: VolumeId,
     // The runs of members the map did not place: those it does not know, and those it
     // knows only part of. The last goes on to the end of the set.
     runs: Vec<crate::volume_extract::VolumeSelection>,
@@ -371,6 +376,7 @@ impl MappedExtraction {
                 linking: Mutex::default(),
                 state: Mutex::new(State::default()),
                 arrived: Condvar::new(),
+                starved: Default::default(),
                 #[cfg(test)]
                 refuse_reservations: Default::default(),
                 #[cfg(test)]
@@ -530,32 +536,72 @@ impl MappedExtraction {
     /// May be called as soon as the set stops: it waits for the bytes it needs, so it is for a
     /// thread that writes no volume. It returns once the set's last volume is extracted. RAR 1.3
     /// to 2.x volumes don't say which is last, nor how long they are, so a set of those also
-    /// waits for [`finish`](Self::finish). Bytes still missing then are an error.
-    /// An error leaves none of it in place, so it may be called again after a repair.
+    /// waits for [`finish`](Self::finish).
+    ///
+    /// Bytes still missing once `finish` or [`close`](Self::close) is called are an
+    /// [`Error::InvalidArgument`]. After that or any other error nothing it extracted is
+    /// left, and it may be called again once the bytes missing or damaged are written.
     pub fn extract_rest(&self) -> crate::Result<crate::ExtractedDir> {
         let _extracting = self
             .shared
             .extracting
             .lock()
             .expect("mapped extraction lock poisoned");
-        self.shared.lock().flush()?;
-        self.shared
-            .retry()
-            .map_err(|error| Error::from(error.error))?;
-        Shared::recheck(&self.shared);
-        let mut rest = Shared::unmapped(&self.shared)?;
-        Shared::link_if(&self.shared, State::links_ready, &Missing::Wait)?;
-        let options = self.shared.extract_options();
-        let made = self.shared.lock().made();
+        let shared = &self.shared;
+        shared
+            .starved
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut state = shared.lock();
+            if state.extracted_rest {
+                return Err(Error::InvalidArgument("the rest is already extracted"));
+            }
+            state.flush()?;
+        }
+        shared.retry().map_err(|error| Error::from(error.error))?;
+        Shared::recheck(shared);
+        let extracted = self.extract_unmapped();
+        if extracted.is_err() && shared.starved.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::InvalidArgument(
+                "the extraction was finished or closed before every byte arrived",
+            ));
+        }
+        let extracted = extracted?;
+        Shared::complete(shared, true)?;
+        Ok(extracted)
+    }
+
+    fn extract_unmapped(&self) -> crate::Result<crate::ExtractedDir> {
+        let shared = &self.shared;
+        let mut rest = Shared::unmapped(shared)?;
+        Shared::link_if(shared, State::links_ready, &Missing::Wait)?;
+        let made = shared.lock().made();
+        let listed = shared.lock().extracted_list(shared, rest.first);
+        // What a run cut off by a crash put in place.
+        shared.remove_extracted(&listed, &made)?;
+        let mut list = File::create(&listed)?;
         let extracted = crate::extract_dir::extract_volume_runs_to_dir(
             &rest.archives,
             &mut rest.arriving,
-            &self.shared.out_dir,
-            &options,
+            &shared.out_dir,
+            &shared.extract_options(),
             &rest.runs,
             &made,
-        )?;
-        let mut state = self.shared.lock();
+            &mut |stored| {
+                let mut name = crate::filename::native_bytes(stored.as_os_str())?.to_vec();
+                name.push(0);
+                Ok(io::Write::write_all(&mut list, &name)?)
+            },
+        );
+        drop(list);
+        let extracted = match extracted {
+            Ok(extracted) => extracted,
+            Err(error) => {
+                shared.remove_extracted(&listed, &made)?;
+                return Err(error);
+            }
+        };
+        let mut state = shared.lock();
         for member in rest.partial {
             // Done, so a late write into its range no longer opens an output.
             let output = state.outputs.entry(member).or_default();
@@ -566,18 +612,25 @@ impl MappedExtraction {
             }
         }
         state.extracted_rest = true;
-        drop(state);
-        Shared::complete(&self.shared, true)?;
         Ok(extracted)
     }
 
     /// Lets go of held bytes, which a restart reports as not received, and of a complete
     /// set's journals. With `remove`, deletes temporary outputs and journals, for a
-    /// download that is deleted.
+    /// download that is deleted. An [`extract_rest`](Self::extract_rest) under way ends
+    /// first, with an error.
     pub fn close(&self, remove: bool) -> crate::Result<()> {
+        // While reads still work, as they end once it is closed.
         if !remove {
             Shared::recheck(&self.shared);
         }
+        self.shared.lock().closed = true;
+        self.shared.arrived.notify_all();
+        let _extracting = self
+            .shared
+            .extracting
+            .lock()
+            .expect("mapped extraction lock poisoned");
         let mut state = self.shared.lock();
         if state.complete && !state.released {
             return Ok(state.release(&self.shared)?);
@@ -587,6 +640,7 @@ impl MappedExtraction {
             return Ok(state.flush()?);
         }
         state.remove_link_data()?;
+        state.remove_extracted_lists(&self.shared)?;
         for output in state.outputs.values_mut() {
             output.file = None;
             if let (false, Some(path)) =
@@ -996,11 +1050,13 @@ impl Shared {
         let mut archives: Vec<crate::Archive> = Vec::new();
         let mut runs: Vec<crate::volume_extract::VolumeSelection> = Vec::new();
         let mut partial = Vec::new();
+        let mut first = None;
         let mut open = false;
         while !open || !by_volume.is_empty() {
             let Some((id, archive)) = arriving.volume()? else {
                 break;
             };
+            first.get_or_insert(id);
             let mapped = by_volume.remove(&id).unwrap_or_default();
             let mut ordinal = 0;
             for (file, member) in archive.members().enumerate() {
@@ -1039,6 +1095,7 @@ impl Shared {
         Ok(Unmapped {
             archives,
             arriving,
+            first: first.ok_or(Error::InvalidHeader("volume set is empty"))?,
             runs,
             partial,
         })
@@ -1120,6 +1177,30 @@ impl Shared {
         }
         linked?;
         shared.lock().complete_if_done(shared, finished)
+    }
+
+    // Removes the files and links `listed` names, but for what the map put in place itself.
+    fn remove_extracted(&self, listed: &Path, made: &[(PathBuf, PathBuf)]) -> crate::Result<()> {
+        let names = match fs::read(listed) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            names => names?,
+        };
+        // The last is cut short if writing it was, and then nothing was put there.
+        for name in names.split_inclusive(|&byte| byte == 0) {
+            let Some(name) = name.strip_suffix(&[0]) else {
+                break;
+            };
+            let stored = Path::new(crate::filename::native_str(name)?);
+            if made.iter().any(|(made, _)| made == stored) {
+                continue;
+            }
+            let path = self.link_path(stored)?;
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir()) {
+                fs::remove_file(&path)?;
+            }
+        }
+        remove_if_present(listed)?;
+        Ok(())
     }
 
     // Member data an earlier run placed is trusted only once its output is seen to hold it.
@@ -2626,8 +2707,24 @@ impl State {
         }
     }
 
+    // Named by the set's first volume, as sets can share an admin directory.
+    fn extracted_list(&self, shared: &Shared, first: VolumeId) -> PathBuf {
+        let journal = &self.volumes[first.index()].journal;
+        shared
+            .admin
+            .join(format!("{}{EXTRACTED_SUFFIX}", journal.identity()))
+    }
+
+    fn remove_extracted_lists(&self, shared: &Shared) -> io::Result<()> {
+        for index in 0..self.volumes.len() {
+            remove_if_present(&self.extracted_list(shared, VolumeId::from_index(index)))?;
+        }
+        Ok(())
+    }
+
     fn release(&mut self, shared: &Shared) -> io::Result<()> {
         self.remove_link_data()?;
+        self.remove_extracted_lists(shared)?;
         self.let_go();
         for volume in &mut self.volumes {
             volume.journal.remove()?;
@@ -3105,6 +3202,9 @@ impl Arriving {
         let shared = Arc::clone(&self.shared);
         let mut state = shared.lock();
         let (id, len) = loop {
+            if state.closed {
+                return Err(shared.starve().into());
+            }
             self.read_headers(&mut state)?;
             if self.ends_before(self.position) {
                 return Ok(None);
@@ -3127,7 +3227,7 @@ impl Arriving {
                 if placed && self.headers.last_volume().is_none() {
                     return Ok(None);
                 }
-                return Err(sealed().into());
+                return Err(shared.starve().into());
             }
             state = shared
                 .arrived
@@ -3238,8 +3338,12 @@ impl Iterator for Arriving {
     }
 }
 
-fn sealed() -> io::Error {
-    io::Error::other("the extraction was finished before every byte arrived")
+impl Shared {
+    fn starve(&self) -> io::Error {
+        self.starved
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        io::Error::other("the extraction was finished or closed before every byte arrived")
+    }
 }
 
 // What a read does whose first byte has not arrived.
@@ -3267,6 +3371,9 @@ impl io::Read for VolumeReader {
         }
         let mut state = self.shared.lock();
         let to = loop {
+            if state.closed {
+                return Err(self.shared.starve());
+            }
             let to = state.received_to(self.id, self.pos, end);
             if to > self.pos {
                 break to;
@@ -3276,7 +3383,7 @@ impl io::Read for VolumeReader {
                 return Err(io::Error::other("volume bytes have not arrived"));
             }
             if state.finished {
-                return Err(sealed());
+                return Err(self.shared.starve());
             }
             #[cfg(all(test, feature = "parallel"))]
             assert!(

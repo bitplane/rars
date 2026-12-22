@@ -3784,6 +3784,171 @@ fn a_filtered_rar_2_9_archive_is_extracted_while_it_arrives() {
     }
 }
 
+fn stopping_sets() -> Vec<Set> {
+    [ArchiveVersion::Rar50, ArchiveVersion::Rar29]
+        .into_iter()
+        .flat_map(|version| [false, true].map(|solid| (version, solid)))
+        .map(|(version, solid)| {
+            let volumes = build(version, &arriving_members(), 800, |builder| {
+                builder.store(false).solid(solid)
+            });
+            let names = volume_names(version, &volumes);
+            Set::new("mapped-sealed", volumes, names)
+        })
+        .collect()
+}
+
+// Every file in the output directory but those the map put there itself.
+fn extracted_files(set: &Set, extraction: &MappedExtraction) -> Vec<PathBuf> {
+    let mapped: Vec<PathBuf> = extraction
+        .status()
+        .members
+        .into_iter()
+        .filter_map(|member| match member.state {
+            MemberState::Verified(path) => path,
+            _ => None,
+        })
+        .collect();
+    tree(&set.out())
+        .into_iter()
+        .filter(|(path, (contents, ..))| {
+            contents.is_some() && !mapped.contains(&set.out().join(path))
+        })
+        .map(|(path, _)| path)
+        .collect()
+}
+
+const STARVED: &str = "the extraction was finished or closed before every byte arrived";
+
+#[test]
+fn finishing_ends_a_decode_that_waits_and_it_can_be_done_again() {
+    for set in stopping_sets() {
+        let (extraction, mapped) = set.open();
+        let missing = set.volumes.len() - 2;
+        let hole = 200..260;
+        for (index, volume) in set.volumes.iter().enumerate() {
+            if index != missing {
+                mapped[index].write_at(0, volume).unwrap();
+            }
+        }
+        let volume = &set.volumes[missing];
+        mapped[missing].write_at(0, &volume[..hole.start]).unwrap();
+        mapped[missing]
+            .write_at(hole.end as u64, &volume[hole.end..])
+            .unwrap();
+        std::thread::scope(|scope| {
+            let rest = scope.spawn(|| extraction.extract_rest());
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!rest.is_finished());
+            extraction.finish().unwrap();
+            let error = rest.join().unwrap().unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidArgument(STARVED)),
+                "{error:?}"
+            );
+        });
+        assert_eq!(extracted_files(&set, &extraction), Vec::<PathBuf>::new());
+        assert!(extraction.extract_rest().is_err());
+
+        mapped[missing]
+            .write_at(hole.start as u64, &volume[hole])
+            .unwrap();
+        extraction.extract_rest().unwrap();
+
+        assert!(extraction.status().complete);
+        assert_eq!(tree(&set.out()), set.expected());
+        assert!(extraction.extract_rest().is_err());
+        extraction.close(false).unwrap();
+        assert_eq!(set.volume_files_left(), 0);
+    }
+}
+
+#[test]
+fn a_damaged_member_past_the_stop_is_named_and_extracts_once_repaired() {
+    for set in stopping_sets() {
+        let (extraction, mapped) = set.open();
+        let index = set.volumes.len() - 2;
+        let at = 300;
+        for (volume, bytes) in mapped.iter().zip(&set.volumes) {
+            volume.write_at(0, bytes).unwrap();
+        }
+        mapped[index]
+            .write_at(at as u64, &[!set.volumes[index][at]])
+            .unwrap();
+
+        let error = extraction.extract_rest().unwrap_err();
+
+        assert!(
+            crate::output_staging::failed_entry_name(&error).is_some(),
+            "{error:?}"
+        );
+        assert_eq!(extracted_files(&set, &extraction), Vec::<PathBuf>::new());
+        let mut read = [0];
+        mapped[index].read_at(at as u64, &mut read).unwrap();
+        assert_eq!(read[0], !set.volumes[index][at]);
+        mapped[index]
+            .write_at(at as u64, &set.volumes[index][at..=at])
+            .unwrap();
+        extraction.extract_rest().unwrap();
+        assert!(extraction.status().complete);
+        assert_eq!(tree(&set.out()), set.expected());
+    }
+}
+
+#[test]
+fn closing_ends_a_decode_that_waits() {
+    for set in stopping_sets() {
+        for remove in [false, true] {
+            let (extraction, mapped) = set.open();
+            for (volume, bytes) in mapped.iter().zip(&set.volumes).take(set.volumes.len() - 1) {
+                volume.write_at(0, bytes).unwrap();
+            }
+            std::thread::scope(|scope| {
+                let rest = scope.spawn(|| extraction.extract_rest());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(!rest.is_finished());
+                extraction.close(remove).unwrap();
+                assert!(rest.join().unwrap().is_err());
+            });
+            assert_eq!(extracted_files(&set, &extraction), Vec::<PathBuf>::new());
+            assert!(extraction.extract_rest().is_err());
+            if remove {
+                assert_eq!(set.volume_files_left(), 0);
+                assert_eq!(temporaries(&set), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_a_decode_cut_off_by_a_crash_put_in_place_is_extracted_again() {
+    for set in stopping_sets() {
+        let (extraction, mapped) = set.open();
+        for (volume, bytes) in mapped.iter().zip(&set.volumes) {
+            volume.write_at(0, bytes).unwrap();
+        }
+        extraction.finish().unwrap();
+        extraction.extract_rest().unwrap();
+        // The state a crash leaves: outputs in place, some of them, and the list of them still there.
+        assert!(!extracted_files(&set, &extraction).is_empty());
+        fs::remove_file(set.out().join("last.bin")).unwrap();
+        fs::write(set.out().join("mine.txt"), b"mine").unwrap();
+        drop(mapped);
+        drop(extraction);
+
+        let (extraction, mapped) = set.open();
+        let whole: Vec<_> = pieces(&set.volumes, 1 << 20);
+        set.write_unreceived(&mapped, &whole);
+        extraction.extract_rest().unwrap();
+
+        assert!(extraction.status().complete);
+        assert_eq!(fs::read(set.out().join("mine.txt")).unwrap(), b"mine");
+        fs::remove_file(set.out().join("mine.txt")).unwrap();
+        assert_eq!(tree(&set.out()), set.expected());
+        assert_eq!(set.volume_files_left(), 0);
+    }
+}
+
 #[test]
 fn a_stopped_set_missing_a_whole_volume_needs_repair_until_it_is_written() {
     for version in [
@@ -4741,5 +4906,24 @@ fn a_spill_whose_bytes_are_let_go_of_meanwhile_leaves_no_file() {
         assert!(path.exists());
         hold.commit_spill(&spilling, wrote);
         assert!(!path.exists(), "{wrote}");
+    }
+}
+
+#[test]
+fn extract_rest_never_removes_a_file_that_was_there_before_it() {
+    let volumes = build(ArchiveVersion::Rar50, &mixed_members(), 3000, |builder| {
+        builder.store(false)
+    });
+    for name in ["text.txt", "last.bin"] {
+        let set = Set::new("mapped-rest-existing", volumes.clone(), names(&volumes));
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, &pieces(&volumes, 700));
+        extraction.finish().unwrap();
+        fs::write(set.out().join(name), b"not the set's").unwrap();
+
+        for _ in 0..2 {
+            assert!(extraction.extract_rest().is_err(), "{name}");
+            assert_eq!(fs::read(set.out().join(name)).unwrap(), b"not the set's");
+        }
     }
 }

@@ -212,7 +212,10 @@ impl MappedExtraction {
     }
 
     fn extract_rest(&self, py: Python<'_>) -> PyResult<Vec<PathBuf>> {
-        Ok(self.with(py, core::MappedExtraction::extract_rest)?.paths)
+        // Closing waits for the other calls on it, but is what ends this one while it waits for bytes.
+        self.with(py, |_| Ok(()))?;
+        let extracted = py.detach(|| self.extraction.extract_rest());
+        Ok(extracted.map_err(map_error)?.paths)
     }
 
     fn infolist(&self, py: Python<'_>) -> PyResult<Vec<RarInfo>> {

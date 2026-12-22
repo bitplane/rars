@@ -84,6 +84,15 @@ impl<'a> DirExtraction<'a> {
         self.engine.mark_of_the_web(archive, policy);
     }
 
+    #[cfg(any(unix, windows))]
+    fn last_opened(&self) -> (usize, Option<&std::path::Path>) {
+        let last = self.engine.last_opened();
+        (
+            self.engine.opened(),
+            last.map(|output| output.stored.as_path()),
+        )
+    }
+
     /// See [`ExtractEngine::made_before`].
     #[cfg(any(unix, windows))]
     pub(crate) fn made_before(&mut self, made: &[(std::path::PathBuf, std::path::PathBuf)]) {
@@ -368,6 +377,81 @@ impl<O: Outputs> Outputs for PublishInline<'_, O> {
 
     fn opens_in_parallel(&mut self, _: bool) {
         self.lock().opens_in_parallel(true);
+    }
+}
+
+/// Names each file and link to `list`, by stored path, before it is put in place.
+#[cfg(any(unix, windows))]
+pub(crate) struct Listed<'o, 'a> {
+    pub(crate) outputs: &'o Mutex<DirExtraction<'a>>,
+    pub(crate) list: &'o mut (dyn FnMut(&std::path::Path) -> crate::Result<()> + Send),
+}
+
+#[cfg(any(unix, windows))]
+impl Listed<'_, '_> {
+    fn listing<T>(
+        &mut self,
+        open: impl FnOnce(&mut DirExtraction<'_>) -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        let mut outputs = self.outputs.lock().expect("outputs lock poisoned");
+        let (before, _) = outputs.last_opened();
+        let opened = open(&mut outputs)?;
+        if let (after, Some(stored)) = outputs.last_opened() {
+            if after > before {
+                (self.list)(stored)?;
+            }
+        }
+        Ok(opened)
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Outputs for Listed<'_, '_> {
+    fn open(&mut self, meta: &crate::ExtractedEntryMeta) -> crate::Result<Box<dyn Write + Send>> {
+        if meta.is_directory {
+            return self
+                .outputs
+                .lock()
+                .expect("outputs lock poisoned")
+                .open(meta);
+        }
+        self.listing(|outputs| outputs.open(meta))
+    }
+
+    fn settle(&mut self, outcome: Settled) -> crate::Result<()> {
+        self.outputs
+            .lock()
+            .expect("outputs lock poisoned")
+            .settle(outcome)
+    }
+
+    fn link(
+        &mut self,
+        meta: &crate::ExtractedEntryMeta,
+        link: ExtractedLink<'_>,
+    ) -> crate::Result<()> {
+        self.listing(|outputs| outputs.link(meta, link))
+    }
+
+    fn can_open_ahead(&self) -> bool {
+        self.outputs
+            .lock()
+            .expect("outputs lock poisoned")
+            .can_open_ahead()
+    }
+
+    fn written_elsewhere(&mut self, elsewhere: bool) {
+        self.outputs
+            .lock()
+            .expect("outputs lock poisoned")
+            .written_elsewhere(elsewhere);
+    }
+
+    fn opens_in_parallel(&mut self, parallel: bool) {
+        self.outputs
+            .lock()
+            .expect("outputs lock poisoned")
+            .opens_in_parallel(parallel);
     }
 }
 
