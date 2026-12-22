@@ -254,6 +254,52 @@ fn adding_to_an_encrypted_archive_needs_its_password() {
 }
 
 #[test]
+fn an_archive_with_encrypted_headers_keeps_its_comment_hidden() {
+    for format in ["rar29", "rar40", "rar50"] {
+        let root = scratch::case(&format!("add-encrypted-comment-{format}"));
+        inputs(&root);
+        let archive = root.join("out.rar");
+        let add = |settings: &[&str], input: &str| {
+            succeeded(
+                rars()
+                    .current_dir(root.join("src"))
+                    .args(["a", "--password", "secret"])
+                    .args(settings)
+                    .arg(&archive)
+                    .arg(input)
+                    .output()
+                    .unwrap(),
+            );
+        };
+        let check = |comment: &[u8]| {
+            let bytes = fs::read(&archive).unwrap();
+            assert!(!bytes.windows(comment.len()).any(|part| part == comment));
+            assert!(rars::ArchiveReader::read(&bytes).is_err(), "{format}");
+            let options = rars::ArchiveReadOptions::with_password(b"secret");
+            let read = rars::ArchiveReader::read_owned_with_options(bytes, options).unwrap();
+            assert_eq!(
+                read.comment(Some(b"secret")).unwrap().as_deref(),
+                Some(comment),
+                "{format}"
+            );
+        };
+        let settings = [
+            "--format",
+            format,
+            "--encrypt-headers",
+            "--comment",
+            "first note",
+        ];
+        add(&settings, "one.txt");
+        check(b"first note");
+        add(&[], "two.txt");
+        check(b"first note");
+        add(&["--comment", "second note"], "sub");
+        check(b"second note");
+    }
+}
+
+#[test]
 fn adding_gives_the_same_bytes_at_any_thread_count() {
     // A solid archive is coded again; a non-solid one keeps its packed data.
     for (case, settings) in [

@@ -137,13 +137,30 @@ fn rar29_comments_are_plain_cmt_blocks_without_header_encryption() {
 }
 
 #[test]
-fn rar29_header_encrypted_comment_has_a_data_salt_of_its_own() {
+fn header_encrypted_comment_has_a_data_salt_of_its_own() {
     let data = noise(3000);
-    for bytes in single_archives(ArchiveVersion::Rar29, Some(PASSWORD), true, &data) {
+    for (target, bytes) in [
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar30,
+        ArchiveVersion::Rar40,
+    ]
+    .into_iter()
+    .flat_map(|target| {
+        single_archives(target, Some(PASSWORD), true, &data)
+            .into_iter()
+            .map(move |bytes| (target, bytes))
+    }) {
         let archive = Archive::parse_with_password(&bytes, Some(PASSWORD)).unwrap();
         assert!(archive.main.has_encrypted_headers());
         assert_eq!(archive.main.flags & MHD_COMMENT, 0);
-        let cmt = first_block_cmt(&archive);
+        let cmt = if target == ArchiveVersion::Rar29 {
+            first_block_cmt(&archive)
+        } else {
+            archive
+                .new_subs()
+                .find(|sub| sub.kind == NewSubKind::ArchiveComment)
+                .expect("a CMT block")
+        };
         assert_ne!(cmt.file.block.flags & FHD_PASSWORD, 0);
         let comment_salt = cmt.file.salt.expect("the comment data is encrypted");
         let header_salt = &bytes[MARK_AND_MAIN..MARK_AND_MAIN + 8];
@@ -190,9 +207,8 @@ fn legacy_cmt_comments_go_in_the_first_volume_only() {
                     .find(|sub| sub.kind == NewSubKind::ArchiveComment)
                     .expect("a CMT block in the first volume")
             };
-            let rar29_hp = target == ArchiveVersion::Rar29 && header_encryption;
-            assert_eq!(cmt.file.salt.is_some(), rar29_hp, "{label}");
-            if rar29_hp {
+            assert_eq!(cmt.file.salt.is_some(), header_encryption, "{label}");
+            if header_encryption {
                 let header_salt = &set[0][MARK_AND_MAIN..MARK_AND_MAIN + 8];
                 let member_salt = archives[0].files().next().unwrap().salt.unwrap();
                 let comment_salt = cmt.file.salt.unwrap();

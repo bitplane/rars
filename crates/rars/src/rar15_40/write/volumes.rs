@@ -254,7 +254,7 @@ pub(super) fn split_members(
             archive_comment,
             options,
             header_key.get(),
-            header_comment_password(options.target, header_password),
+            header_password,
             &mut DataKeys::default(),
         )?;
         VolumePacker::new(

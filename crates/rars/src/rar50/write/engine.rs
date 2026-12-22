@@ -254,6 +254,7 @@ fn total_input_size(entries: &[ArchiveEntry]) -> Result<u64> {
 /// member: the header key, each member's source and the operation's progress.
 struct Setup<'a> {
     write_keys: WriteKeys<'a>,
+    header_password: Option<&'a [u8]>,
     header_keys: Option<HeaderEncryptionKeys>,
     sources: Vec<crate::EntrySource>,
     total_input: u64,
@@ -266,16 +267,18 @@ impl<'a> Setup<'a> {
             super::validate_entry(entry)?;
         }
         let mut write_keys = WriteKeys::default();
-        let header_keys = if plan.header_encrypted {
-            let password = header_encryption_password(
+        let header_password = if plan.header_encrypted {
+            Some(header_encryption_password(
                 plan.header_password
                     .into_iter()
                     .chain(entries.iter().filter_map(|entry| entry.password.as_deref())),
-            )?;
-            Some(header_encryption_keys(&mut write_keys, password)?)
+            )?)
         } else {
             None
         };
+        let header_keys = header_password
+            .map(|password| header_encryption_keys(&mut write_keys, password))
+            .transpose()?;
         let sources = entries.iter().map(|entry| entry.source.clone()).collect();
         let total_input = total_input_size(entries)?;
         let work = WorkTracker::operation(
@@ -286,6 +289,7 @@ impl<'a> Setup<'a> {
         );
         Ok(Self {
             write_keys,
+            header_password,
             header_keys,
             sources,
             total_input,
@@ -324,6 +328,7 @@ pub(super) fn write_archive<'a>(
     let quick_open_patched_in = plan.quick_open && in_order;
     let Setup {
         mut write_keys,
+        header_password,
         header_keys,
         sources,
         total_input,
@@ -471,6 +476,7 @@ pub(super) fn write_archive<'a>(
     if let Some(comment) = &plan.archive_comment {
         leading.push(prepare_comment(
             comment,
+            header_password,
             &mut write_keys,
             header_keys.as_ref(),
             resources,
@@ -1345,20 +1351,20 @@ fn producer_block(
     })
 }
 
+/// A comment without a password of its own is encrypted along with the headers.
 fn prepare_comment<'a>(
     comment: &ArchiveCommentPlan<'a>,
+    header_password: Option<&'a [u8]>,
     write_keys: &mut WriteKeys<'a>,
     header_keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<PreparedBlock<'a>> {
-    match comment {
-        ArchiveCommentPlan::Plain(data) => {
-            let mut block = stored_service_block(b"CMT", data, &[], header_keys, resources)?;
-            // Plain comments are listed by quick-open; encrypted ones are not.
-            block.quick_open_cached = header_keys.is_none();
-            Ok(block)
-        }
-        ArchiveCommentPlan::Encrypted { data, password } => encrypted_service_block(
+    let (data, password) = match *comment {
+        ArchiveCommentPlan::Plain(data) => (data, header_password),
+        ArchiveCommentPlan::Encrypted { data, password } => (data, Some(password)),
+    };
+    match password {
+        Some(password) => encrypted_service_block(
             b"CMT",
             data,
             &[],
@@ -1367,6 +1373,12 @@ fn prepare_comment<'a>(
             header_keys,
             resources,
         ),
+        None => {
+            let mut block = stored_service_block(b"CMT", data, &[], header_keys, resources)?;
+            // Plain comments are listed by quick-open; encrypted ones are not.
+            block.quick_open_cached = true;
+            Ok(block)
+        }
     }
 }
 
@@ -3018,6 +3030,7 @@ pub(super) fn write_volumes<'a>(
     }
     let Setup {
         mut write_keys,
+        header_password: _,
         header_keys,
         sources,
         total_input,

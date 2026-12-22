@@ -6119,7 +6119,51 @@ fn streaming_writer_handles_solid_encrypted_headers_and_recovery_together() {
     );
 }
 
-#[cfg(all(feature = "write", feature = "recovery", feature = "encryption"))]
+/// The service has the shape of the one RAR wrote in
+/// `rar50/header_encrypted_comment.rar`.
+#[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
+fn encrypted_headers_encrypt_the_comment_as_rar_does() {
+    let made_by_rar = std::fs::read(fixture("rar50/header_encrypted_comment.rar")).unwrap();
+    let made_by_rar = Archive::parse_with_password(&made_by_rar, Some(b"password")).unwrap();
+    for quick_open in [false, true] {
+        let mut builder = rars::Builder::new(ArchiveVersion::Rar50)
+            .password(Some(b"password".to_vec()))
+            .header_encryption(true)
+            .quick_open(quick_open)
+            .comment(Some(b"Encrypted archive note.\n".to_vec()));
+        builder
+            .add_bytes(b"hello.txt".to_vec(), b"hello".repeat(50), None, None)
+            .unwrap();
+        let bytes = builder.to_bytes().unwrap();
+        let ours = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
+        let [ours, theirs] = [&ours, &made_by_rar].map(|archive| {
+            archive
+                .services()
+                .find(|service| service.name == b"CMT")
+                .unwrap()
+        });
+        assert!(ours.encrypted && theirs.encrypted);
+        assert_eq!(ours.file_flags, theirs.file_flags);
+        assert_eq!(ours.compression_info, theirs.compression_info);
+        assert_eq!(ours.hash.is_some(), theirs.hash.is_some());
+        let [ours, theirs] = [ours, theirs].map(|service| service.encryption.as_ref().unwrap());
+        assert_eq!(ours.kdf_count, theirs.kdf_count);
+
+        let label = format!("rar50-hp-comment-{quick_open}");
+        let Some(output) = reference_test_archive_with_password(&label, &bytes, "password") else {
+            continue;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("Encrypted archive note."),
+            "the reference tool rejected {label}\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn reference_test_archive_with_password(
     label: &str,
     archive: &[u8],

@@ -373,8 +373,8 @@ impl Builder {
         self
     }
 
-    /// Encrypt the headers as well as the data, hiding the member names. Needs
-    /// a password.
+    /// Encrypt the headers as well as the data, hiding the member names and
+    /// the archive comment. Needs a password.
     pub fn header_encryption(mut self, encrypt: bool) -> Self {
         self.encrypt_headers = encrypt;
         self
@@ -867,7 +867,9 @@ impl Builder {
         Ok(self)
     }
 
-    /// Encrypt only the archive comment with this password.
+    /// Encrypt the archive comment with this password, whether or not anything
+    /// else is encrypted. Without one, the comment is encrypted only along with
+    /// the headers, under their password.
     pub fn archive_comment_password(mut self, password: Option<Vec<u8>>) -> Self {
         self.comment_password = password;
         self
