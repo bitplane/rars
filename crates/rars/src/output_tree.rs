@@ -405,11 +405,18 @@ mod imp {
     }
 
     /// Whether a rename failed for want of support rather than because of what is there.
-    fn unsupported(error: &std::io::Error) -> bool {
-        matches!(
-            error.raw_os_error().map(Errno::from_raw_os_error),
-            Some(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)
-        )
+    pub(super) fn unsupported(error: &std::io::Error) -> bool {
+        // Linux has one number for the last two, which a pattern can't name twice.
+        let without = [
+            Errno::XDEV,
+            Errno::INVAL,
+            Errno::NOSYS,
+            Errno::OPNOTSUPP,
+            Errno::NOTSUP,
+        ];
+        error
+            .raw_os_error()
+            .is_some_and(|error| without.contains(&Errno::from_raw_os_error(error)))
     }
 
     fn timespec(time: SystemTime) -> Timespec {
@@ -882,6 +889,18 @@ mod unsupported {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_rename_the_file_system_lacks_is_told_from_one_that_failed() {
+        use rustix::io::Errno;
+        // macOS numbers the first two apart.
+        for lacks in [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS, Errno::INVAL] {
+            assert!(imp::unsupported(&lacks.into()), "{lacks}");
+        }
+        for failed in [Errno::EXIST, Errno::ACCESS, Errno::NOSPC] {
+            assert!(!imp::unsupported(&failed.into()), "{failed}");
+        }
+    }
 
     #[test]
     fn walks_refuse_symlinks_and_the_forbidden_directory() {
