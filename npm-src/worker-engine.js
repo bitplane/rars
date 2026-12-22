@@ -77,6 +77,14 @@ function metadata(archive, password, options) {
     info.free();
     return entry;
   });
+  // The members can be read without the comment, and readComment() throws the reason. The
+  // caller's own limits still apply to opening.
+  let comment;
+  try {
+    comment = archive.readComment(password, options);
+  } catch (error) {
+    if (error?.code === "RESOURCE_LIMIT") throw error;
+  }
   return {
     entries,
     family: archive.family,
@@ -87,7 +95,7 @@ function metadata(archive, password, options) {
     isFirstVolume: archive.isFirstVolume,
     volumeNaming: archive.volumeNaming,
     legacyNameEncoding: archive.legacyNameEncoding ?? null,
-    comment: archive.readComment(password, options),
+    comment,
     truncation: archive.truncation(),
     headerDamage: archive.headerDamage(),
     incompleteMembers: archive.incompleteMembers(),

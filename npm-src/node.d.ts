@@ -28,6 +28,10 @@ export class RarArchive {
   readonly volumeNaming: "part" | "old";
   /** The files opened, when opened from paths: a first volume's path brings the later ones found beside it. */
   readonly volumePaths?: readonly string[];
+  /**
+   * The archive comment; undefined when there is none, or when it is encrypted or damaged and
+   * can't be read, for which `readComment()` rejects with the reason.
+   */
   readonly comment?: Uint8Array;
   /** Where the file ends early, in the first volume that does; undefined when none does. */
   readonly truncation?: import("./base.js").Truncation;
@@ -46,6 +50,7 @@ export class RarArchive {
     members: Iterable<import("./base.js").RarEntry | RarName>,
     options?: ReadOptions & MemberErrorOptions,
   ): Promise<Uint8Array[]>;
+  /** The archive comment, or undefined when there is none; rejects with the reason when it can't be read. */
   readComment(options?: ReadOptions): Promise<Uint8Array | undefined>;
   /**
    * `volumes` gives the set's later parts, paths or bytes, pulled one at a time as the

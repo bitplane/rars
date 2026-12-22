@@ -15,7 +15,7 @@ import { lstat, mkdtemp, readdir, readFile, readlink, rm, stat, writeFile } from
 import path from "node:path";
 import os from "node:os";
 import assert from "node:assert/strict";
-import { withSymlinkRecord } from "./npm-test-headers.mjs";
+import { crc32, withSymlinkRecord } from "./npm-test-headers.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -124,6 +124,55 @@ await check("passwords, comments and structured errors work", async () => {
   const archive = await RarArchive.open(bytes, { password: "hunter2" });
   assert.equal(decode(archive.comment), "written by rars");
   assert.deepEqual(await archive.get("secret.txt").bytes(), HELLO);
+});
+
+// A RAR 4 archive with a plain member and an archive comment encrypted on its own, which
+// the writer doesn't make: a member named CMT turned into the comment's service block.
+async function withEncryptedComment(password, comment) {
+  const blocks = (bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset);
+    const found = [];
+    for (let at = 7; at + 7 <= bytes.length;) {
+      const size = view.getUint16(at + 5, true);
+      const data = view.getUint16(at + 3, true) & 0x8000 ? view.getUint32(at + 7, true) : 0;
+      found.push({ type: bytes[at + 2], at, size, end: at + size + data });
+      at += size + data;
+    }
+    return found;
+  };
+  const secret = await new RarWriter({ version: "rar40", password }).add("CMT", comment).bytes();
+  const file = blocks(secret).find((block) => block.type === 0x74);
+  const view = new DataView(secret.buffer, secret.byteOffset);
+  secret[file.at + 2] = 0x7a;
+  view.setUint32(file.at + 28, 0, true);
+  view.setUint16(file.at, crc32(secret.subarray(file.at + 2, file.at + file.size)) & 0xffff, true);
+  const plain = await new RarWriter({ version: "rar40", level: 0 }).add("plain.txt", "public").bytes();
+  const member = blocks(plain).find((block) => block.type === 0x74);
+  return new Uint8Array(Buffer.concat([secret.subarray(0, file.end), plain.subarray(member.at)]));
+}
+
+await check("a comment that can't be read leaves the members readable", async () => {
+  const encrypted = await withEncryptedComment("hunter2", "a secret note");
+  const damaged = await new RarWriter({ version: "rar40", level: 0, comment: "a comment to damage ".repeat(8) })
+    .add("plain.txt", "public").bytes();
+  // The comment's block comes before the member's; this is inside its packed data.
+  damaged[Buffer.from(damaged).indexOf("CMT") + 12] ^= 0xff;
+  for (const [bytes, options, code] of [
+    [encrypted, {}, "PASSWORD_REQUIRED"],
+    [encrypted, { password: "wrong" }],
+    [damaged, {}],
+  ]) {
+    for (const salvage of [false, true]) {
+      const archive = await RarArchive.open(bytes, { ...options, salvage });
+      assert.equal(archive.comment, undefined);
+      assert.equal(decode(await archive.get("plain.txt").bytes()), "public");
+      await assert.rejects(archive.readComment(), (error) => error instanceof RarError
+        && error.code !== "INTERNAL" && (code === undefined || error.code === code));
+    }
+  }
+  const archive = await RarArchive.open(encrypted);
+  assert.equal(decode(await archive.readComment({ password: "hunter2" })), "a secret note");
+  assert.equal(decode((await RarArchive.open(encrypted, { password: "hunter2" })).comment), "a secret note");
 });
 
 await check("rar29 writes a comment in an encrypted volume set", async () => {
