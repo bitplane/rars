@@ -227,7 +227,8 @@ class ProgressEvent:
     @property
     def total_entries(self) -> int | None: ...
     @property
-    def volume_index(self) -> int | None: ...
+    def volume_index(self) -> int | None:
+        """The volume being read, or the last one written, counting the first as 0. None outside a volume set."""
     @property
     def percentage(self) -> float | None: ...
 

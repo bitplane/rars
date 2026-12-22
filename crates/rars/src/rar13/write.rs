@@ -1729,8 +1729,8 @@ fn split_member(
     .map_err(|error| {
         crate::write_stream::member_error(error, member.name, "writing volume member")
     });
-    work.entry_finished(0, 1, member.name, unpacked_size as u64);
     result?;
+    work.entry_finished(0, 1, member.name, unpacked_size as u64);
     member.bytes.release();
     work.finish_operation()?;
     work.check()

@@ -308,6 +308,17 @@ pub(super) fn write_archive<'a>(
     resources: &WriterResources,
     output: CallerOutput<'_>,
 ) -> Result<()> {
+    output.reporting_emission(plan.progress, |output| {
+        emit_archive(entries, plan, resources, output)
+    })
+}
+
+fn emit_archive<'a>(
+    entries: &'a [ArchiveEntry],
+    plan: EnginePlan<'a>,
+    resources: &WriterResources,
+    output: CallerOutput<'_>,
+) -> Result<()> {
     let mut sink = output.cancellable(plan.progress);
     // A seekable archive lets a member stored without being read be read once,
     // its header patched with the copy's checksums.
@@ -501,7 +512,6 @@ pub(super) fn write_archive<'a>(
     // member is ready leaves the output untouched. A caller's output may
     // already hold a prefix, so where the archive starts is returned.
     let begin = |sink: &mut CancellableOutput<'_, '_>, mirror: &mut Option<Spool>| {
-        report_emission(plan.progress, true);
         let quick_open = quick_open_patched_in.then_some(0);
         let layout = resolve_layout(&layout_inputs(0, quick_open), resources)?;
         let archive_at = sink
@@ -800,7 +810,6 @@ pub(super) fn write_archive<'a>(
             ),
             resources,
         )?;
-        report_emission(plan.progress, true);
         archive_at = sink
             .as_seekable()
             .map(|output| output.stream_position())
@@ -919,9 +928,7 @@ pub(super) fn write_archive<'a>(
     let output = sink.writer();
 
     output.write_all(&end_header_block(0, header_keys.as_ref(), resources)?)?;
-    check_cancelled(plan.progress)?;
-    report_emission(plan.progress, false);
-    Ok(())
+    check_cancelled(plan.progress)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4023,7 +4030,16 @@ impl VolumeWriter<'_> {
                 "RAR 5 volume came out longer than the volume size",
             ));
         }
-        self.sink.finish_volume(volume_number, written)
+        self.sink.finish_volume(volume_number, written)?;
+        if let Some(progress) = self.progress {
+            let volume_index = volume_number as usize;
+            progress.report(crate::WriteProgressEvent::VolumeFinished {
+                volume_index,
+                total_volumes: (!more_volumes_follow).then_some(volume_index + 1),
+                bytes: written,
+            });
+        }
+        check_cancelled(self.progress)
     }
 
     fn main_header(

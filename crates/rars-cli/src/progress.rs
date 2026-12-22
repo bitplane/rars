@@ -126,6 +126,7 @@ impl CliProgress {
     pub(crate) fn finish(&self, message: impl Into<String>) {
         let message = message.into();
         self.set_plain_state(false, &message);
+        self.determinate.store(false, Ordering::Relaxed);
         match self.mode {
             RenderMode::Terminal => {
                 self.bar.disable_steady_tick();
@@ -210,8 +211,9 @@ impl WriteProgress for CliProgress {
                 total_bytes,
                 pass,
             } => {
+                let first = !self.determinate.swap(true, Ordering::Relaxed);
                 if self.mode == RenderMode::Terminal {
-                    if !self.determinate.swap(true, Ordering::Relaxed) {
+                    if first {
                         let current = self.bar.message();
                         let message = if current.is_empty() {
                             operation_label(operation, pass)
@@ -227,10 +229,13 @@ impl WriteProgress for CliProgress {
                 }
             }
             WriteProgressEvent::BytesWritten { completed_bytes } => {
+                // Work with a known total overlaps the writing, and its bar
+                // says more than a count of other bytes.
+                if self.determinate.load(Ordering::Relaxed) {
+                    return;
+                }
                 let message = format!("Writing: {completed_bytes} bytes");
-                if self.mode == RenderMode::Terminal
-                    && (self.determinate.load(Ordering::Relaxed) || self.bar.is_finished())
-                {
+                if self.mode == RenderMode::Terminal && self.bar.is_finished() {
                     self.spinner(message);
                 } else {
                     self.set_message(message);
@@ -538,6 +543,41 @@ mod tests {
             pass: 1,
         });
         assert_eq!(progress.bar.position(), 60);
+    }
+
+    #[test]
+    fn written_bytes_are_shown_only_while_no_percentage_is() {
+        let advanced = |operation, completed_bytes| WriteProgressEvent::Advanced {
+            operation,
+            completed_bytes,
+            total_bytes: 100,
+            pass: 1,
+        };
+        let written = |completed_bytes| WriteProgressEvent::BytesWritten { completed_bytes };
+        for mode in [RenderMode::Terminal, RenderMode::Milestones] {
+            let mut progress = CliProgress::new(ProgressMode::Never);
+            progress.mode = mode;
+            let message = |progress: &CliProgress| progress.plain.0.lock().unwrap().message.clone();
+            for operation in [WriteOperation::Compression, WriteOperation::Emission] {
+                progress.spinner("working");
+                progress.report(advanced(operation, 40));
+                progress.report(written(999));
+                assert_eq!(message(&progress), "working");
+                if mode == RenderMode::Terminal {
+                    assert_eq!(progress.bar.length(), Some(100));
+                    assert_eq!(progress.bar.position(), 40);
+                }
+                progress.report(WriteProgressEvent::OperationFinished {
+                    operation,
+                    total_bytes: Some(100),
+                    total_entries: None,
+                    pass: 1,
+                });
+                progress.report(written(1000));
+                assert_eq!(message(&progress), "Writing: 1000 bytes");
+                assert!(!progress.bar.is_finished());
+            }
+        }
     }
 
     #[test]

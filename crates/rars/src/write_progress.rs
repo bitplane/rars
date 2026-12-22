@@ -357,7 +357,10 @@ impl<W: std::io::Read + ?Sized> std::io::Read for EmissionWriter<'_, W> {
 impl<W: std::io::Write + std::io::Seek + ?Sized> std::io::Seek for EmissionWriter<'_, W> {
     fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
         check_cancelled(self.progress).map_err(std::io::Error::other)?;
-        self.position = self.output.seek(position)?;
-        Ok(self.position)
+        // The output may hold a prefix, so only the distance moved is known.
+        let before = self.output.stream_position()?;
+        let after = self.output.seek(position)?;
+        self.position = (self.position + after).saturating_sub(before);
+        Ok(after)
     }
 }

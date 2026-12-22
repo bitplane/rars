@@ -463,3 +463,259 @@ fn cancellation_on_final_compression_update_prevents_archive_and_volume_emission
         }
     }
 }
+
+#[derive(Default)]
+struct Seen {
+    kinds: std::collections::BTreeSet<&'static str>,
+    entries_finished: Vec<usize>,
+    written: Vec<u64>,
+    emitted: Option<u64>,
+    volumes: Vec<(usize, Option<usize>, u64)>,
+}
+
+impl Seen {
+    fn note(&mut self, event: WriteProgressEvent<'_>) {
+        self.kinds.insert(match event {
+            WriteProgressEvent::OperationStarted { .. } => "operation started",
+            WriteProgressEvent::EntryStarted { .. } => "entry started",
+            WriteProgressEvent::EntryFinished { index, .. } => {
+                self.entries_finished.push(index);
+                "entry finished"
+            }
+            WriteProgressEvent::Advanced { .. } => "advanced",
+            WriteProgressEvent::BytesWritten { completed_bytes } => {
+                self.written.push(completed_bytes);
+                "bytes written"
+            }
+            WriteProgressEvent::VolumeFinished {
+                volume_index,
+                total_volumes,
+                bytes,
+            } => {
+                self.volumes.push((volume_index, total_volumes, bytes));
+                "volume finished"
+            }
+            WriteProgressEvent::OperationFinished {
+                operation,
+                total_bytes,
+                ..
+            } => {
+                if operation == WriteOperation::Emission {
+                    self.emitted = total_bytes;
+                }
+                "operation finished"
+            }
+            _ => "other",
+        });
+    }
+}
+
+const EVERY_WRITER: [ArchiveVersion; 5] = [
+    ArchiveVersion::Rar14,
+    ArchiveVersion::Rar15,
+    ArchiveVersion::Rar20,
+    ArchiveVersion::Rar29,
+    ArchiveVersion::Rar50,
+];
+
+#[test]
+fn every_format_reports_the_same_kinds_of_events() {
+    // Five random bits a byte: worth coding, and still several volumes.
+    let mut state = 1u32;
+    let data: Vec<u8> = (0..200_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as u8 & 31
+        })
+        .collect();
+    let common = [
+        "advanced",
+        "entry finished",
+        "entry started",
+        "operation finished",
+        "operation started",
+    ];
+    for format in EVERY_WRITER {
+        for store in [true, false] {
+            // A RAR 1.3 set holds one member, so every set here does.
+            for (output, names) in [
+                ("stream", &["FIRST", "SECOND"][..]),
+                ("path", &["FIRST", "SECOND"]),
+                ("volumes", &["FIRST"]),
+            ] {
+                let case = format!("{format:?}, store={store}, {output}");
+                let volumes = output == "volumes";
+                let mut builder = rars::Builder::new(format)
+                    .store(store)
+                    .volume_size(volumes.then_some(30_000));
+                for name in names {
+                    builder
+                        .add_bytes(name.as_bytes().to_vec(), data.clone(), None, None)
+                        .unwrap();
+                }
+                let seen = Mutex::new(Seen::default());
+                let report = |event: WriteProgressEvent<'_>| seen.lock().unwrap().note(event);
+                let lengths: Vec<u64> = match output {
+                    "stream" => {
+                        vec![builder.to_bytes_with_progress(Some(&report)).unwrap().len() as u64]
+                    }
+                    "path" => {
+                        let scratch = scratch::case("event-kinds");
+                        let path = scratch.join("out.rar");
+                        builder.write_to_path(&path, Some(&report)).unwrap();
+                        vec![std::fs::metadata(&path).unwrap().len()]
+                    }
+                    _ => builder
+                        .build_volumes(Some(&report))
+                        .unwrap()
+                        .iter()
+                        .map(|volume| volume.len() as u64)
+                        .collect(),
+                };
+
+                let mut seen = seen.into_inner().unwrap();
+                let own = if volumes {
+                    "volume finished"
+                } else {
+                    "bytes written"
+                };
+                let expected = common.into_iter().chain([own]).collect();
+                assert_eq!(seen.kinds, expected, "{case}");
+                seen.entries_finished.sort();
+                let every_entry: Vec<_> = (0..names.len()).collect();
+                assert_eq!(seen.entries_finished, every_entry, "{case}");
+                if volumes {
+                    assert!(lengths.len() > 2, "{case}");
+                    for (index, (volume, len)) in seen.volumes.iter().zip(&lengths).enumerate() {
+                        assert_eq!((volume.0, volume.2), (index, *len), "{case}");
+                    }
+                    assert_eq!(seen.volumes.len(), lengths.len(), "{case}");
+                    let total = seen.volumes.last().unwrap().1;
+                    assert_eq!(total, Some(lengths.len()), "{case}");
+                } else {
+                    assert!(seen.written.windows(2).all(|pair| pair[0] < pair[1]));
+                    assert_eq!(seen.written.last(), Some(&lengths[0]), "{case}");
+                    assert_eq!(seen.emitted, Some(lengths[0]), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_member_that_fails_is_never_reported_finished() {
+    for format in EVERY_WRITER {
+        for store in [true, false] {
+            for volume_size in [None, Some(1000)] {
+                // One byte more than it declares, found once the rest is written.
+                let source = EntrySource::from_opener(5000, || {
+                    Ok(Box::new(Cursor::new(
+                        (0..5001u32)
+                            .map(|at| ((at * at) >> 5) as u8)
+                            .collect::<Vec<_>>(),
+                    )))
+                });
+                let mut builder = rars::Builder::new(format)
+                    .store(store)
+                    .volume_size(volume_size);
+                builder
+                    .add_source(b"FILE".to_vec(), source, None, None)
+                    .unwrap();
+                let seen = Mutex::new(Seen::default());
+                let report = |event: WriteProgressEvent<'_>| seen.lock().unwrap().note(event);
+                let result = match volume_size {
+                    Some(_) => builder.build_volumes(Some(&report)).map(drop),
+                    None => builder.to_bytes_with_progress(Some(&report)).map(drop),
+                };
+                let case = format!("{format:?}, store={store}, {volume_size:?}");
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    rars::ErrorKind::SourceChanged,
+                    "{case}"
+                );
+                assert!(seen.lock().unwrap().entries_finished.is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// A caller's output may hold something already, which the write did not add.
+#[test]
+fn written_bytes_leave_out_what_the_output_already_held() {
+    for level in [0, 1] {
+        let entry = ArchiveEntry::new(
+            b"file".to_vec(),
+            EntrySource::from_bytes(vec![b'a'; 100_000]),
+        );
+        let seen = Mutex::new(Seen::default());
+        let report = |event: WriteProgressEvent<'_>| seen.lock().unwrap().note(event);
+        let mut output = Cursor::new(vec![0; 5000]);
+        output.set_position(5000);
+        let recovery = cfg!(feature = "recovery").then_some(5);
+        rar50::write_readable_archive_with_progress(
+            &[entry],
+            WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
+                .with_compression_level(level),
+            ArchiveExtras::default().with_recovery_percent(recovery),
+            &WriterResources::default(),
+            Some(&report),
+            &mut output,
+        )
+        .unwrap();
+        let written = output.get_ref().len() as u64 - 5000;
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.written.last(), Some(&written), "level {level}");
+        assert_eq!(seen.emitted, Some(written), "level {level}");
+    }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn emission_events_come_in_one_order_at_any_thread_count() {
+    let members: Vec<Vec<u8>> = (0..12usize)
+        .map(|member| {
+            (0..90_000 + member)
+                .map(|at| (((at * at) >> 7) ^ member) as u8 & 63)
+                .collect()
+        })
+        .collect();
+    for level in [0, 2] {
+        for volume_size in [None, Some(50_000)] {
+            let run = |threads: usize| {
+                let mut builder = rars::Builder::new(ArchiveVersion::Rar50)
+                    .compression_level(Some(level))
+                    .volume_size(volume_size);
+                for (index, data) in members.iter().enumerate() {
+                    builder
+                        .add_bytes(format!("m{index}").into_bytes(), data.clone(), None, None)
+                        .unwrap();
+                }
+                let events = Mutex::new(Vec::new());
+                let report = |event: WriteProgressEvent<'_>| {
+                    if matches!(
+                        event,
+                        WriteProgressEvent::BytesWritten { .. }
+                            | WriteProgressEvent::VolumeFinished { .. }
+                    ) {
+                        events.lock().unwrap().push(format!("{event:?}"));
+                    }
+                };
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+                    .install(|| match volume_size {
+                        Some(_) => builder.build_volumes(Some(&report)).map(drop),
+                        None => builder.to_bytes_with_progress(Some(&report)).map(drop),
+                    })
+                    .unwrap();
+                events.into_inner().unwrap()
+            };
+            let one = run(1);
+            assert!(!one.is_empty());
+            for threads in [2, 16] {
+                assert_eq!(run(threads), one, "level {level}, {volume_size:?}");
+            }
+        }
+    }
+}

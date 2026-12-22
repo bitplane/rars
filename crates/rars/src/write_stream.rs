@@ -352,6 +352,38 @@ impl<'a> CallerOutput<'a> {
         }
     }
 
+    /// Hands `write` this output with what it accepts reported to `progress`
+    /// as one emission, which finishes if `write` does.
+    pub(crate) fn reporting_emission(
+        self,
+        progress: Option<crate::write_progress::ProgressReporter<'_>>,
+        write: impl FnOnce(CallerOutput<'_>) -> Result<()>,
+    ) -> Result<()> {
+        use crate::write_progress::EmissionWriter;
+        if progress.is_none() {
+            return write(self);
+        }
+        let stream_above = self.stream_above;
+        let write = |to| write(ArchiveOutput { to, stream_above });
+        match self.to {
+            Output::Stream(output) => {
+                let mut output = EmissionWriter::new(output, progress);
+                write(Output::Stream(&mut output))?;
+                output.finish()
+            }
+            Output::Seekable(SeekableOutput::WriteOnly(output)) => {
+                let mut output = EmissionWriter::new(output, progress);
+                write(Output::Seekable(SeekableOutput::WriteOnly(&mut output)))?;
+                output.finish()
+            }
+            Output::Seekable(SeekableOutput::Readable(output)) => {
+                let mut output = EmissionWriter::new(output, progress);
+                write(Output::Seekable(SeekableOutput::Readable(&mut output)))?;
+                output.finish()
+            }
+        }
+    }
+
     pub(crate) fn cancellable<'p>(
         self,
         progress: Option<crate::write_progress::ProgressReporter<'p>>,

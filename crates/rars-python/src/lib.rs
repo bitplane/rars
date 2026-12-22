@@ -168,7 +168,8 @@ struct ProgressEvent {
     entry_index: Option<usize>,
     #[pyo3(get)]
     total_entries: Option<usize>,
-    /// The volume being read, counting the first as 0; None outside a volume set.
+    /// The volume being read, or the last one written, counting the first as 0;
+    /// None outside a volume set.
     #[pyo3(get)]
     volume_index: Option<usize>,
     finished: bool,
@@ -808,12 +809,21 @@ impl rars_rs::WriteProgress for PythonProgress {
                     state.total = total_bytes;
                     state.pass_number = pass;
                 }
-                rars_rs::WriteProgressEvent::VolumeFinished { bytes, .. } => {
-                    state.finished = true;
-                    state.completed = bytes;
-                    state.total = bytes;
+                // Where the phase has a total, `Advanced` already counts its bytes.
+                rars_rs::WriteProgressEvent::VolumeFinished {
+                    volume_index,
+                    bytes,
+                    ..
+                } => {
+                    state.volume_index = Some(volume_index);
+                    if state.total == 0 {
+                        state.completed += bytes;
+                    }
                 }
                 rars_rs::WriteProgressEvent::BytesWritten { completed_bytes } => {
+                    if state.total != 0 {
+                        return;
+                    }
                     state.completed = completed_bytes;
                 }
                 rars_rs::WriteProgressEvent::OperationFinished {
@@ -824,7 +834,7 @@ impl rars_rs::WriteProgress for PythonProgress {
                 } => {
                     state.phase = progress_phase(operation).to_string();
                     state.finished = true;
-                    state.total = total_bytes.unwrap_or(state.total);
+                    state.total = total_bytes.unwrap_or(state.total.max(state.completed));
                     state.completed = state.total;
                     state.pass_number = pass;
                 }
