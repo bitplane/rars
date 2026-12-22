@@ -3,6 +3,7 @@ use crate::password::{classify_rars_error, with_password_prompt};
 use crate::volumes::{infer_part_index, parse_rar3_rev_volume, path_has_extension};
 use crate::{resolve_password_args, CliError, CliResult};
 use rars::crc32::crc32;
+use rars::rar15_40::Rev3VolumeState;
 use rars::volume_name::{self, VolumeNaming};
 use rars::Error;
 use std::fs;
@@ -116,7 +117,12 @@ fn cmd_repair_rev5(paths: &[PathBuf]) -> CliResult<()> {
         let path =
             repaired_volume_path(&out_dir, &data_inputs, index, usize::from(first.data_count));
         rars::publish::write_file(&path, bytes)?;
-        println!("repaired {}", path.display());
+        // Each volume is checked, so a good one comes back as it was given.
+        let done = match slots[index] {
+            Some(given) if given == bytes => "copied",
+            _ => "repaired",
+        };
+        println!("{done} {}", path.display());
         Ok(())
     })
     .map_err(|err| CliError::general(format!("failed to repair RAR 5 REV volume set: {err}")))?;
@@ -166,12 +172,24 @@ fn cmd_repair_rev3(paths: &[PathBuf]) -> CliResult<()> {
         .iter()
         .map(|(index, bytes)| (*index, bytes.as_slice()))
         .collect();
-    rars::rar15_40::repair_rev3_volumes_to(&slots, recovery_count, &recovery, |index, bytes| {
-        let path = repaired_volume_path(&out_dir, &data_inputs, index, data_count);
-        rars::publish::write_file(&path, bytes)?;
-        println!("repaired {}", path.display());
-        Ok(())
-    })
+    rars::rar15_40::repair_rev3_volumes_with_states_to(
+        &slots,
+        recovery_count,
+        &recovery,
+        |index, state, bytes| {
+            let path = repaired_volume_path(&out_dir, &data_inputs, index, data_count);
+            rars::publish::write_file(&path, bytes)?;
+            let path = path.display();
+            match state {
+                Rev3VolumeState::Rebuilt => println!("repaired {path}"),
+                Rev3VolumeState::Unchecked => {
+                    println!("copied {path} unchecked: nothing in the set can verify it")
+                }
+                _ => println!("copied {path}"),
+            }
+            Ok(())
+        },
+    )
     .map_err(|err| CliError::general(format!("failed to repair RAR 3 REV volume set: {err}")))?;
     Ok(())
 }

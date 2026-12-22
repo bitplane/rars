@@ -5,6 +5,8 @@ pub enum Error {
     InvalidCodewordSize,
     TooManyErasures,
     DecodeFailed,
+    /// A volume is damaged, and there are too few recovery volumes to tell which.
+    VolumesDisagree,
 }
 
 impl std::fmt::Display for Error {
@@ -16,6 +18,9 @@ impl std::fmt::Display for Error {
                 f.write_str("RAR 3 recovery data cannot repair this many erasures")
             }
             Self::DecodeFailed => f.write_str("RAR 3 recovery decode failed"),
+            Self::VolumesDisagree => f.write_str(
+                "RAR 3 volumes and recovery volumes do not match, and it is not clear which is damaged",
+            ),
         }
     }
 }

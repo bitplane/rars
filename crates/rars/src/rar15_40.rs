@@ -2582,6 +2582,25 @@ fn newsub_recovery_data(
     control.finish(session.decode_file_data(archive, &recovery.file))
 }
 
+/// What a repair with RAR 3 recovery volumes did about one data volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Rev3VolumeState {
+    /// It was missing or damaged, and is built from the others.
+    Rebuilt,
+    /// It is the volume that was given, and passed a check.
+    Intact,
+    /// It is the volume that was given, and nothing could check it: its end
+    /// block has no CRC of the volume, or its headers are encrypted, and there
+    /// was no recovery volume to spare.
+    Unchecked,
+}
+
+/// Rebuilds missing and damaged volumes of a RAR 3.x or 4.x set from its
+/// recovery volumes, and hands every volume of the set to `write` in order.
+///
+/// See [`repair_rev3_volumes_with_states_to`], which also says what was done
+/// about each volume.
 pub fn repair_rev3_volumes_to<F>(
     data_volumes: &[Option<&[u8]>],
     recovery_count: usize,
@@ -2590,6 +2609,36 @@ pub fn repair_rev3_volumes_to<F>(
 ) -> Result<()>
 where
     F: FnMut(usize, &[u8]) -> Result<()>,
+{
+    repair_rev3_volumes_with_states_to(
+        data_volumes,
+        recovery_count,
+        recovery_volumes,
+        |index, _, bytes| write(index, bytes),
+    )
+}
+
+/// Rebuilds missing and damaged volumes of a RAR 3.x or 4.x set from its
+/// recovery volumes, and hands every volume of the set to `write` in order.
+///
+/// A volume given is damaged when it cannot be read as one, or does not match
+/// the CRC its end block may carry. A recovery volume no missing or damaged
+/// volume needs checks the rest: one alone shows that something is wrong, two
+/// also find the damaged volume. A volume that is not damaged is handed on as
+/// it was given.
+///
+/// Fails before the first write when more volumes are missing or damaged than
+/// can be rebuilt, or when the volumes do not match the recovery volumes and
+/// it is not clear which is wrong. A rebuilt volume with encrypted headers
+/// keeps the zeros that pad it to the length of a recovery volume.
+pub fn repair_rev3_volumes_with_states_to<F>(
+    data_volumes: &[Option<&[u8]>],
+    recovery_count: usize,
+    recovery_volumes: &[(usize, &[u8])],
+    mut write: F,
+) -> Result<()>
+where
+    F: FnMut(usize, Rev3VolumeState, &[u8]) -> Result<()>,
 {
     #[cfg(not(feature = "recovery"))]
     {
@@ -2600,41 +2649,110 @@ where
     }
     #[cfg(feature = "recovery")]
     {
-        for (index, bytes) in crate::recovery::rar3::reconstruct_data_volumes(
-            data_volumes,
-            recovery_count,
-            recovery_volumes,
-        )
-        .map_err(Error::from)?
-        .into_iter()
-        .enumerate()
-        {
-            let bytes = truncate_repaired_rev3_volume(bytes);
-            write(index, &bytes)?;
+        use crate::recovery::rar3::{self, Error as Rev3Error, SpareCheck};
+
+        let mut volumes = data_volumes.to_vec();
+        let mut recovery = recovery_volumes.to_vec();
+        let mut states = vec![Rev3VolumeState::Rebuilt; volumes.len()];
+        for (volume, state) in volumes.iter_mut().zip(&mut states) {
+            match volume.map(|bytes| check_rev3_volume(bytes).0) {
+                Some(VolumeCheck::Intact) => *state = Rev3VolumeState::Intact,
+                Some(VolumeCheck::Unchecked) => *state = Rev3VolumeState::Unchecked,
+                Some(VolumeCheck::Damaged) => *volume = None,
+                None => {}
+            }
+        }
+
+        let spares = rar3::check_against_spares(&volumes, recovery_count, &recovery)?;
+        match spares {
+            SpareCheck::NoSpare | SpareCheck::Agrees => {}
+            // Every volume is known to be good, so it is a recovery volume that is not.
+            _ if states.iter().all(|&state| state == Rev3VolumeState::Intact) => {}
+            SpareCheck::Damaged(position) if position >= volumes.len() => {
+                recovery.retain(|&(index, _)| index != position - volumes.len());
+            }
+            SpareCheck::Damaged(index) if states[index] == Rev3VolumeState::Unchecked => {
+                volumes[index] = None;
+                states[index] = Rev3VolumeState::Rebuilt;
+            }
+            _ => return Err(Rev3Error::VolumesDisagree.into()),
+        }
+        if spares != SpareCheck::NoSpare {
+            for state in &mut states {
+                if *state == Rev3VolumeState::Unchecked {
+                    *state = Rev3VolumeState::Intact;
+                }
+            }
+        }
+
+        let mut rebuilt = rar3::rebuild_missing_volumes(&volumes, recovery_count, &recovery)?;
+        for bytes in &mut rebuilt {
+            let (check, end) = check_rev3_volume(bytes);
+            if check == VolumeCheck::Damaged {
+                return Err(Rev3Error::VolumesDisagree.into());
+            }
+            bytes.truncate(end);
+        }
+
+        let mut rebuilt = rebuilt.iter();
+        for (index, (volume, state)) in volumes.iter().zip(states).enumerate() {
+            let bytes = volume.or_else(|| rebuilt.next().map(Vec::as_slice));
+            write(
+                index,
+                state,
+                bytes.expect("one rebuilt for each missing volume"),
+            )?;
         }
         Ok(())
     }
 }
 
 #[cfg(feature = "recovery")]
-fn truncate_repaired_rev3_volume(mut bytes: Vec<u8>) -> Vec<u8> {
-    let Ok(archive) = Archive::parse_with_options(&bytes, crate::ArchiveReadOptions::default())
-    else {
-        return bytes;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VolumeCheck {
+    Intact,
+    Unchecked,
+    Damaged,
+}
+
+/// Checks one volume on its own, and finds where it ends: zeros may follow,
+/// as they do in one rebuilt to the length of a recovery volume.
+#[cfg(feature = "recovery")]
+fn check_rev3_volume(bytes: &[u8]) -> (VolumeCheck, usize) {
+    let options = crate::ArchiveReadOptions::default();
+    let archive = match Archive::parse_with_options(bytes, options) {
+        Ok(archive) => archive,
+        Err(error) => {
+            let check = match error.kind() {
+                crate::ErrorKind::InvalidArchive
+                | crate::ErrorKind::ChecksumMismatch
+                | crate::ErrorKind::UnsupportedFormat => VolumeCheck::Damaged,
+                // It may be good, but this cannot read it: encrypted headers, mostly.
+                _ => VolumeCheck::Unchecked,
+            };
+            return (check, bytes.len());
+        }
     };
+    if archive.truncation.is_some() {
+        return (VolumeCheck::Damaged, bytes.len());
+    }
     let Some(end) = archive.blocks.iter().find_map(|block| match block {
-        Block::End(EndHeader { block: end, .. }) => Some(end),
+        Block::End(end) => Some(end),
         _ => None,
     }) else {
-        return bytes;
+        return (VolumeCheck::Unchecked, bytes.len());
     };
     // Successful parsing admitted this end block and its full physical extent.
-    let end_size = (u64::from(end.head_size) + end.add_size.unwrap_or(0)) as usize;
-    let end_pos = archive.sfx_offset + end.offset + end_size;
-    if end_pos < bytes.len() && bytes[end_pos..].iter().all(|&byte| byte == 0) {
-        bytes.truncate(end_pos);
-    }
-    bytes
+    let start = archive.sfx_offset + end.block.offset;
+    let past = start + (u64::from(end.block.head_size) + end.block.add_size.unwrap_or(0)) as usize;
+    let padded = bytes[past..].iter().all(|&byte| byte == 0);
+    let check = match end.data_crc {
+        // An SFX module counts, though block offsets start after it.
+        Some(expected) if crc32(&bytes[..start]) != expected => VolumeCheck::Damaged,
+        Some(_) if padded => VolumeCheck::Intact,
+        _ => VolumeCheck::Unchecked,
+    };
+    (check, if padded { past } else { bytes.len() })
 }
 
 struct EncryptedHeader {
@@ -3856,6 +3974,191 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "recovery")]
+    fn rev_fixture(name: &str) -> Vec<u8> {
+        std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/rar15_40/rar300")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    /// The four volumes of a recovery volume fixture set.
+    #[cfg(feature = "recovery")]
+    fn rev_set(style: &str) -> Vec<Vec<u8>> {
+        (1..=4)
+            .map(|part| rev_fixture(&format!("rev_{style}.part{part}.rar")))
+            .collect()
+    }
+
+    #[cfg(feature = "recovery")]
+    type Repaired = Result<Vec<(Rev3VolumeState, Vec<u8>)>>;
+
+    /// Repairs a set, each recovery volume given with its index.
+    #[cfg(feature = "recovery")]
+    fn repair_rev3(
+        volumes: &[Option<&[u8]>],
+        count: usize,
+        recovery: &[(usize, &[u8])],
+    ) -> Repaired {
+        let mut out = Vec::new();
+        repair_rev3_volumes_with_states_to(volumes, count, recovery, |index, state, bytes| {
+            assert_eq!(index, out.len());
+            out.push((state, bytes.to_vec()));
+            Ok(())
+        })
+        .inspect_err(|_| assert!(out.is_empty(), "nothing is written before a failure"))?;
+        Ok(out)
+    }
+
+    #[test]
+    #[cfg(feature = "recovery")]
+    fn end_block_crc_checks_the_volume_before_it() {
+        for mut volume in rev_set("newstyle") {
+            let len = volume.len();
+            assert_eq!(check_rev3_volume(&volume), (VolumeCheck::Intact, len));
+            volume.extend([0; 40]);
+            assert_eq!(check_rev3_volume(&volume), (VolumeCheck::Intact, len));
+            volume[len + 3] = 1;
+            assert_eq!(
+                check_rev3_volume(&volume),
+                (VolumeCheck::Unchecked, len + 40)
+            );
+            volume.truncate(len);
+            // The signature, a header, the packed data and the end block itself.
+            for at in [0, 25, len / 2, len - 1] {
+                volume[at] ^= 0x10;
+                assert_eq!(check_rev3_volume(&volume).0, VolumeCheck::Damaged, "{at}");
+                volume[at] ^= 0x10;
+            }
+            assert_eq!(
+                check_rev3_volume(&volume[..len - 1]).0,
+                VolumeCheck::Damaged
+            );
+            assert_eq!(
+                check_rev3_volume(&volume[..len / 2]).0,
+                VolumeCheck::Damaged
+            );
+        }
+        for volume in rev_set("oldstyle") {
+            assert_eq!(
+                check_rev3_volume(&volume),
+                (VolumeCheck::Unchecked, volume.len())
+            );
+        }
+        // Encrypted headers hide the end block.
+        let volume = rev_fixture("header_encrypted_multivol_rar300.r00");
+        assert_eq!(
+            check_rev3_volume(&volume),
+            (VolumeCheck::Unchecked, volume.len())
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "recovery")]
+    fn rev3_repair_rebuilds_the_volumes_it_finds_damaged() {
+        use crate::recovery::rar3::{recovery_volumes_for, Error as Rev3Error};
+        use Rev3VolumeState::{Intact, Rebuilt, Unchecked};
+
+        let disagree = Err(Error::Rar3Recovery(Rev3Error::VolumesDisagree));
+        let too_many = Err(Error::Rar3Recovery(Rev3Error::TooManyErasures));
+        for style in ["newstyle", "oldstyle"] {
+            let good = rev_set(style);
+            let refs: Vec<_> = good.iter().map(Vec::as_slice).collect();
+            let parity = recovery_volumes_for(&refs, 2);
+            let rev = |index: usize| (index, parity[index].as_slice());
+            let mut bad = good[1].clone();
+            bad[1024] ^= 0x20;
+            let checkable = style == "newstyle";
+            let given = |second, last| [Some(refs[0]), second, Some(refs[2]), last];
+            let expect = |states: [Rev3VolumeState; 4]| -> Repaired {
+                Ok(states.into_iter().zip(good.clone()).collect())
+            };
+            let alone = if checkable { Intact } else { Unchecked };
+
+            // Nothing wrong.
+            let all = given(Some(refs[1]), Some(refs[3]));
+            assert_eq!(repair_rev3(&all, 2, &[rev(0)]), expect([Intact; 4]));
+            assert_eq!(repair_rev3(&all, 2, &[rev(0), rev(1)]), expect([Intact; 4]));
+
+            // One missing, which takes the only recovery volume.
+            let missing = given(None, Some(refs[3]));
+            assert_eq!(
+                repair_rev3(&missing, 2, &[rev(0)]),
+                expect([alone, Rebuilt, alone, alone])
+            );
+
+            // One damaged.
+            let damaged = given(Some(&bad), Some(refs[3]));
+            let rebuilt = expect([Intact, Rebuilt, Intact, Intact]);
+            assert_eq!(repair_rev3(&damaged, 2, &[rev(0), rev(1)]), rebuilt);
+            assert_eq!(
+                repair_rev3(&damaged, 2, &[rev(1)]),
+                if checkable { rebuilt } else { disagree.clone() }
+            );
+
+            // One damaged and one missing.
+            let both = given(Some(&bad), None);
+            assert_eq!(
+                repair_rev3(&both, 2, &[rev(0), rev(1)]),
+                if checkable {
+                    expect([Intact, Rebuilt, Intact, Rebuilt])
+                } else {
+                    disagree.clone()
+                }
+            );
+            if checkable {
+                assert_eq!(repair_rev3(&both, 2, &[rev(1)]), too_many);
+            }
+
+            // A damaged recovery volume, with one to spare and with every
+            // volume there.
+            let mut bad_rev = parity[0].clone();
+            bad_rev[500] ^= 1;
+            assert_eq!(
+                repair_rev3(&missing, 2, &[(0, &bad_rev), rev(1)]),
+                disagree.clone()
+            );
+            assert_eq!(
+                repair_rev3(&all, 2, &[(0, &bad_rev), rev(1)]),
+                expect([Intact; 4])
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "recovery")]
+    fn rev3_repair_keeps_volumes_with_encrypted_headers_as_given() {
+        use crate::recovery::rar3::{recovery_volumes_for, Error as Rev3Error};
+        use Rev3VolumeState::{Intact, Rebuilt, Unchecked};
+
+        let first = rev_fixture("header_encrypted_multivol_rar300.rar");
+        let last = rev_fixture("header_encrypted_multivol_rar300.r00");
+        assert!(last.len() < first.len());
+        let parity = recovery_volumes_for(&[&first, &last], 3);
+        let rev = |index: usize| (index, parity[index].as_slice());
+
+        assert_eq!(
+            repair_rev3(&[None, Some(&last)], 3, &[rev(1)]).unwrap(),
+            [(Rebuilt, first.clone()), (Unchecked, last.clone())]
+        );
+        assert_eq!(
+            repair_rev3(&[None, Some(&last)], 3, &[rev(1), rev(2)]).unwrap(),
+            [(Rebuilt, first.clone()), (Intact, last.clone())]
+        );
+        let mut bad = first.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            repair_rev3(&[Some(&bad), Some(&last)], 3, &[rev(0), rev(1)]).unwrap(),
+            [(Rebuilt, first), (Intact, last.clone())]
+        );
+        assert_eq!(
+            repair_rev3(&[Some(&bad), Some(&last)], 3, &[rev(0)]),
+            Err(Error::Rar3Recovery(Rev3Error::VolumesDisagree))
+        );
+    }
+
     #[test]
     #[cfg(feature = "recovery")]
     fn rev3_repair_preserves_reconstruction_and_publication_failures() {
@@ -3871,11 +4174,13 @@ mod tests {
         ));
         assert_eq!(calls, 0);
 
-        let volumes: &[Option<&[u8]>] = &[Some(b"data"), Some(b"next")];
-        let error = repair_rev3_volumes_to(volumes, 1, &[(0, b"0000")], |index, bytes| {
+        let set = rev_set("newstyle");
+        let volumes: Vec<_> = set.iter().map(|volume| Some(volume.as_slice())).collect();
+        let parity = rev_fixture("rev_newstyle.part1.rev");
+        let error = repair_rev3_volumes_to(&volumes, 2, &[(0, &parity)], |index, bytes| {
             calls += 1;
             assert_eq!(index, 0);
-            assert_eq!(bytes, b"data");
+            assert_eq!(bytes, set[0]);
             Err(
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, "publication denied")
                     .into(),
@@ -3887,12 +4192,13 @@ mod tests {
         );
         assert_eq!(calls, 1, "publication stops at the failing volume");
         let mut published = Vec::new();
-        repair_rev3_volumes_to(volumes, 1, &[(0, b"0000")], |index, bytes| {
-            published.push((index, bytes.to_vec()));
+        repair_rev3_volumes_to(&volumes, 2, &[(0, &parity)], |index, bytes| {
+            assert_eq!(index, published.len());
+            published.push(bytes.to_vec());
             Ok(())
         })
         .unwrap();
-        assert_eq!(published, [(0, b"data".to_vec()), (1, b"next".to_vec())]);
+        assert_eq!(published, set);
     }
 
     #[test]
@@ -5598,16 +5904,17 @@ mod tests {
             .files()
             .next()
             .is_some());
+        let unchecked = |len| (VolumeCheck::Unchecked, len);
         assert_eq!(
-            truncate_repaired_rev3_volume(without_end.clone()),
-            without_end
+            check_rev3_volume(&without_end),
+            unchecked(without_end.len())
         );
 
         without_end = bytes;
         without_end.extend_from_slice(b"not padding");
         assert_eq!(
-            truncate_repaired_rev3_volume(without_end.clone()),
-            without_end
+            check_rev3_volume(&without_end),
+            unchecked(without_end.len())
         );
     }
 

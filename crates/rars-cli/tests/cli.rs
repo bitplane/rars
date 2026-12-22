@@ -5768,7 +5768,9 @@ fn repairs_rar50_rev5_missing_data_volume_set() {
         command.arg(fixture_rar50(name));
     }
     let output = run(command.arg(&out_dir));
-    assert!(stdout(&output).contains("repaired"));
+    let output = stdout(&output);
+    assert_eq!(output.matches("repaired ").count(), 1, "{output}");
+    assert_eq!(output.matches("copied ").count(), 4, "{output}");
 
     for index in 1..=5 {
         assert_eq!(
@@ -5793,7 +5795,10 @@ fn repairs_rar300_old_style_rev_missing_data_volume_set() {
         command.arg(fixture_rar15_40(name));
     }
     let output = run(command.arg(&out_dir));
-    assert!(stdout(&output).contains("repaired"));
+    let output = stdout(&output);
+    assert_eq!(output.matches("repaired ").count(), 1, "{output}");
+    // Old-style volumes have no CRC, and the only recovery volume is used up.
+    assert_eq!(output.matches(" unchecked: ").count(), 3, "{output}");
     assert_eq!(
         fs::read(out_dir.join("rev_oldstyle.part2.rar")).unwrap(),
         fs::read(fixture_rar15_40("rar300/rev_oldstyle.part2.rar")).unwrap()
@@ -5836,6 +5841,63 @@ fn repairs_rar4_new_style_rev_missing_data_volume_set() {
         .arg(out_dir.join("rev_newstyle.part3.rar"))
         .arg(out_dir.join("rev_newstyle.part4.rar")));
     assert!(stdout(&test).contains("OK tmp\\rars-rar4-rev-gen\\payload.bin"));
+}
+
+/// Runs a repair of a RAR 3 recovery volume set with one byte of part 2 wrong.
+fn repair_damaged_rev3_set(dir: &Path, style: &str, revs: &[&str]) -> std::process::Output {
+    let damaged = dir.join(format!("rev_{style}.part2.rar"));
+    let mut bytes = fs::read(fixture_rar15_40(&format!("rar300/rev_{style}.part2.rar"))).unwrap();
+    bytes[1024] ^= 0x20;
+    fs::write(&damaged, bytes).unwrap();
+    let mut command = rars();
+    command.arg("repair").arg(damaged);
+    for part in [1, 3, 4] {
+        command.arg(fixture_rar15_40(&format!(
+            "rar300/rev_{style}.part{part}.rar"
+        )));
+    }
+    for rev in revs {
+        command.arg(fixture_rar15_40(&format!("rar300/rev_{style}.{rev}.rev")));
+    }
+    command.arg(dir.join("out")).output().unwrap()
+}
+
+#[test]
+fn repairs_a_damaged_volume_of_a_rev3_set_and_says_which() {
+    for (style, revs) in [
+        ("newstyle", &["part1"][..]),
+        ("newstyle", &["part1", "part2"]),
+        ("oldstyle", &["part4_2_1", "part4_2_2"]),
+    ] {
+        let dir = scratch(&format!("repair-rev3-damaged-{style}-{}", revs.len()));
+        let output = repair_damaged_rev3_set(&dir, style, revs);
+        assert!(output.status.success(), "{output:?}");
+        let lines: Vec<String> = (1..=4)
+            .map(|part| {
+                let done = if part == 2 { "repaired" } else { "copied" };
+                let path = dir.join("out").join(format!("rev_{style}.part{part}.rar"));
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    fs::read(fixture_rar15_40(&format!(
+                        "rar300/rev_{style}.part{part}.rar"
+                    )))
+                    .unwrap()
+                );
+                format!("{done} {}", path.display())
+            })
+            .collect();
+        assert_eq!(stdout(&output).lines().collect::<Vec<_>>(), lines);
+    }
+}
+
+#[test]
+fn rev3_repair_fails_when_it_cannot_tell_which_volume_is_damaged() {
+    let dir = scratch("repair-rev3-unclear");
+    let output = repair_damaged_rev3_set(&dir, "oldstyle", &["part4_2_2"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not clear which is damaged"));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(fs::read_dir(dir.join("out")).unwrap().count(), 0);
 }
 
 #[test]
