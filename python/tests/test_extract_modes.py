@@ -47,7 +47,8 @@ def test_restore_modes_false_keeps_the_umask_defaults(tmp_path):
 
     for name in ["all/run.sh", "all/secret.txt", "all/private/inner.txt", "one/secret.txt"]:
         assert mode_of(tmp_path / name) == 0o644
-    assert mode_of(tmp_path / "all/private") == 0o755
+    # A new folder inherits the setgid bit of the one it is made in.
+    assert mode_of(tmp_path / "all/private") & ~stat.S_ISGID == 0o755
 
 
 @pytest.mark.parametrize("kind, nlink, mode", [(HARD_LINK, 2, 0o200), (FILE_COPY, 1, 0o640)])

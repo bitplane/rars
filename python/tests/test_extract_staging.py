@@ -174,7 +174,8 @@ def test_no_staging_remains_after_success_cancellation_or_a_raising_volumes_iter
 # Linux keeps the parent's ru_maxrss across exec, so read this process's own peak there.
 PEAK_RSS = """
 import resource, sys, rars
-rars.RarFile(sys.argv[1]).extractall(sys.argv[2])
+# Each thread adds buffers of its own, however large the member.
+rars.RarFile(sys.argv[1]).extractall(sys.argv[2], options=rars.ReadOptions(threads=1))
 try:
     with open("/proc/self/status") as status:
         print(next(int(line.split()[1]) * 1024 for line in status if line.startswith("VmHWM:")))
