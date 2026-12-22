@@ -390,12 +390,12 @@ use super::{
     unpack29_encode_ppmd_with_filter, BitReader, BitWriter, ChainEngine, EncodeOptions,
     EncodeToken, EncoderMatchState, Error, Huffman, LevelToken, MatchCandidate,
     OwnedVmFilterRecord, PpmdEncodeToken, PpmdEncoder, Rar29MatchFinder, Result, StandardFilter,
-    Unpack29Encoder, VmFilter, VmProgram, VmProgramKind, LENGTH_COUNT, LOW_OFFSET_COUNT,
-    MAIN_COUNT, MAX_ENCODER_MATCH_LENGTH, MAX_ENCODER_MATCH_OFFSET, MAX_HISTORY,
-    MAX_MATCH_CANDIDATES, MAX_VM_AUDIO_FILTER_BLOCK_SIZE, MAX_VM_BLOCK_SIZE,
-    MAX_VM_DELTA_FILTER_BLOCK_SIZE, MAX_VM_FILTER_BLOCK_SIZE, OFFSET_COUNT, PPMD_DICTIONARY_MB,
-    PPMD_ESC, PPMD_ORDER, RAR3_AUDIO_FILTER_BYTECODE, RAR3_DELTA_FILTER_BYTECODE,
-    RAR3_ITANIUM_FILTER_BYTECODE, RAR3_RGB_FILTER_BYTECODE, STREAM_CHUNK, TABLE_COUNT,
+    Unpack29Encoder, VmFilter, VmProgram, VmProgramKind, DEFAULT_MATCH_DISTANCE, LENGTH_COUNT,
+    LOW_OFFSET_COUNT, MAIN_COUNT, MAX_ENCODER_MATCH_LENGTH, MAX_HISTORY, MAX_MATCH_CANDIDATES,
+    MAX_VM_AUDIO_FILTER_BLOCK_SIZE, MAX_VM_BLOCK_SIZE, MAX_VM_DELTA_FILTER_BLOCK_SIZE,
+    MAX_VM_FILTER_BLOCK_SIZE, OFFSET_COUNT, PPMD_DICTIONARY_MB, PPMD_ESC, PPMD_ORDER,
+    RAR3_AUDIO_FILTER_BYTECODE, RAR3_DELTA_FILTER_BYTECODE, RAR3_ITANIUM_FILTER_BYTECODE,
+    RAR3_RGB_FILTER_BYTECODE, STREAM_CHUNK, TABLE_COUNT,
 };
 
 /// A flat code charges the same for every symbol in play. The keep-tables
@@ -1684,7 +1684,7 @@ fn matched_member_streams_across_flush_and_history_boundaries() {
     let packed = encoder.encode_member(&input).unwrap();
     // The encoder keeps only what its matches reach back; the decoder below
     // keeps its whole window.
-    assert_eq!(encoder.history.len(), MAX_ENCODER_MATCH_OFFSET);
+    assert_eq!(encoder.history.len(), DEFAULT_MATCH_DISTANCE);
 
     let mut decoder = Unpack29::new();
     let mut sink = RecordingSink {
@@ -2467,7 +2467,7 @@ fn solid_member_rejects_declared_output_beyond_native_range() {
 
 #[test]
 fn ppmd_match_finder_uses_the_declared_dictionary_past_one_megabyte() {
-    let distance = MAX_ENCODER_MATCH_OFFSET + 4096;
+    let distance = DEFAULT_MATCH_DISTANCE + 4096;
     let phrase = b"RAR29 PPMd match beyond the old one-megabyte ceiling";
     let mut input = vec![0u8; distance + phrase.len()];
     input[..phrase.len()].copy_from_slice(phrase);
@@ -2835,7 +2835,7 @@ fn rejects_truncated_ppmd_vm_parameters() {
 #[test]
 fn ppmd_encoder_advertises_period_compatible_model_for_external_decoders() {
     let packed =
-        unpack29_encode_ppmd(b"rar29 ppmd dictionary header", MAX_ENCODER_MATCH_OFFSET).unwrap();
+        unpack29_encode_ppmd(b"rar29 ppmd dictionary header", DEFAULT_MATCH_DISTANCE).unwrap();
 
     assert_eq!(packed[0], 0xa7);
     assert_eq!(packed[1], 24);
@@ -2848,8 +2848,8 @@ fn ppmd_encoder_emits_offset_one_repeat_escapes() {
         .copied()
         .chain(std::iter::repeat_n(b'Z', 512))
         .collect::<Vec<_>>();
-    let tokens = hybrid_tokens(&input, MAX_ENCODER_MATCH_OFFSET);
-    let packed = unpack29_encode_ppmd(&input, MAX_ENCODER_MATCH_OFFSET).unwrap();
+    let tokens = hybrid_tokens(&input, DEFAULT_MATCH_DISTANCE);
+    let packed = unpack29_encode_ppmd(&input, DEFAULT_MATCH_DISTANCE).unwrap();
 
     assert!(tokens
         .iter()
@@ -2910,8 +2910,8 @@ fn ppmd_encoder_emits_distance_match_escapes() {
     input.extend_from_slice(phrase);
     input.extend_from_slice(phrase);
     input.extend_from_slice(b"tail");
-    let tokens = hybrid_tokens(&input, MAX_ENCODER_MATCH_OFFSET);
-    let packed = unpack29_encode_ppmd(&input, MAX_ENCODER_MATCH_OFFSET).unwrap();
+    let tokens = hybrid_tokens(&input, DEFAULT_MATCH_DISTANCE);
+    let packed = unpack29_encode_ppmd(&input, DEFAULT_MATCH_DISTANCE).unwrap();
 
     assert!(tokens
             .iter()
@@ -2926,7 +2926,7 @@ fn ppmd_distance_match_lengths_stay_period_decoder_compatible() {
     for _ in 0..200 {
         input.extend_from_slice(phrase);
     }
-    let tokens = hybrid_tokens(&input, MAX_ENCODER_MATCH_OFFSET);
+    let tokens = hybrid_tokens(&input, DEFAULT_MATCH_DISTANCE);
 
     assert!(tokens.iter().any(
             |token| matches!(token, PpmdEncodeToken::Match { offset, length } if *offset > 1 && *length >= 32)
@@ -2942,10 +2942,10 @@ fn ppmd_encoder_emits_embedded_vm_filter_escape() {
     let packed = unpack29_encode_ppmd_with_filter(
         &input,
         crate::FilterSpec::whole(crate::FilterKind::E8),
-        MAX_ENCODER_MATCH_OFFSET,
+        DEFAULT_MATCH_DISTANCE,
     )
     .unwrap();
-    let plain_ppmd = unpack29_encode_ppmd(&input, MAX_ENCODER_MATCH_OFFSET).unwrap();
+    let plain_ppmd = unpack29_encode_ppmd(&input, DEFAULT_MATCH_DISTANCE).unwrap();
     let filtered_lz = Unpack29Encoder::new()
         .encode_member_with_filter(&input, crate::FilterSpec::whole(crate::FilterKind::E8))
         .unwrap();
@@ -3046,7 +3046,7 @@ fn public_encoders_reject_invalid_filter_ranges() {
             Error::InvalidData("RAR 2.9 VM filter range is invalid")
         );
         assert_eq!(
-            unpack29_encode_ppmd_with_filter(&input, filter, MAX_ENCODER_MATCH_OFFSET).unwrap_err(),
+            unpack29_encode_ppmd_with_filter(&input, filter, DEFAULT_MATCH_DISTANCE).unwrap_err(),
             Error::InvalidData("RAR 2.9 VM filter range is invalid")
         );
     }

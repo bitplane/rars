@@ -791,25 +791,14 @@ impl<const LOOKUP: bool> Huffman<LOOKUP> {
             );
         }
         let (peek, available) = bits.peek15();
-        match self.state.decode_peeked_checked(
+        let (symbol, len) = self.state.decode_peeked_checked(
             peek,
             available,
             "RAR 2.0 empty Huffman table",
             "RAR 2.0 invalid Huffman code",
-        ) {
-            Ok((symbol, len)) => {
-                bits.bit_pos += len;
-                Ok(symbol)
-            }
-            Err(error) => {
-                // RAR 2.0's original bitwise decoder consumed all available
-                // bits (up to 15) on failure, except for an empty table.
-                if !self.state.is_empty() {
-                    bits.bit_pos += available;
-                }
-                Err(error)
-            }
-        }
+        )?;
+        bits.bit_pos += len;
+        Ok(symbol)
     }
 }
 

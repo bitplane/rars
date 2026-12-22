@@ -294,14 +294,8 @@ fn old_distance_finder_keeps_recent_entry_when_match_lengths_tie() {
     for distance in 1..=4 {
         encoder.remember_match(distance, 3);
     }
-    let token = super::find_old_dist_lz(
-        &[0; 16],
-        8,
-        encoder.old_dist,
-        encoder.old_dist_ptr,
-        encoder.max_dist3,
-    )
-    .unwrap();
+    let token =
+        super::find_old_dist_lz(&[0; 16], 8, encoder.old_dist, encoder.old_dist_ptr).unwrap();
     assert_eq!(
         token,
         super::OldDistLz {
@@ -314,13 +308,7 @@ fn old_distance_finder_keeps_recent_entry_when_match_lengths_tie() {
         encoder.remember_match(4, 3);
     }
     assert_eq!(
-        super::find_old_dist_lz(
-            &[0; 16],
-            8,
-            encoder.old_dist,
-            encoder.old_dist_ptr,
-            encoder.max_dist3
-        ),
+        super::find_old_dist_lz(&[0; 16], 8, encoder.old_dist, encoder.old_dist_ptr,),
         Some(token)
     );
 }
@@ -338,11 +326,8 @@ fn repeat_and_old_finders_refuse_history_before_the_member_prefix() {
             length: 4
         })
     );
-    assert_eq!(
-        super::find_old_dist_lz(&[0; 8], 4, [u32::MAX; 4], 0, 0x2001),
-        None
-    );
-    assert_eq!(super::find_old_dist_lz(&[0; 8], 4, [5; 4], 0, 0x2001), None);
+    assert_eq!(super::find_old_dist_lz(&[0; 8], 4, [u32::MAX; 4], 0), None);
+    assert_eq!(super::find_old_dist_lz(&[0; 8], 4, [5; 4], 0), None);
 }
 
 #[test]
@@ -1199,7 +1184,7 @@ fn old_distance_finder_maps_ring_entries_to_short_lz_codes() {
     input.extend_from_within(pos - 33..pos - 13);
 
     assert_eq!(
-        find_old_dist_lz(&input, pos, [11, 22, 33, 44], 0, 0x2001),
+        find_old_dist_lz(&input, pos, [11, 22, 33, 44], 0),
         Some(OldDistLz {
             distance: 33,
             length: 20,
@@ -1215,34 +1200,19 @@ fn old_distance_finder_rejects_dos_incompatible_maximum_length() {
     input.extend((0..257).map(|index| b"abcd"[index % 4]));
 
     assert_eq!(
-        find_old_dist_lz(&input, pos, [u32::MAX, 4, u32::MAX, u32::MAX], 2, 0x2001),
+        find_old_dist_lz(&input, pos, [u32::MAX, 4, u32::MAX, u32::MAX], 2),
         None,
         "the unsafe old-distance candidate should fall back to another token kind"
     );
 }
 
 #[test]
-fn old_distance_length_rejects_all_ones_symbol_for_every_short_code() {
-    for short_code in 10..=13 {
-        assert_eq!(
-            super::old_dist_lz_length_code(257, 4, 0x2001, short_code),
-            None,
-            "near old-distance code {short_code}"
-        );
-        assert_eq!(
-            super::old_dist_lz_length_code(258, 330, 0x2001, short_code),
-            None,
-            "far old-distance code {short_code}"
-        );
-        assert_eq!(
-            super::old_dist_lz_length_code(256, 4, 0x2001, short_code),
-            Some(254)
-        );
-        assert_eq!(
-            super::old_dist_lz_length_code(257, 330, 0x2001, short_code),
-            Some(254)
-        );
-    }
+fn old_distance_length_rejects_the_all_ones_symbol() {
+    let code = |length, distance| super::old_dist_lz_length_code(length, distance, 0x2001);
+    assert_eq!(code(257, 4), None, "near old distance");
+    assert_eq!(code(258, 330), None, "far old distance");
+    assert_eq!(code(256, 4), Some(254));
+    assert_eq!(code(257, 330), Some(254));
 }
 
 #[test]

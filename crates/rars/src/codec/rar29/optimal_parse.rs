@@ -308,27 +308,6 @@ impl<'a> OffsetPrices<'a> {
     }
 }
 
-/// A length and an offset in four bytes, since there is one per match found.
-#[derive(Debug, Clone, Copy)]
-struct FoundMatch(u32);
-
-impl FoundMatch {
-    const LENGTH_BITS: u32 = 9;
-
-    fn new(length: usize, offset: usize) -> Self {
-        debug_assert!(length <= MAX_ENCODER_MATCH_LENGTH && offset <= MAX_HISTORY);
-        Self(((offset as u32) << Self::LENGTH_BITS) | length as u32)
-    }
-
-    fn length(self) -> usize {
-        (self.0 & ((1 << Self::LENGTH_BITS) - 1)) as usize
-    }
-
-    fn offset(self) -> usize {
-        (self.0 >> Self::LENGTH_BITS) as usize
-    }
-}
-
 /// The matches at each position, each longer and further back than the last.
 ///
 /// Matches do not depend on prices, so every priced pass shares one search.

@@ -4,6 +4,7 @@ use super::super::{huffman, lz_slots, match_finder};
 use super::*;
 use crate::codec::bit_writer::BitWriter;
 use crate::codec::huffman::CodeTable;
+use crate::codec::lazy_parse::FoundMatch;
 use std::io::Read;
 use std::ops::ControlFlow;
 
@@ -1063,27 +1064,6 @@ fn runs_per_position(options: EncodeOptions) -> usize {
     1 + options
         .max_match_candidates
         .min(match_finder::TREE_MAX_RUNS)
-}
-
-/// A length and an offset in four bytes, since there is one per match found.
-#[derive(Debug, Clone, Copy)]
-struct FoundMatch(u32);
-
-impl FoundMatch {
-    const LENGTH_BITS: u32 = 9;
-
-    fn new(length: usize, offset: usize) -> Self {
-        debug_assert!(length <= MAX_ENCODER_MATCH_LENGTH && offset <= MAX_ENCODER_MATCH_OFFSET);
-        Self(((offset as u32) << Self::LENGTH_BITS) | length as u32)
-    }
-
-    fn length(self) -> usize {
-        (self.0 & ((1 << Self::LENGTH_BITS) - 1)) as usize
-    }
-
-    fn offset(self) -> usize {
-        (self.0 >> Self::LENGTH_BITS) as usize
-    }
 }
 
 /// A run reaching this far is taken without pricing the positions it covers.

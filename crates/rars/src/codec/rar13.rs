@@ -815,17 +815,8 @@ impl Reader15State {
     fn huff_decode(&mut self) -> Result<()> {
         let bit_field = self.bits.get_bits();
 
-        let mut byte_place = if self.avr_plc > 0x75ff {
-            self.decode_num(bit_field, 8, DEC_HF4, POS_HF4)
-        } else if self.avr_plc > 0x5dff {
-            self.decode_num(bit_field, 6, DEC_HF3, POS_HF3)
-        } else if self.avr_plc > 0x35ff {
-            self.decode_num(bit_field, 5, DEC_HF2, POS_HF2)
-        } else if self.avr_plc > 0x0dff {
-            self.decode_num(bit_field, 5, DEC_HF1, POS_HF1)
-        } else {
-            self.decode_num(bit_field, 4, DEC_HF0, POS_HF0)
-        } & 0xff;
+        let (start_pos, dec_tab, pos_tab) = literal_codebook(self.avr_plc);
+        let mut byte_place = self.decode_num(bit_field, start_pos, dec_tab, pos_tab) & 0xff;
 
         if self.st_mode {
             if byte_place == 0 && bit_field > 0x0fff {
@@ -1063,6 +1054,21 @@ impl Reader15State {
 impl Default for Unpack15 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The literal codebook for `avr_plc`.
+fn literal_codebook(avr_plc: u32) -> (u32, &'static [u16], &'static [u16]) {
+    if avr_plc > 0x75ff {
+        (8, DEC_HF4, POS_HF4)
+    } else if avr_plc > 0x5dff {
+        (6, DEC_HF3, POS_HF3)
+    } else if avr_plc > 0x35ff {
+        (5, DEC_HF2, POS_HF2)
+    } else if avr_plc > 0x0dff {
+        (5, DEC_HF1, POS_HF1)
+    } else {
+        (4, DEC_HF0, POS_HF0)
     }
 }
 

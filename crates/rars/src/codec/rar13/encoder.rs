@@ -687,30 +687,7 @@ impl Unpack15Encoder {
         self.bits.clear();
         *self = Self {
             bits: std::mem::take(&mut self.bits),
-            options: source.options,
-            ch_set: source.ch_set,
-            ch_set_c: source.ch_set_c,
-            ch_set_b: source.ch_set_b,
-            n_to_pl: source.n_to_pl,
-            n_to_pl_b: source.n_to_pl_b,
-            n_to_pl_c: source.n_to_pl_c,
-            ch_set_a: source.ch_set_a,
-            avr_plc: source.avr_plc,
-            avr_plc_b: source.avr_plc_b,
-            avr_ln1: source.avr_ln1,
-            avr_ln2: source.avr_ln2,
-            avr_ln3: source.avr_ln3,
-            max_dist3: source.max_dist3,
-            nhfb: source.nhfb,
-            nlzb: source.nlzb,
-            num_huf: source.num_huf,
-            old_dist: source.old_dist,
-            old_dist_ptr: source.old_dist_ptr,
-            last_dist: source.last_dist,
-            last_length: source.last_length,
-            l_count: source.l_count,
-            #[cfg(test)]
-            stmode_literal_count: source.stmode_literal_count,
+            ..*source
         };
     }
 
@@ -768,13 +745,9 @@ impl Unpack15Encoder {
                 )
             }
             MatchToken::OldDist(token) => {
-                let length_code = old_dist_lz_length_code(
-                    token.length,
-                    token.distance,
-                    state.max_dist3,
-                    token.short_code,
-                )
-                .expect("old-distance candidate passed both distance thresholds");
+                let length_code =
+                    old_dist_lz_length_code(token.length, token.distance, state.max_dist3)
+                        .expect("old-distance candidate passed both distance thresholds");
                 Some(
                     flag_cost
                         + l_count_break_bit_cost(state.l_count)
@@ -892,16 +865,7 @@ impl Unpack15Encoder {
                     continue;
                 }
             }
-            let state = LzPlanState {
-                last_dist: self.last_dist,
-                last_length: self.last_length,
-                old_dist: self.old_dist,
-                old_dist_ptr: self.old_dist_ptr,
-                max_dist3: self.max_dist3,
-                nlzb: self.nlzb,
-                nhfb: self.nhfb,
-                l_count: self.l_count,
-            };
+            let state = self.lz_plan_state();
             if index
                 .as_mut()
                 .and_then(|(buckets, _, _)| {
@@ -926,17 +890,7 @@ impl Unpack15Encoder {
         debug_assert!(encoded_place <= self.ch_set.len());
         debug_assert!(decoded_place < self.ch_set.len());
 
-        let (start_pos, dec_tab, pos_tab) = if self.avr_plc > 0x75ff {
-            (8, DEC_HF4, POS_HF4)
-        } else if self.avr_plc > 0x5dff {
-            (6, DEC_HF3, POS_HF3)
-        } else if self.avr_plc > 0x35ff {
-            (5, DEC_HF2, POS_HF2)
-        } else if self.avr_plc > 0x0dff {
-            (5, DEC_HF1, POS_HF1)
-        } else {
-            (4, DEC_HF0, POS_HF0)
-        };
+        let (start_pos, dec_tab, pos_tab) = literal_codebook(self.avr_plc);
         emit_decode_num(
             &mut self.bits,
             encoded_place as u32,
@@ -1032,13 +986,8 @@ impl Unpack15Encoder {
             .wrapping_sub((old_lz.short_code - 9) as usize))
             & 3];
         debug_assert_eq!(expected_distance, old_lz.distance);
-        let length_code = old_dist_lz_length_code(
-            old_lz.length,
-            old_lz.distance,
-            self.max_dist3,
-            old_lz.short_code,
-        )
-        .expect("selected old-distance length passed planner validation");
+        let length_code = old_dist_lz_length_code(old_lz.length, old_lz.distance, self.max_dist3)
+            .expect("selected old-distance length passed planner validation");
         emit_decode_num(&mut self.bits, length_code, 2, DEC_L1, POS_L1);
         self.remember_match(old_lz.distance, old_lz.length);
     }
@@ -1185,17 +1134,7 @@ impl Unpack15Encoder {
     }
 
     fn emit_stmode_exit(&mut self) {
-        let (start_pos, dec_tab, pos_tab) = if self.avr_plc > 0x75ff {
-            (8, DEC_HF4, POS_HF4)
-        } else if self.avr_plc > 0x5dff {
-            (6, DEC_HF3, POS_HF3)
-        } else if self.avr_plc > 0x35ff {
-            (5, DEC_HF2, POS_HF2)
-        } else if self.avr_plc > 0x0dff {
-            (5, DEC_HF1, POS_HF1)
-        } else {
-            (4, DEC_HF0, POS_HF0)
-        };
+        let (start_pos, dec_tab, pos_tab) = literal_codebook(self.avr_plc);
         emit_decode_num(&mut self.bits, 0, start_pos, dec_tab, pos_tab);
         self.bits.write_bits(1, 1);
         self.num_huf = 0;
@@ -1466,14 +1405,7 @@ fn find_old_lz_token(
     if !options.old_distance_tokens {
         return None;
     }
-    find_old_dist_lz(
-        input,
-        pos,
-        state.old_dist,
-        state.old_dist_ptr,
-        state.max_dist3,
-    )
-    .map(MatchToken::OldDist)
+    find_old_dist_lz(input, pos, state.old_dist, state.old_dist_ptr).map(MatchToken::OldDist)
 }
 
 fn find_long_lz_token(
@@ -1593,7 +1525,6 @@ fn find_old_dist_lz(
     pos: usize,
     old_dist: [u32; 4],
     old_dist_ptr: usize,
-    _max_dist3: u32,
 ) -> Option<OldDistLz> {
     let mut best = OldDistLz {
         distance: 0,
@@ -1618,7 +1549,7 @@ fn find_old_dist_lz(
             length += 1;
         }
         if length >= 3
-            && old_dist_lz_is_encodable(length as u32, distance, short_code)
+            && old_dist_lz_is_encodable(length as u32, distance)
             && length > best.length as usize
         {
             best = OldDistLz {
@@ -1632,17 +1563,12 @@ fn find_old_dist_lz(
     (best.length >= 3).then_some(best)
 }
 
-fn old_dist_lz_is_encodable(length: u32, distance: u32, short_code: u32) -> bool {
-    old_dist_lz_length_code(length, distance, 0x2001, short_code).is_some()
-        && old_dist_lz_length_code(length, distance, 0x7f00, short_code).is_some()
+fn old_dist_lz_is_encodable(length: u32, distance: u32) -> bool {
+    old_dist_lz_length_code(length, distance, 0x2001).is_some()
+        && old_dist_lz_length_code(length, distance, 0x7f00).is_some()
 }
 
-fn old_dist_lz_length_code(
-    length: u32,
-    distance: u32,
-    max_dist3: u32,
-    _short_code: u32,
-) -> Option<u32> {
+fn old_dist_lz_length_code(length: u32, distance: u32, max_dist3: u32) -> Option<u32> {
     let decoded_bonus = u32::from(distance > 256) + u32::from(distance >= max_dist3);
     let length_code = length.checked_sub(2 + decoded_bonus)?;
     // DOS RAR 1.402 does not reliably decode an old-distance match whose
