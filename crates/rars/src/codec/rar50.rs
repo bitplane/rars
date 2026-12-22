@@ -3494,6 +3494,14 @@ fn huffman_counts(lengths: &[u8]) -> Result<[u16; 16]> {
     Ok(count)
 }
 
+#[cfg(all(
+    test,
+    feature = "write",
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+mod ahead_test_data;
+
 #[cfg(test)]
 #[path = "rar50/streaming_copy_tests.rs"]
 mod streaming_copy_tests;

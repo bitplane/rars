@@ -5,7 +5,10 @@ use crate::fixtures;
 use crate::scratch;
 use crate::sinks;
 #[cfg(feature = "write")]
+use crate::unrar;
+#[cfg(feature = "write")]
 use crate::vint;
+#[cfg(feature = "write")]
 use crate::volume_size;
 use fixtures::fixture;
 use sinks::Capture;
@@ -6020,18 +6023,7 @@ fn reference_test_archive(label: &str, archive: &[u8]) -> Option<std::process::O
     let path = dir.join("archive.rar");
     fs::write(&path, archive).unwrap();
 
-    let mut result = None;
-    for tool in ["unrar", "rar"] {
-        match Command::new(tool).arg("t").arg(&path).output() {
-            Ok(output) => {
-                result = Some(output);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => panic!("failed to run {tool}: {error}"),
-        }
-    }
-    result
+    Some(unrar::command()?.arg("t").arg(&path).output().unwrap())
 }
 
 /// The exact flag combination from issue #29.
@@ -6211,23 +6203,12 @@ fn reference_test_archive_with_password(
     let path = dir.join("archive.rar");
     fs::write(&path, archive).unwrap();
 
-    let mut result = None;
-    for tool in ["unrar", "rar"] {
-        match Command::new(tool)
-            .arg("t")
-            .arg(format!("-p{password}"))
-            .arg(&path)
-            .output()
-        {
-            Ok(output) => {
-                result = Some(output);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => panic!("failed to run {tool}: {error}"),
-        }
-    }
-    result
+    let output = unrar::command()?
+        .arg("t")
+        .arg(format!("-p{password}"))
+        .arg(&path)
+        .output();
+    Some(output.unwrap())
 }
 
 /// Generates deterministic incompressible bytes without holding them, so the
@@ -6583,16 +6564,11 @@ fn the_volume_writer_refuses_exactly_what_the_table_refuses() {
     }
 }
 
-/// A file comment on a volume set was validated with the member and then
-/// dropped: `prepare_volume_member` never reads an entry's services, so the
-/// comment appeared in no volume and the write reported success.
-///
-/// Asserting the refusal alone would not have caught it, because the
-/// capability table agreed with the writer that it was supported. What the
-/// writer must never do is accept the request and lose it.
+/// The volume writer never reads an entry's services, so accepting a comment
+/// would lose it.
 #[test]
 #[cfg(feature = "write")]
-fn a_file_comment_on_a_volume_set_is_refused_or_written() {
+fn a_file_comment_on_a_volume_set_is_refused() {
     let payload = volume_payload(40_000);
     let entries = [
         streaming_entry("member.bin", &payload).with_service(rar50::ServiceEntry::new(
@@ -6602,7 +6578,7 @@ fn a_file_comment_on_a_volume_set_is_refused_or_written() {
     ];
 
     let mut sink = rar50::CollectedVolumes::new();
-    let result = rar50::write_streaming_volumes_to(
+    let refused = rar50::write_streaming_volumes_to(
         &entries,
         rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
             .with_compression_level(1),
@@ -6610,21 +6586,21 @@ fn a_file_comment_on_a_volume_set_is_refused_or_written() {
         20_000,
         &mut sink,
         &rars::WriterResources::default(),
-    );
+    )
+    .unwrap_err();
 
-    if result.is_err() {
-        return;
-    }
-    let volumes = sink.take();
-    let found = volumes.iter().any(|volume| {
-        Archive::parse(volume)
-            .is_ok_and(|archive| archive.services().any(|service| service.name == b"CMT"))
-    });
     assert!(
-        found,
-        "the write was accepted, so the comment has to be in one of the {} volumes",
-        volumes.len()
+        matches!(
+            refused,
+            Error::UnsupportedWriterOption {
+                target: ArchiveVersion::Rar50,
+                option: rars::WriterOption::FileComment,
+                ..
+            }
+        ),
+        "{refused:?}"
     );
+    assert!(sink.take().is_empty());
 }
 
 #[test]

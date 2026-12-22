@@ -9,6 +9,7 @@ use std::{
     rc::Rc,
 };
 
+#[cfg(feature = "encryption")]
 use crate::data;
 use crate::scratch;
 #[cfg(feature = "encryption")]

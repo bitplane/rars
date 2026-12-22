@@ -1,8 +1,8 @@
-use super::super::encoder::streaming_blocks_with_allowance;
+use super::super::ahead_test_data::{lz_stream, prose};
 use super::super::{
     encode_compressed_block, encode_table_lengths_with_bit_count, Allowance, DecodeMode,
-    EncodeOptions, HistoryRetention, TableLengths, Unpack50Encoder, ALIGN_TABLE_SIZE,
-    DISTANCE_TABLE_SIZE_50, LENGTH_TABLE_SIZE, MAIN_TABLE_SIZE,
+    HistoryRetention, TableLengths, Unpack50Encoder, ALIGN_TABLE_SIZE, DISTANCE_TABLE_SIZE_50,
+    LENGTH_TABLE_SIZE, MAIN_TABLE_SIZE,
 };
 use super::*;
 use crate::{FilterKind, FilterSpec};
@@ -100,46 +100,6 @@ fn assert_ahead_matches_serial(members: &[Member]) -> (Vec<Outcome>, Vec<usize>)
         claimed = ahead.claimed;
     }
     (serial.outcomes, claimed)
-}
-
-fn prose(len: usize, seed: u32) -> Vec<u8> {
-    let words: [&[u8]; 6] = [
-        b"member ", b"chain ", b"solid ", b"tables ", b"the ", b"of ",
-    ];
-    let mut state = seed;
-    let mut data = Vec::with_capacity(len + 8);
-    while data.len() < len {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        if state >> 28 == 0 {
-            data.push((state >> 8) as u8);
-        } else {
-            data.extend_from_slice(words[(state >> 20) as usize % words.len()]);
-        }
-    }
-    data.truncate(len);
-    data
-}
-
-fn lz_stream(data: &[u8], history: &[u8], block_len: usize) -> Vec<u8> {
-    let mut blocks = Vec::new();
-    let mut end = 0;
-    while end < data.len() {
-        end = (end + block_len).min(data.len());
-        blocks.push((end, end == data.len()));
-    }
-    streaming_blocks_with_allowance(
-        data,
-        history,
-        &blocks,
-        0,
-        EncodeOptions::new(16),
-        None,
-        &Allowance::default(),
-    )
-    .unwrap()
-    .iter()
-    .flat_map(|block| block.to_vec())
-    .collect()
 }
 
 fn letters(first: u8, packed: &[u8]) -> Vec<u8> {

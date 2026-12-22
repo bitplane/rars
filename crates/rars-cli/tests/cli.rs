@@ -5,6 +5,8 @@
 mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
+#[path = "support/unrar.rs"]
+mod unrar;
 
 use process::{run, succeeded};
 use rars::crc32::crc32;
@@ -7053,31 +7055,26 @@ fn native_filename_round_trip_across_archive_generations() {
         if ["rar50", "rar70"].contains(&format) {
             let reference_out = dir.join(format!("unrar-{format}"));
             fs::create_dir(&reference_out).unwrap();
-            match Command::new("unrar")
-                .env("LC_ALL", "C.UTF-8")
-                .args(["x", "-idq", "-o+"])
-                .arg(&archive)
-                .current_dir(&reference_out)
-                .output()
-            {
-                Ok(result) => {
-                    assert!(result.status.success(), "{}", stderr(&result));
-                    for name in &names {
-                        assert_eq!(
-                            fs::read(
-                                reference_out
-                                    .join(input.file_name().unwrap())
-                                    .join(OsStr::from_bytes(name))
-                            )
-                            .unwrap(),
-                            **name
-                        );
-                    }
+            if let Some(mut unrar) = unrar::command() {
+                let result = unrar
+                    .env("LC_ALL", "C.UTF-8")
+                    .args(["x", "-idq", "-o+"])
+                    .arg(&archive)
+                    .current_dir(&reference_out)
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{}", stderr(&result));
+                for name in &names {
+                    assert_eq!(
+                        fs::read(
+                            reference_out
+                                .join(input.file_name().unwrap())
+                                .join(OsStr::from_bytes(name))
+                        )
+                        .unwrap(),
+                        **name
+                    );
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    eprintln!("unrar unavailable; reference check skipped")
-                }
-                Err(error) => panic!("unrar: {error}"),
             }
         }
     }
@@ -7634,16 +7631,13 @@ fn legacy_volume_sets_hold_several_inputs_including_rar_sets() {
         }
         let test = test.arg(&archive).output().unwrap();
         assert!(test.status.success(), "{format}: {}", stderr(&test));
-        match Command::new("unrar")
-            .args(["t", "-idq", if password { "-psecret" } else { "-p-" }])
-            .arg(&archive)
-            .output()
-        {
-            Ok(result) => assert!(result.status.success(), "{format}: {}", stderr(&result)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                eprintln!("unrar unavailable; reference check skipped")
-            }
-            Err(error) => panic!("unrar: {error}"),
+        if let Some(mut unrar) = unrar::command() {
+            let result = unrar
+                .args(["t", "-idq", if password { "-psecret" } else { "-p-" }])
+                .arg(&archive)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{format}: {}", stderr(&result));
         }
     }
 }

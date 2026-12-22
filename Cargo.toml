@@ -120,13 +120,11 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
-# `just check` builds its tests here: the dev profile with rars and rars-cli at
-# opt-level 1. On a 32-core machine the workspace tests went from 204-225 s to
-# 75-86 s under cargo test (33-35 s under nextest), and a rebuild after an edit
-# cost about the same CPU. It has its own target directory (target/fast-test),
+# `just check`, the release gate and CI's larger test jobs build tests here: the
+# dev profile with rars and rars-cli at opt-level 1, because unoptimised rars
+# spends test runs decoding. It has its own target directory (target/fast-test),
 # so switching between it and ordinary debug builds rebuilds neither, and debug
-# builds keep opt-level 0 for stepping through. CI's Rust checks job gets the
-# same opt-level from its runner config instead.
+# builds keep opt-level 0 for stepping through.
 [profile.fast-test]
 inherits = "dev"
 

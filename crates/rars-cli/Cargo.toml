@@ -48,9 +48,11 @@ path = "src/unrars_main.rs"
 [dependencies]
 clap.workspace = true
 indicatif.workspace = true
-libc.workspace = true
 rayon.workspace = true
 rars.workspace = true
 rpassword.workspace = true
 signal-hook.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+libc.workspace = true

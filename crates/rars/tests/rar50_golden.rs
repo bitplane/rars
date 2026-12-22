@@ -16,20 +16,12 @@
 //! regenerating these fixtures (including their recovery parity). The release
 //! hook does this automatically for rars version bumps.
 
+use crate::golden;
 use rars::rar50::{ArchiveEntry, ArchiveMetadataEntry, Rar50Writer, WriterOptions};
 use rars::{ArchiveVersion, EntrySource, Error, FeatureSet, WriterResources};
 // Only the recovery digest uses sha2, which the encryption feature links.
 #[cfg(all(feature = "recovery", feature = "encryption"))]
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
-
-fn golden_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden")
-}
-
-fn blessing() -> bool {
-    std::env::var_os("RARS_BLESS_GOLDEN").is_some()
-}
 
 /// Deterministic, mildly compressible bytes so recovery parity has real work
 /// to do while fixtures stay reviewable.
@@ -57,21 +49,9 @@ fn entry(name: &[u8], data: &[u8]) -> ArchiveEntry {
 }
 
 fn assert_golden(name: &str, produced: &[u8]) {
-    let path = golden_dir().join(name);
-    if blessing() {
-        std::fs::create_dir_all(golden_dir()).expect("create golden fixture directory");
-        std::fs::write(&path, produced).expect("write golden fixture");
+    let Some(expected) = golden::recorded(name, "rar50_golden", produced) else {
         return;
-    }
-
-    let expected = std::fs::read(&path).unwrap_or_else(|error| {
-        panic!(
-            "missing golden fixture {}: {error}\n\
-             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration rar50_golden::",
-            path.display()
-        )
-    });
-
+    };
     if expected == produced {
         return;
     }
@@ -81,13 +61,11 @@ fn assert_golden(name: &str, produced: &[u8]) {
         .zip(produced)
         .position(|(left, right)| left != right);
     panic!(
-        "{} changed: golden is {} bytes, produced {} bytes, first difference at {:?}\n\
-         if this change is intentional, regenerate with \
-         RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration rar50_golden::",
-        name,
+        "{name} changed: golden is {} bytes, produced {} bytes, first difference at \
+         {first_difference:?}\nif this change is intentional, regenerate with {}",
         expected.len(),
         produced.len(),
-        first_difference
+        golden::regenerate("rar50_golden")
     );
 }
 
@@ -100,24 +78,14 @@ fn assert_golden_digest(name: &str, produced: &[u8]) {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let digest = format!("{hash}  {} bytes\n", produced.len());
-    let path = golden_dir().join(name);
-    if blessing() {
-        std::fs::create_dir_all(golden_dir()).expect("create golden fixture directory");
-        std::fs::write(&path, digest).expect("write golden digest");
+    let Some(expected) = golden::recorded(name, "rar50_golden", digest.as_bytes()) else {
         return;
-    }
-
-    let expected = std::fs::read_to_string(&path).unwrap_or_else(|error| {
-        panic!(
-            "missing golden digest {}: {error}\n\
-             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration rar50_golden::",
-            path.display()
-        )
-    });
+    };
     assert_eq!(
-        expected, digest,
-        "{name} digest changed; if intentional, regenerate with \
-         RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration rar50_golden::"
+        String::from_utf8_lossy(&expected),
+        digest,
+        "{name} digest changed; if intentional, regenerate with {}",
+        golden::regenerate("rar50_golden")
     );
 }
 

@@ -68,11 +68,14 @@ Path(sys.argv[1]).write_bytes((b"\xe8\0\0\0\0RAR29 encrypted E8 filtered payload
 PY
 printf 'RAR3 AES solid generated writer shared phrase alpha beta gamma\n%.0s' {1..8} >"$solid_one"
 printf 'RAR3 AES solid generated writer shared phrase alpha beta gamma\nsecond\n%.0s' {1..5} >"$solid_two"
+# Half noise, so it compresses and the packed data still spans volumes.
 python3 - "$volume_payload" <<'PY'
 from pathlib import Path
+import random
 import sys
 
-Path(sys.argv[1]).write_bytes(bytes((i * 73 + i // 3 + 41) & 0xff for i in range(4096)))
+noise = random.Random(3).randbytes(4096)
+Path(sys.argv[1]).write_bytes(b"".join(b"%c%c" % (byte, 97 + i % 16) for i, byte in enumerate(noise)))
 PY
 
 run_rars_add() {
@@ -84,9 +87,9 @@ run_rars_add --password pass --format rar29 --e8-filter \
   "$tmpdir/rar29-encrypted-e8-filtered.rar" "$filtered_payload"
 run_rars_add --password pass --format rar30 "$tmpdir/rar30-encrypted.rar" "$payload"
 run_rars_add --password pass --format rar40 "$tmpdir/rar40-encrypted.rar" "$payload"
-run_rars_add --password pass --format rar30 --volume-size 96 \
+run_rars_add --password pass --format rar30 --volume-size 1000 \
   "$tmpdir/rar30-encrypted-volume.rar" "$volume_payload"
-run_rars_add --password pass --format rar40 --volume-size 96 \
+run_rars_add --password pass --format rar40 --volume-size 1000 \
   "$tmpdir/rar40-encrypted-volume.rar" "$volume_payload"
 run_rars_add --password pass --format rar30 --encrypt-headers \
   "$tmpdir/rar30-header-encrypted.rar" "$payload"
@@ -94,9 +97,9 @@ run_rars_add --password pass --format rar30 --encrypt-headers --e8-filter \
   "$tmpdir/rar30-header-encrypted-e8-filtered.rar" "$filtered_payload"
 run_rars_add --password pass --format rar40 --encrypt-headers \
   "$tmpdir/rar40-header-encrypted.rar" "$payload"
-run_rars_add --password pass --format rar30 --encrypt-headers --volume-size 112 \
+run_rars_add --password pass --format rar30 --encrypt-headers --volume-size 1000 \
   "$tmpdir/rar30-header-encrypted-volume.rar" "$volume_payload"
-run_rars_add --password pass --format rar40 --encrypt-headers --volume-size 112 \
+run_rars_add --password pass --format rar40 --encrypt-headers --volume-size 1000 \
   "$tmpdir/rar40-header-encrypted-volume.rar" "$volume_payload"
 run_rars_add --password pass --format rar30 --solid --encrypt-headers \
   "$tmpdir/rar30-solid-header-encrypted.rar" "$solid_one" "$solid_two"
@@ -130,6 +133,10 @@ for archive in \
   "$tmpdir/rar30-solid-header-encrypted.rar" \
   "$tmpdir/rar40-solid-header-encrypted.rar"
 do
+  if [[ "$archive" == *-volume.rar && ! -f "${archive%.rar}.r00" ]]; then
+    echo "not split into volumes: $archive" >&2
+    exit 1
+  fi
   run_unrar "$archive"
 done
 

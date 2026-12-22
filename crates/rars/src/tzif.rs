@@ -10,7 +10,7 @@
 //! Doing better needs the zone's offset *for the timestamp in question*, since
 //! a summer archive extracted in winter still needs summer's rules. That means
 //! the zone database. The C library would answer it in two calls, but both are
-//! `unsafe`, and this workspace forbids that; a TZif file is a binary format,
+//! `unsafe`, and this workspace denies that; a TZif file is a binary format,
 //! and parsing those is what the rest of this project does anyway.
 //!
 //! Only what a timestamp conversion needs is read: transition instants, the

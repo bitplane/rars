@@ -110,3 +110,24 @@ path = "fuzz_targets/salvage_volumes.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "unpack15_decode"
+path = "fuzz_targets/unpack15_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unpack20_decode"
+path = "fuzz_targets/unpack20_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "legacy_crypto"
+path = "fuzz_targets/legacy_crypto.rs"
+test = false
+doc = false
+bench = false

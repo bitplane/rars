@@ -5,6 +5,9 @@
 mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
+#[cfg(unix)]
+#[path = "support/unrar.rs"]
+mod unrar;
 
 use process::{extract, succeeded};
 use rars::{ArchiveVersion, Builder};
@@ -226,17 +229,15 @@ fn flat_links_resolve_to_flattened_targets_and_skip_any_with_a_path() {
         target.ino()
     );
 
-    let unrar = std::process::Command::new("unrar")
-        .args(["e", "-idq", "-o+"])
-        .arg(fixture("flat_links.rar"))
-        .arg(format!("{}/", root.join("unrar").display()))
-        .output();
-    match unrar {
-        Ok(output) => {
-            assert_eq!(output.status.code(), Some(1));
-            assert_eq!(link_listing(&root.join("unrar")), link_listing(&out));
-        }
-        Err(_) => eprintln!("unrar not installed; skipped the comparison"),
+    if let Some(mut unrar) = unrar::command() {
+        let output = unrar
+            .args(["e", "-idq", "-o+"])
+            .arg(fixture("flat_links.rar"))
+            .arg(format!("{}/", root.join("unrar").display()))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(link_listing(&root.join("unrar")), link_listing(&out));
     }
 }
 

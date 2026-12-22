@@ -213,7 +213,7 @@ fn an_in_place_archive_does_not_depend_on_the_thread_count() {
     let archive = seekable(&members, Encryption::headers_only(false), &resources).unwrap();
     assert_holds(&archive, &members, Encryption::headers_only(false));
     #[cfg(feature = "parallel")]
-    for threads in [1, 3] {
+    for threads in [1, 2, 8] {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -579,7 +579,7 @@ fn an_in_place_explicit_filter_archive_does_not_depend_on_the_thread_count() {
     let archive = seekable_with(&members, lock, filtered(lock), &resources).unwrap();
     assert_holds(&archive, &members, lock);
     #[cfg(feature = "parallel")]
-    for threads in [1, 3] {
+    for threads in [1, 2, 8] {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -763,7 +763,7 @@ fn an_in_place_solid_archive_does_not_depend_on_the_thread_count() {
         let archive = solid_seekable(&members, lock, policy.clone(), &resources).unwrap();
         assert_holds(&archive, &members, lock);
         #[cfg(feature = "parallel")]
-        for threads in [1, 3] {
+        for threads in [1, 2, 8] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()

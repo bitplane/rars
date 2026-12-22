@@ -15,7 +15,12 @@ require_command cargo
 require_command dosbox-x
 require_command python3
 
-rar250_sfx="${RARS_RAR250_SFX:-/home/gaz/src/tmp/rar/_refs/rarbins/rar250.exe}"
+if [[ -z "${RARS_RAR250_SFX:-}" ]]; then
+  echo "missing RARS_RAR250_SFX: set it to the RAR 2.50 self-extracting archive" >&2
+  exit 1
+fi
+
+rar250_sfx="$RARS_RAR250_SFX"
 if [[ ! -f "$rar250_sfx" ]]; then
   cat >&2 <<EOF
 missing RAR 2.50 DOS SFX: $rar250_sfx

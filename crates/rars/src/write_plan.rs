@@ -470,56 +470,92 @@ mod tests {
         }
     }
 
-    /// The format-support cells of `docs/writer-limits.md`, pinned so a
-    /// writer that gains or loses one has to update the table too.
+    /// The options table of `docs/writer-limits.md`, so a writer that gains or
+    /// loses an option has to update it too.
     #[test]
     #[cfg(all(feature = "encryption", feature = "recovery"))]
     fn writer_limits_table_matches_what_each_format_supports() {
-        const WRITER_LIMITS_TABLE: &str = "\
-            rar13 single  solid password --- -------- memory temp\n\
-            rar13 volumes solid -------- --- -------- ------ temp\n\
-            rar14 single  solid password --- -------- memory temp\n\
-            rar14 volumes solid -------- --- -------- ------ temp\n\
-            rar15 single  solid password --- -------- memory temp\n\
-            rar15 volumes solid password --- -------- memory ----\n\
-            rar20 single  solid password --- recovery memory temp\n\
-            rar20 volumes solid password --- -------- memory ----\n\
-            rar29 single  solid password -hp recovery memory temp\n\
-            rar29 volumes solid password -hp -------- memory ----\n\
-            rar30 single  solid password -hp recovery memory temp\n\
-            rar30 volumes solid password -hp -------- memory ----\n\
-            rar40 single  solid password -hp recovery memory temp\n\
-            rar40 volumes solid password -hp -------- memory ----\n\
-            rar50 single  solid password -hp recovery memory temp\n\
-            rar50 volumes solid password -hp recovery memory temp\n\
-            rar70 single  solid password -hp recovery memory temp\n\
-            rar70 volumes solid password -hp recovery memory temp\n\
-        ";
+        let doc = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/writer-limits.md");
+        // The published crate carries this test but not the document.
+        let Ok(doc) = std::fs::read_to_string(doc) else {
+            return;
+        };
         let columns = [
             ("solid", WriterOption::Feature(Feature::Solid)),
             ("password", WriterOption::Password),
-            ("-hp", WriterOption::Feature(Feature::HeaderEncryption)),
-            ("recovery", WriterOption::RecoveryRecord),
-            ("memory", WriterOption::MemoryLimit),
-            ("temp", WriterOption::TempDir),
+            (
+                "encrypted headers",
+                WriterOption::Feature(Feature::HeaderEncryption),
+            ),
+            ("recovery record", WriterOption::RecoveryRecord),
+            ("`--memory-limit`", WriterOption::MemoryLimit),
+            ("`--temp-dir`", WriterOption::TempDir),
         ];
-        let mut table = String::new();
-        for target in ArchiveVersion::ALL {
-            for volumes in [false, true] {
-                let shape = PlanShape::new().compressed(true).volumes(volumes);
-                let shape_name = if volumes { "volumes" } else { "single" };
-                table.push_str(&format!("{target:<6} {shape_name:<7}"));
-                for (name, option) in columns {
-                    if supports(target, option, shape) {
-                        table.push_str(&format!(" {name}"));
-                    } else {
-                        table.push_str(&format!(" {}", "-".repeat(name.len())));
+        let cells = |line: &str| -> Vec<String> {
+            line.trim_matches('|')
+                .split('|')
+                .map(|cell| cell.trim().to_string())
+                .collect()
+        };
+        let options = doc
+            .split("\n## Options\n")
+            .nth(1)
+            .expect("an options table");
+        let mut rows = options
+            .lines()
+            .skip_while(|line| !line.starts_with('|'))
+            .take_while(|line| line.starts_with('|'))
+            .map(cells);
+        let header = rows.next().unwrap();
+        assert_eq!(header[..2], ["format", "archive"]);
+        let names: Vec<_> = columns.iter().map(|(name, _)| *name).collect();
+        assert_eq!(header[2..], names);
+
+        let mut documented = Vec::new();
+        for row in rows.skip(1) {
+            let shapes: &[bool] = match row[1].as_str() {
+                "single" => &[false],
+                "volumes" => &[true],
+                "either" => &[false, true],
+                other => panic!("unknown kind of archive {other:?}"),
+            };
+            for format in row[0].split(", ") {
+                // The document names one format for those that behave alike.
+                let targets: &[ArchiveVersion] = match format {
+                    "`rar14`" => &[ArchiveVersion::Rar13, ArchiveVersion::Rar14],
+                    "`rar15`" => &[ArchiveVersion::Rar15],
+                    "`rar20`" => &[ArchiveVersion::Rar20],
+                    "`rar40`" => &[
+                        ArchiveVersion::Rar29,
+                        ArchiveVersion::Rar30,
+                        ArchiveVersion::Rar40,
+                    ],
+                    "`rar50`" => &[ArchiveVersion::Rar50],
+                    "`rar70`" => &[ArchiveVersion::Rar70],
+                    other => panic!("unknown format {other}"),
+                };
+                for &target in targets {
+                    for &volumes in shapes {
+                        let shape = PlanShape::new().compressed(true).volumes(volumes);
+                        for ((name, option), cell) in columns.iter().zip(&row[2..]) {
+                            let supported = supports(target, *option, shape);
+                            assert_eq!(
+                                cell,
+                                if supported { "yes" } else { "no" },
+                                "{name} for {target}, volumes: {volumes}"
+                            );
+                        }
+                        documented.push((target, volumes));
                     }
                 }
-                table.push('\n');
             }
         }
-        assert_eq!(table, WRITER_LIMITS_TABLE, "\n{table}");
+        for target in ArchiveVersion::ALL {
+            for volumes in [false, true] {
+                let rows = documented.iter().filter(|row| **row == (target, volumes));
+                assert_eq!(rows.count(), 1, "rows for {target}, volumes: {volumes}");
+            }
+        }
     }
 
     /// A refusal is only useful if it can point somewhere, so every option has

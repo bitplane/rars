@@ -6,9 +6,12 @@
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
 use rars::rar50::Block;
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, RewriteStaging};
+use rars::{Archive, ArchiveReader};
+#[cfg(feature = "recovery")]
+use rars::{ArchiveReadOptions, RewriteStaging};
 
 use crate::fixtures;
+#[cfg(feature = "recovery")]
 use crate::scratch;
 use fixtures::fixture;
 
@@ -19,6 +22,7 @@ fn read(path: &str) -> Archive {
     ArchiveReader::read_path(fixture(path)).unwrap()
 }
 
+#[cfg(feature = "recovery")]
 fn services(archive: &Archive) -> Vec<Vec<u8>> {
     let Archive::Rar50Plus(archive) = archive else {
         unreachable!()

@@ -1,10 +1,14 @@
 #![cfg(feature = "write")]
 
+#[cfg(feature = "encryption")]
+use crate::golden;
+#[cfg(feature = "encryption")]
 use crate::sinks;
 use rars::rar15_40::{
     write_stored_volumes_to, CollectedVolumes, EntrySource, StreamingEntry, WriterOptions,
 };
 use rars::{ArchiveVersion, FeatureSet, WriterResources};
+#[cfg(feature = "encryption")]
 use sinks::SyncCapture;
 
 fn data() -> Vec<u8> {
@@ -39,16 +43,10 @@ fn stream(
     Ok(sink.take())
 }
 
-/// Lengths and CRCs of what the in-memory writer produced before it streamed,
-/// updated when later volumes moved the producer record after their files; one
-/// line per case, in `tests/fixtures/golden`.
-///
-/// Every set carries a producer record naming the library version, so a version
-/// bump changes these. The release hook regenerates them with the RAR 5
-/// fixtures: `RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_streaming_volumes::`.
+/// Lengths and CRCs of each set, one line per case.
 #[test]
 #[cfg(feature = "encryption")]
-fn streamed_volumes_match_the_in_memory_writer_byte_for_byte() {
+fn stored_volumes_match_the_golden_fingerprints() {
     let mut cases = Vec::new();
     for password in [None, Some(&b"secret"[..])] {
         let targets: &[ArchiveVersion] = match password {
@@ -83,27 +81,11 @@ fn streamed_volumes_match_the_in_memory_writer_byte_for_byte() {
         ));
     }
 
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/golden/legacy_streaming_volumes.txt");
-    if std::env::var_os("RARS_BLESS_GOLDEN").is_some() {
-        std::fs::write(&path, &produced).expect("write golden fixture");
-        return;
-    }
-    let expected = std::fs::read_to_string(&path).unwrap_or_else(|error| {
-        panic!(
-            "missing golden fixture {}: {error}\n\
-             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_streaming_volumes::",
-            path.display()
-        )
-    });
-    for (expected, produced) in expected.lines().zip(produced.lines()) {
-        assert_eq!(
-            produced, expected,
-            "if this change is intentional, regenerate with \
-             RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_streaming_volumes::"
-        );
-    }
-    assert_eq!(expected.lines().count(), produced.lines().count());
+    golden::assert_lines(
+        "legacy_streaming_volumes.txt",
+        "legacy_streaming_volumes",
+        &produced,
+    );
 }
 
 #[cfg(feature = "encryption")]

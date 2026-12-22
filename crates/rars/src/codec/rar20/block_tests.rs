@@ -53,10 +53,16 @@ fn decode(packed: &[u8], len: usize) -> Vec<u8> {
     Unpack20::new().decode_member(packed, len).unwrap()
 }
 
+/// What `code` makes on two threads and on eight, which has to be the same.
 // Other tests' windows elsewhere in the process would turn nesting off.
-fn side_by_side<T: Send>(code: impl FnOnce() -> T + Send) -> T {
+fn side_by_side<T: Send + PartialEq>(code: impl Fn() -> T + Sync) -> T {
     #[cfg(feature = "parallel")]
-    return crate::parallel::private_pool(4).install(code);
+    {
+        let [two, many] =
+            [2, 8].map(|threads| crate::parallel::private_pool(threads).install(&code));
+        assert!(two == many, "two threads and eight code differently");
+        many
+    }
     #[cfg(not(feature = "parallel"))]
     code()
 }

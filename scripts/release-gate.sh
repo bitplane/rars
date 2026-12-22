@@ -25,18 +25,19 @@ fi
 export RARS_REQUIRE_EXTERNAL_DECODERS=1
 
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --workspace --all-targets --locked
+cargo fmt --manifest-path scripts/reader-consumer/Cargo.toml -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+# `--all-targets` leaves out doctests.
+cargo test --workspace --all-targets --locked --profile fast-test
+cargo test --workspace --locked --profile fast-test --doc
 
 # The Python package ships from the same tag as the crates, so the gate covers
 # it too. This builds the extension into a throwaway virtualenv and runs
-# python/tests against it, which nothing else does: until this line existed the
-# suite had never run anywhere, in CI or out of it.
+# python/tests against it.
 python3 scripts/test-python-bindings.py
 
 # The npm package ships from the same tag as the crates, so the gate builds it
-# and runs its checks under Node. This is the only place the JavaScript API is
-# executed rather than compiled: the Rust suite proves the codec, and these
+# and runs its checks under Node. The Rust suite proves the codec, and these
 # prove the boundary the codec is reached through.
 #
 # Needs the wasm32-unknown-unknown target, wasm-bindgen and Node. Missing tools

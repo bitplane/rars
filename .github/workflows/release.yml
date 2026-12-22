@@ -68,6 +68,7 @@ jobs:
       || startsWith(github.head_ref, 'release/')
       || contains(github.event.pull_request.labels.*.name, 'release-dry-run')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -78,6 +79,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -174,12 +176,14 @@ jobs:
     needs: verify-tag
     if: needs.verify-tag.outputs.build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -194,7 +198,8 @@ jobs:
 
       - run: ./scripts/release-gate.sh --package-only
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo fmt --manifest-path scripts/reader-consumer/Cargo.toml -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   # Every unit and integration test, slow ones included, in three shards.
   # A missing external decoder fails the write matrix rather than skipping it.
@@ -203,6 +208,7 @@ jobs:
     needs: verify-tag
     if: needs.verify-tag.outputs.build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     strategy:
@@ -215,6 +221,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -229,14 +236,9 @@ jobs:
         with:
           python-version: "3.10"
 
-      # Unoptimised rars spends test runs decoding, as in CI's Rust checks.
-      - name: Optimise the rars crates in test builds
-        run: |
-          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
-          printf '[profile.dev.package.rars]\nopt-level = 1\n[profile.dev.package.rars-cli]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
-
       - run: >-
           cargo nextest run --workspace --all-targets --locked --no-fail-fast
+          --cargo-profile fast-test
           --partition count:${{ matrix.shard }}/3
 
   # nextest does not run doctests.
@@ -245,12 +247,14 @@ jobs:
     needs: verify-tag
     if: needs.verify-tag.outputs.build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -260,7 +264,7 @@ jobs:
         with:
           python-version: "3.10"
 
-      - run: cargo test --workspace --locked --doc
+      - run: cargo test --workspace --locked --profile fast-test --doc
 
   # The Python package ships from the same tag as the crates. This builds the
   # extension against the oldest Python the wheels claim to support and runs
@@ -270,12 +274,16 @@ jobs:
     needs: verify-tag
     if: needs.verify-tag.outputs.build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      RARS_REQUIRE_EXTERNAL_DECODERS: "1"
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -301,12 +309,14 @@ jobs:
     needs: verify-tag
     if: needs.verify-tag.outputs.build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -359,6 +369,7 @@ jobs:
     name: Test gate
     needs: [verify-tag, gate-lint, gate-rust, gate-doctests, gate-python, gate-npm]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions: {}
     steps:
       - run: echo "Every gate job passed."
@@ -373,9 +384,11 @@ jobs:
     needs: [verify-tag, test]
     if: github.event_name == 'push' && needs.verify-tag.outputs.release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
+      # Keeps its credentials, which push the tag.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -420,10 +433,12 @@ jobs:
             target: x86_64-pc-windows-msvc
             setup: ""
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -510,6 +525,7 @@ jobs:
     needs: [verify-tag, test]
     if: github.event_name != 'workflow_dispatch' || inputs.publish == 'pypi' || inputs.publish == 'all'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     permissions:
       contents: read
     strategy:
@@ -538,6 +554,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       # Linux builds inside the manylinux and musllinux containers, which
       # install Rust themselves (pyproject.toml's before-all).
@@ -570,12 +587,14 @@ jobs:
     needs: [verify-tag, test]
     if: github.event_name != 'workflow_dispatch' || inputs.publish == 'pypi' || inputs.publish == 'all'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       - uses: actions/setup-python@v7
         with:
@@ -616,6 +635,7 @@ jobs:
       && !contains(needs.*.result, 'failure')
       && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: release
     permissions:
       contents: read
@@ -630,6 +650,7 @@ jobs:
         if: env.CRATES == 'true'
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         if: env.CRATES == 'true'
@@ -688,7 +709,7 @@ jobs:
 
       - name: Publish Python package
         if: env.PYPI == 'true'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: pypi-dist
           skip-existing: true
@@ -707,7 +728,7 @@ jobs:
       # Node 22 ships npm 10.
       - name: Update npm
         if: env.NPM == 'true'
-        run: npm install --global npm@latest
+        run: npm install --global npm@12.2.3
 
       - name: Download npm artifact
         if: env.NPM == 'true'
@@ -757,6 +778,7 @@ jobs:
       && needs.publish.result == 'success'
       && (github.event_name == 'push' || inputs.publish == 'all')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -787,6 +809,7 @@ jobs:
       && needs.publish-github-release.result == 'success'
       && !contains(needs.verify-tag.outputs.version, '-')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # Publication already passed release review. Only the dispatch app lives here.
     environment: packaging
     steps:

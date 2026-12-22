@@ -101,7 +101,7 @@ fn assert_ahead_matches_serial(
     let (outputs, error, claimed) = extract(&run, 0);
     assert_eq!(claimed, 0);
     let mut ahead_claims = 0;
-    for workers in [1, 4] {
+    for workers in [1, 2, 8] {
         let ahead = extract(&run, workers);
         assert_eq!(
             (&ahead.0, &ahead.1),

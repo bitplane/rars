@@ -1,7 +1,11 @@
+#[cfg(feature = "write")]
 use crate::data;
 use crate::fixtures;
 use crate::scratch;
 use crate::sinks;
+#[cfg(feature = "write")]
+use crate::unrar;
+#[cfg(feature = "write")]
 use crate::volume_size;
 use fixtures::fixture;
 use sinks::Capture;
@@ -276,30 +280,25 @@ struct ReferenceUnrar {
 }
 
 #[cfg(feature = "write")]
-fn reference_unrar(prefix_env: &str, unrar_env: &str) -> Option<ReferenceUnrar> {
-    let wineprefix = match std::env::var(prefix_env) {
-        Ok(value) => value,
-        Err(_) => {
-            eprintln!("skipping reference test: set {prefix_env} to the WinRAR Wine prefix");
-            return None;
-        }
-    };
+fn reference_unrar(prefix_env: &str, unrar_env: &str) -> ReferenceUnrar {
+    let wineprefix = std::env::var(prefix_env)
+        .unwrap_or_else(|_| panic!("set {prefix_env} to the WinRAR Wine prefix"));
     let unrar = std::env::var(unrar_env)
         .unwrap_or_else(|_| format!("{wineprefix}/drive_c/Program Files (x86)/WinRAR/UnRAR.exe"));
-    if !Path::new(&unrar).is_file() {
-        eprintln!("skipping reference test: missing reference tool {unrar}");
-        return None;
-    }
-    Some(ReferenceUnrar { wineprefix, unrar })
+    assert!(
+        Path::new(&unrar).is_file(),
+        "missing reference tool {unrar}; set {unrar_env} if it is elsewhere"
+    );
+    ReferenceUnrar { wineprefix, unrar }
 }
 
 #[cfg(feature = "write")]
-fn reference_unrar300() -> Option<ReferenceUnrar> {
+fn reference_unrar300() -> ReferenceUnrar {
     reference_unrar("RARS_WINRAR300_PREFIX", "RARS_UNRAR300")
 }
 
 #[cfg(feature = "write")]
-fn reference_unrar420() -> Option<ReferenceUnrar> {
+fn reference_unrar420() -> ReferenceUnrar {
     reference_unrar("RARS_WINRAR420_PREFIX", "RARS_UNRAR420")
 }
 
@@ -809,12 +808,8 @@ fn generated_rar30_header_encrypted_e8_filtered_archive_round_trips() {
 #[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 3.00 and 4.20 Wine prefixes"]
 fn reference_unrar_accepts_rar29_solid_e8_filter_record() {
-    let Some(unrar300) = reference_unrar300() else {
-        return;
-    };
-    let Some(unrar420) = reference_unrar420() else {
-        return;
-    };
+    let unrar300 = reference_unrar300();
+    let unrar420 = reference_unrar420();
 
     let dir = scratch::case("rars-rar29-solid-e8-ref");
     let archive_path = dir.join("solid-e8.rar");
@@ -858,9 +853,7 @@ fn reference_unrar_accepts_rar29_solid_e8_filter_record() {
 #[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_e8_filter_record() {
-    let Some(reference) = reference_unrar420() else {
-        return;
-    };
+    let reference = reference_unrar420();
 
     let dir = scratch::case("rars-rar29-segmented-e8-ref");
     let archive_path = dir.join("segmented-e8.rar");
@@ -896,9 +889,7 @@ fn reference_unrar_accepts_rar29_segmented_e8_filter_record() {
 #[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_e8e9_filter_record() {
-    let Some(reference) = reference_unrar420() else {
-        return;
-    };
+    let reference = reference_unrar420();
 
     let dir = scratch::case("rars-rar29-segmented-e8e9-ref");
     let archive_path = dir.join("segmented-e8e9.rar");
@@ -990,9 +981,7 @@ fn generated_rar29_segmented_delta_filtered_archive_round_trips() {
 #[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_delta_filter_record() {
-    let Some(reference) = reference_unrar420() else {
-        return;
-    };
+    let reference = reference_unrar420();
 
     let dir = scratch::case("rars-rar29-segmented-delta-ref");
     let archive_path = dir.join("segmented-delta.rar");
@@ -1062,9 +1051,7 @@ fn generated_rar29_segmented_itanium_filtered_archive_round_trips() {
 #[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_itanium_filter_record() {
-    let Some(reference) = reference_unrar420() else {
-        return;
-    };
+    let reference = reference_unrar420();
 
     let dir = scratch::case("rars-rar29-segmented-itanium-ref");
     let archive_path = dir.join("segmented-itanium.rar");
@@ -1135,9 +1122,7 @@ fn generated_rar29_segmented_rgb_filtered_archive_round_trips() {
 #[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_rgb_filter_record() {
-    let Some(reference) = reference_unrar420() else {
-        return;
-    };
+    let reference = reference_unrar420();
 
     let dir = scratch::case("rars-rar29-segmented-rgb-ref");
     let archive_path = dir.join("segmented-rgb.rar");
@@ -1257,9 +1242,7 @@ fn generated_rar29_large_audio_filter_uses_multiple_redeclared_vm_records() {
 #[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 3.00 Wine prefix"]
 fn reference_unrar300_accepts_rar29_segmented_filter_records() {
-    let Some(reference) = reference_unrar300() else {
-        return;
-    };
+    let reference = reference_unrar300();
 
     let dir = scratch::case("rars-rar29-segmented-unrar300-ref");
 
@@ -1435,9 +1418,7 @@ fn write_reference_segmented_archive(
 #[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_audio_filter_record() {
-    let Some(reference) = reference_unrar420() else {
-        return;
-    };
+    let reference = reference_unrar420();
 
     let dir = scratch::case("rars-rar29-segmented-audio-ref");
     let archive_path = dir.join("segmented-audio.rar");
@@ -7429,14 +7410,12 @@ fn local_reference_test_volumes(
         std::fs::write(dir.join(name), volume).unwrap();
     }
     let path = dir.join("archive.rar");
-    ["unrar", "rar"].into_iter().find_map(|tool| {
-        let mut command = Command::new(tool);
-        command.arg("t");
-        if let Some(password) = password {
-            command.arg(format!("-p{password}"));
-        }
-        command.arg(&path).output().ok()
-    })
+    let mut command = unrar::command()?;
+    command.arg("t");
+    if let Some(password) = password {
+        command.arg(format!("-p{password}"));
+    }
+    Some(command.arg(&path).output().unwrap())
 }
 
 #[test]

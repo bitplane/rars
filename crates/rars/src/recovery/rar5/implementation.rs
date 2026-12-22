@@ -3248,7 +3248,7 @@ mod tests {
             .unwrap();
             produced
         }
-        let pool = crate::parallel::private_pool(8);
+        let pools = [2, 8].map(crate::parallel::private_pool);
         // An odd body leaves the last data shard short and ending mid-symbol.
         for len in [1025, 3 * 200 * 1024 + 1, 1024 * 1024 + 7] {
             let body = recovery_test_bytes(len, len as u32 ^ 0x0bad);
@@ -3266,11 +3266,15 @@ mod tests {
                         let _one = crate::parallel::ThreadCap::set(Some(1));
                         streamed(&body, percent, mode)
                     };
-                    let pooled = pool.install(|| streamed(&body, percent, mode));
-                    assert_eq!(
-                        pooled, serial,
-                        "{mode:?} parity differs for {len} bytes at {percent}%"
-                    );
+                    for pool in &pools {
+                        let pooled = pool.install(|| streamed(&body, percent, mode));
+                        assert_eq!(
+                            pooled,
+                            serial,
+                            "{mode:?} parity differs for {len} bytes at {percent}% on {} threads",
+                            pool.current_num_threads()
+                        );
+                    }
                 }
             }
         }

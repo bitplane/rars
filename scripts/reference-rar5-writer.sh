@@ -34,6 +34,19 @@ solid_one="$tmpdir/solid-one.txt"
 solid_two="$tmpdir/solid-two.txt"
 printf 'RAR5 solid generated writer shared phrase alpha beta gamma\n%.0s' {1..12} >"$solid_one"
 printf 'RAR5 solid generated writer shared phrase alpha beta gamma\nsecond\n%.0s' {1..4} >"$solid_two"
+# Noise, so a set still splits when compressed. The second repeats part of the
+# first, which only a solid set can use.
+volume_one="$tmpdir/volume-one.bin"
+volume_two="$tmpdir/volume-two.bin"
+python3 - "$volume_one" "$volume_two" <<'PY'
+from pathlib import Path
+import random
+import sys
+
+noise = random.Random(5).randbytes(6144)
+Path(sys.argv[1]).write_bytes(noise[:4096])
+Path(sys.argv[2]).write_bytes(noise[2048:])
+PY
 
 run_rars_add() {
   cargo run -p rars-cli --quiet -- a "$@"
@@ -51,23 +64,23 @@ run_rars_add --format rar50 --e8e9-filter "$tmpdir/e8e9-filtered.rar" "$e8e9_pay
 run_rars_add --format rar50 --arm-filter "$tmpdir/arm-filtered.rar" "$arm_payload"
 run_rars_add --format rar50 --auto-filter "$tmpdir/auto-filtered.rar" "$auto_payload"
 run_rars_add --format rar50 --solid "$tmpdir/solid-compressed.rar" "$solid_one" "$solid_two"
-run_rars_add --format rar50 --volume-size 20 "$tmpdir/compressed-volume.rar" "$payload"
-run_rars_add --format rar50 --solid --volume-size 20 \
-  "$tmpdir/solid-compressed-volume.rar" "$payload"
-run_rars_add --format rar50 --solid --volume-size 96 \
-  "$tmpdir/multi-solid-compressed-volume.rar" "$solid_one" "$solid_two"
+run_rars_add --format rar50 --volume-size 1000 "$tmpdir/compressed-volume.rar" "$volume_one"
+run_rars_add --format rar50 --solid --volume-size 1000 \
+  "$tmpdir/solid-compressed-volume.rar" "$volume_one"
+run_rars_add --format rar50 --solid --volume-size 1000 \
+  "$tmpdir/multi-solid-compressed-volume.rar" "$volume_one" "$volume_two"
 run_rars_add --format rar50 --store --quick-open "$tmpdir/quick-open.rar" "$payload"
 run_rars_add --password pass --format rar50 "$tmpdir/encrypted-compressed.rar" "$payload"
 run_rars_add --password pass --format rar50 --comment "RAR5 generated encrypted compressed comment" \
   "$tmpdir/encrypted-compressed-comment.rar" "$payload"
 run_rars_add --password pass --format rar50 --solid \
   "$tmpdir/encrypted-solid-compressed.rar" "$solid_one" "$solid_two"
-run_rars_add --password pass --format rar50 --volume-size 32 \
-  "$tmpdir/encrypted-compressed-volume.rar" "$payload"
-run_rars_add --password pass --format rar50 --solid --volume-size 32 \
-  "$tmpdir/encrypted-solid-compressed-volume.rar" "$payload"
-run_rars_add --password pass --format rar50 --solid --volume-size 96 \
-  "$tmpdir/encrypted-multi-solid-compressed-volume.rar" "$solid_one" "$solid_two"
+run_rars_add --password pass --format rar50 --volume-size 1000 \
+  "$tmpdir/encrypted-compressed-volume.rar" "$volume_one"
+run_rars_add --password pass --format rar50 --solid --volume-size 1000 \
+  "$tmpdir/encrypted-solid-compressed-volume.rar" "$volume_one"
+run_rars_add --password pass --format rar50 --solid --volume-size 1000 \
+  "$tmpdir/encrypted-multi-solid-compressed-volume.rar" "$volume_one" "$volume_two"
 run_rars_add --password pass --format rar50 --encrypt-headers \
   "$tmpdir/header-encrypted-compressed.rar" "$payload"
 run_rars_add --password pass --format rar50 --encrypt-headers \
@@ -75,12 +88,12 @@ run_rars_add --password pass --format rar50 --encrypt-headers \
   "$tmpdir/header-encrypted-compressed-comment.rar" "$payload"
 run_rars_add --password pass --format rar50 --encrypt-headers --solid \
   "$tmpdir/header-encrypted-solid-compressed.rar" "$solid_one" "$solid_two"
-run_rars_add --password pass --format rar50 --encrypt-headers --volume-size 32 \
-  "$tmpdir/header-encrypted-compressed-volume.rar" "$payload"
-run_rars_add --password pass --format rar50 --encrypt-headers --solid --volume-size 32 \
-  "$tmpdir/header-encrypted-solid-compressed-volume.rar" "$payload"
-run_rars_add --password pass --format rar50 --encrypt-headers --solid --volume-size 96 \
-  "$tmpdir/header-encrypted-multi-solid-compressed-volume.rar" "$solid_one" "$solid_two"
+run_rars_add --password pass --format rar50 --encrypt-headers --volume-size 1000 \
+  "$tmpdir/header-encrypted-compressed-volume.rar" "$volume_one"
+run_rars_add --password pass --format rar50 --encrypt-headers --solid --volume-size 1000 \
+  "$tmpdir/header-encrypted-solid-compressed-volume.rar" "$volume_one"
+run_rars_add --password pass --format rar50 --encrypt-headers --solid --volume-size 1000 \
+  "$tmpdir/header-encrypted-multi-solid-compressed-volume.rar" "$volume_one" "$volume_two"
 run_rars_add --password pass --format rar50 --store "$tmpdir/encrypted.rar" "$payload"
 run_rars_add --password pass --format rar50 --store \
   --file-comment "RAR5 generated encrypted file comment" \
@@ -106,18 +119,28 @@ run_rars_add --password pass --format rar70 --encrypt-headers \
   "$tmpdir/header-encrypted-compressed-metadata.rar" "$payload"
 run_rars_add --format rar50 --store --recovery-percent 4 "$tmpdir/recovery.rar" "$payload"
 run_rars_add --format rar50 --recovery-percent 4 "$tmpdir/compressed-recovery.rar" "$payload"
-run_rars_add --format rar50 --store --recovery-percent 4 --volume-size 20 \
-  "$tmpdir/recovery-volume.rar" "$payload"
-run_rars_add --format rar50 --recovery-percent 4 --volume-size 20 \
-  "$tmpdir/compressed-recovery-volume.rar" "$payload"
+run_rars_add --format rar50 --store --recovery-percent 4 --volume-size 1000 \
+  "$tmpdir/recovery-volume.rar" "$volume_one"
+run_rars_add --format rar50 --recovery-percent 4 --volume-size 1000 \
+  "$tmpdir/compressed-recovery-volume.rar" "$volume_one"
 run_rars_add --password pass --format rar50 --recovery-percent 4 \
   "$tmpdir/encrypted-compressed-recovery.rar" "$payload"
-run_rars_add --password pass --format rar50 --recovery-percent 4 --volume-size 32 \
-  "$tmpdir/encrypted-compressed-recovery-volume.rar" "$payload"
+run_rars_add --password pass --format rar50 --recovery-percent 4 --volume-size 1000 \
+  "$tmpdir/encrypted-compressed-recovery-volume.rar" "$volume_one"
 run_rars_add --password pass --format rar50 --store --encrypt-headers --recovery-percent 4 \
   "$tmpdir/header-encrypted-recovery.rar" "$payload"
 run_rars_add --password pass --format rar50 --encrypt-headers --recovery-percent 4 \
   "$tmpdir/header-encrypted-compressed-recovery.rar" "$payload"
+
+# Tests a set from its first volume, whichever width the volume numbers have.
+test_volumes() {
+  local volumes=("$1".part*.rar)
+  if (( ${#volumes[@]} < 2 )); then
+    echo "not split into volumes: $1" >&2
+    return 1
+  fi
+  rar t "${@:2}" "${volumes[0]}"
+}
 
 rar t "$tmpdir/stored.rar"
 rar t "$tmpdir/file-comment.rar"
@@ -129,22 +152,22 @@ rar t "$tmpdir/e8e9-filtered.rar"
 rar t "$tmpdir/arm-filtered.rar"
 rar t "$tmpdir/auto-filtered.rar"
 rar t "$tmpdir/solid-compressed.rar"
-rar t "$tmpdir/compressed-volume.part1.rar"
-rar t "$tmpdir/solid-compressed-volume.part1.rar"
-rar t "$tmpdir/multi-solid-compressed-volume.part1.rar"
+test_volumes "$tmpdir/compressed-volume"
+test_volumes "$tmpdir/solid-compressed-volume"
+test_volumes "$tmpdir/multi-solid-compressed-volume"
 rar t "$tmpdir/quick-open.rar"
 rar t -ppass "$tmpdir/encrypted-compressed.rar"
 rar t -ppass "$tmpdir/encrypted-compressed-comment.rar"
 rar t -ppass "$tmpdir/encrypted-solid-compressed.rar"
-rar t -ppass "$tmpdir/encrypted-compressed-volume.part1.rar"
-rar t -ppass "$tmpdir/encrypted-solid-compressed-volume.part1.rar"
-rar t -ppass "$tmpdir/encrypted-multi-solid-compressed-volume.part1.rar"
+test_volumes "$tmpdir/encrypted-compressed-volume" -ppass
+test_volumes "$tmpdir/encrypted-solid-compressed-volume" -ppass
+test_volumes "$tmpdir/encrypted-multi-solid-compressed-volume" -ppass
 rar t -ppass "$tmpdir/header-encrypted-compressed.rar"
 rar t -ppass "$tmpdir/header-encrypted-compressed-comment.rar"
 rar t -ppass "$tmpdir/header-encrypted-solid-compressed.rar"
-rar t -ppass "$tmpdir/header-encrypted-compressed-volume.part1.rar"
-rar t -ppass "$tmpdir/header-encrypted-solid-compressed-volume.part1.rar"
-rar t -ppass "$tmpdir/header-encrypted-multi-solid-compressed-volume.part1.rar"
+test_volumes "$tmpdir/header-encrypted-compressed-volume" -ppass
+test_volumes "$tmpdir/header-encrypted-solid-compressed-volume" -ppass
+test_volumes "$tmpdir/header-encrypted-multi-solid-compressed-volume" -ppass
 rar t -ppass "$tmpdir/encrypted.rar"
 rar t -ppass "$tmpdir/encrypted-file-comment.rar"
 rar t -ppass "$tmpdir/encrypted-metadata.rar"
@@ -158,10 +181,10 @@ rar t -ppass "$tmpdir/header-encrypted-compressed-metadata.rar"
 
 rar t "$tmpdir/recovery.rar"
 rar t "$tmpdir/compressed-recovery.rar"
-rar t "$tmpdir/recovery-volume.part1.rar"
-rar t "$tmpdir/compressed-recovery-volume.part1.rar"
+test_volumes "$tmpdir/recovery-volume"
+test_volumes "$tmpdir/compressed-recovery-volume"
 rar t -ppass "$tmpdir/encrypted-compressed-recovery.rar"
-rar t -ppass "$tmpdir/encrypted-compressed-recovery-volume.part1.rar"
+test_volumes "$tmpdir/encrypted-compressed-recovery-volume" -ppass
 rar t -ppass "$tmpdir/header-encrypted-recovery.rar"
 rar t -ppass "$tmpdir/header-encrypted-compressed-recovery.rar"
 

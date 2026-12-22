@@ -1,5 +1,6 @@
 #![cfg(feature = "write")]
 
+#[cfg(feature = "encryption")]
 use crate::data;
 #[cfg(feature = "encryption")]
 use data::xorshift;

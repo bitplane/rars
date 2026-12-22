@@ -6,14 +6,17 @@
 # Tests build with the fast-test profile (Cargo.toml) and run every binary at
 # once under cargo-nextest when it is installed, one binary after another under
 # cargo test when it is not; `cargo install cargo-nextest --locked` to get it.
+# Neither runs doctests here, so they follow.
 check:
     cargo fmt --all -- --check
-    cargo clippy --all-targets -- -D warnings
+    cargo fmt --manifest-path scripts/reader-consumer/Cargo.toml -- --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
     if cargo nextest --version >/dev/null 2>&1; then \
         cargo nextest run --workspace --all-targets --locked --cargo-profile fast-test; \
     else \
         cargo test --workspace --all-targets --locked --profile fast-test; \
     fi
+    cargo test --workspace --locked --profile fast-test --doc
 
 # A minute of timings over three kinds of data, before and after anything that
 # touches the encoder. A ratio sweep takes an hour and says nothing about speed;

@@ -13,9 +13,11 @@ runs:
       run: |
         set -euo pipefail
         cd "$RUNNER_TEMP"
-        curl -sSfLO https://www.rarlab.com/rar/unrarsrc-7.1.6.tar.gz
-        echo "ca5e1da37dd6fa1b78bb5ed675486413f79e4a917709744aa04b6f93dfd914f0  unrarsrc-7.1.6.tar.gz" | sha256sum -c -
-        tar xf unrarsrc-7.1.6.tar.gz
+        sum="$(cat "$GITHUB_ACTION_PATH/unrar.sha256")"
+        read -r _ tarball <<< "$sum"
+        curl -sSfLO "https://www.rarlab.com/rar/$tarball"
+        sha256sum -c - <<< "$sum"
+        tar xf "$tarball"
         make -C unrar -j"$(nproc)"
         sudo install -m 0755 unrar/unrar /usr/local/bin/unrar
         unrar | head -2
