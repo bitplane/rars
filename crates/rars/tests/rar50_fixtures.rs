@@ -4403,6 +4403,39 @@ fn extracts_wild_rar50_solid_archives_with_redundant_filter_records() {
     }
 }
 
+/// `unrar` 7.20 also fails test3.bin here, and reads the ones after it.
+#[test]
+fn a_damaged_filter_record_in_a_wild_solid_archive_fails_only_its_member() {
+    let mut bytes = std::fs::read(fixture("rar50/wild/libarchive_solid.rar")).unwrap();
+    bytes[713] ^= 0x10;
+    let failed = std::sync::Mutex::new(Vec::new());
+    let handler = |member: &rars::ArchiveMember, error: &rars::Error| {
+        let name = String::from_utf8_lossy(&member.meta.name).into_owned();
+        failed.lock().unwrap().push((name, error.to_string()));
+        Ok(rars::ExtractionErrorAction::Continue)
+    };
+    for workers in [0, 1, 2, 8] {
+        for limit in [1 << 20, 1] {
+            let options = rars::ArchiveReadOptions::new()
+                .with_rar50_decode_workers(workers)
+                .with_max_rar50_buffered_member_bytes(limit)
+                .with_member_error_handler(&handler);
+            let archive = Archive::parse(&bytes).unwrap();
+            archive
+                .extract_to(options, |_| Ok(Box::new(std::io::sink())))
+                .unwrap();
+            let failed = std::mem::take(&mut *failed.lock().unwrap());
+            assert_eq!(
+                failed.len(),
+                1,
+                "workers={workers} limit={limit}: {failed:?}"
+            );
+            assert_eq!(failed[0].0, "test2.bin");
+            assert!(failed[0].1.contains("filter range exceeds output"));
+        }
+    }
+}
+
 #[test]
 fn rejects_truncated_wild_rar50_loop_fixture_without_integrity_records() {
     let bytes = std::fs::read(fixture("rar50/wild/libarchive_loop_bug.rar")).unwrap();

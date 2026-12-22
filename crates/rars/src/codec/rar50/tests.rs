@@ -4365,7 +4365,7 @@ fn decoders_report_truncated_match_extra_bits() {
             Err(Error::NeedMoreInput),
             "length slot {length_slot}, distance slot {distance_slot}"
         );
-        assert!(buffered.state.tables.is_none()); // Error occurred before the block completed.
+        assert!(buffered.state.tables.is_some());
         let mut streaming = Unpack50Decoder::new();
         let result = streaming.decode_member_from_reader_with_dictionary_to_sink(
             &mut input.as_slice(),
@@ -4379,7 +4379,7 @@ fn decoders_report_truncated_match_extra_bits() {
             result,
             Err(StreamDecodeError::Decode(Error::NeedMoreInput))
         ));
-        assert!(streaming.state.tables.is_none());
+        assert!(streaming.state.tables.is_some());
     }
 }
 
@@ -4499,7 +4499,7 @@ fn solid_decoders_report_truncated_repeat_length() {
             ),
             Err(Error::NeedMoreInput)
         );
-        assert!(buffered.state.tables.is_none());
+        assert!(buffered.state.tables.is_some());
 
         let mut streaming = Unpack50Decoder::new();
         streaming
@@ -4524,7 +4524,7 @@ fn solid_decoders_report_truncated_repeat_length() {
             result,
             Err(StreamDecodeError::Decode(Error::NeedMoreInput))
         ));
-        assert!(streaming.state.tables.is_none());
+        assert!(streaming.state.tables.is_some());
     }
 }
 
@@ -4595,7 +4595,7 @@ fn decoders_report_malformed_new_match_distance_fields() {
             Err(expected.clone()),
             "distance slot {distance_slot:?}"
         );
-        assert!(buffered.state.tables.is_none());
+        assert!(buffered.state.tables.is_some());
         let mut streaming = Unpack50Decoder::new();
         let result = streaming.decode_member_from_reader_with_dictionary_to_sink(
             &mut input.as_slice(),
@@ -4606,7 +4606,7 @@ fn decoders_report_malformed_new_match_distance_fields() {
             |_chunk| Ok::<(), std::convert::Infallible>(()),
         );
         assert!(matches!(result, Err(StreamDecodeError::Decode(error)) if error == expected));
-        assert!(streaming.state.tables.is_none());
+        assert!(streaming.state.tables.is_some());
     }
 }
 
@@ -4962,19 +4962,23 @@ fn filtered_reader_history_retains_only_the_raw_dictionary_tail() {
 }
 
 #[test]
-fn failed_buffered_filter_preserves_previous_solid_history() {
+fn a_failed_filter_leaves_the_members_raw_bytes_in_solid_history() {
     let data = [&b"\xe8\0\0\0\0"[..], &b"abcd".repeat(8)].concat();
     let packed = encode_lz_member_with_filter(&data, crate::FilterKind::E8).unwrap();
+    let raw = Unpack50Decoder::new()
+        .decode_member_with_dictionary(&packed, 0, data.len(), 64, false, DecodeMode::LzNoFilters)
+        .unwrap();
     let mut decoder = Unpack50Decoder::new();
     decoder.state = ReaderState::with_history(Buffer::from_vec(b"old raw history".to_vec()));
-    let history = decoder.state.history.to_vec();
     // The record spans the full member, but the advertised output stops
     // one byte earlier.
     assert_eq!(
         decoder.decode_member_with_dictionary(&packed, 0, data.len() - 1, 64, true, DecodeMode::Lz),
         Err(Error::InvalidData("RAR 5 filter range exceeds output"))
     );
-    assert_eq!(decoder.state.history, history);
+    // The final match overran the declared size by its last byte.
+    let expected = [&b"old raw history"[..], &raw].concat();
+    assert_eq!(decoder.state.history_bytes(), expected);
 }
 
 #[test]
@@ -5611,7 +5615,7 @@ fn streaming_decoder_propagates_sink_failure_during_literal_flush() {
         .unwrap_err();
     assert!(matches!(error, StreamDecodeError::Sink("sink failed")));
     assert_eq!(calls, 1);
-    assert!(decoder.state.tables.is_none()); // The flush failed inside the literal loop.
+    assert!(decoder.state.tables.is_some());
 }
 
 #[test]
@@ -5640,7 +5644,7 @@ fn streaming_decoder_observes_cancellation_after_literal_flush() {
         Err(StreamDecodeError::Decode(Error::Cancelled))
     ));
     assert_eq!(calls, 1);
-    assert!(decoder.state.tables.is_none()); // The next symbol observed cancellation.
+    assert!(decoder.state.tables.is_some());
 }
 
 #[test]

@@ -554,7 +554,7 @@ fn reference_decode(
         }
         let tables = state
             .tables
-            .take()
+            .clone()
             .ok_or(Error::InvalidData("RAR 5 block reuses missing tables"))?;
         let mut bits = BitReader::at(payload, payload_bit_pos);
 
@@ -641,7 +641,6 @@ fn reference_decode(
             }
         }
 
-        state.tables = Some(tables);
         if block.header.is_last || output.len() >= output_size {
             break;
         }

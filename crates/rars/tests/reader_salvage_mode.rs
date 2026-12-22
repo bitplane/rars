@@ -869,6 +869,128 @@ fn a_rar50_filter_past_the_declared_size_is_delivered_alike_on_every_path() {
     }
 }
 
+/// Extracts `volumes` with a handler that carries on, without salvage unless
+/// asked, and returns the members that failed. The others must be whole.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn failed_in_set(
+    volumes: &[Vec<u8>],
+    members: &[(Vec<u8>, Vec<u8>)],
+    options: ArchiveReadOptions<'_>,
+) -> Vec<(Vec<u8>, String)> {
+    let failures = Failures::default();
+    let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
+    let options = options.with_member_error_handler(&handler);
+    let archives: Vec<_> = volumes
+        .iter()
+        .map(|bytes| ArchiveReader::read_with_options(bytes, options).unwrap())
+        .collect();
+    let outputs = Mutex::new(Vec::new());
+    rars::extract_volumes_to_with_options(&archives, options, |meta| {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let output = Box::new(SyncCapture(Arc::clone(&buffer)));
+        outputs.lock().unwrap().push((meta.name.clone(), buffer));
+        Ok(output as Box<dyn Write>)
+    })
+    .unwrap();
+    let failed = failures.take();
+    for (name, buffer) in outputs.into_inner().unwrap() {
+        if failed.iter().all(|(seen, _)| *seen != name) {
+            let (_, data) = members.iter().find(|(seen, _)| *seen == name).unwrap();
+            assert!(*buffer.lock().unwrap() == *data, "{name:?}");
+        }
+    }
+    failed
+}
+
+/// Calls to a few addresses, which the writer picks an E8 filter for.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn calls(len: usize) -> Vec<u8> {
+    let mut seed = 1309u32;
+    let mut code = Vec::new();
+    while code.len() < len {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let target = (seed >> 16) % 8 * 1000 + 20_000;
+        code.push(0xe8);
+        code.extend_from_slice(&(target - code.len() as u32 - 4).to_le_bytes());
+        code.extend(vec![0x55 + (seed >> 24) as u8 % 5; seed as usize >> 20 & 3]);
+    }
+    code.truncate(len);
+    code
+}
+
+/// A damaged filter record fails its member alone: the rest of the stream
+/// still decodes, so the solid members after it keep their tables and
+/// history. The record's place depends on the writer, so the damage is swept
+/// over the member's start.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn a_damaged_rar50_filter_record_leaves_the_next_solid_members_in_step() {
+    let mut members = members(6000);
+    members[2] = (b"code.bin".to_vec(), calls(12_000));
+    // Damage that leaves the rest of the stream in step.
+    let mut in_step = Vec::new();
+    for volume_size in [None, Some(6000)] {
+        let mut builder = Builder::new(ArchiveVersion::Rar50)
+            .solid(true)
+            .volume_size(volume_size);
+        for (name, data) in &members {
+            builder
+                .add_bytes(name.clone(), data.clone(), None, None)
+                .unwrap();
+        }
+        let whole = match volume_size {
+            Some(_) => builder.build_volumes(None).unwrap(),
+            None => vec![builder.to_bytes().unwrap()],
+        };
+        let (volume, packed) = whole
+            .iter()
+            .enumerate()
+            .find_map(|(volume, bytes)| {
+                let Archive::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
+                    unreachable!("a RAR 5 archive")
+                };
+                let mut files = archive.files();
+                let file = files.find(|file| file.name == b"code.bin")?;
+                Some((volume, file.block.data_range.clone()))
+            })
+            .unwrap();
+        let damage = match volume_size {
+            None => (0..200).flat_map(|at| [(at, 0x01), (at, 0x10)]).collect(),
+            Some(_) => in_step.clone(),
+        };
+        for (at, flip) in damage {
+            let mut volumes = whole.clone();
+            volumes[volume][packed.clone()][at] ^= flip;
+            let plain = ArchiveReadOptions::new().with_rar50_decode_workers(0);
+            let failed = failed_in_set(&volumes, &members, plain);
+            let case = format!("{volume_size:?} at {at}: {failed:?}");
+            if volume_size.is_some() {
+                // The damaged fragment's checksum is the error there.
+                assert_eq!(failed.len(), 1, "{case}");
+            } else if failed.is_empty() || !failed[0].1.contains("filter range exceeds output") {
+                continue;
+            } else if failed.len() == 1 {
+                in_step.push((at, flip));
+            }
+            for workers in [0, 1, 2, 8] {
+                for options in [plain, plain.with_max_rar50_buffered_member_bytes(1024)] {
+                    let options = options.with_rar50_decode_workers(workers);
+                    assert_eq!(failed_in_set(&volumes, &members, options), failed, "{case}");
+                }
+            }
+            let dir = scratch::case("reader-salvage-filter");
+            let policy = Rar50Scratch::new(&*dir, 64 * 1024 * 1024);
+            let streamed = plain.with_max_rar50_buffered_member_bytes(1024);
+            for options in [plain, streamed, streamed.with_rar50_scratch(&policy)] {
+                let salvaged = failed_in_set(&volumes, &members, options.with_salvage(true));
+                assert!(salvaged.len() <= failed.len(), "{case}: {salvaged:?}");
+                assert_eq!(salvaged[0], failed[0], "{case}");
+            }
+        }
+        assert!(!in_step.is_empty(), "no damage hit a filter record");
+    }
+}
+
 /// Lowers RAR 1.3-4 member `index`'s declared size to `size`, and reseals
 /// its header.
 fn declare_legacy_size(bytes: &mut [u8], index: usize, size: u32) {

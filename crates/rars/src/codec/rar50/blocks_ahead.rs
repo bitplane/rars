@@ -328,11 +328,9 @@ pub(super) fn enter_blocks_past_declared<'a>(
 ) -> Result<()> {
     for block in blocks {
         let (entered, bit_pos) = enter(block, algorithm_version, tables.as_ref())?;
-        // A refused block leaves no tables, as a failure among symbols does.
-        *tables = None;
+        let entered = tables.insert(entered);
         let bits = BitReader::at(&block.payload, bit_pos);
-        refuse_stream_past_declared(&entered, bits, block.header.payload_bits)?;
-        *tables = Some(entered);
+        refuse_stream_past_declared(entered, bits, block.header.payload_bits)?;
     }
     Ok(())
 }
@@ -355,14 +353,10 @@ fn replay_lists<E: From<Error>>(
         mut tables,
     } = batch.take(spare);
     let mut reached = Reached::default();
-    let mut in_symbols = false;
     let replayed = loop {
         let (walked, full) = match apply(&ops, &mut reached) {
             Ok(applied) => applied,
-            Err(error) => {
-                in_symbols = true;
-                break Err(error);
-            }
+            Err(error) => break Err(error),
         };
         if full {
             // A block whose every symbol was replayed has nothing past the declared size.
@@ -370,16 +364,11 @@ fn replay_lists<E: From<Error>>(
             {
                 break Ok(());
             }
-            let refused = refuse_past_declared_in_batch(batch, &tables, &reached);
-            in_symbols = refused.is_err();
-            break refused.map_err(E::from);
+            break refuse_past_declared_in_batch(batch, &tables, &reached).map_err(E::from);
         }
         ops.clear();
         (index, stop) = match stop {
-            Stop::Failed(error) => {
-                in_symbols = tables.len() > index;
-                break Err(error.into());
-            }
+            Stop::Failed(error) => break Err(error.into()),
             Stop::Full(bit_pos) => {
                 let block = &batch.blocks[index];
                 let stop = ops.decode(
@@ -396,10 +385,6 @@ fn replay_lists<E: From<Error>>(
     };
     if let Some(reached) = reached.blocks.checked_sub(1) {
         *reached_tables = Some(Arc::clone(&tables[reached]));
-    }
-    // As in the serial decoder, a failure among symbols leaves no tables.
-    if in_symbols {
-        *reached_tables = None;
     }
     spare.keep(ops, tables);
     (replayed, reached.blocks)

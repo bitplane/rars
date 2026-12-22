@@ -6,9 +6,10 @@ use super::one_pass::{
 };
 use super::{
     distance_from_slot_parts, distance_slot_width, length_bonus, length_from_slot_parts,
-    length_slot_extra_bits, new_match, read_filter, read_filter_record, BitReader, Buffer,
-    DecodedChunk, Error, Overrun, PendingFilter, ReaderState, ReaderTables, Result,
+    length_slot_extra_bits, new_match, read_filter_record, BitReader, Buffer, DecodedChunk, Error,
+    FilterRecord, FlatFilters, Overrun, PendingFilter, ReaderState, ReaderTables, Result,
     StreamDecodeError, StreamingOutput, LITERAL_BURST, SHORT_MATCH, STREAM_FLUSH_THRESHOLD,
+    UNSET_REPEAT,
 };
 use crate::read_control::Poller;
 use std::hint::select_unpredictable;
@@ -115,8 +116,8 @@ pub(super) struct Repeats<'a> {
 pub(super) struct BlockOps {
     ops: Vec<Op>,
     literals: Vec<u8>,
-    // Starts are relative to the output position where the filter is read.
-    filters: Vec<PendingFilter>,
+    // Judged at replay, where the output position is known.
+    filters: Vec<FilterRecord>,
 }
 
 impl BlockOps {
@@ -194,7 +195,7 @@ impl BlockOps {
                     self.literal_bursts(tables, &mut bits, payload_bits);
                 }
                 256 => {
-                    self.filters.push(read_filter(&mut bits, 0)?);
+                    self.filters.push(read_filter_record(&mut bits)?);
                     self.push(run_start, FILTER, 0, 0);
                 }
                 257 => self.push(run_start, REPEAT_LAST, 0, 0),
@@ -365,8 +366,8 @@ impl BlockOps {
                     } else {
                         pick(reps, index)
                     };
-                    if tag == REPEAT {
-                        initialized(distance)?;
+                    if tag == REPEAT && distance == 0 {
+                        output.fail(UNSET_REPEAT, sink)?;
                     }
                     let length = if tag == REPEAT_LAST {
                         last_length
@@ -396,15 +397,13 @@ impl BlockOps {
                     }
                     FILTER => {
                         reached.symbols += 1;
-                        let mut filter = *block_filters.next().expect("one filter per filter op");
-                        filter.start = output
-                            .written()
-                            .checked_add(filter.start)
-                            .ok_or(Error::InvalidData("RAR 5 filter start overflows"))?;
-                        output.accept_filter(filter, filters)?;
+                        let record = block_filters.next().expect("one record per filter op");
+                        output.accept_filter(record, sink, filters)?;
                     }
                     REPEAT_CHECK => {
-                        initialized(pick(reps, op.value()))?;
+                        if pick(reps, op.value()) == 0 {
+                            output.fail(UNSET_REPEAT, sink)?;
+                        }
                     }
                     BLOCK => {
                         reached.blocks += 1;
@@ -498,7 +497,7 @@ fn walk_lane(
 /// Where the buffered decoder writes a member: flat, with its filters kept for the end.
 pub(super) struct Flat<'a> {
     pub(super) output: &'a mut Buffer<u8>,
-    pub(super) filters: &'a mut Buffer<PendingFilter>,
+    pub(super) filters: &'a mut FlatFilters,
     pub(super) output_size: usize,
     pub(super) dictionary_size: usize,
     pub(super) overrun: &'a mut Option<Overrun>,
@@ -770,8 +769,8 @@ impl BlockOps {
                     } else {
                         pick(state.reps, index)
                     };
-                    if tag == REPEAT {
-                        initialized(distance)?;
+                    if tag == REPEAT && distance == 0 {
+                        out.flat.filters.fail(UNSET_REPEAT, out.written);
                     }
                     let length = if tag == REPEAT_LAST {
                         state.last_length
@@ -803,16 +802,13 @@ impl BlockOps {
                 }
                 FILTER => {
                     reached.symbols += 1;
-                    let mut filter = *block_filters.next().expect("one filter per filter op");
-                    filter.start = out
-                        .written
-                        .checked_add(filter.start)
-                        .ok_or(Error::InvalidData("RAR 5 filter start overflows"))?;
-                    filter.check_within(output_size)?;
-                    out.flat.filters.try_push(filter)?;
+                    let record = block_filters.next().expect("one record per filter op");
+                    out.flat.filters.accept(record, out.written)?;
                 }
                 REPEAT_CHECK => {
-                    initialized(pick(state.reps, op.value()))?;
+                    if pick(state.reps, op.value()) == 0 {
+                        out.flat.filters.fail(UNSET_REPEAT, out.written);
+                    }
                 }
                 BLOCK => {
                     reached.blocks += 1;
@@ -1001,15 +997,6 @@ fn pick(reps: [usize; 4], index: usize) -> usize {
     )
 }
 
-fn initialized(distance: usize) -> Result<usize> {
-    if distance == 0 {
-        return Err(Error::InvalidData(
-            "RAR 5 repeat distance is not initialized",
-        ));
-    }
-    Ok(distance)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::Allowance;
@@ -1027,7 +1014,7 @@ mod tests {
                 state.history = Buffer::copied(&history, &allowance).unwrap();
                 state.history_window = history.len();
                 let mut output = Buffer::new(&allowance);
-                let mut filters = Buffer::new(&allowance);
+                let mut filters = FlatFilters::new(head.len() + length, true, &allowance);
                 let mut overrun = None;
                 let mut flat = Flat {
                     output: &mut output,
