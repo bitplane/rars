@@ -114,18 +114,17 @@ fn reference_encode_tokens(
         };
         let matches = collector.collect(combined, block.clone(), options)?;
         // The prices come from the Huffman tables, and the tables come from
-        // the parse, so the first pass has to guess. Each pass after it prices
-        // against what the pass before actually produced.
+        // the parse. Each pass after the seed prices against what the pass
+        // before actually produced.
         let mut workspace = OptimalWorkspace::new(allowance);
-        let mut tokens = reference_optimal_tokens(
-            combined,
-            block.clone(),
-            options,
-            distance_size,
-            None,
-            &matches,
-            &mut workspace,
-        )?;
+        let mut tokens = Buffer::new(allowance);
+        if matches.runs.is_empty() {
+            for &byte in &combined[block.clone()] {
+                tokens.push(EncodeToken::Literal(byte))?;
+            }
+        } else {
+            seed_tokens(combined, block.clone(), options, &matches, &mut tokens)?;
+        }
         let mut lengths =
             table_lengths_with_allowance(&tokens, initial_filters, distance_size, allowance)?;
         let mut best_bits = token_stream_bits(&tokens, initial_filters, &lengths, distance_size)?;
@@ -777,7 +776,7 @@ fn reference_price_optimal_paths(
     // priced from the positions before it. See [`NICE_MATCH_LENGTH`].
     let mut committed_through = 0usize;
     let mut short_matches = ShortMatches::new(combined, start);
-    let short = prices.is_some() || span >= GUESSED_SHORT_BLOCK;
+    let short = prices.is_some();
 
     for index in 0..span {
         let pos = start + index;

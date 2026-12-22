@@ -436,7 +436,7 @@ fn reference_price_optimal_paths(
     // priced from the positions before it. See [`NICE_MATCH_LENGTH`].
     let mut committed_through = 0usize;
     let mut short_matches = ShortMatches::new(combined, start);
-    let short = prices.is_some() || span >= GUESSED_SHORT_BLOCK;
+    let short = prices.is_some();
 
     for index in 0..span {
         let pos = start + index;

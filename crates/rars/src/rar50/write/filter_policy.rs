@@ -268,12 +268,14 @@ fn tree_impatience_for_level(level: u8) -> u8 {
 /// fits one window. These two are what does. The parses below level 3 take
 /// the defaults, and only the lazy one reads the nice length.
 ///
-/// Level 5's gains flatten out by a nice length of 512, and on binaries by
-/// three passes; text keeps gaining to about five.
+/// The first pass is a quick walk, so two passes price the block once and
+/// four three times. Level 5's gains flatten out by a nice length of 512, and
+/// on binaries by three passes; text and rows of fields keep gaining to about
+/// five.
 fn parse_effort_for_level(level: u8) -> (usize, usize) {
     match level {
         3 | 4 => (64, 2),
-        5.. => (512, 5),
+        5.. => (512, 4),
         _ => (512, 3),
     }
 }

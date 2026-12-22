@@ -20,8 +20,10 @@ type Rar50MatchFinder = match_finder::MatchFinder<4>;
 type Rar50TreeMatchFinder = match_finder::TreeMatchFinder;
 use match_finder::shared::StretchLinks;
 
+mod seed;
 mod shared_tree;
 mod short_matches;
+use seed::seed_tokens;
 pub(crate) use shared_tree::{
     ample_shared_matches, code_runs_on_shared_tree, least_shared_matches, shared_tree_bytes,
     TreeRun,
@@ -533,7 +535,9 @@ pub struct EncodeOptions {
     /// A match this long is taken without searching or pricing the positions
     /// it covers. Held between 8 and the longest match the encoder emits.
     pub nice_match_length: usize,
-    /// How many times the optimal parse prices each block, at least once.
+    /// How many passes the optimal parse makes over each block, at least one.
+    /// With more than one, the first is a quick walk that only gives the
+    /// second code lengths to price with.
     pub parse_passes: usize,
     /// Parse greedily: take the best match at each position, searching only
     /// the remembered distances and `max_match_candidates` chain positions,
@@ -2020,12 +2024,7 @@ fn unfiltered_payload_bytes(options: EncodeOptions, bytes: u64) -> u64 {
     // up to nine bytes has no length extras. Longer matches amortize them.
     let (distance_slot, _) = distance_slot_for_valid_match(options.max_match_distance.max(1));
     let distance_bits = distance_slot_bit_count_valid(distance_slot) as u64;
-    let mut bits_per_byte = 15u64.max((3 * 15 + distance_bits.saturating_sub(4)).div_ceil(4));
-    if options.optimal_parse {
-        // Two bytes at a fresh distance spend more on each: three codes, and
-        // the two bits of the distance that no code covers.
-        bits_per_byte = bits_per_byte.max((3 * 15 + 2u64).div_ceil(2));
-    }
+    let bits_per_byte = 15u64.max((3 * 15 + distance_bits.saturating_sub(4)).div_ceil(4));
     bytes.saturating_mul(bits_per_byte).div_ceil(8)
 }
 
@@ -2282,7 +2281,7 @@ impl BlockMatches {
 /// One match finder for a member's whole optimal parse, and the walk that asks
 /// it about each block once.
 ///
-/// The parse prices each block [`OPTIMAL_PARSE_PASSES`] times, but nothing the
+/// The parse prices each block more than once at most levels, but nothing the
 /// finder answers depends on the prices. Collecting the answers first and
 /// replaying them lets every pass after the first skip the finder entirely.
 ///
@@ -3722,22 +3721,6 @@ impl OptimalWorkspace {
 /// floor and nine is what real blocks measure.
 const ESTIMATED_LITERAL_COST: i32 = 9;
 
-/// What the first pass's guess adds to a match of two or three bytes at a
-/// remembered distance. Few passes follow it, and one that finds tables built
-/// for more of these than pay keeps to them: guessed at the price of longer
-/// matches, they cost arrays of small integers more than they save.
-const GUESSED_SHORT_REPEAT: usize = 6;
-
-/// The same for one at a fresh distance, which would otherwise be guessed to
-/// cost less than literals that a block's own table codes in fewer bits.
-const GUESSED_SHORT_FRESH: usize = 4;
-
-/// The least bytes in a block whose first pass takes matches of two and three
-/// bytes at all. In a smaller one the codes they need can cost more than they
-/// save, and the passes after the first take them only where they are worth an
-/// unused symbol's price.
-const GUESSED_SHORT_BLOCK: usize = 16 * 1024;
-
 /// The price of a position no path has reached yet. Prices are signed so the
 /// parse compares them with plain signed vector compares. A path costs at most
 /// 15 bits a byte, which keeps every price of a block of up to
@@ -3745,8 +3728,8 @@ const GUESSED_SHORT_BLOCK: usize = 16 * 1024;
 const UNREACHED: i32 = i32::MAX / 2;
 const _: () = assert!(MAX_LZ_BLOCK_SIZE * 64 < UNREACHED as usize);
 
-/// How many times the optimal parse runs over a block. The first pass guesses
-/// prices; the rest reprice against the tables the pass before produced.
+/// How many passes the optimal parse makes over a block. The first is
+/// [`seed_tokens`]; the rest price against the tables the pass before produced.
 const OPTIMAL_PARSE_PASSES: usize = 3;
 
 /// What a symbol the first pass never used is assumed to cost. Reaching for
@@ -3825,10 +3808,6 @@ impl TokenPrices<'_> {
 struct OptimalMatchPrices {
     /// What a fresh distance's match length costs, by encoded length.
     new_lengths: LengthCosts,
-    /// What the length of a fresh match of two and of three bytes costs, by the
-    /// distance's length bonus. Longer matches can be coded as those lengths
-    /// too, and the first pass prices them apart.
-    short_fresh_lengths: [[i32; 2]; 2],
     /// `new_lengths` for the [`RELAX_GROUP`] shortest lengths, four and up, by
     /// the distance's length bonus. A length the bonus leaves too short to
     /// code costs [`UNREACHED`].
@@ -3913,20 +3892,9 @@ impl OptimalMatchPrices {
                 TokenPrices::code(prices.lengths.main[262 + slot])
             })
         });
-        let mut repeat_lengths = length_costs(|slot| {
+        let repeat_lengths = length_costs(|slot| {
             prices.map_or(0, |prices| TokenPrices::code(prices.lengths.length[slot]))
         });
-        // Within two bytes' reach the distance has no length bonus. Within
-        // three's it may have one, of a byte.
-        let mut short_fresh_lengths = [[new_lengths[2], new_lengths[3]], [0, new_lengths[2]]]
-            .map(|costs| costs.map(i32::from));
-        if prices.is_none() {
-            repeat_lengths[2] += GUESSED_SHORT_REPEAT as u8;
-            repeat_lengths[3] += GUESSED_SHORT_REPEAT as u8;
-            for cost in short_fresh_lengths.as_flattened_mut() {
-                *cost += GUESSED_SHORT_FRESH as i32;
-            }
-        }
         let repeats: [i32; 4] = std::array::from_fn(|index| {
             prices.map_or(5, |prices| {
                 TokenPrices::code(prices.lengths.main[258 + index]) as i32
@@ -3962,7 +3930,6 @@ impl OptimalMatchPrices {
                 })
             }),
             new_lengths,
-            short_fresh_lengths,
             short_repeat_lengths: std::array::from_fn(|lane| i32::from(repeat_lengths[lane + 4])),
             repeat_lengths,
             repeats,
@@ -4027,7 +3994,7 @@ impl OptimalMatchPrices {
         }
         if fresh != 0 {
             let run = self.fresh(recent, 0, fresh);
-            let price = run.base + self.short_fresh_lengths[run.bonus][length - 2];
+            let price = run.base + i32::from(self.new_lengths[length - run.bonus]);
             if price < best.0 {
                 best = (price, fresh);
             }
@@ -4551,8 +4518,8 @@ fn price_optimal_paths_with_state<const RING: bool>(
     let mut known_distance = 0usize;
     let mut known_end = 0usize;
     let mut near = NearArrivals::none();
-    let mut short_matches = (prices.is_some() || span >= GUESSED_SHORT_BLOCK)
-        .then(|| ShortMatches::new(combined, start));
+    // Guessed prices are too rough to tell which short matches pay.
+    let mut short_matches = prices.is_some().then(|| ShortMatches::new(combined, start));
     let mut paths = Arrivals {
         price,
         length: arrive_length,
@@ -5370,30 +5337,33 @@ fn optimal_tokens_for_matches<'a>(
         tokens: [tokens, next, best],
     } = scratch;
     let allowance = &workspace.price.allowance();
-    // The prices come from the Huffman tables, and the tables come from
-    // the parse, so the first pass has to guess. Each pass after it prices
-    // against what the pass before actually produced.
-    price_optimal_tokens::<EncodeToken, false>(
-        combined,
-        block.clone(),
-        options,
-        distance_size,
-        None,
-        matches,
-        workspace,
-        tokens,
-    )?;
-    let (mut tokens, mut next, mut best) = (tokens, next, best);
-    let mut lengths =
-        table_lengths_with_allowance(tokens, initial_filters, distance_size, allowance)?;
-    let mut best_bits = token_stream_bits(tokens, initial_filters, &lengths, distance_size)?;
-    // Without a collected match, every pass produces the same literals. Keep
-    // the first tables and stream validation before skipping the equal reparse.
+    // Without a collected match, every pass produces the same literals.
     let passes = if matches.runs.is_empty() {
         1
     } else {
         options.parse_passes.max(1)
     };
+    // The prices come from the Huffman tables, and the tables come from
+    // the parse. Each pass prices against what the pass before produced, and
+    // the first only has to give the next one tables. A lone one has to guess.
+    if passes > 1 {
+        seed_tokens(combined, block.clone(), options, matches, tokens)?;
+    } else {
+        price_optimal_tokens::<EncodeToken, false>(
+            combined,
+            block.clone(),
+            options,
+            distance_size,
+            None,
+            matches,
+            workspace,
+            tokens,
+        )?;
+    }
+    let (mut tokens, mut next, mut best) = (tokens, next, best);
+    let mut lengths =
+        table_lengths_with_allowance(tokens, initial_filters, distance_size, allowance)?;
+    let mut best_bits = token_stream_bits(tokens, initial_filters, &lengths, distance_size)?;
     let mut kept_best = false;
     for _ in 1..passes {
         let prices = TokenPrices {
@@ -5587,9 +5557,7 @@ fn estimated_match_cost(
         .any(|&repeat_distance| repeat_distance == distance && repeat_distance != 0)
     {
         let (length_slot, _) = length_slot_for_match(length)?;
-        return Ok(5
-            + usize::from(length_slot_extra_bits(length_slot))
-            + if length < 4 { GUESSED_SHORT_REPEAT } else { 0 });
+        return Ok(5 + usize::from(length_slot_extra_bits(length_slot)));
     }
 
     let (distance_slot, _) = distance_slot_for_match(distance, distance_size)?;
@@ -5599,8 +5567,7 @@ fn estimated_match_cost(
     let (length_slot, _) = length_slot_for_match(encoded_length)?;
     Ok(10
         + usize::from(length_slot_extra_bits(length_slot))
-        + distance_slot_bit_count(distance_slot)?
-        + if length < 4 { GUESSED_SHORT_FRESH } else { 0 })
+        + distance_slot_bit_count(distance_slot)?)
 }
 
 fn length_slot_for_match(length: usize) -> Result<(usize, usize)> {

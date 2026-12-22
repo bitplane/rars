@@ -1513,8 +1513,9 @@ fn repricing_keeps_the_smallest_actual_block_including_filters() {
         assert_eq!(selected_bits, parsed.header.payload_bits);
         let mut collector = OptimalCollector::new(&data, 0, options);
         let matches = collector.collect(&data, 0..data.len(), options).unwrap();
-        let mut pass =
-            optimal_tokens(&data, 0..data.len(), options, distances, None, &matches).unwrap();
+        let mut seed = Buffer::new(&Allowance::default());
+        seed_tokens(&data, 0..data.len(), options, &matches, &mut seed).unwrap();
+        let mut pass = seed.into_vec();
         for _ in 0..OPTIMAL_PARSE_PASSES {
             let lengths = table_lengths_with_filters(&pass, &filters, distances).unwrap();
             assert!(
