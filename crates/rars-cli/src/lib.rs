@@ -592,6 +592,7 @@ fn cmd_test(args: TestArgs) -> CliResult<()> {
             scratch.as_ref(),
         )?;
     }
+    passed_over.password_result(&paths)?;
     incomplete_set_result(gaps.len(), skipped)?;
     passed_over.result(&paths)?;
     truncated_result(&truncated)
@@ -622,22 +623,25 @@ impl std::ops::AddAssign for PassedOver {
 }
 
 impl PassedOver {
-    /// Fails a command that went past members, after it has done what it
-    /// could. A missing password keeps its own exit status.
+    /// Fails a command that went past members its password didn't open, after
+    /// it has done what it could. This has its own exit status, so it comes
+    /// before any other result.
+    fn password_result(self, paths: &[PathBuf]) -> CliResult<()> {
+        let (problem, count) = match self {
+            Self { locked: 1.., .. } => ("a password is required", self.locked),
+            Self { refused: 1.., .. } => ("the password is wrong", self.refused),
+            _ => return Ok(()),
+        };
+        Err(CliError::password(format!(
+            "{problem} for {count} member(s) in '{}'",
+            display_paths(paths)
+        )))
+    }
+
+    /// Fails a command that went past members for any other reason, after it
+    /// has done what it could.
     fn result(self, paths: &[PathBuf]) -> CliResult<()> {
         let paths = display_paths(paths);
-        if self.locked > 0 {
-            return Err(CliError::password(format!(
-                "a password is required for {} member(s) in '{paths}'",
-                self.locked
-            )));
-        }
-        if self.refused > 0 {
-            return Err(CliError::password(format!(
-                "the password is wrong for {} member(s) in '{paths}'",
-                self.refused
-            )));
-        }
         let mut problems = Vec::new();
         if self.damaged > 0 {
             problems.push(format!("{} damaged member(s)", self.damaged));
@@ -1150,6 +1154,7 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
     }
     listing.flush().map_err(listed)?;
     drop(listing);
+    passed_over.password_result(&paths)?;
     if skipped_links > 0 {
         return Err(CliError::general(format!(
             "skipped {skipped_links} link(s) that would point outside '{}'",

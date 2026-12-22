@@ -225,6 +225,53 @@ fn a_hard_link_to_a_symlink_left_out_fails() {
     }
 }
 
+/// A link left out, or a split member of a set cut short, doesn't hide that a
+/// member needs a password, which has an exit code of its own.
+#[test]
+fn a_missing_password_sets_the_exit_code_past_other_problems() {
+    let root = scratch::case("cli-password-exit-code");
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .password(Some(b"secret".to_vec()));
+    builder
+        .add_unix_symlink(b"up".to_vec(), b"../outside".to_vec(), false, None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"small".to_vec(), b"payload".to_vec(), None, None)
+        .unwrap();
+    let link = root.join("link.rar");
+    builder.write_to_path(&link, None).unwrap();
+    let output = extract(&link, &root.join("link"), &[]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{errors}");
+    assert!(errors.contains("skipping link 'up'"), "{errors}");
+    assert!(errors.contains("a password is required"), "{errors}");
+
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .password(Some(b"secret".to_vec()))
+        .volume_size(Some(4096));
+    for (name, size) in [("small", 7), ("split", 10_000)] {
+        builder
+            .add_bytes(name.into(), vec![b'x'; size], None, None)
+            .unwrap();
+    }
+    let volumes = builder.build_volumes(None).unwrap();
+    let first = root.join("set.part1.rar");
+    fs::write(&first, &volumes[0]).unwrap();
+    let tested = Command::new(env!("CARGO_BIN_EXE_rars"))
+        .arg("test")
+        .arg(&first)
+        .output()
+        .unwrap();
+    for output in [extract(&first, &root.join("set"), &[]), tested] {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{errors}");
+        assert!(errors.contains("skipped split member 'split'"), "{errors}");
+        assert!(errors.contains("a password is required"), "{errors}");
+    }
+}
+
 fn read_link(path: &Path) -> Option<std::path::PathBuf> {
     fs::read_link(path).ok()
 }
