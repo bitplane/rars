@@ -868,7 +868,9 @@ impl Builder {
 
     /// Encrypt the archive comment with this password, whether or not anything
     /// else is encrypted. Without one, the comment is encrypted only along with
-    /// the headers, under their password.
+    /// the headers, under their password. Single archives in RAR 3.0 and later
+    /// take one; anything else, or a password without a comment, is refused
+    /// when writing.
     pub fn archive_comment_password(mut self, password: Option<Vec<u8>>) -> Self {
         self.comment_password = password;
         self
@@ -1801,6 +1803,7 @@ impl Builder {
 
     fn volume_payload_size(&self) -> Result<usize> {
         self.check_encryption_option()?;
+        self.check_comment_password()?;
         self.check_recovery_option()?;
         self.check_format_options()?;
         if self.legacy_unpack_version.is_some() {
@@ -1937,8 +1940,21 @@ impl Builder {
         Ok(())
     }
 
+    fn check_comment_password(&self) -> Result<()> {
+        match &self.comment_password {
+            Some(password) => crate::write_plan::validate_comment_password(
+                self.format,
+                password,
+                self.comment.is_some(),
+                self.plan_shape(),
+            ),
+            None => Ok(()),
+        }
+    }
+
     fn check_single(&self) -> Result<()> {
         self.check_encryption_option()?;
+        self.check_comment_password()?;
         self.check_recovery_option()?;
         self.check_format_options()?;
         self.check_redirection_targets()?;
@@ -1970,24 +1986,17 @@ impl Builder {
         }
         let coding = self.coding();
         match self.format.family() {
-            ArchiveFamily::Rar15To40 => {
-                if self.comment_password.is_some() {
-                    return Err(Error::InvalidArgument(
-                        "encrypted legacy archive comments are unsupported in volume output",
-                    ));
-                }
-                rar15_40::write_retained_volumes_to(
-                    &self.rar15_entries(),
-                    self.rar15_options(),
-                    coding,
-                    self.comment.as_deref(),
-                    self.header_password(),
-                    volume_size,
-                    sink,
-                    resources,
-                    progress,
-                )
-            }
+            ArchiveFamily::Rar15To40 => rar15_40::write_retained_volumes_to(
+                &self.rar15_entries(),
+                self.rar15_options(),
+                coding,
+                self.comment.as_deref(),
+                self.header_password(),
+                volume_size,
+                sink,
+                resources,
+                progress,
+            ),
             ArchiveFamily::Rar13 => {
                 let entry = self.single_volume_entry()?;
                 rar13::write_volumes_with_source_to(

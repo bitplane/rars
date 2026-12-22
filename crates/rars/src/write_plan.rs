@@ -337,6 +337,36 @@ pub fn validate_option(
     }
 }
 
+/// Refuses an archive comment password that would encrypt nothing: without a
+/// comment, or in a format that can't encrypt one by itself. RAR 2.9 encrypts a
+/// comment only along with the headers.
+pub(crate) fn validate_comment_password(
+    target: ArchiveVersion,
+    password: &[u8],
+    has_comment: bool,
+    shape: PlanShape,
+) -> Result<()> {
+    crate::crypto::require_encryption()?;
+    if password.is_empty() || !has_comment {
+        return Err(Error::InvalidArgument(
+            "an archive comment password needs a comment and must not be empty",
+        ));
+    }
+    let takes_one = matches!(
+        target,
+        ArchiveVersion::Rar30
+            | ArchiveVersion::Rar40
+            | ArchiveVersion::Rar50
+            | ArchiveVersion::Rar70
+    );
+    if !takes_one || shape.volumes {
+        return Err(Error::InvalidArgument(
+            "an archive comment password needs a single archive in RAR 3.0 or later",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a compressed member should be written as stored bytes instead.
 ///
 /// Compression that does not shrink a member costs the reader time for nothing.
