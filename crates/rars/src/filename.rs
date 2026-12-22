@@ -79,7 +79,16 @@ pub fn relative_path(name: &[u8], backslash_separator: bool) -> Result<PathBuf> 
     let mut out = PathBuf::new();
     for component in Path::new(text).components() {
         match component {
-            Component::Normal(part) => out.push(part),
+            // On Windows `C:` after another part is a name here, and would replace
+            // the path so far as a drive.
+            Component::Normal(part)
+                if matches!(
+                    Path::new(part).components().next(),
+                    Some(Component::Normal(_))
+                ) =>
+            {
+                out.push(part)
+            }
             Component::CurDir => {}
             _ => return Err(Error::UnsafePath("unsafe archive path")),
         }
@@ -910,6 +919,9 @@ mod tests {
             PathBuf::from("a").join("b")
         );
         assert!(relative_path(b"a\\..\\b", true).is_err());
+        for name in [b"a/C:/x".as_slice(), b"./C:/x"] {
+            assert_eq!(relative_path(name, true).is_err(), cfg!(windows));
+        }
         #[cfg(unix)]
         {
             assert_eq!(
