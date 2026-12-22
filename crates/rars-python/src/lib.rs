@@ -4521,7 +4521,15 @@ impl<'a, 'py> FromPyObject<'a, 'py> for UnixSeconds {
             ));
         }
         let whole = seconds.floor();
-        let nanoseconds = ((seconds - whole) * 1e9).round().min(999_999_999.0) as u32;
+        // Outside 1970 to 2106 RAR 5 stores a time in steps of 100 nanoseconds,
+        // which a float that size can't name exactly.
+        let step = if (0.0..=f64::from(u32::MAX)).contains(&whole) {
+            1.0
+        } else {
+            100.0
+        };
+        let nanoseconds = ((seconds - whole) * 1e9 / step).round() * step;
+        let nanoseconds = nanoseconds.min(1e9 - step) as u32;
         Ok(Self(
             rars_rs::Timestamp::new(whole as i64, nanoseconds)
                 .ok_or_else(|| PyValueError::new_err("time is out of range"))?,
