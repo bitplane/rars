@@ -453,7 +453,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rars"
-version = "0.13.5"
+version = "0.13.6"
 dependencies = [
  "aes",
  "aho-corasick",
