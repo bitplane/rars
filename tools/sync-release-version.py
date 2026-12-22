@@ -28,9 +28,9 @@ def main() -> None:
         rf"\g<1>{version}\g<2>",
         "[project] version",
     )
-    # The independent reader consumer and the fuzz targets have lockfiles of
-    # their own, which cargo-release does not touch. CI checks them with --locked.
-    for lockfile in ("scripts/reader-consumer/Cargo.lock", "fuzz/Cargo.lock"):
+    # cargo-release touches only the workspace's own lockfile. CI checks the
+    # reader consumer's and the fuzz targets' with --locked.
+    for lockfile in ("scripts/reader-consumer/Cargo.lock", "fuzz/Cargo.lock", "uv.lock"):
         replace_once(
             root / lockfile,
             r'^(name = "rars"\nversion = ")[^"]+(")$',

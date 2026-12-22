@@ -11,9 +11,13 @@ updates:
         patterns:
           - "*"
 
-  # Cargo dependency updates for the workspace, monthly.
+  # Cargo dependency updates, monthly, for every workspace here.
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      - "/fuzz"
+      - "/scripts/coverage-tools"
+      - "/scripts/reader-consumer"
     schedule:
       interval: "monthly"
     open-pull-requests-limit: 5

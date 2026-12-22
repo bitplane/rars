@@ -276,7 +276,7 @@ impl Decoder {
 ///
 /// So the matrix asks the decoders it pins: `unrar` built from source and the
 /// official `7zz`, both installed with a checked hash by
-/// `.github/workflows/release.yml`.
+/// `.github/actions/install-external-decoders`.
 const DECODERS: &[Decoder] = &[
     Decoder {
         program: "unrar",

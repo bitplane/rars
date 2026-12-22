@@ -1,0 +1,3 @@
+# Windows runners read it with sha256sum and hash it into cache keys, so it
+# must keep its line ending.
+/.github/actions/install-external-decoders/unrar.sha256 -text

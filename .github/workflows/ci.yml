@@ -74,15 +74,6 @@ jobs:
 
       - uses: taiki-e/install-action@nextest
 
-      # Test runs dominate this job, and unoptimised rars spends them decoding.
-      # Only here: jobs that build with one core or run few tests got slower.
-      # Local debug builds keep opt-level 0 for debugging and fast rebuilds.
-      - name: Optimise the rars crates in test builds
-        shell: bash
-        run: |
-          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
-          printf '[profile.dev.package.rars]\nopt-level = 1\n[profile.dev.package.rars-cli]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
-
       # The workspace includes PyO3 tests that embed Python.
       - uses: actions/setup-python@v7
         with:
@@ -112,12 +103,14 @@ jobs:
       # tests skip unavailable tools; the release gate requires them.
       # Pull requests skip the slow tests listed in .config/nextest.toml unless
       # labelled `full-tests`; pushes to master run every test.
+      # Jobs that build with one core or run few tests use the dev profile,
+      # which is quicker for them.
       - name: Tests
         env:
           NEXTEST_PROFILE: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-tests') && 'pr' || 'default' }}
         run: |
-          cargo nextest run --workspace --locked --no-fail-fast
-          cargo test --workspace --locked --doc
+          cargo nextest run --workspace --locked --no-fail-fast --cargo-profile fast-test
+          cargo test --workspace --locked --profile fast-test --doc
 
   python:
     name: Python bindings (${{ matrix.os }})
@@ -152,13 +145,13 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/unrar-bin
-          key: unrar-7.1.6-${{ runner.os }}-${{ runner.arch }}-ca5e1da37dd6fa1b78bb5ed675486413f79e4a917709744aa04b6f93dfd914f0
+          key: unrar-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/install-external-decoders/unrar.sha256') }}
 
       - if: steps.unrar-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v6
         with:
           path: ~/rarlab-downloads
-          key: unrarsrc-7.1.6-ca5e1da37dd6fa1b78bb5ed675486413f79e4a917709744aa04b6f93dfd914f0
+          key: unrarsrc-${{ hashFiles('.github/actions/install-external-decoders/unrar.sha256') }}
           enableCrossOsArchive: true
 
       - name: Fetch unrar source
@@ -166,12 +159,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sum="$(cat .github/actions/install-external-decoders/unrar.sha256)"
+          read -r _ tarball <<< "$sum"
           mkdir -p ~/rarlab-downloads
           cd ~/rarlab-downloads
-          [ -f unrarsrc-7.1.6.tar.gz ] || curl -sSfLO https://www.rarlab.com/rar/unrarsrc-7.1.6.tar.gz
-          echo "ca5e1da37dd6fa1b78bb5ed675486413f79e4a917709744aa04b6f93dfd914f0  unrarsrc-7.1.6.tar.gz" | sha256sum -c -
+          [ -f "$tarball" ] || curl -sSfLO "https://www.rarlab.com/rar/$tarball"
+          sha256sum -c - <<< "$sum"
           cd "$GITHUB_WORKSPACE"
-          tar xf ~/rarlab-downloads/unrarsrc-7.1.6.tar.gz
+          tar xf ~/rarlab-downloads/"$tarball"
           mkdir -p ~/unrar-bin
 
       - name: Build unrar
@@ -404,12 +399,6 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           key: ${{ matrix.group }}
-      # As in Rust checks: unoptimised rars spends test runs decoding.
-      - name: Optimise the rars crate in test builds
-        shell: bash
-        run: |
-          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
-          printf '[profile.dev.package.rars]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       # Pull requests run a pairwise set's tests and build the rest; pushes to
       # master, and pull requests labelled `full-tests`, run every set.
       - name: Lint and test the library without workspace feature unification
@@ -425,7 +414,7 @@ jobs:
       # frame there that optimisation would hide, so it alone runs unoptimised.
       - name: Code a solid PPMd chain on a 1 MiB stack unoptimised
         if: matrix.stack
-        run: cargo test -p rars --locked --lib --no-default-features --features write --config 'profile.dev.package.rars.opt-level=0' a_solid_ppmd_chain_codes_on_a_1_mib_stack
+        run: cargo test -p rars --locked --lib --no-default-features --features write a_solid_ppmd_chain_codes_on_a_1_mib_stack
       - name: Check encoder memory bounds without workspace feature unification
         if: matrix.memory != ''
         env:
@@ -433,5 +422,5 @@ jobs:
         run: |
           set -euo pipefail
           for features in $SETS; do
-            cargo test -p rars --locked --no-default-features --features "$features" --test encoder_memory_regression
+            cargo test -p rars --locked --profile fast-test --no-default-features --features "$features" --test encoder_memory_regression
           done

@@ -386,7 +386,7 @@ wheels = [
 
 [[package]]
 name = "rars"
-version = "0.12.4"
+version = "0.13.5"
 source = { editable = "." }
 
 [package.dev-dependencies]

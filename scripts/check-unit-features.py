@@ -82,7 +82,7 @@ def main():
         # The test profile lints the unit-test target of this subset.
         lint = ["cargo", "clippy", *selection, *integration,
                 "--profile", "test", "--", "-D", "warnings"]
-        test = ["cargo", "test", *selection, "--", "--exact", *skips]
+        test = ["cargo", "test", *selection, "--profile", "fast-test", "--", "--exact", *skips]
         if args.pairwise and len(features) not in (0, len(FEATURES) - 1):
             # A check without code generation finds the compile errors and warnings.
             commands = [lint]
