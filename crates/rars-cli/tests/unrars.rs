@@ -658,6 +658,59 @@ fn a_locked_member_leaves_an_earlier_one_of_its_name() {
     }
 }
 
+/// Several errors give the code unrar 7.20 gives, whatever order they come in: a
+/// wrong password's over a checksum error's, else the last's.
+#[test]
+fn several_errors_give_unrars_exit_code() {
+    let dir = scratch::case("unrars-several-errors");
+    let archive = |damaged: bool, locked: bool| {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        if damaged {
+            builder
+                .add_bytes(b"bad.txt".to_vec(), b"to damage".to_vec(), None, None)
+                .unwrap();
+        }
+        if locked {
+            builder
+                .add_bytes(b"locked.txt".to_vec(), b"secret".to_vec(), None, None)
+                .unwrap();
+            builder
+                .set_entry_encryption(b"locked.txt", Some(b"secret".to_vec()), None)
+                .unwrap();
+        }
+        let mut bytes = builder.to_bytes().unwrap();
+        if damaged {
+            let at = bytes.windows(9).position(|at| at == b"to damage").unwrap();
+            bytes[at] ^= 1;
+        }
+        bytes
+    };
+    let (damaged, locked, not_rar) = (archive(true, false), archive(false, true), vec![b'x'; 99]);
+    fs::write(dir.join("both.rar"), archive(true, true)).unwrap();
+    for command in ["t", "x", "p"] {
+        let output = unrars(&dir, &[command, "-pwrong", "both.rar"]);
+        assert_eq!(output.status.code(), Some(11), "{command}");
+        assert_eq!(
+            stderr(&output).trim(),
+            "bad.txt              - checksum error\nIncorrect password for locked.txt",
+            "{command}"
+        );
+    }
+    for (first, second, code) in [
+        (&damaged, &locked, 11),
+        (&locked, &damaged, 11),
+        (&damaged, &not_rar, 13),
+        (&not_rar, &damaged, 3),
+        (&not_rar, &locked, 11),
+        (&locked, &not_rar, 13),
+    ] {
+        fs::write(dir.join("set1.rar"), first).unwrap();
+        fs::write(dir.join("set2.rar"), second).unwrap();
+        let output = unrars(&dir, &["t", "-pwrong", "set*.rar"]);
+        assert_eq!(output.status.code(), Some(code), "{}", stderr(&output));
+    }
+}
+
 /// As unrar does, `-kb` leaves no file for a member another password opens,
 /// and leaves one already there as it was: no data was read for it.
 #[test]
@@ -2083,6 +2136,35 @@ fn a_wrong_rar4_password_is_a_checksum_error() {
     );
     let output = unrars(&dir, &["x", "-idq", "-psecret", "enc4.rar", "out/"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+}
+
+/// No RAR 4 key can be made of a password that isn't UTF-8, so it is a wrong one.
+#[test]
+#[cfg(unix)]
+fn a_password_that_is_not_utf8_is_a_wrong_one_for_rar4_headers() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = scratch::case("unrars-rar4-password-bytes");
+    let mut builder = Builder::new(ArchiveVersion::Rar29)
+        .password(Some(b"secret".to_vec()))
+        .header_encryption(true);
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    builder.write_to_path(&dir.join("enc4.rar"), None).unwrap();
+    for command in ["t", "x", "l", "lb"] {
+        let run = |password: &[u8]| {
+            let [command, name] = [command, "enc4.rar"].map(OsStr::new);
+            unrars_os(&dir, &[command, OsStr::from_bytes(password), name])
+        };
+        let output = run(b"-pb\xe4d");
+        assert_eq!(output.status.code(), Some(3), "{command}");
+        assert_eq!(
+            stderr(&output),
+            "Checksum error in the encrypted file enc4.rar. Corrupt file or wrong password.\n",
+            "{command}"
+        );
+        assert_eq!(stdout(&output), stdout(&run(b"-pwrong")), "{command}");
+    }
 }
 
 /// Issue #567: `p` writes the member's bytes and nothing else, banner or not.

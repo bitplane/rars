@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use zeroize::Zeroizing;
 
@@ -37,6 +37,23 @@ const BAD_PASSWORD: i32 = 11;
 const READ_ERROR: i32 = 12;
 const BAD_ARCHIVE: i32 = 13;
 const QUIT: i32 = 255;
+
+/// The exit code of a run that had `code` once another error gives `next`. unrar
+/// exits with the last error's, but these don't replace every one before them.
+fn exit_code(code: i32, next: i32) -> i32 {
+    let kept = match next {
+        OK => true,
+        WARNING => code != OK,
+        FATAL => code != OK && code != WARNING,
+        CHECKSUM => code == MISSING_VOLUME || code == BAD_PASSWORD,
+        _ => false,
+    };
+    if kept {
+        code
+    } else {
+        next
+    }
+}
 
 #[doc(hidden)]
 pub fn unrars_main() {
@@ -635,7 +652,7 @@ impl Out {
 struct Tally {
     /// The errors unrar counts in its closing "Total errors" line.
     errors: usize,
-    /// The exit code: the first error's, unless that was only a warning.
+    /// The exit code, as [`exit_code`] settles it.
     code: i32,
     /// Archives that had members to work on.
     worked: usize,
@@ -710,9 +727,7 @@ impl Tally {
     }
 
     fn fail(&mut self, code: i32) {
-        if self.code == OK || (self.code == WARNING && code != OK) {
-            self.code = code;
-        }
+        self.code = exit_code(self.code, code);
     }
 }
 
@@ -856,7 +871,7 @@ fn run_archive(
             }
             let listing =
                 matches!(invocation.command, Command::List(style) if style != ListStyle::Bare);
-            if listing && error_is_password_class(&error) {
+            if listing && headers_locked(&error) {
                 list_locked_headers(out, &path);
             }
             return;
@@ -898,14 +913,19 @@ fn run_archive(
     let path = path.as_path();
     // The archive comment, then the first volume's line, come before any
     // password prompt for a member, as unrar prints them.
-    let comment_failed = invocation.command != Command::List(ListStyle::Bare)
+    if invocation.command != Command::List(ListStyle::Bare)
         && report_comment(
             invocation,
             out,
             path,
             &archive,
             password.as_deref().map(Vec::as_slice),
-        );
+        )
+    {
+        // A listing doesn't count its errors.
+        tally.errors += usize::from(!listing);
+        tally.fail(CHECKSUM);
+    }
     if !listing {
         announce(out, invocation.command, path);
     }
@@ -948,13 +968,6 @@ fn run_archive(
             tally,
             read,
         ),
-    }
-    // Last, as a wrong password for a member sets unrar's exit code over the
-    // damaged comment it has already reported.
-    if comment_failed {
-        // A listing doesn't count its errors.
-        tally.errors += usize::from(!listing);
-        tally.fail(CHECKSUM);
     }
 }
 
@@ -1164,8 +1177,8 @@ fn report_open_failure(out: Out, path: &Path, error: &rars::Error) -> Option<i32
         }
         // RAR 1.5-4 headers carry no password check, so unrar can't tell a
         // wrong password from damage.
-        ErrorKind::PasswordRequired | ErrorKind::BadPassword
-            if archive_signature(path).map(|signature| signature.family)
+        _ if headers_locked(error)
+            && archive_signature(path).map(|signature| signature.family)
                 == Some(rars::ArchiveFamily::Rar15To40) =>
         {
             out.error(&format!(
@@ -1183,6 +1196,17 @@ fn report_open_failure(out: Out, path: &Path, error: &rars::Error) -> Option<i32
             Some(FATAL)
         }
     }
+}
+
+/// Whether an archive's headers are encrypted and the password given doesn't open them.
+fn headers_locked(error: &rars::Error) -> bool {
+    use rars::crypto::rar30::Error::NonUtf8Password;
+    // To unrar, a password that isn't UTF-8 is a wrong one like any other.
+    error_is_password_class(error)
+        || matches!(
+            error.root_cause(),
+            rars::Error::Rar30Crypto(NonUtf8Password)
+        )
 }
 
 /// An I/O error's message without Rust's "(os error N)" suffix, as unrar prints it.
@@ -2372,9 +2396,10 @@ fn run_members(
     let header_errors = header_errors.into_inner();
     let member_errors = failures.count.into_inner();
     tally.errors += header_errors + member_errors;
-    if member_errors > 0 {
-        tally.fail(failures.code.into_inner());
+    if header_errors > 0 {
+        tally.fail(CHECKSUM);
     }
+    tally.fail(*lock(&failures.code));
     match result {
         Ok(Extracted { all_kept }) => {
             let later = truncated
@@ -2386,9 +2411,6 @@ fn run_members(
                 archive.truncation().or(later.as_ref()),
             );
             tally.errors += usize::from(truncated);
-            if header_errors > 0 {
-                tally.fail(CHECKSUM);
-            }
             if truncated {
                 tally.fail(WARNING);
             }
@@ -2439,9 +2461,6 @@ fn run_members(
                     },
                 );
                 tally.errors += 1;
-            }
-            if header_errors > 0 {
-                tally.fail(CHECKSUM);
             }
             tally.worked += 1;
         }
@@ -2508,8 +2527,8 @@ struct Failures<'r> {
     archive: &'r Archive,
     path: &'r Path,
     count: AtomicUsize,
-    /// The exit code of the first, unless that was only a warning.
-    code: AtomicI32,
+    /// The exit code they give, as [`exit_code`] settles it.
+    code: Mutex<i32>,
     /// One of our own callbacks failed, and its error ends the run.
     callback_failed: AtomicBool,
     /// unrar's line for the output the run ended on, if it couldn't be created.
@@ -2533,7 +2552,7 @@ impl<'r> Failures<'r> {
             archive,
             path,
             count: AtomicUsize::new(0),
-            code: AtomicI32::new(OK),
+            code: Mutex::new(OK),
             callback_failed: AtomicBool::new(false),
             uncreated: Mutex::new(None),
         }
@@ -2566,11 +2585,8 @@ impl<'r> Failures<'r> {
 
     /// Counts an error that gives the run `code`.
     fn count(&self, code: i32) {
-        for before in [OK, WARNING] {
-            let _ = self
-                .code
-                .compare_exchange(before, code, Ordering::Relaxed, Ordering::Relaxed);
-        }
+        let mut settled = lock(&self.code);
+        *settled = exit_code(*settled, code);
         self.count.fetch_add(1, Ordering::Relaxed);
     }
 
