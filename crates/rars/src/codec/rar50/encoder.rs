@@ -24,12 +24,16 @@ use match_finder::shared::StretchLinks;
 mod seed;
 mod shared_tree;
 mod short_matches;
+#[cfg(test)]
+mod test_support;
 use seed::seed_tokens;
 pub(crate) use shared_tree::{
     ample_shared_matches, code_runs_on_shared_tree, least_shared_matches, shared_tree_bytes,
     TreeRun,
 };
 use short_matches::{ShortMatches, ShortSearch};
+#[cfg(test)]
+use test_support::*;
 
 #[cfg(test)]
 fn test_links(input: &[u8]) -> ChainLinks {
@@ -3545,7 +3549,7 @@ impl EncoderMatchState {
         })
     }
 
-    /// Encode a match after [`table_lengths_with_allowance`] has validated the
+    /// Encode a match after [`stream_lengths_and_bits`] has validated the
     /// same immutable token sequence from the same initial state.
     fn encode_valid_match(
         &self,
@@ -3601,43 +3605,11 @@ impl EncoderMatchState {
     }
 }
 
-/// The Huffman code lengths a block of tokens produces. The block writer needs
-/// these to emit the tables; the optimal parse needs them to know what each
-/// token it is considering will actually cost.
-#[cfg(test)]
-fn table_lengths_for_tokens(tokens: &[EncodeToken], distance_size: usize) -> Result<OwnedLengths> {
-    table_lengths_with_filters(tokens, &[], distance_size)
-}
-
-#[cfg(test)]
-fn table_lengths_with_filters(
-    tokens: &[EncodeToken],
-    filters: &[EncodeFilter],
-    distance_size: usize,
-) -> Result<OwnedLengths> {
-    table_lengths_with_allowance(tokens, filters, distance_size, &Allowance::default())
-}
-
-fn table_lengths_with_allowance(
-    tokens: &[EncodeToken],
-    filters: &[EncodeFilter],
-    distance_size: usize,
-    allowance: &Allowance,
-) -> Result<OwnedLengths> {
-    table_lengths_for_stream(tokens.iter().copied(), filters, distance_size, allowance)
-}
-
-fn table_lengths_for_stream(
-    tokens: impl Iterator<Item = EncodeToken>,
-    filters: &[EncodeFilter],
-    distance_size: usize,
-    allowance: &Allowance,
-) -> Result<OwnedLengths> {
-    stream_lengths_and_bits(tokens, filters, distance_size, allowance).map(|(lengths, _)| lengths)
-}
-
 /// The Huffman code lengths of a stream of tokens, and how many bits the
 /// stream codes to under them, tables not included.
+///
+/// The block writer needs the lengths to emit the tables; the optimal parse
+/// needs them to know what each token it is considering will actually cost.
 ///
 /// The count falls out of the symbol frequencies: every code is its length
 /// once per use, and the extra bits and filter records do not depend on the
@@ -3724,62 +3696,19 @@ fn stream_lengths_and_bits(
     Ok((lengths, bits))
 }
 
-/// Actual payload size, including the transmitted tables and filter records.
-/// Padding and block-header size are monotonic in this bit count.
-fn token_stream_bits(
+/// [`stream_lengths_and_bits`], with the tables' own bits in the count.
+/// Padding and block-header size are monotonic in it.
+fn lengths_and_payload_bits(
     tokens: &[EncodeToken],
     filters: &[EncodeFilter],
-    lengths: &OwnedLengths,
     distance_size: usize,
-) -> Result<usize> {
-    let version = if distance_size == DISTANCE_TABLE_SIZE_70 {
-        1
-    } else {
-        0
-    };
-    let allowance = lengths.main.allowance();
-    let (_, bits) = encode_table_slices(lengths.slices(), version, &allowance)?;
-    token_stream_bits_after_tables(
-        tokens.iter().copied(),
-        filters,
-        lengths,
-        distance_size,
-        bits,
-    )
-}
-
-fn token_stream_bits_after_tables(
-    tokens: impl Iterator<Item = EncodeToken>,
-    filters: &[EncodeFilter],
-    lengths: &OwnedLengths,
-    distance_size: usize,
-    mut bits: usize,
-) -> Result<usize> {
-    let allowance = lengths.main.allowance();
-    let prices = TokenPrices {
-        lengths: lengths.slices(),
-    };
-    let mut state = EncoderMatchState::default();
-    for token in filters
-        .iter()
-        .copied()
-        .map(EncodeToken::Filter)
-        .chain(tokens)
-    {
-        match token {
-            EncodeToken::Literal(byte) => bits += prices.literal(byte),
-            EncodeToken::Match { length, distance } => {
-                bits += prices.match_cost(&state, length, distance, distance_size)?;
-                state.remember(length, distance);
-            }
-            EncodeToken::Filter(filter) => {
-                let mut writer = BitWriter::with_allowance(&allowance);
-                try_write_filter(&mut writer, filter)?;
-                bits += usize::from(lengths.main[256]) + writer.bit_len();
-            }
-        }
-    }
-    Ok(bits)
+    allowance: &Allowance,
+) -> Result<(OwnedLengths, usize)> {
+    let (lengths, stream_bits) =
+        stream_lengths_and_bits(tokens.iter().copied(), filters, distance_size, allowance)?;
+    let version = u8::from(distance_size == DISTANCE_TABLE_SIZE_70);
+    let (_, table_bits) = encode_table_slices(lengths.slices(), version, allowance)?;
+    Ok((lengths, table_bits + stream_bits))
 }
 
 /// What one block's optimal parse works in: the pricing arrays, and the
@@ -3864,46 +3793,6 @@ impl TokenPrices<'_> {
 
     fn literal(&self, byte: u8) -> usize {
         Self::code(self.lengths.main[byte as usize])
-    }
-
-    // This is the inner optimal-parse loop's pricing operation. Keep it in
-    // that loop rather than returning a codec Result through a stack slot for
-    // every candidate length, including across generic codegen units.
-    #[inline(always)]
-    fn match_cost(
-        &self,
-        state: &EncoderMatchState,
-        length: usize,
-        distance: usize,
-        distance_size: usize,
-    ) -> Result<usize> {
-        Ok(match state.encode_match(length, distance, distance_size)? {
-            EncodedMatch::LastLengthRepeat => Self::code(self.lengths.main[257]),
-            EncodedMatch::RepeatDistance {
-                index, length_slot, ..
-            } => {
-                Self::code(self.lengths.main[258 + index])
-                    + Self::code(self.lengths.length[length_slot])
-                    + usize::from(length_slot_extra_bits(length_slot))
-            }
-            EncodedMatch::New {
-                length_slot,
-                distance_slot,
-                distance_extra,
-                distance_bit_count,
-                ..
-            } => {
-                let align = if distance_bit_count >= 4 {
-                    distance_bit_count - 4 + Self::code(self.lengths.align[distance_extra & 0x0f])
-                } else {
-                    distance_bit_count
-                };
-                Self::code(self.lengths.main[262 + length_slot])
-                    + usize::from(length_slot_extra_bits(length_slot))
-                    + Self::code(self.lengths.distance[distance_slot])
-                    + align
-            }
-        })
     }
 }
 
@@ -5484,9 +5373,8 @@ fn optimal_tokens_for_matches<'a>(
         )?;
     }
     let (mut tokens, mut next, mut best) = (tokens, next, best);
-    let mut lengths =
-        table_lengths_with_allowance(tokens, initial_filters, distance_size, allowance)?;
-    let mut best_bits = token_stream_bits(tokens, initial_filters, &lengths, distance_size)?;
+    let (mut lengths, mut best_bits) =
+        lengths_and_payload_bits(tokens, initial_filters, distance_size, allowance)?;
     let mut kept_best = false;
     for _ in 1..passes {
         let prices = TokenPrices {
@@ -5505,11 +5393,10 @@ fn optimal_tokens_for_matches<'a>(
         if next[..] == tokens[..] {
             break;
         }
-        let next_lengths =
-            table_lengths_with_allowance(next, initial_filters, distance_size, allowance)?;
+        let (next_lengths, bits) =
+            lengths_and_payload_bits(next, initial_filters, distance_size, allowance)?;
         let tables_converged = lengths.slices() == next_lengths.slices();
         lengths = next_lengths;
-        let bits = token_stream_bits(next, initial_filters, &lengths, distance_size)?;
         if bits < best_bits {
             best_bits = bits;
             kept_best = false;
