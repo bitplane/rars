@@ -48,6 +48,9 @@ const LOOKAHEAD: usize = 4096;
 /// Bytes a streamed member reads per window.
 const STREAM_CHUNK: usize = 1024 * 1024;
 
+/// How many bytes are coded before `progress` is asked again whether to go on.
+const POLL_STEP: usize = 64 * 1024;
+
 /// What coding a member holds besides the member and its packed form: the
 /// match index (two rings of 64 Ki positions), a flags group's planning, and a
 /// verifying decoder's window. When streaming, the window of the member and
@@ -664,7 +667,7 @@ impl Unpack15Encoder {
                 {
                     return Err(Error::Cancelled);
                 }
-                member.next_report = (base + pos).saturating_add(1024 * 1024);
+                member.next_report = (base + pos).saturating_add(POLL_STEP);
             }
         }
         member.pos = base + pos;
