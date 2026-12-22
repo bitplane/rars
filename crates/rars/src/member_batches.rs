@@ -898,7 +898,7 @@ pub(crate) trait Sequential: Family {
     /// Returns the allocations [`Self::start_on`] lent, for later members.
     fn finish_on(_session: Self::Session<'_>) {}
     /// Carries on past a failed member, keeping the history it left for a solid successor.
-    fn passed_over(session: &mut Self::Session<'_>);
+    fn passed_over(_session: &mut Self::Session<'_>) {}
     fn is_split(file: &Self::File) -> bool;
     fn split_error(&self) -> Error;
     fn is_directory(meta: &Self::Meta) -> bool;

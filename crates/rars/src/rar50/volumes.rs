@@ -322,57 +322,52 @@ impl DecoderSession<'_> {
         decryptor: Option<&SplitDecryptor>,
         writer: &mut dyn Write,
     ) -> Result<()> {
-        self.guard_solid_chain(first, |session| {
-            if first.known_unpacked_size().is_none()
-                || first.should_stream_decode(session.buffered_decode_limit)
-            {
-                return session
-                    .stream_lazy_split_to(first, walk, first_reader, decryptor, writer)
-                    .map_err(|error| first.entry_error("decoding", error));
+        if first.known_unpacked_size().is_none()
+            || first.should_stream_decode(self.buffered_decode_limit)
+        {
+            return self
+                .stream_lazy_split_to(first, walk, first_reader, decryptor, writer)
+                .map_err(|error| first.entry_error("decoding", error));
+        }
+        let write = |writer: &mut dyn Write, data: &[u8]| {
+            writer
+                .write_all(data)
+                .map_err(Error::from)
+                .map_err(|error| first.entry_error("writing", error))
+        };
+        let data = match self.decode_lazy_split(first, walk, first_reader, decryptor) {
+            Ok(data) => data,
+            Err(error) => {
+                // Salvage delivers what decoded before the failure.
+                if let Some(partial) = self.decoder.take_salvaged() {
+                    write(writer, &partial)?;
+                }
+                return Err(first.entry_error("decoding", error));
             }
-            let write = |writer: &mut dyn Write, data: &[u8]| {
-                writer
-                    .write_all(data)
-                    .map_err(Error::from)
-                    .map_err(|error| first.entry_error("writing", error))
-            };
-            let data = match session.decode_lazy_split(first, walk, first_reader, decryptor) {
-                Ok(data) => data,
-                Err(error) => {
-                    // Salvage delivers what decoded before the failure.
-                    if let Some(partial) = session.decoder.take_salvaged() {
-                        write(writer, &partial)?;
-                    }
-                    return Err(first.entry_error("decoding", error));
-                }
-            };
-            let checked = walk.finish().map(|last| {
-                last.ended_early_result(
-                    &session.decoder,
-                    last.verify_integrity_with_keys(
-                        &data,
-                        decryptor.map(|decryptor| &decryptor.keys),
-                    ),
-                )
-            });
-            let verified = match checked {
-                Ok(Ok(())) => Ok(()),
-                // A whole member that strict sizes fail is still written.
-                Ok(Err(error @ Error::MemberEndedEarly { .. })) => {
-                    write(writer, &data)?;
-                    return Err(first.entry_error("verifying", error));
-                }
-                Ok(Err(error)) => {
-                    Err(first.entry_error("verifying", walk.checksum_error().unwrap_or(error)))
-                }
-                Err(error) => Err(first.entry_error("decoding", error)),
-            };
-            // Salvage writes the member even when it fails, then its error.
-            if verified.is_ok() || session.decoder.read_control.salvage() {
+        };
+        let checked = walk.finish().map(|last| {
+            last.ended_early_result(
+                &self.decoder,
+                last.verify_integrity_with_keys(&data, decryptor.map(|decryptor| &decryptor.keys)),
+            )
+        });
+        let verified = match checked {
+            Ok(Ok(())) => Ok(()),
+            // A whole member that strict sizes fail is still written.
+            Ok(Err(error @ Error::MemberEndedEarly { .. })) => {
                 write(writer, &data)?;
+                return Err(first.entry_error("verifying", error));
             }
-            verified
-        })
+            Ok(Err(error)) => {
+                Err(first.entry_error("verifying", walk.checksum_error().unwrap_or(error)))
+            }
+            Err(error) => Err(first.entry_error("decoding", error)),
+        };
+        // Salvage writes the member even when it fails, then its error.
+        if verified.is_ok() || self.decoder.read_control.salvage() {
+            write(writer, &data)?;
+        }
+        verified
     }
 
     pub(super) fn stream_lazy_split_to(

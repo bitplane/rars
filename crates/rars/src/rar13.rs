@@ -411,9 +411,6 @@ impl member_batches::Sequential for Archive {
         }
     }
 
-    // A solid successor decodes on from the state the failed member left.
-    fn passed_over(_: &mut Session<'_>) {}
-
     fn is_split(entry: &Entry) -> bool {
         entry.is_split_before() || entry.is_split_after()
     }
