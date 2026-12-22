@@ -1526,6 +1526,10 @@ fn copying_legacy_rewrites_code_what_cannot_be_copied() {
         matches!(error, Error::InvalidArgument(_)),
         "solid output with copied members: {error:?}"
     );
+    // Volume output refuses file comments too, before it looks at the data.
+    for id in builder.member_ids().collect::<Vec<_>>() {
+        builder.set_file_comment_by_id(id, None).unwrap();
+    }
     let error = builder
         .volume_size(Some(64 * 1024))
         .build_volumes(None)

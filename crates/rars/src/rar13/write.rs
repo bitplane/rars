@@ -778,8 +778,8 @@ fn member_workspace(unpacked: u64, compressing: bool) -> u64 {
 /// when a large member has gone straight into `in_place`, header and all.
 ///
 /// `patches` says a stored member copied from a source can have its checksum
-/// patched in. `admitted` is the charge a window let the member in with,
-/// which covers its samples too; without one the member waits for its own.
+/// patched in. `admitted` is the charge a window let the member in with;
+/// without one the member waits for its own.
 #[allow(clippy::too_many_arguments)]
 fn encode_member<'a>(
     member: &Member<'a>,
@@ -813,9 +813,8 @@ fn encode_member<'a>(
     }
     // A member its samples say will not compress is stored the way `--store`
     // stores it, never loaded or packed.
-    let sample_charge = admitted.is_none().then_some(resources);
     let coding = if solid_encoder.is_none()
-        && samples_say_store(member, options, coding, unpacked_size, sample_charge, work)?
+        && samples_say_store(member, options, coding, unpacked_size, work)?
     {
         if let Some(permit) = &mut admitted {
             permit.shrink_to(WRITE_WORKSPACE);
@@ -964,7 +963,6 @@ fn samples_say_store(
     options: WriterOptions,
     coding: &MemberCoding,
     unpacked_size: usize,
-    sample_charge: Option<&WriterResources>,
     work: &WorkTracker<'_>,
 ) -> Result<bool> {
     crate::legacy_write::samples_say_store(
@@ -973,13 +971,6 @@ fn samples_say_store(
         options.features.solid,
         &member.bytes,
         || Ok(unpacked_size as u64),
-        sample_charge,
-        // A sample, what it packs to, and the coder's index. A member sampled
-        // is at least `MIN_MEMBER` long, so a charge for coding it covers these.
-        || {
-            let sample = crate::incompressible::SAMPLE_LEN as u64;
-            Ok((2 * sample).saturating_add(crate::codec::rar13::ENCODER_WORKSPACE))
-        },
         work,
         // Packed alone at level 1, the cheapest packing there is.
         |sample| match unpack15_encode_with_options_and_progress(
@@ -1105,13 +1096,13 @@ fn code_from_source(
     let mut counted = SummingReader {
         inner: &mut reader,
         checksum,
-        read: 0,
+        ended: false,
     };
     let coded = encode(&mut counted, out);
-    let read = counted.read;
+    let ended = counted.ended;
     let flow = match coded {
         Err(crate::codec::Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) if read < len as u64 => {
+        Err(_) if ended => {
             return Err(Error::SourceChanged(
                 "entry source size changed while compressing",
             ))
@@ -1130,11 +1121,12 @@ fn code_from_source(
     Ok(flow)
 }
 
-/// Reads through to `inner`, counting the bytes and summing them if asked.
+/// Reads through to `inner`, summing the bytes if asked. `ended` tells a source
+/// that shrank apart from any other read failure.
 struct SummingReader<'r, 'c> {
     inner: &'r mut dyn Read,
     checksum: Option<&'c mut Rar13Checksum>,
-    read: u64,
+    ended: bool,
 }
 
 impl Read for SummingReader<'_, '_> {
@@ -1143,7 +1135,7 @@ impl Read for SummingReader<'_, '_> {
         if let Some(checksum) = self.checksum.as_deref_mut() {
             checksum.update(&buffer[..read]);
         }
-        self.read += read as u64;
+        self.ended |= read == 0 && !buffer.is_empty();
         Ok(read)
     }
 }
@@ -1650,12 +1642,6 @@ fn split_member(
             crate::write_stream::member_error(error, member.name, "preparing volume member")
         })?;
     validate_volume_writer_inputs(member, options)?;
-    if unpacked_size == 0 {
-        return Err(Error::InvalidArgument(
-            "RAR 1.3 volume writer needs a non-empty packed payload",
-        )
-        .at_entry(member.name.to_vec(), "preparing volume member"));
-    }
     let mut head = Vec::new();
     write_main_header_with_flags(&mut head, options.features, None, MHD_VOLUME)?;
     // Every volume repeats the same main header and a fragment header of the same length.
@@ -1728,8 +1714,8 @@ fn split_member(
     .map_err(|error| {
         crate::write_stream::member_error(error, member.name, "writing volume member")
     });
-    work.entry_finished(0, 1, member.name, unpacked_size as u64);
     result?;
+    work.entry_finished(0, 1, member.name, unpacked_size as u64);
     member.bytes.release();
     work.finish_operation()?;
     work.check()
@@ -1832,7 +1818,7 @@ fn write_volume_set(
     let _held = held;
     u32::try_from(packed_len)
         .map_err(|_| Error::InvalidArgument("RAR 1.3 file is larger than 32-bit size fields"))?;
-    let total = packed_len.div_ceil(layout.payload);
+    let total = packed_len.div_ceil(layout.payload).max(1);
     // Told before the first volume, so a set that cannot be named is refused
     // before anything is written.
     sink.expect_volumes(total)?;
@@ -1877,13 +1863,11 @@ fn write_volume_set(
         while left > 0 {
             let take = left.min(buffer.len() as u64) as usize;
             let chunk = &mut buffer[..take];
-            reader.read_exact(chunk).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                    Error::SourceChanged("entry source size changed while writing")
-                } else {
-                    error.into()
-                }
-            })?;
+            crate::write_stream::read_source_exact(
+                reader,
+                chunk,
+                "entry source size changed while writing",
+            )?;
             fragment.update(chunk);
             whole.update(chunk);
             out.write_all(chunk)?;
@@ -4533,7 +4517,7 @@ mod tests {
     }
 
     #[test]
-    fn volume_writer_rejects_empty_payload_for_both_codings() {
+    fn an_empty_member_is_a_set_of_one_volume_for_both_codings() {
         let stored = StoredEntry {
             name: b"empty",
             data: b"",
@@ -4548,14 +4532,21 @@ mod tests {
             file_attr: stored.file_attr,
             ..ENTRY
         };
-        for error in [
-            write_stored_volumes(stored, WriterOptions::default(), 1024).unwrap_err(),
-            write_compressed_volumes(compressed, WriterOptions::default(), 1024).unwrap_err(),
+        for volumes in [
+            write_stored_volumes(stored, WriterOptions::default(), 1024).unwrap(),
+            write_compressed_volumes(compressed, WriterOptions::default(), 1024).unwrap(),
         ] {
-            assert!(matches!(
-                error.root_cause(),
-                Error::InvalidArgument("RAR 1.3 volume writer needs a non-empty packed payload")
-            ));
+            let [volume] = volumes.as_slice() else {
+                panic!("{} volumes", volumes.len());
+            };
+            let archive = Archive::parse(volume).unwrap();
+            assert_eq!(archive.main.flags & MHD_VOLUME, MHD_VOLUME);
+            let [entry] = archive.entries.as_slice() else {
+                panic!("{} entries", archive.entries.len());
+            };
+            assert_eq!(entry.header.flags & (LHD_SPLIT_BEFORE | LHD_SPLIT_AFTER), 0);
+            assert_eq!(entry.header.method, METHOD_STORE);
+            assert_eq!(collect_extract(&archive, None).unwrap()[0].data, b"");
         }
     }
 

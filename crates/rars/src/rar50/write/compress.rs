@@ -2175,7 +2175,7 @@ fn compress_whole_member(
             if advance.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            reader.read_exact(chunk)?;
+            crate::write_stream::read_source_exact(&mut *reader, chunk, SOURCE_CHANGED)?;
             crc.update(chunk);
             if let Some(hasher) = &mut hasher {
                 hasher.update(chunk);
@@ -2937,7 +2937,7 @@ fn read_chunk(
         stream.reader = Some(stream.source.open()?);
     }
     let reader = stream.reader.as_mut().expect("opened above");
-    reader.read_exact(&mut data)?;
+    crate::write_stream::read_source_exact(&mut **reader, &mut data, SOURCE_CHANGED)?;
     stream.crc.update(&data);
     if let Some(hash) = &mut stream.hash {
         hash.update(&data);
@@ -2950,14 +2950,10 @@ fn read_chunk(
     Ok(data)
 }
 
+const SOURCE_CHANGED: &str = "entry source size changed while compressing";
+
 fn check_source_end(reader: &mut dyn Read) -> Result<()> {
-    let mut trailing = [0u8; 1];
-    if reader.read(&mut trailing)? != 0 {
-        return Err(Error::SourceChanged(
-            "entry source size changed while compressing",
-        ));
-    }
-    Ok(())
+    crate::write_stream::check_source_length(reader, 0, 0, SOURCE_CHANGED)
 }
 
 /// The part of an explicit filter that falls in a job's run, ranged over it.
@@ -4561,7 +4557,7 @@ mod tests {
             let mut stream =
                 MemberStream::new(0, &source, 8, true, &resources, &|_| true, &allowance).unwrap();
             let error = read_block(&mut stream, 4, 4, &|_| true).unwrap_err();
-            assert!(matches!(error, Error::Io(_) | Error::SourceChanged(_)));
+            assert!(matches!(error, Error::SourceChanged(_)), "{error:?}");
             drop(stream);
             assert_eq!(allowance.used(), 0);
         }
@@ -4865,10 +4861,7 @@ mod tests {
                 &|_| true,
                 &allowance,
             );
-            assert!(matches!(
-                result,
-                Err(Error::Io(_) | Error::SourceChanged(_))
-            ));
+            assert!(matches!(result, Err(Error::SourceChanged(_))));
             assert_eq!(allowance.used(), 0);
         }
         assert_eq!(std::fs::read_dir(&*scratch).unwrap().count(), 0);

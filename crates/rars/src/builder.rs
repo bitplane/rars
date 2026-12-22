@@ -779,7 +779,7 @@ impl Builder {
     }
 
     /// Set per-member encryption for RAR1.3–4.x or RAR5/7 output.
-    /// Legacy output supports data passwords only, for single archives.
+    /// Legacy output supports data passwords only, and RAR 1.3 volume sets none.
     /// Explicit None passwords retain plaintext even when the builder has a default password.
     pub fn set_entry_encryption(
         &mut self,
@@ -800,13 +800,12 @@ impl Builder {
     ) -> Result<()> {
         let index = self.index_by_id(id)?;
 
-        if (self.format.family() != ArchiveFamily::Rar50Plus
-            && (comment_password.is_some() || self.volume_size.is_some()))
+        if (self.format.family() != ArchiveFamily::Rar50Plus && comment_password.is_some())
             || data_password.as_ref().is_some_and(Vec::is_empty)
             || comment_password.as_ref().is_some_and(Vec::is_empty)
         {
             return Err(Error::InvalidArgument(
-                "per-entry encryption requires supported output and nonempty passwords; legacy output supports data encryption in single archives only",
+                "per-entry encryption requires supported output and nonempty passwords; legacy output supports data encryption only",
             ));
         }
         let entry = &mut self.entries[index];
@@ -1678,13 +1677,8 @@ impl Builder {
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
-        if self.format.family() != ArchiveFamily::Rar50Plus
-            && resources.max_memory_bytes().is_some()
-        {
-            return Err(Error::UnsupportedFamilyFeature {
-                family: self.format.family(),
-                feature: "aggregate managed memory quota",
-            });
+        if self.format.family() != ArchiveFamily::Rar50Plus {
+            crate::write_stream::refuse_managed_memory(resources, self.format.family())?;
         }
         let (mut pending, output) = PendingArchive::with_resources(path, resources)?;
         // Close before rename or cleanup on platforms that disallow removing
@@ -1757,18 +1751,11 @@ impl Builder {
             return self.write_legacy_volumes_to(sink, resources, progress);
         }
         let volume_size = self.volume_payload_size()?;
-        if self.comment.is_some() {
-            return Err(Error::InvalidArgument(
-                "RAR 5 volume comments are not supported",
-            ));
-        }
         let converted = self.rar50_entries_with_resources(resources)?;
         rar50::write_streaming_volumes_with_progress(
             &converted.entries,
             self.rar50_options(),
-            rar50::ArchiveExtras::default()
-                .with_recovery_percent(self.recovery_percent)
-                .with_filter_policy(self.rar50_filter_policy()),
+            self.rar50_extras(),
             volume_size as u64,
             sink,
             resources,
@@ -1815,7 +1802,7 @@ impl Builder {
     fn volume_payload_size(&self) -> Result<usize> {
         self.check_encryption_option()?;
         self.check_recovery_option()?;
-        self.check_coding_options()?;
+        self.check_format_options()?;
         if self.legacy_unpack_version.is_some() {
             return Err(Error::InvalidArgument(
                 "retained legacy unpacker version requires single-archive output",
@@ -1829,13 +1816,6 @@ impl Builder {
             ));
         }
 
-        if self.format.family() != ArchiveFamily::Rar50Plus
-            && self.entries.iter().any(|entry| entry.encryption.is_some())
-        {
-            return Err(Error::InvalidArgument(
-                "legacy per-entry encryption is unsupported in volume output",
-            ));
-        }
         if self.format.family() != ArchiveFamily::Rar50Plus
             && self.entries.iter().any(|entry| {
                 matches!(entry.attributes, EntryAttributes::Unix(mode) if mode & 0o170000 == 0o120000)
@@ -1869,15 +1849,6 @@ impl Builder {
         if self.entries.is_empty() {
             return Err(Error::InvalidArgument("archive builder has no entries"));
         }
-        if self.archive_metadata.is_some()
-            || self.archive_name.is_some()
-            || self.locked
-            || self.quick_open
-        {
-            return Err(Error::InvalidArgument(
-                "archive metadata settings are not supported in volume output",
-            ));
-        }
         if self.entries.iter().any(|entry| entry.redirection.is_some()) {
             return Err(Error::InvalidArgument(
                 "symbolic links are not supported in volume output",
@@ -1905,9 +1876,9 @@ impl Builder {
         Ok(())
     }
 
-    /// The coding options a format may not have, checked against the shape
-    /// of what is being written.
-    fn check_coding_options(&self) -> Result<()> {
+    /// The options a format may not have, checked against the shape of what
+    /// is being written.
+    fn check_format_options(&self) -> Result<()> {
         use crate::write_plan::WriterOption;
         let shape = self.plan_shape();
         let asked = [
@@ -1923,11 +1894,25 @@ impl Builder {
                 self.compression_method
                     .is_some_and(|method| method != rar15_40::Rar29Method::Auto),
             ),
+            (
+                WriterOption::Feature(crate::Feature::QuickOpen),
+                self.quick_open,
+            ),
+            (WriterOption::ArchiveComment, self.comment.is_some()),
+            (
+                WriterOption::ArchiveMetadata,
+                self.archive_metadata.is_some() || self.archive_name.is_some(),
+            ),
         ];
         for (option, wanted) in asked {
             if wanted {
                 crate::write_plan::validate_option(self.format, option, shape)?;
             }
+        }
+        if self.locked && !self.streams_rar50() {
+            return Err(Error::InvalidArgument(
+                "archive lock flag is not supported in volume output",
+            ));
         }
         Ok(())
     }
@@ -1955,18 +1940,8 @@ impl Builder {
     fn check_single(&self) -> Result<()> {
         self.check_encryption_option()?;
         self.check_recovery_option()?;
-        self.check_coding_options()?;
+        self.check_format_options()?;
         self.check_redirection_targets()?;
-        if !self.streams_rar50()
-            && (self.archive_metadata.is_some()
-                || self.archive_name.is_some()
-                || self.locked
-                || self.quick_open)
-        {
-            return Err(Error::InvalidArgument(
-                "archive metadata settings require the RAR5/7 streaming writer",
-            ));
-        }
         if self.entries.is_empty() && !self.streams_rar50() {
             return Err(Error::InvalidArgument("archive builder has no entries"));
         }
@@ -1986,12 +1961,7 @@ impl Builder {
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
-        if resources.max_memory_bytes().is_some() || resources.max_preparation_bytes().is_some() {
-            return Err(Error::UnsupportedFamilyFeature {
-                family: self.format.family(),
-                feature: "managed writer memory policy",
-            });
-        }
+        crate::write_stream::refuse_managed_memory(resources, self.format.family())?;
         let volume_size = self.volume_payload_size()?;
         if self.entries.iter().any(|entry| entry.copied.is_some()) {
             return Err(Error::InvalidArgument(
@@ -2011,6 +1981,7 @@ impl Builder {
                     self.rar15_options(),
                     coding,
                     self.comment.as_deref(),
+                    self.header_password(),
                     volume_size,
                     sink,
                     resources,
@@ -2018,13 +1989,6 @@ impl Builder {
                 )
             }
             ArchiveFamily::Rar13 => {
-                if self.comment.is_some() {
-                    crate::write_plan::validate_option(
-                        self.format,
-                        crate::write_plan::WriterOption::ArchiveComment,
-                        crate::write_plan::PlanShape::new().volumes(true),
-                    )?;
-                }
                 let entry = self.single_volume_entry()?;
                 rar13::write_volumes_with_source_to(
                     &self.rar13_entry(entry),
@@ -2103,6 +2067,17 @@ impl Builder {
                 .clone()
                 .unwrap_or(rar50::FilterPolicy::Auto)
         }
+    }
+
+    /// The archive-level options single archives and volume sets share.
+    fn rar50_extras(&self) -> rar50::ArchiveExtras<'_> {
+        let mut extras = rar50::ArchiveExtras::default()
+            .with_recovery_percent(self.recovery_percent)
+            .with_filter_policy(self.rar50_filter_policy());
+        if self.encrypt_headers {
+            extras.header_password = self.password.as_deref();
+        }
+        extras
     }
 
     fn rar50_entries_with_resources(
@@ -2206,9 +2181,7 @@ impl Builder {
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
-        let mut extras = rar50::ArchiveExtras::default()
-            .with_recovery_percent(self.recovery_percent)
-            .with_filter_policy(self.rar50_filter_policy());
+        let mut extras = self.rar50_extras();
         extras.metadata_record = self.archive_metadata.as_ref();
         if let Some(name) = self.archive_name.as_deref() {
             extras = extras.with_metadata(rar50::ArchiveMetadataEntry {
@@ -2217,9 +2190,6 @@ impl Builder {
             });
         }
         extras.locked = self.locked;
-        if self.encrypt_headers {
-            extras.header_password = self.password.as_deref();
-        }
         if let Some(comment) = self.comment.as_deref() {
             extras = match self.comment_password.as_deref() {
                 Some(password) => extras.with_encrypted_comment(comment, password),
@@ -2340,6 +2310,11 @@ impl Builder {
             .collect()
     }
 
+    /// The archive's own password, where it locks the headers.
+    fn header_password(&self) -> Option<&[u8]> {
+        self.password.as_deref().filter(|_| self.encrypt_headers)
+    }
+
     fn write_rar15_single(
         &self,
         output: CallerOutput<'_>,
@@ -2353,9 +2328,7 @@ impl Builder {
             self.comment.as_deref(),
             resources,
             progress,
-            self.encrypt_headers
-                .then_some(self.password.as_deref())
-                .flatten(),
+            self.header_password(),
             self.comment_password.as_deref(),
             output,
         )
@@ -2668,18 +2641,13 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(
-            builder.to_bytes().unwrap_err(),
-            crate::Error::InvalidArgument(
-                "archive metadata settings require the RAR5/7 streaming writer"
-            )
-        );
-        assert_eq!(
-            builder.build_volumes(None).unwrap_err(),
-            crate::Error::InvalidArgument(
-                "archive metadata settings are not supported in volume output"
-            )
-        );
+        let refused = crate::Error::UnsupportedWriterOption {
+            target: crate::ArchiveVersion::Rar50,
+            option: crate::WriterOption::ArchiveMetadata,
+            because: None,
+        };
+        assert_eq!(builder.to_bytes().unwrap_err(), refused);
+        assert_eq!(builder.build_volumes(None).unwrap_err(), refused);
     }
 
     #[test]
@@ -2736,20 +2704,6 @@ mod tests {
                 );
             }
         }
-
-        let mut volume = Builder::new(ArchiveVersion::Rar29)
-            .store(true)
-            .volume_size(Some(64));
-        volume
-            .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
-            .unwrap();
-        assert_eq!(
-            volume
-                .set_entry_encryption(b"file", Some(b"password".to_vec()), None)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidArgument
-        );
     }
 
     #[test]

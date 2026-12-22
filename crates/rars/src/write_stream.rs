@@ -151,24 +151,17 @@ impl<'a> MemberBytes<'a> {
                     inner: source.open()?,
                     progress,
                 };
-                let mut limited = reader.by_ref().take(expected);
-                let mut observed = 0;
+                const CHANGED: &str = "entry source size changed while reading";
+                let mut remaining = expected;
                 let mut buffer = vec![0u8; WALK_CHUNK];
-                loop {
-                    let read = limited.read(&mut buffer)?;
-                    if read == 0 {
-                        break;
-                    }
-                    observed += read as u64;
-                    visit(&buffer[..read]);
+                while remaining != 0 {
+                    let want = remaining.min(WALK_CHUNK as u64) as usize;
+                    read_source_exact(&mut reader, &mut buffer[..want], CHANGED)?;
+                    remaining -= want as u64;
+                    visit(&buffer[..want]);
                 }
                 crate::write_progress::check_cancelled(progress)?;
-                check_source_length(
-                    &mut reader,
-                    observed,
-                    expected,
-                    "entry source size changed while reading",
-                )?;
+                check_source_length(&mut reader, expected, expected, CHANGED)?;
             }
         }
         crate::write_progress::check_cancelled(progress)?;
@@ -359,6 +352,38 @@ impl<'a> CallerOutput<'a> {
         }
     }
 
+    /// Hands `write` this output with what it accepts reported to `progress`
+    /// as one emission, which finishes if `write` does.
+    pub(crate) fn reporting_emission(
+        self,
+        progress: Option<crate::write_progress::ProgressReporter<'_>>,
+        write: impl FnOnce(CallerOutput<'_>) -> Result<()>,
+    ) -> Result<()> {
+        use crate::write_progress::EmissionWriter;
+        if progress.is_none() {
+            return write(self);
+        }
+        let stream_above = self.stream_above;
+        let write = |to| write(ArchiveOutput { to, stream_above });
+        match self.to {
+            Output::Stream(output) => {
+                let mut output = EmissionWriter::new(output, progress);
+                write(Output::Stream(&mut output))?;
+                output.finish()
+            }
+            Output::Seekable(SeekableOutput::WriteOnly(output)) => {
+                let mut output = EmissionWriter::new(output, progress);
+                write(Output::Seekable(SeekableOutput::WriteOnly(&mut output)))?;
+                output.finish()
+            }
+            Output::Seekable(SeekableOutput::Readable(output)) => {
+                let mut output = EmissionWriter::new(output, progress);
+                write(Output::Seekable(SeekableOutput::Readable(&mut output)))?;
+                output.finish()
+            }
+        }
+    }
+
     pub(crate) fn cancellable<'p>(
         self,
         progress: Option<crate::write_progress::ProgressReporter<'p>>,
@@ -496,12 +521,13 @@ pub(crate) fn copy_packed_range(
 ) -> Result<()> {
     let len = range.len() as u64;
     let mut reader = source.owned_range_reader(range)?;
-    if copy_in_blocks(&mut reader, len, output, resources)? != len {
-        return Err(Error::SourceChanged(
-            "copied member's source archive ended early",
-        ));
+    // The range reader itself reports an early end, as an I/O error.
+    match copy_in_blocks(&mut reader, len, output, resources) {
+        Err(Error::Io(error)) if error.kind == std::io::ErrorKind::UnexpectedEof => Err(
+            Error::SourceChanged("copied member's source archive ended early"),
+        ),
+        copied => copied.map(drop),
     }
-    Ok(())
 }
 
 /// Copies up to `len` bytes of `reader` to `output` through one buffer of
@@ -528,6 +554,26 @@ pub(crate) fn copy_in_blocks(
         copied += read as u64;
     }
     Ok(copied)
+}
+
+/// Fills `buffer` from a member's source, which has changed if it ends first.
+/// `read_exact` would report that as `UnexpectedEof`, and a reader that fails
+/// with that error of its own could not be told apart.
+pub(crate) fn read_source_exact(
+    reader: &mut (impl Read + ?Sized),
+    buffer: &mut [u8],
+    message: &'static str,
+) -> Result<()> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => return Err(Error::SourceChanged(message)),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 // Consume at most the advertised length plus one probe byte, including for a

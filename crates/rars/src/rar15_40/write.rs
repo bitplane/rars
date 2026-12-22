@@ -830,7 +830,7 @@ impl<'a> crate::legacy_write::Windowed<'a> for ArchiveWriter<'a> {
         let prepare = || {
             // A member its samples say will not compress is stored the way
             // `--store` stores it, never loaded.
-            let coding = if samples_say_store(member, self.options, &self.coding, None, progress)? {
+            let coding = if samples_say_store(member, self.options, &self.coding, progress)? {
                 if let Some(permit) = &mut held {
                     permit.shrink_to(WRITE_WORKSPACE);
                 }
@@ -909,27 +909,8 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
         if let MemberCoding::Filtered(policy) = &self.coding {
             validate_rar29_filter_policy(policy, options.method)?;
         }
-        let header_password = if options.features.header_encryption {
-            validate_header_encrypted_archive_options(
-                options.target,
-                self.explicit_header_password.is_some()
-                    || members.iter().any(|member| member.password.is_some()),
-            )?;
-            Some(if let Some(password) = self.explicit_header_password {
-                header_encryption_password(
-                    std::iter::once(Some(password)).chain(
-                        members
-                            .iter()
-                            .filter_map(|member| member.password)
-                            .map(Some),
-                    ),
-                )?
-            } else {
-                header_encryption_password(members.iter().map(|member| member.password))?
-            })
-        } else {
-            None
-        };
+        let header_password =
+            shared_header_password(options, self.explicit_header_password, members)?;
         // RAR encrypts the comment whenever headers are encrypted.
         self.archive_comment_password = self.archive_comment_password.or(header_password);
         self.header_key = header_password.map(HeaderKey::derive).transpose()?;
@@ -3645,7 +3626,7 @@ fn stream_member_admitted(
     // A member its samples say will not compress is stored without coding
     // any of it, and without choosing an engine for it.
     let judged = samples_judge(member, options, coding)?;
-    let sampled_store = judged && samples_say_store(member, options, coding, None, progress)?;
+    let sampled_store = judged && samples_say_store(member, options, coding, progress)?;
     // RAR 1.5 and 2.0 have one engine; RAR 2.9 chooses before coding anything.
     let rar29 = match options.target {
         _ if sampled_store => None,
@@ -3846,28 +3827,27 @@ fn stream_member_admitted(
         if let Some(link) = solid {
             *link.encoder = Some(SolidEncoder::for_target(options)?);
         }
+        const CHANGED: &str = "entry source size changed while writing";
         out.restart()?;
         let mut crc = Crc32::new();
         let mut source = member.bytes.open()?;
         let mut sealed = Sealed::new(cipher.start()?);
         let mut chunk = vec![0; 64 * 1024];
-        let mut copied = 0u64;
-        while copied < unpacked_size {
-            let want = (unpacked_size - copied).min(chunk.len() as u64) as usize;
-            let read = source.read(&mut chunk[..want])?;
-            if read == 0 {
-                break;
-            }
+        let mut remaining = unpacked_size;
+        while remaining != 0 {
+            let want = remaining.min(chunk.len() as u64) as usize;
+            let chunk = &mut chunk[..want];
+            crate::write_stream::read_source_exact(&mut source, chunk, CHANGED)?;
             progress.check()?;
-            crc.update(&chunk[..read]);
-            sealed.write(out, &chunk[..read])?;
-            copied += read as u64;
+            crc.update(chunk);
+            sealed.write(out, chunk)?;
+            remaining -= want as u64;
         }
         crate::write_stream::check_source_length(
             &mut source,
-            copied,
             unpacked_size,
-            "entry source size changed while writing",
+            unpacked_size,
+            CHANGED,
         )?;
         sealed.finish(out)?;
         progress.advance(unpacked_size.saturating_sub(last as u64));
@@ -3914,14 +3894,10 @@ fn samples_judge(
 /// RAR 2.0 keeps its own probe beside the shared one where it applies. Its
 /// samples are a dictionary long, so they see data that repeats further apart
 /// than a shared sample reaches, and a member is stored only when both say so.
-///
-/// `charge` is the budget to take the probe's room from, for a caller that
-/// holds none for the member yet.
 fn samples_say_store(
     member: &Member<'_>,
     options: WriterOptions,
     coding: &MemberCoding,
-    charge: Option<&WriterResources>,
     progress: &WorkTracker<'_>,
 ) -> Result<bool> {
     if member.is_directory || member.is_symlink {
@@ -3933,8 +3909,6 @@ fn samples_say_store(
         options.features.solid,
         &member.bytes,
         || member.unpacked_size(),
-        charge,
-        || probe_workspace(options),
         progress,
         |sample| probe_packed_len(options.target, sample, &|| progress.is_cancelled()),
     )?;
@@ -3947,30 +3921,6 @@ fn samples_say_store(
         Some(_) => rar20_samples_expand(member, len, options, progress),
         None => Ok(true),
     }
-}
-
-/// What a probe holds: a sample, what it packs to, and the coder's index, or
-/// for RAR 2.0 its own probe's longer sample coded at the member's level.
-fn probe_workspace(options: WriterOptions) -> Result<u64> {
-    let sample = crate::incompressible::SAMPLE_LEN as u64;
-    let shared = |sample: u64, coder: u64| {
-        sample
-            .saturating_mul(2)
-            .saturating_add(coder)
-            .saturating_add(2 * 1024 * 1024)
-    };
-    Ok(match options.target {
-        ArchiveVersion::Rar15 => shared(sample, crate::codec::rar13::ENCODER_WORKSPACE),
-        ArchiveVersion::Rar20 => {
-            let encode_options = rar20_encode_options_for_options(options)?;
-            let long = rar20_probe_len(encode_options) as u64;
-            shared(
-                long,
-                crate::codec::rar20::coding_workspace(encode_options, false, Some(long)),
-            )
-        }
-        _ => shared(sample, sample.saturating_mul(12)),
-    })
 }
 
 /// What a probe sample packs to coded on its own at level 1, unfiltered: the
@@ -4051,14 +4001,11 @@ fn rar20_samples_expand(
         progress.check()?;
         let start = index * stride + (stride - sample) / 2;
         source.seek(SeekFrom::Start(start as u64))?;
-        source
-            .read_exact(&mut bytes)
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::UnexpectedEof => {
-                    Error::SourceChanged("entry source size changed while compressing")
-                }
-                _ => error.into(),
-            })?;
+        crate::write_stream::read_source_exact(
+            &mut source,
+            &mut bytes,
+            "entry source size changed while compressing",
+        )?;
         let packed =
             unpack20_encode_auto_with_options_and_progress(&bytes, encode_options, &mut |_| {
                 !progress.is_cancelled()
@@ -4449,22 +4396,6 @@ fn validate_plan(
     Ok(())
 }
 
-/// Cross-flag rules: relations between options rather than per-option
-/// capability, so they are checked after the capability table has had its say.
-fn validate_header_encrypted_archive_options(
-    target: ArchiveVersion,
-    has_password: bool,
-) -> Result<()> {
-    if !has_password {
-        return Err(Error::UnsupportedWriterOption {
-            target,
-            option: WriterOption::Feature(crate::Feature::HeaderEncryption),
-            because: Some("without a password"),
-        });
-    }
-    Ok(())
-}
-
 /// RAR 2.9 levels, as the LZ parse each one runs.
 ///
 /// Each level parses at least as well as the one below.
@@ -4643,6 +4574,10 @@ fn dictionary_size_for_options(options: WriterOptions) -> Result<usize> {
 
 fn dictionary_flags_for_options(options: WriterOptions) -> Result<u16> {
     dictionary_flags_for_size(dictionary_size_for_options(options)?)
+}
+
+pub(crate) fn validate_dictionary_size(size: u64) -> Result<()> {
+    dictionary_flags_for_size(usize::try_from(size).unwrap_or(usize::MAX)).map(|_| ())
 }
 
 fn dictionary_flags_for_size(size: usize) -> Result<u16> {
@@ -5182,6 +5117,27 @@ fn encode_file_comment(comment: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     write_comment_header(&mut out, comment)?;
     Ok(out)
+}
+
+/// The password encrypted headers are locked with: the archive's own, or the
+/// one its members share. `None` when the headers stay readable.
+fn shared_header_password<'a>(
+    options: WriterOptions,
+    explicit: Option<&'a [u8]>,
+    members: &[Member<'a>],
+) -> Result<Option<&'a [u8]>> {
+    if !options.features.header_encryption {
+        return Ok(None);
+    }
+    let passwords = members.iter().map(|member| member.password);
+    match explicit {
+        // Members left unencrypted don't stand in the way of the archive's own.
+        Some(_) => header_encryption_password(
+            std::iter::once(explicit).chain(passwords.filter(Option::is_some)),
+        ),
+        None => header_encryption_password(passwords),
+    }
+    .map(Some)
 }
 
 fn header_encryption_password<'a>(
@@ -11238,7 +11194,6 @@ mod tests {
             &super::Member::from_streaming(entry),
             options,
             coding,
-            Some(&crate::WriterResources::default()),
             &work,
         )
         .unwrap()

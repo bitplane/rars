@@ -168,7 +168,8 @@ struct ProgressEvent {
     entry_index: Option<usize>,
     #[pyo3(get)]
     total_entries: Option<usize>,
-    /// The volume being read, counting the first as 0; None outside a volume set.
+    /// The volume being read, or the last one written, counting the first as 0;
+    /// None outside a volume set.
     #[pyo3(get)]
     volume_index: Option<usize>,
     finished: bool,
@@ -435,7 +436,8 @@ struct WriterResources {
     /// version; the CLI's `--memory-limit`. The default is 256 MiB plus 160 MiB
     /// for each thread past the first, up to a quarter of memory on Linux.
     /// Lowering it runs fewer members at once; below 256 MiB it also plans
-    /// smaller jobs, which can change the archive written.
+    /// smaller jobs, which can change the archive written. `RarBuilder` refuses
+    /// it for RAR 1.3 and 1.4 volume sets, which hold one member.
     #[pyo3(get)]
     max_workspace_bytes: Option<u64>,
 }
@@ -808,12 +810,21 @@ impl rars_rs::WriteProgress for PythonProgress {
                     state.total = total_bytes;
                     state.pass_number = pass;
                 }
-                rars_rs::WriteProgressEvent::VolumeFinished { bytes, .. } => {
-                    state.finished = true;
-                    state.completed = bytes;
-                    state.total = bytes;
+                // Where the phase has a total, `Advanced` already counts its bytes.
+                rars_rs::WriteProgressEvent::VolumeFinished {
+                    volume_index,
+                    bytes,
+                    ..
+                } => {
+                    state.volume_index = Some(volume_index);
+                    if state.total == 0 {
+                        state.completed += bytes;
+                    }
                 }
                 rars_rs::WriteProgressEvent::BytesWritten { completed_bytes } => {
+                    if state.total != 0 {
+                        return;
+                    }
                     state.completed = completed_bytes;
                 }
                 rars_rs::WriteProgressEvent::OperationFinished {
@@ -824,7 +835,7 @@ impl rars_rs::WriteProgress for PythonProgress {
                 } => {
                     state.phase = progress_phase(operation).to_string();
                     state.finished = true;
-                    state.total = total_bytes.unwrap_or(state.total);
+                    state.total = total_bytes.unwrap_or(state.total.max(state.completed));
                     state.completed = state.total;
                     state.pass_number = pass;
                 }
@@ -3152,6 +3163,14 @@ impl RarBuilder {
                 ));
             }
         }
+        if solid {
+            refuse_unless(rars_rs::write_plan::WriterOption::Feature(
+                rars_rs::Feature::Solid,
+            ))?;
+        }
+        if password.is_some() {
+            refuse_unless(rars_rs::write_plan::WriterOption::Password)?;
+        }
         if encrypt_headers {
             if password.is_none() {
                 return Err(PyValueError::new_err("encrypt_headers needs a password"));
@@ -3170,6 +3189,9 @@ impl RarBuilder {
         }
         if resources.is_some_and(|resources| resources.max_memory_bytes.is_some()) {
             refuse_unless(rars_rs::write_plan::WriterOption::MaxMemory)?;
+        }
+        if resources.is_some_and(|resources| resources.max_workspace_bytes.is_some()) {
+            refuse_unless(rars_rs::write_plan::WriterOption::MemoryLimit)?;
         }
         if volume_size == Some(0) {
             return Err(PyValueError::new_err("volume_size must be more than 0"));

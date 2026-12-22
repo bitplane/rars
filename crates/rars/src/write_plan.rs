@@ -153,8 +153,11 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
     let family = target.family();
     match option {
         // Solid means compressing members against each other, so there has to
-        // be compression for it to mean anything.
-        WriterOption::Feature(Feature::Solid) => shape.compressed,
+        // be compression for it to mean anything. RAR 5 still writes a stored
+        // archive marked solid.
+        WriterOption::Feature(Feature::Solid) => {
+            shape.compressed || family == ArchiveFamily::Rar50Plus
+        }
         WriterOption::Feature(Feature::HeaderEncryption) => matches!(
             target,
             ArchiveVersion::Rar29
@@ -215,9 +218,8 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
         WriterOption::Password => !(family_is(family, ArchiveFamily::Rar13) && shape.volumes),
         // Every writer compresses to a budget: RAR 5 sizes its blocks by
         // it, and the older ones use it to decide how many members to have in
-        // flight. A legacy volume set is the exception: it writes one member
-        // at a time, streaming a large one into the volumes.
-        WriterOption::MemoryLimit => family == ArchiveFamily::Rar50Plus || !shape.volumes,
+        // flight. A RAR 1.3 set holds one member, so has nothing to decide.
+        WriterOption::MemoryLimit => !(family_is(family, ArchiveFamily::Rar13) && shape.volumes),
         // Only the RAR 5 writer charges its codec and source allocations to
         // the ceiling, so only it can promise to stay under one.
         WriterOption::MaxMemory => family == ArchiveFamily::Rar50Plus,
@@ -290,6 +292,16 @@ pub fn validate_compression_level(target: ArchiveVersion, level: Option<u8>) -> 
             option: WriterOption::CompressionLevel,
             because: Some("levels run from 0 to 5"),
         }),
+    }
+}
+
+/// Refuses a dictionary size this format's headers cannot record.
+pub fn validate_dictionary_size(target: ArchiveVersion, size: u64) -> Result<()> {
+    validate_option(target, WriterOption::DictionarySize, PlanShape::new())?;
+    if target.family() == ArchiveFamily::Rar50Plus {
+        crate::rar50::write::validate_dictionary_size(target, size)
+    } else {
+        crate::rar15_40::validate_dictionary_size(size)
     }
 }
 
@@ -417,15 +429,15 @@ mod tests {
             rar14 single  solid password --- -------- memory temp\n\
             rar14 volumes solid -------- --- -------- ------ temp\n\
             rar15 single  solid password --- -------- memory temp\n\
-            rar15 volumes solid password --- -------- ------ ----\n\
+            rar15 volumes solid password --- -------- memory ----\n\
             rar20 single  solid password --- recovery memory temp\n\
-            rar20 volumes solid password --- -------- ------ ----\n\
+            rar20 volumes solid password --- -------- memory ----\n\
             rar29 single  solid password -hp recovery memory temp\n\
-            rar29 volumes solid password -hp -------- ------ ----\n\
+            rar29 volumes solid password -hp -------- memory ----\n\
             rar30 single  solid password -hp recovery memory temp\n\
-            rar30 volumes solid password -hp -------- ------ ----\n\
+            rar30 volumes solid password -hp -------- memory ----\n\
             rar40 single  solid password -hp recovery memory temp\n\
-            rar40 volumes solid password -hp -------- ------ ----\n\
+            rar40 volumes solid password -hp -------- memory ----\n\
             rar50 single  solid password -hp recovery memory temp\n\
             rar50 volumes solid password -hp recovery memory temp\n\
             rar70 single  solid password -hp recovery memory temp\n\

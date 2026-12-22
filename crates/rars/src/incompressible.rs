@@ -16,7 +16,7 @@
 //! they would be by a writer whose dictionary did not reach back far enough.
 
 use crate::streaming::EntrySource;
-use crate::{Error, FilterPolicy, MemberCoding, Result};
+use crate::{FilterPolicy, MemberCoding, Result};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 
@@ -112,14 +112,11 @@ pub(crate) fn looks_incompressible(
     for range in ranges {
         sample.resize((range.end - range.start) as usize, 0);
         reader.seek(SeekFrom::Start(range.start))?;
-        reader
-            .read_exact(&mut sample)
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::UnexpectedEof => {
-                    Error::SourceChanged("entry source size changed while compressing")
-                }
-                _ => error.into(),
-            })?;
+        crate::write_stream::read_source_exact(
+            reader,
+            &mut sample,
+            "entry source size changed while compressing",
+        )?;
         let packed = measure(&sample)?;
         if !verdict.add(sample.len(), packed, sample.len() as u64 * SAMPLES) {
             return Ok(false);
@@ -146,6 +143,7 @@ impl Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
     use std::io::Cursor;
 
     #[test]

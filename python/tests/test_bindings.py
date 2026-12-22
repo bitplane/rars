@@ -170,6 +170,30 @@ def test_builder_reports_compression_progress():
     assert all(left.completed <= right.completed for left, right in zip(compression, compression[1:]))
 
 
+@pytest.mark.parametrize("version", ["rar14", "rar29", "rar50"])
+@pytest.mark.parametrize("level", [0, 3])
+@pytest.mark.parametrize("volume_size", [None, 20_000])
+def test_writing_progress_counts_every_byte_once(tmp_path, version, level, volume_size):
+    builder = rars.RarBuilder(version=version, level=level, volume_size=volume_size)
+    builder.add_bytes(b"".join(b"%d," % (at * at) for at in range(40_000)), "PAYLOAD")
+    events = []
+
+    parts = builder.write(tmp_path / "out.rar", progress=events.append)
+
+    writing = [event for event in events if event.phase == "writing"]
+    completed = [event.completed for event in writing]
+    assert completed == sorted(completed)
+    assert all(event.total is None or event.completed <= event.total for event in writing)
+    if volume_size is None:
+        assert completed[-1] == writing[-1].total == (tmp_path / "out.rar").stat().st_size
+        assert {event.volume_index for event in writing} == {None}
+    else:
+        assert len(parts) > 2
+        assert {event.volume_index for event in writing} - {None} == set(range(len(parts)))
+        if level:
+            assert completed[-1] == sum(part.stat().st_size for part in parts)
+
+
 def test_builder_progress_exception_cancels_and_is_reraised():
     builder = rars.RarBuilder(version="rar50", level=3)
     builder.add_bytes(b"cancel me " * 8192, "payload.txt")

@@ -56,6 +56,8 @@ pub enum WriteProgressEvent<'a> {
         pass: usize,
     },
     /// Absolute archive bytes accepted by the output while its final size is unknown.
+    /// Only for a single archive; a volume set reports `VolumeFinished`. RAR 5 can
+    /// report `Advanced` for the same emission, which counts the input copied.
     BytesWritten { completed_bytes: u64 },
     /// One volume of a multi-volume set has been written out.
     VolumeFinished {
