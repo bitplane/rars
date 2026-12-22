@@ -115,6 +115,8 @@ enum Inputs {
     /// One member, large enough to split. The legacy volume writers take a
     /// single input file and refuse more.
     Single,
+    /// One member with no data, which a volume set has nothing to split of.
+    Empty,
     /// Code in several members, one of them longer than a run.
     ///
     /// For solid RAR 5, which filters each run of each member from the
@@ -154,6 +156,7 @@ impl Inputs {
             ],
             Inputs::PpmdStress => vec![("mixed.bin", mixed_payload(320 * 1024))],
             Inputs::Single => vec![("one.bin", mixed_payload(192 * 1024))],
+            Inputs::Empty => vec![("empty.txt", Vec::new())],
             Inputs::MultiBlock => vec![("wide.bin", mixed_payload(512 * 1024))],
         }
     }
@@ -628,6 +631,20 @@ const CELLS: &[Cell] = &[
         formats: &[
             "rar15", "rar20", "rar29", "rar30", "rar40", "rar50", "rar70",
         ],
+        judge: Judge::Everything,
+    },
+    Cell {
+        name: "volumes-empty",
+        flags: &["--volume-size", "64k"],
+        inputs: Inputs::Empty,
+        formats: ALL,
+        judge: Judge::Everything,
+    },
+    Cell {
+        name: "volumes-empty-header-encrypted",
+        flags: &["--volume-size", "64k", "--encrypt-headers", "-p", PASSWORD],
+        inputs: Inputs::Empty,
+        formats: &["rar29", "rar30", "rar40", "rar50", "rar70"],
         judge: Judge::Everything,
     },
 ];

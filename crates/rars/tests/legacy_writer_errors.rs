@@ -402,7 +402,7 @@ fn legacy_archive_rejects_modern_target_before_encrypted_member_io() {
 
 #[test]
 #[cfg(feature = "encryption")]
-fn legacy_volume_preflight_rejects_unsupported_options_and_empty_payloads() {
+fn legacy_volume_preflight_rejects_unsupported_options_and_tiny_volumes() {
     let entry = rar15_40::StoredEntry {
         name: b"member",
         data: b"payload",

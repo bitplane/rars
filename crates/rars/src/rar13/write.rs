@@ -1651,12 +1651,6 @@ fn split_member(
             crate::write_stream::member_error(error, member.name, "preparing volume member")
         })?;
     validate_volume_writer_inputs(member, options)?;
-    if unpacked_size == 0 {
-        return Err(Error::InvalidArgument(
-            "RAR 1.3 volume writer needs a non-empty packed payload",
-        )
-        .at_entry(member.name.to_vec(), "preparing volume member"));
-    }
     let mut head = Vec::new();
     write_main_header_with_flags(&mut head, options.features, None, MHD_VOLUME)?;
     // Every volume repeats the same main header and a fragment header of the same length.
@@ -1833,7 +1827,7 @@ fn write_volume_set(
     let _held = held;
     u32::try_from(packed_len)
         .map_err(|_| Error::InvalidArgument("RAR 1.3 file is larger than 32-bit size fields"))?;
-    let total = packed_len.div_ceil(layout.payload);
+    let total = packed_len.div_ceil(layout.payload).max(1);
     // Told before the first volume, so a set that cannot be named is refused
     // before anything is written.
     sink.expect_volumes(total)?;
@@ -4532,7 +4526,7 @@ mod tests {
     }
 
     #[test]
-    fn volume_writer_rejects_empty_payload_for_both_codings() {
+    fn an_empty_member_is_a_set_of_one_volume_for_both_codings() {
         let stored = StoredEntry {
             name: b"empty",
             data: b"",
@@ -4547,14 +4541,21 @@ mod tests {
             file_attr: stored.file_attr,
             ..ENTRY
         };
-        for error in [
-            write_stored_volumes(stored, WriterOptions::default(), 1024).unwrap_err(),
-            write_compressed_volumes(compressed, WriterOptions::default(), 1024).unwrap_err(),
+        for volumes in [
+            write_stored_volumes(stored, WriterOptions::default(), 1024).unwrap(),
+            write_compressed_volumes(compressed, WriterOptions::default(), 1024).unwrap(),
         ] {
-            assert!(matches!(
-                error.root_cause(),
-                Error::InvalidArgument("RAR 1.3 volume writer needs a non-empty packed payload")
-            ));
+            let [volume] = volumes.as_slice() else {
+                panic!("{} volumes", volumes.len());
+            };
+            let archive = Archive::parse(volume).unwrap();
+            assert_eq!(archive.main.flags & MHD_VOLUME, MHD_VOLUME);
+            let [entry] = archive.entries.as_slice() else {
+                panic!("{} entries", archive.entries.len());
+            };
+            assert_eq!(entry.header.flags & (LHD_SPLIT_BEFORE | LHD_SPLIT_AFTER), 0);
+            assert_eq!(entry.header.method, METHOD_STORE);
+            assert_eq!(collect_extract(&archive, None).unwrap()[0].data, b"");
         }
     }
 

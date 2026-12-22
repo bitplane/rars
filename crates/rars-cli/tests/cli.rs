@@ -5174,6 +5174,48 @@ fn legacy_volumes_keep_every_member_of_a_directory_input() {
     }
 }
 
+#[test]
+fn a_volume_set_can_hold_nothing_but_empty_files_and_directories() {
+    let dir = scratch("empty-member-volumes");
+    let input = dir.join("tree");
+    fs::create_dir_all(input.join("empty")).unwrap();
+    for index in 0..40 {
+        fs::write(input.join(format!("f{index}")), b"").unwrap();
+    }
+    for format in ["rar15", "rar20", "rar29", "rar30", "rar40", "rar50"] {
+        for (inputs, files) in [("tree/empty", 0), ("tree", 40)] {
+            // A RAR 1.5 or 2.0 reader opens the next volume only for a member
+            // that continues there, so there one volume has to hold them all.
+            let size = match format {
+                "rar15" | "rar20" => "4k",
+                _ => "1k",
+            };
+            let case = format!("{format}-{files}");
+            let archive = dir.join(format!("{case}.rar"));
+            let add = rars()
+                .current_dir(&dir)
+                .args(["a", "--volume-size", size, "--format", format])
+                .arg(&archive)
+                .arg(inputs)
+                .output()
+                .unwrap();
+            assert!(add.status.success(), "{case}: {}", stderr(&add));
+            let first = match format {
+                "rar50" => dir.join(format!("{case}.part01.rar")),
+                _ => archive,
+            };
+            let out = dir.join(format!("{case}-out"));
+            let extract = rars().arg("x").arg(&first).arg(&out).output().unwrap();
+            assert!(extract.status.success(), "{case}: {}", stderr(&extract));
+            assert!(out.join("tree/empty").is_dir(), "{case}");
+            for index in 0..files {
+                let file = out.join(format!("tree/f{index}"));
+                assert_eq!(fs::read(file).unwrap(), b"", "{case} f{index}");
+            }
+        }
+    }
+}
+
 /// Writes a tree of files of mixed sizes as a volume set and returns the
 /// volumes in order, with each file's contents by name.
 fn partial_set_fixture(root: &Path, format: &str) -> (Vec<PathBuf>, Vec<(String, Vec<u8>)>) {

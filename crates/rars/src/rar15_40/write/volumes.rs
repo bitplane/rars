@@ -218,13 +218,8 @@ fn split_locked_members(
     let header_password = shared_header_password(options, header_password, members)?;
     let header_key = std::cell::OnceCell::new();
     let mut data_keys = DataKeys::default();
-    if total_bytes == 0 {
-        let error =
-            Error::InvalidArgument("RAR 1.5 volume writer needs a non-empty packed payload");
-        return Err(match members {
-            [only] => error.at_entry(only.name.to_vec(), "preparing volume member"),
-            _ => Error::InvalidArgument("legacy volume set has no member data to split"),
-        });
+    if members.is_empty() {
+        return Err(Error::InvalidArgument("a volume set needs a member"));
     }
     if volume_size == 0 {
         return Err(Error::InvalidArgument("volume size must be non-zero"));
@@ -486,7 +481,7 @@ fn split_locked_members(
             work.entry_finished(index, members.len(), name, sizes[index]);
         }
     }
-    packer.expect("a set with data has a member").finish()?;
+    packer.expect("a set has a member").finish()?;
     work.finish_operation()?;
     crate::write_progress::check_cancelled(Some(progress))
 }
@@ -675,7 +670,7 @@ impl<'a> VolumePacker<'a> {
             })?;
         let overhead = self.head(0)?.len() as u64 + header_len + self.tail_len;
         if let Some(payload) = self.volume_size.checked_sub(overhead).filter(|&p| p > 0) {
-            let total = member.packed_len.div_ceil(payload);
+            let total = member.packed_len.div_ceil(payload).max(1);
             self.sink.expect_volumes(total)?;
             self.total_volumes = usize::try_from(total).ok();
         }
