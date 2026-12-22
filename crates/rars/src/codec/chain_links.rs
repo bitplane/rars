@@ -5,7 +5,7 @@
 //! These links are only read, so every block of a wave is parsed over one set
 //! of them, on any thread.
 
-use super::match_finder::mix;
+use super::match_finder::mixed;
 use super::workspace::{Allowance, Buffer};
 use super::Result;
 use std::ops::Range;
@@ -16,17 +16,36 @@ const BUCKETS: usize = 1 << HASH_BITS;
 /// How much of the window is linked as one piece, beside the others.
 const PIECE: usize = 1024 * 1024;
 
+/// How much is where the pieces are linked one after another.
+const SERIAL_PIECE: usize = 16 * 1024 * 1024;
+
+/// The furthest a link reaches, and one more. A position in a piece is counted
+/// from up to here in 32 bits, however long the pieces are: what is in reach
+/// must not depend on the threads.
+const REACH_END: u32 = u32::MAX - SERIAL_PIECE as u32;
+
 /// How far each position of a range lies past the one before it that has the
 /// same hash.
 #[derive(Debug)]
 pub(crate) struct ChainLinks {
-    /// 0 where no such position is within reach.
+    /// Further than the reach where no such position is within it. The bits
+    /// over `distances` are the older position's [`tag`].
     back: Buffer<u32>,
+    /// The bits of a link that hold the distance.
+    distances: u32,
     /// The position `back` starts at.
     origin: usize,
 }
 
-/// Where in a piece each hash first and last occurs, counted from one.
+/// The bits of a product of [`mixed`] that its hash leaves out, from the top of
+/// the word down. Four bytes whose hash is the same and whose tag is not differ.
+#[inline(always)]
+fn tag(product: u32) -> u32 {
+    product << HASH_BITS
+}
+
+/// Where in a piece each hash first and last occurs, counted from past the
+/// reach, or 0. `last` holds the position's tag as a link does.
 struct Ends {
     first: Buffer<u32>,
     last: Buffer<u32>,
@@ -38,8 +57,8 @@ struct Piece<'a> {
 }
 
 impl ChainLinks {
-    /// Links the positions `range` of `input` that are less than 4 GiB and at
-    /// most `reach` apart, and some that are further.
+    /// Links the positions `range` of `input` that are at most `reach` and less
+    /// than [`REACH_END`] apart.
     pub(crate) fn build(
         input: &[u8],
         range: Range<usize>,
@@ -53,9 +72,15 @@ impl ChainLinks {
         let piece = if crate::parallel::may_nest() {
             PIECE
         } else {
-            // Positions in a piece are counted in 32 bits.
-            1 << 31
+            SERIAL_PIECE
         };
+        // Counting from past the reach makes a hash not seen yet, 0, look like
+        // one that is out of reach.
+        let base = u32::try_from(reach.min(window.len()))
+            .map_or(REACH_END, |reach| reach.saturating_add(1).min(REACH_END));
+        let largest = base + piece.min(hashed) as u32;
+        let distances = u32::MAX >> largest.leading_zeros();
+        back[hashed..].fill(distances);
         let empty = || -> Result<Ends> {
             Ok(Ends {
                 first: Buffer::new(allowance),
@@ -73,9 +98,9 @@ impl ChainLinks {
         crate::parallel::for_each_mut(&mut pieces, |index, at| {
             let bytes = &window[index * piece..];
             at.ends = if alone {
-                link_piece::<false>(bytes, at.back, allowance)
+                link_piece::<false>(bytes, at.back, base, distances, allowance)
             } else {
-                link_piece::<true>(bytes, at.back, allowance)
+                link_piece::<true>(bytes, at.back, base, distances, allowance)
             };
         });
         let ends = pieces
@@ -84,17 +109,42 @@ impl ChainLinks {
             .collect::<Result<Vec<_>>>()?;
         if !alone {
             crate::parallel::for_each_mut(&mut pieces, |index, at| {
-                link_to_pieces_before(at.back, &ends[..=index], piece, reach);
+                link_to_pieces_before(at.back, &ends[..=index], piece, base, distances);
             });
         }
-        Ok(Self { back, origin })
+        Ok(Self {
+            back,
+            distances,
+            origin,
+        })
     }
 
-    /// How far before `pos` the next older position of its chain is, or 0 at
-    /// the chain's end.
-    #[inline(always)]
+    #[cfg(test)]
     pub(crate) fn back(&self, pos: usize) -> usize {
-        self.back[pos - self.origin] as usize
+        self.link(pos).0
+    }
+
+    /// How far before `pos` the next older position of its chain is, further
+    /// than the reach at the chain's end, and what [`Self::may_match`] needs to
+    /// know of that position.
+    #[inline(always)]
+    pub(crate) fn link(&self, pos: usize) -> (usize, u32) {
+        let link = self.back[pos - self.origin];
+        ((link & self.distances) as usize, link)
+    }
+
+    /// The tag of the four bytes `word`, for [`Self::may_match`].
+    #[inline(always)]
+    pub(crate) fn tag_of(word: u32) -> u32 {
+        tag(mixed(word))
+    }
+
+    /// Whether the position `link` leads to may start with the four bytes
+    /// `tag` is of. Only to be asked in the chain of those bytes. It saves
+    /// reading bytes that are seldom in the cache.
+    #[inline(always)]
+    pub(crate) fn may_match(&self, link: u32, tag: u32) -> bool {
+        (link ^ tag) & !self.distances == 0
     }
 
     /// What the links of `window` positions take, and beside them, while they
@@ -113,19 +163,18 @@ impl ChainLinks {
 fn link_piece<const FIRST: bool>(
     bytes: &[u8],
     back: &mut [u32],
+    base: u32,
+    distances: u32,
     allowance: &Allowance,
 ) -> Result<Ends> {
     let mut first = Buffer::filled(if FIRST { BUCKETS } else { 0 }, 0u32, allowance)?;
     let mut last = Buffer::filled(BUCKETS, 0u32, allowance)?;
-    for ((here, back), word) in (1u32..).zip(back).zip(bytes.windows(4)) {
-        let hash = mix(
-            u32::from_le_bytes([word[0], word[1], word[2], word[3]]),
-            HASH_BITS,
-        );
-        let before = std::mem::replace(&mut last[hash], here);
-        if before != 0 {
-            *back = here - before;
-        } else if FIRST {
+    for ((here, back), word) in (base..).zip(back).zip(bytes.windows(4)) {
+        let product = mixed(u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+        let hash = (product >> (32 - HASH_BITS)) as usize;
+        let before = std::mem::replace(&mut last[hash], here | (tag(product) & !distances));
+        *back = (here - (before & distances)) | (before & !distances);
+        if FIRST && before == 0 {
             first[hash] = here;
         }
     }
@@ -134,12 +183,12 @@ fn link_piece<const FIRST: bool>(
 
 /// Links where each hash first occurs in the last piece of `ends`, whose links
 /// `back` are, to where it last occurs in the pieces before.
-fn link_to_pieces_before(back: &mut [u32], ends: &[Ends], piece: usize, reach: usize) {
+fn link_to_pieces_before(back: &mut [u32], ends: &[Ends], piece: usize, base: u32, distances: u32) {
     let Some((this, before)) = ends.split_last() else {
         return;
     };
     // How many pieces before this one a position in it can reach into.
-    let reached = reach.div_ceil(piece).min(before.len());
+    let reached = (base as usize).div_ceil(piece).min(before.len());
     let before = &before[before.len() - reached..];
     for (hash, &first) in this.first.iter().enumerate() {
         if first == 0 {
@@ -148,8 +197,10 @@ fn link_to_pieces_before(back: &mut [u32], ends: &[Ends], piece: usize, reach: u
         for (pieces, ends) in (1..).zip(before.iter().rev()) {
             let last = ends.last[hash];
             if last != 0 {
-                let distance = pieces * piece + first as usize - last as usize;
-                back[first as usize - 1] = u32::try_from(distance).unwrap_or(0);
+                let distance = pieces * piece + first as usize - (last & distances) as usize;
+                if distance < base as usize {
+                    back[(first - base) as usize] = distance as u32 | (last & !distances);
+                }
                 break;
             }
         }
@@ -166,14 +217,21 @@ mod tests {
         let mut last = std::collections::HashMap::new();
         for pos in range.clone() {
             let expected = input[pos..range.end].first_chunk::<4>().and_then(|&word| {
-                last.insert(mix(u32::from_le_bytes(word), HASH_BITS), pos)
+                last.insert(mixed(u32::from_le_bytes(word)) >> (32 - HASH_BITS), pos)
                     .map(|before| pos - before)
             });
             let found = links.back(pos);
             match expected {
-                Some(distance) if distance <= reach => assert_eq!(found, distance, "at {pos}"),
-                Some(distance) => assert!(found == 0 || found == distance, "at {pos}"),
-                None => assert_eq!(found, 0, "at {pos}"),
+                Some(distance) if distance <= reach => {
+                    assert_eq!(found, distance, "at {pos}");
+                    let word = |at: usize| u32::from_le_bytes(*input[at..].first_chunk().unwrap());
+                    let (here, older) = (word(pos), word(pos - found));
+                    let may_match = links.may_match(links.link(pos).1, ChainLinks::tag_of(here));
+                    let tags_differ = (tag(mixed(here)) ^ tag(mixed(older))) & !links.distances;
+                    assert_eq!(may_match, tags_differ == 0, "at {pos}");
+                    assert!(may_match || here != older, "at {pos}");
+                }
+                _ => assert!(found > reach.min(range.len()), "at {pos}"),
             }
         }
     }
