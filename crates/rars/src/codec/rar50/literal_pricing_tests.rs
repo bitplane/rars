@@ -1,3 +1,4 @@
+use super::pricing_tests::reference_offer_short;
 use super::*;
 use crate::codec::workspace::Allowance;
 
@@ -775,6 +776,8 @@ fn reference_price_optimal_paths(
     // The first position past a match the parse committed to. Nothing is
     // priced from the positions before it. See [`NICE_MATCH_LENGTH`].
     let mut committed_through = 0usize;
+    let mut short_matches = ShortMatches::new(combined, start);
+    let short = prices.is_some() || span >= GUESSED_SHORT_BLOCK;
 
     for index in 0..span {
         let pos = start + index;
@@ -853,6 +856,29 @@ fn reference_price_optimal_paths(
             .map(|&(_, end, _)| end)
             .max()
             .filter(|&length| length >= NICE_MATCH_LENGTH);
+        if short {
+            let word = u32::from_le_bytes(combined[pos..pos + 4].try_into().unwrap());
+            let fresh = short_matches.at(combined, pos, word, max_distance);
+            if committed_reach.is_none() {
+                reference_offer_short(
+                    combined,
+                    pos,
+                    index,
+                    max_distance,
+                    distance_size,
+                    prices,
+                    state,
+                    fresh,
+                    &mut OptimalSlices {
+                        price,
+                        arrive_length,
+                        arrive_distance,
+                        arrive_reps,
+                        arrive_last_length,
+                    },
+                );
+            }
+        }
         for &(run_start, run_end, distance) in reaches.iter() {
             let mut length = run_start.max(4);
             if let Some(committed) = committed_reach {
