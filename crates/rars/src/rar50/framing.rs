@@ -72,7 +72,7 @@ pub(crate) fn checked_image_len(parts: &[usize]) -> Result<usize> {
 }
 
 /// Computes framing without copying variable-length fields. All header paths
-/// render into their final allocation, including IV, padding and trailing data.
+/// render into their final allocation, including IV and padding.
 pub(crate) struct HeaderImage<'a> {
     prefix: HeaderScratch<40>,
     size: HeaderScratch<10>,
@@ -136,24 +136,18 @@ impl<'a> HeaderImage<'a> {
         }
     }
 
-    pub(crate) fn image_len(&self, encrypted: bool, data_len: usize) -> Result<usize> {
-        checked_image_len(&[self.header_len(encrypted)?, data_len])
-    }
-
-    /// Render into a zeroed buffer of exactly `image_len` bytes. Allocation and
+    /// Render into a zeroed buffer of exactly `header_len` bytes. Allocation and
     /// admission belong to the caller; salts, framing and encryption are shared.
     /// A fresh IV is drawn when `iv` is `None`.
     pub(crate) fn render_into_with_iv(
         &self,
         keys: Option<&Rar50Keys>,
         iv: Option<[u8; 16]>,
-        data: &[u8],
         out: &mut [u8],
     ) -> Result<()> {
         if keys.is_some() {
             crate::crypto::require_encryption()?;
         }
-        let header_len = self.header_len(keys.is_some())?;
         let start = if keys.is_some() { 16 } else { 0 };
         let mut offset = start + 4;
         for part in [
@@ -190,11 +184,10 @@ impl<'a> HeaderImage<'a> {
                 };
                 out[..16].copy_from_slice(&iv);
                 Rar50Cipher::new(keys.key, iv)
-                    .encrypt_in_place(&mut out[16..header_len])
+                    .encrypt_in_place(&mut out[16..])
                     .map_err(map_rar50_crypto_error)?;
             }
         }
-        out[header_len..].copy_from_slice(data);
         Ok(())
     }
 }

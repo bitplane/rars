@@ -2029,8 +2029,8 @@ fn frame_end_header(
         let mut specific = framing::HeaderScratch::<10>::new();
         specific.vint(archive);
         let image = framing::HeaderImage::new(HEAD_END, header, None, &specific, &[])?;
-        let mut end = vec![0; image.image_len(keys.is_some(), 0)?];
-        image.render_into_with_iv(keys, iv, &[], &mut end)?;
+        let mut end = vec![0; image.header_len(keys.is_some())?];
+        image.render_into_with_iv(keys, iv, &mut end)?;
         // Part of an IV says nothing, and no block is that short.
         let part_of_iv = keys.is_some() && iv.is_none();
         if tail.len() < end.len() && (part_of_iv || end.starts_with(tail)) {

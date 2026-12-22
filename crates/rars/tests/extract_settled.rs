@@ -430,9 +430,9 @@ fn read_volumes(volumes: Vec<Vec<u8>>) -> Vec<rars::Archive> {
         .collect()
 }
 
-// RAR 5 volume writing makes no links, and RAR 1.5 has none.
+// RAR 1.5 has no links.
 fn has_link(version: ArchiveVersion) -> bool {
-    !matches!(version, ArchiveVersion::Rar15 | ArchiveVersion::Rar50)
+    version != ArchiveVersion::Rar15
 }
 
 fn volume_set(version: ArchiveVersion) -> Vec<rars::Archive> {
@@ -448,6 +448,11 @@ fn volume_set(version: ArchiveVersion) -> Vec<rars::Archive> {
     if version.family() == rars::ArchiveFamily::Rar50Plus {
         let mut builder = Builder::new(version).store(true).volume_size(Some(3000));
         for (member, data) in members {
+            if member == "c" {
+                builder
+                    .add_unix_symlink(b"link".to_vec(), b"a".to_vec(), false, None, None)
+                    .unwrap();
+            }
             builder
                 .add_bytes(member.as_bytes().to_vec(), data, None, None)
                 .unwrap();

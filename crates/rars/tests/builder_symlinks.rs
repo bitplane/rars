@@ -104,8 +104,7 @@ fn unsupported_link_options_leave_entries_unchanged() {
         .add_unix_symlink(b"link".to_vec(), b"target".to_vec(), false, None, None)
         .unwrap();
     assert!(builder.set_dos_attributes(b"link", 0x20).is_err());
-    assert!(builder.volume_size(Some(4096)).build_volumes(None).is_err());
-    let mut volume = Builder::new(ArchiveVersion::Rar50).volume_size(Some(4096));
+    let mut volume = Builder::new(ArchiveVersion::Rar40).volume_size(Some(4096));
     assert!(volume
         .add_unix_symlink(b"link".to_vec(), b"target".to_vec(), false, None, None)
         .is_err());
@@ -115,6 +114,103 @@ fn unsupported_link_options_leave_entries_unchanged() {
         .add_unix_symlink(b"link".to_vec(), b"target".to_vec(), false, None, None)
         .is_err());
     assert!(legacy.is_empty());
+}
+
+#[test]
+fn rar5_volume_sets_hold_links() {
+    let mut seed = Builder::new(ArchiveVersion::Rar50).store(true);
+    seed.add_unix_symlink(b"hard".to_vec(), b"file".to_vec(), false, None, None)
+        .unwrap();
+    let mut hard = ArchiveReader::read_owned(seed.to_bytes().unwrap())
+        .unwrap()
+        .members()
+        .next()
+        .unwrap();
+    hard.meta.file_attr = 0o100644;
+    hard.meta.unpacked_size = 9000;
+    if let rars::ArchiveMemberDetail::Rar50Plus {
+        redirection: Some(link),
+        ..
+    } = &mut hard.detail
+    {
+        link.redirection_type = 4;
+    }
+    let locks: &[(Option<&[u8]>, bool)] = if cfg!(feature = "encryption") {
+        &[
+            (None, false),
+            (Some(b"secret"), false),
+            (Some(b"secret"), true),
+        ]
+    } else {
+        &[(None, false)]
+    };
+    for &(password, encrypt_headers) in locks {
+        let builder = || {
+            Builder::new(ArchiveVersion::Rar50)
+                .store(true)
+                .volume_size(Some(4096))
+                .password(password.map(<[u8]>::to_vec))
+                .header_encryption(encrypt_headers)
+                .blake2sp(true)
+        };
+        let mut links = builder();
+        links
+            .add_bytes(b"file".to_vec(), vec![b'x'; 9000], None, None)
+            .unwrap();
+        links
+            .add_unix_symlink(
+                b"soft".to_vec(),
+                b"../elsewhere".to_vec(),
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        links.add_archive_redirection(&hard).unwrap();
+        links
+            .add_bytes(b"last".to_vec(), vec![b'y'; 5000], None, None)
+            .unwrap();
+        let mut options = rars::ArchiveReadOptions::new();
+        options.password = password;
+        let volumes: Vec<_> = links
+            .build_volumes(None)
+            .unwrap()
+            .into_iter()
+            .map(|volume| ArchiveReader::read_owned_with_options(volume, options).unwrap())
+            .collect();
+        assert!(volumes.len() > 3);
+        let mut found = Vec::new();
+        rars::extract_volumes_with_links(
+            &volumes,
+            options,
+            |_| Ok(Box::new(std::io::sink())),
+            |meta, link| {
+                found.push((meta.name.clone(), link.target().to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            found,
+            [
+                (b"soft".to_vec(), b"../elsewhere".to_vec()),
+                (b"hard".to_vec(), b"file".to_vec()),
+            ]
+        );
+        for (name, size) in [(b"soft", 12), (b"hard", 9000)] {
+            let link = volumes
+                .iter()
+                .flat_map(|volume| volume.members())
+                .find(|member| member.meta.name == name)
+                .unwrap();
+            assert_eq!(link.meta.unpacked_size, size);
+            assert_eq!(link.meta.packed_size, 0);
+        }
+
+        let mut dangling = builder();
+        dangling.add_archive_redirection(&hard).unwrap();
+        assert!(dangling.build_volumes(None).is_err());
+    }
 }
 
 #[test]
@@ -323,12 +419,9 @@ fn link_setters_refuse_shapes_the_target_format_cannot_write() {
         .unwrap();
     let archive = ArchiveReader::read_owned(seed.to_bytes().unwrap()).unwrap();
     let member = archive.members().next().unwrap();
-    for format in [ArchiveVersion::Rar20, ArchiveVersion::Rar50] {
-        let mut builder =
-            Builder::new(format).volume_size((format == ArchiveVersion::Rar50).then_some(1024));
-        assert!(builder.add_archive_redirection(&member).is_err());
-        assert!(builder.is_empty());
-    }
+    let mut builder = Builder::new(ArchiveVersion::Rar20);
+    assert!(builder.add_archive_redirection(&member).is_err());
+    assert!(builder.is_empty());
 }
 
 #[test]

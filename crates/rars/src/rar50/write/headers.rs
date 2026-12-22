@@ -13,8 +13,8 @@ use crate::crypto::rar50::Rar50Cipher;
 use crate::crypto::rar50::{Rar50Keys, WRITE_KDF_COUNT_LOG};
 use crate::rar50::framing::{checked_image_len, image_size_error, HeaderImage, HeaderScratch};
 use crate::rar50::{
-    FHEXTRA_CRYPT, FHEXTRA_HASH, FHEXTRA_SUBDATA, FHFL_CRC32, FHFL_DIRECTORY, FHFL_MTIME,
-    HEAD_CRYPT, HEAD_END, HEAD_MAIN, HFL_EXTRA, MHEXTRA_ARCHIVE_METADATA,
+    FileEncryption, FHEXTRA_CRYPT, FHEXTRA_HASH, FHEXTRA_SUBDATA, FHFL_CRC32, FHFL_DIRECTORY,
+    FHFL_MTIME, HEAD_CRYPT, HEAD_END, HEAD_MAIN, HFL_EXTRA, MHEXTRA_ARCHIVE_METADATA,
     MHEXTRA_ARCHIVE_METADATA_NAME, MHEXTRA_ARCHIVE_METADATA_TIME, MHEXTRA_LOCATOR,
     MHEXTRA_LOCATOR_QUICK_OPEN, MHEXTRA_LOCATOR_RECOVERY,
 };
@@ -82,24 +82,39 @@ pub(super) fn write_hash_record_with_value(
     Ok(())
 }
 
-/// `hash_mac` says the header's CRC32 and hash are MACs keyed by the password.
-/// A split part that is not the last stores plain checksums of its ciphertext,
-/// and RAR leaves the flag off there, so readers check those as they are.
-pub(super) fn write_file_encryption_record(
-    out: &mut impl HeaderOutput,
+/// The header's CRC32 and hash are MACs keyed by the password.
+pub(super) const HASH_MAC: u64 = 0x0002;
+
+/// What the writer's own encryption records say: the password check value is
+/// present, and the checksums are MACs.
+pub(super) fn file_encryption(
     salt: [u8; 16],
     iv: [u8; 16],
     check_value: [u8; 12],
-    hash_mac: bool,
+) -> FileEncryption {
+    FileEncryption {
+        version: 0,
+        flags: 0x0001 | HASH_MAC,
+        kdf_count: WRITE_KDF_COUNT_LOG,
+        salt,
+        iv,
+        check_value: Some(check_value),
+    }
+}
+
+pub(super) fn write_file_encryption_record(
+    out: &mut impl HeaderOutput,
+    encryption: &FileEncryption,
 ) -> Result<()> {
-    let mut record = HeaderScratch::<47>::new();
-    record.vint(0);
-    // Password check present, and the checksums MACed when `hash_mac`.
-    record.vint(0x0001 | if hash_mac { 0x0002 } else { 0 });
-    record.extend_from_slice(&[WRITE_KDF_COUNT_LOG]);
-    record.extend_from_slice(&salt);
-    record.extend_from_slice(&iv);
-    record.extend_from_slice(&check_value);
+    let mut record = HeaderScratch::<65>::new();
+    record.vint(encryption.version);
+    record.vint(encryption.flags);
+    record.extend_from_slice(&[encryption.kdf_count]);
+    record.extend_from_slice(&encryption.salt);
+    record.extend_from_slice(&encryption.iv);
+    if let Some(check_value) = &encryption.check_value {
+        record.extend_from_slice(check_value);
+    }
     write_extra_record(out, FHEXTRA_CRYPT, record.as_slice())?;
 
     Ok(())
@@ -128,10 +143,7 @@ pub(super) fn quick_open_parts(
     if let Some(encryption) = encryption {
         write_file_encryption_record(
             &mut extra,
-            encryption.salt,
-            encryption.iv,
-            encryption.check_value,
-            true,
+            &file_encryption(encryption.salt, encryption.iv, encryption.check_value),
         )?;
     }
     let specific = stored_file_specific(b"QO", data_len, data_crc32, 0, None, 0, resources)?;
@@ -153,24 +165,14 @@ fn join_record(parts: &[&[u8]], resources: &WriterResources) -> Result<Bytes> {
 }
 
 impl HeaderImage<'_> {
-    fn render(
-        &self,
-        keys: Option<&Rar50Keys>,
-        data: &[u8],
-        resources: &WriterResources,
-    ) -> Result<Bytes> {
-        self.render_with_iv(keys, None, data, resources)
-    }
-
     fn render_with_iv(
         &self,
         keys: Option<&Rar50Keys>,
         iv: Option<[u8; 16]>,
-        data: &[u8],
         resources: &WriterResources,
     ) -> Result<Bytes> {
-        let mut out = Bytes::zeroed(self.image_len(keys.is_some(), data.len())?, resources)?;
-        self.render_into_with_iv(keys, iv, data, &mut out)?;
+        let mut out = Bytes::zeroed(self.header_len(keys.is_some())?, resources)?;
+        self.render_into_with_iv(keys, iv, &mut out)?;
         Ok(out)
     }
 }
@@ -188,9 +190,9 @@ pub(super) fn block_header_image(
     keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<Bytes> {
-    HeaderImage::new(header_type, flags, data_size, type_specific, extra)?.render(
+    HeaderImage::new(header_type, flags, data_size, type_specific, extra)?.render_with_iv(
         keys.map(|keys| &keys.keys),
-        &[],
+        None,
         resources,
     )
 }
@@ -203,7 +205,6 @@ pub(super) fn write_block(
     data_size: Option<u64>,
     type_specific: &[u8],
     extra: &[u8],
-    data: &[u8],
     resources: &WriterResources,
 ) -> Result<()> {
     let header = block_header_image(
@@ -215,9 +216,7 @@ pub(super) fn write_block(
         None,
         resources,
     )?;
-    out.append(&header)?;
-    out.append(data)?;
-    Ok(())
+    out.append(&header)
 }
 
 #[cfg(test)]
@@ -228,8 +227,7 @@ mod tests {
     fn block_header_admission_failure_leaves_output_empty() {
         let resources = WriterResources::default().with_max_preparation_bytes(0);
         let mut output = Bytes::new(&resources);
-        let error =
-            write_block(&mut output, HEAD_MAIN, 0, None, &[], &[], &[], &resources).unwrap_err();
+        let error = write_block(&mut output, HEAD_MAIN, 0, None, &[], &[], &resources).unwrap_err();
         assert!(matches!(
             error,
             Error::WriterPreparationLimitExceeded {
@@ -513,7 +511,6 @@ fn archive_header_block(
         return HeaderImage::new(header_type, flags, None, type_specific, extra)?.render_with_iv(
             Some(&keys.keys),
             iv,
-            &[],
             resources,
         );
     }
@@ -525,7 +522,6 @@ fn archive_header_block(
         None,
         type_specific,
         extra,
-        &[],
         resources,
     )?;
     Ok(out)
@@ -623,7 +619,6 @@ pub(super) fn write_head_crypt(
         0,
         None,
         specific.as_slice(),
-        &[],
         &[],
         resources,
     )
@@ -740,7 +735,7 @@ pub(super) fn prepared_header_image_at_least(
         }
         // A vint holds 64 bits in ten bytes and readers take no more.
         if width >= 10 || data_size.is_none() {
-            return Err(Error::InvalidArgument(
+            return Err(Error::WriterFailure(
                 "RAR 5 header cannot be padded to cover the one before it",
             ));
         }
@@ -748,7 +743,7 @@ pub(super) fn prepared_header_image_at_least(
     };
     let length = image.header_len(keys.is_some())?;
     let charge = resources.reserve_prepared_header(length as u64)?;
-    let bytes = image.render_with_iv(keys.map(|keys| &keys.keys), iv, &[], resources)?;
+    let bytes = image.render_with_iv(keys.map(|keys| &keys.keys), iv, resources)?;
     Ok(PreparedHeader {
         bytes,
         _charge: charge,
@@ -768,14 +763,14 @@ pub(super) fn repeated_header_image(
     resources: &crate::WriterResources,
 ) -> Result<Bytes> {
     let image = HeaderImage::new(header_type, flags, data_size, type_specific, extra)?;
-    let mut out = Bytes::zeroed(image.image_len(keys.is_some(), 0)?, resources)?;
+    let mut out = Bytes::zeroed(image.header_len(keys.is_some())?, resources)?;
     let iv: Option<[u8; 16]> = match (keys, prepared.get(..16)) {
         (Some(_), Some(iv)) => Some(iv.try_into().expect("sixteen bytes")),
         _ => None,
     };
-    image.render_into_with_iv(keys.map(|keys| &keys.keys), iv, &[], &mut out)?;
+    image.render_into_with_iv(keys.map(|keys| &keys.keys), iv, &mut out)?;
     if out.len() != prepared.len() {
-        return Err(Error::InvalidArgument(
+        return Err(Error::WriterFailure(
             "RAR 5 header changed length when patched",
         ));
     }
@@ -803,7 +798,7 @@ pub(super) fn reserved_header_image(
         type_specific,
         extra,
     )?;
-    image.render_with_iv(keys.map(|keys| &keys.keys), iv, &[], resources)
+    image.render_with_iv(keys.map(|keys| &keys.keys), iv, resources)
 }
 
 #[cfg(test)]
@@ -838,7 +833,7 @@ mod prepared_header_tests {
         .unwrap_err();
         assert_eq!(
             error,
-            Error::InvalidArgument("RAR 5 header changed length when patched")
+            Error::WriterFailure("RAR 5 header changed length when patched")
         );
     }
 
@@ -1008,15 +1003,21 @@ mod scratch_tests {
     #[test]
     fn fixed_records_fit_their_stack_capacity_and_keep_wire_bytes() {
         let mut actual = Vec::new();
-        for (hash_mac, flags) in [(true, 3), (false, 1)] {
-            write_file_encryption_record(&mut actual, [1; 16], [2; 16], [3; 12], hash_mac).unwrap();
-            let mut body = vec![0, flags, WRITE_KDF_COUNT_LOG];
-            body.extend_from_slice(&[1; 16]);
-            body.extend_from_slice(&[2; 16]);
-            body.extend_from_slice(&[3; 12]);
-            assert_eq!(actual, buffered_record(FHEXTRA_CRYPT, &body));
-            actual.clear();
-        }
+        let written = file_encryption([1; 16], [2; 16], [3; 12]);
+        write_file_encryption_record(&mut actual, &written).unwrap();
+        let mut body = vec![0, 3, WRITE_KDF_COUNT_LOG];
+        body.extend_from_slice(&[1; 16]);
+        body.extend_from_slice(&[2; 16]);
+        body.extend_from_slice(&[3; 12]);
+        assert_eq!(actual, buffered_record(FHEXTRA_CRYPT, &body));
+        actual.clear();
+        let widest = FileEncryption {
+            version: u64::MAX,
+            flags: u64::MAX,
+            ..written
+        };
+        write_file_encryption_record(&mut actual, &widest).unwrap();
+        actual.clear();
         write_hash_record_with_value(&mut actual, [7; 32]).unwrap();
         let mut body = vec![0];
         body.extend_from_slice(&[7; 32]);
@@ -1131,39 +1132,31 @@ mod image_tests {
 
     #[test]
     #[cfg(feature = "encryption")]
-    fn encrypted_images_match_buffered_ciphertext_and_leave_trailing_data_plain() {
+    fn encrypted_images_match_buffered_ciphertext() {
         let keys = header_encryption_keys(&mut WriteKeys::default(), b"secret").unwrap();
         for size in [0, 1, 15, 16, 17, 127, 128, 16384] {
             let specific = vec![0x35; size];
-            let data = b"unencrypted trailing payload";
-            let actual = HeaderImage::new(
-                u64::MAX,
-                HFL_EXTRA,
-                Some(data.len() as u64),
-                &specific,
-                b"extra",
-            )
-            .unwrap()
-            .render(Some(&keys.keys), data, &crate::WriterResources::default())
-            .unwrap();
+            let image = |keys| {
+                block_header_image(
+                    u64::MAX,
+                    HFL_EXTRA,
+                    Some(28),
+                    &specific,
+                    b"extra",
+                    keys,
+                    &crate::WriterResources::default(),
+                )
+                .unwrap()
+            };
+            let actual = image(Some(&keys));
             let iv = actual[..16].try_into().unwrap();
-            let expected = block_header_image(
-                u64::MAX,
-                HFL_EXTRA,
-                Some(data.len() as u64),
-                &specific,
-                b"extra",
-                None,
-                &crate::WriterResources::default(),
-            )
-            .unwrap();
+            let expected = image(None);
             let mut expected = expected.to_vec();
             expected.resize(expected.len().div_ceil(16) * 16, 0);
             Rar50Cipher::new(keys.keys.key, iv)
                 .encrypt_in_place(&mut expected)
                 .unwrap();
-            assert_eq!(&actual[16..16 + expected.len()], expected.as_slice());
-            assert_eq!(&actual[16 + expected.len()..], data);
+            assert_eq!(&actual[16..], expected.as_slice());
             assert_eq!(actual.capacity(), actual.len());
         }
     }
