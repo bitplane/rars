@@ -11,7 +11,7 @@ use crate::io_util::align16 as checked_align16;
 use crate::io_util::read_exact_at;
 use crate::key_cache::KeyCache;
 use crate::password_check::PasswordVerdict;
-use crate::resync::{salvage_skips, salvage_stops, Resync, SIZES_PAST_END};
+use crate::resync::{salvage_skips, salvage_stops, unreadable, Resync, SIZES_PAST_END};
 pub(crate) use crate::source::ArchiveSource;
 use crate::truncation::{TruncatedBlock, Truncation};
 use crate::version::ArchiveFamily;
@@ -650,23 +650,15 @@ impl Archive {
     ) -> Result<Self> {
         options.check_cancelled()?;
         let data: Arc<[u8]> = Arc::from(input.to_vec().into_boxed_slice());
-        Self::parse_shared(data, options, Arc::default())
+        Self::parse_shared(data, options)
     }
 
     pub fn parse_owned_with_options(
         input: Vec<u8>,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
-        Self::parse_owned_cached(input, options, Arc::default())
-    }
-
-    pub(crate) fn parse_owned_cached(
-        input: Vec<u8>,
-        options: crate::ArchiveReadOptions<'_>,
-        key_cache: Arc<KeyCache>,
-    ) -> Result<Self> {
         options.check_cancelled()?;
-        Self::parse_shared(Arc::from(input.into_boxed_slice()), options, key_cache)
+        Self::parse_shared(Arc::from(input.into_boxed_slice()), options)
     }
 
     #[deprecated(
@@ -801,9 +793,11 @@ impl Archive {
         match source {
             ParseSource::Borrowed(input) => {
                 options.check_cancelled()?;
-                Self::parse_shared(Arc::from(input.to_vec()), options, key_cache)
+                Self::parse_memory(signature, Arc::from(input), options, key_cache)
             }
-            ParseSource::Owned(input) => Self::parse_owned_cached(input, options, key_cache),
+            ParseSource::Owned(input) => {
+                Self::parse_memory(signature, Arc::from(input), options, key_cache)
+            }
             // The legacy parsers bound headers by the source length; RAR 5
             // bounds them by the archive's own length, past any SFX prefix.
             ParseSource::Reader {
@@ -824,21 +818,27 @@ impl Archive {
         }
     }
 
-    fn parse_shared(
-        input: Arc<[u8]>,
-        options: crate::ArchiveReadOptions<'_>,
-        key_cache: Arc<KeyCache>,
-    ) -> Result<Self> {
+    fn parse_shared(input: Arc<[u8]>, options: crate::ArchiveReadOptions<'_>) -> Result<Self> {
         options.check_cancelled()?;
         let sig = find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
         if sig.family != ArchiveFamily::Rar50Plus {
             return Err(Error::UnsupportedSignature);
         }
+        Self::parse_memory(sig, input, options, Arc::default())
+    }
+
+    fn parse_memory(
+        signature: ArchiveSignature,
+        input: Arc<[u8]>,
+        options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
+    ) -> Result<Self> {
+        options.check_cancelled()?;
         // Signature detection admitted this offset within the immutable input.
-        let archive = &input[sig.offset..];
+        let archive = &input[signature.offset..];
         Self::parse_blocks(
             archive.len(),
-            sig.offset,
+            signature.offset,
             ArchiveSource::Memory(Arc::clone(&input)),
             options,
             key_cache,
@@ -2913,10 +2913,7 @@ fn parse_archive_blocks(
             match found {
                 Some((next, _)) => pos = next,
                 None => {
-                    budget.control.report_damage(
-                        sfx_offset + pos,
-                        crate::HeaderDamageKind::Unreadable { reason },
-                    );
+                    salvage.lose(&budget.control, sfx_offset + pos, reason);
                     pos = archive_len;
                 }
             }
@@ -2993,11 +2990,7 @@ fn parse_archive_blocks(
                         pos = next;
                         continue;
                     }
-                    salvage.lost = true;
-                    budget.control.report_damage(
-                        sfx_offset + pos,
-                        crate::HeaderDamageKind::Unreadable { reason },
-                    );
+                    salvage.lose(&budget.control, sfx_offset + pos, reason);
                     break;
                 }
                 Err(Error::TooShort) => {
@@ -3025,13 +3018,7 @@ fn parse_archive_blocks(
                             break;
                         }
                         None if options.salvage => {
-                            salvage.lost = true;
-                            budget.control.report_damage(
-                                sfx_offset + pos,
-                                crate::HeaderDamageKind::Unreadable {
-                                    reason: SIZES_PAST_END,
-                                },
-                            );
+                            salvage.lose(&budget.control, sfx_offset + pos, SIZES_PAST_END);
                             break;
                         }
                         None => return Err(at_offset(Error::TooShort, pos)),
@@ -3097,13 +3084,8 @@ fn parse_archive_blocks(
                         Ok(file) => TruncatedBlock::Member(file.name),
                         // A damaged header whose fields run on into its data.
                         Err(error) if options.salvage => {
-                            salvage.lost = true;
-                            parsed.control.report_damage(
-                                sfx_offset + pos,
-                                crate::HeaderDamageKind::Unreadable {
-                                    reason: crate::header_damage::record_reason(&error),
-                                },
-                            );
+                            let reason = crate::header_damage::record_reason(&error);
+                            salvage.lose(&parsed.control, sfx_offset + pos, reason);
                             break;
                         }
                         Err(error) => return Err(at_offset(error, pos)),
@@ -3120,12 +3102,7 @@ fn parse_archive_blocks(
             // but whose own fields don't.
             let file_header = |parsed: &ParsedBlockHeader| match parse_file_header_bytes(parsed) {
                 Err(error) if salvage_skips(&options, &error) => {
-                    parsed.control.report_damage(
-                        sfx_offset + pos,
-                        crate::HeaderDamageKind::Unreadable {
-                            reason: crate::header_damage::record_reason(&error),
-                        },
-                    );
+                    unreadable(&parsed.control, sfx_offset + pos, &error);
                     Ok(None)
                 }
                 parsed => parsed.map(Some).map_err(|error| at_offset(error, pos)),
@@ -3271,6 +3248,17 @@ impl Salvage {
             start_lost: false,
             passed: Vec::new(),
         }
+    }
+
+    /// Records a header that can't be read, and that a member may have been lost with it.
+    fn lose(
+        &mut self,
+        control: &crate::read_control::ReadControl,
+        offset: usize,
+        reason: &'static str,
+    ) {
+        self.lost = true;
+        control.report_damage(offset, crate::HeaderDamageKind::Unreadable { reason });
     }
 
     /// [`Resync::resume`] over this archive's `blocks`.

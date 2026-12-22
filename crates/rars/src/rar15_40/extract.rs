@@ -1000,7 +1000,7 @@ mod tests {
     ) -> Result<()> {
         let volumes = [archive_with(vec![Block::File(first)])];
         volumes::with_walk(&volumes, password, |_, _, walk| {
-            <volumes::Rar15To40 as crate::volume_extract::SplitFormat>::validate_continuation(
+            <Archive as crate::volume_extract::SplitFormat>::validate_continuation(
                 walk,
                 continuation,
             )

@@ -10,7 +10,6 @@ use std::ops::Range;
 impl crate::volume_extract::VolumeFamily for Archive {
     const EMPTY: &'static str = "RAR 5 volume set is empty";
     const SPLIT_BEFORE: &'static str = "RAR 5 split entry is missing its first part";
-    const INTERRUPTED: &'static str = "RAR 5 split entry is interrupted by a regular entry";
 
     fn of(archive: crate::Archive) -> Option<Self> {
         match archive {
@@ -21,10 +20,6 @@ impl crate::volume_extract::VolumeFamily for Archive {
 
     fn split_before(file: &FileHeader) -> bool {
         file.is_split_before()
-    }
-
-    fn split_after(file: &FileHeader) -> bool {
-        file.is_split_after()
     }
 
     fn solid_member(&self, file: &FileHeader) -> bool {
@@ -495,7 +490,7 @@ impl DecoderSession<'_> {
     }
 }
 
-pub(super) struct Fragment {
+pub(crate) struct Fragment {
     volume: usize,
     source: ArchiveSource,
     range: Range<usize>,
@@ -534,23 +529,20 @@ impl FragmentCheck {
 }
 
 /// RAR 5 split members, for the shared [`SplitWalk`](crate::volume_extract::SplitWalk).
-pub(super) enum Rar50 {}
+pub(super) type SplitWalk<'f, 'p, 'o> = crate::volume_extract::SplitWalk<'f, 'p, 'o, Archive>;
 
-pub(super) type SplitWalk<'f, 'p, 'o> = crate::volume_extract::SplitWalk<'f, 'p, 'o, Rar50>;
-
-impl SplitFormat for Rar50 {
-    type Archive = Archive;
+impl SplitFormat for Archive {
     type Header = FileHeader;
     type Fragment = Fragment;
     type State = ();
     const INCOMPLETE: &'static str = "RAR 5 split entry is incomplete";
     const INTERRUPTED: &'static str = "RAR 5 split entry is interrupted by a regular entry";
 
-    fn first_header(volume: &Archive) -> Option<&FileHeader> {
-        volume.files().next()
+    fn first_header(&self) -> Option<&FileHeader> {
+        self.files().next()
     }
-    fn header_count(volume: &Archive) -> usize {
-        volume.files().count()
+    fn header_count(&self) -> usize {
+        self.files().count()
     }
     fn known_size(file: &FileHeader) -> Option<u64> {
         file.known_unpacked_size()
@@ -558,15 +550,14 @@ impl SplitFormat for Rar50 {
     fn is_split_after(file: &FileHeader) -> bool {
         file.is_split_after()
     }
-    fn reader(volume: &Archive, file: &FileHeader) -> Result<RangeReader<'static>> {
-        volume
-            .source
+    fn reader(&self, file: &FileHeader) -> Result<RangeReader<'static>> {
+        self.source
             .owned_range_reader(file.block.data_range.clone())
     }
-    fn fragment(index: usize, volume: &Archive, file: &FileHeader) -> Fragment {
+    fn fragment(&self, index: usize, file: &FileHeader) -> Fragment {
         Fragment {
             volume: index,
-            source: volume.source.clone(),
+            source: self.source.clone(),
             range: file.block.data_range.clone(),
             check: FragmentCheck::of(file),
         }

@@ -607,8 +607,11 @@ impl Archive {
     ) -> Result<Self> {
         use crate::parse_source::ParseSource;
         match source {
-            ParseSource::Borrowed(input) => Self::parse_with_options(input, options),
-            ParseSource::Owned(input) => Self::parse_owned_with_options(input, options),
+            ParseSource::Borrowed(input) => {
+                options.check_cancelled()?;
+                Self::parse_memory(signature, Arc::from(input), options)
+            }
+            ParseSource::Owned(input) => Self::parse_memory(signature, Arc::from(input), options),
             ParseSource::Reader {
                 cursor,
                 len,
@@ -624,10 +627,18 @@ impl Archive {
         if sig.family != ArchiveFamily::Rar13 {
             return Err(Error::UnsupportedSignature);
         }
+        Self::parse_memory(sig, input, options)
+    }
+
+    fn parse_memory(
+        signature: ArchiveSignature,
+        input: Arc<[u8]>,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> Result<Self> {
         Self::parse_seekable(
             std::io::Cursor::new(&input[..]),
             input.len() as u64,
-            sig.offset,
+            signature.offset,
             ArchiveSource::Memory(Arc::clone(&input)),
             options,
         )

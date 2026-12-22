@@ -56,24 +56,24 @@ impl ReadCancellation {
 /// Per-operation cancellation, plus the read policy decoders need to see
 /// without each one taking the whole of [`crate::ArchiveReadOptions`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ReadControl(
-    Option<Arc<Observation>>,
-    Rar3VmPrograms,
-    DecodeWorkers,
+pub(crate) struct ReadControl {
+    observation: Option<Arc<Observation>>,
+    rar3_vm_programs: Rar3VmPrograms,
+    decode_workers: DecodeWorkers,
     /// Fails a member whose stream ends short of its declared size even when
     /// its checksum matches; see `ArchiveReadOptions::strict_member_sizes`.
-    bool,
+    strict_member_sizes: bool,
     /// Set under `ArchiveReadOptions::salvage`, to collect the header damage
     /// a parse reads past.
-    Option<Arc<crate::header_damage::DamageLog>>,
+    damage: Option<Arc<crate::header_damage::DamageLog>>,
     /// `ArchiveReadOptions::max_member_output_bytes`, which under salvage
     /// also bounds how far a stream that runs past its declared size is
     /// decoded on into the window.
-    Option<u64>,
+    run_on_limit: Option<u64>,
     /// What custom RAR 3 filter programs may still run in this operation,
     /// across all its members; set when they may run at all.
-    Option<Arc<Mutex<crate::codec::rarvm::VmWork>>>,
-);
+    vm_work: Option<Arc<Mutex<crate::codec::rarvm::VmWork>>>,
+}
 
 /// Whether RAR 3 decoding may run filter programs other than the six
 /// standard ones, which always run as native code.
@@ -104,47 +104,47 @@ struct Observation {
 impl ReadControl {
     #[cfg(feature = "recovery")]
     pub(crate) fn cancellation(&self) -> Option<&ReadCancellation> {
-        self.0.as_ref().map(|state| &state.token)
+        self.observation.as_ref().map(|state| &state.token)
     }
     pub(crate) fn is_enabled(&self) -> bool {
-        self.0.is_some()
+        self.observation.is_some()
     }
     pub(crate) fn for_options(options: &crate::ArchiveReadOptions<'_>) -> Self {
         let mut control = Self::new(options.cancellation);
         if options.allow_rar3_vm_programs {
-            control.1 = Rar3VmPrograms::Run;
-            control.6 = Some(Arc::new(Mutex::new(
+            control.rar3_vm_programs = Rar3VmPrograms::Run;
+            control.vm_work = Some(Arc::new(Mutex::new(
                 crate::codec::rarvm::VmWork::with_floor(crate::codec::rarvm::VM_WORK_ARCHIVE_FLOOR),
             )));
         }
-        control.2 = options
+        control.decode_workers = options
             .rar50_decode_workers
             .map_or(DecodeWorkers::Auto, DecodeWorkers::AtMost);
-        control.3 = options.strict_member_sizes;
+        control.strict_member_sizes = options.strict_member_sizes;
         if options.salvage {
             // A failed member's bytes must not depend on how far ahead
             // workers had decoded.
-            control.2 = DecodeWorkers::Serial;
-            control.4 = Some(crate::header_damage::DamageLog::new());
-            control.5 = options.max_member_output_bytes;
+            control.decode_workers = DecodeWorkers::Serial;
+            control.damage = Some(crate::header_damage::DamageLog::new());
+            control.run_on_limit = options.max_member_output_bytes;
         }
         control
     }
     /// Whether to salvage: deliver what decodes and read past header damage.
     pub(crate) fn salvage(&self) -> bool {
-        self.4.is_some()
+        self.damage.is_some()
     }
     /// How many bytes a member's stream may decode to in all, under salvage,
     /// when it runs past its declared size and is decoded on into the window
     /// for a solid successor: the member output ceiling, if there is one.
     pub(crate) fn run_on_limit(&self) -> usize {
-        self.5.map_or(usize::MAX, |limit| {
+        self.run_on_limit.map_or(usize::MAX, |limit| {
             usize::try_from(limit).unwrap_or(usize::MAX)
         })
     }
     /// Records header damage a salvaging parse read past.
     pub(crate) fn report_damage(&self, offset: usize, kind: crate::HeaderDamageKind) {
-        if let Some(log) = &self.4 {
+        if let Some(log) = &self.damage {
             log.push(crate::HeaderDamage {
                 offset: offset as u64,
                 kind,
@@ -153,18 +153,21 @@ impl ReadControl {
     }
     /// Drops the damage recorded for offsets in `range`.
     pub(crate) fn retract_damage(&self, range: std::ops::Range<usize>) {
-        if let Some(log) = &self.4 {
+        if let Some(log) = &self.damage {
             log.retract(range.start as u64..range.end as u64);
         }
     }
     /// The header damage recorded so far, in file order.
     pub(crate) fn take_damage(&self) -> Vec<crate::HeaderDamage> {
-        self.4.as_ref().map(|log| log.take()).unwrap_or_default()
+        self.damage
+            .as_ref()
+            .map(|log| log.take())
+            .unwrap_or_default()
     }
     /// Checks a member that passed its checksum, but whose stream ended after
     /// `decoded` of its `declared` bytes. It passes unless sizes are strict.
     pub(crate) fn ended_early(&self, declared: u64, decoded: u64) -> Result<()> {
-        if self.3 {
+        if self.strict_member_sizes {
             Err(Error::MemberEndedEarly { declared, decoded })
         } else {
             Ok(())
@@ -178,22 +181,22 @@ impl ReadControl {
         allow(dead_code)
     )]
     pub(crate) fn decode_workers(&self) -> DecodeWorkers {
-        self.2
+        self.decode_workers
     }
     pub(crate) fn set_decode_workers(&mut self, workers: DecodeWorkers) {
-        self.2 = workers;
+        self.decode_workers = workers;
     }
     pub(crate) fn rar3_vm_programs(&self) -> Rar3VmPrograms {
-        self.1
+        self.rar3_vm_programs
     }
     pub(crate) fn set_rar3_vm_programs(&mut self, programs: Rar3VmPrograms) {
-        self.1 = programs;
+        self.rar3_vm_programs = programs;
     }
     /// Makes this control draw custom VM program work from the same
     /// operation-wide budget as `other`, for members decoded under controls
     /// of their own.
     pub(crate) fn share_vm_work(&mut self, other: &Self) {
-        self.6.clone_from(&other.6);
+        self.vm_work.clone_from(&other.vm_work);
     }
     /// Runs `f` on the operation-wide custom VM program budget, if there is
     /// one.
@@ -201,14 +204,14 @@ impl ReadControl {
         &self,
         f: impl FnOnce(&mut crate::codec::rarvm::VmWork) -> T,
     ) -> Option<T> {
-        self.6.as_ref().map(|work| {
+        self.vm_work.as_ref().map(|work| {
             let mut work = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             f(&mut work)
         })
     }
     pub(crate) fn new(token: Option<&ReadCancellation>) -> Self {
-        Self(
-            token.map(|token| {
+        Self {
+            observation: token.map(|token| {
                 Arc::new(Observation {
                     token: token.clone(),
                     observed: AtomicBool::new(false),
@@ -216,16 +219,11 @@ impl ReadControl {
                     checks_remaining: std::sync::atomic::AtomicUsize::new(usize::MAX),
                 })
             }),
-            Rar3VmPrograms::Refuse,
-            DecodeWorkers::Serial,
-            false,
-            None,
-            None,
-            None,
-        )
+            ..Self::default()
+        }
     }
     pub(crate) fn check(&self) -> Result<()> {
-        if let Some(state) = &self.0 {
+        if let Some(state) = &self.observation {
             #[cfg(test)]
             {
                 let mut remaining = state.checks_remaining.load(Ordering::Relaxed);
@@ -255,7 +253,7 @@ impl ReadControl {
     /// Test-only checkpoint scheduling avoids races and wall-clock sleeps.
     #[cfg(test)]
     pub(crate) fn cancel_after_checks(&self, successful_checks: usize) {
-        self.0
+        self.observation
             .as_ref()
             .expect("configured token")
             .checks_remaining
@@ -265,7 +263,7 @@ impl ReadControl {
         // Do not turn a real error into cancellation just because the token was
         // signalled later. Restore only cancellation actually observed by this work.
         if self
-            .0
+            .observation
             .as_ref()
             .is_some_and(|s| s.observed.load(Ordering::Relaxed))
         {
@@ -321,7 +319,7 @@ pub(crate) struct ControlledReader<R> {
 }
 impl<R: Read> Read for ControlledReader<R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        if self.control.0.is_none() {
+        if self.control.observation.is_none() {
             return self.reader.read(bytes);
         }
         self.control.check().map_err(io::Error::other)?;
@@ -347,7 +345,7 @@ impl Poller {
     // is a single test that should cost no call.
     #[inline]
     pub(crate) fn check(&mut self, position: usize) -> Result<()> {
-        if self.control.0.is_none() {
+        if self.control.observation.is_none() {
             return Ok(());
         }
         if self.steps == 0 || position >= self.next_position {
