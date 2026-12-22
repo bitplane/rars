@@ -125,16 +125,60 @@ pub(crate) fn lz_cost(data: &[u8], allowance: &Allowance) -> Result<u64> {
 
 /// Bits to code `total` symbols counted in `counts` at their order-0 entropy.
 fn entropy_bits(counts: &[u32; 256], total: u64) -> u64 {
-    let total = total as f64;
-    let bits: f64 = counts
+    // `n log2 n` over the total, less that over each count. [`log2`] never
+    // falls as its argument grows, so the sum is never the larger.
+    let spent: u64 = counts
         .iter()
-        .filter(|&&count| count > 0)
-        .map(|&count| {
-            let count = f64::from(count);
-            count * (total / count).log2()
-        })
+        .filter(|&&count| count > 1)
+        .map(|&count| u64::from(count) * log2(count.into()))
         .sum();
-    bits as u64
+    (total * log2(total.max(1)) - spent) >> LOG2_FRACTION_BITS
+}
+
+/// Fraction bits in what [`log2`] returns.
+const LOG2_FRACTION_BITS: u32 = 24;
+/// How many bits after a value's highest pick its place in [`LOG2_TABLE`].
+const LOG2_TABLE_BITS: u32 = 6;
+
+/// `log2(1 + i / 64)` in [`LOG2_FRACTION_BITS`], worked out a bit at a time
+/// by squaring.
+const LOG2_TABLE: [u32; (1 << LOG2_TABLE_BITS) + 1] = {
+    let mut table = [0; (1 << LOG2_TABLE_BITS) + 1];
+    let mut index = 0;
+    while index < 1 << LOG2_TABLE_BITS {
+        // In 31 fraction bits, between one and two.
+        let mut value = (1u64 << 31) + ((index as u64) << (31 - LOG2_TABLE_BITS));
+        let mut bit = 0;
+        while bit < LOG2_FRACTION_BITS {
+            value = (value * value) >> 31;
+            let over = value >> 32;
+            value >>= over;
+            table[index] = (table[index] << 1) | over as u32;
+            bit += 1;
+        }
+        index += 1;
+    }
+    table[index] = 1 << LOG2_FRACTION_BITS;
+    table
+};
+
+/// The base-2 logarithm of `value`, which is not zero, in
+/// [`LOG2_FRACTION_BITS`] of fraction.
+///
+/// The estimate chooses filters, and `f64::log2` may differ in the last bit
+/// from one platform to another, so one input could pack to different archives.
+/// Straight lines between the entries of [`LOG2_TABLE`] are within 0.0001 of
+/// the logarithm.
+fn log2(value: u64) -> u64 {
+    let whole = value.ilog2();
+    // The bits after the highest, moved to the top.
+    let rest = (value << (u64::BITS - 1 - whole)) << 1;
+    let index = (rest >> (u64::BITS - LOG2_TABLE_BITS)) as usize;
+    // As much of what is left as a product with a table step has room for.
+    let between = (rest << LOG2_TABLE_BITS) >> 32;
+    let low = u64::from(LOG2_TABLE[index]);
+    let step = u64::from(LOG2_TABLE[index + 1]) - low;
+    (u64::from(whole) << LOG2_FRACTION_BITS) + low + ((step * between) >> 32)
 }
 
 #[cfg(test)]
@@ -194,6 +238,43 @@ mod tests {
         assert!(lz_cost(&repeated, &allowance).unwrap() * 8 < noise_bits);
         assert_eq!(lz_cost(&[], &allowance).unwrap(), 0);
         assert!(lz_cost(&[1, 2, 3], &allowance).unwrap() > 0);
+    }
+
+    #[test]
+    fn the_logarithm_is_close_and_never_falls() {
+        let one = 1u64 << LOG2_FRACTION_BITS;
+        assert_eq!(log2(1), 0);
+        assert_eq!(log2(1 << 20), 20 * one);
+        let mut last = 0;
+        for value in (1..70_000).chain((1 << 32) - 500..(1 << 32) + 500) {
+            let fixed = log2(value);
+            let off = fixed as f64 / one as f64 - (value as f64).log2();
+            assert!(off.abs() < 0.0001, "{value}: {off}");
+            assert!(fixed >= last, "{value}");
+            last = fixed;
+        }
+    }
+
+    /// Pinned to the bit: these decide what an archive holds, on any platform.
+    #[test]
+    fn entropy_is_the_same_everywhere() {
+        let mut counts = [0u32; 256];
+        assert_eq!(entropy_bits(&counts, 0), 0);
+        counts[0] = 131_072;
+        assert_eq!(entropy_bits(&counts, 131_072), 0);
+        counts = [512; 256];
+        assert_eq!(entropy_bits(&counts, 131_072), 8 * 131_072);
+        for (byte, count) in counts.iter_mut().enumerate() {
+            *count = (byte * byte) as u32 / 3;
+        }
+        let total: u64 = counts.iter().map(|&count| u64::from(count)).sum();
+        let exact: f64 = counts
+            .iter()
+            .filter(|&&count| count != 0)
+            .map(|&count| f64::from(count) * (total as f64 / f64::from(count)).log2())
+            .sum();
+        assert_eq!((total, exact as u64), (1_853_170, 13_665_198));
+        assert_eq!(entropy_bits(&counts, total), 13_665_217);
     }
 
     #[test]
