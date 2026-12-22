@@ -174,9 +174,10 @@ pub fn refused_output(error: Error, name: &[u8]) -> Error {
 pub enum OverwritePolicy {
     /// Refuses it with an [`std::io::ErrorKind::AlreadyExists`] error.
     Never,
-    /// Replaces it.
+    /// Replaces it. Of members with one name, the last is kept.
     Always,
-    /// Writes beside what is there as `name(N).ext`, keeping both.
+    /// Writes beside what is there as `name(N).ext`, keeping both. So is a
+    /// member with the name of an earlier one.
     Rename,
 }
 
@@ -499,7 +500,13 @@ fn publish_verified_output_with_rename(
         OverwritePolicy::Never => (destination.to_path_buf(), publish(destination)?),
         OverwritePolicy::Rename => renames.claim(destination, publish)?,
         OverwritePolicy::Always => match rename(source, destination) {
-            Ok(()) => return Ok(destination.to_path_buf()),
+            Ok(()) => {
+                // Renaming a link over another to the same file leaves both.
+                if hardlink_target.is_some() {
+                    let _ = fs::remove_file(source);
+                }
+                return Ok(destination.to_path_buf());
+            }
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                 // Stage on this destination's filesystem before atomic replacement.
                 let staging = ExtractionStaging::new(

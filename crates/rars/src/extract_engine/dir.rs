@@ -33,7 +33,7 @@ pub struct DirMode {
 pub struct DirExtraction<'a> {
     engine: ExtractEngine<'a>,
     skipped_links: Arc<Mutex<Vec<SkippedLink>>>,
-    /// Flattened under `Always`: a member that replaced an earlier one is listed once.
+    /// Under `Always`: a member that replaced an earlier one is listed once.
     listed_once: bool,
 }
 
@@ -52,7 +52,7 @@ impl<'a> DirExtraction<'a> {
         engine.refuse_decoded_repeats();
         engine.look_in_made_directories();
         if mode.overwrite == OverwritePolicy::Always {
-            engine.allow_overwrite_repeats();
+            engine.allow_overwrite_aliases();
         }
         if !mode.restore_times {
             engine.ignore_times();
@@ -77,7 +77,7 @@ impl<'a> DirExtraction<'a> {
         Self {
             engine,
             skipped_links,
-            listed_once: mode.flatten && mode.overwrite == OverwritePolicy::Always,
+            listed_once: mode.overwrite == OverwritePolicy::Always,
         }
     }
 

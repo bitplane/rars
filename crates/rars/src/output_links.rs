@@ -715,6 +715,13 @@ pub fn create_link_output(
             .expect("validated output path has a parent"),
     )?;
     out_path = checked(out_dir)?;
+    if overwrite == OverwritePolicy::Always
+        && source.is_some_and(|source| is_same_path(source, &out_path))
+    {
+        // A repeat of the member it names: removing that would lose the data.
+        // A copy is left as it is too, so it is no more than another link.
+        return Ok((out_path, MadeLink::HardLink));
+    }
     prepare_link_destination(&out_path, overwrite)?;
     // Each refuses an existing destination, so `Rename` can claim a free name.
     let create = |out_path: &Path| match link {
@@ -747,6 +754,14 @@ pub fn create_link_output(
     }
     let made = create(&out_path)?;
     Ok((out_path, made))
+}
+
+/// Whether two paths name one directory entry, which two hard links to one file don't.
+fn is_same_path(left: &Path, right: &Path) -> bool {
+    matches!(
+        (fs::canonicalize(left), fs::canonicalize(right)),
+        (Ok(left), Ok(right)) if left == right
+    )
 }
 
 pub fn link_source_path<'a>(

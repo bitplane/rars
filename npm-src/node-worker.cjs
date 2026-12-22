@@ -126,10 +126,11 @@ function keptDirectoryBits(fsSync, parent) {
 // the umask clears, as unrar 7.20's are.
 function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }) {
   const root = path.resolve(directory);
-  const written = [];
+  const written = new Set();
   const directories = [];
   const modes = restoreModes && process.platform !== "win32";
-  const lateModes = [];
+  // By path: one placed again since is no longer the file its mode was for, and may be a link.
+  const lateModes = new Map();
   const skipped = [];
   // Where each stored path went, for hard links and copies that name an earlier member.
   const created = new Map();
@@ -139,6 +140,11 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
   const madeLinks = new Set();
   const fsSync = require("node:fs");
   const under = (relative) => path.join(root, ...relative.split("/"));
+  // A path written again is listed once, as last written.
+  const list = (file) => {
+    written.delete(file);
+    written.add(file);
+  };
   // The next number "rename" tries for each target, so an archive repeating one name costs
   // linear time.
   const nextNumber = new Map();
@@ -161,6 +167,7 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
   function place(target, make) {
     if (overwrite === true) {
       fsSync.rmSync(target, { force: true });
+      lateModes.delete(target);
       make(target);
       return target;
     }
@@ -174,14 +181,16 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
         throw Object.assign(new Error(`${entry.path} links to ${to}, which was not extracted`),
           { code: "INVALID_ARCHIVE" });
       }
+      // A repeat of the member it names: replacing that would lose the data.
+      if (overwrite === true && source === target) return target;
       if (kind === "copy") {
         return place(target, (file) => fsSync.copyFileSync(source, file, fsSync.constants.COPYFILE_EXCL));
       }
       let linked;
       const placed = place(target, (file) => { linked = linkOrCopy(source, file); });
       // A copy standing in for the link still waits for the mode its source waits for.
-      const late = linked ? undefined : lateModes.find(([file]) => file === source);
-      if (late !== undefined) lateModes.push([placed, late[1]]);
+      const late = linked ? undefined : lateModes.get(source);
+      if (late !== undefined) lateModes.set(placed, late);
       return placed;
     }
     // A junction is a directory link; elsewhere than Windows it is made as a symlink.
@@ -231,8 +240,8 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
         skipped.push({ name: entry.stored, target: entry.target });
         return;
       }
-      // Flattened names repeat by design, and go by the overwrite policy.
-      if (outputPaths.has(entry.path) && !flatten && overwrite !== true) {
+      // Flattened names repeat by design, and are refused as an existing file is.
+      if (outputPaths.has(entry.path) && !flatten && !overwrite) {
         throw Object.assign(new Error("multiple archive entries map to the same output path"),
           { code: "INVALID_ARCHIVE" });
       }
@@ -251,11 +260,11 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
             const descriptor = fsSync.openSync(placed, "r+");
             try { fsSync.fchmodSync(descriptor, mode); } finally { fsSync.closeSync(descriptor); }
           } else {
-            lateModes.push([placed, mode]);
+            lateModes.set(placed, mode);
           }
         }
         created.set(entry.stored, placed);
-        written.push(placed);
+        list(placed);
         return;
       }
       if (entry.isDirectory) {
@@ -275,9 +284,10 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
         }
         setTime(temporary, entry.mtime);
         const placed = publish(temporary, target);
-        if (mode !== undefined && !entry.modeEarly) lateModes.push([placed, mode]);
+        lateModes.delete(placed);
+        if (mode !== undefined && !entry.modeEarly) lateModes.set(placed, mode);
         created.set(entry.stored, placed);
-        written.push(placed);
+        list(placed);
       } catch (error) {
         try { fsSync.unlinkSync(temporary); } catch {}
         throw error;
@@ -312,9 +322,9 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
       for (const [target, , mode] of directories) {
         if (mode !== undefined) fsSync.chmodSync(target, mode & kept);
       }
-      return { written, skipped };
+      return { written: [...written], skipped };
     },
-    written,
+    get written() { return [...written]; },
   };
 }
 

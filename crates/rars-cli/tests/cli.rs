@@ -2000,7 +2000,7 @@ fn coding_conflict_diagnostics_refuse_before_replacing_an_archive() {
 }
 
 #[test]
-fn duplicate_archive_entries_are_refused_even_when_overwriting_is_allowed() {
+fn duplicate_archive_entries_go_by_the_overwrite_policy() {
     let root = scratch("duplicate-archive-entry-paths");
     let entries = [
         StoredEntry {
@@ -2046,25 +2046,50 @@ fn duplicate_archive_entries_are_refused_even_when_overwriting_is_allowed() {
     for (format, bytes) in [("legacy", legacy), ("modern", modern)] {
         let archive = root.join(format!("duplicates-{format}.rar"));
         fs::write(&archive, bytes).unwrap();
-        let destination = root.join(format!("out-{format}"));
-        let output = rars()
-            .args(["extract", "--overwrite", "always"])
-            .arg(&archive)
-            .arg(&destination)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert!(
-            stderr(&output).contains("multiple archive entries map to the same output path"),
-            "{}",
-            stderr(&output)
-        );
-        // The first copy was verified before its duplicate was refused.
-        assert_eq!(
-            fs::read(destination.join("duplicate.txt")).unwrap(),
-            b"first contents"
-        );
-        assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+        for (policy, code, files) in [
+            // The first copy was verified before its duplicate was refused.
+            ("never", 1, &[("duplicate.txt", "first contents")][..]),
+            ("always", 0, &[("duplicate.txt", "second contents")]),
+            (
+                "rename",
+                0,
+                &[
+                    ("duplicate.txt", "first contents"),
+                    ("duplicate(1).txt", "second contents"),
+                ],
+            ),
+        ] {
+            for in_place in [&[][..], &["--in-place"]] {
+                let destination = root.join(format!("out-{format}-{policy}-{}", in_place.len()));
+                let output = rars()
+                    .args(["extract", "--overwrite", policy])
+                    .args(in_place)
+                    .arg(&archive)
+                    .arg(&destination)
+                    .output()
+                    .unwrap();
+                let context = format!("{format} {policy} {in_place:?}: {}", stderr(&output));
+                assert_eq!(output.status.code(), Some(code), "{context}");
+                assert_eq!(
+                    code == 1,
+                    stderr(&output)
+                        .contains("multiple archive entries map to the same output path"),
+                    "{context}"
+                );
+                for (name, data) in files {
+                    assert_eq!(
+                        fs::read_to_string(destination.join(name)).unwrap(),
+                        *data,
+                        "{context}"
+                    );
+                }
+                assert_eq!(
+                    fs::read_dir(&destination).unwrap().count(),
+                    files.len(),
+                    "{context}"
+                );
+            }
+        }
     }
 }
 

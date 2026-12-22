@@ -40,10 +40,18 @@ pub(crate) fn open_output_writer(
 }
 
 pub fn restore_output_metadata(outputs: &[ExtractedOutput]) -> std::io::Result<()> {
-    let restored: Vec<_> = outputs
+    // Only the last of the outputs on one path is there still. One replaced by
+    // a link is not restored through it, whatever name the link came by.
+    let mut last = std::collections::HashSet::new();
+    let mut restored: Vec<_> = outputs
         .iter()
-        .filter(|output| output.restore_metadata)
+        .rev()
+        .filter(|output| last.insert(&output.path) && output.restore_metadata)
+        .filter(|output| {
+            !fs::symlink_metadata(&output.path).is_ok_and(|metadata| metadata.is_symlink())
+        })
         .collect();
+    restored.reverse();
     let mut modes = crate::output_modes::PathModes::default();
     for output in restored.iter().filter(|output| output.restore_mode) {
         modes.record(output.path.clone(), &output.meta);

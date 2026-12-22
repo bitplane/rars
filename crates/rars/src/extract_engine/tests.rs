@@ -58,14 +58,14 @@ fn a_path_reserved_twice_is_refused() {
     let file = root.join("plain.txt");
     let mut state = ExtractEngine::new(
         &root,
-        OverwritePolicy::Always,
+        OverwritePolicy::Never,
         false,
         false,
         ArchiveFamily::Rar50Plus,
     );
-    state.reserve_output_path(file.clone()).unwrap();
+    state.reserve_output_path(&file, b"plain.txt").unwrap();
     assert!(matches!(
-        state.reserve_output_path(file),
+        state.reserve_output_path(&file, b"plain.txt"),
         Err(Error::InvalidHeader(
             "multiple archive entries map to the same output path"
         ))
@@ -720,7 +720,7 @@ fn rar50_redirections_reject_colliding_output_names() {
         let dir = scratch("rar50-redirection-collision");
         let mut state = ExtractEngine::new(
             &dir,
-            OverwritePolicy::Always,
+            OverwritePolicy::Never,
             false,
             false,
             ArchiveFamily::Rar50Plus,

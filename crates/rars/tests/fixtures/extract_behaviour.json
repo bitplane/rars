@@ -93,15 +93,13 @@
       "error": "invalid"
     },
     {
-      "name": "a file repeating a directory's stored path is refused under rename",
+      "name": "a file repeating a directory's stored path is written beside it under rename",
       "members": [{ "directory": "d" }, { "file": "d", "data": "f", "repeat": true }],
       "options": { "overwrite": "rename" },
-      "tree": { "d": { "directory": true } },
-      "error": "invalid"
+      "tree": { "d": { "directory": true }, "d(1)": "f" }
     },
     {
       "name": "a file repeating a directory's stored path fails under overwrite",
-      "windows": "staging by path refuses a repeated stored path under overwrite",
       "members": [{ "directory": "d" }, { "file": "d", "data": "f", "repeat": true }],
       "options": { "overwrite": true },
       "tree": { "d": { "directory": true } },
@@ -125,18 +123,16 @@
       "error": "invalid"
     },
     {
-      "name": "a repeated stored path is refused under rename",
+      "name": "a repeated stored path is numbered under rename",
       "members": [
         { "file": "a/readme.txt", "data": "first" },
         { "file": "a/readme.txt", "data": "second", "repeat": true }
       ],
       "options": { "overwrite": "rename" },
-      "tree": { "a": { "directory": true }, "a/readme.txt": "first" },
-      "error": "invalid"
+      "tree": { "a": { "directory": true }, "a/readme.txt": "first", "a/readme(1).txt": "second" }
     },
     {
       "name": "a repeated stored path replaces the earlier one under overwrite",
-      "windows": "staging by path refuses a repeated stored path under overwrite",
       "members": [
         { "file": "a/readme.txt", "data": "first" },
         { "file": "a/readme.txt", "data": "second", "repeat": true }
@@ -154,6 +150,28 @@
       "options": {},
       "tree": { "a.txt": "a" },
       "error": "invalid"
+    },
+    {
+      "name": "a link repeating a file's stored path replaces it under overwrite",
+      "unix": true,
+      "members": [
+        { "file": "a.txt", "data": "a" },
+        { "file": "b.txt", "data": "b" },
+        { "symlink": "a.txt", "target": "b.txt", "repeat": true }
+      ],
+      "options": { "overwrite": true },
+      "tree": { "a.txt": { "symlink": "b.txt" }, "b.txt": "b" }
+    },
+    {
+      "name": "a link repeating a file's stored path is numbered under rename",
+      "unix": true,
+      "members": [
+        { "file": "a.txt", "data": "a" },
+        { "file": "b.txt", "data": "b" },
+        { "symlink": "a.txt", "target": "b.txt", "repeat": true }
+      ],
+      "options": { "overwrite": "rename" },
+      "tree": { "a.txt": "a", "a(1).txt": { "symlink": "b.txt" }, "b.txt": "b" }
     },
     {
       "name": "a repeated flattened name is refused by default",

@@ -103,6 +103,19 @@ try {
     }
   });
 
+  await check("a hard link to its own path leaves the file its contents and its mode", async () => {
+    const bytes = await new RarWriter({ level: 0 })
+      .add("source.txt", "source", { mode: 0o100200 })
+      .addSymlink("linked.txt", "source.txt", { mode: 0o100640 })
+      .bytes();
+    const archive = await RarArchive.open(renamed(redirect(bytes, "linked.txt", HARD_LINK), "linked.txt", "source.txt"));
+    const out = fresh();
+    await archive.extractAll(out, { overwrite: true });
+    assert.deepEqual(await readdir(out), ["source.txt"]);
+    assert.equal(await modeOf(path.join(out, "source.txt")), 0o200);
+    assert.equal((await lstat(path.join(out, "source.txt"))).size, 6);
+  });
+
   await check("symlinks: \"skip\" leaves symlinks out, without a warning, and keeps hard links", async () => {
     const warnings = [];
     const listen = (warning) => { if (warning.name === "UnsafeLinkWarning") warnings.push(warning); };

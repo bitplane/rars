@@ -30,8 +30,9 @@ pub struct ExtractDirOptions<'a> {
     /// member the handler carries on past keeps what was delivered for it,
     /// under its own name, unless it failed on its password.
     pub read: ArchiveReadOptions<'a>,
-    /// What to do with a file already at a destination. [`OverwritePolicy::Never`]
-    /// by default.
+    /// What to do with a file already at a destination, whether it was there
+    /// before or an earlier member with the same name was written to it.
+    /// [`OverwritePolicy::Never`] by default.
     pub overwrite: OverwritePolicy,
     /// Gives each file and directory the modification time the archive
     /// records, once extraction ends. On by default. Symbolic links keep

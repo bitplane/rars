@@ -493,3 +493,51 @@ fn directory_modes_lose_what_the_umask_clears_and_file_modes_do_not() {
         }
     }
 }
+
+/// A link or copy may repeat an earlier member's name, its own target's too.
+#[test]
+fn links_repeating_a_name_go_by_the_overwrite_policy() {
+    const FILE_COPY: u64 = 5;
+    let root = scratch::case("cli-repeated-links");
+    let rar = root.join("links.rar");
+    for (case, kind, target) in [
+        ("symbolic", SYMLINK, "x"),
+        ("hard", HARD_LINK, "x"),
+        ("copy", FILE_COPY, "x"),
+        ("own hard", HARD_LINK, "l"),
+        ("own copy", FILE_COPY, "l"),
+    ] {
+        let entries = vec![
+            unix_file("x", 0o750),
+            unix_file("l", 0o400),
+            link("l", kind, target),
+        ];
+        write_entries(&rar, &entries);
+        for place in [&[][..], &["--in-place"]] {
+            let out = root.join("out");
+            for policy in ["always", "rename"] {
+                let context = format!("{case} {policy} {place:?}");
+                let _ = fs::remove_dir_all(&out);
+                let policy = format!("--overwrite={policy}");
+                succeeded(extract(&rar, &out, &[&[policy.as_str()], place].concat()));
+                let renames = policy.ends_with("rename");
+                let made = out.join(if renames { "l(1)" } else { "l" });
+                assert_eq!(fs::read(&made).unwrap(), b"payload", "{context}");
+                assert_eq!(
+                    fs::symlink_metadata(&made).unwrap().is_symlink(),
+                    kind == SYMLINK,
+                    "{context}"
+                );
+                assert_eq!(mode(&out.join("x")), 0o750, "{context}");
+                if renames {
+                    assert_eq!(mode(&out.join("l")), 0o400, "{context}");
+                }
+                assert_eq!(
+                    fs::read_dir(&out).unwrap().count(),
+                    if renames { 3 } else { 2 },
+                    "{context}"
+                );
+            }
+        }
+    }
+}

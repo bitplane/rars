@@ -15,7 +15,7 @@ use publisher::{Ended, InPlace, Pending, Publisher, Staged, Unpublished};
 use staged::open_output_writer;
 pub use staged::{restore_output_metadata, ExtractedOutput};
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -42,9 +42,9 @@ pub enum Warning<'w> {
 
 pub type Warn<'a> = dyn FnMut(Warning<'_>) + Send + 'a;
 
-/// Where files stage in a staging storage walked by descriptor.
+/// Where files stage in the staging storage, each under a name of its own.
 const STAGED_FILES: &str = "files";
-/// Where links stage in a staging storage walked by descriptor.
+/// Where links stage in the staging storage, each under its own path.
 const STAGED_LINKS: &str = "links";
 
 /// Where a member goes under the output directory, with the name it goes by:
@@ -106,11 +106,11 @@ pub struct ExtractEngine<'a> {
     unpublished: VecDeque<Unpublished>,
     publisher: Publisher,
     planned_paths: HashSet<PathBuf>,
+    /// The stored name behind each planned path, kept only for [`Self::refuse_decoded_repeats`].
+    decoded_names: HashMap<PathBuf, Vec<u8>>,
     /// Where the staging storage is, once made: publishing never moves it.
     staging_at: Option<PathBuf>,
     /// The staging storage, walked the same way; present only with `out_tree`.
-    /// Files stage there under names of their own in [`STAGED_FILES`], and
-    /// links under their own paths in [`STAGED_LINKS`].
     staging_tree: Option<OutputTree>,
     /// [`STAGED_FILES`], once a file has staged there, and its path.
     staging_files: Option<(crate::output_tree::FileDir, PathBuf)>,
@@ -127,7 +127,6 @@ pub struct ExtractEngine<'a> {
     every_link: bool,
     /// Symlinks and junctions this run made, by output path: see [`Self::replace_made_links`].
     made_links: HashSet<PathBuf>,
-    staged_directories: HashSet<FileIdentity>,
     /// Outputs written in place and dropped unverified: nothing removes them.
     dropped_in_place: Vec<PathBuf>,
     /// Outputs written in place and never verified are kept, not removed.
@@ -137,9 +136,8 @@ pub struct ExtractEngine<'a> {
     skipped_unnamed: usize,
     /// Leaves a file already at its destination alone instead of failing.
     skip_existing: bool,
-    /// Lets members that land on one path overwrite each other with
-    /// [`OverwritePolicy::Always`], as flattening does.
-    overwrite_repeats: bool,
+    /// See [`Self::allow_overwrite_aliases`].
+    overwrite_aliases: bool,
     /// Members `skip_existing` left alone.
     kept_existing: usize,
     /// Members outside this set are decoded but not written.
@@ -195,6 +193,7 @@ impl<'a> ExtractEngine<'a> {
             unpublished: VecDeque::new(),
             publisher: Publisher::new(out_dir, overwrite, in_place),
             planned_paths: HashSet::new(),
+            decoded_names: HashMap::new(),
             staging_at: None,
             staging_tree: None,
             staging_files: None,
@@ -208,11 +207,10 @@ impl<'a> ExtractEngine<'a> {
             skipped_symlinks: None,
             every_link: false,
             made_links: HashSet::new(),
-            staged_directories: HashSet::new(),
             skipped_links: 0,
             skipped_unnamed: 0,
             skip_existing: false,
-            overwrite_repeats: false,
+            overwrite_aliases: false,
             kept_existing: 0,
             selected: None,
             warn: None,
@@ -231,7 +229,7 @@ impl<'a> ExtractEngine<'a> {
         state
             .publisher
             .state()
-            .set_repeats_allowed(state.repeats_allowed());
+            .set_aliases_allowed(state.aliases_allowed());
         let on_thread = state.may_publish_on_thread;
         state.publisher.publish_on_thread(on_thread);
         state
@@ -291,12 +289,14 @@ impl<'a> ExtractEngine<'a> {
         self.skip_existing = true;
     }
 
-    /// Under [`OverwritePolicy::Always`], a later member replaces an earlier one on its path.
-    pub fn allow_overwrite_repeats(&mut self) {
-        self.overwrite_repeats = true;
+    /// Under [`OverwritePolicy::Always`] a later member replaces an earlier one
+    /// at the very same path. This lets it replace one whose path only the file
+    /// system takes for the same too, such as a name in another case.
+    pub fn allow_overwrite_aliases(&mut self) {
+        self.overwrite_aliases = true;
         self.publisher
             .state()
-            .set_repeats_allowed(self.repeats_allowed());
+            .set_aliases_allowed(self.aliases_allowed());
     }
 
     /// Told about each output once it is verified and in place.
@@ -510,7 +510,7 @@ impl<'a> ExtractEngine<'a> {
             return Ok(Box::new(std::io::sink()));
         }
         self.claim_flat_name(&relative, &meta.name)?;
-        self.reserve_output_path(destination.clone())?;
+        self.reserve_output_path(&destination, &meta.name)?;
         // Staged, the members before this one may not be published yet: the
         // time is taken as it is published.
         if self.in_place && self.keep_directory_time {
@@ -520,20 +520,19 @@ impl<'a> ExtractEngine<'a> {
         }
         self.prepare_staged_path(&destination, meta.is_directory, existing.as_ref())?;
         let by_descriptor = self.in_place && self.publisher.state().in_place_tree()?;
+        // Each member stages under a name of its own, so only publishing it
+        // can meet another member's output.
+        let number = std::ffi::OsString::from(self.staged_count.to_string());
+        self.staged_count += 1;
         let (path, staged, pending, writer) = match &mut self.staging_tree {
             Some(tree) => {
-                // Each member stages under a name of its own, so only
-                // publishing it can meet another member's output.
-                let index = self.staged_count;
-                self.staged_count += 1;
-                let name = std::ffi::OsString::from(index.to_string());
                 if self.staging_files.is_none() {
                     let dir = tree.file_dir(Path::new(STAGED_FILES))?;
                     let root = self.staging_root();
                     self.staging_files = Some((dir, root.join(STAGED_FILES)));
                 }
                 let (dir, root) = self.staging_files.as_ref().expect("made above");
-                let path = root.join(&name);
+                let path = root.join(&number);
                 let (writer, staged): (Box<dyn Write + Send>, _) = if meta.is_directory {
                     // Publishing creates it.
                     (Box::new(std::io::sink()), None)
@@ -541,7 +540,7 @@ impl<'a> ExtractEngine<'a> {
                     let dir = dir.clone();
                     let (mut file, closed) = staged::StagedFile::deferred(
                         dir.clone(),
-                        name.clone(),
+                        number.clone(),
                         meta,
                         self.restore_times,
                         self.restore_modes,
@@ -551,7 +550,11 @@ impl<'a> ExtractEngine<'a> {
                     if !self.written_elsewhere {
                         file.create()?;
                     }
-                    let staged = Staged { dir, name, closed };
+                    let staged = Staged {
+                        dir,
+                        name: number,
+                        closed,
+                    };
                     (Box::new(file), Some(staged))
                 };
                 (None, path, staged.map(Pending::Staged), writer)
@@ -564,14 +567,18 @@ impl<'a> ExtractEngine<'a> {
             None => {
                 let policy = self.staged_policy();
                 let root = self.staging_root();
+                let staged = if self.in_place {
+                    relative
+                } else {
+                    Path::new(STAGED_FILES).join(number).into()
+                };
                 let (path, writer) = open_output_writer(
                     &root,
-                    &relative,
+                    &staged,
                     meta.is_directory,
                     policy,
                     self.publisher.state().renames(),
                 )?;
-                self.record_staged_path(&path, meta.is_directory)?;
                 // The only way files are created on Windows.
                 if let Some(zone) = self.zone_for(meta).filter(|_| !meta.is_directory) {
                     crate::motw::stamp(&path, zone);
@@ -674,10 +681,10 @@ impl<'a> ExtractEngine<'a> {
             ));
         }
         self.claim_flat_name(&relative, &meta.name)?;
-        self.reserve_output_path(destination.clone())?;
+        self.reserve_output_path(&destination, &meta.name)?;
         self.prepare_staged_path(&destination, false, None)?;
         let mut staging = self.staging_root();
-        if self.staging_tree.is_some() {
+        if !self.in_place {
             staging.push(STAGED_LINKS);
         }
         let policy = self.staged_policy();
@@ -719,7 +726,6 @@ impl<'a> ExtractEngine<'a> {
                 crate::motw::stamp(&path, zone);
             }
         }
-        self.record_staged_path(&path, false)?;
         self.unpublished.push_back(Unpublished {
             output: ExtractedOutput {
                 name,
@@ -822,11 +828,11 @@ impl<'a> ExtractEngine<'a> {
             .map_err(|error| refused_output(error, member))
     }
 
-    /// Whether a later member may land where an earlier one did: beside it,
-    /// or over it when flattening or [`Self::overwrite_repeats`] allows.
-    fn repeats_allowed(&self) -> bool {
+    /// Whether a later member may land where an earlier one did by any name:
+    /// beside it, or over it when flattening or [`Self::overwrite_aliases`] allows.
+    fn aliases_allowed(&self) -> bool {
         self.overwrite == OverwritePolicy::Rename
-            || ((self.flatten || self.overwrite_repeats)
+            || ((self.flatten || self.overwrite_aliases)
                 && self.overwrite == OverwritePolicy::Always)
     }
 
@@ -877,20 +883,27 @@ impl<'a> ExtractEngine<'a> {
         kept
     }
 
-    fn reserve_output_path(&mut self, path: PathBuf) -> crate::Result<()> {
-        if self.planned_paths.insert(path) {
-            return Ok(());
-        }
+    /// Refuses a path an earlier member took, unless the policy says what
+    /// becomes of a repeat. `member` is the stored name.
+    fn reserve_output_path(&mut self, path: &Path, member: &[u8]) -> crate::Result<()> {
         if self.refuse_decoded_repeats
             && self.legacy_name_encoding.is_some()
             && !self.flatten
             && self.overwrite != OverwritePolicy::Rename
         {
-            return Err(crate::Error::InvalidArgument(
-                "multiple entries map to the same decoded output path",
-            ));
+            let first = self
+                .decoded_names
+                .entry(path.to_path_buf())
+                .or_insert_with(|| member.to_vec());
+            if first != member {
+                return Err(crate::Error::InvalidArgument(
+                    "multiple entries map to the same decoded output path",
+                ));
+            }
         }
-        if !((self.flatten || self.overwrite_repeats) && self.overwrite != OverwritePolicy::Never) {
+        if !self.planned_paths.insert(path.to_path_buf())
+            && self.overwrite == OverwritePolicy::Never
+        {
             return Err(crate::Error::InvalidHeader(
                 "multiple archive entries map to the same output path",
             ));
@@ -961,9 +974,11 @@ impl<'a> ExtractEngine<'a> {
             let ours = match existing {
                 Some(TreeEntry::Directory(identity) | TreeEntry::Other(identity)) => ours(identity),
                 Some(_) => false,
-                None => FileIdentity::of(destination).is_ok_and(|identity| ours(&identity)),
+                None => FileIdentity::of(destination).is_ok_and(|identity| {
+                    ours(&identity) || self.publisher.state().published_at(&identity, destination)
+                }),
             };
-            if ours && !self.repeats_allowed() {
+            if ours && !self.publisher.state().may_replace(destination, directory) {
                 return Err(crate::Error::InvalidHeader(
                     "multiple archive entries map to the same output path",
                 ));
@@ -990,33 +1005,10 @@ impl<'a> ExtractEngine<'a> {
             staging.reject_alias(destination)?;
         }
         let root = self.staging_at.as_deref().expect("staging exists");
-        let relative = destination
-            .strip_prefix(self.out_dir)
-            .map_err(|_| crate::Error::InvalidHeader("unsafe archive path"))?;
         if destination.starts_with(root) {
             return Err(crate::Error::InvalidHeader(
                 "archive path conflicts with extraction storage",
             ));
-        }
-        // With a staging tree nothing stages at its own path: publishing
-        // finds any collision.
-        if self.staging_tree.is_none() {
-            let staged = root.join(relative);
-            let collides = match fs::symlink_metadata(&staged) {
-                Ok(metadata) => {
-                    !metadata.is_dir()
-                        || !directory
-                        || self
-                            .staged_directories
-                            .contains(&FileIdentity::of(&staged)?)
-                }
-                Err(_) => false,
-            };
-            if collides {
-                return Err(crate::Error::InvalidHeader(
-                    "multiple archive entries map to the same output path",
-                ));
-            }
         }
         Ok(())
     }
@@ -1048,15 +1040,16 @@ impl<'a> ExtractEngine<'a> {
         // Nothing was in a directory this run made before it began: a name
         // taken there was taken by this run, or by something racing it.
         let fresh = tree.created(&dir_identity) && !self.look_in_made_directories;
+        // Only `Always` opens what is there, so only it needs to know which
+        // files this run wrote.
+        let tracked = self.overwrite == OverwritePolicy::Always
+            && !publisher.may_replace(&destination, false);
         // Later checks take the state again.
         drop(publisher);
         let name = relative.file_name().expect("output path has a name");
         let mode = staged::file_create_mode(meta, self.restore_modes);
         let repeated =
             || crate::Error::InvalidHeader("multiple archive entries map to the same output path");
-        // Only `Always` opens what is there, so only it needs to know which
-        // files this run wrote.
-        let tracked = self.overwrite == OverwritePolicy::Always && !self.repeats_allowed();
         let (path, file, created_mode, identity) = match self.overwrite {
             OverwritePolicy::Never => match dir.create_file(name, mode) {
                 Ok(file) => (destination, file, Some(mode), None),
@@ -1153,13 +1146,6 @@ impl<'a> ExtractEngine<'a> {
         } else {
             OverwritePolicy::Never
         }
-    }
-
-    fn record_staged_path(&mut self, path: &Path, directory: bool) -> crate::Result<()> {
-        if directory {
-            self.staged_directories.insert(FileIdentity::of(path)?);
-        }
-        Ok(())
     }
 
     /// Move every settled staged output to its destination. Publishing as

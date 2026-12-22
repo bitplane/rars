@@ -117,37 +117,20 @@ fn a_directory_over_a_file_a_member_wrote_is_refused() {
             let root = crate::scratch::case("dir-extraction-directory-over-file");
             let mut outputs = outputs(&root, mode(OverwritePolicy::Always));
             write(&mut outputs, &file("taken"), b"file");
-            let opened = outputs.open(&dir("taken"));
-            if crate::output_tree::AVAILABLE {
-                // Repeats may land under `Always`, so publishing it finds the file.
-                drop(opened.unwrap());
-                outputs.settle(Settled::Verified).unwrap();
-                let settled = outputs.settle(Settled::Verified);
-                let finished = outputs.finish(Ok(()));
-                let error = settled
-                    .err()
-                    .or(finished.err().map(|stopped| stopped.error))
-                    .expect("the directory is refused");
-                assert_eq!(
-                    error.kind(),
-                    crate::ErrorKind::Io,
-                    "threads={threads}: {error}"
-                );
-            } else {
-                // Without an output tree members stage at their own paths, so
-                // the directory can't stage where the unsettled file is.
-                let Err(error) = opened else {
-                    panic!("threads={threads}: the directory opened");
-                };
-                assert!(
-                    matches!(error, crate::Error::InvalidHeader(message)
-                        if message.contains("same output path")),
-                    "threads={threads}: {error}"
-                );
-                outputs.settle(Settled::Verified).unwrap();
-                outputs.settle(Settled::Failed).unwrap();
-                outputs.finish(Ok(())).unwrap();
-            }
+            // Repeats may land under `Always`, so publishing it finds the file.
+            drop(outputs.open(&dir("taken")).unwrap());
+            outputs.settle(Settled::Verified).unwrap();
+            let settled = outputs.settle(Settled::Verified);
+            let finished = outputs.finish(Ok(()));
+            let error = settled
+                .err()
+                .or(finished.err().map(|stopped| stopped.error))
+                .expect("the directory is refused");
+            assert_eq!(
+                error.kind(),
+                crate::ErrorKind::Io,
+                "threads={threads}: {error}"
+            );
             assert_eq!(fs::read(root.join("taken")).unwrap(), b"file");
         });
     }
@@ -251,31 +234,25 @@ fn members_on_one_path_publish_in_archive_order() {
             capped(threads, || {
                 let root = crate::scratch::case("dir-extraction-repeats");
                 let mut outputs = outputs(&root, mode(overwrite));
-                let mut refused = None;
                 for (index, name) in ["x", "y", "x", "x"].into_iter().enumerate() {
-                    match outputs.open(&file(name)) {
-                        Ok(mut writer) => {
-                            writer.write_all(index.to_string().as_bytes()).unwrap();
-                            drop(writer);
-                            outputs.settle(Settled::Verified).unwrap();
-                        }
-                        Err(error) => {
-                            outputs.settle(Settled::Failed).unwrap();
-                            refused = Some(error.to_string());
-                            break;
-                        }
-                    }
+                    open_and_write(&mut outputs, &file(name), index.to_string().as_bytes());
                 }
-                outputs.finish(Ok(())).unwrap();
-                let context = format!("{overwrite:?} threads={threads}");
-                assert_eq!(listing(&root), ["x", "y"], "{context}");
-                if overwrite == OverwritePolicy::Always {
-                    assert_eq!(refused, None, "{context}");
-                    assert_eq!(fs::read(root.join("x")).unwrap(), b"3", "{context}");
+                let extracted = outputs.finish(Ok(())).unwrap();
+                let expected: &[(&str, &str)] = if overwrite == OverwritePolicy::Always {
+                    &[("y", "1"), ("x", "3")]
                 } else {
-                    let error = refused.expect("a repeat is refused under Rename");
-                    assert!(error.contains("same output path"), "{context}: {error}");
-                    assert_eq!(fs::read(root.join("x")).unwrap(), b"0", "{context}");
+                    &[("x", "0"), ("y", "1"), ("x(1)", "2"), ("x(2)", "3")]
+                };
+                let context = format!("{overwrite:?} threads={threads}");
+                let paths: Vec<_> = expected.iter().map(|(name, _)| root.join(name)).collect();
+                assert_eq!(extracted.paths, paths, "{context}");
+                assert_eq!(listing(&root).len(), expected.len(), "{context}");
+                for (name, data) in expected {
+                    assert_eq!(
+                        fs::read_to_string(root.join(name)).unwrap(),
+                        *data,
+                        "{context}"
+                    );
                 }
             });
         }

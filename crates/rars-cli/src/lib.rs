@@ -1075,6 +1075,7 @@ fn cmd_extract(mut args: ExtractArgs, progress: &Arc<ReadProgress>) -> CliResult
         .ok_or("no archive parts provided")?;
     let mut engine = ExtractEngine::new(&out_dir, overwrite, in_place, args.flatten, family);
     output::print_engine_warnings(&mut engine, progress);
+    engine.refuse_decoded_repeats();
     if args.ignore_attributes {
         engine.ignore_modes();
     }

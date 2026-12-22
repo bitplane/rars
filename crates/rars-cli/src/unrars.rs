@@ -2604,9 +2604,9 @@ where
             selected(&invocation.marked, &name)
         }));
     }
-    // As with unrar, a later member on the same path replaces an earlier one,
-    // as `-ap` can make happen.
-    state.allow_overwrite_repeats();
+    // As with unrar, a later member replaces an earlier one the file system
+    // takes for the same name.
+    state.allow_overwrite_aliases();
     if policy == OverwritePolicy::Rename {
         // A renamed member's line ends as it is published.
         state.publish_on_calling_thread();
