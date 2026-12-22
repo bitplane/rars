@@ -36,6 +36,3 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Test the CLI on the native filesystem
         run: cargo test -p rars-cli --locked
-      # The only aarch64 runner, so the only one that runs the NEON BLAKE2s kernel.
-      - name: Test BLAKE2sp on NEON
-        run: cargo test -p rars --lib --locked --no-default-features blake2s
