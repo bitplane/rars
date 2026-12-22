@@ -346,7 +346,8 @@ pub fn create_symlink(_target: &Path, _link: &Path, _directory: bool) -> std::io
     ))
 }
 
-fn copy_verified_output(source: &Path, destination: &Path) -> std::io::Result<()> {
+/// Copies `source`, with its mode and times, to a new `destination`. A symlink is made again.
+pub(crate) fn copy_verified_output(source: &Path, destination: &Path) -> std::io::Result<()> {
     let file_type = fs::symlink_metadata(source)?.file_type();
     if file_type.is_symlink() {
         #[cfg(windows)]
@@ -358,13 +359,25 @@ fn copy_verified_output(source: &Path, destination: &Path) -> std::io::Result<()
         let directory = false;
         return create_symlink(&fs::read_link(source)?, destination, directory);
     }
+    let mut input = File::open(source)?;
+    let copied = input.metadata()?;
     // create_new refuses any existing final component, symlinks included.
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    std::io::copy(&mut File::open(source)?, &mut output)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // Never open to more than the source is, but writable for the mark, stamped by path.
+        options.mode(copied.mode() & 0o777 | 0o200);
+    }
+    let mut output = options.open(destination)?;
+    std::io::copy(&mut input, &mut output)?;
     crate::motw::carry(source, destination);
+    // A mount that can't set these still holds the file.
+    if let Ok(modified) = copied.modified() {
+        let _ = output.set_modified(modified);
+    }
+    let _ = output.set_permissions(copied.permissions());
     Ok(())
 }
 
@@ -667,10 +680,24 @@ mod tests {
         let source = root.join("source");
         let destination = root.join("destination");
         fs::write(&source, b"verified bytes").unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let file = OpenOptions::new().write(true).open(&source).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        // More open than a umask leaves a new file.
+        #[cfg(unix)]
+        fs::set_permissions(&source, std::os::unix::fs::PermissionsExt::from_mode(0o606)).unwrap();
         let unsupported =
             |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
         publish_no_replace(&source, &destination, unsupported).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"verified bytes");
+        let copied = fs::metadata(&destination).unwrap();
+        assert_eq!(copied.modified().unwrap(), old);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(copied.permissions().mode() & 0o777, 0o606);
+        }
         fs::write(&source, b"replacement").unwrap();
         assert_eq!(
             publish_no_replace(&source, &destination, unsupported)

@@ -254,6 +254,14 @@ impl PublishState {
         (created, &mut self.renames)
     }
 
+    /// The metadata of the output this run published last at `path`.
+    pub(crate) fn published_meta(&self, path: &Path) -> Option<&crate::ExtractedEntryMeta> {
+        let mut outputs = self.outputs.iter().rev();
+        outputs
+            .find(|output| output.path == path)
+            .map(|output| &output.meta)
+    }
+
     /// A newly opened output for `stored` is at `staged`.
     pub(crate) fn note_created(&mut self, stored: &Path, staged: &Path) {
         if let Some(created) = &mut self.created_paths {

@@ -725,18 +725,29 @@ impl<'a> ExtractEngine<'a> {
         }
         let restore_metadata = made.is_file();
         let (created_paths, _) = publisher.link_paths(&self.unpublished);
-        let hardlink_target = match link {
+        let mut hardlink_target = match link {
             crate::ExtractedLink::HardLink { .. } => {
                 Some(link_source_path(&target, created_paths)?.to_path_buf())
             }
             _ => None,
         };
         created_paths.insert(stored.clone(), path.clone());
+        let mut meta = meta.clone();
+        if made == crate::output_links::MadeLink::Copy {
+            if let Some(source) = hardlink_target.take() {
+                // The copy ends with the mode and time a link would share with its source.
+                if let Some(source) = publisher.published_meta(&source) {
+                    meta.modified = source.modified;
+                    meta.file_attr = source.file_attr;
+                    meta.attr_source = source.attr_source;
+                }
+            }
+        }
         if hardlink_target.is_some() {
             publisher.track_hard_links();
         }
         drop(publisher);
-        if let Some(zone) = self.zone_for(meta) {
+        if let Some(zone) = self.zone_for(&meta) {
             if matches!(made, crate::output_links::MadeLink::Copy) {
                 crate::motw::stamp(&path, zone);
             }
@@ -750,7 +761,7 @@ impl<'a> ExtractEngine<'a> {
                 } else {
                     destination
                 },
-                meta: meta.clone(),
+                meta,
                 restore_metadata,
                 // Set by path, it would be the target's.
                 restore_mode: self.restore_modes && made != crate::output_links::MadeLink::HardLink,

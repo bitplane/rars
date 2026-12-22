@@ -189,8 +189,9 @@ impl Archive {
     /// [`ExtractDirOptions::symlinks`] says, by default only when their target
     /// stays inside `dir`, else they are left out and listed in
     /// [`ExtractedDir::skipped_links`]. A hard link or file copy whose
-    /// target was not extracted earlier fails as its own member. Where the
-    /// platform can't create a symbolic link, the call fails.
+    /// target was not extracted earlier fails as its own member. On a file
+    /// system without hard links, a copy of the target is made instead. Where
+    /// the platform can't create a symbolic link, the call fails.
     ///
     /// A member that fails ends the call with its error, leaving the members
     /// before it in place, unless `options.read` has a member error handler;

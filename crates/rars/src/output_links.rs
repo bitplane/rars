@@ -684,6 +684,7 @@ pub enum MadeLink {
     Symlink,
     /// Shares its source's mode.
     HardLink,
+    /// A file copy, or what stands in for a hard link the file system can't make.
     Copy,
 }
 
@@ -744,8 +745,7 @@ pub fn create_link_output(
             create_symlink(target, out_path, true).map(|()| MadeLink::Symlink)
         }
         ExtractedLink::HardLink { .. } => {
-            fs::hard_link(source.expect("source checked above"), out_path)
-                .map(|()| MadeLink::HardLink)
+            hard_link_or_copy(source.expect("source checked above"), out_path)
         }
         ExtractedLink::FileCopy { .. } => {
             // Open the source first, so a vanished one leaves no empty destination.
@@ -765,6 +765,39 @@ pub fn create_link_output(
     }
     let made = create(&out_path)?;
     Ok((out_path, made))
+}
+
+/// Gives `source` the name `out_path` too, only where nothing is. A file system
+/// without hard links gets a copy instead, which keeps that. A copy would follow
+/// a symlink, so only a file has one.
+fn hard_link_or_copy(source: &Path, out_path: &Path) -> std::io::Result<MadeLink> {
+    #[cfg(test)]
+    let hard_link = |source, out_path| {
+        if NO_HARD_LINKS.get() {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        fs::hard_link(source, out_path)
+    };
+    #[cfg(not(test))]
+    let hard_link = fs::hard_link;
+    match hard_link(source, out_path) {
+        Ok(()) => Ok(MadeLink::HardLink),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                || !fs::symlink_metadata(source)?.is_file() =>
+        {
+            Err(error)
+        }
+        Err(_) => {
+            crate::output_staging::copy_verified_output(source, out_path).map(|()| MadeLink::Copy)
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes every hard link on this thread fail, as on a file system without them.
+    pub(crate) static NO_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether two paths name one directory entry, which two hard links to one file

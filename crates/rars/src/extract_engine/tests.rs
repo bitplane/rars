@@ -987,6 +987,83 @@ fn a_file_copy_is_created_with_its_own_mode() {
     }
 }
 
+/// The copy that stands in for a hard link keeps what a link would share.
+#[cfg(unix)]
+#[test]
+fn a_hard_link_the_file_system_refuses_becomes_a_copy_with_its_sources_metadata() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    crate::output_links::NO_HARD_LINKS.set(true);
+    for in_place in [false, true] {
+        for overwrite in [
+            OverwritePolicy::Never,
+            OverwritePolicy::Always,
+            OverwritePolicy::Rename,
+        ] {
+            let context = format!("in place: {in_place}, {overwrite:?}");
+            let root = scratch("hard-link-copy");
+            let mut state =
+                ExtractEngine::new(&root, overwrite, in_place, false, ArchiveFamily::Rar50Plus);
+            let meta = |name: &str, modified, mode| {
+                let modified = Some(crate::Timestamp::from_unix_seconds(modified));
+                ExtractedEntryMeta::new(name.as_bytes().to_vec(), modified, mode, false)
+                    .with_attr_source(crate::AttrSource::Unix)
+            };
+            write_verified(
+                &mut state,
+                &meta("file", 1_000_000_000, 0o100600),
+                b"private",
+            );
+            let link = |target| crate::ExtractedLink::HardLink { target };
+            // A header can claim more for the link than its source has.
+            let open = meta("copy", 1_500_000_000, 0o100666);
+            state.create_link(&open, link(b"file")).unwrap();
+            let made = &state.unpublished.back().unwrap().staged;
+            let mode = fs::metadata(made).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{context}");
+
+            let symlink = crate::ExtractedLink::Symlink {
+                target: b"file",
+                directory: false,
+            };
+            state
+                .create_link(&meta("sym", 0, 0o120777), symlink)
+                .unwrap();
+            let error = state.create_link(&meta("through", 0, 0), link(b"sym"));
+            assert!(error.is_err(), "{context}");
+
+            fs::write(root.join("taken"), b"keep").unwrap();
+            let taken = state.create_link(&meta("taken", 0, 0), link(b"file"));
+            assert_eq!(
+                taken.is_err(),
+                overwrite == OverwritePolicy::Never,
+                "{context}"
+            );
+
+            let outputs = state.publish().unwrap();
+            restore_output_metadata(&outputs).unwrap();
+            assert!(!root.join("through").exists(), "{context}");
+            let kept = fs::read(root.join("taken")).unwrap();
+            assert_eq!(
+                kept == b"keep",
+                overwrite != OverwritePolicy::Always,
+                "{context}"
+            );
+            assert_eq!(
+                fs::read(root.join("copy")).unwrap(),
+                b"private",
+                "{context}"
+            );
+            for name in ["file", "copy"] {
+                let metadata = fs::metadata(root.join(name)).unwrap();
+                assert_eq!(metadata.nlink(), 1, "{context}: {name}");
+                assert_eq!(metadata.mode() & 0o777, 0o600, "{context}: {name}");
+                assert_eq!(metadata.mtime(), 1_000_000_000, "{context}: {name}");
+            }
+        }
+    }
+    crate::output_links::NO_HARD_LINKS.set(false);
+}
+
 #[cfg(unix)]
 #[test]
 fn restore_directory_metadata_handles_restrictive_modes_in_any_entry_order() {
