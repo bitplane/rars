@@ -1395,16 +1395,22 @@ pub(crate) fn repair_inline_recovery_archive_with_report(
         }
     };
 
-    // An archive that stops where its recovery record does lost its
-    // end-of-archive header along with whatever followed.
+    // An archive that stops where its recovery record does, or a few bytes on,
+    // lost its end-of-archive header along with whatever followed.
     let mut end_record_rebuilt = false;
-    if (record_complete || recovery_record_rebuilt) && repaired.len() <= record_end {
+    if (record_complete || recovery_record_rebuilt)
+        && crate::rar50::may_be_cut_end(&repaired[record_end..])
+    {
         let mut read_options = crate::ArchiveReadOptions::with_optional_password(options.password);
         read_options.cancellation = control.cancellation();
-        let end = crate::rar50::recovery_end_header(&repaired, read_options)
+        let (whole, tail) = repaired.split_at(record_end);
+        let end = crate::rar50::recovery_end_header(whole, tail, read_options)
             .map_err(map_recovery_end_error)?;
-        repaired.extend_from_slice(&end);
-        end_record_rebuilt = true;
+        if let Some(end) = end {
+            repaired.truncate(record_end);
+            repaired.extend_from_slice(&end);
+            end_record_rebuilt = true;
+        }
     }
     let report = crate::RecoveryRepairReport {
         changed: repaired != input,

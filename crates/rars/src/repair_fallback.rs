@@ -240,6 +240,183 @@ mod tests {
         }
     }
 
+    /// The start and end of the recovery record's chunks, and the size of one.
+    fn record_chunks(archive: &[u8]) -> (std::ops::Range<usize>, usize) {
+        let chunks: Vec<usize> = (0..archive.len() - 4)
+            .filter(|&at| &archive[at..at + 4] == b"{RB}")
+            .collect();
+        let options = ArchiveReadOptions::new();
+        let parsed = crate::rar50::Archive::parse_with_options(archive, options).unwrap();
+        let record = parsed.services().find(|service| service.name == b"RR");
+        let end = record.unwrap().block.data_range.end;
+        let size = chunks
+            .get(1)
+            .map_or(end - chunks[0], |next| next - chunks[0]);
+        (chunks[0]..end, size)
+    }
+
+    /// Repairs from memory and, to a file, as a stream.
+    fn repair_both_ways(input: &[u8], password: Option<&[u8]>) -> Result<RecoveryRepairResult> {
+        let options = ArchiveReadOptions::with_optional_password(password);
+        let memory = ArchiveReader::repair_with_options(input, options);
+        let dir = crate::scratch::case("repair-both-ways");
+        let out = dir.join("repaired.rar");
+        let reader = std::io::Cursor::new(input.to_vec());
+        let streamed = ArchiveReader::repair_reader_to_path_with_options(reader, &out, options);
+        match (&memory, streamed) {
+            (Ok(memory), Ok(report)) => {
+                assert_eq!(report, memory.report);
+                // Only a fresh IV can make two repairs differ.
+                if std::fs::read(&out).unwrap() != memory.data {
+                    assert!(password.is_some() && report.end_record_rebuilt);
+                }
+            }
+            (Err(memory), Err(streamed)) => assert_eq!(&streamed, memory),
+            (memory, streamed) => panic!("{memory:?}\n{streamed:?}"),
+        }
+        memory
+    }
+
+    fn small_volumes() -> Vec<Vec<u8>> {
+        let mut builder = Builder::new(ArchiveVersion::Rar50)
+            .store(true)
+            .volume_size(Some(3000))
+            .recovery_percent(Some(20));
+        let data: Vec<u8> = (0..5000u32).map(|i| ((i * i) >> 5) as u8).collect();
+        builder
+            .add_bytes(b"file".to_vec(), data, None, None)
+            .unwrap();
+        let volumes = builder.build_volumes(None).unwrap();
+        assert!(volumes.len() > 1);
+        volumes
+    }
+
+    #[test]
+    fn every_cut_up_to_the_recovery_record_restores_the_archive() {
+        let mut builder = Builder::new(ArchiveVersion::Rar50)
+            .store(true)
+            .recovery_percent(Some(40));
+        builder
+            .add_bytes(b"file".to_vec(), vec![b'p'; 9000], None, None)
+            .unwrap();
+        let mut archives = small_volumes();
+        archives.push(builder.to_bytes().unwrap());
+        for winrar in [
+            &include_bytes!("../tests/fixtures/rar50/with_recovery.rar")[..],
+            include_bytes!("../tests/fixtures/rar50/rar723_unix_qo_rr_comment.rar"),
+            include_bytes!("../tests/fixtures/rar50/with_all_services.rar"),
+        ] {
+            archives.push(winrar.to_vec());
+        }
+        for (index, original) in archives.iter().enumerate() {
+            let (record, chunk) = record_chunks(original);
+            assert_eq!(original.len(), record.end + 8, "archive {index}");
+            let healthy = repair_both_ways(original, None).unwrap();
+            assert!(healthy.data == *original && !healthy.report.end_record_rebuilt);
+            // Only the archive from the builder keeps chunks after a cut into its record.
+            assert_eq!(chunk < record.len(), index + 4 == archives.len());
+            for cut in 1..original.len() - record.start {
+                let context = format!("archive {index}, cut {cut}");
+                let len = original.len() - cut;
+                let repaired = repair_both_ways(&original[..len], None);
+                if len < record.start + chunk {
+                    assert!(repaired.is_err(), "{context}");
+                    continue;
+                }
+                let RecoveryRepairResult { data, report } = repaired.expect(&context);
+                assert!(data == *original, "{context}");
+                assert!(report.changed && report.end_record_rebuilt, "{context}");
+                assert_eq!(report.recovery_record_rebuilt, cut > 8, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_end_is_rebuilt_beside_other_damage() {
+        let original = recoverable();
+        let (record, _) = record_chunks(&original);
+        // The data, the main header, and a chunk of the record.
+        for (at, end) in [
+            (5000, 5064),
+            (8, 9),
+            (record.start + 0x48, record.start + 0x49),
+        ] {
+            for cut in 1..=8 {
+                let mut damaged = original[..original.len() - cut].to_vec();
+                damaged[at..end].iter_mut().for_each(|byte| *byte ^= 0xff);
+                let repaired = repair_both_ways(&damaged, None).unwrap();
+                assert!(repaired.data == original, "damage at {at}, cut {cut}");
+                assert!(repaired.report.end_record_rebuilt);
+                assert_eq!(repaired.report.data_repaired, at < record.start);
+                assert_eq!(repaired.report.recovery_record_rebuilt, at > record.start);
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_end_is_rebuilt_behind_a_self_extracting_module() {
+        let mut original = b"MZ, a self-extracting module".to_vec();
+        original.extend(recoverable());
+        for cut in 1..=8 {
+            let repaired = repair_both_ways(&original[..original.len() - cut], None).unwrap();
+            assert!(repaired.data == original, "cut {cut}");
+            assert!(repaired.report.end_record_rebuilt);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "encryption")]
+    fn a_missing_encrypted_end_is_rebuilt() {
+        let mut builder = Builder::new(ArchiveVersion::Rar50)
+            .store(true)
+            .password(Some(b"password".to_vec()))
+            .header_encryption(true)
+            .recovery_percent(Some(20));
+        builder
+            .add_bytes(b"file".to_vec(), vec![b'p'; 3000], None, None)
+            .unwrap();
+        let ours = builder.to_bytes().unwrap();
+        let winrar = include_bytes!("../tests/fixtures/rar50/rar723_unix_hp_qo_rr.rar");
+        for (original, password) in [(&ours[..], &b"password"[..]), (winrar, b"rars")] {
+            for cut in 1..=32 {
+                let len = original.len() - cut;
+                let repaired = repair_both_ways(&original[..len], Some(password)).unwrap();
+                assert!(repaired.report.end_record_rebuilt, "cut {cut}");
+                assert_eq!(repaired.data.len(), original.len(), "cut {cut}");
+                // Up to there the header's IV is left, and so what it was.
+                let same = if cut <= 16 {
+                    original.len()
+                } else {
+                    original.len() - 32
+                };
+                assert!(repaired.data[..same] == original[..same], "cut {cut}");
+                let options = ArchiveReadOptions::with_password(password);
+                let archive = ArchiveReader::read_with_options(&repaired.data, options).unwrap();
+                assert_eq!(archive.truncation(), None, "cut {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_after_the_record_that_are_no_cut_end_are_kept() {
+        let original = recoverable();
+        let without_end = &original[..original.len() - 8];
+        let follows: [&[u8]; 4] = [
+            // A whole end, and data after it.
+            &original[original.len() - 8..],
+            &[&original[original.len() - 8..], b"more"].concat(),
+            &[&original[original.len() - 8..], &[0; 100][..]].concat(),
+            // No end, and something else.
+            b"more",
+        ];
+        for tail in follows {
+            let input = [without_end, tail].concat();
+            let repaired = repair_both_ways(&input, None).unwrap();
+            assert!(repaired.data == input, "{tail:?}");
+            assert!(!repaired.report.changed && !repaired.report.end_record_rebuilt);
+        }
+    }
+
     #[test]
     fn only_a_rar5_start_falls_back_and_a_failed_fallback_keeps_both_causes() {
         let not_rar = ArchiveReader::repair_with_options(b"not rar", ArchiveReadOptions::new());

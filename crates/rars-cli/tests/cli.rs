@@ -5689,23 +5689,23 @@ fn repair_reports_rebuilt_recovery_and_end_records() {
         .block
         .data_range
         .start;
-    for (end_damaged, message) in [
-        (false, "rebuilt recovery record"),
-        (true, "rebuilt archive end"),
+    for (cut, message) in [
+        (0, "rebuilt recovery record; wrote"),
+        // Leaves enough redundancy to rebuild the record as well as the end.
+        (4096, "rebuilt recovery record, rebuilt archive end; wrote"),
+        (3, "rebuilt archive end; wrote"),
     ] {
         let mut damaged = original.clone();
-        if end_damaged {
-            // Truncate the recovery tail, leaving enough redundancy to rebuild
-            // both the recovery record and the archive end.
-            damaged.truncate(damaged.len() - 4096);
-        } else {
+        damaged.truncate(damaged.len() - cut);
+        if cut == 0 {
             damaged[recovery + 0x48] ^= 0xff;
         }
         let input = dir.join("damaged.rar");
         let output = dir.join("repaired.rar");
         fs::write(&input, damaged).unwrap();
         let command = run(rars().arg("repair").arg(&input).arg(&output));
-        assert!(stdout(&command).contains(message), "{}", stdout(&command));
+        let command = stdout(&command);
+        assert!(command.starts_with(message), "{command}");
         assert_eq!(fs::read(&output).unwrap(), original);
     }
 }
