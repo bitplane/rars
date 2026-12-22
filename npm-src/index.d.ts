@@ -249,6 +249,10 @@ export class RarArchive {
   readonly isFirstVolume?: boolean;
   /** How the set names its volume files. */
   readonly volumeNaming: "part" | "old";
+  /**
+   * The archive comment; undefined when there is none, or when it is encrypted or damaged and
+   * can't be read, for which `readComment()` rejects with the reason.
+   */
   readonly comment?: Uint8Array;
   /** Where the file ends early, in the first volume that does; undefined when none does. */
   readonly truncation?: Truncation;
@@ -262,6 +266,7 @@ export class RarArchive {
   /** One session and shared output budgets; request order and duplicates are retained. */
   /** `onMemberError` can't be combined with a member in a later volume of a set. */
   readMany(members: Iterable<RarEntry | RarName>, options?: ReadOptions & MemberErrorOptions): Promise<Uint8Array[]>;
+  /** The archive comment, or undefined when there is none; rejects with the reason when it can't be read. */
   readComment(options?: ReadOptions): Promise<Uint8Array | undefined>;
   test(options?: ReadOptions & MemberErrorOptions): Promise<void>;
   close(): void;

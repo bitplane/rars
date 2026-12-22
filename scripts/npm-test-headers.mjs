@@ -138,7 +138,7 @@ export function renamed(bytes, placeholder, replacement) {
   throw new Error("name is not inside a block header");
 }
 
-function crc32(bytes) {
+export function crc32(bytes) {
   let crc = 0xffffffff;
   for (const byte of bytes) {
     crc ^= byte;
