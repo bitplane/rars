@@ -315,7 +315,10 @@ fn filtered_state_owns_transform_scratch_history_and_outputs() {
                         .encode(&data[..size], version, Some(&filters), None)
                         .unwrap();
                     assert_eq!(&*packed, expected);
-                    assert_eq!(&*state.history, &data[size.saturating_sub(8192)..size]);
+                    let coded =
+                        filtered_run_bytes(&data[..size], &filters, 0, &Allowance::default())
+                            .unwrap();
+                    assert_eq!(&*state.history, &coded[size.saturating_sub(8192)..]);
                     drop(packed);
                     let history_charge = allowance.used();
                     assert!(history_charge >= state.history.len() as u64);
@@ -3084,7 +3087,7 @@ fn filter_stage_leaves_filters_it_cannot_hold_to_the_caller() {
 }
 
 /// A solid run filters each member's bytes from the member's own offset, in
-/// records cut at the run's blocks and at what one record can describe.
+/// records cut at the run's blocks and at every cell of a block.
 #[test]
 fn a_solid_run_filters_each_member_where_it_lies() {
     let allowance = Allowance::default();
@@ -3129,7 +3132,7 @@ fn a_solid_run_filters_each_member_where_it_lies() {
     let mut block_start = 0;
     for (block, &(block_end, _)) in records.iter().zip(&blocks) {
         for record in block.iter() {
-            assert!(record.length <= MAX_FILTER_BLOCK_LENGTH);
+            assert!(record.length <= FILTER_CELL);
             let range = block_start + record.offset..block_start + record.offset + record.length;
             assert!(range.end <= block_end, "a record leaves its block");
             let (segment, file_offset) = segments
@@ -3158,8 +3161,11 @@ fn a_solid_run_filters_each_member_where_it_lies() {
     assert_eq!(covered, 300 * 1024 - 10_000 + 200 * 1024 + 400 * 1024);
     assert!(data == expected);
     assert!(data != code);
-    // The 400 KiB delta range is more than one record can describe.
-    assert!(records[3].len() >= 2);
+    // The 400 KiB delta range starts with its block, so it fills six cells
+    // and part of a seventh.
+    let lengths: Vec<_> = records[3].iter().map(|record| record.length).collect();
+    assert_eq!(lengths[..6], [FILTER_CELL; 6]);
+    assert_eq!(lengths[6..], [400 * 1024 - 6 * FILTER_CELL]);
     // The first member's tail is far into its file: converted from the
     // start of the run instead, its calls would come out differently.
     let (from_zero, _) = filtered_lz_member(
@@ -3887,6 +3893,60 @@ fn a_solid_filtered_member_matches_history_from_every_block() {
         against_history.len(),
         alone = alone.len(),
     );
+}
+
+/// The members after a filtered one match against its bytes as they were
+/// coded, which is what the decoder's window holds.
+#[test]
+fn members_after_a_filtered_one_decode() {
+    // A call, a jump and an ARM branch in every twelve bytes, so each filter
+    // changes them.
+    let code = |len: usize| -> Vec<u8> {
+        (0..len.div_ceil(12) as u32)
+            .flat_map(|at| {
+                let [low, high, ..] = (at % 251).to_le_bytes();
+                [0xe8, low, high, 0, 0, 0xe9, low, 1, 0, 0, 0x10, 0xeb]
+            })
+            .take(len)
+            .collect()
+    };
+    // One block, and several.
+    for len in [LZ_BLOCK_SIZE / 2, 3 * LZ_BLOCK_SIZE + 100] {
+        let data = code(len);
+        for kind in [
+            crate::FilterKind::E8,
+            crate::FilterKind::E8E9,
+            crate::FilterKind::Arm,
+            crate::FilterKind::Delta { channels: 3 },
+        ] {
+            let whole = [crate::FilterSpec::whole(kind)];
+            let part = [crate::FilterSpec::range(kind, 1200..len / 2)];
+            assert!(
+                *filtered_run_bytes(&data, &whole, 0, &Allowance::default()).unwrap() != *data,
+                "{kind:?} leaves the member alone"
+            );
+            for filters in [&whole, &part] {
+                let mut encoder = Unpack50Encoder::with_options(
+                    EncodeOptions::new(16).with_max_match_distance(1024 * 1024),
+                );
+                let mut decoder = Unpack50Decoder::new();
+                for (index, filters) in [Some(filters), None, None].into_iter().enumerate() {
+                    let packed = match filters {
+                        Some(filters) => encoder.encode_member_with_filters(&data, 0, filters),
+                        None => encoder.encode_member(&data, 0),
+                    }
+                    .unwrap();
+                    let decoded = decoder
+                        .decode_member(&packed, 0, len, index != 0, DecodeMode::Lz)
+                        .unwrap();
+                    assert!(
+                        decoded == data,
+                        "member {index} after {kind:?}, {len} bytes"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

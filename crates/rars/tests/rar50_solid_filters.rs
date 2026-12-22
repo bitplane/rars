@@ -6,7 +6,10 @@
 use crate::scratch;
 
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
-use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+use rars::{
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, Rar50Scratch,
+    WriterResources,
+};
 
 const KIB: usize = 1024;
 
@@ -60,13 +63,13 @@ fn members() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-fn write(policy: FilterPolicy, resources: &WriterResources) -> Vec<u8> {
+fn write(policy: FilterPolicy, solid: bool, resources: &WriterResources) -> Vec<u8> {
     let entries: Vec<_> = members()
         .into_iter()
         .map(|(name, data)| ArchiveEntry::new(name, EntrySource::from_bytes(data)))
         .collect();
     let mut features = FeatureSet::store_only();
-    features.solid = true;
+    features.solid = solid;
     let mut bytes = Vec::new();
     // Runs follow the dictionary, not the level, and level 2 still searches
     // filters for each run. Its lazy parse still packs the filtered archive
@@ -90,8 +93,8 @@ fn write(policy: FilterPolicy, resources: &WriterResources) -> Vec<u8> {
 fn a_solid_archive_filters_each_member_from_its_own_offset() {
     let root = scratch::case("rar50-solid-filters");
     let resources = WriterResources::default().with_temp_dir(&root);
-    let filtered = write(FilterPolicy::Auto, &resources);
-    let plain = write(FilterPolicy::None, &resources);
+    let filtered = write(FilterPolicy::Auto, true, &resources);
+    let plain = write(FilterPolicy::None, true, &resources);
 
     let archive = ArchiveReader::read(&filtered).unwrap();
     archive.test(None).unwrap();
@@ -116,7 +119,32 @@ fn a_solid_archive_filters_each_member_from_its_own_offset() {
             .num_threads(1)
             .build()
             .unwrap()
-            .install(|| write(FilterPolicy::Auto, &resources));
+            .install(|| write(FilterPolicy::Auto, true, &resources));
         assert!(one == filtered, "one thread packed differently");
+    }
+}
+
+/// A reader holds a filter record's bytes twice, so the longest record says
+/// how much filter memory an archive needs. A solid one needs no more.
+#[test]
+fn a_solid_archive_reads_within_the_filter_memory_of_a_plain_one() {
+    let root = scratch::case("rar50-solid-filter-memory");
+    let resources = WriterResources::default().with_temp_dir(&root);
+    let read = |archive: &[u8], limit| {
+        let policy = Rar50Scratch::new(&*root, 16 * 1024 * 1024).with_filter_memory_limit(limit);
+        ArchiveReader::read(archive).unwrap().test_with_options(
+            ArchiveReadOptions::new()
+                .with_max_rar50_buffered_member_bytes(1024)
+                .with_rar50_scratch(&policy),
+        )
+    };
+    for solid in [false, true] {
+        let archive = write(FilterPolicy::Auto, solid, &resources);
+        read(&archive, 128 * 1024).unwrap_or_else(|error| panic!("solid={solid}: {error}"));
+        // The limit is one the archive does reach.
+        assert_eq!(
+            read(&archive, 128 * 1024 - 1).unwrap_err().kind(),
+            rars::ErrorKind::ResourceLimit
+        );
     }
 }

@@ -2083,8 +2083,10 @@ pub(crate) fn choose_owned<S: OwnedSearch>(
 /// Progress is reported by encoder position, and the search walks the member
 /// several times over, so the reporter needs the total to scale by. What
 /// survives the screens is not knowable without doing the work, so this assumes
-/// one detectorless filter does, and that the x86 detector finds code and
-/// proposes its usual pair of specs.
+/// that the x86 detector finds code and proposes its usual pair of specs.
+///
+/// For RAR 5 at the levels that judge filters by trial encodes, the only
+/// search that reports progress through here.
 ///
 /// Deliberately does not run the detector to find out. This is called for every
 /// member before anything is compressed, and scanning here only to scan again
@@ -2108,13 +2110,6 @@ pub(crate) fn walk_bytes_for_kinds(data: &[u8], screened: u64, encoder_candidate
     // add nothing beyond their screens here.
     let table_screen = (sample * TABLE_ASSUMED_REGIONS).min(member) * 2;
     let screen = sample * (screened + 1) + x86_screen + table_screen;
-    // The unfiltered member, the x86 finalists, and one assumed screen
-    // survivor. When the sample is the whole member the screen encodes it the
-    // way the writer would, so the unfiltered member and the survivor are
-    // already counted in `screen`. That reads the sample rather than asking
-    // whether this format screens at full effort, which needs the caller's
-    // settings; RAR 5 is the only format that reports progress through here
-    // and it always does.
     if member > TRIAL_SPAN as u64 {
         // Past one span the trial ranks the filters on a window from each,
         // leaving out the unfiltered member, and only the winner is encoded.
@@ -2123,12 +2118,12 @@ pub(crate) fn walk_bytes_for_kinds(data: &[u8], screened: u64, encoder_candidate
             .sum::<u64>();
         return screen + windows * (1 + x86_finalists) + member * encoder_candidates;
     }
-    let finalists = if sample == member {
-        x86_finalists
-    } else {
-        2 + x86_finalists
-    };
-    screen + member * (finalists + encoder_candidates - 1)
+    // Within one span the trial encodes the whole member, unfiltered and under
+    // each finalist, and then the winner is encoded again at the caller's
+    // settings, which the screens and the trial don't use. Code seldom has a
+    // surviving kind beside the x86 pair, and a member that has only the
+    // survivor costs about as much, so the pair stands for both.
+    screen + member * (1 + x86_finalists + encoder_candidates)
 }
 
 /// The bytes a ranged delta filter covers: the member minus its edges, trimmed
