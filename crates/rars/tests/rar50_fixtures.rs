@@ -6164,6 +6164,43 @@ fn encrypted_headers_encrypt_the_comment_as_rar_does() {
     }
 }
 
+#[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
+fn reference_tool_accepts_header_encrypted_member_comments() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar70] {
+        for data_password in [None, Some(b"password".to_vec())] {
+            let label = format!("{version:?}-hp-file-comment-{}", data_password.is_some());
+            let mut builder = rars::Builder::new(version)
+                .password(Some(b"password".to_vec()))
+                .header_encryption(true)
+                .quick_open(true)
+                .comment(Some(b"archive note".to_vec()));
+            for name in [b"one.txt".as_slice(), b"two.txt"] {
+                builder
+                    .add_bytes(name.to_vec(), b"hello".repeat(50), None, None)
+                    .unwrap();
+                builder
+                    .set_file_comment(name, Some(b"file note".to_vec()))
+                    .unwrap();
+                builder
+                    .set_entry_encryption(name, data_password.clone(), None)
+                    .unwrap();
+            }
+            let bytes = builder.to_bytes().unwrap();
+            let Some(output) = reference_test_archive_with_password(&label, &bytes, "password")
+            else {
+                continue;
+            };
+            assert!(
+                output.status.success(),
+                "the reference tool rejected {label}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
 #[cfg(all(feature = "write", feature = "encryption"))]
 fn reference_test_archive_with_password(
     label: &str,

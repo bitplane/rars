@@ -872,19 +872,6 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
     ) -> Result<()> {
         let options = self.options;
         crate::write_stream::refuse_managed_memory(self.resources, options.target.family())?;
-        if let Some(password) = self.archive_comment_password {
-            if password.is_empty()
-                || self.archive_comment.is_none()
-                || !matches!(
-                    options.target,
-                    ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-                )
-            {
-                return Err(Error::InvalidArgument(
-                    "encrypted legacy archive comments require a password and RAR3/4 CMT output",
-                ));
-            }
-        }
         // A solid member continues the dictionary of the one before it, which a
         // copied member's packed data never filled.
         if options.features.solid && members.iter().any(|member| member.copied.is_some()) {

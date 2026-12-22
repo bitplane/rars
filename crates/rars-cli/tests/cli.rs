@@ -930,7 +930,6 @@ fn test_checks_the_data_area_of_a_redirection() {
             stderr(&output)
         );
         assert!(stdout(&output).contains("OK m1.txt\n"), "solid={solid}");
-        assert!(stderr(&output).contains("redirection entry 'm1.txt'"));
 
         let data = match rars::ArchiveReader::read_path(&path).unwrap() {
             rars::Archive::Rar50Plus(archive) => {
@@ -2639,17 +2638,12 @@ fn a_refused_member_is_named_in_the_error() {
 }
 
 #[test]
-fn test_reports_directory_entries_and_redirection_warnings() {
+fn test_reports_directory_entries_and_has_no_complaint_about_links() {
     let output = run(rars().arg("test").arg(fixture_rar50("wild/symlink.rar")));
     let stdout = stdout(&output);
     let stderr = stderr(&output);
     assert!(stdout.contains("OK dir/"), "{stdout}");
-    for name in ["symlink.txt", "dirlink"] {
-        assert!(
-            stderr.contains(&format!("redirection entry '{name}' is not recreated")),
-            "{stderr}"
-        );
-    }
+    assert!(!stderr.contains("warning"), "{stderr}");
 }
 
 #[cfg(unix)]
@@ -6391,6 +6385,16 @@ const REJECTED_COMBINATIONS: &[(&[&str], &str)] = &[
         &["--format", "rar15", "--volume-size", "1m", "--temp-dir", "."],
         "error: --temp-dir is not supported by --format rar15 (in a volume set); use --format rar14, \
          --format rar50 or --format rar70",
+    ),
+    // No format writes this filter in a volume set, so none is offered.
+    (
+        &["--format", "rar50", "--rgb-filter", "3", "--volume-size", "1m"],
+        "error: --rgb-filter is not supported by --format rar50",
+    ),
+    (
+        &["--format", "rar14", "--dict-size", "8m"],
+        "error: --dict-size is not supported by --format rar14; use --format rar50 \
+         or --format rar70",
     ),
     // Two filters have to be reported as the conflict they are. Asking which
     // one the format supports has no answer, and the two checks rank the flags

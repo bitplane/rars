@@ -26,8 +26,7 @@ use error::{CliError, CliResult};
 use input::add_inputs;
 use output::{
     damaged_member_warning, incomplete_member_warning, kept_broken_warning, print_ok_entry,
-    print_ok_name, restore_output_metadata, warn_archive_structure, warn_rar50_redirections,
-    OverwritePolicy,
+    print_ok_name, restore_output_metadata, warn_archive_structure, OverwritePolicy,
 };
 use password::{
     classify_rars_error, ensure_password_for_archives_extract, error_is_password_class,
@@ -867,7 +866,6 @@ fn test_volume_run(
     ensure_password_for_archives_extract(archives, password)?;
     refuse_wrong_password(paths, archives, password_bytes(password), read_options)?;
     if let [archive] = archives {
-        warn_rar50_redirections(archive);
         let options = read_options
             .options(password_bytes(password), scratch)
             .with_strict_member_sizes(true)
@@ -884,9 +882,6 @@ fn test_volume_run(
                 })
             })?;
     } else {
-        for archive in archives {
-            warn_rar50_redirections(archive);
-        }
         let options = read_options
             .options(password_bytes(password), scratch)
             .with_strict_member_sizes(true)
@@ -1497,70 +1492,73 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         .compressed(compress)
         .volumes(volume_size.is_some())
         .filtered(asked_filters.count() > 0 || auto_filter);
-    add_plan::reject_unsupported(
-        target,
+    let options = [
+        (rars::WriterOption::Feature(rars::Feature::Solid), solid),
+        (
+            rars::WriterOption::Feature(rars::Feature::HeaderEncryption),
+            header_encryption,
+        ),
+        (
+            rars::WriterOption::Feature(rars::Feature::QuickOpen),
+            quick_open,
+        ),
+        (
+            rars::WriterOption::Feature(rars::Feature::Blake2sp),
+            blake2sp,
+        ),
+        (
+            rars::WriterOption::DictionarySize,
+            dictionary_size.is_some(),
+        ),
+        (
+            rars::WriterOption::Filter,
+            asked_filters.count() > 0 || auto_filter,
+        ),
+        (rars::WriterOption::CompressionMethod, ppmd),
+        (
+            rars::WriterOption::RecoveryRecord,
+            recovery_percent.is_some(),
+        ),
+        (rars::WriterOption::VolumeSize, volume_size.is_some()),
+        (
+            rars::WriterOption::ArchiveComment,
+            archive_comment.is_some(),
+        ),
+        (rars::WriterOption::FileComment, file_comment.is_some()),
+        (rars::WriterOption::ArchiveMetadata, archive_name.is_some()),
+        (rars::WriterOption::Password, password.is_some()),
+        (rars::WriterOption::MemoryLimit, memory_limit.is_some()),
+        (rars::WriterOption::MaxMemory, max_memory.is_some()),
+        (rars::WriterOption::TempDir, temp_dir.is_some()),
+    ];
+    let request = add_plan::Request {
         shape,
-        &asked_filters,
-        &[
-            (rars::WriterOption::Feature(rars::Feature::Solid), solid),
-            (
-                rars::WriterOption::Feature(rars::Feature::HeaderEncryption),
-                header_encryption,
-            ),
-            (
-                rars::WriterOption::Feature(rars::Feature::QuickOpen),
-                quick_open,
-            ),
-            (
-                rars::WriterOption::Feature(rars::Feature::Blake2sp),
-                blake2sp,
-            ),
-            (
-                rars::WriterOption::DictionarySize,
-                dictionary_size.is_some(),
-            ),
-            (
-                rars::WriterOption::Filter,
-                asked_filters.count() > 0 || auto_filter,
-            ),
-            (rars::WriterOption::CompressionMethod, ppmd),
-            (
-                rars::WriterOption::RecoveryRecord,
-                recovery_percent.is_some(),
-            ),
-            (rars::WriterOption::VolumeSize, volume_size.is_some()),
-            (
-                rars::WriterOption::ArchiveComment,
-                archive_comment.is_some(),
-            ),
-            (rars::WriterOption::FileComment, file_comment.is_some()),
-            (rars::WriterOption::ArchiveMetadata, archive_name.is_some()),
-            (rars::WriterOption::Password, password.is_some()),
-            (rars::WriterOption::MemoryLimit, memory_limit.is_some()),
-            (rars::WriterOption::MaxMemory, max_memory.is_some()),
-            (rars::WriterOption::TempDir, temp_dir.is_some()),
-        ],
-    )?;
-    if let Some(size) = dictionary_size {
-        rars::write_plan::validate_dictionary_size(target, size as u64)
-            .map_err(|error| CliError::usage(error.to_string()))?;
-    }
-    // Before anything that asks which filter was requested: with two of them
-    // asked for, "which one" has no answer, and the two helpers rank them
-    // differently, so the format check would name a flag it had not looked at.
+        filters: asked_filters,
+        options: options
+            .into_iter()
+            .filter_map(|(option, wanted)| wanted.then_some(option))
+            .collect(),
+        dictionary_size: dictionary_size.map(|size| size as u64),
+        format_is_fixed: appending,
+    };
+    // What no format can do comes first, so that a refusal by one format can
+    // name others that will take the same flags.
     add_plan::reject_multiple_filters(&asked_filters)?;
-    add_plan::reject_unsupported_filter(target, &asked_filters)?;
-    add_plan::reject_filter_with_solid(target, &asked_filters, solid)?;
     if store {
         add_plan::reject_coding_without_compression(&asked_filters, auto_filter, ppmd)?;
     }
-    // A cross-flag rule rather than a capability: every format that encrypts
-    // headers needs the key to do it with.
     if header_encryption && password.is_none() {
         return Err(CliError::usage(
             "--encrypt-headers needs a --password to encrypt them with",
         ));
     }
+    add_plan::reject_unsupported(target, &request)?;
+    if let Some(size) = request.dictionary_size {
+        rars::write_plan::validate_dictionary_size(target, size)
+            .map_err(|error| CliError::usage(error.to_string()))?;
+    }
+    add_plan::reject_unsupported_filter(target, &request)?;
+    add_plan::reject_filter_with_solid(target, &asked_filters, solid)?;
     let family = target.family();
     // The RAR 1.3 writer splits a single packed payload, so its sets hold one member.
     let rar13_volumes = family == rars::ArchiveFamily::Rar13 && volume_size.is_some();
@@ -1651,7 +1649,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         for id in ids {
             builder.set_file_comment_by_id(id, Some(comment.clone()))?;
             if family == rars::ArchiveFamily::Rar50Plus && password.is_some() {
-                // The member's data is encrypted; its comment stays readable.
+                // Encrypted data leaves the comment readable; encrypted headers don't.
                 builder.set_entry_encryption_by_id(id, password.map(<[u8]>::to_vec), None)?;
             }
         }
@@ -1698,7 +1696,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
             |builder, path| builder.write_to_path_with_resources(path, &resources, Some(&progress)),
             |error| match error {
                 rars::Error::UnsupportedWriterOption { .. } => {
-                    add_plan::map_write_error(error, shape, &asked_filters)
+                    add_plan::map_write_error(error, &request)
                 }
                 other => other.into(),
             },
@@ -1727,7 +1725,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         written?;
         progress.finish("Archive written");
     } else {
-        written.map_err(|error| add_plan::map_write_error(error, shape, &asked_filters))?;
+        written.map_err(|error| add_plan::map_write_error(error, &request))?;
         progress.finish("100%");
     }
     eprintln!("created {}", archive_path.display());
@@ -2346,7 +2344,6 @@ mod tests {
     }
 
     use super::{display_text, parse_size, retry_hint};
-    use crate::output::redirection_warning;
     use crate::password::{error_needs_password, should_prompt_password};
     use crate::volumes::{infer_part_index, volume_part_path};
     use rars::Error;
@@ -2450,14 +2447,6 @@ mod tests {
     fn password_prompt_is_gated_on_terminal_stdin() {
         assert!(!should_prompt_password(false));
         assert!(should_prompt_password(true));
-    }
-
-    #[test]
-    fn redirection_warning_names_unsupported_rar5_entry() {
-        let warning = redirection_warning("link");
-
-        assert!(warning.contains("RAR 5 redirection entry 'link'"));
-        assert!(warning.contains("not recreated"));
     }
 
     #[test]

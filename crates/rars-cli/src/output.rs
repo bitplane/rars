@@ -27,22 +27,6 @@ pub(crate) fn print_engine_warnings(engine: &mut rars::extract_engine::ExtractEn
     }));
 }
 
-pub(crate) fn warn_rar50_redirections(archive: &DetectedArchive) {
-    let DetectedArchive::Rar50Plus(archive) = archive else {
-        return;
-    };
-    for file in archive.files().filter(|file| file.redirection.is_some()) {
-        eprintln!("{}", redirection_warning(file.name_lossy()));
-    }
-}
-
-pub(crate) fn redirection_warning(name: impl AsRef<str>) -> String {
-    format!(
-        "warning: RAR 5 redirection entry '{}' is not recreated; extraction treats only regular file payloads as writable output",
-        display_archive_text(name.as_ref())
-    )
-}
-
 pub(crate) fn incomplete_member_warning(volume: &Path, member: &rars::IncompleteMember) -> String {
     let missing = match member.missing {
         rars::MissingPart::Start => "its start is in a missing earlier volume",

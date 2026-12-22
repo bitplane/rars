@@ -354,3 +354,71 @@ fn member_comment_reads_apply_output_limits_and_cancellation() {
         );
     }
 }
+
+#[test]
+#[cfg(feature = "encryption")]
+fn encrypted_headers_encrypt_member_comments() {
+    const COMMENT: &[u8] = b"a comment that names what is in the member";
+    let secret = Some(b"secret".as_slice());
+    let contains_comment =
+        |bytes: &[u8]| bytes.windows(COMMENT.len()).any(|window| window == COMMENT);
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar70] {
+        let build = |header_encryption: bool, data_password: Option<&[u8]>| {
+            let mut builder = Builder::new(version)
+                .password(secret.map(Vec::from))
+                .header_encryption(header_encryption);
+            builder.add_directory(b"dir".to_vec(), None, None).unwrap();
+            builder
+                .add_bytes(b"file".to_vec(), b"payload ".repeat(500), None, None)
+                .unwrap();
+            for name in [b"dir".as_slice(), b"file"] {
+                builder
+                    .set_file_comment(name, Some(COMMENT.to_vec()))
+                    .unwrap();
+                builder
+                    .set_entry_encryption(name, data_password.map(Vec::from), None)
+                    .unwrap();
+            }
+            builder.to_bytes().unwrap()
+        };
+        for data_password in [None, secret] {
+            // The comment is stored, so its text is also its packed bytes.
+            assert!(contains_comment(&build(false, data_password)));
+
+            let bytes = build(true, data_password);
+            let check = |bytes: Vec<u8>| {
+                assert!(!contains_comment(&bytes), "{version:?}");
+                assert_eq!(
+                    ArchiveReader::read(&bytes).unwrap_err().kind(),
+                    ErrorKind::PasswordRequired
+                );
+                let archive = ArchiveReader::read_owned_with_options(
+                    bytes,
+                    ArchiveReadOptions::with_password(b"secret"),
+                )
+                .unwrap();
+                assert_eq!(archive.member_comment_encryption(), [true, true]);
+                assert_eq!(
+                    archive.member_comments(secret).unwrap(),
+                    [Some(COMMENT.to_vec()), Some(COMMENT.to_vec())]
+                );
+                assert_eq!(
+                    archive.members().nth(1).unwrap().meta.is_encrypted,
+                    data_password.is_some()
+                );
+                archive
+            };
+            let archive = check(bytes);
+            let (mut rewritten, payloads) = archive
+                .rewrite_builder(&[], ArchiveReadOptions::with_password(b"secret"), true)
+                .unwrap();
+            for payload in payloads {
+                let data = archive.read_member_at(payload.index, secret).unwrap();
+                rewritten
+                    .set_source_by_id(payload.id, rars::EntrySource::from_bytes(data.unwrap()))
+                    .unwrap();
+            }
+            check(rewritten.to_bytes().unwrap());
+        }
+    }
+}

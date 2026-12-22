@@ -287,7 +287,7 @@ pub(crate) struct AddArgs {
     /// Hard managed-allocation ceiling for RAR5/7, separate from estimated workspace
     #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
     pub max_memory: Option<usize>,
-    /// Directory for temporary compressed payloads (RAR 5+)
+    /// Directory for temporary compressed payloads (not RAR 1.5-4.x volumes)
     #[arg(long, value_name = "PATH")]
     pub temp_dir: Option<std::path::PathBuf>,
     /// Use solid compression (treats inputs as one continuous stream)
@@ -308,7 +308,7 @@ pub(crate) struct AddArgs {
     /// Archive name to embed in archive metadata service (RAR 5+)
     #[arg(long = "archive-name", value_name = "NAME")]
     pub archive_name: Option<String>,
-    /// Per-file comment (not RAR 3.x/4.x)
+    /// Per-file comment (not in volumes, nor with --encrypt-headers before RAR 5)
     #[arg(long = "file-comment", value_name = "TEXT")]
     pub file_comment: Option<String>,
     /// Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0-4.x volumes)
@@ -615,7 +615,7 @@ mod tests {
 pub(crate) struct DeleteArgs {
     #[command(flatten)]
     pub password: PasswordArgs,
-    /// Directory for temporary compressed payloads (RAR 5+)
+    /// Directory for temporary compressed payloads
     #[arg(long, value_name = "PATH")]
     pub temp_dir: Option<std::path::PathBuf>,
     /// Read more names from this file, one per line, like NAME arguments ("-" for stdin)

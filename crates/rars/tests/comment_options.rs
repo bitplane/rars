@@ -24,38 +24,48 @@ const FORMATS: [ArchiveVersion; 9] = [
 
 #[test]
 #[cfg(feature = "encryption")]
-fn legacy_encrypted_archive_comment_requires_comment_password_and_rar3_or_rar4() {
-    for (format, comment, password) in [
-        (ArchiveVersion::Rar30, None, b"secret".as_slice()),
-        (
-            ArchiveVersion::Rar30,
-            Some(b"comment".as_slice()),
-            b"".as_slice(),
-        ),
-        (
-            ArchiveVersion::Rar20,
-            Some(b"comment".as_slice()),
-            b"secret".as_slice(),
-        ),
-        (
-            ArchiveVersion::Rar29,
-            Some(b"comment".as_slice()),
-            b"secret".as_slice(),
-        ),
-    ] {
-        let mut builder = Builder::new(format)
-            .store(true)
-            .comment(comment.map(Vec::from))
-            .archive_comment_password(Some(password.to_vec()));
-        builder
-            .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
-            .unwrap();
-        let error = builder.to_bytes().unwrap_err();
-        assert_eq!(
-            error.kind(),
-            ErrorKind::InvalidArgument,
-            "{format:?}: {error}"
+fn a_comment_password_needs_a_comment_and_a_format_that_encrypts_one() {
+    for format in FORMATS {
+        let takes_one = !matches!(
+            format,
+            ArchiveVersion::Rar13
+                | ArchiveVersion::Rar14
+                | ArchiveVersion::Rar15
+                | ArchiveVersion::Rar20
+                | ArchiveVersion::Rar29
         );
+        for (comment, password, volume_size, accepted) in [
+            (Some("comment"), "secret", None, takes_one),
+            (None, "secret", None, false),
+            (Some("comment"), "", None, false),
+            (Some("comment"), "secret", Some(4096), false),
+            (None, "secret", Some(4096), false),
+        ] {
+            let mut builder = Builder::new(format)
+                .store(true)
+                .comment(comment.map(Into::into))
+                .archive_comment_password(Some(password.into()))
+                .volume_size(volume_size);
+            builder
+                .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
+                .unwrap();
+            let result = match volume_size {
+                Some(_) => builder.build_volumes(None).map(drop),
+                None => builder.to_bytes().map(drop),
+            };
+            let label = format!("{format:?} {comment:?} {password:?} {volume_size:?}");
+            match result {
+                Ok(()) => assert!(accepted, "{label}"),
+                Err(error) => {
+                    assert!(!accepted, "{label}: {error}");
+                    assert_eq!(error.kind(), ErrorKind::InvalidArgument, "{label}: {error}");
+                    assert!(
+                        error.to_string().contains("archive comment password"),
+                        "{label}: {error}"
+                    );
+                }
+            }
+        }
     }
 }
 

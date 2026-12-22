@@ -172,10 +172,10 @@ complete -c rars -n "__fish_rars_using_subcommand add" -l level -d 'Compression 
 complete -c rars -n "__fish_rars_using_subcommand add" -l dict-size -d 'Dictionary size (e.g. 4m, 128k; RAR 1.5+)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l memory-limit -d 'Maximum total compression working memory (default: 256m, plus 160m per thread past the first, up to a quarter of RAM or the cgroup limit on Linux)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l max-memory -d 'Hard managed-allocation ceiling for RAR5/7, separate from estimated workspace' -r
-complete -c rars -n "__fish_rars_using_subcommand add" -l temp-dir -d 'Directory for temporary compressed payloads (RAR 5+)' -r -F
+complete -c rars -n "__fish_rars_using_subcommand add" -l temp-dir -d 'Directory for temporary compressed payloads (not RAR 1.5-4.x volumes)' -r -F
 complete -c rars -n "__fish_rars_using_subcommand add" -l comment -d 'Archive-level comment' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l archive-name -d 'Archive name to embed in archive metadata service (RAR 5+)' -r
-complete -c rars -n "__fish_rars_using_subcommand add" -l file-comment -d 'Per-file comment (not RAR 3.x/4.x)' -r
+complete -c rars -n "__fish_rars_using_subcommand add" -l file-comment -d 'Per-file comment (not in volumes, nor with --encrypt-headers before RAR 5)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l recovery-percent -d 'Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0-4.x volumes)' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l volume-size -d 'Split archive into volumes of this size' -r
 complete -c rars -n "__fish_rars_using_subcommand add" -l delta-filter -d 'Delta filter with the given channel count (RAR 2.9+)' -r
@@ -217,10 +217,10 @@ complete -c rars -n "__fish_rars_using_subcommand a" -l level -d 'Compression le
 complete -c rars -n "__fish_rars_using_subcommand a" -l dict-size -d 'Dictionary size (e.g. 4m, 128k; RAR 1.5+)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l memory-limit -d 'Maximum total compression working memory (default: 256m, plus 160m per thread past the first, up to a quarter of RAM or the cgroup limit on Linux)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l max-memory -d 'Hard managed-allocation ceiling for RAR5/7, separate from estimated workspace' -r
-complete -c rars -n "__fish_rars_using_subcommand a" -l temp-dir -d 'Directory for temporary compressed payloads (RAR 5+)' -r -F
+complete -c rars -n "__fish_rars_using_subcommand a" -l temp-dir -d 'Directory for temporary compressed payloads (not RAR 1.5-4.x volumes)' -r -F
 complete -c rars -n "__fish_rars_using_subcommand a" -l comment -d 'Archive-level comment' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l archive-name -d 'Archive name to embed in archive metadata service (RAR 5+)' -r
-complete -c rars -n "__fish_rars_using_subcommand a" -l file-comment -d 'Per-file comment (not RAR 3.x/4.x)' -r
+complete -c rars -n "__fish_rars_using_subcommand a" -l file-comment -d 'Per-file comment (not in volumes, nor with --encrypt-headers before RAR 5)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l recovery-percent -d 'Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0-4.x volumes)' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l volume-size -d 'Split archive into volumes of this size' -r
 complete -c rars -n "__fish_rars_using_subcommand a" -l delta-filter -d 'Delta filter with the given channel count (RAR 2.9+)' -r
@@ -250,7 +250,7 @@ complete -c rars -n "__fish_rars_using_subcommand a" -s h -l help -d 'Print help
 complete -c rars -n "__fish_rars_using_subcommand a" -s V -l version -d 'Print version'
 complete -c rars -n "__fish_rars_using_subcommand delete" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand delete" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
-complete -c rars -n "__fish_rars_using_subcommand delete" -l temp-dir -d 'Directory for temporary compressed payloads (RAR 5+)' -r -F
+complete -c rars -n "__fish_rars_using_subcommand delete" -l temp-dir -d 'Directory for temporary compressed payloads' -r -F
 complete -c rars -n "__fish_rars_using_subcommand delete" -s T -l files-from -d 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)' -r -F
 complete -c rars -n "__fish_rars_using_subcommand delete" -l legacy-name-encoding -d 'Code page of the archive\'s legacy names without Unicode (e.g. cp437 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand delete" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r
@@ -261,7 +261,7 @@ complete -c rars -n "__fish_rars_using_subcommand delete" -s h -l help -d 'Print
 complete -c rars -n "__fish_rars_using_subcommand delete" -s V -l version -d 'Print version'
 complete -c rars -n "__fish_rars_using_subcommand d" -s p -l password -d 'Archive password (visible in process list — prefer --password-file or the TTY prompt)' -r
 complete -c rars -n "__fish_rars_using_subcommand d" -l password-file -d 'Read password from file ("-" for stdin); trailing newlines are stripped' -r -F
-complete -c rars -n "__fish_rars_using_subcommand d" -l temp-dir -d 'Directory for temporary compressed payloads (RAR 5+)' -r -F
+complete -c rars -n "__fish_rars_using_subcommand d" -l temp-dir -d 'Directory for temporary compressed payloads' -r -F
 complete -c rars -n "__fish_rars_using_subcommand d" -s T -l files-from -d 'Read more names from this file, one per line, like NAME arguments ("-" for stdin)' -r -F
 complete -c rars -n "__fish_rars_using_subcommand d" -l legacy-name-encoding -d 'Code page of the archive\'s legacy names without Unicode (e.g. cp437 or detect)' -r
 complete -c rars -n "__fish_rars_using_subcommand d" -l threads -d 'Worker threads for parallel compression and extraction (default: all available cores)' -r

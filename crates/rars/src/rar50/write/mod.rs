@@ -196,6 +196,8 @@ pub struct ServiceEntry {
     /// Service name, such as `CMT`, `ACL` or `STM`.
     pub name: Vec<u8>,
     pub data: Vec<u8>,
+    /// Encrypts the data. Without it a `CMT` record takes the header password
+    /// when headers are encrypted, and any other is stored in the clear.
     pub password: Option<Vec<u8>>,
 }
 
@@ -639,6 +641,14 @@ fn write_planned(
         matches!(extras.filter_policy, FilterPolicy::Explicit(_)),
     )?;
     checks()?;
+    if let Some(password) = extras.comment_password {
+        crate::write_plan::validate_comment_password(
+            options.target,
+            password,
+            extras.comment.is_some(),
+            shape,
+        )?;
+    }
     if let Some(percent) = extras.recovery_percent {
         validate_recovery_percent(percent)?;
     }
