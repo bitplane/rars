@@ -2184,14 +2184,9 @@ fn compress_whole_member(
         // encoder positions are scaled down to the member's share
         // of that total: many passes, one member's worth of
         // progress.
-        let walk = super::filter_policy_walk_bytes(
-            &data,
-            &plan.filter_policy,
-            plan.algorithm_version,
-            &plan.candidates,
-        )
-        .max(input_size)
-        .max(1);
+        let walk = super::filter_policy_walk_bytes(&data, &plan.filter_policy, &plan.candidates)
+            .max(input_size)
+            .max(1);
         let share =
             |bytes: u64| (u128::from(bytes) * u128::from(input_size) / u128::from(walk)) as u64;
         let mut reported = 0u64;
@@ -3222,15 +3217,7 @@ fn encode_block_job(
     debug_assert!(!job.history_pending);
     let coding = &plan.block_coding(allowance);
     let mut block_done = |bytes: usize| progress.advance(bytes as u64);
-    // The records were made under the job's own budget and the encoder charges
-    // this worker's, so they cross over as a copy.
-    let records = match &job.records {
-        Some(records) => Some(Buffer::try_collect(
-            records.iter().map(|block| Buffer::copied(block, allowance)),
-            allowance,
-        )?),
-        None => None,
-    };
+    let solid_records = job.records.take();
     let start = job.start;
     let mut window = std::mem::replace(&mut job.window, Buffer::new(allowance));
     let filtered = if job.filters.is_empty() {
@@ -3240,7 +3227,7 @@ fn encode_block_job(
     };
     let (cuts, records) = match &filtered {
         Some((cuts, records)) => (&cuts[..], Some(&records[..])),
-        None => (&boundaries[..], records.as_deref()),
+        None => (&boundaries[..], solid_records.as_deref()),
     };
     // A job's offset is in the stream its history comes from: its member, or
     // a solid chain.

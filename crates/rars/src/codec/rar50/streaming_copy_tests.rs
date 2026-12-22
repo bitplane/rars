@@ -85,7 +85,6 @@ fn streaming_matches_equal_scalar_with_history_pending_overlap_and_missing_histo
                         Buffer::from_vec(history.clone()),
                         pending_len + length,
                         32,
-                        32,
                     )
                     .unwrap();
                     let mut decoded = Vec::new();
@@ -122,7 +121,7 @@ fn streaming_match_crosses_both_wrapped_history_slices_and_multiple_flushes() {
     };
     assert!(!ring.as_slices().1.is_empty());
     let history = ring.to_vec();
-    let mut output = StreamingOutput::new(ring, count + 3, 16, 16).unwrap();
+    let mut output = StreamingOutput::new(ring, count + 3, 16).unwrap();
     let pending = [91, 92, 93];
     let mut decoded = Vec::new();
     let mut chunks = Vec::new();
@@ -155,7 +154,6 @@ fn streaming_match_stops_on_the_first_failed_flush() {
         Buffer::from_vec(b"abc".to_vec()),
         STREAM_FLUSH_THRESHOLD + 7,
         3,
-        3,
     )
     .unwrap();
     let mut calls = 0;
@@ -179,7 +177,7 @@ fn streaming_match_uses_only_its_admitted_pending_and_history_storage() {
     let mut history = Buffer::with_capacity(16, &budget).unwrap();
     history.extend_from_slice(b"abcdefghijklmnop").unwrap();
     let count = 2 * STREAM_FLUSH_THRESHOLD + 5;
-    let mut output = StreamingOutput::new(history, count, 16, 16).unwrap();
+    let mut output = StreamingOutput::new(history, count, 16).unwrap();
     let mut observed = 0;
     let mut sink = |chunk: DecodedChunk<'_>| {
         observed += match chunk {
@@ -248,7 +246,7 @@ fn stream_against_model(
     dictionary: usize,
 ) -> StreamedHistory {
     let start = model.len();
-    let mut output = StreamingOutput::new(history, output_size, dictionary, dictionary).unwrap();
+    let mut output = StreamingOutput::new(history, output_size, dictionary).unwrap();
     let mut decoded = Vec::new();
     let mut sink = |chunk: DecodedChunk<'_>| {
         append_chunk(&mut decoded, chunk);
@@ -312,13 +310,9 @@ fn streamed_output_matches_byte_model_after_a_leading_zero_run() {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
         // A literal zero and a distance-one match: the ring stores one byte.
         let mut model = vec![0; 70_000];
-        let mut zeros = StreamingOutput::new(
-            Buffer::new(&Allowance::default()),
-            model.len(),
-            dictionary,
-            dictionary,
-        )
-        .unwrap();
+        let mut zeros =
+            StreamingOutput::new(Buffer::new(&Allowance::default()), model.len(), dictionary)
+                .unwrap();
         let mut sink = |_: DecodedChunk<'_>| Ok::<(), Infallible>(());
         zeros.push(0, &mut sink).unwrap();
         zeros.copy_match(1, model.len() - 1, &mut sink).unwrap();

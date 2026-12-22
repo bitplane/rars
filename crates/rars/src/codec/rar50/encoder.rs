@@ -10,8 +10,6 @@ use crate::codec::byte_stats::byte_counts;
 use crate::codec::chain_links::ChainLinks;
 use crate::codec::huffman::{level_tokens_against, CodeTable, LevelToken};
 use crate::codec::lazy_parse::{self, MatchCandidate};
-#[cfg(test)]
-use std::io::Write;
 
 /// No finder looks for matches shorter than 4 bytes, so candidate positions are
 /// chained by a hash of their first 4 bytes. The shortest-path parse finds
@@ -21,6 +19,8 @@ type Rar50MatchFinder = match_finder::MatchFinder<4>;
 type Rar50TreeMatchFinder = match_finder::TreeMatchFinder;
 use match_finder::shared::StretchLinks;
 
+#[cfg(test)]
+mod collector_tests;
 mod seed;
 mod shared_tree;
 mod short_matches;
@@ -33,13 +33,7 @@ pub(crate) use shared_tree::{
 };
 use short_matches::{ShortMatches, ShortSearch};
 #[cfg(test)]
-use test_support::*;
-
-#[cfg(test)]
-fn test_links(input: &[u8]) -> ChainLinks {
-    ChainLinks::build(input, 0..input.len(), input.len(), &Allowance::default())
-        .expect("unlimited links allocation")
-}
+pub(crate) use test_support::*;
 
 const MAX_ENCODER_MATCH_OFFSET: usize = DEFAULT_DICTIONARY_SIZE;
 
@@ -156,11 +150,6 @@ impl BlockSplitter {
             self.accept_counted(counts, len);
         }
         extends
-    }
-
-    #[cfg(test)]
-    pub(crate) fn extends(&self, chunk: &[u8]) -> bool {
-        self.extends_counted(&byte_counts(chunk), chunk.len())
     }
 
     /// Whether the open block may take `len` bytes more, whatever they are.
@@ -696,203 +685,6 @@ pub fn encode_lz_member_with_options(
     encode_lz_member_with_history_and_options(data, &[], algorithm_version, options)
 }
 
-#[cfg(test)]
-pub(crate) fn encode_lz_member_with_options_and_progress(
-    data: &[u8],
-    algorithm_version: u8,
-    options: EncodeOptions,
-    progress: &mut dyn FnMut(usize) -> bool,
-) -> Result<Vec<u8>> {
-    encode_lz_member_inner(data, &[], algorithm_version, options, Some(progress))
-}
-
-#[cfg(test)]
-pub(crate) fn encode_lz_reader_to(
-    reader: &mut dyn Read,
-    input_size: u64,
-    output: &mut dyn Write,
-    algorithm_version: u8,
-    options: EncodeOptions,
-    block_size: usize,
-    progress: Option<&mut dyn FnMut(u64) -> bool>,
-) -> crate::Result<()> {
-    reader_to_with_allowance(
-        reader,
-        input_size,
-        output,
-        algorithm_version,
-        options,
-        block_size,
-        progress,
-        &Allowance::default(),
-    )
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn reader_to_with_allowance(
-    reader: &mut dyn Read,
-    input_size: u64,
-    output: &mut dyn Write,
-    algorithm_version: u8,
-    options: EncodeOptions,
-    block_size: usize,
-    mut progress: Option<&mut dyn FnMut(u64) -> bool>,
-    allowance: &Allowance,
-) -> crate::Result<()> {
-    if block_size == 0 {
-        return Err(crate::Error::InvalidHeader(
-            "RAR 5 streaming block size is zero",
-        ));
-    }
-    let block_size = block_size.min(MAX_COMPRESSED_BLOCK_OUTPUT);
-    let mut history = Buffer::new(allowance);
-    let mut chunk = Buffer::filled(input_size.min(block_size as u64) as usize, 0u8, allowance)?;
-    let mut block = Buffer::new(allowance);
-    let mut remaining = input_size;
-    let mut completed = 0u64;
-    let mut held: Option<Buffer<u8>> = None;
-    while remaining != 0 || held.is_some() {
-        // One chunk, then further chunks while the data is not moving, which is
-        // the cut [`BlockSplitter`] makes for the other two writers. Deciding
-        // needs the chunk in hand, so the one that ends a block is held over.
-        let mut splitter = BlockSplitter::new();
-        block.clear();
-        match held.take() {
-            Some(first) => block.extend_from_slice(&first)?,
-            None => {
-                let wanted = usize::try_from(remaining.min(block_size as u64))
-                    .map_err(|_| crate::Error::InvalidHeader("RAR 5 block size overflows usize"))?;
-                reader.read_exact(&mut chunk[..wanted])?;
-                remaining -= wanted as u64;
-                block.extend_from_slice(&chunk[..wanted])?;
-            }
-        }
-        splitter.accept(&block);
-        while remaining != 0 {
-            let wanted = usize::try_from(remaining.min(block_size as u64))
-                .map_err(|_| crate::Error::InvalidHeader("RAR 5 block size overflows usize"))?;
-            reader.read_exact(&mut chunk[..wanted])?;
-            remaining -= wanted as u64;
-            if !splitter.try_extend(&chunk[..wanted]) {
-                held = Some(Buffer::copied(&chunk[..wanted], allowance)?);
-                break;
-            }
-            block.extend_from_slice(&chunk[..wanted])?;
-        }
-        let (window, start) = member_window_with_allowance(&block, &history, options, allowance)?;
-        let packed = encode_lz_block_with_allowance(
-            &window,
-            start..window.len(),
-            MemberSearch::Fresh,
-            &[],
-            remaining == 0 && held.is_none(),
-            &BlockCoding::new(algorithm_version, options, allowance),
-            None,
-        )?;
-        drop(window);
-        output.write_all(&packed)?;
-        history.remember(&block, options.max_match_distance)?;
-        completed += block.len() as u64;
-        if progress
-            .as_deref_mut()
-            .is_some_and(|report| !report(completed))
-        {
-            return Err(crate::Error::Cancelled);
-        }
-    }
-    let mut trailing = [0u8; 1];
-    if reader.read(&mut trailing)? != 0 {
-        return Err(crate::Error::InvalidHeader(
-            "entry source size changed while compressing",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn encode_lz_streaming_block(
-    data: &[u8],
-    history: &[u8],
-    algorithm_version: u8,
-    options: EncodeOptions,
-    is_last: bool,
-) -> Result<Vec<u8>> {
-    encode_lz_block(
-        data,
-        history,
-        algorithm_version,
-        &[],
-        options,
-        is_last,
-        None,
-    )
-}
-
-/// Encode adjacent streaming blocks with one match finder seeded with the
-/// history, chosen as [`searches_tree`] chooses for a member.
-#[cfg(test)]
-pub(crate) fn encode_lz_streaming_blocks(
-    data: &[u8],
-    history: &[u8],
-    blocks: &[(usize, bool)],
-    algorithm_version: u8,
-    options: EncodeOptions,
-    block_done: Option<&mut dyn FnMut(usize) -> bool>,
-) -> Result<Vec<Vec<u8>>> {
-    streaming_blocks_with_allowance(
-        data,
-        history,
-        blocks,
-        algorithm_version,
-        options,
-        block_done,
-        &Allowance::default(),
-    )
-    .map(|outputs| outputs.into_iter().map(Buffer::into_vec).collect())
-}
-
-#[cfg(test)]
-pub(crate) fn streaming_blocks_with_allowance(
-    data: &[u8],
-    history: &[u8],
-    blocks: &[(usize, bool)],
-    algorithm_version: u8,
-    options: EncodeOptions,
-    block_done: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
-) -> Result<Buffer<Buffer<u8>>> {
-    streaming_blocks_with_records(
-        data,
-        history,
-        blocks,
-        None,
-        &BlockCoding::new(algorithm_version, options, allowance),
-        block_done,
-    )
-}
-
-#[cfg(test)]
-/// [`streaming_blocks_with_allowance`] over bytes already filtered in place by
-/// [`filter_streaming_blocks_in_place`], whose records these are, one list to
-/// a block. `history` is the window the decoder will hold, so it is filtered
-/// wherever the runs before were.
-pub(crate) fn streaming_blocks_with_records(
-    data: &[u8],
-    history: &[u8],
-    blocks: &[(usize, bool)],
-    records: Option<&[Buffer<EncodeFilter>]>,
-    coding: &BlockCoding<'_>,
-    block_done: Option<&mut dyn FnMut(usize) -> bool>,
-) -> Result<Buffer<Buffer<u8>>> {
-    // Refuse bad ranges before the window is allocated, as a caller's budget
-    // would otherwise report the allocation instead.
-    check_streaming_blocks(data.len(), blocks, records)?;
-    let (combined, start) =
-        member_window_with_allowance(data, history, coding.options, coding.allowance)?;
-    streaming_blocks_in_window(&combined, start, blocks, records, coding, block_done)
-}
-
 fn check_streaming_blocks(
     len: usize,
     blocks: &[(usize, bool)],
@@ -916,26 +708,6 @@ fn check_streaming_blocks(
         ));
     }
     Ok(())
-}
-
-/// [`streaming_blocks_with_records`] over one window that already holds the
-/// history and then the run, so a caller that owns both in one buffer is not
-/// copied into a third. The run starts at `start`; block ends are offsets into
-/// the run, as there. History further back than the match distance is ignored,
-/// as it is when the window is built from separate parts.
-#[cfg(test)]
-pub(crate) fn streaming_blocks_in_window(
-    window: &[u8],
-    start: usize,
-    blocks: &[(usize, bool)],
-    records: Option<&[Buffer<EncodeFilter>]>,
-    coding: &BlockCoding<'_>,
-    block_done: Option<&mut dyn FnMut(usize) -> bool>,
-) -> Result<Buffer<Buffer<u8>>> {
-    streaming_blocks_handing_on(
-        window, start, 0, None, false, blocks, records, coding, block_done,
-    )
-    .map(|(blocks, _)| blocks)
 }
 
 /// The tree a run is parsed on, and the index of its stretches where the
@@ -1098,18 +870,6 @@ impl HandedTree {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// How many handed-on trees this thread's runs have parsed on.
-    static ADOPTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// How many handed-on trees runs on this thread have parsed on.
-#[cfg(test)]
-pub(crate) fn adopted_trees() -> usize {
-    ADOPTED.get()
-}
-
 /// What a run that reaches back over `reach` positions holds, when it hands
 /// its tree on, besides what it parses with: the journal of its last descents
 /// ([`OptimalCollector::hand_on_from`]), and a tree that later runs can reach
@@ -1121,10 +881,16 @@ pub(crate) fn hand_on_workspace(options: EncodeOptions, reach: usize) -> u64 {
     (journal + tree(usize::MAX).saturating_sub(tree(reach))) as u64
 }
 
-/// [`streaming_blocks_in_window`] for a run of a member whose window starts
-/// `offset` into it. The run parses on `handed`, the tree the run before it
-/// handed on, where that can stand for the one it would seed, and with
-/// `hand_on` hands its own on where it can. The output does not change.
+/// Codes a run's blocks over one window that already holds the history and
+/// then the run, so a caller that owns both in one buffer is not copied into a
+/// third. The window starts `offset` into the member and the run at `start`
+/// in it; block ends are offsets into the run. History further back than the
+/// match distance is ignored. `records` are those of a run already filtered in
+/// place, one list to a block.
+///
+/// The run parses on `handed`, the tree the run before it handed on, where
+/// that can stand for the one it would seed, and with `hand_on` hands its own
+/// on where it can. The output does not change.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn streaming_blocks_handing_on(
     window: &[u8],
@@ -1170,7 +936,7 @@ pub(crate) fn streaming_blocks_handing_on(
     Ok((blocks, handed))
 }
 
-/// [`streaming_blocks_in_window`] for a run whose window is one job's part of
+/// [`streaming_blocks_handing_on`] for a run whose window is one job's part of
 /// a group's, with a finder handed out by the group's shared index.
 ///
 /// `window` must end where the run does and start where the group's index
@@ -1303,17 +1069,6 @@ pub fn encode_lz_member_with_history_and_options(
 fn rar50_filter(kind: crate::FilterKind) -> Result<Rar50Filter> {
     Rar50Filter::try_from(kind)
         .map_err(|_| Error::InvalidData("RAR 5 has no builtin type for this filter"))
-}
-
-/// Applies `filters` to a copy of `data`, returning the transformed bytes and
-/// the records that describe them.
-#[cfg(test)]
-pub(crate) fn filtered_lz_member(
-    data: &[u8],
-    filters: &[crate::FilterSpec],
-) -> Result<(Vec<u8>, Vec<EncodeFilter>)> {
-    filtered_member_with_allowance(data, filters, &Allowance::default())
-        .map(|(data, records)| (data.into_vec(), records.into_vec()))
 }
 
 /// The bytes a decoder's window holds after [`encode_filtered_run`] codes
@@ -2426,218 +2181,6 @@ struct OptimalCollector {
     scratch: ParseScratch,
 }
 
-#[test]
-fn packed_collector_preserves_frontiers_across_committed_interiors_and_blocks() {
-    let mut state = 0x5e91_d742_037b_a6cdu64;
-    let mut input = vec![0; 1024 * 1024];
-    for byte in &mut input {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        *byte = state as u8;
-    }
-    // Two blocks behind a long history, which keeps chains rather than a tree.
-    let start = input.len() - 2 * LZ_BLOCK_SIZE;
-    input.copy_within(0..LZ_BLOCK_SIZE, start);
-    input.copy_within(0..LZ_BLOCK_SIZE / 2, start + LZ_BLOCK_SIZE);
-    let allowance = Allowance::default();
-    let options = EncodeOptions {
-        max_match_distance: 4 * 1024 * 1024,
-        max_match_candidates: 128,
-        optimal_parse: true,
-        ..EncodeOptions::default()
-    };
-    let mut packed = OptimalCollector::with_allowance(&input, start, options, &allowance).unwrap();
-    assert!(matches!(&packed.finder, CollectorFinder::Packed(_)));
-    let mut ordinary = OptimalCollector {
-        finder: CollectorFinder::Chains(
-            member_finder_with_allowance(&input, start, options, &allowance).unwrap(),
-        ),
-        noise: NoiseScan::with_cells(start),
-        journal: None,
-        scratch: ParseScratch::new(&allowance),
-    };
-    for block in [
-        start..start + LZ_BLOCK_SIZE,
-        start + LZ_BLOCK_SIZE..start + 2 * LZ_BLOCK_SIZE,
-    ] {
-        let expected = ordinary.collect(&input, block.clone(), options).unwrap();
-        let actual = packed.collect(&input, block, options).unwrap();
-        assert_eq!(actual.starts.len(), expected.starts.len());
-        for (offset, (a, e)) in actual
-            .starts
-            .windows(2)
-            .zip(expected.starts.windows(2))
-            .enumerate()
-        {
-            let actual_runs = &actual.runs[a[0] as usize..a[1] as usize];
-            let expected_runs = &expected.runs[e[0] as usize..e[1] as usize];
-            assert!(
-                actual_runs.iter().copied().eq(expected_runs
-                    .iter()
-                    .copied()
-                    .filter(|&(length, _)| length >= 4)),
-                "legal frontier at position {offset}"
-            );
-        }
-    }
-    let small =
-        OptimalCollector::with_allowance(&input[..1024 * 1024 - 1], start, options, &allowance)
-            .unwrap();
-    assert!(matches!(&small.finder, CollectorFinder::Chains(_)));
-    let short_dictionary = EncodeOptions {
-        max_match_distance: 128 * 1024,
-        ..options
-    };
-    // A tail under a quarter of its history, so not a tree; and a window
-    // past twice the dictionary, so not the packed index.
-    let bounded = OptimalCollector::with_allowance(
-        &input,
-        input.len() - LZ_BLOCK_SIZE / 4,
-        short_dictionary,
-        &allowance,
-    )
-    .unwrap();
-    assert!(matches!(&bounded.finder, CollectorFinder::Chains(_)));
-}
-
-/// A run at least as long as the history behind it searches a tree, seeded
-/// with that history, and the tree then answers what one that had parsed the
-/// history itself would: same matches at every position of the run.
-#[test]
-fn a_seeded_tree_collects_what_a_tree_that_parsed_the_history_does() {
-    let mut state = 0x0b5e_55ed_7ee5_1234u64;
-    let mut input: Vec<u8> = (0..512 * 1024)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            // Few symbols, so chains and trees both get busy.
-            b"abcd"[(state % 4) as usize]
-        })
-        .collect();
-    // Long copies make the parse commit and step over their interiors, which
-    // the tree must still hold for the third copy to find the second.
-    input.copy_within(0..64 * 1024, 100 * 1024);
-    input.copy_within(100 * 1024..164 * 1024, 300 * 1024);
-    let options = EncodeOptions {
-        max_match_distance: 256 * 1024,
-        max_match_candidates: 32,
-        optimal_parse: true,
-        ..EncodeOptions::default()
-    }
-    .with_nice_match_length(64);
-    let allowance = Allowance::default();
-    let start = 256 * 1024;
-    assert!(searches_tree(input.len(), 0, options));
-    assert!(searches_tree(input.len(), start, options));
-    assert!(!searches_tree(start + 1024, start, options));
-
-    let mut seeded = OptimalCollector::with_allowance(&input, start, options, &allowance).unwrap();
-    assert!(matches!(&seeded.finder, CollectorFinder::Tree(..)));
-    let mut parsed = OptimalCollector::with_allowance(&input, 0, options, &allowance).unwrap();
-    for block in (0..start).step_by(LZ_BLOCK_SIZE) {
-        parsed
-            .collect(&input, block..block + LZ_BLOCK_SIZE, options)
-            .unwrap();
-    }
-    let mut found = 0;
-    for block in (start..input.len()).step_by(LZ_BLOCK_SIZE) {
-        let block = block..block + LZ_BLOCK_SIZE;
-        let expected = parsed.collect(&input, block.clone(), options).unwrap();
-        let actual = seeded.collect(&input, block, options).unwrap();
-        assert!(actual.starts[..] == expected.starts[..]);
-        assert!(actual.runs[..] == expected.runs[..]);
-        found += actual.runs.len();
-    }
-    assert!(found > 0);
-}
-
-/// A run's tree handed on to the next run of its member codes that run as
-/// the tree it would seed does, for a run whose window starts with the member
-/// and one a dictionary in, which takes the tree on again, and a filtered run
-/// coded on its own. Noise and long copies cross each seam, and the parse
-/// prices more than once.
-#[test]
-fn a_handed_tree_codes_the_next_run_as_a_seeded_one() {
-    const KIB: usize = 1024;
-    let run = 256 * KIB;
-    let mut state = 0x0b5e_55ed_7ee5_1234u64;
-    let mut next = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
-    let mut input: Vec<u8> = (0..3 * run)
-        .map(|_| b"abcd"[(next() % 4) as usize])
-        .collect();
-    for seam in [run, 2 * run] {
-        for byte in &mut input[seam - 20 * KIB..seam + 20 * KIB] {
-            *byte = next() as u8;
-        }
-        input.copy_within(seam - 100 * KIB..seam - 90 * KIB, seam - 5 * KIB);
-        input.copy_within(seam - 60 * KIB..seam - 59 * KIB, seam - 300);
-        input.copy_within(seam - 80 * KIB..seam - 79 * KIB, seam - 40);
-    }
-    let options = EncodeOptions {
-        max_match_distance: run,
-        max_match_candidates: 16,
-        optimal_parse: true,
-        ..EncodeOptions::default()
-    }
-    .with_nice_match_length(64)
-    .with_parse_passes(2);
-    let allowance = Allowance::default();
-    let blocks: Vec<(usize, bool)> = (1..=run / LZ_BLOCK_SIZE)
-        .map(|block| (block * LZ_BLOCK_SIZE, false))
-        .collect();
-    let code = |window: &[u8], start: usize, offset: usize, handed: Option<HandedTree>| {
-        streaming_blocks_handing_on(
-            window,
-            start,
-            offset,
-            handed,
-            true,
-            &blocks,
-            None,
-            &BlockCoding::new(0, options, &allowance),
-            None,
-        )
-        .unwrap()
-    };
-    let seeded = |window: &[u8], start: usize| {
-        streaming_blocks_in_window(
-            window,
-            start,
-            &blocks,
-            None,
-            &BlockCoding::new(0, options, &allowance),
-            None,
-        )
-        .unwrap()
-    };
-    let same = |a: &Buffer<Buffer<u8>>, b: &Buffer<Buffer<u8>>| {
-        a.iter()
-            .map(|block| &block[..])
-            .eq(b.iter().map(|block| &block[..]))
-    };
-    let adopted = adopted_trees();
-    let (first, handed) = code(&input[..run], 0, 0, None);
-    assert!(same(&first, &seeded(&input[..run], 0)));
-    let (second, handed) = code(&input[..2 * run], run, 0, handed);
-    assert!(same(&second, &seeded(&input[..2 * run], run)));
-    let (third, handed) = code(&input[run..], run, run, handed);
-    assert!(same(&third, &seeded(&input[run..], run)));
-    assert!(handed.is_some());
-    assert_eq!(adopted_trees() - adopted, 2);
-    // A tree is taken only by the run that starts where its own ended.
-    let (_, handed) = code(&input[..run], 0, 0, None);
-    let (_, handed) = code(&input[run..], run, run, handed);
-    assert!(handed.is_some());
-    assert_eq!(adopted_trees() - adopted, 2);
-}
-
 enum CollectorFinder {
     Packed(super::super::packed_chain::PackedMatchFinder),
 
@@ -2646,14 +2189,6 @@ enum CollectorFinder {
     /// [`measure_past_nice`] for which parses keep the stretches.
     Tree(Rar50TreeMatchFinder, Option<StretchLinks>),
     Chains(Rar50MatchFinder),
-}
-
-impl OptimalCollector {
-    #[cfg(test)]
-    fn new(combined: &[u8], start: usize, options: EncodeOptions) -> Self {
-        Self::with_allowance(combined, start, options, &Allowance::default())
-            .expect("unlimited collector allocation")
-    }
 }
 
 impl OptimalCollector {
@@ -3083,65 +2618,6 @@ fn member_window_with_allowance<'a>(
     Ok((MemberWindow::Owned(combined), history.len()))
 }
 
-/// One block, with its own history and its own finder. The member path shares
-/// a finder across blocks instead; this is for the callers that encode a block
-/// on its own, which are the filtered path and the tests.
-#[cfg(test)]
-fn encode_lz_block(
-    data: &[u8],
-    history: &[u8],
-    algorithm_version: u8,
-    initial_filters: &[EncodeFilter],
-    options: EncodeOptions,
-    is_last: bool,
-    progress: Option<&mut dyn FnMut(usize) -> bool>,
-) -> Result<Vec<u8>> {
-    let (combined, start) =
-        member_window_with_allowance(data, history, options, &Allowance::default())?;
-    encode_lz_block_in_window(
-        &combined,
-        start..combined.len(),
-        MemberSearch::Fresh,
-        algorithm_version,
-        initial_filters,
-        options,
-        is_last,
-        progress,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-fn encode_lz_block_in_window(
-    combined: &[u8],
-    block: std::ops::Range<usize>,
-    search: MemberSearch<'_>,
-    algorithm_version: u8,
-    initial_filters: &[EncodeFilter],
-    options: EncodeOptions,
-    is_last: bool,
-    progress: Option<&mut dyn FnMut(usize) -> bool>,
-) -> Result<Vec<u8>> {
-    let allowance = match &search {
-        MemberSearch::Fresh | MemberSearch::Lazy(_) => Allowance::default(),
-        MemberSearch::Optimal(collector) => match &collector.finder {
-            CollectorFinder::Packed(finder) => finder.allowance(),
-            CollectorFinder::Tree(finder, _) => finder.allowance(),
-            CollectorFinder::Chains(finder) => finder.allowance(),
-        },
-    };
-    encode_lz_block_with_allowance(
-        combined,
-        block,
-        search,
-        initial_filters,
-        is_last,
-        &BlockCoding::new(algorithm_version, options, &allowance),
-        progress,
-    )
-    .map(Buffer::into_vec)
-}
-
 fn encode_lz_block_with_allowance(
     combined: &[u8],
     block: std::ops::Range<usize>,
@@ -3213,23 +2689,6 @@ fn encode_lz_block_with_allowance(
         tokens.prepend(initial_filters.iter().copied().map(EncodeToken::Filter))?;
     }
     encode_token_block_with_allowance(tokens, algorithm_version, distance_size, is_last, allowance)
-}
-
-#[cfg(test)]
-fn encode_token_block(
-    tokens: &[EncodeToken],
-    algorithm_version: u8,
-    distance_size: usize,
-    is_last: bool,
-) -> Result<Vec<u8>> {
-    encode_token_block_with_allowance(
-        tokens,
-        algorithm_version,
-        distance_size,
-        is_last,
-        &Allowance::default(),
-    )
-    .map(Buffer::into_vec)
 }
 
 fn encode_token_block_with_allowance(
@@ -3761,10 +3220,9 @@ impl OptimalWorkspace {
     }
 }
 
-/// What a literal is assumed to cost before any block has been coded, in the
-/// same bit units [`estimated_match_cost`] reports. A literal is one main-table
-/// symbol out of 256 plus the odds that the table is skewed, so eight is the
-/// floor and nine is what real blocks measure.
+/// What a literal is assumed to cost before any block has been coded, in
+/// bits. A literal is one main-table symbol out of 256 plus the odds that the
+/// table is skewed, so eight is the floor and nine is what real blocks measure.
 const ESTIMATED_LITERAL_COST: i32 = 9;
 
 /// The price of a position no path has reached yet. Prices are signed so the
@@ -3784,8 +3242,8 @@ const OPTIMAL_PARSE_PASSES: usize = 3;
 const UNUSED_SYMBOL_COST: usize = 15;
 
 /// Prices a token against the code lengths a previous pass produced, which is
-/// what the block will really spend, rather than against the flat guess in
-/// [`estimated_match_cost`].
+/// what the block will really spend, rather than against the flat guess
+/// [`OptimalMatchPrices::new`] makes without them.
 struct TokenPrices<'a> {
     lengths: LengthSlices<'a>,
 }
@@ -4153,20 +3611,6 @@ impl MatchRunPrice<'_> {
             }
             offset = (offset + RELAX_GROUP).min(count - RELAX_GROUP);
         }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    fn cost(&self, length: usize) -> Option<i32> {
-        if self.last_length == Some(length) {
-            return Some(self.last_repeat);
-        }
-        let encoded = length.checked_sub(self.bonus)?;
-        if encoded < 2 {
-            return None;
-        }
-        debug_assert!(length <= MAX_ENCODER_MATCH_LENGTH);
-        Some(self.distance + i32::from(self.lengths[encoded]))
     }
 }
 
@@ -4797,9 +4241,8 @@ fn committed_tail(
 
 /// Prices every path through the block and keeps the cheapest, instead of
 /// taking the longest match at each position and checking one or two bytes
-/// ahead. Prices come from [`estimated_match_cost`], so this is only as good
-/// as that estimate, but it sees the whole block where lazy matching sees two
-/// bytes.
+/// ahead. Prices come from [`OptimalMatchPrices`], so this is only as good as
+/// those, but it sees the whole block where lazy matching sees two bytes.
 ///
 /// The repeated-distance discount depends on the path taken, which a forward
 /// pass does not know. Each node carries the whole four-slot distance memory
@@ -4814,30 +4257,6 @@ fn committed_tail(
 /// Does no searching of its own: `matches` holds what an [`OptimalCollector`]
 /// found at each position of this block, and prices never change what a
 /// search would find, so every pass prices the same collection.
-#[cfg(test)]
-fn optimal_tokens_in_workspace(
-    combined: &[u8],
-    block: Range<usize>,
-    options: EncodeOptions,
-    distance_size: usize,
-    prices: Option<&TokenPrices<'_>>,
-    matches: &BlockMatches,
-    workspace: &mut OptimalWorkspace,
-) -> Result<Buffer<EncodeToken>> {
-    let mut tokens = Buffer::new(&workspace.price.allowance());
-    price_optimal_tokens::<EncodeToken, false>(
-        combined,
-        block,
-        options,
-        distance_size,
-        prices,
-        matches,
-        workspace,
-        &mut tokens,
-    )?;
-    Ok(tokens)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn price_optimal_tokens<T: From<EncodeToken>, const BOUNDED: bool>(
     combined: &[u8],
@@ -4938,74 +4357,6 @@ fn price_optimal_tokens<T: From<EncodeToken>, const BOUNDED: bool>(
     }
     reversed.reverse();
     Ok(())
-}
-
-#[cfg(test)]
-fn encode_tokens_with_progress(
-    combined: &[u8],
-    block: std::ops::Range<usize>,
-    search: MemberSearch<'_>,
-    options: EncodeOptions,
-    distance_size: usize,
-    initial_filters: &[EncodeFilter],
-    progress: Option<&mut dyn FnMut(usize) -> bool>,
-) -> Result<Buffer<EncodeToken>> {
-    let allowance = match &search {
-        MemberSearch::Fresh | MemberSearch::Lazy(_) => Allowance::default(),
-        MemberSearch::Optimal(collector) => match &collector.finder {
-            CollectorFinder::Packed(finder) => finder.allowance(),
-            CollectorFinder::Tree(finder, _) => finder.allowance().clone(),
-            CollectorFinder::Chains(finder) => finder.allowance().clone(),
-        },
-    };
-    encode_tokens_with_allowance(
-        combined,
-        block,
-        search,
-        options,
-        distance_size,
-        initial_filters,
-        progress,
-        &allowance,
-    )
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn encode_tokens_with_allowance(
-    combined: &[u8],
-    block: std::ops::Range<usize>,
-    search: MemberSearch<'_>,
-    options: EncodeOptions,
-    distance_size: usize,
-    initial_filters: &[EncodeFilter],
-    progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &Allowance,
-) -> Result<Buffer<EncodeToken>> {
-    if options.optimal_parse {
-        encode_optimal_tokens(
-            combined,
-            block,
-            search,
-            options,
-            distance_size,
-            initial_filters,
-            progress,
-            allowance,
-            &mut None,
-        )
-        .map(|tokens| std::mem::replace(tokens, Buffer::new(allowance)))
-    } else {
-        lazy_tokens::<EncodeToken>(
-            combined,
-            block,
-            search,
-            options,
-            distance_size,
-            progress,
-            allowance,
-        )
-    }
 }
 
 /// Parses in the collector's [`ParseScratch`] when the member has one, and
@@ -5453,19 +4804,6 @@ fn lazy_match_decision(
     })
 }
 
-#[cfg(test)]
-fn best_match(
-    input: &[u8],
-    pos: usize,
-    end: usize,
-    links: &ChainLinks,
-    options: EncodeOptions,
-    state: &EncoderMatchState,
-    distance_size: usize,
-) -> Option<MatchCandidate> {
-    best_match_with(input, pos, end, links, options, state, distance_size, true)
-}
-
 /// The best match at `pos`, from the remembered distances and, when `chain`
 /// is set, the hash chain.
 #[allow(clippy::too_many_arguments)]
@@ -5559,8 +4897,9 @@ fn consider_match_candidate(
     .offer(best);
 }
 
+/// What the lazy and greedy parses assume a match costs, in bits.
 // Generic parsers can be instantiated in a different codegen unit. Keep the
-// estimate available for inlining into their per-length pricing loop.
+// estimate available for inlining into them.
 #[inline]
 fn estimated_match_cost(
     state: &EncoderMatchState,
@@ -5702,13 +5041,6 @@ fn arm_encode(data: &mut [u8], file_offset: u32) {
 
 type BitWriter = bit_writer::BitWriter<Buffer<u8>>;
 
-#[cfg(test)]
-fn encode_table_level_tokens(lengths: &[u8]) -> Vec<LevelToken> {
-    encode_table_level_tokens_with_allowance(lengths, &Allowance::default())
-        .unwrap()
-        .into_vec()
-}
-
 fn encode_table_level_tokens_with_allowance(
     lengths: &[u8],
     allowance: &Allowance,
@@ -5732,11 +5064,6 @@ fn encode_table_level_tokens_with_allowance(
 /// gives Kraft equality by construction once two symbols are in play. The
 /// near-uniform assignment also satisfies equality for any used-symbol count,
 /// adding a phantom code when only one symbol is used.
-#[cfg(test)]
-fn level_code_lengths_for_tokens(tokens: &[LevelToken]) -> [u8; LEVEL_TABLE_SIZE] {
-    level_code_lengths_with_allowance(tokens, &Allowance::default()).unwrap()
-}
-
 fn level_code_lengths_with_allowance(
     tokens: &[LevelToken],
     allowance: &Allowance,
@@ -5769,7 +5096,7 @@ fn level_code_lengths_with_allowance(
 }
 
 /// What a level code costs in bits: the lengths at the head of the table as
-/// [`write_level_lengths`] will write them, plus the tokens they code.
+/// [`try_write_level_lengths`] will write them, plus the tokens they code.
 ///
 /// The tokens' own extra bits are the same under either code and are left out.
 fn level_code_cost(
@@ -5798,11 +5125,6 @@ fn level_code_cost(
     bits + (0..LEVEL_TABLE_SIZE)
         .map(|symbol| usize::from(lengths[symbol]) * frequencies[symbol])
         .sum::<usize>()
-}
-
-#[cfg(test)]
-fn write_level_lengths(writer: &mut BitWriter, lengths: &[u8; LEVEL_TABLE_SIZE]) {
-    try_write_level_lengths(writer, lengths).unwrap();
 }
 
 fn try_write_level_lengths(writer: &mut BitWriter, lengths: &[u8; LEVEL_TABLE_SIZE]) -> Result<()> {

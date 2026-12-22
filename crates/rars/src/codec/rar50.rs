@@ -1338,9 +1338,7 @@ impl ReaderState {
             Buffer::new(&allowance),
         ));
         self.history_window = 0;
-        let Ok(mut output) =
-            StreamingOutput::new(history, declared, dictionary_size, dictionary_size)
-        else {
+        let Ok(mut output) = StreamingOutput::new(history, declared, dictionary_size) else {
             return;
         };
         output.stage.control = self.read_control.clone();
@@ -1425,9 +1423,8 @@ impl ReaderState {
         // The ring grows as decoded bytes arrive, so using the declared
         // dictionary here does not allocate a potentially huge RAR 7 window
         // up front. It does, however, retain every byte that a legal match may
-        // reference instead of silently truncating the window at 64 MiB.
-        let history_limit = dictionary_size;
-        let retained = self.history_window.min(history_limit);
+        // reference.
+        let retained = self.history_window.min(dictionary_size);
         let history = match self.streamed_history.take() {
             Some(mut history) => {
                 history.keep_newest(retained);
@@ -1445,8 +1442,7 @@ impl ReaderState {
         // The history is moved out. Keep the empty state consistent even
         // if streaming setup or decoding fails; callers checkpoint as needed.
         self.history_window = 0;
-        let mut output =
-            StreamingOutput::new(history, output_size, dictionary_size, history_limit)?;
+        let mut output = StreamingOutput::new(history, output_size, dictionary_size)?;
         output.stage.control = self.read_control.clone();
         output.stage.pass_through = checked && filters.is_some();
         #[cfg(all(
@@ -2112,7 +2108,6 @@ struct StreamingOutput {
     written: usize,
     output_limit: usize,
     dictionary_size: usize,
-    history_limit: usize,
     all_zero: bool,
 }
 
@@ -2121,14 +2116,13 @@ impl StreamingOutput {
         history: impl Into<StreamedHistory>,
         output_limit: usize,
         dictionary_size: usize,
-        history_limit: usize,
     ) -> Result<Self> {
         let mut ring = history.into();
-        ring.keep_newest(history_limit);
-        let max_capacity = history_limit.saturating_add(STREAM_SLACK);
+        ring.keep_newest(dictionary_size);
+        let max_capacity = dictionary_size.saturating_add(STREAM_SLACK);
         // A reset can leave a large ring under a smaller dictionary.
         if ring.allocated()
-            > reader_history_limit(ring.bytes.is_limited(), history_limit)
+            > reader_history_limit(ring.bytes.is_limited(), dictionary_size)
                 .saturating_add(STREAM_SLACK)
         {
             ring.relocate(ring.len + STREAM_SLACK)?;
@@ -2145,7 +2139,6 @@ impl StreamingOutput {
             written: 0,
             output_limit,
             dictionary_size,
-            history_limit,
         })
     }
 
@@ -2313,7 +2306,7 @@ impl StreamingOutput {
     /// zero, so they can sit before the stored ones.
     fn imply_zeroes(&mut self, count: usize) {
         debug_assert!(self.all_zero);
-        let room = self.history_limit.saturating_sub(self.ring.window());
+        let room = self.dictionary_size.saturating_sub(self.ring.window());
         self.ring.zeros += count.min(room);
     }
 
@@ -2449,7 +2442,7 @@ impl StreamingOutput {
             if self.ring.end == self.ring.capacity() {
                 self.ring.end = 0;
             }
-            self.ring.keep_newest(self.history_limit);
+            self.ring.keep_newest(self.dictionary_size);
         }
         Ok(())
     }
@@ -2541,7 +2534,7 @@ impl StreamingOutput {
                 sink,
             )?;
             self.pending = 0;
-            self.ring.keep_newest(self.history_limit);
+            self.ring.keep_newest(self.dictionary_size);
         }
         if self.ring.end == self.ring.capacity() {
             self.ring.end = 0;

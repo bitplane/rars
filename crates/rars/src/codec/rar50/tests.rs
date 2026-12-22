@@ -4795,7 +4795,7 @@ fn zero_fills_a_zero_distance_match_in_both_outputs() {
         .unwrap();
     assert_eq!(buffered, b"A\0\0\0");
 
-    let mut streaming = StreamingOutput::new(Buffer::from_vec(b"A".to_vec()), 3, 1, 1).unwrap();
+    let mut streaming = StreamingOutput::new(Buffer::from_vec(b"A".to_vec()), 3, 1).unwrap();
     let mut decoded = Vec::new();
     streaming
         .copy_match(0, 3, &mut |chunk| {
@@ -5590,7 +5590,6 @@ fn streaming_match_output_propagates_sink_failures() {
         Buffer::new(&Allowance::default()),
         STREAM_FLUSH_THRESHOLD,
         2,
-        2,
     )
     .unwrap();
     assert!(matches!(
@@ -5598,7 +5597,7 @@ fn streaming_match_output_propagates_sink_failures() {
         Err(StreamDecodeError::Sink("sink"))
     ));
 
-    let mut zero_flush = StreamingOutput::new(Buffer::new(&Allowance::default()), 2, 2, 2).unwrap();
+    let mut zero_flush = StreamingOutput::new(Buffer::new(&Allowance::default()), 2, 2).unwrap();
     zero_flush
         .push(b'A', &mut |_chunk| Ok::<(), &str>(()))
         .unwrap();
@@ -5607,7 +5606,7 @@ fn streaming_match_output_propagates_sink_failures() {
         Err(StreamDecodeError::Sink("sink"))
     ));
 
-    let mut zero_chunk = StreamingOutput::new(Buffer::from_vec(vec![0]), 1, 2, 2).unwrap();
+    let mut zero_chunk = StreamingOutput::new(Buffer::from_vec(vec![0]), 1, 2).unwrap();
     assert!(matches!(
         zero_chunk.push_zeroes(1, &mut |_chunk| Err("sink")),
         Err(StreamDecodeError::Sink("sink"))
@@ -5616,7 +5615,6 @@ fn streaming_match_output_propagates_sink_failures() {
     let mut copied = StreamingOutput::new(
         Buffer::new(&Allowance::default()),
         STREAM_FLUSH_THRESHOLD,
-        2,
         2,
     )
     .unwrap();
@@ -5821,7 +5819,7 @@ fn streaming_output_rejects_overruns_without_partial_emission() {
         Ok::<(), std::convert::Infallible>(())
     };
 
-    let mut literal = StreamingOutput::new(Buffer::new(&Allowance::default()), 1, 1, 1).unwrap();
+    let mut literal = StreamingOutput::new(Buffer::new(&Allowance::default()), 1, 1).unwrap();
     literal.push(b'A', &mut sink).unwrap();
     assert!(matches!(
         literal.push(b'B', &mut sink),
@@ -5833,7 +5831,7 @@ fn streaming_output_rejects_overruns_without_partial_emission() {
     assert_eq!(&*emitted.borrow(), b"A");
 
     emitted.borrow_mut().clear();
-    let mut repeated = StreamingOutput::new(Buffer::new(&Allowance::default()), 1, 1, 1).unwrap();
+    let mut repeated = StreamingOutput::new(Buffer::new(&Allowance::default()), 1, 1).unwrap();
     assert!(matches!(
         repeated.push_repeated(b'B', 2, &mut sink),
         Err(StreamDecodeError::Decode(Error::InvalidData(
@@ -5843,7 +5841,7 @@ fn streaming_output_rejects_overruns_without_partial_emission() {
     assert_eq!(repeated.written(), 0);
     assert!(emitted.borrow().is_empty());
 
-    let mut zeroes = StreamingOutput::new(Buffer::from_vec(vec![0]), 1, 1, 1).unwrap();
+    let mut zeroes = StreamingOutput::new(Buffer::from_vec(vec![0]), 1, 1).unwrap();
     assert!(matches!(
         zeroes.push_zeroes(2, &mut sink),
         Err(StreamDecodeError::Decode(Error::InvalidData(
@@ -5859,7 +5857,7 @@ fn streaming_output_rejects_overruns_without_partial_emission() {
 
 #[test]
 fn virtual_zero_history_does_not_overallocate_a_tiny_dictionary() {
-    let mut output = StreamingOutput::new(Buffer::from_vec(vec![0]), 100_000, 1, 1).unwrap();
+    let mut output = StreamingOutput::new(Buffer::from_vec(vec![0]), 100_000, 1).unwrap();
     let mut emitted = 0;
     output
         .copy_match(1, 100_000, &mut |chunk| {
@@ -5879,7 +5877,7 @@ fn virtual_zero_history_does_not_overallocate_a_tiny_dictionary() {
 fn ring_growth_refusal_releases_streaming_charge() {
     let budget = Allowance::refusing(0);
     {
-        let mut output = StreamingOutput::new(Buffer::new(&budget), 3, 1, 1).unwrap();
+        let mut output = StreamingOutput::new(Buffer::new(&budget), 3, 1).unwrap();
         let mut emitted = 0;
         let error = output
             .push(7, &mut |_| {
@@ -5901,8 +5899,8 @@ fn streaming_flush_preserves_dictionary_tail_with_excess_allocation_capacity() {
     // public contract permits this even though this host allocates exactly.
     let mut history = Vec::with_capacity(8);
     history.extend_from_slice(b"ABC");
-    let mut output = StreamingOutput::new(Buffer::from_vec(history), 1, 3, 3).unwrap();
-    assert!(output.ring.allocated() > output.history_limit);
+    let mut output = StreamingOutput::new(Buffer::from_vec(history), 1, 3).unwrap();
+    assert!(output.ring.allocated() > output.dictionary_size);
     let mut emitted = Vec::new();
     let mut sink = |chunk: DecodedChunk<'_>| {
         let DecodedChunk::Bytes(bytes) = chunk else {
@@ -6033,14 +6031,14 @@ fn unstored_zeros_stay_in_the_window_for_the_next_solid_member() {
         Ok::<(), std::convert::Infallible>(())
     };
     // One stored zero and seven the ring never holds.
-    let mut first = StreamingOutput::new(Buffer::new(&Allowance::default()), 8, 64, 64).unwrap();
+    let mut first = StreamingOutput::new(Buffer::new(&Allowance::default()), 8, 64).unwrap();
     first.push(0, &mut sink).unwrap();
     first.copy_match(1, 7, &mut sink).unwrap();
     first.finish(&mut sink).unwrap();
     let history = first.into_history();
     assert_eq!(history.window(), 8);
 
-    let mut second = StreamingOutput::new(history, 8, 64, 64).unwrap();
+    let mut second = StreamingOutput::new(history, 8, 64).unwrap();
     second.push_literals(b"ABCD", &mut sink).unwrap();
     // Starts three zeros back from the data and runs into it.
     second.copy_match(7, 4, &mut sink).unwrap();
@@ -6057,7 +6055,7 @@ fn unstored_zeros_stay_in_the_window_for_the_next_solid_member() {
 
 #[test]
 fn streaming_zero_history_emits_large_match_without_materializing_it() {
-    let mut output = StreamingOutput::new(Buffer::from_vec(vec![0, 0]), 100_000, 2, 2).unwrap();
+    let mut output = StreamingOutput::new(Buffer::from_vec(vec![0, 0]), 100_000, 2).unwrap();
     let mut chunks = Vec::new();
     output
         .copy_match(2, 100_000, &mut |chunk| {
@@ -6079,7 +6077,7 @@ fn streaming_zero_history_emits_large_match_without_materializing_it() {
 #[test]
 fn streaming_match_keeps_its_window_across_flushes() {
     let count = STREAM_FLUSH_THRESHOLD + 11;
-    let mut output = StreamingOutput::new(Buffer::from_vec(b"abc".to_vec()), count, 3, 3).unwrap();
+    let mut output = StreamingOutput::new(Buffer::from_vec(b"abc".to_vec()), count, 3).unwrap();
     let mut decoded = Vec::new();
     let mut sink = |chunk: DecodedChunk<'_>| {
         match chunk {
@@ -6113,8 +6111,7 @@ fn streaming_window_accepts_match_beyond_old_64_mib_cap() {
     const OLD_STREAM_HISTORY_LIMIT: usize = 64 * 1024 * 1024;
     let distance = OLD_STREAM_HISTORY_LIMIT + 1;
     let history = vec![b'A'; distance];
-    let mut output =
-        StreamingOutput::new(Buffer::from_vec(history), 1, distance, distance).unwrap();
+    let mut output = StreamingOutput::new(Buffer::from_vec(history), 1, distance).unwrap();
     let mut decoded = Vec::new();
 
     output
@@ -6145,7 +6142,7 @@ fn streaming_window_accepts_match_beyond_old_64_mib_cap() {
 
 #[test]
 fn streaming_window_zero_fills_match_beyond_declared_dictionary() {
-    let mut output = StreamingOutput::new(Buffer::from_vec(vec![b'A'; 8]), 1, 7, 8).unwrap();
+    let mut output = StreamingOutput::new(Buffer::from_vec(vec![b'A'; 8]), 1, 7).unwrap();
     let mut decoded = Vec::new();
 
     output
