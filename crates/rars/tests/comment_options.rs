@@ -70,6 +70,139 @@ fn bytes(format: ArchiveVersion, comment: Option<&[u8]>, encrypted: bool) -> Vec
     builder.to_bytes().unwrap()
 }
 
+/// Where the archive comment's data lies in a CMT service, and whether it is encrypted.
+#[cfg(feature = "encryption")]
+fn comment_service(archive: &Archive) -> (std::ops::Range<usize>, bool) {
+    match archive {
+        Archive::Rar15To40(archive) => archive
+            .new_subs()
+            .find(|sub| sub.kind == rars::rar15_40::NewSubKind::ArchiveComment)
+            .map(|sub| (sub.file.packed_range.clone(), sub.file.is_encrypted())),
+        Archive::Rar50Plus(archive) => archive
+            .services()
+            .find(|service| service.name == b"CMT")
+            .map(|service| (service.block.data_range.clone(), service.encrypted)),
+        _ => None,
+    }
+    .expect("the archive has a CMT service")
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn encrypted_headers_encrypt_the_archive_comment() {
+    const COMMENT: &[u8] = b"a comment that names what is in the archive";
+    let password = Some(b"secret".as_slice());
+    let contains =
+        |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).any(|window| window == part);
+    let read = |bytes: &[u8]| {
+        ArchiveReader::read_with_options(bytes, ArchiveReadOptions::with_password(b"secret"))
+            .unwrap()
+    };
+    for format in [
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar30,
+        ArchiveVersion::Rar40,
+        ArchiveVersion::Rar50,
+        ArchiveVersion::Rar70,
+    ] {
+        let plain = bytes(format, Some(COMMENT), false);
+        let (range, encrypted) = comment_service(&read(&plain));
+        assert!(!encrypted, "{format:?}");
+        let packed = &plain[range];
+        let check = |bytes: &[u8], label: &str| {
+            assert!(!contains(bytes, COMMENT), "{format:?} {label}");
+            assert!(!contains(bytes, packed), "{format:?} {label}");
+            let archive = read(bytes);
+            assert!(comment_service(&archive).1, "{format:?} {label}");
+            assert_eq!(
+                archive.comment(password).unwrap().as_deref(),
+                Some(COMMENT),
+                "{format:?} {label}"
+            );
+            assert_eq!(
+                ArchiveReader::read(bytes).unwrap_err().kind(),
+                ErrorKind::PasswordRequired,
+                "{format:?} {label}"
+            );
+            archive
+                .test_comment_with_options(ArchiveReadOptions::with_password(b"secret"))
+                .unwrap();
+            archive
+        };
+        for (label, store, members_encrypted) in [
+            ("stored", true, true),
+            ("compressed", false, true),
+            ("plain members", false, false),
+        ] {
+            let mut builder = Builder::new(format)
+                .store(store)
+                .password(password.map(Vec::from))
+                .header_encryption(true)
+                .comment(Some(COMMENT.to_vec()));
+            builder
+                .add_bytes(b"file".to_vec(), b"payload ".repeat(500), None, None)
+                .unwrap();
+            if !members_encrypted {
+                builder.set_entry_encryption(b"file", None, None).unwrap();
+            }
+            let archive = check(&builder.to_bytes().unwrap(), label);
+
+            let mut kept = archive.preserving_builder(password).unwrap();
+            kept.add_bytes(b"other".to_vec(), b"payload".to_vec(), None, None)
+                .unwrap();
+            let kept = kept.comment(archive.comment(password).unwrap());
+            check(&kept.to_bytes().unwrap(), &format!("{label}, rewritten"));
+        }
+
+        if format.family() == rars::ArchiveFamily::Rar15To40 {
+            for store in [true, false] {
+                let mut builder = Builder::new(format)
+                    .store(store)
+                    .password(password.map(Vec::from))
+                    .header_encryption(true)
+                    .comment(Some(COMMENT.to_vec()))
+                    .volume_size(Some(1024));
+                builder
+                    .add_bytes(
+                        b"file".to_vec(),
+                        crate::data::xorshift(4000, 0x9e37_79b9),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let volumes = builder.build_volumes(None).unwrap();
+                assert!(volumes.len() > 1);
+                check(&volumes[0], "volumes");
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn a_comment_password_wins_over_the_header_password() {
+    for format in [ArchiveVersion::Rar30, ArchiveVersion::Rar40] {
+        let mut builder = Builder::new(format)
+            .password(Some(b"headers".to_vec()))
+            .header_encryption(true)
+            .comment(Some(b"comment".to_vec()))
+            .archive_comment_password(Some(b"secret".to_vec()));
+        builder
+            .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
+            .unwrap();
+        let archive = ArchiveReader::read_owned_with_options(
+            builder.to_bytes().unwrap(),
+            ArchiveReadOptions::with_password(b"headers"),
+        )
+        .unwrap();
+        assert_eq!(
+            archive.comment(Some(b"secret")).unwrap().as_deref(),
+            Some(b"comment".as_slice())
+        );
+        assert!(archive.comment(Some(b"headers")).is_err(), "{format:?}");
+    }
+}
+
 fn assert_limits(archive: &Archive, expected: &[u8], password: Option<&[u8]>) {
     let defaults = ArchiveReadOptions::with_optional_password(password);
     assert_eq!(

@@ -394,7 +394,9 @@ pub fn write_streaming_volumes_with_progress(
 pub struct ArchiveExtras<'a> {
     /// Archive comment, stored as a `CMT` service record.
     pub comment: Option<&'a [u8]>,
-    /// Encrypts the comment. Without it the comment is stored in the clear.
+    /// Encrypts the comment with a password of its own. Without it the comment
+    /// takes the header password when headers are encrypted, and is otherwise
+    /// stored in the clear.
     pub comment_password: Option<&'a [u8]>,
     /// Password for encrypted headers, including archives without members.
     /// When omitted, uses the shared member password. When supplied, must

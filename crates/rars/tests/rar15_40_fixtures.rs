@@ -7514,12 +7514,23 @@ fn reference_tool_accepts_rar29_header_encrypted_archives_and_volumes() {
 
 #[test]
 #[cfg(all(feature = "write", feature = "encryption"))]
-fn reference_tool_accepts_rar29_header_encrypted_comments() {
-    let comment = b"rar29 encrypted archive note\r\n";
+fn reference_tool_accepts_header_encrypted_comments() {
+    for target in [
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar30,
+        ArchiveVersion::Rar40,
+    ] {
+        reference_tool_accepts_header_encrypted_comments_of(target);
+    }
+}
+
+#[cfg(all(feature = "write", feature = "encryption"))]
+fn reference_tool_accepts_header_encrypted_comments_of(target: ArchiveVersion) {
+    let comment = b"encrypted archive note\r\n";
     let data = data::xorshift(6000, 0x9e37_79b9);
     let mut features = FeatureSet::store_only();
     features.header_encryption = true;
-    let options = WriterOptions::new(ArchiveVersion::Rar29, features);
+    let options = WriterOptions::new(target, features);
     let entry = FileEntry {
         name: b"member.bin",
         data: &data,
@@ -7527,7 +7538,7 @@ fn reference_tool_accepts_rar29_header_encrypted_comments() {
         ..ENTRY
     };
     let mut cases = vec![(
-        "rar29-hp-comment-single".to_owned(),
+        format!("{target:?}-hp-comment-single"),
         vec![write_compressed_archive_with_comment(&[entry], options, Some(comment)).unwrap()],
     )];
     for (name, coding) in [
@@ -7553,7 +7564,7 @@ fn reference_tool_accepts_rar29_header_encrypted_comments() {
         .unwrap();
         let volumes = sink.take();
         assert!(volumes.len() > 1, "{name}");
-        cases.push((format!("rar29-hp-comment-volumes-{name}"), volumes));
+        cases.push((format!("{target:?}-hp-comment-volumes-{name}"), volumes));
     }
     for (label, volumes) in cases {
         let parts: Vec<&[u8]> = volumes.iter().map(Vec::as_slice).collect();
@@ -7567,7 +7578,7 @@ fn reference_tool_accepts_rar29_header_encrypted_comments() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
-            stdout.contains("rar29 encrypted archive note"),
+            stdout.contains("encrypted archive note"),
             "{label}: {stdout}"
         );
     }

@@ -4458,8 +4458,12 @@ mod tests {
             let archive = parse(usize::MAX, None).unwrap();
             assert_eq!(archive.blocks, expected.blocks);
             assert_eq!(
-                archive.archive_comment().unwrap(),
-                expected.archive_comment().unwrap()
+                archive
+                    .archive_comment_with_password(options.password)
+                    .unwrap(),
+                expected
+                    .archive_comment_with_password(options.password)
+                    .unwrap()
             );
             let count = operations.load(Ordering::Relaxed);
             let cancelled = crate::ReadCancellation::new();

@@ -930,9 +930,8 @@ impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
         } else {
             None
         };
-        self.archive_comment_password = self
-            .archive_comment_password
-            .or(header_comment_password(options.target, header_password));
+        // RAR encrypts the comment whenever headers are encrypted.
+        self.archive_comment_password = self.archive_comment_password.or(header_password);
         self.header_key = header_password.map(HeaderKey::derive).transpose()?;
         self.coding = self.coding.at_level(options.compression_level).clone();
         self.stream_above = output.stream_above;
@@ -5407,14 +5406,6 @@ fn uses_old_style_archive_comment(target: ArchiveVersion) -> bool {
     matches!(target, ArchiveVersion::Rar15 | ArchiveVersion::Rar20)
 }
 
-/// RAR 2.9-format builds encrypt the comment whenever headers are encrypted.
-fn header_comment_password(
-    target: ArchiveVersion,
-    header_password: Option<&[u8]>,
-) -> Option<&[u8]> {
-    header_password.filter(|_| target == ArchiveVersion::Rar29)
-}
-
 /// RAR 2.9-format builds put CMT before anything else, as old-style comments must be.
 fn write_lead(
     out: &mut dyn Write,
@@ -5449,9 +5440,10 @@ fn encode_archive_comment(
         return Ok(out);
     }
     let mut packed = unpack29_encode_literals(comment)?;
-    // RAR gives a 2.9 comment a data salt apart from the members' one.
+    // Behind encrypted headers RAR gives the comment a data salt apart from
+    // the members' one.
     let mut own_keys = DataKeys::default();
-    let keys = if options.target == ArchiveVersion::Rar29 {
+    let keys = if header_key.is_some() {
         &mut own_keys
     } else {
         data_keys
@@ -5818,7 +5810,8 @@ mod tests {
     }
 
     /// One password derives the data key and the header key once each per
-    /// write, members share one data salt, and headers share another.
+    /// write, members share one data salt, and headers share another. A comment
+    /// has a salt of its own behind encrypted headers.
     #[test]
     #[cfg(feature = "encryption")]
     fn members_share_one_data_salt_and_headers_share_another() {
@@ -5826,7 +5819,8 @@ mod tests {
         for case in EncryptedWrite::cases() {
             let before = derivations();
             let parts = case.write();
-            let expected = 1 + usize::from(case.header_encryption);
+            let comment_salted = case.header_encryption && case.has_comment();
+            let expected = 1 + usize::from(case.header_encryption) + usize::from(comment_salted);
             assert_eq!(derivations() - before, expected, "{case}");
             assert_eq!(parts.len() > 1, case.volume_size.is_some(), "{case}");
             let volumes = parts
@@ -5868,6 +5862,15 @@ mod tests {
                     .archive_comment_with_password(Some(b"password"))
                     .unwrap();
                 assert_eq!(comment.as_deref(), Some(&b"comment"[..]), "{case}");
+                let cmt = volumes[0]
+                    .new_subs()
+                    .find(|sub| sub.kind == crate::rar15_40::NewSubKind::ArchiveComment)
+                    .unwrap();
+                assert_eq!(
+                    cmt.file.salt.unwrap() != data_salt,
+                    comment_salted,
+                    "{case}"
+                );
             }
 
             let mut extracted = 0;
