@@ -1105,13 +1105,13 @@ fn code_from_source(
     let mut counted = SummingReader {
         inner: &mut reader,
         checksum,
-        read: 0,
+        ended: false,
     };
     let coded = encode(&mut counted, out);
-    let read = counted.read;
+    let ended = counted.ended;
     let flow = match coded {
         Err(crate::codec::Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) if read < len as u64 => {
+        Err(_) if ended => {
             return Err(Error::SourceChanged(
                 "entry source size changed while compressing",
             ))
@@ -1130,11 +1130,12 @@ fn code_from_source(
     Ok(flow)
 }
 
-/// Reads through to `inner`, counting the bytes and summing them if asked.
+/// Reads through to `inner`, summing the bytes if asked. `ended` tells a source
+/// that shrank apart from any other read failure.
 struct SummingReader<'r, 'c> {
     inner: &'r mut dyn Read,
     checksum: Option<&'c mut Rar13Checksum>,
-    read: u64,
+    ended: bool,
 }
 
 impl Read for SummingReader<'_, '_> {
@@ -1143,7 +1144,7 @@ impl Read for SummingReader<'_, '_> {
         if let Some(checksum) = self.checksum.as_deref_mut() {
             checksum.update(&buffer[..read]);
         }
-        self.read += read as u64;
+        self.ended |= read == 0 && !buffer.is_empty();
         Ok(read)
     }
 }
@@ -1877,13 +1878,11 @@ fn write_volume_set(
         while left > 0 {
             let take = left.min(buffer.len() as u64) as usize;
             let chunk = &mut buffer[..take];
-            reader.read_exact(chunk).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                    Error::SourceChanged("entry source size changed while writing")
-                } else {
-                    error.into()
-                }
-            })?;
+            crate::write_stream::read_source_exact(
+                reader,
+                chunk,
+                "entry source size changed while writing",
+            )?;
             fragment.update(chunk);
             whole.update(chunk);
             out.write_all(chunk)?;

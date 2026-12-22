@@ -1,6 +1,6 @@
 #![cfg(feature = "write")]
 
-use crate::sinks;
+use crate::{scratch, sinks};
 use sinks::SyncCapture;
 
 use rars::{rar50, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
@@ -83,8 +83,7 @@ fn rar50_stored_emission_rejects_changed_sources() {
                         "encrypted={encrypted}, volumes={volumes}, len={len}, size={changed_len}"
                     );
                     let error = result.expect_err(&case);
-                    // An encrypted member that runs short still fails as I/O.
-                    if !encrypted {
+                    if !encrypted || cfg!(feature = "encryption") {
                         assert_eq!(
                             error.kind(),
                             rars::ErrorKind::SourceChanged,
@@ -410,5 +409,172 @@ fn rar50_writer_rejects_aggregate_source_size_overflow_before_reading_or_emittin
             assert!(output.is_empty());
             assert!(sink.take().is_empty());
         }
+    }
+}
+
+/// Serves its data in short reads, each after an interrupted one, then ends
+/// or fails.
+struct Halting {
+    data: Cursor<Arc<[u8]>>,
+    failure: Option<std::io::ErrorKind>,
+    interrupted: bool,
+}
+
+impl std::io::Read for Halting {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.interrupted = !self.interrupted;
+        if self.interrupted {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let len = buffer.len().min(4099);
+        match (self.data.read(&mut buffer[..len])?, self.failure) {
+            (0, Some(kind)) if len != 0 => Err(std::io::Error::new(kind, "injected failure")),
+            (read, _) => Ok(read),
+        }
+    }
+}
+
+impl std::io::Seek for Halting {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.data.seek(position)
+    }
+}
+
+fn halting_source(
+    declared: usize,
+    data: Arc<[u8]>,
+    failure: Option<std::io::ErrorKind>,
+) -> EntrySource {
+    EntrySource::from_opener(declared as u64, move || {
+        Ok(Box::new(Halting {
+            data: Cursor::new(Arc::clone(&data)),
+            failure,
+            interrupted: false,
+        }))
+    })
+}
+
+/// The volumes a write made, or its error.
+type Written = rars::Result<Vec<Vec<u8>>>;
+
+/// Writes one member from `source` with every format, coding and kind of
+/// output, handing `check` each result.
+fn write_every_way(len: usize, source: &EntrySource, check: &mut dyn FnMut(&str, Written)) {
+    let resources = WriterResources::default();
+    for format in [
+        ArchiveVersion::Rar14,
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        for (store, solid) in [(true, false), (false, false), (false, true)] {
+            for password in [None, Some(b"secret".to_vec())] {
+                if password.is_some() && !cfg!(feature = "encryption") {
+                    continue;
+                }
+                for output in ["memory", "path", "volumes", "volume files"] {
+                    let volumes = output.starts_with("volume");
+                    if volumes && format == ArchiveVersion::Rar14 && password.is_some() {
+                        continue;
+                    }
+                    let mut builder = rars::Builder::new(format)
+                        .store(store)
+                        .solid(solid)
+                        .password(password.clone())
+                        .volume_size(volumes.then_some(len / 3 + 100));
+                    builder
+                        .add_source(b"FILE".to_vec(), source.clone(), None, None)
+                        .unwrap();
+                    let scratch = scratch::case("source-halts");
+                    let path = scratch.join("out.rar");
+                    let result = match output {
+                        "memory" => builder.to_bytes().map(|bytes| vec![bytes]),
+                        "path" => builder
+                            .write_to_path(&path, None)
+                            .map(|()| vec![std::fs::read(&path).unwrap()]),
+                        "volumes" => builder.build_volumes(None),
+                        _ => builder
+                            .write_volumes_to_path(&path, false, &resources, None)
+                            .map(|parts| {
+                                let read = |part| std::fs::read(part).unwrap();
+                                parts.iter().map(read).collect()
+                            }),
+                    };
+                    let encrypted = password.is_some();
+                    check(
+                        &format!(
+                            "{format:?}, store={store}, solid={solid}, \
+                             encrypted={encrypted}, {output}, {len} bytes"
+                        ),
+                        result,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn halting_payload(len: usize) -> Arc<[u8]> {
+    (0..len).map(|at| (at / 7 * (at % 5)) as u8).collect()
+}
+
+// The longer one is over what stored members are piped and probed at.
+const HALTING_LENGTHS: [usize; 2] = [5000, 300_000];
+
+#[test]
+fn a_source_that_shrinks_is_named_as_changed_by_every_writer() {
+    for len in HALTING_LENGTHS {
+        let data = halting_payload(len);
+        let source = halting_source(len, data[..len - 700].into(), None);
+        write_every_way(len, &source, &mut |case, result| {
+            let error = result.expect_err(case);
+            assert_eq!(
+                error.kind(),
+                rars::ErrorKind::SourceChanged,
+                "{case}: {error}"
+            );
+        });
+    }
+}
+
+#[test]
+fn a_source_that_fails_part_way_keeps_its_own_error_in_every_writer() {
+    for kind in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::UnexpectedEof,
+    ] {
+        let len = HALTING_LENGTHS[0];
+        let data = halting_payload(len);
+        let source = halting_source(len, data[..len - 700].into(), Some(kind));
+        write_every_way(len, &source, &mut |case, result| {
+            let error = result.expect_err(case);
+            assert!(
+                matches!(error.root_cause(), rars::Error::Io(source) if source.kind == kind),
+                "{case}: {error:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn interrupted_reads_are_retried_by_every_writer() {
+    for len in HALTING_LENGTHS {
+        let data = halting_payload(len);
+        let source = halting_source(len, Arc::clone(&data), None);
+        write_every_way(len, &source, &mut |case, result| {
+            let volumes = result.unwrap_or_else(|error| panic!("{case}: {error}"));
+            let archives: Vec<_> = volumes
+                .into_iter()
+                .map(|bytes| rars::ArchiveReader::read_owned(bytes).unwrap())
+                .collect();
+            let extracted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let into = Arc::clone(&extracted);
+            rars::extract_volumes_to(&archives, Some(b"secret"), move |_| {
+                Ok(Box::new(SyncCapture(into.clone())))
+            })
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert!(*extracted.lock().unwrap() == *data, "{case}");
+        });
     }
 }

@@ -1420,12 +1420,7 @@ impl<'a> PackedStream<'a> {
         let want = self.left.min(STREAM_CHUNK as u64) as usize;
         self.buffer.clear();
         self.buffer.resize(want, 0);
-        self.reader
-            .read_exact(&mut self.buffer)
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::UnexpectedEof => Error::SourceChanged(CHANGED),
-                _ => error.into(),
-            })?;
+        crate::write_stream::read_source_exact(&mut self.reader, &mut self.buffer, CHANGED)?;
         self.left -= want as u64;
         self.unpacked_crc.update(&self.buffer);
         if let Some(work) = self.work {

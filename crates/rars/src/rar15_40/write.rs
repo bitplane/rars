@@ -3846,28 +3846,27 @@ fn stream_member_admitted(
         if let Some(link) = solid {
             *link.encoder = Some(SolidEncoder::for_target(options)?);
         }
+        const CHANGED: &str = "entry source size changed while writing";
         out.restart()?;
         let mut crc = Crc32::new();
         let mut source = member.bytes.open()?;
         let mut sealed = Sealed::new(cipher.start()?);
         let mut chunk = vec![0; 64 * 1024];
-        let mut copied = 0u64;
-        while copied < unpacked_size {
-            let want = (unpacked_size - copied).min(chunk.len() as u64) as usize;
-            let read = source.read(&mut chunk[..want])?;
-            if read == 0 {
-                break;
-            }
+        let mut remaining = unpacked_size;
+        while remaining != 0 {
+            let want = remaining.min(chunk.len() as u64) as usize;
+            let chunk = &mut chunk[..want];
+            crate::write_stream::read_source_exact(&mut source, chunk, CHANGED)?;
             progress.check()?;
-            crc.update(&chunk[..read]);
-            sealed.write(out, &chunk[..read])?;
-            copied += read as u64;
+            crc.update(chunk);
+            sealed.write(out, chunk)?;
+            remaining -= want as u64;
         }
         crate::write_stream::check_source_length(
             &mut source,
-            copied,
             unpacked_size,
-            "entry source size changed while writing",
+            unpacked_size,
+            CHANGED,
         )?;
         sealed.finish(out)?;
         progress.advance(unpacked_size.saturating_sub(last as u64));
@@ -4051,14 +4050,11 @@ fn rar20_samples_expand(
         progress.check()?;
         let start = index * stride + (stride - sample) / 2;
         source.seek(SeekFrom::Start(start as u64))?;
-        source
-            .read_exact(&mut bytes)
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::UnexpectedEof => {
-                    Error::SourceChanged("entry source size changed while compressing")
-                }
-                _ => error.into(),
-            })?;
+        crate::write_stream::read_source_exact(
+            &mut source,
+            &mut bytes,
+            "entry source size changed while compressing",
+        )?;
         let packed =
             unpack20_encode_auto_with_options_and_progress(&bytes, encode_options, &mut |_| {
                 !progress.is_cancelled()

@@ -754,6 +754,7 @@ fn source_integrity_with_allowance(
     progress: &dyn compress::CompressionProgress,
     allowance: &Allowance,
 ) -> Result<(u32, Option<[u8; 32]>)> {
+    const CHANGED: &str = "entry source size changed while reading";
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -761,31 +762,24 @@ fn source_integrity_with_allowance(
     let mut hash = blake2sp.then(blake2sp::Hasher::new);
     let mut buffer = crate::codec::workspace::Buffer::filled(block_size, 0u8, allowance)?;
     let mut reader = source.open()?;
-    let mut observed = 0u64;
-    let mut limited = reader.by_ref().take(expected_size);
-    loop {
+    let mut remaining = expected_size;
+    while remaining != 0 {
         if progress.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let read = limited.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        observed += read as u64;
-        crc.update(&buffer[..read]);
+        let want = remaining.min(buffer.len() as u64) as usize;
+        let chunk = &mut buffer[..want];
+        crate::write_stream::read_source_exact(&mut *reader, chunk, CHANGED)?;
+        remaining -= want as u64;
+        crc.update(chunk);
         if let Some(hash) = &mut hash {
-            hash.update(&buffer[..read]);
+            hash.update(chunk);
         }
-        if !progress.advance(read as u64) {
+        if !progress.advance(want as u64) {
             return Err(Error::Cancelled);
         }
     }
-    crate::write_stream::check_source_length(
-        &mut *reader,
-        observed,
-        expected_size,
-        "entry source size changed while reading",
-    )?;
+    crate::write_stream::check_source_length(&mut *reader, expected_size, expected_size, CHANGED)?;
     Ok((crc.finish(), hash.map(blake2sp::Hasher::finalize)))
 }
 

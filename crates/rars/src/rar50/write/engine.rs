@@ -170,6 +170,7 @@ impl PreparedSource {
             reader: self.source.open()?,
             integrity: self.checksum_sink(),
             work,
+            ended: false,
         })
     }
 
@@ -204,11 +205,14 @@ struct CheckedReader<'w, 'p> {
     integrity: ChecksumSink,
     /// Advanced as a member hashed on its copy is read.
     work: Option<&'w WorkTracker<'p>>,
+    /// Tells a source that shrank apart from any other read failure.
+    ended: bool,
 }
 
 impl Read for CheckedReader<'_, '_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let read = self.reader.read(buffer)?;
+        self.ended |= read == 0 && !buffer.is_empty();
         self.integrity.write_all(&buffer[..read])?;
         if let Some(work) = self.work {
             if !work.advance(read as u64) {
@@ -2016,18 +2020,6 @@ impl MemberHeader {
     }
 }
 
-/// Only a member hashed on its copy has not been measured before, so running
-/// short while it is encrypted is the source's doing.
-fn short_copy_error(hashed_on_copy: bool, error: Error) -> Error {
-    if hashed_on_copy
-        && matches!(&error, Error::Io(io) if io.kind == std::io::ErrorKind::UnexpectedEof)
-    {
-        Error::SourceChanged("entry source size changed while writing")
-    } else {
-        error
-    }
-}
-
 /// Returns the payload's checksums when it was hashed on its copy.
 fn write_payload(
     payload: Payload<'_>,
@@ -2091,7 +2083,10 @@ fn write_payload(
                         progress,
                         resources,
                     )
-                    .map_err(|error| short_copy_error(source.hashed_on_copy, error))?;
+                    .map_err(|error| match reader.ended {
+                        true => Error::SourceChanged("entry source size changed while writing"),
+                        false => error,
+                    })?;
                     let checksums = reader.finish(&source, source.len)?;
                     source.source.release();
                     Ok(checksums)
@@ -2162,27 +2157,20 @@ fn produce_stored(
     work: Option<&WorkTracker<'_>>,
     chunks: &mut crate::output_pipeline::Chunks<'_>,
 ) -> Result<()> {
+    const CHANGED: &str = "entry source size changed while writing";
     let mut reader = source.source.open()?;
-    let mut copied = 0u64;
-    while copied < source.len {
+    let mut remaining = source.len;
+    while remaining != 0 {
         let space = chunks.space()?;
-        let want = (source.len - copied).min(space.len() as u64) as usize;
-        let read = reader.read(&mut space[..want])?;
-        if read == 0 {
-            break;
-        }
-        chunks.commit(read)?;
-        copied += read as u64;
-        if work.is_some_and(|work| !work.advance(read as u64)) {
+        let want = remaining.min(space.len() as u64) as usize;
+        crate::write_stream::read_source_exact(&mut *reader, &mut space[..want], CHANGED)?;
+        chunks.commit(want)?;
+        remaining -= want as u64;
+        if work.is_some_and(|work| !work.advance(want as u64)) {
             return Err(Error::Cancelled);
         }
     }
-    crate::write_stream::check_source_length(
-        &mut *reader,
-        copied,
-        source.len,
-        "entry source size changed while writing",
-    )
+    crate::write_stream::check_source_length(&mut *reader, source.len, source.len, CHANGED)
 }
 
 /// Computes the recovery record over `prefix` and writes its service block.
@@ -2845,13 +2833,11 @@ impl FragmentSource {
                 let mut remaining = len;
                 while remaining != 0 {
                     let want = remaining.min(buffer.len() as u64) as usize;
-                    open.read_exact(&mut buffer[..want])
-                        .map_err(|error| match error.kind() {
-                            std::io::ErrorKind::UnexpectedEof => {
-                                Error::SourceChanged("entry source size changed while writing")
-                            }
-                            _ => error.into(),
-                        })?;
+                    crate::write_stream::read_source_exact(
+                        &mut **open,
+                        &mut buffer[..want],
+                        "entry source size changed while writing",
+                    )?;
                     output.write_all(&buffer[..want])?;
                     emitted.write_all(&buffer[..want])?;
                     if let Some(fragment) = fragment.as_mut() {
