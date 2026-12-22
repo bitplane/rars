@@ -10,6 +10,7 @@ use crate::{display_text, lock};
 use rars::extract_engine::{Arriving, ExtractEngine};
 use rars::output_links::Settled;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ErrorKind};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
@@ -20,6 +21,8 @@ use zeroize::Zeroizing;
 
 mod progress;
 use progress::{Counted, Opened, Progress};
+mod question;
+use question::{Question, Stopped};
 
 // Exit codes, as unrar returns them.
 const OK: i32 = 0;
@@ -33,6 +36,7 @@ const NO_FILES: i32 = 10;
 const BAD_PASSWORD: i32 = 11;
 const READ_ERROR: i32 = 12;
 const BAD_ARCHIVE: i32 = 13;
+const QUIT: i32 = 255;
 
 #[doc(hidden)]
 pub fn unrars_main() {
@@ -160,7 +164,7 @@ enum ListStyle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Overwrite {
-    /// unrar asks; without a terminal to ask on, existing files are kept.
+    /// See [`Question`]; without a terminal to ask on, existing files are kept.
     Ask,
     Always,
     Never,
@@ -525,6 +529,8 @@ Switches
   -o-     Keep existing files
   -or     Rename extracted files that would overwrite
   -y      Overwrite existing files unless -o- or -or was given
+          With none of these, ask about each file already there, or keep
+          them all if stdin is not a terminal
   -p<pwd> Use this password; -p- for none; -p alone to be asked
   -kb     Keep broken extracted files
   -ver    Extract older file versions too
@@ -643,6 +649,8 @@ struct Tally {
     /// The run reads more than one archive, so a listing passes over files
     /// that aren't archives without a word.
     several: bool,
+    /// What the run has been told about files already there.
+    question: Question,
 }
 
 impl Tally {
@@ -650,6 +658,16 @@ impl Tally {
     /// `gap` is the blank lines unrar leaves before saying so.
     fn abort(&mut self, out: Out, gap: &str) {
         self.stop(out, "Read error in the file stdin", READ_ERROR, gap);
+    }
+
+    /// Stops the run as the caller asked. An error or warning before it still
+    /// gives the exit code.
+    fn quit(&mut self, out: Out) {
+        out.info("Program aborted");
+        if self.code == OK {
+            self.code = QUIT;
+        }
+        self.aborted = true;
     }
 
     /// Stops the run on `error`, as unrar does on a later volume it finds
@@ -738,6 +756,7 @@ fn run(invocation: &Invocation) -> i32 {
     }
     let mut tally = Tally {
         several: paths.len() > 1,
+        question: Question::new(invocation.overwrite, std::io::stdin().is_terminal()),
         ..Tally::default()
     };
     // Volumes already read as part of a set an earlier archive started.
@@ -1927,16 +1946,16 @@ impl Backslash {
 }
 
 /// A member's name as unrar shows it and matches masks against it.
-fn unrar_name(name: &[u8], backslash: Backslash) -> std::borrow::Cow<'_, [u8]> {
+fn unrar_name(name: &[u8], backslash: Backslash) -> Cow<'_, [u8]> {
     let replacement = match backslash {
         Backslash::Separator => b'/',
         Backslash::Underscore => b'_',
-        Backslash::Kept => return std::borrow::Cow::Borrowed(name),
+        Backslash::Kept => return Cow::Borrowed(name),
     };
     if !name.contains(&b'\\') {
-        return std::borrow::Cow::Borrowed(name);
+        return Cow::Borrowed(name);
     }
-    std::borrow::Cow::Owned(
+    Cow::Owned(
         name.iter()
             .map(|&byte| if byte == b'\\' { replacement } else { byte })
             .collect(),
@@ -2320,7 +2339,13 @@ fn run_members(
     let failures = Failures::new(&wanted, archive, path);
     let result = match command {
         Command::Extract { .. } => extract(
-            invocation, out, archive, volumes, options, &failures, &progress,
+            invocation,
+            archive,
+            volumes,
+            options,
+            &failures,
+            &progress,
+            &tally.question,
         ),
         _ => test_or_print(command, archive, volumes, options, &failures, &progress)
             .map(|()| Extracted { all_kept: false }),
@@ -2371,6 +2396,10 @@ fn run_members(
             }
         }
         Err(_) if stdin_closed.into_inner() => tally.abort(out, ""),
+        Err(_) if tally.question.stopped().is_some() => match tally.question.stopped() {
+            Some(Stopped::Quit) => tally.quit(out),
+            _ => tally.abort(out, "\n"),
+        },
         Err(_) if refused.is_some() => {
             let volume = refused.as_deref().unwrap_or(path);
             // unrar keeps `p`'s output to the members' data.
@@ -2441,7 +2470,7 @@ fn ask_for_volume(out: Out, next: &Path) -> Answer {
 }
 
 struct Extracted {
-    /// Nothing was written: `-o-` kept every selected file that was already
+    /// Nothing was written: `-o-` or an answer kept every selected file that was already
     /// there, or a member's name left nothing to write it under.
     all_kept: bool,
 }
@@ -2535,18 +2564,22 @@ impl<'r> Failures<'r> {
 
 fn extract<V>(
     invocation: &Invocation,
-    out: Out,
     archive: &Archive,
     mut volumes: V,
     options: ArchiveReadOptions<'_>,
     failures: &Failures<'_>,
     progress: &Arc<Progress>,
+    question: &Question,
 ) -> rars::Result<Extracted>
 where
     V: Iterator<Item = rars::Result<Archive>> + Send,
 {
-    let policy = match invocation.overwrite {
+    let out = progress.out;
+    // Asked before a member's output opens, so what opens is to be written.
+    let asks = question.asks();
+    let policy = match question.answer() {
         Overwrite::Always => OverwritePolicy::Always,
+        Overwrite::Ask if asks => OverwritePolicy::Always,
         Overwrite::Never | Overwrite::Ask => OverwritePolicy::Never,
         Overwrite::Rename => OverwritePolicy::Rename,
     };
@@ -2656,6 +2689,21 @@ where
         };
         progress.start("Extracting", member, &output.meta.name, shown, how);
     };
+    // The member as it is to be written, unless a file already there stays.
+    let wanted_over = |state: &mut ExtractEngine<'_>,
+                       meta: &rars::ExtractedEntryMeta,
+                       may_rename: bool|
+     -> rars::Result<Option<rars::ExtractedEntryMeta>> {
+        let member = question::Member {
+            stored: &meta.name,
+            size: progress.unpacked_size(&meta.name),
+            flat: invocation.command == (Command::Extract { flat: true }),
+            may_rename,
+            family: archive.family(),
+        };
+        let written = written(invocation, meta).into_owned();
+        question.settle(state, &destination, member, written, out)
+    };
     let result = rars::output_links::settle_in_order(
         options.with_member_error_handler(&handler),
         |meta| {
@@ -2667,7 +2715,18 @@ where
                 progress.pass(&meta.name);
                 return Ok(state.pass_over());
             }
-            let written = written(invocation, meta);
+            let written = if asks {
+                let wanted = wanted_over(&mut state, meta, true);
+                match failures.callback(wanted.map_err(|error| state.refuse(error)))? {
+                    Some(written) => Cow::Owned(written),
+                    None => {
+                        progress.pass(&meta.name);
+                        return Ok(state.pass_over());
+                    }
+                }
+            } else {
+                written(invocation, meta)
+            };
             let missing = lock(&made).missing(&written);
             let before = state.opened();
             let writer = failures.callback(state.open_settled(&written))?;
@@ -2701,7 +2760,19 @@ where
                 link => link,
             };
             let mut state = lock(&state);
-            let written = written(invocation, meta);
+            let written = if asks {
+                // As with unrar, only a member with data of its own can go elsewhere.
+                let may_rename = matches!(link, rars::ExtractedLink::FileCopy { .. });
+                match failures.callback(wanted_over(&mut state, meta, may_rename))? {
+                    Some(written) => Cow::Owned(written),
+                    None => {
+                        progress.pass(&meta.name);
+                        return Ok(());
+                    }
+                }
+            } else {
+                written(invocation, meta)
+            };
             let missing = lock(&made).missing(&written);
             let before = state.opened();
             let skipped = state.skipped_links();
@@ -2751,7 +2822,7 @@ where
         return Err(error);
     }
     progress.settle();
-    let passed_over = state.kept_existing() + state.skipped_unnamed();
+    let passed_over = state.kept_existing() + question.take_kept() + state.skipped_unnamed();
     let outputs = state.publish()?;
     restore_output_metadata(&outputs)?;
     Ok(Extracted {
@@ -2865,14 +2936,14 @@ impl MadeDirectories {
 fn written<'m>(
     invocation: &Invocation,
     meta: &'m rars::ExtractedEntryMeta,
-) -> std::borrow::Cow<'m, rars::ExtractedEntryMeta> {
+) -> Cow<'m, rars::ExtractedEntryMeta> {
     let name = invocation.output_name(&meta.name);
     if name.len() == meta.name.len() {
-        return std::borrow::Cow::Borrowed(meta);
+        return Cow::Borrowed(meta);
     }
     let mut meta = meta.clone();
     meta.name = name.to_vec();
-    std::borrow::Cow::Owned(meta)
+    Cow::Owned(meta)
 }
 
 fn test_or_print<V>(

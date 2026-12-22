@@ -176,6 +176,13 @@ impl Progress {
         });
     }
 
+    /// The size a member not reached yet is stored with.
+    pub(super) fn unpacked_size(&self, member: &[u8]) -> u64 {
+        let state = lock(&self.state);
+        let index = state.upcoming(member);
+        index.map_or(0, |index| state.spans[index].unpacked)
+    }
+
     /// A member with no data to show, such as a directory, in one line.
     pub(super) fn whole(&self, verb: &str, member: &[u8], shown: &str) {
         let mut state = lock(&self.state);
@@ -414,12 +421,16 @@ impl Progress {
 impl ProgressState {
     /// Moves on to `member`, the next of the volume's members by that name.
     fn reach(&mut self, member: &[u8]) -> Option<Span> {
+        let index = self.upcoming(member)?;
+        self.cursor = index + 1;
+        Some(self.spans[index].clone())
+    }
+
+    fn upcoming(&self, member: &[u8]) -> Option<usize> {
         let found = self.spans[self.cursor.min(self.spans.len())..]
             .iter()
             .position(|span| !span.split_before && span.name == member)?;
-        let index = self.cursor + found;
-        self.cursor = index + 1;
-        Some(self.spans[index].clone())
+        Some(self.cursor + found)
     }
 }
 

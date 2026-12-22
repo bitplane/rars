@@ -388,6 +388,25 @@ impl<'a> ExtractEngine<'a> {
         }
     }
 
+    /// Where a member is to be written, if something is there already, this
+    /// run's own output included, for a caller that asks before replacing it.
+    /// A directory replaces nothing.
+    pub fn occupied(&mut self, meta: &crate::ExtractedEntryMeta) -> crate::Result<Option<PathBuf>> {
+        if meta.is_directory {
+            return Ok(None);
+        }
+        let Some((_, stored)) = self.entry_path(meta)? else {
+            return Ok(None);
+        };
+        if self.settled == self.unpublished.len() {
+            self.publish_verified()?;
+        }
+        let relative = self.output_relative(&stored);
+        self.wait_for_queued(&relative, false)?;
+        let path = self.out_dir.join(relative);
+        Ok(fs::symlink_metadata(&path).is_ok().then_some(path))
+    }
+
     pub fn open_settled(
         &mut self,
         meta: &crate::ExtractedEntryMeta,

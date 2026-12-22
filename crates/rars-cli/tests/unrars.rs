@@ -207,6 +207,54 @@ fn keeps_or_replaces_existing_files() {
     assert_eq!(fs::read(dir.join("out/a.txt")).unwrap(), b"hello\n");
 }
 
+/// Issue #1224: on a terminal, unrar's question decides instead.
+#[cfg(unix)]
+#[test]
+fn asks_on_a_terminal_before_overwriting() {
+    let dir = scratch::case("unrars-overwrite-tty");
+    let time = Some(rars::Timestamp::from_unix_seconds(1_700_000_000));
+    let archive = |file: &str, members: &[(&str, &str)], link: bool| {
+        let mut builder = Builder::new(ArchiveVersion::Rar50)
+            .store(true)
+            .allow_duplicate_names(true);
+        for (name, data) in members {
+            builder
+                .add_bytes(
+                    name.as_bytes().to_vec(),
+                    data.as_bytes().to_vec(),
+                    time,
+                    None,
+                )
+                .unwrap();
+        }
+        if link {
+            builder
+                .add_unix_symlink(b"link.txt".to_vec(), b"a.txt".to_vec(), false, time, None)
+                .unwrap();
+        }
+        fs::write(dir.join(file), builder.to_bytes().unwrap()).unwrap();
+    };
+    let abc = ["a.txt", "b.txt", "c.txt"].map(|name| (name, format!("new {name}\n")));
+    let abc = [0, 1, 2].map(|index| (abc[index].0, abc[index].1.as_str()));
+    archive("abc.rar", &abc, false);
+    archive("abc2.rar", &abc, false);
+    archive("repeat.rar", &[abc[0], ("a.txt", "again\n")], false);
+    archive("links.rar", &abc[..1], true);
+    let output = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/test_cli_tty.py"))
+        .arg(env!("CARGO_BIN_EXE_unrars"))
+        .arg("overwrite")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+}
+
 #[test]
 fn e_drops_paths_and_or_renames_beside_existing_files() {
     let dir = scratch::case("unrars-flat");

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -113,11 +114,140 @@ def progress_suite(binary, directory):
     print("terminal progress creation and verification passed")
 
 
+PROMPTS = (b"[Q]uit ", b"Enter new name: ")
+QUESTION = (
+    "Would you like to replace the existing file {}\n"
+    "     4 bytes, modified on 2020-09-13 12:26\n"
+    "with a new one\n"
+    "{:>6} bytes, modified on 2023-11-14 22:13\n"
+    "\n[Y]es, [N]o, [A]ll, n[E]ver, {}[Q]uit "
+)
+
+
+def answer(binary, directory, arguments, answers):
+    """Runs `binary` on a terminal, giving one answer at each prompt."""
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir(directory)
+        os.execve(binary, [binary, *arguments], {**os.environ, "TZ": "UTC"})
+    output, answered, answers = bytearray(), 0, list(answers)
+    deadline = time.monotonic() + 15
+    try:
+        while True:
+            assert time.monotonic() < deadline, f"timed out: {bytes(output)!r}"
+            if not select.select([master], [], [], 0.1)[0]:
+                continue
+            try:
+                block = os.read(master, 8192)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+            if not block:
+                break
+            output.extend(block)
+            if output[answered:].endswith(PROMPTS):
+                assert answers, f"asked once too often: {bytes(output)!r}"
+                os.write(master, answers.pop(0))
+                answered = len(output)
+    except BaseException:
+        os.kill(pid, signal.SIGKILL)
+        raise
+    finally:
+        os.close(master)
+        _, status = os.waitpid(pid, 0)
+    assert not answers, f"never asked for {answers}: {bytes(output)!r}"
+    return os.waitstatus_to_exitcode(status), output.decode().replace("\r\n", "\n")
+
+
+def overwrite_suite(binary, directory):
+    """`abc.rar` holds a.txt, b.txt and c.txt, `repeat.rar` a.txt twice, and `links.rar`
+    a.txt and link.txt, a symlink; each file is `new`, its name and a newline."""
+    fresh = {name: f"new {name}\n" for name in ["a.txt", "b.txt", "c.txt"]}
+
+    def case(answers, code, expected, archives="abc.rar", existing=("a.txt", "b.txt", "c.txt"), switches=()):
+        work = directory / "work"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir()
+        for name in existing:
+            path = work / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("old\n")
+            os.utime(path, (1_600_000_000, 1_600_000_000))
+        target = str(directory / archives)
+        found, output = answer(binary, work, ["x", *switches, target], answers)
+        files = {str(path.relative_to(work)): path.read_text()
+                 for path in work.rglob("*") if path.is_file() and not path.is_symlink()}
+        assert found == code, (answers, found, output)
+        assert files == expected, (answers, files, output)
+        return output
+
+    old = dict.fromkeys(fresh, "old\n")
+    rename = "[R]ename, "
+
+    output = case([b"y\n", b"n\n", b"Yes\n"], 0, {**fresh, "b.txt": "old\n"})
+    for name in fresh:
+        assert QUESTION.format(name, 10, rename) in output, output
+    # Nothing is asked about what isn't there.
+    case([b"y\n"], 0, fresh, existing=["b.txt"])
+    # Keeping everything selects nothing.
+    assert "No files to extract" in case([b"n\n"] * 3, 10, old)
+    case([b"n\n", b"A\n"], 0, {**fresh, "a.txt": "old\n"})
+    case([b"y\n", b"e\n"], 0, {**old, "a.txt": fresh["a.txt"]})
+    # All and never hold for the archives after this one.
+    case([b"a\n"], 0, fresh, archives="abc*.rar")
+    case([b"e\n"], 10, old, archives="abc*.rar")
+
+    # There is no default, and only the first letter counts.
+    output = case([b"\n", b" y\n", b"x\n", b"n\n", b"a\n"], 0, {**fresh, "a.txt": "old\n"})
+    assert output.count("Would you like") == 2 and output.count("[Q]uit ") == 5, output
+
+    # A new name is asked about in turn when it is taken too.
+    case([b"r\n", b"d.txt\n", b"a\n"], 0, {**fresh, "a.txt": "old\n", "d.txt": fresh["a.txt"]})
+    output = case([b"r\n", b"b.txt\n", b"y\n", b"e\n"], 0, {**old, "b.txt": fresh["a.txt"]})
+    assert output.count("existing file b.txt") == 2, output
+    case([b"r\n", b"sub/d.txt\n", b"e\n"], 0, {**old, "sub/d.txt": fresh["a.txt"]})
+    # Not outside the destination.
+    for name in [b"../out.txt", b"", str(directory / "out.txt").encode()]:
+        output = case([b"r\n", name + b"\n", b"e\n"], 10, old)
+        assert "Cannot create" in output, output
+        assert not (directory / "out.txt").exists()
+
+    # What was extracted before quitting stays, and no other archive is read.
+    output = case([b"y\n", b"q\n"], 255, {**old, "a.txt": fresh["a.txt"]}, archives="abc*.rar")
+    assert output.endswith("Program aborted\n"), output
+    for answers in [[b"\x04"], [b"r\n", b"\x04"]]:
+        output = case(answers, 12, old)
+        assert "Read error in the file stdin" in output, output
+
+    # A name repeated in the archive asks about the file just written.
+    output = case([b"y\n"], 0, {"a.txt": "again\n"}, archives="repeat.rar", existing=())
+    assert output.count("Would you like") == 1, output
+    case([b"n\n"], 0, {"a.txt": fresh["a.txt"]}, archives="repeat.rar", existing=())
+
+    # A link can't be renamed.
+    links = ("a.txt", "link.txt")
+    output = case([b"y\n", b"r\n", b"n\n"], 0, {"a.txt": fresh["a.txt"], "link.txt": "old\n"},
+                  archives="links.rar", existing=links)
+    assert "[Y]es, [N]o, [A]ll, n[E]ver, [Q]uit " in output, output
+    case([b"y\n", b"y\n"], 0, {"a.txt": fresh["a.txt"]}, archives="links.rar", existing=links)
+
+    # The switches answer for themselves, and -idq hides only the rest.
+    case([], 0, fresh, switches=["-y"])
+    case([], 10, old, switches=["-o-"])
+    output = case([b"a\n"], 0, fresh, switches=["-idq"])
+    assert "Extracting" not in output and "Would you like" in output, output
+    print("overwrite questions passed")
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     suite, directory = sys.argv[2:]
     if suite == "progress":
         progress_suite(binary, Path(directory))
+        return
+    if suite == "overwrite":
+        overwrite_suite(binary, Path(directory))
         return
     assert suite == "password"
     fixtures = Path(directory)
