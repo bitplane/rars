@@ -922,27 +922,27 @@ class MappedVolume:
         """Renames the volume, its journal and its spill file."""
     def close(self) -> None:
         """Closes the volume's journal; a later write, read or repair opens it again."""
-    def __positional_file__(self, version: int = 1) -> object:
-        """A PyCapsule named "positional_file.v1", for native code to read and write the
+    def __rars_positional_io__(self) -> object:
+        """A PyCapsule named "rars_positional_io", for native code to read and write the
         volume by offset from any thread, with or without the GIL. Its pointer is a
-        `positional_file_v1`:
+        `rars_positional_io`:
 
             typedef struct {
                 int32_t kind;
                 int32_t code;
                 char message[256];
-            } positional_file_error;
+            } rars_positional_io_error;
 
             typedef struct {
-                uint32_t version;      /* 1 */
-                uint32_t struct_size;  /* sizeof(positional_file_v1) */
+                uint32_t version;      /* 1; another means another layout */
+                uint32_t struct_size;  /* sizeof(rars_positional_io); grows as fields are added */
                 void *self;
-                int (*size)(void *self, uint64_t *size, positional_file_error *error);
+                int (*size)(void *self, uint64_t *size, rars_positional_io_error *error);
                 int (*read_at)(void *self, uint64_t offset, void *buffer, size_t length,
-                               positional_file_error *error);
+                               rars_positional_io_error *error);
                 int (*write_at)(void *self, uint64_t offset, const void *data,
-                                size_t length, positional_file_error *error);
-            } positional_file_v1;
+                                size_t length, rars_positional_io_error *error);
+            } rars_positional_io;
 
         Pass the table's `self` to each function. They return 0, or -1 after filling
         `error` unless it is NULL. `size` gives the same value as the `size` property.
@@ -955,8 +955,7 @@ class MappedVolume:
 
         The table lives as long as the capsule. It may be copied, and its `self` stays
         valid while the capsule or this object lives. Closing the extraction waits for
-        calls in flight; `close()` on the volume does not stop later calls. Any `version`
-        but 1 raises `ValueError`."""
+        calls in flight; `close()` on the volume does not stop later calls."""
 
 @final
 class MappedStop:

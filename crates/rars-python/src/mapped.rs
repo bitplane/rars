@@ -1,4 +1,4 @@
-use crate::positional_file::{self, Fault, PositionalFile};
+use crate::positional_io::{self, Fault, PositionalIo};
 use crate::{enum_member, lock, map_error, RarInfo};
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
@@ -572,19 +572,8 @@ impl MappedVolume {
         self.target.volume.close();
     }
 
-    #[pyo3(signature = (version = 1))]
-    fn __positional_file__<'py>(
-        &self,
-        py: Python<'py>,
-        version: u32,
-    ) -> PyResult<Bound<'py, PyCapsule>> {
-        if version != positional_file::VERSION {
-            return Err(PyValueError::new_err(format!(
-                "positional file version {version} is not supported; this build has version {}",
-                positional_file::VERSION
-            )));
-        }
-        positional_file::capsule(py, &self.target)
+    fn __rars_positional_io__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
+        positional_io::capsule(py, &self.target)
     }
 }
 
@@ -594,7 +583,7 @@ impl MappedVolume {
     }
 }
 
-impl PositionalFile for Target {
+impl PositionalIo for Target {
     fn size(&self) -> Result<u64, Fault> {
         self.open(core::MappedVolume::size).ok_or(Fault::Closed)
     }

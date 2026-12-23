@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod scratch;
 
 mod mapped;
-mod positional_file;
+mod positional_io;
 mod unrars;
 
 create_exception!(rars, Error, pyo3::exceptions::PyException);

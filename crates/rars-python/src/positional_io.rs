@@ -9,15 +9,15 @@ use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-pub(crate) const CAPSULE: &CStr = c"positional_file.v1";
-pub(crate) const VERSION: u32 = 1;
+const CAPSULE: &CStr = c"rars_positional_io";
+const VERSION: u32 = 1;
 
 const OS: i32 = 1;
 const CLOSED: i32 = 2;
 const OTHER: i32 = 3;
 
 /// Something a C caller reads and writes by offset without the GIL.
-pub(crate) trait PositionalFile: Send + Sync + 'static {
+pub(crate) trait PositionalIo: Send + Sync + 'static {
     fn size(&self) -> Result<u64, Fault>;
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Fault>;
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), Fault>;
@@ -64,7 +64,7 @@ struct Owned<T> {
     _target: Arc<T>,
 }
 
-pub(crate) fn capsule<'py, T: PositionalFile>(
+pub(crate) fn capsule<'py, T: PositionalIo>(
     py: Python<'py>,
     target: &Arc<T>,
 ) -> PyResult<Bound<'py, PyCapsule>> {
@@ -83,13 +83,13 @@ pub(crate) fn capsule<'py, T: PositionalFile>(
     PyCapsule::new_with_value(py, owned, CAPSULE)
 }
 
-fn call<T: PositionalFile>(
+fn call<T: PositionalIo>(
     target: *const c_void,
     error: *mut CFault,
     body: impl FnOnce(&T) -> Result<(), Fault>,
 ) -> c_int {
     if target.is_null() {
-        return report(error, Fault::Other("null positional file".into()));
+        return report(error, Fault::Other("null self pointer".into()));
     }
     // SAFETY: `target` came from `capsule`, and the protocol has the caller
     // hold the capsule's object, which owns an `Arc` of it, while it calls.
@@ -97,7 +97,7 @@ fn call<T: PositionalFile>(
     match catch_unwind(AssertUnwindSafe(|| body(target))) {
         Ok(Ok(())) => 0,
         Ok(Err(fault)) => report(error, fault),
-        Err(_) => report(error, Fault::Other("positional file panicked".into())),
+        Err(_) => report(error, Fault::Other("positional I/O call panicked".into())),
     }
 }
 
@@ -120,12 +120,12 @@ fn report(error: *mut CFault, fault: Fault) -> c_int {
         end -= 1;
     }
     filled.message[..end].copy_from_slice(&message.as_bytes()[..end]);
-    // SAFETY: the caller passes a writable `positional_file_error`.
+    // SAFETY: the caller passes a writable `rars_positional_io_error`.
     unsafe { error.write(filled) };
     -1
 }
 
-extern "C" fn size<T: PositionalFile>(
+extern "C" fn size<T: PositionalIo>(
     target: *const c_void,
     out: *mut u64,
     error: *mut CFault,
@@ -141,7 +141,7 @@ extern "C" fn size<T: PositionalFile>(
     })
 }
 
-extern "C" fn read_at<T: PositionalFile>(
+extern "C" fn read_at<T: PositionalIo>(
     target: *const c_void,
     offset: u64,
     buffer: *mut c_void,
@@ -166,7 +166,7 @@ extern "C" fn read_at<T: PositionalFile>(
     })
 }
 
-extern "C" fn write_at<T: PositionalFile>(
+extern "C" fn write_at<T: PositionalIo>(
     target: *const c_void,
     offset: u64,
     data: *const c_void,

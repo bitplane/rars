@@ -2,7 +2,6 @@ import concurrent.futures
 import ctypes
 import random
 
-import pytest
 import rars
 
 from test_mapped_extraction import build, expected, open_set, pieces, tree
@@ -33,7 +32,7 @@ class Table(ctypes.Structure):
     ]
 
 
-NAME = b"positional_file.v1"
+NAME = b"rars_positional_io"
 get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
 get_pointer.restype = ctypes.c_void_p
 get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
@@ -67,25 +66,17 @@ def read_at(entry, offset, length):
 def test_the_table_is_version_one_and_complete(tmp_path):
     volumes, names = build(tmp_path)
     extraction, mapped = open_set(tmp_path, names)
-    entry = table_of(mapped[0].__positional_file__())
+    entry = table_of(mapped[0].__rars_positional_io__())
     assert entry.version == 1
     assert entry.struct_size >= ctypes.sizeof(Table)
     assert entry.size and entry.read_at and entry.write_at
     extraction.close(remove=True)
 
 
-def test_an_unknown_version_is_refused(tmp_path):
-    volumes, names = build(tmp_path)
-    extraction, mapped = open_set(tmp_path, names)
-    with pytest.raises(ValueError):
-        mapped[0].__positional_file__(2)
-    extraction.close(remove=True)
-
-
 def test_writes_and_reads_from_threads_without_the_gil(tmp_path):
     volumes, names = build(tmp_path, volume_size=60_000, members=[("big.bin", random.Random(5).randbytes(200_000))])
     extraction, mapped = open_set(tmp_path, names)
-    entries = [table_of(volume.__positional_file__()) for volume in mapped]
+    entries = [table_of(volume.__rars_positional_io__()) for volume in mapped]
     # Hold back the end of the last volume so the set stays open to read back.
     last = len(volumes) - 1
     items = [
@@ -121,7 +112,7 @@ def test_writes_and_reads_from_threads_without_the_gil(tmp_path):
 def test_calls_after_the_extraction_closes_fail_as_closed(tmp_path):
     volumes, names = build(tmp_path)
     extraction, mapped = open_set(tmp_path, names)
-    entry = table_of(mapped[0].__positional_file__())
+    entry = table_of(mapped[0].__rars_positional_io__())
     extraction.close(remove=True)
     result, error = write_at(entry, 0, b"data")
     assert (result, error.kind) == (-1, 2)
