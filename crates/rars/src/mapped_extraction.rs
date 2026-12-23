@@ -149,6 +149,9 @@ struct Shared {
     state: Mutex<State>,
     #[cfg(test)]
     refuse_reservations: std::sync::atomic::AtomicBool,
+    // Runs once, between a copy taking its bytes and writing them.
+    #[cfg(test)]
+    during_copy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Default)]
@@ -326,6 +329,8 @@ impl MappedExtraction {
                 state: Mutex::new(State::default()),
                 #[cfg(test)]
                 refuse_reservations: Default::default(),
+                #[cfg(test)]
+                during_copy: Mutex::default(),
             }),
         })
     }
@@ -572,6 +577,15 @@ impl MappedVolume {
     /// Returns once every byte is in an output, the journal or held. Held bytes are lost
     /// on a crash, and a restart leaves them out of [`received`](Self::received).
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), MappedWriteError> {
+        match self.write(offset, data) {
+            // Another write completed the set and removed the journals this one was
+            // using. Every member is in place, so nothing more is needed.
+            Err(_) if self.shared.lock().released => Ok(()),
+            wrote => wrote,
+        }
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), MappedWriteError> {
         let shared = &self.shared;
         let id = self.id;
         let len = data.len() as u64;
@@ -1484,6 +1498,13 @@ impl Shared {
             let mut bytes = vec![0; (end - pos) as usize];
             self.read_held(&sources, pos, &mut bytes)
                 .map_err(failed(pos..end))?;
+            #[cfg(test)]
+            {
+                let during = self.during_copy.lock().unwrap().take();
+                if let Some(during) = during {
+                    during();
+                }
+            }
             let from_hold = |part: &Range<u64>| -> Vec<(Range<u64>, u64)> {
                 held.iter()
                     .map(|(piece, serial)| {

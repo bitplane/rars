@@ -2718,6 +2718,56 @@ fn encrypted_writers_racing_a_corrected_position_give_identical_outputs() {
 }
 
 #[test]
+fn a_write_overtaken_by_the_one_completing_the_set_succeeds() {
+    // Every member has data, so the write that brings the last of it completes the set.
+    let members = [
+        ("one.bin", contents(3000, 1)),
+        ("two.bin", contents(9000, 2)),
+    ];
+    for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+        let volumes = build(version, &members, 4000, |builder| builder);
+        let names = if version == ArchiveVersion::Rar50 {
+            names(&volumes)
+        } else {
+            old_names(&volumes)
+        };
+        let set = Set::new("mapped-overtaken", volumes, names);
+        let (extraction, mapped) = set.open();
+        let (last, rest) = mapped.split_last().unwrap();
+        for (volume, bytes) in rest.iter().zip(&set.volumes) {
+            volume.write_at(0, bytes).unwrap();
+        }
+        // The end block's first part waits in the hold for the rest of it, and is copied then.
+        let bytes = &set.volumes[rest.len()];
+        let end = end_block(bytes).start as usize;
+        let (data, cut) = (end - 10, end + 4);
+        last.write_at(0, &bytes[..data]).unwrap();
+        last.write_at(end as u64, &bytes[end..cut]).unwrap();
+
+        let overtaking = MappedVolume {
+            shared: Arc::clone(&extraction.shared),
+            id: last.id,
+        };
+        let missing = bytes[data..end].to_vec();
+        *extraction.shared.during_copy.lock().unwrap() = Some(Box::new(move || {
+            overtaking.write_at(data as u64, &missing).unwrap();
+            assert!(overtaking.shared.lock().released);
+        }));
+        let wrote = last.write_at(cut as u64, &bytes[cut..]);
+
+        assert!(extraction.shared.during_copy.lock().unwrap().is_none());
+        assert!(wrote.is_ok(), "{version:?}: {wrote:?}");
+        let status = extraction.finish().unwrap();
+        assert!(
+            status.complete && !status.needs_repair,
+            "{version:?}: {status:?}"
+        );
+        assert!(tree(&set.out()) == set.expected(), "{version:?}");
+        assert_eq!(set.volume_files_left(), 0, "{version:?}");
+    }
+}
+
+#[test]
 fn a_correctly_named_legacy_set_written_in_order_holds_nothing() {
     let volumes = build(ArchiveVersion::Rar40, &members(), 4000, |builder| builder);
     let set = Set::new("mapped-named-right", volumes.clone(), old_names(&volumes));
