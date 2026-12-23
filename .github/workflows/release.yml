@@ -571,13 +571,6 @@ jobs:
       - uses: pypa/cibuildwheel@v4.4.0
         env:
           CIBW_ARCHS: ${{ matrix.archs }}
-          # v0.13.6's copy of this test sorts names wrongly where the file system
-          # ignores case, so its macOS wheel can't be built with it.
-          CIBW_TEST_COMMAND_MACOS: >-
-            pytest -q python/tests
-            ${{ env.RELEASE_REF == 'v0.13.6'
-            && '--deselect "python/tests/test_repair_volumes.py::test_a_set_in_any_case_is_repaired_in_place[part1 PART3 part4 PART5]"'
-            || '' }}
         with:
           output-dir: dist
 
@@ -621,6 +614,68 @@ jobs:
           retention-days: 7
 
   # ----------------------------------------------------------------------
+  # 4b. Hold publishing until every build has succeeded. GitHub cancels a job
+  #     that no runner picks up within 15 minutes, which happens to macOS jobs
+  #     when it is short of Macs, and `needs.*.result` does not reliably say
+  #     so. This asks the API, and has retry-release.yml run those jobs again.
+  #     A build that ran and failed is not retried.
+  # ----------------------------------------------------------------------
+  builds:
+    name: Check that every build finished
+    needs: [verify-tag, test, build, build-python-wheels, build-python-sdist]
+    if: >-
+      always()
+      && needs.verify-tag.outputs.release == 'true'
+      && needs.test.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    outputs:
+      complete: ${{ steps.check.outputs.complete }}
+    steps:
+      - id: check
+        name: Check the builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # At 15 minutes each, about five hours of waiting for a runner.
+          MAX_ATTEMPTS: 20
+        run: |
+          set -euo pipefail
+          for _ in $(seq 20); do
+            gh api --paginate \
+              "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+              --jq '.jobs[] | select(.name | startswith("Build "))' > builds.json
+            running="$(jq -r 'select(.status != "completed") | .name' builds.json)"
+            [ -n "$running" ] || break
+            sleep 10
+          done
+          [ -s builds.json ] || { echo "::error::Found no build jobs"; exit 1; }
+          [ -z "$running" ] || { echo "::error::Still running: $running"; exit 1; }
+
+          unfinished='select(.conclusion != "success" and .conclusion != "skipped")'
+          never_ran='(.conclusion == "cancelled" and (.steps | length) == 0)'
+          failed="$(jq -r "$unfinished | select($never_ran | not) | .name" builds.json)"
+          waiting="$(jq -r "$unfinished | select($never_ran) | .name" builds.json)"
+          if [ -n "$failed" ]; then
+            echo "::error::Failed: $failed"
+            exit 1
+          fi
+          if [ -z "$waiting" ]; then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "complete=false" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_RUN_ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "::error::No runner after $GITHUB_RUN_ATTEMPT attempts: $waiting"
+            exit 1
+          fi
+          echo "::warning::No runner picked up: $waiting. Trying again."
+          gh workflow run retry-release.yml --repo "$GITHUB_REPOSITORY" \
+            --ref "$DEFAULT_BRANCH" -f run_id="$GITHUB_RUN_ID"
+
+  # ----------------------------------------------------------------------
   # 5. Publish to crates.io, PyPI and npm, in that order, from one job.
   #
   #    The `release` environment holds CARGO_REGISTRY_TOKEN and is the PyPI
@@ -633,12 +688,13 @@ jobs:
   # ----------------------------------------------------------------------
   publish:
     name: Publish to crates.io, PyPI and npm
-    needs: [verify-tag, test, tag, build-python-wheels, build-python-sdist]
+    needs: [verify-tag, test, tag, builds]
     if: >-
       always()
       && needs.verify-tag.result == 'success'
       && needs.verify-tag.outputs.release == 'true'
       && needs.test.result == 'success'
+      && needs.builds.outputs.complete == 'true'
       && !contains(needs.*.result, 'failure')
       && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest

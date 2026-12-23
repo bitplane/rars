@@ -1,0 +1,36 @@
+name: Retry release
+
+# Release starts this when no runner picked up one of its builds. A run cannot
+# restart its own jobs: they can be re-run only once the whole run has ended.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Release run whose unfinished jobs to run again"
+        required: true
+
+permissions: {}
+
+jobs:
+  retry:
+    name: Run the unfinished jobs again
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 60); do
+            status="$(gh api "$RUN" --jq .status)"
+            if [ "$status" = completed ]; then
+              gh api --method POST "$RUN/rerun-failed-jobs"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::$RUN has not ended: $status"
+          exit 1
