@@ -1,0 +1,1082 @@
+use crate::detect::{RAR13_SIGNATURE, RAR15_SIGNATURE, RAR50_SIGNATURE};
+use crate::error::Error;
+use crate::volume_name::{self, VolumeNaming};
+use crate::{rar15_40, rar50};
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+
+// The smallest header block of either family.
+const MIN_HEADER: u64 = 7;
+// Enough of a header to find its length in either family.
+const HEADER_PREFIX: u64 = 18;
+// How far past an unparsed header offered bytes are held, so a header split across pieces needs no re-offer.
+const LOOKAHEAD: u64 = 4096;
+
+/// A volume registered with a [`VolumeMap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VolumeId(usize);
+
+/// A member of the set: the volume its first part is in and where that part's header starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MemberId {
+    volume: VolumeId,
+    header: u64,
+}
+
+/// A service block, such as a recovery record, by its volume and header offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ServiceId {
+    volume: VolumeId,
+    header: u64,
+}
+
+/// Where a run of volume bytes belongs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Place {
+    /// Contents of `member`, starting `offset` bytes into it.
+    Member { member: MemberId, offset: u64 },
+    /// Data of `service`, starting `offset` bytes into it.
+    Service { service: ServiceId, offset: u64 },
+    /// Header blocks, or bytes past the end-of-archive block.
+    Header,
+    /// Not placeable until more headers are known.
+    Unknown,
+}
+
+/// `len` volume bytes from `start` that share one [`Place`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Segment {
+    pub start: u64,
+    pub len: u64,
+    pub place: Place,
+}
+
+/// The checksum a member's header records for its contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MemberChecksum {
+    Crc32(u32),
+    Blake2sp([u8; 32]),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MappedMember {
+    pub id: MemberId,
+    pub name: Vec<u8>,
+    /// The size of its contents; 0 until a part that records it is known.
+    pub size: u64,
+    /// None until the header of its last part is known, or when none is recorded.
+    pub checksum: Option<MemberChecksum>,
+    pub is_directory: bool,
+    /// Its known parts, in order.
+    pub parts: Vec<MemberPart>,
+}
+
+/// The run of a member's contents one volume holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MemberPart {
+    pub volume: VolumeId,
+    /// Where the part starts in the member's contents.
+    pub offset: u64,
+    pub len: u64,
+    /// The CRC32 of this part alone, which a split member records on every part but its last.
+    pub crc32: Option<u32>,
+}
+
+/// Why the map stopped placing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StopReason {
+    /// The header at `offset` fails its checksum. Offering bytes there that
+    /// pass lets the volume carry on; nothing past the header is placed until then.
+    HeaderChecksum {
+        volume: VolumeId,
+        offset: u64,
+    },
+    /// The member whose header is at `offset` is compressed.
+    NotStored {
+        volume: VolumeId,
+        offset: u64,
+        name: Vec<u8>,
+    },
+    Solid {
+        volume: VolumeId,
+    },
+    FileEncryption {
+        volume: VolumeId,
+        offset: u64,
+        name: Vec<u8>,
+    },
+    HeaderEncryption {
+        volume: VolumeId,
+    },
+    /// The volume does not start with a RAR signature: an SFX volume, or not RAR at all.
+    NoSignature {
+        volume: VolumeId,
+    },
+    /// A RAR 1.3 or 1.4 volume.
+    Rar13 {
+        volume: VolumeId,
+    },
+    /// The volume is not in the format of the volumes before it.
+    MixedFormats {
+        volume: VolumeId,
+    },
+    /// Another volume's headers already record this position in the set.
+    DuplicateVolume {
+        volume: VolumeId,
+        position: u64,
+    },
+    InvalidHeader {
+        volume: VolumeId,
+        offset: u64,
+    },
+}
+
+/// Where each byte of a RAR 1.5 to 4 or RAR 5 volume set of stored members
+/// belongs, learnt from header bytes offered in any order. Keeps only header
+/// bytes, and does no I/O.
+///
+/// RAR 1.5 to 4 record a volume's position only in its end block, if at all,
+/// so until then its name hint places it, and the end block wins over the hint.
+///
+/// Every stop but [`StopReason::HeaderChecksum`] is permanent and freezes
+/// the map: it takes in nothing more, and answers placement as it stood.
+#[derive(Debug, Default)]
+pub struct VolumeMap {
+    volumes: Vec<Volume>,
+    by_position: BTreeMap<u64, VolumeId>,
+    stopped: Option<StopReason>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Rar15,
+    Rar50,
+}
+
+#[derive(Debug, Default)]
+struct Volume {
+    name_hint: Option<String>,
+    // Offered bytes at and past the cursor that the next header may need.
+    pending: BTreeMap<u64, Vec<u8>>,
+    family: Option<Family>,
+    // Where the next header starts; 0 until the signature is read.
+    cursor: u64,
+    headers: Option<Headers>,
+    entries: Vec<Entry>,
+    // For each entry that is a file part, once known, its member and the offset of its data in it.
+    starts: Vec<Option<(MemberId, u64)>>,
+    ended: bool,
+    // The length of the header at the cursor, when it is damaged.
+    damaged: Option<u64>,
+    // The position its headers record, which no name hint overrides.
+    recorded: Option<u64>,
+    position: Option<u64>,
+    last: bool,
+}
+
+#[derive(Debug)]
+enum Headers {
+    Rar15(rar15_40::MainHeader, Vec<rar15_40::Block>),
+    Rar50(rar50::MainHeader, Vec<rar50::Block>),
+}
+
+// A header block and the data after it.
+#[derive(Debug)]
+struct Entry {
+    span: Range<u64>,
+    data: Range<u64>,
+    kind: Kind,
+}
+
+#[derive(Debug)]
+enum Kind {
+    File(FilePart),
+    Service(Option<Vec<u8>>),
+    Other,
+}
+
+#[derive(Debug)]
+struct FilePart {
+    name: Vec<u8>,
+    size: Option<u64>,
+    split_before: bool,
+    split_after: bool,
+    is_directory: bool,
+    checksum: Option<MemberChecksum>,
+    part_crc32: Option<u32>,
+}
+
+enum HeaderLen {
+    Need(u64),
+    Len(u64),
+    Bad,
+}
+
+impl VolumeMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a volume; `name_hint` is its file name, when the caller has one.
+    pub fn add_volume(&mut self, name_hint: Option<&str>) -> VolumeId {
+        self.volumes.push(Volume {
+            name_hint: name_hint.map(str::to_owned),
+            ..Volume::default()
+        });
+        VolumeId(self.volumes.len() - 1)
+    }
+
+    pub fn name_hint(&self, volume: VolumeId) -> Option<&str> {
+        self.volumes[volume.0].name_hint.as_deref()
+    }
+
+    /// The volume's place in its set, counting the first as 0, once its headers or name hint say.
+    pub fn position(&self, volume: VolumeId) -> Option<u64> {
+        self.volumes[volume.0].position
+    }
+
+    pub fn first_volume(&self) -> Option<VolumeId> {
+        self.by_position.get(&0).copied()
+    }
+
+    /// The volume whose headers say no volume follows it, which RAR 1.5 to 2.x volumes never say.
+    pub fn last_volume(&self) -> Option<VolumeId> {
+        self.volumes
+            .iter()
+            .position(|volume| volume.last)
+            .map(VolumeId)
+    }
+
+    /// Why the map stopped, if it has: a permanent stop, or else the first volume with a damaged header.
+    pub fn stop(&self) -> Option<StopReason> {
+        self.stopped.clone().or_else(|| {
+            self.volumes.iter().enumerate().find_map(|(index, volume)| {
+                volume.damaged.map(|_| StopReason::HeaderChecksum {
+                    volume: VolumeId(index),
+                    offset: volume.cursor,
+                })
+            })
+        })
+    }
+
+    /// How many offered bytes the map holds while it waits for the rest of their headers.
+    pub fn held_bytes(&self) -> usize {
+        self.volumes
+            .iter()
+            .flat_map(|volume| volume.pending.values())
+            .map(Vec::len)
+            .sum()
+    }
+
+    /// Where `len` bytes of `volume` from `offset` belong, in order.
+    pub fn place(&self, volume: VolumeId, offset: u64, len: u64) -> Vec<Segment> {
+        let end = offset.saturating_add(len);
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut pos = offset;
+        while pos < end {
+            let (stop, place) = self.place_at(volume, pos);
+            let stop = stop.min(end);
+            match segments.last_mut() {
+                Some(last)
+                    if last.place == place && matches!(place, Place::Header | Place::Unknown) =>
+                {
+                    last.len += stop - pos;
+                }
+                _ => segments.push(Segment {
+                    start: pos,
+                    len: stop - pos,
+                    place,
+                }),
+            }
+            pos = stop;
+        }
+        segments
+    }
+
+    /// The ranges whose bytes the map needs before it can place more, past the end of a volume that has no end block.
+    pub fn needed(&self) -> Vec<(VolumeId, Range<u64>)> {
+        if self.stopped.is_some() {
+            return Vec::new();
+        }
+        let mut needed = Vec::new();
+        for (index, volume) in self.volumes.iter().enumerate() {
+            if volume.ended || volume.damaged.is_some() {
+                continue;
+            }
+            let window = volume.window();
+            let mut pos = window.start;
+            for (&start, bytes) in volume.pending.range(..window.end) {
+                let stop = start + bytes.len() as u64;
+                if stop <= pos {
+                    continue;
+                }
+                if start > pos {
+                    needed.push((VolumeId(index), pos..start));
+                }
+                pos = stop;
+            }
+            if pos < window.end {
+                needed.push((VolumeId(index), pos..window.end));
+            }
+        }
+        needed
+    }
+
+    /// Takes in `bytes` found at `offset` of `volume`, parsing any header they
+    /// complete, and returns the ranges whose placement changed: unknown
+    /// before and placeable now, or placed before and placed otherwise now,
+    /// as when an end block corrects a volume's position.
+    pub fn offer(
+        &mut self,
+        volume: VolumeId,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Vec<(VolumeId, Range<u64>)> {
+        if self.stopped.is_some() || self.volumes[volume.0].ended {
+            return Vec::new();
+        }
+        let before: Vec<_> = self
+            .volumes
+            .iter()
+            .map(|volume| (volume.unknown(), volume.starts.clone()))
+            .collect();
+        {
+            let target = &mut self.volumes[volume.0];
+            let skip = target.cursor.saturating_sub(offset);
+            if skip < bytes.len() as u64 {
+                insert(&mut target.pending, offset + skip, &bytes[skip as usize..]);
+            }
+        }
+        self.advance(volume);
+        self.reorder();
+        self.resolve();
+        if self.stopped.is_some() {
+            for volume in &mut self.volumes {
+                volume.pending.clear();
+            }
+        } else {
+            let target = &mut self.volumes[volume.0];
+            let window = target.window();
+            let held = window.start..window.end.max(window.start + LOOKAHEAD);
+            trim(
+                &mut target.pending,
+                if target.ended { window } else { held },
+            );
+        }
+        let mut changed = Vec::new();
+        for (index, (unknown, starts)) in before.iter().enumerate() {
+            let volume = &self.volumes[index];
+            let mut ranges: Vec<Range<u64>> = subtract(unknown, &volume.unknown())
+                .into_iter()
+                .map(|range| range.start..range.end.min(volume.cursor))
+                .filter(|range| range.start < range.end)
+                .collect();
+            for ((entry, now), was) in volume.entries.iter().zip(&volume.starts).zip(starts) {
+                if was.is_some() && now != was && !entry.data.is_empty() {
+                    ranges.push(entry.data.clone());
+                }
+            }
+            ranges.sort_by_key(|range| range.start);
+            changed.extend(ranges.into_iter().map(|range| (VolumeId(index), range)));
+        }
+        changed
+    }
+
+    /// Every member with a part known, in volume set order, then those in volumes not yet placed.
+    pub fn members(&self) -> Vec<MappedMember> {
+        let mut order: Vec<VolumeId> = self.by_position.values().copied().collect();
+        order.extend(
+            (0..self.volumes.len())
+                .filter(|&index| self.volumes[index].position.is_none())
+                .map(VolumeId),
+        );
+        let mut members: Vec<MappedMember> = Vec::new();
+        let mut index: HashMap<MemberId, usize> = HashMap::new();
+        for id in order {
+            let volume = &self.volumes[id.0];
+            for (entry, start) in volume.entries.iter().zip(&volume.starts) {
+                let (Kind::File(part), Some((member, offset))) = (&entry.kind, start) else {
+                    continue;
+                };
+                let at = *index.entry(*member).or_insert_with(|| {
+                    members.push(MappedMember {
+                        id: *member,
+                        name: part.name.clone(),
+                        size: 0,
+                        checksum: None,
+                        is_directory: part.is_directory,
+                        parts: Vec::new(),
+                    });
+                    members.len() - 1
+                });
+                let mapped = &mut members[at];
+                if let Some(size) = part.size {
+                    mapped.size = size;
+                }
+                if !part.split_after {
+                    mapped.checksum = part.checksum;
+                }
+                mapped.parts.push(MemberPart {
+                    volume: id,
+                    offset: *offset,
+                    len: entry.data.end - entry.data.start,
+                    crc32: part.part_crc32,
+                });
+            }
+        }
+        members
+    }
+
+    /// The service's name; an old-style RAR 2 recovery record has none.
+    pub fn service_name(&self, service: ServiceId) -> Option<&[u8]> {
+        self.volumes[service.volume.0]
+            .entries
+            .iter()
+            .find_map(|entry| match &entry.kind {
+                Kind::Service(name) if entry.span.start == service.header => name.as_deref(),
+                _ => None,
+            })
+    }
+
+    /// The volume as reading it whole describes it, once every header in it is
+    /// known. It holds headers only: reading a member from it fails.
+    pub fn archive(&self, volume: VolumeId) -> Option<crate::Archive> {
+        let volume = &self.volumes[volume.0];
+        if !volume.ended {
+            return None;
+        }
+        Some(match volume.headers.as_ref()? {
+            Headers::Rar15(main, blocks) => crate::Archive::Rar15To40(
+                rar15_40::Archive::from_mapped_headers(main.clone(), blocks.clone()),
+            ),
+            Headers::Rar50(main, blocks) => crate::Archive::Rar50Plus(
+                rar50::Archive::from_mapped_headers(main.clone(), blocks.clone()),
+            ),
+        })
+    }
+
+    fn place_at(&self, id: VolumeId, pos: u64) -> (u64, Place) {
+        let volume = &self.volumes[id.0];
+        if pos >= volume.cursor {
+            let place = if volume.ended {
+                Place::Header
+            } else {
+                Place::Unknown
+            };
+            return (u64::MAX, place);
+        }
+        let first_block = volume
+            .entries
+            .first()
+            .map_or(volume.cursor, |entry| entry.span.start);
+        if pos < first_block {
+            return (first_block, Place::Header);
+        }
+        let index = volume
+            .entries
+            .partition_point(|entry| entry.span.end <= pos);
+        let entry = &volume.entries[index];
+        if pos < entry.data.start {
+            return (entry.data.start, Place::Header);
+        }
+        let place = match (&entry.kind, volume.starts[index]) {
+            (Kind::File(_), Some((member, base))) => Place::Member {
+                member,
+                offset: base + (pos - entry.data.start),
+            },
+            (Kind::File(_), None) => Place::Unknown,
+            (Kind::Service(_), _) => Place::Service {
+                service: ServiceId {
+                    volume: id,
+                    header: entry.span.start,
+                },
+                offset: pos - entry.data.start,
+            },
+            (Kind::Other, _) => Place::Header,
+        };
+        (entry.data.end, place)
+    }
+
+    // Parses every header of `id` that its pending bytes complete.
+    fn advance(&mut self, id: VolumeId) {
+        while self.stopped.is_none() {
+            let volume = &mut self.volumes[id.0];
+            if volume.ended {
+                return;
+            }
+            let Some(family) = volume.family else {
+                if let Err(reason) = self.read_signature(id) {
+                    self.stop_with(reason);
+                }
+                if self.volumes[id.0].family.is_none() {
+                    return;
+                }
+                continue;
+            };
+            let at = volume.cursor;
+            let Some(prefix) = contiguous(&volume.pending, at, HEADER_PREFIX) else {
+                return;
+            };
+            let len = match header_len(family, prefix) {
+                HeaderLen::Need(_) => return,
+                HeaderLen::Bad => {
+                    volume.damaged = Some(MIN_HEADER);
+                    return;
+                }
+                HeaderLen::Len(len) => len,
+            };
+            let header = match contiguous(&volume.pending, at, len) {
+                Some(header) if header.len() as u64 == len => header.to_vec(),
+                _ => return,
+            };
+            let Ok(offset) = usize::try_from(at) else {
+                self.stop_with(StopReason::InvalidHeader {
+                    volume: id,
+                    offset: at,
+                });
+                return;
+            };
+            let expect_main = volume.headers.is_none();
+            let parsed = match family {
+                Family::Rar15 => rar15_40::parse_mapped_block(&header, offset, expect_main)
+                    .map(|(block, next)| (Parsed::Rar15(block), next)),
+                Family::Rar50 => rar50::parse_mapped_block(header, offset, expect_main)
+                    .map(|(block, next)| (Parsed::Rar50(block), next)),
+            };
+            match parsed {
+                Err(Error::Crc32Mismatch { .. } | Error::CrcMismatch { .. }) => {
+                    volume.damaged = Some(len);
+                    return;
+                }
+                Err(_) => {
+                    self.stop_with(StopReason::InvalidHeader {
+                        volume: id,
+                        offset: at,
+                    });
+                    return;
+                }
+                Ok((block, next)) => {
+                    volume.damaged = None;
+                    let accepted = match block {
+                        Parsed::Rar15(block) => self.accept_rar15(id, block, at, next as u64),
+                        Parsed::Rar50(block) => self.accept_rar50(id, block, at, next as u64),
+                    };
+                    if let Err(reason) = accepted {
+                        self.stop_with(reason);
+                        return;
+                    }
+                    self.volumes[id.0].cursor = next as u64;
+                }
+            }
+        }
+    }
+
+    // Sets the volume's family once its first bytes are offered.
+    fn read_signature(&mut self, id: VolumeId) -> Result<(), StopReason> {
+        let volume = &self.volumes[id.0];
+        let len = RAR50_SIGNATURE.len() as u64;
+        let Some(signature) = contiguous(&volume.pending, 0, len).filter(|s| s.len() as u64 == len)
+        else {
+            return Ok(());
+        };
+        let (family, cursor) = if signature.starts_with(RAR50_SIGNATURE) {
+            (Family::Rar50, RAR50_SIGNATURE.len())
+        } else if signature.starts_with(RAR15_SIGNATURE) {
+            (Family::Rar15, RAR15_SIGNATURE.len())
+        } else if signature.starts_with(RAR13_SIGNATURE) {
+            return Err(StopReason::Rar13 { volume: id });
+        } else {
+            return Err(StopReason::NoSignature { volume: id });
+        };
+        if self
+            .volumes
+            .iter()
+            .any(|other| other.family.is_some_and(|other| other != family))
+        {
+            return Err(StopReason::MixedFormats { volume: id });
+        }
+        let volume = &mut self.volumes[id.0];
+        volume.family = Some(family);
+        volume.cursor = cursor as u64;
+        Ok(())
+    }
+
+    fn accept_rar50(
+        &mut self,
+        id: VolumeId,
+        block: rar50::MappedBlock,
+        at: u64,
+        next: u64,
+    ) -> Result<(), StopReason> {
+        let volume = &mut self.volumes[id.0];
+        let block = match block {
+            rar50::MappedBlock::HeaderEncryption => {
+                return Err(StopReason::HeaderEncryption { volume: id })
+            }
+            rar50::MappedBlock::Main(main) => {
+                if main.is_solid() {
+                    return Err(StopReason::Solid { volume: id });
+                }
+                volume.recorded = Some(if main.is_volume() {
+                    main.volume_number.unwrap_or(0)
+                } else {
+                    0
+                });
+                volume.last = !main.is_volume();
+                volume.headers = Some(Headers::Rar50(main, Vec::new()));
+                return Ok(());
+            }
+            rar50::MappedBlock::Block(block) => *block,
+        };
+        let kind = match &block {
+            rar50::Block::File(file) => {
+                refuse(
+                    id,
+                    at,
+                    &file.name,
+                    file.encrypted,
+                    file.is_solid(),
+                    file.is_stored(),
+                )?;
+                Kind::File(FilePart {
+                    name: file.name.clone(),
+                    size: Some(file.unpacked_size),
+                    split_before: file.is_split_before(),
+                    split_after: file.is_split_after(),
+                    is_directory: file.is_directory(),
+                    checksum: rar50_checksum(file),
+                    part_crc32: file.data_crc32.filter(|_| file.is_split_after()),
+                })
+            }
+            rar50::Block::Service(service) => Kind::Service(Some(service.name.clone())),
+            rar50::Block::End(end) => {
+                volume.ended = true;
+                volume.last |= !end.has_next_volume();
+                Kind::Other
+            }
+            rar50::Block::Unknown(_) => Kind::Other,
+        };
+        let data = match &block {
+            rar50::Block::File(file) | rar50::Block::Service(file) => {
+                file.block.data_range.start as u64..file.block.data_range.end as u64
+            }
+            _ => next..next,
+        };
+        volume.push(at..next, data, kind);
+        if let Some(Headers::Rar50(_, blocks)) = &mut volume.headers {
+            blocks.push(block);
+        }
+        Ok(())
+    }
+
+    fn accept_rar15(
+        &mut self,
+        id: VolumeId,
+        block: rar15_40::MappedBlock,
+        at: u64,
+        next: u64,
+    ) -> Result<(), StopReason> {
+        let volume = &mut self.volumes[id.0];
+        let block = match block {
+            rar15_40::MappedBlock::Main(main, comment) => {
+                if main.has_encrypted_headers() {
+                    return Err(StopReason::HeaderEncryption { volume: id });
+                }
+                if main.is_solid() {
+                    return Err(StopReason::Solid { volume: id });
+                }
+                if !main.is_volume() || main.is_first_volume() {
+                    volume.recorded = Some(0);
+                }
+                volume.last = !main.is_volume();
+                let blocks = comment.map(rar15_40::Block::Comment).into_iter().collect();
+                volume.headers = Some(Headers::Rar15(main, blocks));
+                return Ok(());
+            }
+            rar15_40::MappedBlock::Block(block) => block,
+        };
+        let (data, kind) = match &block {
+            rar15_40::Block::File(file) => {
+                refuse(
+                    id,
+                    at,
+                    &file.name,
+                    file.is_encrypted(),
+                    file.is_solid(),
+                    file.is_stored(),
+                )?;
+                let last_part = !file.is_split_after();
+                let part = FilePart {
+                    name: file.name.clone(),
+                    size: file.known_unp_size(),
+                    split_before: file.is_split_before(),
+                    split_after: file.is_split_after(),
+                    is_directory: file.is_directory(),
+                    checksum: (last_part && !file.is_directory())
+                        .then_some(MemberChecksum::Crc32(file.file_crc)),
+                    part_crc32: (!last_part).then_some(file.file_crc),
+                };
+                (u64_range(&file.packed_range), Kind::File(part))
+            }
+            rar15_40::Block::NewSub(sub) => (
+                u64_range(&sub.file.packed_range),
+                Kind::Service(Some(sub.file.name.clone())),
+            ),
+            rar15_40::Block::Protect(protect) => {
+                (u64_range(&protect.data_range), Kind::Service(None))
+            }
+            rar15_40::Block::End(end) => {
+                volume.ended = true;
+                // RAR 1.5 to 2.x end blocks carry neither a number nor a next-volume flag.
+                volume.last = end.volume_number.is_some() && !end.has_next_volume();
+                if let Some(number) = end.volume_number {
+                    volume.recorded = Some(u64::from(number));
+                }
+                (next..next, Kind::Other)
+            }
+            _ => (next..next, Kind::Other),
+        };
+        volume.push(at..next, data, kind);
+        if let Some(Headers::Rar15(_, blocks)) = &mut volume.headers {
+            blocks.push(block);
+        }
+        Ok(())
+    }
+
+    // Gives each volume the position its headers record, or else the one its
+    // name hint gives when no other volume claims it.
+    fn reorder(&mut self) {
+        if self.stopped.is_some() {
+            return;
+        }
+        let mut by_position = BTreeMap::new();
+        let mut hinted: BTreeMap<u64, Vec<VolumeId>> = BTreeMap::new();
+        for (index, volume) in self.volumes.iter().enumerate() {
+            match volume.claim() {
+                Some((position, true)) => {
+                    if by_position.insert(position, VolumeId(index)).is_some() {
+                        self.stop_with(StopReason::DuplicateVolume {
+                            volume: VolumeId(index),
+                            position,
+                        });
+                        return;
+                    }
+                }
+                Some((position, false)) => {
+                    hinted.entry(position).or_default().push(VolumeId(index))
+                }
+                None => {}
+            }
+        }
+        for (position, ids) in hinted {
+            if let [id] = ids[..] {
+                by_position.entry(position).or_insert(id);
+            }
+        }
+        for volume in &mut self.volumes {
+            volume.position = None;
+        }
+        for (&position, id) in &by_position {
+            self.volumes[id.0].position = Some(position);
+        }
+        self.by_position = by_position;
+    }
+
+    // Works out every file part's member, chaining split members through the volumes in set order.
+    fn resolve(&mut self) {
+        let mut starts: Vec<Vec<Option<(MemberId, u64)>>> = self
+            .volumes
+            .iter()
+            .enumerate()
+            .map(|(index, volume)| {
+                volume
+                    .entries
+                    .iter()
+                    .map(|entry| match &entry.kind {
+                        Kind::File(part) if !part.split_before => Some((
+                            MemberId {
+                                volume: VolumeId(index),
+                                header: entry.span.start,
+                            },
+                            0,
+                        )),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        for (&position, id) in &self.by_position {
+            let continued = position
+                .checked_sub(1)
+                .and_then(|previous| self.by_position.get(&previous))
+                .and_then(|previous| {
+                    continues_into_next(&self.volumes[previous.0], &starts[previous.0])
+                });
+            let volume = &self.volumes[id.0];
+            let first_file = volume
+                .entries
+                .iter()
+                .position(|entry| matches!(entry.kind, Kind::File(_)));
+            if let (Some(index), Some((name, member, offset))) = (first_file, continued) {
+                if let Kind::File(part) = &volume.entries[index].kind {
+                    if part.split_before && part.name == name {
+                        starts[id.0][index] = Some((member, offset));
+                    }
+                }
+            }
+        }
+        for (volume, starts) in self.volumes.iter_mut().zip(starts) {
+            volume.starts = starts;
+        }
+    }
+
+    fn stop_with(&mut self, reason: StopReason) {
+        self.stopped.get_or_insert(reason);
+    }
+}
+
+enum Parsed {
+    Rar15(rar15_40::MappedBlock),
+    Rar50(rar50::MappedBlock),
+}
+
+impl Volume {
+    fn push(&mut self, span: Range<u64>, data: Range<u64>, kind: Kind) {
+        self.entries.push(Entry { span, data, kind });
+        self.starts.push(None);
+    }
+
+    // The position the volume's headers record, or else, marked provisional, the one its name hint gives.
+    fn claim(&self) -> Option<(u64, bool)> {
+        let headers = self.headers.as_ref()?;
+        if let Some(position) = self.recorded {
+            return Some((position, true));
+        }
+        let Headers::Rar15(main, _) = headers else {
+            return None;
+        };
+        let name = volume_name::parse(std::path::Path::new(self.name_hint.as_deref()?))?;
+        let index = match (main.uses_new_numbering(), name.naming) {
+            (true, VolumeNaming::Part) => name.index?,
+            (true, VolumeNaming::Old) => return None,
+            (false, VolumeNaming::Part) => 0,
+            (false, VolumeNaming::Old) => name.index.unwrap_or(0),
+        };
+        let continues = self.entries.iter().find_map(|entry| match &entry.kind {
+            Kind::File(part) => Some(part.split_before),
+            _ => None,
+        });
+        if index == 0 && continues == Some(true) {
+            return None;
+        }
+        Some((index as u64, false))
+    }
+
+    // Where the bytes the map waits on in this volume lie.
+    fn window(&self) -> Range<u64> {
+        if self.ended {
+            return self.cursor..self.cursor;
+        }
+        let Some(family) = self.family else {
+            return 0..RAR50_SIGNATURE.len() as u64;
+        };
+        let len = self.damaged.unwrap_or_else(|| {
+            let prefix = contiguous(&self.pending, self.cursor, HEADER_PREFIX);
+            match header_len(family, prefix.unwrap_or_default()) {
+                HeaderLen::Len(len) | HeaderLen::Need(len) => len,
+                HeaderLen::Bad => MIN_HEADER,
+            }
+        });
+        self.cursor..self.cursor + len
+    }
+
+    // The ranges not yet placeable, in order.
+    fn unknown(&self) -> Vec<Range<u64>> {
+        let mut unknown: Vec<Range<u64>> = self
+            .entries
+            .iter()
+            .zip(&self.starts)
+            .filter(|(entry, start)| {
+                matches!(entry.kind, Kind::File(_)) && start.is_none() && !entry.data.is_empty()
+            })
+            .map(|(entry, _)| entry.data.clone())
+            .collect();
+        if !self.ended {
+            unknown.push(self.cursor..u64::MAX);
+        }
+        unknown
+    }
+}
+
+// The member the volume's last file part continues into the next volume, with
+// that part's name and where the next part's data starts in the member.
+fn continues_into_next(
+    volume: &Volume,
+    starts: &[Option<(MemberId, u64)>],
+) -> Option<(Vec<u8>, MemberId, u64)> {
+    let (entry, start) = volume
+        .entries
+        .iter()
+        .zip(starts)
+        .rev()
+        .find(|(entry, _)| matches!(entry.kind, Kind::File(_)))?;
+    let Kind::File(part) = &entry.kind else {
+        return None;
+    };
+    let (member, offset) = start.filter(|_| part.split_after)?;
+    Some((
+        part.name.clone(),
+        member,
+        offset + (entry.data.end - entry.data.start),
+    ))
+}
+
+fn header_len(family: Family, prefix: &[u8]) -> HeaderLen {
+    match family {
+        Family::Rar15 => match rar15_40::mapped_header_len(prefix) {
+            Ok(rar15_40::MappedHeaderLen::Len(len)) => HeaderLen::Len(len as u64),
+            Ok(rar15_40::MappedHeaderLen::Need(len)) => HeaderLen::Need(len as u64),
+            Err(_) => HeaderLen::Bad,
+        },
+        Family::Rar50 => match rar50::mapped_header_len(prefix) {
+            None => HeaderLen::Need(MIN_HEADER),
+            Some(Ok(len)) => HeaderLen::Len(len as u64),
+            Some(Err(_)) => HeaderLen::Bad,
+        },
+    }
+}
+
+// Why a file part stops the map, if it does.
+fn refuse(
+    volume: VolumeId,
+    offset: u64,
+    name: &[u8],
+    encrypted: bool,
+    solid: bool,
+    stored: bool,
+) -> Result<(), StopReason> {
+    if encrypted {
+        return Err(StopReason::FileEncryption {
+            volume,
+            offset,
+            name: name.to_vec(),
+        });
+    }
+    if solid {
+        return Err(StopReason::Solid { volume });
+    }
+    if !stored {
+        return Err(StopReason::NotStored {
+            volume,
+            offset,
+            name: name.to_vec(),
+        });
+    }
+    Ok(())
+}
+
+fn rar50_checksum(file: &rar50::FileHeader) -> Option<MemberChecksum> {
+    if file.is_split_after() {
+        return None;
+    }
+    let hash = file
+        .hash
+        .as_ref()
+        .filter(|hash| hash.hash_type == 0)
+        .and_then(|hash| <[u8; 32]>::try_from(&hash.data[..]).ok());
+    hash.map(MemberChecksum::Blake2sp)
+        .or(file.data_crc32.map(MemberChecksum::Crc32))
+}
+
+fn u64_range(range: &Range<usize>) -> Range<u64> {
+    range.start as u64..range.end as u64
+}
+
+// Writes `bytes` at `offset` over whatever is pending there, merging touching runs.
+fn insert(pending: &mut BTreeMap<u64, Vec<u8>>, offset: u64, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let end = offset + bytes.len() as u64;
+    let touching: Vec<u64> = pending
+        .range(..=end)
+        .filter(|(&start, run)| start + run.len() as u64 >= offset)
+        .map(|(&start, _)| start)
+        .collect();
+    let runs: Vec<(u64, Vec<u8>)> = touching
+        .into_iter()
+        .filter_map(|start| pending.remove(&start).map(|run| (start, run)))
+        .collect();
+    let start = runs.iter().map(|(start, _)| *start).fold(offset, u64::min);
+    let stop = runs
+        .iter()
+        .map(|(start, run)| start + run.len() as u64)
+        .fold(end, u64::max);
+    let mut merged = vec![0; (stop - start) as usize];
+    for (run_start, run) in &runs {
+        let at = (run_start - start) as usize;
+        merged[at..at + run.len()].copy_from_slice(run);
+    }
+    let at = (offset - start) as usize;
+    merged[at..at + bytes.len()].copy_from_slice(bytes);
+    pending.insert(start, merged);
+}
+
+// Up to `len` pending bytes that run on unbroken from `at`.
+fn contiguous(pending: &BTreeMap<u64, Vec<u8>>, at: u64, len: u64) -> Option<&[u8]> {
+    let (&start, run) = pending.range(..=at).next_back()?;
+    let from = usize::try_from(at - start).ok()?;
+    if from >= run.len() {
+        return None;
+    }
+    let to = run
+        .len()
+        .min(from.saturating_add(usize::try_from(len).ok()?));
+    Some(&run[from..to])
+}
+
+fn trim(pending: &mut BTreeMap<u64, Vec<u8>>, window: Range<u64>) {
+    let runs = std::mem::take(pending);
+    for (start, run) in runs {
+        let stop = start + run.len() as u64;
+        let from = start.max(window.start);
+        let to = stop.min(window.end);
+        if from < to {
+            pending.insert(
+                from,
+                run[(from - start) as usize..(to - start) as usize].to_vec(),
+            );
+        }
+    }
+}
+
+// `from` without `without`; both sorted and disjoint, `without` within `from`.
+fn subtract(from: &[Range<u64>], without: &[Range<u64>]) -> Vec<Range<u64>> {
+    let mut left = Vec::new();
+    for range in from {
+        let mut pos = range.start;
+        for cut in without {
+            if cut.end <= pos || cut.start >= range.end {
+                continue;
+            }
+            if cut.start > pos {
+                left.push(pos..cut.start);
+            }
+            pos = pos.max(cut.end);
+        }
+        if pos < range.end {
+            left.push(pos..range.end);
+        }
+    }
+    left
+}
+
+#[cfg(all(test, feature = "write"))]
+#[path = "volume_map_tests.rs"]
+mod tests;

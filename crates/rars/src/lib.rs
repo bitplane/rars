@@ -173,6 +173,7 @@ pub mod version;
 mod volume_extract;
 #[cfg(feature = "write")]
 mod volume_files;
+pub mod volume_map;
 pub mod volume_name;
 mod volume_repair;
 #[cfg(feature = "write")]
