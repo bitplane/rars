@@ -825,7 +825,9 @@ impl VolumeMap {
                 .position(|entry| matches!(entry.kind, Kind::File(_)));
             if let (Some(index), Some((name, member, offset))) = (first_file, continued) {
                 if let Kind::File(part) = &volume.entries[index].kind {
-                    if part.split_before && part.name == name {
+                    let data = &volume.entries[index].data;
+                    let fits = offset.checked_add(data.end - data.start).is_some();
+                    if part.split_before && part.name == name && fits {
                         starts[id.0][index] = Some((member, offset));
                     }
                 }

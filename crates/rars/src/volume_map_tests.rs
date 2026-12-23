@@ -565,3 +565,45 @@ fn headers_split_across_pieces_parse_without_being_offered_again() {
 
 #[path = "volume_map_rar15_40_tests.rs"]
 mod rar15_40;
+
+// A 32-bit build refuses headers with sizes this large.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn parts_whose_offsets_overflow_are_left_unplaced() {
+    const FORGED: u64 = (1 << 63) + 1;
+    let mut volumes = stored_set(&[(b"only.bin", contents(9000, 4))], 4000);
+    let (whole, whole_ids) = map_pieces(&volumes, &pieces(&volumes, 4000));
+    for (volume, id) in volumes[..2].iter_mut().zip(whole_ids) {
+        // A file header: CRC32, size, type, flags, extra size if flagged, data size.
+        let entries = &whole.volumes[id.0].entries;
+        let file = entries
+            .iter()
+            .find(|entry| matches!(entry.kind, Kind::File(_)));
+        let at = file.unwrap().span.start as usize;
+        let size = usize::from(volume[at + 4]);
+        let field = at + 7 + usize::from(volume[at + 6] & 1);
+        assert_ne!(volume[at + 6] & 2, 0);
+        let stored = 1 + volume[field..]
+            .iter()
+            .position(|byte| byte & 0x80 == 0)
+            .unwrap();
+        let forged: Vec<u8> = (0..10)
+            .map(|index| (FORGED >> (7 * index)) as u8 & 0x7f | if index < 9 { 0x80 } else { 0 })
+            .collect();
+        volume.splice(field..field + stored, forged);
+        let grown = size + 10 - stored;
+        volume[at + 4] = u8::try_from(grown).unwrap();
+        let crc = crate::crc32::crc32(&volume[at + 4..at + 5 + grown]);
+        volume[at..at + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+    let mut map = VolumeMap::new();
+    let ids: Vec<VolumeId> = volumes.iter().map(|_| map.add_volume(None)).collect();
+
+    for (&id, bytes) in ids.iter().zip(&volumes) {
+        map.offer(id, 0, bytes);
+    }
+
+    let parts = &map.members()[0].parts;
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].len, FORGED);
+}
