@@ -716,8 +716,17 @@ mod tests {
             &["odd.part01.rar", "odd.part01.r00", "odd.part01.r01"],
             &["other.part2.rar", "other.part4.rar"],
         ];
+        touch(&dir, &["set.rar"]);
+        // Where the file system ignores case, the two sets would be the same files.
+        let upper = if dir.join("SET.RAR").exists() {
+            dir.join("upper")
+        } else {
+            dir.to_path_buf()
+        };
+        fs::create_dir_all(&upper).unwrap();
+        let folder = |set: &[&str]| if set[0] == "SET.RAR" { &*upper } else { &*dir };
         for set in sets {
-            touch(&dir, set);
+            touch(folder(set), set);
         }
         // A split zip's, another program, and names that fit no set.
         touch(
@@ -732,7 +741,7 @@ mod tests {
             ],
         );
         for set in sets {
-            let expected: Vec<_> = set.iter().map(|name| dir.join(name)).collect();
+            let expected: Vec<_> = set.iter().map(|name| folder(set).join(name)).collect();
             for path in &expected {
                 assert_eq!(find_set(path), expected, "{}", path.display());
                 let first = expected
