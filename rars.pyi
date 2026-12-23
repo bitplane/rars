@@ -894,8 +894,9 @@ class MappedExtraction:
 
 @final
 class MappedVolume:
-    """One volume of a `MappedExtraction`, standing where a `sabctools.FileWriter` would.
-    Its methods release the GIL for their I/O."""
+    """One volume of a `MappedExtraction`, written and read by offset as if it were a file.
+    Pieces may arrive in any order and from any thread, and its methods release the GIL
+    for their I/O."""
     @property
     def path(self) -> str: ...
     @property
@@ -922,14 +923,40 @@ class MappedVolume:
     def close(self) -> None:
         """Closes the volume's journal; a later write, read or repair opens it again."""
     def __positional_file__(self, version: int = 1) -> object:
-        """A PyCapsule named "positional_file.v1" holding the C table sabctools declares as
-        `positional_file_v1`, so a native caller, and libpar2 through
-        `Par2Repairer(storage=...)`, reads and writes the volume without the GIL from any
-        thread: `size`, `read_at` and `write_at` behave as `size`, `read` and `write`. Its
-        `self` stays valid while the capsule or this object lives. Once the extraction is
-        closed every call fails with `POSITIONAL_FILE_CLOSED`; `close()` on the volume does
-        not count, since a repair may write through it later. Any `version` but 1 raises
-        `ValueError`."""
+        """A PyCapsule named "positional_file.v1", for native code to read and write the
+        volume by offset from any thread, with or without the GIL. Its pointer is a
+        `positional_file_v1`:
+
+            typedef struct {
+                int32_t kind;
+                int32_t code;
+                char message[256];
+            } positional_file_error;
+
+            typedef struct {
+                uint32_t version;      /* 1 */
+                uint32_t struct_size;  /* sizeof(positional_file_v1) */
+                void *self;
+                int (*size)(void *self, uint64_t *size, positional_file_error *error);
+                int (*read_at)(void *self, uint64_t offset, void *buffer, size_t length,
+                               positional_file_error *error);
+                int (*write_at)(void *self, uint64_t offset, const void *data,
+                                size_t length, positional_file_error *error);
+            } positional_file_v1;
+
+        Pass the table's `self` to each function. They return 0, or -1 after filling
+        `error` unless it is NULL. `size` gives the same value as the `size` property.
+        `read_at` and `write_at` transfer all `length` bytes or fail, as `read` and
+        `write` do; a failed `write_at` may have written some of them.
+
+        `kind` is 1 for a system error, with its number in `code` (`errno`, or the
+        Windows error code), 2 once the extraction is closed, and 3 for anything else.
+        `message` is NUL-terminated UTF-8, cut to fit, and empty for kind 2.
+
+        The table lives as long as the capsule. It may be copied, and its `self` stays
+        valid while the capsule or this object lives. Closing the extraction waits for
+        calls in flight; `close()` on the volume does not stop later calls. Any `version`
+        but 1 raises `ValueError`."""
 
 @final
 class MappedStop:
