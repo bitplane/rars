@@ -4560,9 +4560,8 @@ fn greedy_tokens<T: From<EncodeToken>>(
         let max_length = (end - pos).min(MAX_ENCODER_MATCH_LENGTH);
         let max_distance = pos.min(options.max_match_distance);
         let here = word(pos);
-        let mut candidate = pos;
-        let mut step = links.back(pos);
-        let mut distance;
+        let tag = ChainLinks::tag_of(here);
+        let mut distance = 0;
         let mut best = None;
         for &distance in &state.reps {
             if distance != 0 && distance <= max_distance && word(pos - distance) == here {
@@ -4570,19 +4569,16 @@ fn greedy_tokens<T: From<EncodeToken>>(
                 consider_match_candidate(&mut best, &state, distance_size, length, distance);
             }
         }
-        let mut checked = 0;
-        while step != 0 && checked < options.max_match_candidates {
-            candidate -= step;
-            distance = pos - candidate;
+        for _ in 0..options.max_match_candidates {
+            let (step, link) = links.link(pos - distance);
+            distance += step;
             if distance > max_distance {
                 break;
             }
-            checked += 1;
-            if distance != state.reps[0] && word(candidate) == here {
+            if distance != state.reps[0] && links.may_match(link, tag) {
                 let length = match_length(combined, pos, distance, max_length);
                 consider_match_candidate(&mut best, &state, distance_size, length, distance);
             }
-            step = links.back(candidate);
         }
         match best {
             Some(MatchCandidate {
@@ -4790,17 +4786,17 @@ fn best_match_with(
         let word = |at: usize| u32::from_le_bytes(input[at..at + 4].try_into().unwrap());
         let mut offset = probe_at(best);
         let mut wanted = word(pos + offset);
-        let mut candidate = pos;
+        let tag = ChainLinks::tag_of(word(pos));
+        let mut distance = 0;
         for _ in 0..options.max_match_candidates {
-            let step = links.back(candidate);
-            candidate -= step;
-            if step == 0 || pos - candidate > max_distance {
+            let (step, link) = links.link(pos - distance);
+            distance += step;
+            if distance > max_distance {
                 break;
             }
-            if word(candidate + offset) != wanted {
+            if !links.may_match(link, tag) || word(pos - distance + offset) != wanted {
                 continue;
             }
-            let distance = pos - candidate;
             let length = match_length(input, pos, distance, max_length);
             consider_match_candidate(&mut best, state, distance_size, length, distance);
             if let Some(best) = best {

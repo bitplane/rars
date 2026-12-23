@@ -68,7 +68,14 @@ const MIX: u32 = 0x9E37_79B1;
 
 /// The multiplicative mix every finder hashes with.
 pub(super) fn mix(value: u32, bits: u32) -> usize {
-    (value.wrapping_mul(MIX) >> (32 - bits)) as usize
+    (mixed(value) >> (32 - bits)) as usize
+}
+
+/// The whole product [`mix`] takes its hash from the top of. Different for
+/// every value.
+#[inline(always)]
+pub(super) fn mixed(value: u32) -> u32 {
+    value.wrapping_mul(MIX)
 }
 
 /// Which of up to 64 positions a hash share owns, as bits from the first:

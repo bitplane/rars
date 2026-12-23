@@ -687,19 +687,24 @@ fn absorbs_tail(plan: &CompressPlan, unread: u64) -> bool {
 ///
 /// One for every thread, or more on a few threads: a wave ends with threads
 /// idle while its last blocks are priced, and runs that share a tree cost it
-/// little more than their bytes. A solid chain still takes at least two waves
-/// where it can, so that its first members reach the output before its last
-/// are read.
+/// little more than their bytes. The lazy and greedy parses' runs cost it their
+/// links too, but the fewer there are, the more often their history is linked
+/// again. A solid chain still takes at least two waves where it can, so that
+/// its first members reach the output before its last are read.
 fn runs_per_wave(plan: &CompressPlan, total: u64, threads: usize) -> usize {
-    const FEWEST: usize = 16;
-    if threads <= 1 || !plan.encode_options.optimal_parse {
+    if threads <= 1 {
         return threads;
     }
+    let most = if plan.encode_options.optimal_parse {
+        16
+    } else {
+        4
+    };
     let fewest = if plan.solid {
         let runs = total.div_ceil(run_size(plan) as u64);
-        usize::try_from(runs.div_ceil(2)).map_or(FEWEST, |half| half.min(FEWEST))
+        usize::try_from(runs.div_ceil(2)).map_or(most, |half| half.min(most))
     } else {
-        FEWEST
+        most
     };
     threads.max(fewest)
 }
