@@ -1,6 +1,6 @@
-use super::{read_at, write_all_at};
+use super::files::{read_at, remove_if_present, write_all_at};
+use super::ranges::{Advance, Runs};
 use crate::crc32::Crc32;
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::ops::Range;
@@ -110,10 +110,7 @@ impl Journal {
     pub(super) fn remove(&mut self) -> io::Result<()> {
         self.pending.clear();
         self.file = None;
-        match std::fs::remove_file(&self.path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
+        remove_if_present(&self.path)
     }
 
     pub(super) fn file(&mut self) -> io::Result<Arc<File>> {
@@ -247,10 +244,7 @@ fn new_salt(path: &Path) -> [u8; SALT] {
         .expect("a BLAKE2s hash is longer")
 }
 
-// Reads every record whose header passes its check, stepping a byte at a time over
-// anything that does not: a torn header, or a range reserved and never written. A
-// bytes record whose payload fails its CRC is skipped by its length. Returns the
-// records and where the next one goes, past every reservation a header names.
+// Steps a byte at a time over a torn header or a range reserved and never written; also returns where the next record goes.
 fn scan(file: &File, len: u64, salt: &[u8; SALT]) -> io::Result<(Vec<(u64, Record)>, u64)> {
     let mut window = Window::new(file, len);
     let mut records = Vec::new();
@@ -341,105 +335,60 @@ impl<'f> Window<'f> {
 
 /// Which journal bytes hold each volume byte, the later record winning where two overlap.
 #[derive(Default)]
-pub(super) struct Held(BTreeMap<u64, Piece>);
+pub(super) struct Payloads(Runs<Payload>);
 
 #[derive(Clone, Copy)]
-struct Piece {
-    end: u64,
+struct Payload {
     // The record's place in the journal.
     order: u64,
-    // Where the piece's first byte is in the journal.
+    // Where the run's first byte is in the journal.
     at: u64,
 }
 
-impl Held {
+impl Advance for Payload {
+    fn advance(&self, by: u64) -> Self {
+        Self {
+            at: self.at + by,
+            ..*self
+        }
+    }
+}
+
+impl Payloads {
     /// Volume bytes `range` held from journal offset `at`, in a record placed at `order`.
     pub(super) fn insert(&mut self, range: Range<u64>, order: u64, at: u64) {
         let mut fill = vec![range.clone()];
-        for (start, piece) in self.overlapping(&range) {
-            if piece.order > order {
+        for (run, payload) in self.0.overlapping(&range) {
+            if payload.order > order {
                 fill = fill
                     .into_iter()
-                    .flat_map(|part| without(part, start..piece.end))
+                    .flat_map(|part| without(part, run.clone()))
                     .collect();
             }
         }
         for part in fill {
-            self.cut(&part);
-            self.0.insert(
-                part.start,
-                Piece {
-                    end: part.end,
-                    order,
-                    at: at + (part.start - range.start),
-                },
-            );
+            let at = at + (part.start - range.start);
+            self.0.insert(part, Payload { order, at });
         }
     }
 
     /// The parts of `range` held by records placed before `order`.
     pub(super) fn older_than(&self, range: &Range<u64>, order: u64) -> Vec<Range<u64>> {
-        self.overlapping(range)
+        self.0
+            .overlapping(range)
             .into_iter()
-            .filter(|(_, piece)| piece.order < order)
-            .map(|(start, piece)| start.max(range.start)..piece.end.min(range.end))
+            .filter(|(_, payload)| payload.order < order)
+            .map(|(run, _)| run)
             .collect()
     }
 
     /// `range` cut into the journal runs that hold it, `None` where nothing does.
     pub(super) fn pieces(&self, range: Range<u64>) -> Vec<(Range<u64>, Option<u64>)> {
-        let mut pieces = Vec::new();
-        let mut pos = range.start;
-        for (start, piece) in self.overlapping(&range) {
-            let from = start.max(range.start);
-            if pos < from {
-                pieces.push((pos..from, None));
-            }
-            let to = piece.end.min(range.end);
-            pieces.push((from..to, Some(piece.at + (from - start))));
-            pos = to;
-        }
-        if pos < range.end {
-            pieces.push((pos..range.end, None));
-        }
-        pieces
-    }
-
-    fn overlapping(&self, range: &Range<u64>) -> Vec<(u64, Piece)> {
-        let before = self
-            .0
-            .range(..range.start)
-            .next_back()
-            .filter(|(_, piece)| piece.end > range.start);
-        before
+        self.0
+            .pieces(range)
             .into_iter()
-            .chain(self.0.range(range.start..range.end))
-            .map(|(&start, &piece)| (start, piece))
+            .map(|(piece, payload)| (piece, payload.map(|payload| payload.at)))
             .collect()
-    }
-
-    fn cut(&mut self, range: &Range<u64>) {
-        for (start, piece) in self.overlapping(range) {
-            self.0.remove(&start);
-            if start < range.start {
-                self.0.insert(
-                    start,
-                    Piece {
-                        end: range.start,
-                        ..piece
-                    },
-                );
-            }
-            if piece.end > range.end {
-                self.0.insert(
-                    range.end,
-                    Piece {
-                        at: piece.at + (range.end - start),
-                        ..piece
-                    },
-                );
-            }
-        }
     }
 }
 

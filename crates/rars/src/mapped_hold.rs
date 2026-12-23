@@ -1,5 +1,5 @@
-use super::{remove_if_present, RangeSet};
-use std::collections::BTreeMap;
+use super::files::remove_if_present;
+use super::ranges::{Advance, RangeSet, Runs};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::ops::Range;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 /// One volume's parked bytes: in memory, or in a scratch file once the set is over its budget.
 pub(super) struct Hold {
-    pieces: BTreeMap<u64, Piece>,
+    runs: Runs<Run>,
     memory: u64,
     spilled: u64,
     // Spills reserved and not yet committed, during which the spill file stays.
@@ -29,18 +29,25 @@ pub(super) enum Data {
     Cipher(Arc<super::CipherView>, u64),
 }
 
-/// Held bytes, and the insert they came from.
+/// Held bytes, and the insert they came from, so releasing what a copy read leaves a later insert alone.
+#[derive(Clone)]
 pub(super) struct Run {
     pub(super) data: Data,
     pub(super) serial: u64,
 }
 
-#[derive(Clone)]
-struct Piece {
-    end: u64,
-    data: Data,
-    // Which insert it came from, so releasing what a copy read leaves a later insert alone.
-    serial: u64,
+impl Advance for Run {
+    fn advance(&self, by: u64) -> Self {
+        let data = match &self.data {
+            Data::Memory(bytes, from) => Data::Memory(Arc::clone(bytes), from + by as usize),
+            Data::Spilled(file, at) => Data::Spilled(Arc::clone(file), at + by),
+            Data::Cipher(view, at) => Data::Cipher(Arc::clone(view), at + by),
+        };
+        Self {
+            data,
+            serial: self.serial,
+        }
+    }
 }
 
 /// Held bytes a spill writes out, and where.
@@ -58,7 +65,7 @@ impl Hold {
     pub(super) fn new(spill_path: PathBuf) -> io::Result<Self> {
         remove_if_present(&spill_path)?;
         Ok(Self {
-            pieces: BTreeMap::new(),
+            runs: Runs::default(),
             memory: 0,
             spilled: 0,
             spilling: 0,
@@ -93,62 +100,48 @@ impl Hold {
             Data::Memory(..) => self.memory += len,
             Data::Spilled(..) | Data::Cipher(..) => self.spilled += len,
         }
-        self.pieces.insert(
-            range.start,
-            Piece {
-                end: range.end,
-                data,
-                serial: self.last_serial,
-            },
-        );
+        let serial = self.last_serial;
+        self.runs.insert(range, Run { data, serial });
+        serial
+    }
+
+    /// The serial of the latest insert.
+    pub(super) fn last_serial(&self) -> u64 {
         self.last_serial
     }
 
-    /// `range` cut into held runs, each with its bytes and serial, and gaps as `None`.
+    /// `range` cut into held runs, and gaps as `None`.
     pub(super) fn pieces(&self, range: Range<u64>) -> Vec<(Range<u64>, Option<Run>)> {
-        let mut pieces = Vec::new();
-        let mut pos = range.start;
-        for (start, piece) in self.overlapping(&range) {
-            let from = start.max(range.start);
-            if pos < from {
-                pieces.push((pos..from, None));
-            }
-            let to = piece.end.min(range.end);
-            pieces.push((
-                from..to,
-                Some(Run {
-                    data: advance(&piece.data, from - start),
-                    serial: piece.serial,
-                }),
-            ));
-            pos = to;
-        }
-        if pos < range.end {
-            pieces.push((pos..range.end, None));
-        }
-        pieces
+        self.runs.pieces(range)
     }
 
     pub(super) fn covered(&self, range: &Range<u64>) -> Vec<Range<u64>> {
-        self.overlapping(range)
-            .into_iter()
-            .map(|(start, piece)| start.max(range.start)..piece.end.min(range.end))
-            .collect()
+        let held = self.runs.overlapping(range);
+        held.into_iter().map(|(run, _)| run).collect()
     }
 
     pub(super) fn ranges(&self) -> RangeSet {
         let mut ranges = RangeSet::default();
-        for (&start, piece) in &self.pieces {
-            ranges.insert(start..piece.end);
+        for (run, _) in self.runs.iter() {
+            ranges.insert(run);
         }
         ranges
     }
 
     /// Lets go of `range` where the insert `serial` still holds it.
     pub(super) fn release(&mut self, range: &Range<u64>, serial: u64) {
-        for (start, piece) in self.overlapping(range) {
-            if piece.serial == serial {
-                self.cut(&(start.max(range.start)..piece.end.min(range.end)));
+        self.release_where(range, |held| held == serial);
+    }
+
+    /// Lets go of `range` where the insert `serial` or one before it holds it.
+    pub(super) fn release_until(&mut self, range: &Range<u64>, serial: u64) {
+        self.release_where(range, |held| held <= serial);
+    }
+
+    fn release_where(&mut self, range: &Range<u64>, serial: impl Fn(u64) -> bool) {
+        for (run, held) in self.runs.overlapping(range) {
+            if serial(held.serial) {
+                self.cut(&run);
             }
         }
     }
@@ -160,14 +153,9 @@ impl Hold {
 
     /// Whether the insert `serial` still holds every byte of `range`.
     pub(super) fn holds(&self, range: &Range<u64>, serial: u64) -> bool {
-        let mut pos = range.start;
-        for (start, piece) in self.overlapping(range) {
-            if piece.serial != serial || start > pos {
-                return false;
-            }
-            pos = piece.end;
-        }
-        pos >= range.end
+        self.pieces(range.clone())
+            .iter()
+            .all(|(_, held)| held.as_ref().is_some_and(|run| run.serial == serial))
     }
 
     pub(super) fn clear(&mut self) {
@@ -177,16 +165,13 @@ impl Hold {
     /// Reserves spill room for what the insert `serial` still holds in memory.
     pub(super) fn reserve_spill(&mut self, serial: u64) -> io::Result<Option<Spilling>> {
         let mut found: Option<(Range<u64>, Arc<[u8]>, usize)> = None;
-        for (&start, piece) in &self.pieces {
-            if piece.serial != serial {
-                continue;
-            }
-            let Data::Memory(bytes, from) = &piece.data else {
+        for (run, held) in self.runs.iter().filter(|(_, held)| held.serial == serial) {
+            let Data::Memory(bytes, from) = &held.data else {
                 continue;
             };
             found = Some(match found {
-                None => (start..piece.end, Arc::clone(bytes), *from),
-                Some((range, bytes, first)) => (range.start..piece.end, bytes, first),
+                None => (run, Arc::clone(bytes), *from),
+                Some((first, bytes, from)) => (first.start..run.end, bytes, from),
             });
         }
         let Some((range, bytes, from)) = found else {
@@ -228,21 +213,16 @@ impl Hold {
             self.drop_unused_spill();
             return;
         }
-        for (start, piece) in self.overlapping(&spilling.range) {
-            if piece.serial != spilling.serial || !matches!(piece.data, Data::Memory(..)) {
+        for (run, held) in self.runs.overlapping(&spilling.range) {
+            if held.serial != spilling.serial || !matches!(held.data, Data::Memory(..)) {
                 continue;
             }
-            let len = piece.end - start;
+            let len = run.end - run.start;
             self.memory -= len;
             self.spilled += len;
-            let at = spilling.at + (start - spilling.range.start);
-            self.pieces.insert(
-                start,
-                Piece {
-                    data: Data::Spilled(Arc::clone(&spilling.file), at),
-                    ..piece
-                },
-            );
+            let at = spilling.at + (run.start - spilling.range.start);
+            let data = Data::Spilled(Arc::clone(&spilling.file), at);
+            self.runs.insert(run, Run { data, ..held });
         }
     }
 
@@ -255,45 +235,12 @@ impl Hold {
         Ok(())
     }
 
-    fn overlapping(&self, range: &Range<u64>) -> Vec<(u64, Piece)> {
-        let before = self
-            .pieces
-            .range(..range.start)
-            .next_back()
-            .filter(|(_, piece)| piece.end > range.start);
-        before
-            .into_iter()
-            .chain(self.pieces.range(range.start..range.end))
-            .map(|(&start, piece)| (start, piece.clone()))
-            .collect()
-    }
-
     fn cut(&mut self, range: &Range<u64>) {
-        for (start, piece) in self.overlapping(range) {
-            self.pieces.remove(&start);
-            let from = start.max(range.start);
-            let to = piece.end.min(range.end);
-            match piece.data {
-                Data::Memory(..) => self.memory -= to - from,
-                Data::Spilled(..) | Data::Cipher(..) => self.spilled -= to - from,
-            }
-            if start < range.start {
-                self.pieces.insert(
-                    start,
-                    Piece {
-                        end: range.start,
-                        ..piece.clone()
-                    },
-                );
-            }
-            if piece.end > range.end {
-                self.pieces.insert(
-                    range.end,
-                    Piece {
-                        data: advance(&piece.data, range.end - start),
-                        ..piece
-                    },
-                );
+        for (run, held) in self.runs.cut(range) {
+            let len = run.end - run.start;
+            match held.data {
+                Data::Memory(..) => self.memory -= len,
+                Data::Spilled(..) | Data::Cipher(..) => self.spilled -= len,
             }
         }
         self.drop_unused_spill();
@@ -314,13 +261,5 @@ impl Drop for Hold {
         if self.spill.take().is_some() {
             let _ = remove_if_present(&self.spill_path);
         }
-    }
-}
-
-fn advance(data: &Data, by: u64) -> Data {
-    match data {
-        Data::Memory(bytes, from) => Data::Memory(Arc::clone(bytes), from + by as usize),
-        Data::Spilled(file, at) => Data::Spilled(Arc::clone(file), at + by),
-        Data::Cipher(view, at) => Data::Cipher(Arc::clone(view), at + by),
     }
 }

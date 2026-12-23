@@ -245,16 +245,16 @@ impl HeaderKeyNeed {
                     keys.check_password(&check)
                         .map_err(rar50::map_rar50_crypto_error)?;
                 }
-                Ok(HeaderKey::Rar50 {
+                Ok(HeaderKey(Key::Rar50 {
                     salt,
                     kdf_count,
                     key: keys.key,
-                })
+                }))
             }
-            Self::Rar30 { salt } => Ok(HeaderKey::Rar30 {
+            Self::Rar30 { salt } => Ok(HeaderKey(Key::Rar30 {
                 salt,
                 cipher: Box::new(cache.rar30(password, Some(salt))?),
-            }),
+            })),
         }
         #[cfg(not(feature = "encryption"))]
         {
@@ -267,17 +267,16 @@ impl HeaderKeyNeed {
 }
 
 /// A key for encrypted headers, made by [`HeaderKeyNeed::derive`].
-#[non_exhaustive]
-pub enum HeaderKey {
+pub struct HeaderKey(Key);
+
+enum Key {
     #[cfg(feature = "encryption")]
-    #[non_exhaustive]
     Rar50 {
         salt: [u8; 16],
         kdf_count: u8,
         key: [u8; 32],
     },
     #[cfg(feature = "encryption")]
-    #[non_exhaustive]
     Rar30 {
         salt: [u8; 8],
         cipher: Box<crate::crypto::rar30::Rar30Cipher>,
@@ -293,9 +292,9 @@ impl std::fmt::Debug for HeaderKey {
 #[cfg(feature = "encryption")]
 impl HeaderKey {
     fn answers(&self, need: &HeaderKeyNeed) -> bool {
-        match (self, need) {
+        match (&self.0, need) {
             (
-                Self::Rar50 {
+                Key::Rar50 {
                     salt, kdf_count, ..
                 },
                 HeaderKeyNeed::Rar50 {
@@ -304,7 +303,7 @@ impl HeaderKey {
                     ..
                 },
             ) => salt == wanted && kdf_count == count,
-            (Self::Rar30 { salt, .. }, HeaderKeyNeed::Rar30 { salt: wanted }) => salt == wanted,
+            (Key::Rar30 { salt, .. }, HeaderKeyNeed::Rar30 { salt: wanted }) => salt == wanted,
             _ => false,
         }
     }
@@ -372,6 +371,8 @@ struct Volume {
     recorded: Option<u64>,
     position: Option<u64>,
     last: bool,
+    // Its end block says another volume follows.
+    continues: bool,
     size: Option<u64>,
 }
 
@@ -472,6 +473,34 @@ impl VolumeMap {
             .iter()
             .position(|volume| volume.last)
             .map(VolumeId)
+    }
+
+    // Whether a volume is absent before the last one placed or after it, or holds the start of a part.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn lacks_volume(&self) -> bool {
+        let gap = self
+            .by_position
+            .last_key_value()
+            .is_some_and(|(&last, id)| {
+                self.by_position.len() as u64 <= last || self.volumes[id.0].continues
+            });
+        gap || self.volumes.iter().any(|volume| {
+            let mut parts = volume.entries.iter().zip(&volume.starts);
+            parts.any(|(entry, start)| matches!(entry.kind, Kind::File(_)) && start.is_none())
+        })
+    }
+
+    // The position its name gives a volume that arrived after the map stopped reading headers.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn named_position(&self, volume: VolumeId, archive: &crate::Archive) -> Option<u64> {
+        let crate::Archive::Rar15To40(legacy) = archive else {
+            return None;
+        };
+        hinted_position(
+            &legacy.main,
+            self.name_hint(volume)?,
+            archive.first_member_continues(),
+        )
     }
 
     /// Why the map stopped, if it has: a permanent stop, or else the first volume with a damaged header.
@@ -966,6 +995,7 @@ impl VolumeMap {
             rar50::Block::End(end) => {
                 volume.ended = true;
                 volume.last |= !end.has_next_volume();
+                volume.continues = end.has_next_volume();
                 Kind::Other
             }
             rar50::Block::Unknown(_) => Kind::Other,
@@ -1059,6 +1089,7 @@ impl VolumeMap {
                 volume.ended = true;
                 // RAR 1.5 to 2.x end blocks carry neither a number nor a next-volume flag.
                 volume.last = end.volume_number.is_some() && !end.has_next_volume();
+                volume.continues = end.volume_number.is_some() && end.has_next_volume();
                 if let Some(number) = end.volume_number {
                     volume.recorded = Some(u64::from(number));
                 }
@@ -1211,21 +1242,11 @@ impl Volume {
         let Headers::Rar15(main, _) = self.headers.as_ref()? else {
             return None;
         };
-        let name = volume_name::parse(std::path::Path::new(self.name_hint.as_deref()?))?;
-        let index = match (main.uses_new_numbering(), name.naming) {
-            (true, VolumeNaming::Part) => name.index?,
-            (true, VolumeNaming::Old) => return None,
-            (false, VolumeNaming::Part) => 0,
-            (false, VolumeNaming::Old) => name.index.unwrap_or(0),
-        };
         let continues = self.entries.iter().find_map(|entry| match &entry.kind {
             Kind::File(part) => Some(part.split_before),
             _ => None,
         });
-        if index == 0 && continues == Some(true) {
-            return None;
-        }
-        Some(index as u64)
+        hinted_position(main, self.name_hint.as_deref()?, continues == Some(true))
     }
 
     // Where the bytes the map waits on in this volume lie.
@@ -1279,6 +1300,18 @@ impl Volume {
         }
         unknown
     }
+}
+
+// The position a RAR 1.5 to 4 volume's name gives it, unless its first member `continues` another volume's.
+fn hinted_position(main: &rar15_40::MainHeader, name: &str, continues: bool) -> Option<u64> {
+    let name = volume_name::parse(std::path::Path::new(name))?;
+    let index = match (main.uses_new_numbering(), name.naming) {
+        (true, VolumeNaming::Part) => name.index?,
+        (true, VolumeNaming::Old) => return None,
+        (false, VolumeNaming::Part) => 0,
+        (false, VolumeNaming::Old) => name.index.unwrap_or(0),
+    };
+    (index > 0 || !continues).then_some(index as u64)
 }
 
 // The member the volume's last file part continues into the next volume, with
@@ -1335,19 +1368,17 @@ fn encrypted_header_len(
         },
     };
     let key = keys.iter().find(|key| key.answers(&need)).ok_or(need)?;
-    Ok(match key {
-        HeaderKey::Rar50 { key, .. } => match rar50::mapped_encrypted_header_len(prefix, *key) {
+    Ok(match &key.0 {
+        Key::Rar50 { key, .. } => match rar50::mapped_encrypted_header_len(prefix, *key) {
             None => HeaderLen::Need(ENCRYPTED_PREFIX),
             Some(Ok(len)) => HeaderLen::Len(len as u64),
             Some(Err(_)) => HeaderLen::Bad,
         },
-        HeaderKey::Rar30 { cipher, .. } => {
-            match rar15_40::mapped_encrypted_header_len(prefix, cipher) {
-                Ok(rar15_40::MappedHeaderLen::Len(len)) => HeaderLen::Len(len as u64),
-                Ok(rar15_40::MappedHeaderLen::Need(len)) => HeaderLen::Need(len as u64),
-                Err(_) => HeaderLen::Bad,
-            }
-        }
+        Key::Rar30 { cipher, .. } => match rar15_40::mapped_encrypted_header_len(prefix, cipher) {
+            Ok(rar15_40::MappedHeaderLen::Len(len)) => HeaderLen::Len(len as u64),
+            Ok(rar15_40::MappedHeaderLen::Need(len)) => HeaderLen::Need(len as u64),
+            Err(_) => HeaderLen::Bad,
+        },
     })
 }
 
@@ -1372,7 +1403,8 @@ fn parse_encrypted(
     let missing = || Error::InvalidHeader("an encrypted header's key is missing");
     match crypt {
         HeaderCrypt::Rar50(need) => {
-            let Some(HeaderKey::Rar50 { key, .. }) = keys.iter().find(|key| key.answers(&need))
+            let Some(HeaderKey(Key::Rar50 { key, .. })) =
+                keys.iter().find(|key| key.answers(&need))
             else {
                 return Err(missing());
             };
@@ -1383,7 +1415,8 @@ fn parse_encrypted(
             let need = HeaderKeyNeed::Rar30 {
                 salt: header[..8].try_into().expect("a salt"),
             };
-            let Some(HeaderKey::Rar30 { cipher, .. }) = keys.iter().find(|key| key.answers(&need))
+            let Some(HeaderKey(Key::Rar30 { cipher, .. })) =
+                keys.iter().find(|key| key.answers(&need))
             else {
                 return Err(missing());
             };

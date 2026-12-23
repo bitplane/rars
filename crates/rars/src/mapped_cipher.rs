@@ -1,4 +1,4 @@
-use super::RangeSet;
+use super::ranges::RangeSet;
 use std::io;
 use std::ops::Range;
 
@@ -61,19 +61,13 @@ impl Keys {
     }
 }
 
-/// One encrypted member's CBC blocks: which the journals hold as
-/// ciphertext, and which are decrypted into its output.
-///
-/// A block decrypts once its ciphertext and the block before it are known,
-/// so a write keeps its edge blocks, which a neighbouring write needs, and
-/// one block per [`CHECKPOINT`] in the journals. Ciphertext that is not
-/// kept is rebuilt from the output by encrypting forward from a kept block.
+/// Keeps the ciphertext of each write's edge blocks, which its neighbours decrypt from, and of one block per [`CHECKPOINT`], which the rest is rebuilt from.
 pub(super) struct MemberCipher {
     keys: Option<Keys>,
     iv: [u8; 16],
     // Contents length; plaintext past it is cipher padding, and the block holding it is always kept.
     size: u64,
-    held: RangeSet,
+    kept: RangeSet,
     decrypted: RangeSet,
 }
 
@@ -89,7 +83,7 @@ impl MemberCipher {
             keys,
             iv,
             size,
-            held: RangeSet::default(),
+            kept: RangeSet::default(),
             decrypted: RangeSet::default(),
         };
         for range in decrypted {
@@ -110,8 +104,8 @@ impl MemberCipher {
     }
 
     /// Notes that the journals hold ciphertext `range`.
-    pub(super) fn mark_held(&mut self, range: Range<u64>) {
-        self.held.insert(range);
+    pub(super) fn mark_kept(&mut self, range: Range<u64>) {
+        self.kept.insert(range);
     }
 
     pub(super) fn has_keys(&self) -> bool {
@@ -134,19 +128,38 @@ impl MemberCipher {
             if kept == Kept::No {
                 io.keep(at, bytes)?;
             }
-            self.held.insert(at..end);
+            self.kept.insert(at..end);
             return Ok(Vec::new());
         }
         if kept == Kept::No {
             self.save_before_rewrite(io, at, end)?;
             for range in self.kept_ranges(at, end) {
                 io.keep(range.start, slice(bytes, at, &range))?;
-                self.held.insert(range);
+                self.kept.insert(range);
             }
         } else {
-            self.held.insert(at..end);
+            self.kept.insert(at..end);
         }
         let mut fresh = Vec::new();
+        let decrypted = self.decrypt_new(io, at, bytes, &mut fresh);
+        if decrypted.is_err() {
+            // The caller never hears of these, so they decrypt again when it writes again.
+            for range in &fresh {
+                self.decrypted.remove(range.clone());
+            }
+        }
+        decrypted.map(|()| fresh)
+    }
+
+    // Decrypts what `bytes` at `at` completes, adding each block range to `fresh`.
+    fn decrypt_new(
+        &mut self,
+        io: &dyn CipherIo,
+        at: u64,
+        bytes: &[u8],
+        fresh: &mut Vec<Range<u64>>,
+    ) -> io::Result<()> {
+        let end = at + bytes.len() as u64;
         let first = at.next_multiple_of(BLOCK);
         let interior = first + BLOCK..end / BLOCK * BLOCK;
         if interior.start < interior.end && !self.decrypted.covers(interior.clone()) {
@@ -167,22 +180,22 @@ impl MemberCipher {
         work.sort_unstable_by(|a, b| b.cmp(a));
         work.dedup();
         while let Some(block) = work.pop() {
-            if self.decrypt_held(io, block, at, bytes)? {
+            if self.decrypt_kept(io, block, at, bytes)? {
                 fresh.push(block..block + BLOCK);
                 if work.last() != Some(&(block + BLOCK)) {
                     work.push(block + BLOCK);
                 }
             }
         }
-        Ok(fresh)
+        Ok(())
     }
 
     /// The ciphertext as received: kept bytes, rebuilt blocks, or zeros where nothing arrived.
     pub(super) fn read(&self, io: &dyn CipherIo, at: u64, buffer: &mut [u8]) -> io::Result<()> {
         let end = at + buffer.len() as u64;
-        for (piece, held) in self.held.split(at..end) {
+        for (piece, kept) in self.kept.split(at..end) {
             let out = &mut buffer[(piece.start - at) as usize..(piece.end - at) as usize];
-            if held {
+            if kept {
                 io.read_kept(piece.start, out)?;
                 continue;
             }
@@ -208,8 +221,7 @@ impl MemberCipher {
         self.keys.as_ref().expect("only called with keys")
     }
 
-    // A write's first and last blocks with the partial ones beside them, a
-    // block per checkpoint, and whatever it overwrites that was kept before.
+    // Whatever was kept before is kept again, as the journals would otherwise give its old bytes.
     fn kept_ranges(&self, at: u64, end: u64) -> Vec<Range<u64>> {
         let first = at.next_multiple_of(BLOCK);
         let last = end / BLOCK * BLOCK;
@@ -223,15 +235,13 @@ impl MemberCipher {
             }
             stride += CHECKPOINT;
         }
-        for range in self.held.overlapping(&(at..end)) {
+        for range in self.kept.overlapping(&(at..end)) {
             ranges.insert(range);
         }
         ranges.ranges()
     }
 
-    // A write over decrypted blocks changes the chain of the block after it and
-    // replaces only part of its edge blocks, so their ciphertext as it stood is
-    // kept first and they decrypt again.
+    // A write over decrypted blocks replaces part of its edge blocks and the chain of the one after, which must decrypt again.
     fn save_before_rewrite(&mut self, io: &dyn CipherIo, at: u64, end: u64) -> io::Result<()> {
         let touched = at / BLOCK * BLOCK..end.next_multiple_of(BLOCK) + BLOCK;
         if !self.decrypted.overlaps(&touched) {
@@ -247,7 +257,7 @@ impl MemberCipher {
             (tail, end..tail + BLOCK),
         ] {
             if keep.start < keep.end
-                && !self.held.covers(keep.clone())
+                && !self.kept.covers(keep.clone())
                 && self.decrypted.covers(block..block + BLOCK)
             {
                 let cipher = self.rebuild(io, block..block + BLOCK)?;
@@ -256,14 +266,14 @@ impl MemberCipher {
         }
         for (range, bytes) in saves {
             io.keep(range.start, &bytes)?;
-            self.held.insert(range);
+            self.kept.insert(range);
         }
         self.decrypted.remove(touched);
         Ok(())
     }
 
     // Decrypts the block at `block` from kept ciphertext once it and its chain are known.
-    fn decrypt_held(
+    fn decrypt_kept(
         &mut self,
         io: &dyn CipherIo,
         block: u64,
@@ -271,12 +281,12 @@ impl MemberCipher {
         bytes: &[u8],
     ) -> io::Result<bool> {
         let range = block..block + BLOCK;
-        if self.decrypted.covers(range.clone()) || !self.held.covers(range.clone()) {
+        if self.decrypted.covers(range.clone()) || !self.kept.covers(range.clone()) {
             return Ok(false);
         }
         let chain = if block == 0 {
             self.iv
-        } else if self.held.covers(block - BLOCK..block) {
+        } else if self.kept.covers(block - BLOCK..block) {
             self.kept_block(io, block - BLOCK, at, bytes)?
         } else if self.decrypted.covers(block - BLOCK..block) {
             block_of(&self.rebuild(io, block - BLOCK..block)?)
@@ -321,7 +331,7 @@ impl MemberCipher {
             if from == 0 {
                 break self.iv;
             }
-            if self.held.covers(from - BLOCK..from) {
+            if self.kept.covers(from - BLOCK..from) {
                 let mut block = [0; 16];
                 io.read_kept(from - BLOCK, &mut block)?;
                 break block;

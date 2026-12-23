@@ -635,7 +635,6 @@ fn a_volume_runs_to_its_end_block_and_a_size_that_disagrees_stops_the_map() {
     );
 }
 
-// Each member's packed data, by name, from where the map places it.
 #[cfg(feature = "encryption")]
 fn packed_data(
     map: &VolumeMap,

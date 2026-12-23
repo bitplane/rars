@@ -3940,8 +3940,7 @@ pub(crate) fn mapped_encrypted_header_len(
     Ok(MappedHeaderLen::Len(8 + head_size.next_multiple_of(16)))
 }
 
-/// As [`parse_mapped_block`] for a header stored as its salt and ciphertext,
-/// decrypted with the cipher that salt keys.
+/// As [`parse_mapped_block`] for a header stored as its salt and ciphertext.
 #[cfg(feature = "encryption")]
 pub(crate) fn parse_mapped_encrypted_block(
     disk: &[u8],

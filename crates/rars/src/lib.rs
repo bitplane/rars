@@ -80,6 +80,8 @@ mod io_util;
 mod key_cache;
 #[cfg(feature = "write")]
 mod legacy_write;
+#[cfg(any(unix, windows))]
+pub mod mapped_extraction;
 mod member;
 mod member_batches;
 pub use member::{ArchiveIndex, ArchiveMemberRef, ArchiveMemberRefs};
@@ -166,8 +168,6 @@ mod volume_members;
 pub mod volume_order;
 pub use file_times::{FileTimes, Timestamp};
 // Windows has no zone database, so there it is only built to be tested.
-#[cfg(any(unix, windows))]
-pub mod mapped_extraction;
 #[cfg(any(not(windows), test))]
 #[cfg_attr(windows, allow(dead_code))]
 mod tzif;
