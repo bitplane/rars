@@ -4,7 +4,15 @@ import random
 
 import rars
 
-from test_mapped_extraction import build, expected, open_set, pieces, tree
+from test_mapped_extraction import (
+    build,
+    contents,
+    expected,
+    open_set,
+    open_with_outputs_blocked,
+    pieces,
+    tree,
+)
 
 
 class Error(ctypes.Structure):
@@ -118,3 +126,25 @@ def test_calls_after_the_extraction_closes_fail_as_closed(tmp_path):
     assert (result, error.kind) == (-1, 2)
     result, _, error = read_at(entry, 0, 4)
     assert (result, error.kind) == (-1, 2)
+
+
+def test_a_write_that_landed_tells_held_bytes_that_did_not_from_its_own(tmp_path):
+    volumes, names = build(tmp_path, members=[("big.bin", contents(20_000, 1))])
+    start = volumes[0].index(contents(20_000, 1)[:32])
+    extraction, mapped, unblock = open_with_outputs_blocked(tmp_path, names)
+    entries = [table_of(volume.__rars_positional_io__()) for volume in mapped]
+    for entry, data in zip(entries[1:], volumes[1:]):
+        assert write_at(entry, 0, data)[0] == 0
+
+    result, error = write_at(entries[0], 0, volumes[0][:start])
+    assert (result, error.kind) == (-1, 4)
+    assert error.code != 0
+    assert any(name.encode() in error.message for name in names[1:])
+    assert mapped[0].received() == [(0, start)]
+    result, error = write_at(entries[0], start, volumes[0][start:])
+    assert (result, error.kind) == (-1, 1)
+    assert names[0].encode() in error.message
+
+    unblock()
+    assert write_at(entries[0], start, volumes[0][start:])[0] == 0
+    assert extraction.finish().complete

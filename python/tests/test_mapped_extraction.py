@@ -1,4 +1,5 @@
 from pathlib import Path
+import gc
 import random
 import sys
 import threading
@@ -546,13 +547,69 @@ def test_an_encrypted_member_without_the_password_fails_and_stays_in_the_journal
             assert mapped[index].read(0, len(volume)) == volume
 
 
+def open_with_outputs_blocked(tmp_path, names):
+    extraction, mapped = open_set(tmp_path, names)
+    # A file where the directory of the temporary outputs goes, so none can be made.
+    blocker = tmp_path / "out" / ".rars-mapped"
+    if blocker.exists():
+        blocker.rmdir()
+    blocker.write_bytes(b"")
+
+    def unblock():
+        blocker.unlink()
+        blocker.mkdir()
+
+    return extraction, mapped, unblock
+
+
+def test_a_failed_write_names_the_volume_and_range_that_did_not_land(tmp_path):
+    volumes, names = build(tmp_path, members=[("big.bin", contents(20_000, 1))])
+    start = volumes[0].index(contents(20_000, 1)[:32])
+    extraction, mapped, unblock = open_with_outputs_blocked(tmp_path, names)
+    for volume, data in zip(mapped[1:], volumes[1:]):
+        volume.write(data, 0)
+
+    # The headers land, and place what the other volumes hold.
+    with pytest.raises(rars.MappedWriteError) as raised:
+        mapped[0].write(volumes[0][:start], 0)
+    error = raised.value
+    assert isinstance(error, OSError) and error.errno
+    assert error.volume in mapped[1:]
+    assert Path(error.volume.path).name in str(error)
+    held = volumes[mapped.index(error.volume)]
+    assert 0 < error.offset < error.offset + error.length <= len(held)
+    assert mapped[0].received() == [(0, start)]
+
+    with pytest.raises(rars.MappedWriteError) as raised:
+        mapped[0].write(volumes[0][start:], start)
+    assert raised.value.volume is mapped[0]
+    assert raised.value.offset == start
+
+    unblock()
+    mapped[0].write(volumes[0][start:], start)
+    assert extraction.finish().complete
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+
+
+def test_a_failed_write_names_its_volume_once_the_extraction_object_is_gone(tmp_path):
+    volumes, names = build(tmp_path)
+    extraction, mapped = open_set(tmp_path, names)
+    volume = mapped[0]
+    del extraction, mapped
+    gc.collect()
+    with pytest.raises(rars.MappedWriteError, match=names[0]) as raised:
+        volume.write(b"data", 2**64 - 2)
+    assert raised.value.volume is volume
+    volume.write(volumes[0], 0)
+
+
 def test_offsets_and_lengths_no_volume_has_are_refused(tmp_path):
     volumes, names = build(tmp_path)
     extraction, mapped = open_set(tmp_path, names)
     for length in (2**50, 2**62, 2**63):
         with pytest.raises((MemoryError, OverflowError)):
             mapped[0].read(0, length)
-    with pytest.raises(OSError):
+    with pytest.raises(rars.MappedWriteError):
         mapped[0].write(b"data", 2**64 - 2)
     for volume, data in zip(mapped, volumes):
         volume.write(data, 0)

@@ -61,6 +61,7 @@ __all__ = [
     "NotRarFile",
     "UnsafeArchivePath",
     "LimitExceeded",
+    "MappedWriteError",
     "UnsafeLinkWarning",
     "Cancelled",
 ]
@@ -281,6 +282,15 @@ class LimitExceeded(Error):
     required: int | None
     used: int | None
     dictionary_size: int | None
+
+class MappedWriteError(OSError):
+    """The `length` bytes at `offset` in `volume` did not land. Those of the write itself are
+    to be written again. Any others, in this volume or another, were held from an earlier
+    write and still are: the write itself landed, and the next one or `finish()` tries them
+    again. `volume` is None once the extraction object is gone and it was another volume."""
+    volume: MappedVolume | None
+    offset: int | None
+    length: int | None
 
 class UnsafeLinkWarning(UserWarning): ...
 
@@ -914,9 +924,8 @@ class MappedVolume:
     def write(self, data: Buffer, offset: int) -> int:
         """Writes all of `data` at `offset` in the volume and returns its length once every
         byte is in an output, the journal or held. Held bytes are lost on a crash and
-        left out of `received()` after a restart. A failed write raises `OSError`, naming
-        the volume range to write again, or one held from an earlier write, which the next
-        write or `finish()` tries again itself."""
+        left out of `received()` after a restart. A failed write raises `MappedWriteError`,
+        which names what did not land."""
     def read(self, offset: int, length: int) -> bytes:
         """The volume's bytes as received, for PAR2: member data from the outputs and the
         rest from the journal or held bytes, zeros where nothing was written. Raises `OSError` for
@@ -957,7 +966,9 @@ class MappedVolume:
         `write` do; a failed `write_at` may have written some of them.
 
         `kind` is 1 for a system error, with its number in `code` (`errno`, or the
-        Windows error code), 2 once the extraction is closed, and 3 for anything else.
+        Windows error code), 2 once the extraction is closed, and 3 for anything else. It is
+        4 when all of a `write_at` landed but bytes held from an earlier one did not, with
+        any error number in `code`; the next write or `finish()` tries those again.
         `message` is NUL-terminated UTF-8, cut to fit, and empty for kind 2.
 
         The table lives as long as the capsule. It may be copied, and its `self` stays

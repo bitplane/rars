@@ -41,6 +41,7 @@ create_exception!(rars, UnsupportedRarFeature, Error);
 create_exception!(rars, NotRarFile, Error);
 create_exception!(rars, UnsafeArchivePath, Error);
 create_exception!(rars, LimitExceeded, Error);
+create_exception!(rars, MappedWriteError, pyo3::exceptions::PyOSError);
 create_exception!(rars, UnsafeLinkWarning, pyo3::exceptions::PyUserWarning);
 // Outside `Error`, so a loop that skips bad archives doesn't swallow a cancel.
 create_exception!(rars, Cancelled, pyo3::exceptions::PyException);
@@ -4186,6 +4187,11 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NotRarFile", py.get_type::<NotRarFile>())?;
     m.add("UnsafeArchivePath", py.get_type::<UnsafeArchivePath>())?;
     m.add("LimitExceeded", py.get_type::<LimitExceeded>())?;
+    let mapped_write = py.get_type::<MappedWriteError>();
+    mapped_write.setattr("volume", py.None())?;
+    mapped_write.setattr("offset", py.None())?;
+    mapped_write.setattr("length", py.None())?;
+    m.add("MappedWriteError", mapped_write)?;
     m.add("UnsafeLinkWarning", py.get_type::<UnsafeLinkWarning>())?;
     let cancelled = py.get_type::<Cancelled>();
     cancelled.setattr("written", py.None())?;

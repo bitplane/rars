@@ -1,5 +1,5 @@
 use crate::positional_io::{self, Fault, PositionalIo};
-use crate::{enum_member, lock, map_error, RarInfo};
+use crate::{enum_member, lock, map_error, MappedWriteError, RarInfo};
 use pyo3::exceptions::{PyOSError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 static EVENT_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static FAILURE_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
@@ -29,11 +29,13 @@ pub(crate) struct MappedExtraction {
     stage: RwLock<Stage>,
     // The same for every call on its volumes.
     closed: Arc<RwLock<bool>>,
-    volumes: Mutex<HashMap<VolumeId, Py<MappedVolume>>>,
+    volumes: Arc<Volumes>,
     // Makes the `RarInfo`s of one extraction compare equal across calls.
     identity: Arc<()>,
     indexes: Mutex<HashMap<MemberId, usize>>,
 }
+
+type Volumes = Mutex<HashMap<VolumeId, Py<MappedVolume>>>;
 
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 enum Stage {
@@ -53,6 +55,8 @@ pub(crate) struct MappedVolume {
 struct Target {
     volume: core::MappedVolume,
     closed: Arc<RwLock<bool>>,
+    // For the volume a failed write names. Weak, as those own this.
+    volumes: Weak<Volumes>,
 }
 
 #[pyclass(frozen, module = "rars")]
@@ -152,7 +156,7 @@ impl MappedExtraction {
             extraction,
             stage: RwLock::new(Stage::Open),
             closed: Arc::new(RwLock::new(false)),
-            volumes: Mutex::new(HashMap::new()),
+            volumes: Arc::default(),
             identity: Arc::new(()),
             indexes: Mutex::new(HashMap::new()),
         })
@@ -283,6 +287,7 @@ impl MappedExtraction {
                 target: Arc::new(Target {
                     volume: self.extraction.handle(id),
                     closed: Arc::clone(&self.closed),
+                    volumes: Arc::downgrade(&self.volumes),
                 }),
             },
         )?;
@@ -539,11 +544,13 @@ impl MappedVolume {
             .map_err(map_error)
     }
 
-    fn write(&self, py: Python<'_>, data: &Bound<'_, PyAny>, offset: u64) -> PyResult<usize> {
+    fn write(slf: &Bound<'_, Self>, data: &Bound<'_, PyAny>, offset: u64) -> PyResult<usize> {
+        let volume = slf.get();
         let write = |bytes: &[u8]| {
-            py.detach(|| self.open(|volume| volume.write_at(offset, bytes)))?
+            slf.py()
+                .detach(|| volume.open(|volume| volume.write_at(offset, bytes)))?
                 .map(|()| bytes.len())
-                .map_err(|error| os_error(&error.error, &error.to_string()))
+                .map_err(|error| Self::write_error(slf, &error))
         };
         // Bytes can't change while the GIL is released; anything else is copied first.
         if let Ok(bytes) = data.cast::<PyBytes>() {
@@ -601,6 +608,33 @@ impl MappedVolume {
     fn open<R>(&self, call: impl FnOnce(&core::MappedVolume) -> R) -> PyResult<R> {
         self.target.open(call).ok_or_else(closed_error)
     }
+
+    fn write_error(slf: &Bound<'_, Self>, error: &core::MappedWriteError) -> PyErr {
+        let py = slf.py();
+        let target = &slf.get().target;
+        let message = target.write_message(error);
+        let raised = match error.error.raw_os_error() {
+            Some(code) => MappedWriteError::new_err((code, message)),
+            None => MappedWriteError::new_err(message),
+        };
+        let value = raised.value(py);
+        let volume = if error.volume == target.volume.id() {
+            Some(slf.clone().unbind())
+        } else {
+            target.volumes.upgrade().and_then(|volumes| {
+                let volumes = lock(&volumes);
+                volumes
+                    .get(&error.volume)
+                    .map(|volume| volume.clone_ref(py))
+            })
+        };
+        let range = &error.range;
+        let set = value
+            .setattr("volume", volume)
+            .and_then(|()| value.setattr("offset", range.start))
+            .and_then(|()| value.setattr("length", range.end - range.start));
+        set.err().unwrap_or(raised)
+    }
 }
 
 impl PositionalIo for Target {
@@ -615,9 +649,21 @@ impl PositionalIo for Target {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), Fault> {
-        self.open(|volume| volume.write_at(offset, data))
+        let Err(error) = self
+            .open(|volume| volume.write_at(offset, data))
             .ok_or(Fault::Closed)?
-            .map_err(|error| Fault::io(&error.error, error.to_string()))
+        else {
+            return Ok(());
+        };
+        let message = self.write_message(&error);
+        let end = offset.saturating_add(data.len() as u64);
+        let own =
+            error.volume == self.volume.id() && error.range.start < end && offset < error.range.end;
+        Err(if own {
+            Fault::io(&error.error, message)
+        } else {
+            Fault::Held(error.error.raw_os_error().unwrap_or(0), message)
+        })
     }
 }
 
@@ -626,6 +672,30 @@ impl Target {
     fn open<R>(&self, call: impl FnOnce(&core::MappedVolume) -> R) -> Option<R> {
         let closed = self.closed.read().unwrap_or_else(PoisonError::into_inner);
         (!*closed).then(|| call(&self.volume))
+    }
+
+    // Names the volume, as the range that failed may be of bytes another one held.
+    fn write_message(&self, error: &core::MappedWriteError) -> String {
+        let path = if error.volume == self.volume.id() {
+            Some(self.volume.path())
+        } else {
+            let other = self.volumes.upgrade().and_then(|volumes| {
+                let volumes = lock(&volumes);
+                volumes
+                    .get(&error.volume)
+                    .map(|volume| Arc::clone(&volume.get().target))
+            });
+            other.map(|target| target.volume.path())
+        };
+        let name = path.as_deref().and_then(|path| path.file_name());
+        let range = &error.range;
+        format!(
+            "writing bytes {}..{} of {}: {}",
+            range.start,
+            range.end,
+            name.map_or("another volume".into(), |name| name.to_string_lossy()),
+            error.error
+        )
     }
 }
 

@@ -15,6 +15,7 @@ const VERSION: u32 = 1;
 const OS: i32 = 1;
 const CLOSED: i32 = 2;
 const OTHER: i32 = 3;
+const HELD: i32 = 4;
 
 /// Something a C caller reads and writes by offset without the GIL.
 pub(crate) trait PositionalIo: Send + Sync + 'static {
@@ -27,6 +28,8 @@ pub(crate) enum Fault {
     Os(i32, String),
     Closed,
     Other(String),
+    /// All of this write landed, but not bytes held from an earlier one; with its errno, if any.
+    Held(i32, String),
 }
 
 impl Fault {
@@ -109,6 +112,7 @@ fn report(error: *mut CFault, fault: Fault) -> c_int {
         Fault::Os(code, message) => (OS, code, message),
         Fault::Closed => (CLOSED, 0, String::new()),
         Fault::Other(message) => (OTHER, 0, message),
+        Fault::Held(code, message) => (HELD, code, message),
     };
     let mut filled = CFault {
         kind,
