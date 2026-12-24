@@ -3340,3 +3340,46 @@ fn an_encrypted_read_overtaken_by_a_corrected_position_reads_as_received() {
         assert!(bytes == volumes[target][..len], "volume {target}");
     }
 }
+
+#[test]
+fn a_stopped_set_missing_a_whole_volume_needs_repair_until_it_is_written() {
+    for version in [
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let volumes = build(version, &mixed_members(), 2000, |builder| {
+            builder.store(false)
+        });
+        let names = if version == ArchiveVersion::Rar50 {
+            names(&volumes)
+        } else {
+            old_names(&volumes)
+        };
+        for missing in 0..volumes.len() {
+            let case = format!("{version:?} without volume {missing}");
+            let set = Set::new("mapped-stop-absent", volumes.clone(), names.clone());
+            let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+            let open = |index: usize| {
+                extraction
+                    .volume(set.path(index), None, None, None)
+                    .unwrap()
+            };
+            for index in (0..volumes.len()).filter(|&index| index != missing) {
+                open(index).write_at(0, &volumes[index]).unwrap();
+            }
+
+            let status = extraction.finish().unwrap();
+            assert!(status.needs_repair, "{case}: {status:?}");
+            assert!(extraction.extract_rest().is_err(), "{case}");
+            assert!(!extraction.status().complete, "{case}");
+
+            open(missing).write_at(0, &volumes[missing]).unwrap();
+            let status = extraction.status();
+            assert!(!status.needs_repair, "{case}: {status:?}");
+            extraction.extract_rest().unwrap();
+            assert!(extraction.status().complete, "{case}");
+            assert_eq!(tree(&set.out()), set.expected(), "{case}");
+        }
+    }
+}

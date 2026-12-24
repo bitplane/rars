@@ -192,6 +192,10 @@ struct State {
     released: bool,
     // A stop no longer keeps the set open once `extract_rest` has extracted past it.
     extracted_rest: bool,
+    // How many writes and new volumes there have been, which date `absent`.
+    arrivals: u64,
+    // Whether a set the map stopped in skips a volume, and the arrivals that was read at.
+    absent: Option<(u64, bool)>,
     renames: RenameCounters,
     directories: Vec<ExtractedOutput>,
 }
@@ -387,6 +391,7 @@ impl MappedExtraction {
         let hold = Hold::new(self.shared.admin_path(&path, SPILL_SUFFIX)?)?;
         let id = {
             let mut state = self.shared.lock();
+            state.arrivals += 1;
             let id = state.map.add_volume(hint.as_deref());
             if let Some(size) = size {
                 state.map.set_size(id, size);
@@ -432,9 +437,9 @@ impl MappedExtraction {
     }
 
     pub fn status(&self) -> MappedStatus {
-        let mut state = self.shared.lock();
-        let _ = state.flush();
-        state.status()
+        let _ = self.shared.lock().flush();
+        Shared::look_for_absent(&self.shared);
+        self.shared.lock().status()
     }
 
     /// Says nothing more is coming, since a missing piece never arrives and older sets never mark their last volume.
@@ -447,6 +452,7 @@ impl MappedExtraction {
             .retry()
             .map_err(|error| Error::from(error.error))?;
         Shared::complete(&self.shared, true)?;
+        Shared::look_for_absent(&self.shared);
         Ok(self.shared.lock().status())
     }
 
@@ -652,6 +658,7 @@ impl MappedVolume {
                 // Every member is in place, so nothing more is needed.
                 return Ok(());
             }
+            state.arrivals += 1;
             let volume = &mut state.volumes[id.index()];
             volume.furthest = volume.furthest.max(offset + len);
             let mut segments = state.map.place(id, offset, len);
@@ -841,6 +848,9 @@ impl Shared {
             (0..state.volumes.len()).map(VolumeId::from_index).collect()
         };
         let order = Self::read_volumes(shared, volumes)?;
+        if let Some(absent) = absent_volume(&order) {
+            return Err(Error::MissingVolume.in_volume(absent as usize));
+        }
         let state = shared.lock();
         let mut by_volume: HashMap<VolumeId, Vec<&MappedMember>> = HashMap::new();
         for member in &state.known {
@@ -855,7 +865,7 @@ impl Shared {
         let mut runs: Vec<crate::volume_extract::VolumeSelection> = Vec::new();
         let mut partial = Vec::new();
         let mut open = false;
-        for (volume, (id, archive)) in order.iter().enumerate() {
+        for (volume, (_, id, archive)) in order.iter().enumerate() {
             let mapped = by_volume.get(id).map_or(&[][..], Vec::as_slice);
             let mut ordinal = 0;
             for (file, member) in archive.members().enumerate() {
@@ -886,16 +896,38 @@ impl Shared {
         }
         drop(state);
         Ok(Unmapped {
-            archives: order.into_iter().map(|(_, archive)| archive).collect(),
+            archives: order.into_iter().map(|(.., archive)| archive).collect(),
             runs,
             partial,
         })
     }
 
+    // Only reading every volume's headers can say, as the map reads none past a stop.
+    fn look_for_absent(shared: &Arc<Self>) {
+        let (volumes, arrivals) = {
+            let state = shared.lock();
+            let read = state.absent.is_some_and(|(at, _)| at == state.arrivals);
+            if read || !state.finished || state.extracted_rest || state.stop.is_none() {
+                return;
+            }
+            // Those need a repair whatever the headers say.
+            if state.has_holes() {
+                return;
+            }
+            let volumes = (0..state.volumes.len()).map(VolumeId::from_index).collect();
+            (volumes, state.arrivals)
+        };
+        // One whose headers can't be read says nothing about the others.
+        let absent =
+            Self::read_volumes(shared, volumes).is_ok_and(|order| absent_volume(&order).is_some());
+        shared.lock().absent = Some((arrivals, absent));
+    }
+
+    // Each volume's place in the set and headers, in set order.
     fn read_volumes(
         shared: &Arc<Self>,
         volumes: Vec<VolumeId>,
-    ) -> crate::Result<Vec<(VolumeId, crate::Archive)>> {
+    ) -> crate::Result<Vec<(u64, VolumeId, crate::Archive)>> {
         let mut order = Vec::new();
         for id in volumes {
             let len = shared.lock().volume_len(id);
@@ -922,10 +954,7 @@ impl Shared {
             order.push((position, id, archive));
         }
         order.sort_by_key(|(position, ..)| *position);
-        Ok(order
-            .into_iter()
-            .map(|(_, id, archive)| (id, archive))
-            .collect())
+        Ok(order)
     }
 
     fn extract_options(&self) -> crate::ExtractDirOptions<'_> {
@@ -2559,7 +2588,10 @@ impl State {
             .iter()
             .any(|member| member.state == MemberState::Failed);
         let lacking = || match &stop {
-            Some(_) => !self.extracted_rest && self.has_holes(),
+            Some(_) => {
+                let absent = self.absent.is_some_and(|(_, absent)| absent);
+                !self.extracted_rest && (absent || self.has_holes())
+            }
             None => {
                 self.lacks_bytes()
                     || members
@@ -2749,6 +2781,25 @@ fn needs_offer(segment: &Segment) -> bool {
 fn slice_of<'d>(data: &'d [u8], offset: u64, segment: &Segment) -> &'d [u8] {
     let start = (segment.start - offset) as usize;
     &data[start..start + segment.len as usize]
+}
+
+// The place in the set of the first volume missing from `order`.
+fn absent_volume(order: &[(u64, VolumeId, crate::Archive)]) -> Option<u64> {
+    let mut next = 0;
+    for (position, ..) in order {
+        if *position > next {
+            return Some(next);
+        }
+        next = position + 1;
+    }
+    let (.., last) = order.last()?;
+    // Volumes before RAR 2.9 don't say another follows, but a member that goes on does.
+    let goes_on = last.has_next_volume() == Some(true)
+        || last
+            .members()
+            .last()
+            .is_some_and(|member| member.meta.is_split_after);
+    goes_on.then_some(next)
 }
 
 fn total_len(member: &MappedMember) -> u64 {

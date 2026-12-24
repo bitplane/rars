@@ -37,8 +37,10 @@ impl Shared {
                 .collect();
             (links, volumes)
         };
-        let (ids, archives): (Vec<_>, Vec<_>) =
-            Self::read_volumes(shared, volumes)?.into_iter().unzip();
+        let (ids, archives): (Vec<_>, Vec<_>) = Self::read_volumes(shared, volumes)?
+            .into_iter()
+            .map(|(_, id, archive)| (id, archive))
+            .unzip();
         for link in links {
             let made = shared.make_link(&link, &ids, &archives);
             let mut state = shared.lock();
