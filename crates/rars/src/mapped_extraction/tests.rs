@@ -4281,3 +4281,49 @@ fn repairs_racing_an_encrypted_restart_end_as_extractall_does() {
         check_repairs_racing_a_restart(&set, 0..4);
     }
 }
+
+#[test]
+fn a_write_past_the_largest_offset_is_refused_and_leaves_the_set_as_it_was() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-past-end", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+
+    let refused = mapped[0].write_at(u64::MAX - 1, b"data").unwrap_err();
+
+    assert_eq!(refused.volume, mapped[0].id());
+    assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(mapped[0].size(), 0);
+    set.write(&mapped, &pieces(&volumes, 700));
+    assert!(extraction.status().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn closing_again_with_remove_deletes_what_the_first_close_left() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-close-again", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    set.write(&mapped, &pieces(&volumes[..volumes.len() - 1], 700));
+
+    extraction.close(false).unwrap();
+    assert!(fs::read_dir(set.admin()).unwrap().count() > 0);
+    extraction.close(true).unwrap();
+
+    assert_eq!(fs::read_dir(set.admin()).unwrap().count(), 0);
+    assert_eq!(temporaries(&set), 0);
+}
+
+#[test]
+fn a_spill_whose_bytes_are_let_go_of_meanwhile_leaves_no_file() {
+    let root = crate::scratch::case("mapped-spill-overtaken");
+    let path = root.join("volume.rars-spill");
+    let mut hold = Hold::new(path.clone()).unwrap();
+    for wrote in [false, true] {
+        let serial = hold.insert(0, contents(100, 1).into());
+        let spilling = hold.reserve_spill(serial).unwrap().unwrap();
+        hold.release(&(0..100), serial);
+        assert!(path.exists());
+        hold.commit_spill(&spilling, wrote);
+        assert!(!path.exists(), "{wrote}");
+    }
+}

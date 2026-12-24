@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[path = "../../rars/tests/support/scratch.rs"]
 mod scratch;
 
+mod mapped;
+mod positional_io;
 mod unrars;
 
 create_exception!(rars, Error, pyo3::exceptions::PyException);
@@ -39,6 +41,7 @@ create_exception!(rars, UnsupportedRarFeature, Error);
 create_exception!(rars, NotRarFile, Error);
 create_exception!(rars, UnsafeArchivePath, Error);
 create_exception!(rars, LimitExceeded, Error);
+create_exception!(rars, MappedWriteError, pyo3::exceptions::PyOSError);
 create_exception!(rars, UnsafeLinkWarning, pyo3::exceptions::PyUserWarning);
 // Outside `Error`, so a loop that skips bad archives doesn't swallow a cancel.
 create_exception!(rars, Cancelled, pyo3::exceptions::PyException);
@@ -125,6 +128,42 @@ class VolumeRepairState(str, enum.Enum):
     UNCHECKED = 'unchecked'
 
 
+class MappedEventKind(str, enum.Enum):
+    MEMBER_VERIFIED = 'member_verified'
+    MEMBER_FAILED = 'member_failed'
+    STOPPED = 'stopped'
+    RESUMED = 'resumed'
+
+
+class MemberFailureKind(str, enum.Enum):
+    CHECKSUM = 'checksum'
+    PART_CHECKSUM = 'part_checksum'
+    PASSWORD = 'password'
+    OUTPUT = 'output'
+    UNKNOWN = 'unknown'
+
+
+class MappedMemberState(str, enum.Enum):
+    WRITING = 'writing'
+    VERIFIED = 'verified'
+    FAILED = 'failed'
+
+
+class MappedStopKind(str, enum.Enum):
+    HEADER_CHECKSUM = 'header_checksum'
+    NOT_STORED = 'not_stored'
+    SOLID = 'solid'
+    FILE_ENCRYPTION = 'file_encryption'
+    HEADER_ENCRYPTION = 'header_encryption'
+    NO_SIGNATURE = 'no_signature'
+    RAR13 = 'rar13'
+    MIXED_FORMATS = 'mixed_formats'
+    DUPLICATE_VOLUME = 'duplicate_volume'
+    INVALID_HEADER = 'invalid_header'
+    VOLUME_SIZE = 'volume_size'
+    UNKNOWN = 'unknown'
+
+
 ENUMS = (
     ArchiveVersion,
     ArchiveFamily,
@@ -136,6 +175,10 @@ ENUMS = (
     HeaderDamageKind,
     Symlinks,
     VolumeRepairState,
+    MappedEventKind,
+    MemberFailureKind,
+    MappedMemberState,
+    MappedStopKind,
 )
 for cls in ENUMS:
     cls.__str__ = str.__str__
@@ -4080,6 +4123,12 @@ fn repair_volumes(
 fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RarFile>()?;
     m.add_class::<RarInfo>()?;
+    m.add_class::<mapped::MappedExtraction>()?;
+    m.add_class::<mapped::MappedVolume>()?;
+    m.add_class::<mapped::MappedEvent>()?;
+    m.add_class::<mapped::MappedStop>()?;
+    m.add_class::<mapped::MappedStatus>()?;
+    m.add_class::<mapped::MappedMemberStatus>()?;
     m.add_class::<RarBuilder>()?;
     m.add_class::<ProgressEvent>()?;
     m.add_class::<CancellationToken>()?;
@@ -4138,6 +4187,11 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NotRarFile", py.get_type::<NotRarFile>())?;
     m.add("UnsafeArchivePath", py.get_type::<UnsafeArchivePath>())?;
     m.add("LimitExceeded", py.get_type::<LimitExceeded>())?;
+    let mapped_write = py.get_type::<MappedWriteError>();
+    mapped_write.setattr("volume", py.None())?;
+    mapped_write.setattr("offset", py.None())?;
+    mapped_write.setattr("length", py.None())?;
+    m.add("MappedWriteError", mapped_write)?;
     m.add("UnsafeLinkWarning", py.get_type::<UnsafeLinkWarning>())?;
     let cancelled = py.get_type::<Cancelled>();
     cancelled.setattr("written", py.None())?;
@@ -4154,6 +4208,10 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "HeaderDamageKind",
         "Symlinks",
         "VolumeRepairState",
+        "MappedEventKind",
+        "MemberFailureKind",
+        "MappedMemberState",
+        "MappedStopKind",
     ] {
         m.add(name, enums.getattr(name)?)?;
     }

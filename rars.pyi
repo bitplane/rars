@@ -33,6 +33,16 @@ __all__ = [
     "HeaderDamageKind",
     "Symlinks",
     "VolumeRepairState",
+    "MappedExtraction",
+    "MappedVolume",
+    "MappedEvent",
+    "MappedEventKind",
+    "MappedStop",
+    "MappedStopKind",
+    "MappedStatus",
+    "MappedMemberStatus",
+    "MappedMemberState",
+    "MemberFailureKind",
     "check_password",
     "is_rarfile",
     "is_rarfile_sfx",
@@ -51,6 +61,7 @@ __all__ = [
     "NotRarFile",
     "UnsafeArchivePath",
     "LimitExceeded",
+    "MappedWriteError",
     "UnsafeLinkWarning",
     "Cancelled",
 ]
@@ -161,6 +172,61 @@ class VolumeRepairState(str, Enum):
     UNCHECKED = "unchecked"
     """It is the one given, and nothing in the set can verify it; RAR 3 only."""
 
+class MappedEventKind(str, Enum):
+    def __new__(cls, value: str) -> Self: ...
+    MEMBER_VERIFIED = "member_verified"
+    """Its checksum passed and its output is at `path`."""
+    MEMBER_FAILED = "member_failed"
+    """Its output keeps its temporary name, for a repair to write into; `failure` says why.
+    Once repaired it is verified by the next `events()`, `status()` or `finish()`."""
+    STOPPED = "stopped"
+    """The set stopped being mapped; bytes past `stop` are held for `extract_rest()`, so a
+    restart has to fetch them again."""
+    RESUMED = "resumed"
+    """A damaged header was written again and passes, so mapping carries on."""
+
+class MemberFailureKind(str, Enum):
+    def __new__(cls, value: str) -> Self: ...
+    CHECKSUM = "checksum"
+    PART_CHECKSUM = "part_checksum"
+    """The part in the event's `volume` fails the CRC32 its header records."""
+    PASSWORD = "password"
+    """It is encrypted and the extraction has no password for it, or one its check value
+    refuses. Its data stays in the journals, for a restart with the password."""
+    OUTPUT = "output"
+    """Its output could not be put in place; `message` says why."""
+    UNKNOWN = "unknown"
+
+class MappedMemberState(str, Enum):
+    def __new__(cls, value: str) -> Self: ...
+    WRITING = "writing"
+    VERIFIED = "verified"
+    FAILED = "failed"
+
+class MappedStopKind(str, Enum):
+    """Why a mapped extraction stopped. Only `HEADER_CHECKSUM` can resume, once the
+    header's bytes are written again and pass."""
+    def __new__(cls, value: str) -> Self: ...
+    HEADER_CHECKSUM = "header_checksum"
+    NOT_STORED = "not_stored"
+    """A compressed member; `extract_rest()` extracts it and those after it."""
+    SOLID = "solid"
+    FILE_ENCRYPTION = "file_encryption"
+    """A member encrypted with a RAR 1.5 or 2.0 cipher, which can't be decrypted partway."""
+    HEADER_ENCRYPTION = "header_encryption"
+    """The headers are encrypted and the extraction has no password for them, or the wrong
+    one. A restart with the password carries on."""
+    NO_SIGNATURE = "no_signature"
+    """The volume does not start with a RAR signature: an SFX volume, or not RAR."""
+    RAR13 = "rar13"
+    MIXED_FORMATS = "mixed_formats"
+    DUPLICATE_VOLUME = "duplicate_volume"
+    """Another volume's headers already record this `position` in the set."""
+    INVALID_HEADER = "invalid_header"
+    VOLUME_SIZE = "volume_size"
+    """The volume's headers run to `headers` bytes, not the `size` it was given."""
+    UNKNOWN = "unknown"
+
 
 class Error(Exception):
     member: str | None
@@ -216,6 +282,16 @@ class LimitExceeded(Error):
     required: int | None
     used: int | None
     dictionary_size: int | None
+
+class MappedWriteError(OSError):
+    """The `length` bytes at `offset` in `volume` did not land. Those of the write itself are
+    to be written again. Any others, in this volume or another, were held from an earlier
+    write and still are: the write itself landed, and the next one or `finish()` tries them
+    again. `volume` is None once the extraction object is gone and it was another volume."""
+    volume: MappedVolume | None
+    offset: int | None
+    length: int | None
+
 class UnsafeLinkWarning(UserWarning): ...
 
 class Cancelled(Exception):
@@ -758,6 +834,221 @@ class HeaderDamage:
     @property
     def volume_index(self) -> int:
         """The volume it is in, counting the one opened as 0."""
+
+@final
+class MappedExtraction:
+    """Extracts a volume set of stored members while its volumes arrive, writing member
+    data straight into the members' outputs under `directory`, and headers and service
+    data into an append-only journal per volume under `admin`, the caller's directory
+    for the download's state, or `directory/.rars-mapped` without one; nothing is written
+    at a volume's path. Bytes that arrive before the headers that place them are held in
+    memory, up to `hold_budget` bytes (256 MiB by default), and spilled past it to a
+    scratch file per volume in `admin`. Outputs keep temporary names
+    under `directory/.rars-mapped` until their checksum passes. Creating one again with
+    the same directories and volume paths replays the journals and carries on after a
+    restart; held bytes are lost then, and each volume's `received()` says what to fetch
+    again. The journals are deleted once the set is complete, or after `finish()` not
+    until `close()`, so a repair can read the volumes back. Every method may be
+    called from any thread; none relies on the GIL.
+
+    `password` decrypts AES-encrypted members and headers. Without it, or with one a RAR 5
+    check value refuses, a header-encrypted set stops with `MappedStopKind.HEADER_ENCRYPTION`
+    and an encrypted member fails with `MemberFailureKind.PASSWORD`. RAR 2.9-4 records no
+    check value, so there a wrong password shows as checksum failures."""
+    def __new__(
+        cls,
+        directory: _StrPath,
+        admin: _StrPath | None = None,
+        *,
+        password: _Password | None = None,
+        hold_budget: int | None = None,
+    ) -> Self: ...
+    def volume(
+        self,
+        path: _StrPath,
+        name_hint: str | None = None,
+        size: int | None = None,
+        present: Iterable[tuple[int, int]] | None = None,
+    ) -> MappedVolume:
+        """The mapped volume named by `path`, whose file name names its journal in `admin`;
+        nothing is written at `path`. `name_hint` orders an old-style volume until its end
+        block does, and defaults to the file name. `size` is the size PAR2 records, which a
+        repair through the volume needs, and which lets outputs have their disk space
+        reserved. With `present`, the `(offset, length)` ranges of a
+        file written plainly at `path` until now are taken in as received, and the file is
+        then removed."""
+    def events(self) -> list[MappedEvent]:
+        """Takes the events writes have queued since the last call."""
+    def status(self) -> MappedStatus: ...
+    def finish(self) -> MappedStatus:
+        """Says nothing more is coming, since a missing article never arrives and older
+        sets may not mark their last volume, and reports what needs repair."""
+    def extract_rest(self) -> list[Path]:
+        """Once the set stopped at a compressed member and its volumes are complete,
+        extracts that member and every one after it from the held bytes and journals, as `extractall`
+        does, and returns the paths written. An error leaves none of them in place, so it can
+        be called again after a repair."""
+    def infolist(self) -> list[RarInfo]:
+        """Every member its headers have shown so far, in set order. A `RarInfo` compares
+        equal to the same member's from this extraction. Its `host_os` is None; use
+        `file_attr_kind`."""
+    def close(self, remove: bool = False) -> None:
+        """Lets go of held bytes, and of the journals of a complete set. With `remove`,
+        deletes the temporary outputs and every journal, for a download that is deleted;
+        outputs already verified stay. Otherwise
+        leaves the rest for a restart, or for a later `close(remove=True)` to delete. Closing
+        again carries on with a close that failed. Any other call on it or its volumes then
+        raises `ValueError`."""
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool:
+        """Closes it without `remove`."""
+
+@final
+class MappedVolume:
+    """One volume of a `MappedExtraction`, written and read by offset as if it were a file.
+    Pieces may arrive in any order and from any thread, and its methods release the GIL
+    for their I/O."""
+    @property
+    def path(self) -> str: ...
+    @property
+    def size(self) -> int:
+        """The size it was given, else the size its headers fix, else the furthest byte written."""
+    def set_size(self, size: int) -> None:
+        """Sets its size once, for a caller that learns it after writing; a second time
+        raises `ValueError`. Headers that disagree stop the set with `VOLUME_SIZE`."""
+    def write(self, data: Buffer, offset: int) -> int:
+        """Writes all of `data` at `offset` in the volume and returns its length once every
+        byte is in an output, the journal or held. Held bytes are lost on a crash and
+        left out of `received()` after a restart. A failed write raises `MappedWriteError`,
+        which names what did not land."""
+    def read(self, offset: int, length: int) -> bytes:
+        """The volume's bytes as received, for PAR2: member data from the outputs and the
+        rest from the journal or held bytes, zeros where nothing was written. Raises `OSError` for
+        anything but member data once its journals are gone."""
+    def received(self) -> list[tuple[int, int]]:
+        """The `(offset, length)` ranges the journal and outputs keep, which a restart
+        need not fetch again; held bytes are not among them."""
+    def rename(self, path: _StrPath) -> None:
+        """Renames the volume, its journal and its spill file."""
+    def close(self) -> None:
+        """Closes the volume's journal; a later write, read or repair opens it again. Does
+        nothing once the extraction is closed."""
+    def __rars_positional_io__(self) -> object:
+        """A PyCapsule named "rars_positional_io", for native code to read and write the
+        volume by offset from any thread, with or without the GIL. Its pointer is a
+        `rars_positional_io`:
+
+            typedef struct {
+                int32_t kind;
+                int32_t code;
+                char message[256];
+            } rars_positional_io_error;
+
+            typedef struct {
+                uint32_t version;      /* 1; another means another layout */
+                uint32_t struct_size;  /* sizeof(rars_positional_io); grows as fields are added */
+                void *self;
+                int (*size)(void *self, uint64_t *size, rars_positional_io_error *error);
+                int (*read_at)(void *self, uint64_t offset, void *buffer, size_t length,
+                               rars_positional_io_error *error);
+                int (*write_at)(void *self, uint64_t offset, const void *data,
+                                size_t length, rars_positional_io_error *error);
+            } rars_positional_io;
+
+        Pass the table's `self` to each function. They return 0, or -1 after filling
+        `error` unless it is NULL. `size` gives the same value as the `size` property.
+        `read_at` and `write_at` transfer all `length` bytes or fail, as `read` and
+        `write` do; a failed `write_at` may have written some of them.
+
+        `kind` is 1 for a system error, with its number in `code` (`errno`, or the
+        Windows error code), 2 once the extraction is closed, and 3 for anything else. It is
+        4 when all of a `write_at` landed but bytes held from an earlier one did not, with
+        any error number in `code`; the next write or `finish()` tries those again.
+        `message` is NUL-terminated UTF-8, cut to fit, and empty for kind 2.
+
+        The table lives as long as the capsule. It may be copied, and its `self` stays
+        valid while the capsule or this object lives. Closing the extraction waits for
+        calls in flight; `close()` on the volume does not stop later calls."""
+
+@final
+class MappedStop:
+    @property
+    def kind(self) -> MappedStopKind: ...
+    @property
+    def volume(self) -> MappedVolume | None: ...
+    @property
+    def offset(self) -> int | None:
+        """Where the header it stopped at starts in `volume`."""
+    @property
+    def name(self) -> str | None:
+        """The member it stopped at, for `NOT_STORED` and `FILE_ENCRYPTION`."""
+    @property
+    def position(self) -> int | None: ...
+    @property
+    def size(self) -> int | None: ...
+    @property
+    def headers(self) -> int | None: ...
+
+@final
+class MappedEvent:
+    @property
+    def kind(self) -> MappedEventKind: ...
+    @property
+    def member(self) -> RarInfo | None: ...
+    @property
+    def path(self) -> Path | None:
+        """Where a verified member's output now is."""
+    @property
+    def failure(self) -> MemberFailureKind | None: ...
+    @property
+    def volume(self) -> MappedVolume | None:
+        """The volume whose part failed, for `PART_CHECKSUM`."""
+    @property
+    def message(self) -> str | None: ...
+    @property
+    def stop(self) -> MappedStop | None: ...
+
+@final
+class MappedMemberStatus:
+    @property
+    def info(self) -> RarInfo: ...
+    @property
+    def written(self) -> int:
+        """How many bytes of its contents have been written."""
+    @property
+    def state(self) -> MappedMemberState: ...
+    @property
+    def path(self) -> Path | None:
+        """Where a verified member's output is; None for one with no output of its own."""
+    @property
+    def temporary(self) -> Path | None:
+        """Where its output is until it verifies."""
+
+@final
+class MappedStatus:
+    @property
+    def members(self) -> list[MappedMemberStatus]: ...
+    @property
+    def needed(self) -> list[tuple[MappedVolume, int, int]]:
+        """The `(volume, offset, length)` ranges the set waits on before it can place more,
+        for a downloader to fetch first."""
+    @property
+    def stop(self) -> MappedStop | None: ...
+    @property
+    def needs_repair(self) -> bool:
+        """A member failed, a header is damaged, or after `finish()` something never arrived."""
+    @property
+    def complete(self) -> bool:
+        """Every member is in place and nothing more is needed."""
+    @property
+    def held(self) -> int:
+        """Bytes held in memory or spilled, waiting on headers; a downloader throttles the
+        set as this nears its `hold_budget`."""
 
 def is_rarfile(source: _Source) -> bool: ...
 def is_rarfile_sfx(source: _Source) -> bool: ...
