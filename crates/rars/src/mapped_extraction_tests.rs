@@ -3439,3 +3439,47 @@ fn a_member_whose_data_is_not_its_declared_size_fails_as_extractall_refuses_it()
         }
     }
 }
+
+#[test]
+fn extract_rest_that_met_damage_extracts_the_rest_once_it_is_repaired() {
+    let text: Vec<u8> = contents(9000, 7).iter().map(|byte| byte & 0x3f).collect();
+    let mut members = mixed_members();
+    members.push(("damaged.txt", text));
+    let volumes = build(ArchiveVersion::Rar50, &members, 3000, |builder| {
+        builder.store(false)
+    });
+    let last = volumes.len() - 1;
+    let at = volumes[last].len() / 2;
+    let mut damaged = volumes.clone();
+    damaged[last][at] ^= 0xff;
+    // Out of order, the first member is mapped only in part and is extracted with the rest.
+    for order in [
+        (0..volumes.len()).collect::<Vec<_>>(),
+        [0, 2, 1].into_iter().chain(3..volumes.len()).collect(),
+    ] {
+        let set = Set::new("mapped-rest-again", volumes.clone(), names(&volumes));
+        let (extraction, mapped) = set.open();
+        for &index in &order {
+            mapped[index].write_at(0, &damaged[index]).unwrap();
+        }
+        extraction.finish().unwrap();
+        let files = || -> Vec<PathBuf> {
+            let tree = tree(&set.out()).into_iter();
+            tree.filter(|(_, (contents, ..))| contents.is_some())
+                .map(|(path, _)| path)
+                .collect()
+        };
+        let before = files();
+
+        assert!(extraction.extract_rest().is_err());
+        assert_eq!(files(), before, "{order:?}");
+        assert!(!extraction.status().complete);
+
+        mapped[last]
+            .write_at(at as u64, &volumes[last][at..at + 1])
+            .unwrap();
+        extraction.extract_rest().unwrap();
+        assert!(extraction.status().complete);
+        assert_eq!(tree(&set.out()), set.expected(), "{order:?}");
+    }
+}

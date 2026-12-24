@@ -456,7 +456,7 @@ impl MappedExtraction {
         Ok(self.shared.lock().status())
     }
 
-    /// Extracts from the held bytes and journals what a permanent stop left unmapped, never reading what was mapped.
+    /// Extracts what a permanent stop left unmapped, from the held bytes and journals; an error leaves none of it in place, so it can be called again after a repair.
     pub fn extract_rest(&self) -> crate::Result<crate::ExtractedDir> {
         self.shared.lock().flush()?;
         self.shared

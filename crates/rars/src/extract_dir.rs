@@ -1,6 +1,6 @@
 //! Extracting an archive or a volume set into a directory.
 
-use crate::extract_engine::{DirExtraction, DirMode};
+use crate::extract_engine::{DirExtraction, DirMode, Stopped};
 use crate::extraction_control::ExtractionErrorAction;
 use crate::output_staging::OverwritePolicy;
 use crate::{Archive, ArchiveMember, ArchiveReadOptions, Error, Result};
@@ -205,6 +205,7 @@ impl Archive {
         extract_into(dir.as_ref(), self, options, |read, outputs| {
             crate::extract_engine::extract_archive(self, read, None, outputs)
         })
+        .map_err(|stopped| stopped.error)
     }
 }
 
@@ -233,9 +234,10 @@ pub fn extract_volumes_to_dir(
     extract_into(dir.as_ref(), first, options, |read, outputs| {
         crate::extract_engine::extract_volumes(volumes, read, outputs)
     })
+    .map_err(|stopped| stopped.error)
 }
 
-/// For a set whose other members are in place already: `made`, by stored path.
+/// For a set whose other members are in place already: `made`, by stored path. An error leaves no file or link behind, so it can be called again.
 #[cfg(any(unix, windows))]
 pub(crate) fn extract_volume_runs_to_dir(
     volumes: &[Archive],
@@ -256,6 +258,15 @@ pub(crate) fn extract_volume_runs_to_dir(
         }
         crate::extract_engine::extract_volume_runs(volumes, runs, read, outputs)
     })
+    .map_err(|stopped| {
+        for path in stopped.written {
+            if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir()) {
+                // The error that stopped it says more than one left behind would.
+                let _ = crate::output_staging::remove_symlink(&path);
+            }
+        }
+        stopped.error
+    })
 }
 
 fn extract_into(
@@ -263,8 +274,11 @@ fn extract_into(
     source: &Archive,
     options: &ExtractDirOptions<'_>,
     extract: impl FnOnce(ArchiveReadOptions<'_>, &Mutex<DirExtraction<'_>>) -> Result<()>,
-) -> Result<ExtractedDir> {
-    options.read.check_cancelled()?;
+) -> std::result::Result<ExtractedDir, Stopped> {
+    options.read.check_cancelled().map_err(|error| Stopped {
+        error,
+        written: Vec::new(),
+    })?;
     let caller = options.read.member_errors;
     let handler = |member: &ArchiveMember, error: &Error| {
         let Some(caller) = caller else {
@@ -296,5 +310,4 @@ fn extract_into(
         .into_inner()
         .expect("outputs lock poisoned")
         .finish(result)
-        .map_err(|stopped| stopped.error)
 }
