@@ -151,6 +151,25 @@ impl Hold {
         self.cut(range);
     }
 
+    /// Those of `pieces` the inserts they came from still hold, and the ranges they no longer do.
+    pub(super) fn still_held(
+        &self,
+        pieces: Vec<(Range<u64>, u64)>,
+    ) -> (Vec<(Range<u64>, u64)>, RangeSet) {
+        let mut still = Vec::new();
+        let mut gone = RangeSet::default();
+        for (piece, serial) in pieces {
+            for (run, held) in self.pieces(piece) {
+                if held.is_some_and(|held| held.serial == serial) {
+                    still.push((run, serial));
+                } else {
+                    gone.insert(run);
+                }
+            }
+        }
+        (still, gone)
+    }
+
     /// Whether the insert `serial` still holds every byte of `range`.
     pub(super) fn holds(&self, range: &Range<u64>, serial: u64) -> bool {
         self.pieces(range.clone())

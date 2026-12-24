@@ -15,7 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 // Under the output directory, so a verified output is renamed into place without crossing a filesystem.
 const TEMPORARY_DIR: &str = ".rars-mapped";
@@ -223,6 +223,8 @@ struct VolumeState {
     parked: RangeSet,
     // Member data a run before a restart placed, waiting for the map to place it again.
     claims: Vec<Claim>,
+    // Held for reading while a write's bytes reach outputs, and for writing while older ones are copied there. Taken before `state`.
+    landing: Arc<RwLock<()>>,
 }
 
 // A placed record replayed from a journal.
@@ -399,6 +401,7 @@ impl MappedExtraction {
                 placed: Runs::default(),
                 parked: RangeSet::default(),
                 claims: Vec::new(),
+                landing: Arc::default(),
             });
             id
         };
@@ -644,6 +647,8 @@ impl MappedVolume {
             volume: id,
             failed: None,
         };
+        let landing = Arc::clone(&shared.lock().volumes[id.index()].landing);
+        let _landing = landing.read().expect("mapped extraction lock poisoned");
         let (segments, generations, large, held_before) = {
             let mut state = shared.lock();
             if state.released {
@@ -1340,7 +1345,7 @@ impl Shared {
         let mut pos = range.start;
         while pos < range.end {
             let end = range.end.min(pos + COPY_CHUNK);
-            let (sources, held, segments, generations) = {
+            let (sources, held, segments, generations, landing) = {
                 let mut state = self.lock();
                 let state = &mut *state;
                 let volume_state = &mut state.volumes[volume.index()];
@@ -1367,13 +1372,16 @@ impl Shared {
                     .iter()
                     .map(|segment| state.generation(segment))
                     .collect();
-                (sources, held, segments, generations)
+                let landing = Arc::clone(&state.volumes[volume.index()].landing);
+                (sources, held, segments, generations, landing)
             };
             let mut bytes = vec![0; (end - pos) as usize];
             self.read_all(&sources, pos, &mut bytes)
                 .map_err(failed(pos..end))?;
             #[cfg(test)]
             run_once(&self.during_copy);
+            let _landing = landing.write().expect("mapped extraction lock poisoned");
+            let (held, overtaken) = self.lock().volumes[volume.index()].hold.still_held(held);
             let from_hold = |part: &Range<u64>| -> Vec<(Range<u64>, u64)> {
                 held.iter()
                     .map(|(piece, serial)| {
@@ -1388,8 +1396,18 @@ impl Shared {
             let mut written = Vec::new();
             let mut unplaced = Vec::new();
             let mut copied = Ok(());
-            for (segment, generation) in segments.iter().zip(generations) {
-                let part = segment.start..segment.start + segment.len;
+            let parts = segments
+                .iter()
+                .zip(generations)
+                .flat_map(|(segment, generation)| {
+                    let whole = segment.start..segment.start + segment.len;
+                    overtaken
+                        .split(whole)
+                        .into_iter()
+                        .filter(|(_, overtaken)| !overtaken)
+                        .map(move |(part, _)| (segment, generation, part))
+                });
+            for (segment, generation, part) in parts {
                 let wrote = match segment.place {
                     Place::Unknown => Ok(false),
                     Place::Member { member, offset } => {
@@ -1399,7 +1417,8 @@ impl Shared {
                         } else {
                             Kept::No
                         };
-                        let bytes = slice_of(&bytes, pos, segment);
+                        let bytes = &bytes[(part.start - pos) as usize..(part.end - pos) as usize];
+                        let offset = offset + (part.start - segment.start);
                         let target = (member, generation);
                         self.write_member(target, offset, bytes, kept, &mut todo.verify)
                             .map_err(failed(part.clone()))

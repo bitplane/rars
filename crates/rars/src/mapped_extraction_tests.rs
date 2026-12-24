@@ -3696,3 +3696,124 @@ fn data_decrypted_with_a_wrong_password_is_not_received_after_a_restart_with_the
     assert!(status.complete && !status.needs_repair, "{status:?}");
     assert_eq!(tree(&set.out()), set.expected());
 }
+
+fn data_start(volume: &[u8]) -> usize {
+    let mut map = VolumeMap::new();
+    let id = map.add_volume(None);
+    map.offer(id, 0, volume);
+    map.members()[0].parts[0].volume_offset as usize
+}
+
+fn check_a_write_landing_during_a_copy(set: &Set) {
+    let volume = set.volumes[0].clone();
+    let data = data_start(&volume);
+    let held = data..data + 1000;
+    let mut older = volume.clone();
+    for byte in &mut older[held.clone()] {
+        *byte ^= 0xff;
+    }
+    let extracted = set.expected();
+    // All of what is held, then only its middle.
+    for newer in [held.clone(), data + 160..data + 480] {
+        for budget in [DEFAULT_HOLD_BUDGET, 0] {
+            let _ = fs::remove_dir_all(set.out());
+            let _ = fs::remove_dir_all(set.admin());
+            let (extraction, mapped) = set.open();
+            extraction.set_hold_budget(budget);
+            mapped[0]
+                .write_at(data as u64, &older[held.clone()])
+                .unwrap();
+            let writer = mapped[0].clone();
+            let (at, bytes) = (newer.start as u64, volume[newer.clone()].to_vec());
+            *extraction.shared.during_copy.lock().unwrap() =
+                Some(Box::new(move || writer.write_at(at, &bytes).unwrap()));
+
+            mapped[0].write_at(0, &volume[..data]).unwrap();
+
+            assert!(extraction.shared.during_copy.lock().unwrap().is_none());
+            let mut expected = older[held.clone()].to_vec();
+            expected[newer.start - data..newer.end - data].copy_from_slice(&volume[newer.clone()]);
+            let mut read = vec![0; expected.len()];
+            mapped[0].read_at(data as u64, &mut read).unwrap();
+            assert!(read == expected, "{newer:?}, budget {budget}");
+
+            mapped[0].write_at(data as u64, &volume[data..]).unwrap();
+            assert!(extraction.status().complete, "{:?}", extraction.status());
+            assert_eq!(tree(&set.out()), extracted);
+        }
+    }
+}
+
+#[test]
+fn a_write_landing_while_older_bytes_are_copied_is_not_undone() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let member = [("only.bin", contents(3000, 6))];
+        let volumes = build(version, &member, 1 << 20, |builder| builder);
+        check_a_write_landing_during_a_copy(&Set::new(
+            "mapped-copy-overtaken",
+            volumes,
+            vec!["set.rar".into()],
+        ));
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_write_landing_while_older_ciphertext_is_copied_is_not_undone() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let member = [("only.bin", contents(3000, 6))];
+        let volumes = build(version, &member, 1 << 20, |builder| {
+            builder.password(Some(PASSWORD.to_vec()))
+        });
+        let set = Set::new(
+            "mapped-copy-overtaken-encrypted",
+            volumes,
+            vec!["set.rar".into()],
+        );
+        check_a_write_landing_during_a_copy(&set.with_password(PASSWORD));
+    }
+}
+
+#[test]
+fn writers_racing_a_copy_of_older_bytes_are_never_undone() {
+    let member = [("only.bin", contents(200_000, 6))];
+    let volumes = build(ArchiveVersion::Rar50, &member, 1 << 20, |builder| builder);
+    let volume = &volumes[0];
+    let data = data_start(volume);
+    let end = data + 200_000;
+    let older: Vec<u8> = volume.iter().map(|byte| byte ^ 0xff).collect();
+    for threads in [1, 2, 8] {
+        for seed in 0..6 {
+            let set = Set::new("mapped-copy-raced", volumes.clone(), vec!["set.rar".into()]);
+            let (extraction, mapped) = set.open();
+            for start in (data..end).step_by(5000) {
+                mapped[0]
+                    .write_at(start as u64, &older[start..start + 5000])
+                    .unwrap();
+            }
+            // The first header makes what is held placeable while the rest is written again.
+            let mut order: Vec<(usize, u64, usize)> = (data..end)
+                .step_by(2000)
+                .map(|start| (0, start as u64, 2000))
+                .collect();
+            order = shuffled(order, seed);
+            order.insert(threads / 2, (0, 0, data));
+            order.push((0, end as u64, volume.len() - end));
+            std::thread::scope(|scope| {
+                for thread in 0..threads {
+                    let mine: Vec<_> = order.iter().skip(thread).step_by(threads).collect();
+                    let (mapped, set) = (&mapped, &set);
+                    scope.spawn(move || {
+                        for piece in mine {
+                            set.write(mapped, std::slice::from_ref(piece));
+                        }
+                    });
+                }
+            });
+
+            let status = extraction.finish().unwrap();
+            assert!(status.complete, "{threads} threads, {seed}: {status:?}");
+            assert_eq!(tree(&set.out()), set.expected());
+        }
+    }
+}
