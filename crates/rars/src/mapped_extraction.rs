@@ -435,7 +435,8 @@ impl MappedExtraction {
         volume
     }
 
-    fn handle(&self, id: VolumeId) -> MappedVolume {
+    /// The volume an event or status names, which another thread may still be adding.
+    pub fn handle(&self, id: VolumeId) -> MappedVolume {
         MappedVolume {
             shared: Arc::clone(&self.shared),
             id,
@@ -551,7 +552,7 @@ impl MappedExtraction {
     /// Lets go of held bytes, which a restart reports as not received, and of a complete
     /// set's journals. With `remove`, deletes temporary outputs and journals, for a
     /// download that is deleted.
-    pub fn close(self, remove: bool) -> crate::Result<()> {
+    pub fn close(&self, remove: bool) -> crate::Result<()> {
         if !remove {
             Shared::recheck(&self.shared);
         }

@@ -4297,3 +4297,18 @@ fn a_write_past_the_largest_offset_is_refused_and_leaves_the_set_as_it_was() {
     assert!(extraction.status().complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
+
+#[test]
+fn closing_again_with_remove_deletes_what_the_first_close_left() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-close-again", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    set.write(&mapped, &pieces(&volumes[..volumes.len() - 1], 700));
+
+    extraction.close(false).unwrap();
+    assert!(fs::read_dir(set.admin()).unwrap().count() > 0);
+    extraction.close(true).unwrap();
+
+    assert_eq!(fs::read_dir(set.admin()).unwrap().count(), 0);
+    assert_eq!(temporaries(&set), 0);
+}
