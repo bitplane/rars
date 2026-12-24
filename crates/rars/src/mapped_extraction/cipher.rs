@@ -77,6 +77,11 @@ impl MemberCipher {
             .insert(range.start.next_multiple_of(BLOCK)..end);
     }
 
+    /// How far around `range` reading or writing it may need kept ciphertext.
+    pub(super) fn reach(range: Range<u64>) -> Range<u64> {
+        range.start.saturating_sub(CHECKPOINT + 2 * BLOCK)..range.end + 2 * BLOCK
+    }
+
     /// Notes that the journals hold ciphertext `range`.
     pub(super) fn mark_kept(&mut self, range: Range<u64>) {
         self.kept.insert(range);

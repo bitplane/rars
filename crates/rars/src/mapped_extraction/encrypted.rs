@@ -6,7 +6,7 @@ use super::{
     Placing, Segment, Shared, Source, State, Target, VolumeId,
 };
 use crate::crc32::crc32;
-use crate::volume_map::MemberEncryption;
+use crate::volume_map::{MemberEncryption, MemberPart};
 use crate::Error;
 use std::collections::HashMap;
 use std::fs::File;
@@ -148,7 +148,9 @@ impl Shared {
             if !state.is_current(target) {
                 return Ok(false);
             }
-            (state.parts(member), state.output_file(self, member, true)?)
+            let parts = state.parts(member);
+            state.mark_journaled(&mut cipher, &parts, at..at + bytes.len() as u64);
+            (parts, state.output_file(self, member, true)?)
         };
         let decrypting = output.is_some();
         let io = MemberIo {
@@ -208,7 +210,10 @@ impl Shared {
             // Without a key the journals have all of it that arrived.
             return io(None).read_kept(at, buffer);
         };
-        let cipher = cipher.lock().expect("mapped extraction lock poisoned");
+        let mut cipher = cipher.lock().expect("mapped extraction lock poisoned");
+        let range = at..at + buffer.len() as u64;
+        self.lock()
+            .mark_journaled(&mut cipher, &view.member.parts, range);
         cipher.read(&io(None), at, buffer)
     }
 
@@ -249,6 +254,37 @@ impl State {
         Ok(reads)
     }
 
+    // The ciphertext the journals hold of a member with `parts`, by offset in its packed data `within`.
+    fn journaled_in(&self, parts: &[MemberPart], within: Range<u64>) -> Vec<Range<u64>> {
+        let mut runs = Vec::new();
+        for part in parts {
+            let from = within.start.max(part.offset);
+            let to = within.end.min(part.offset + part.len);
+            if from >= to {
+                continue;
+            }
+            let at = |pos: u64| part.volume_offset + (pos - part.offset);
+            let journaled = &self.volumes[part.volume.index()].journaled;
+            runs.extend(
+                journaled
+                    .overlapping(&(at(from)..at(to)))
+                    .into_iter()
+                    .map(|run| {
+                        let back = |pos: u64| part.offset + (pos - part.volume_offset);
+                        back(run.start)..back(run.end)
+                    }),
+            );
+        }
+        runs
+    }
+
+    // After a restart the journals hold ciphertext a cipher has not been given yet, which work around `range` relies on.
+    fn mark_journaled(&self, cipher: &mut MemberCipher, parts: &[MemberPart], range: Range<u64>) {
+        for run in self.journaled_in(parts, MemberCipher::reach(range)) {
+            cipher.mark_kept(run);
+        }
+    }
+
     /// The ciphertext of an output being given up, which had `written`; `None` for a plain member.
     pub(super) fn given_up_cipher(
         &self,
@@ -258,24 +294,14 @@ impl State {
         written: &RangeSet,
     ) -> Option<Arc<CipherView>> {
         old.encryption?;
-        let kept = old.parts.iter().flat_map(|part| {
-            let span = part.volume_offset..part.volume_offset + part.len;
-            self.volumes[part.volume.index()]
-                .journaled
-                .overlapping(&span)
-                .into_iter()
-                .map(|run| {
-                    let at = |pos: u64| part.offset + (pos - part.volume_offset);
-                    at(run.start)..at(run.end)
-                })
-        });
+        let kept = self.journaled_in(&old.parts, 0..u64::MAX);
         Some(Arc::new(CipherView {
             member: old.clone(),
             generation,
             given_up: Some(GivenUp {
                 file,
                 decrypted: written.ranges(),
-                kept: kept.collect(),
+                kept,
                 cipher: OnceLock::new(),
             }),
         }))

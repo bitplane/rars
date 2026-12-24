@@ -134,14 +134,18 @@ impl Set {
         self.root.join("download").join(&self.names[index])
     }
 
-    fn open(&self) -> (MappedExtraction, Vec<MappedVolume>) {
-        let extraction = match &self.password {
+    fn extraction(&self) -> MappedExtraction {
+        match &self.password {
             Some(password) => {
                 MappedExtraction::with_password(self.out(), Some(self.admin().as_path()), password)
             }
             None => MappedExtraction::new(self.out(), Some(self.admin().as_path())),
         }
-        .unwrap();
+        .unwrap()
+    }
+
+    fn open(&self) -> (MappedExtraction, Vec<MappedVolume>) {
+        let extraction = self.extraction();
         let volumes = (0..self.volumes.len())
             .map(|index| {
                 extraction
@@ -2794,13 +2798,13 @@ fn a_write_overtaken_by_the_one_completing_the_set_succeeds() {
             id: last.id,
         };
         let missing = bytes[data..end].to_vec();
-        *extraction.shared.during_copy.lock().unwrap() = Some(Box::new(move || {
+        *extraction.shared.before_work.lock().unwrap() = Some(Box::new(move || {
             overtaking.write_at(data as u64, &missing).unwrap();
             assert!(overtaking.shared.lock().released);
         }));
         let wrote = last.write_at(cut as u64, &bytes[cut..]);
 
-        assert!(extraction.shared.during_copy.lock().unwrap().is_none());
+        assert!(extraction.shared.before_work.lock().unwrap().is_none());
         assert!(wrote.is_ok(), "{version:?}: {wrote:?}");
         let status = extraction.finish().unwrap();
         assert!(
@@ -3725,12 +3729,17 @@ fn check_a_write_landing_during_a_copy(set: &Set) {
                 .unwrap();
             let writer = mapped[0].clone();
             let (at, bytes) = (newer.start as u64, volume[newer.clone()].to_vec());
-            *extraction.shared.during_copy.lock().unwrap() =
-                Some(Box::new(move || writer.write_at(at, &bytes).unwrap()));
+            let (started, writing) = std::sync::mpsc::channel();
+            *extraction.shared.during_copy.lock().unwrap() = Some(Box::new(move || {
+                let write = std::thread::spawn(move || writer.write_at(at, &bytes).unwrap());
+                // Long enough for it to land now, if the copy lets it.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                started.send(write).unwrap();
+            }));
 
             mapped[0].write_at(0, &volume[..data]).unwrap();
 
-            assert!(extraction.shared.during_copy.lock().unwrap().is_none());
+            writing.recv().unwrap().join().unwrap();
             let mut expected = older[held.clone()].to_vec();
             expected[newer.start - data..newer.end - data].copy_from_slice(&volume[newer.clone()]);
             let mut read = vec![0; expected.len()];
@@ -4098,4 +4107,177 @@ fn a_file_shorter_than_what_is_said_to_be_present_is_not_adopted() {
 
     assert!(extraction.status().complete, "{:?}", extraction.status());
     assert_eq!(tree(&set.out()), set.expected());
+}
+
+fn check_a_repair_landing_in_a_restart(set: &Set, password_at_first: bool) {
+    let without_password =
+        || MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let [first, second] = set.volumes.as_slice() else {
+        panic!("{} volumes", set.volumes.len());
+    };
+    let bad = 9_000..9_600;
+    let mut damaged = second.clone();
+    damaged[bad.start + 300] ^= 0xff;
+    let expected = set.expected();
+    for queued in [false, true] {
+        let _ = fs::remove_dir_all(set.out());
+        let _ = fs::remove_dir_all(set.admin());
+        {
+            let extraction = match password_at_first {
+                true => set.extraction(),
+                false => without_password(),
+            };
+            for (index, bytes) in [first, &damaged].into_iter().enumerate() {
+                let volume = extraction.volume(set.path(index), None, None, None);
+                volume.unwrap().write_at(0, bytes).unwrap();
+            }
+            extraction.finish().unwrap();
+            extraction.close(false).unwrap();
+        }
+
+        let extraction = set.extraction();
+        let mapped = extraction.volume(set.path(1), None, None, None).unwrap();
+        let repair = {
+            let (mapped, at) = (mapped.clone(), bad.start as u64);
+            let bytes = second[bad.clone()].to_vec();
+            move || mapped.write_at(at, &bytes).unwrap()
+        };
+        if queued {
+            *extraction.shared.before_work.lock().unwrap() = Some(Box::new(repair));
+        } else {
+            repair();
+        }
+        // Says where the second volume's data goes, which queues what the first run placed of it.
+        extraction.volume(set.path(0), None, None, None).unwrap();
+        assert!(extraction.shared.before_work.lock().unwrap().is_none());
+
+        assert!(read_back(&mapped, second.len()) == *second, "{queued}");
+        let status = extraction.finish().unwrap();
+        assert!(status.complete, "{queued}: {status:?}");
+        assert_eq!(tree(&set.out()), expected);
+    }
+}
+
+fn set_of(
+    case: &str,
+    version: ArchiveVersion,
+    members: &[(&str, Vec<u8>)],
+    volume_size: usize,
+    password: Option<&[u8]>,
+) -> Set {
+    let volumes = build(version, members, volume_size, |builder| {
+        builder.password(password.map(<[u8]>::to_vec))
+    });
+    let names = match version {
+        ArchiveVersion::Rar50 => names(&volumes),
+        _ => old_names(&volumes),
+    };
+    let mut set = Set::new(case, volumes, names);
+    set.password = password.map(<[u8]>::to_vec);
+    set
+}
+
+#[test]
+fn a_repair_landing_while_a_restart_checks_its_volume_is_kept() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let member = [("only.bin", contents(60_000, 6))];
+        let set = set_of("mapped-restart-landing", version, &member, 40_000, None);
+        check_a_repair_landing_in_a_restart(&set, true);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_repair_landing_while_a_restart_checks_an_encrypted_volume_is_kept() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        for password_at_first in [false, true] {
+            let member = [("only.bin", contents(60_000, 6))];
+            let case = "mapped-restart-landing-encrypted";
+            let set = set_of(case, version, &member, 40_000, Some(PASSWORD));
+            check_a_repair_landing_in_a_restart(&set, password_at_first);
+        }
+    }
+}
+
+fn check_repairs_racing_a_restart(set: &Set, seeds: Range<u64>) {
+    let expected = set.expected();
+    let mut damaged = set.volumes.clone();
+    let mut headers = Vec::new();
+    let mut sent = Vec::new();
+    let mut again = Vec::new();
+    for (index, piece) in pieces(&set.volumes, 700).into_iter().enumerate() {
+        let (volume, start, len) = piece;
+        match index % 5 {
+            _ if start == 0 => headers.push(piece),
+            0 => again.push(piece),
+            2 => {
+                let at = start as usize + len / 2;
+                damaged[volume][at] ^= 0xff;
+                // Less than was written at once, so the rest of that has to outlast the repair.
+                again.push((volume, at as u64, len.min(40) / 2));
+                sent.push(piece);
+            }
+            _ => sent.push(piece),
+        }
+    }
+    for threads in [1, 2, 8] {
+        for seed in seeds.clone() {
+            let _ = fs::remove_dir_all(set.out());
+            let _ = fs::remove_dir_all(set.admin());
+            {
+                let (extraction, mapped) = set.open();
+                // So all of it is placed, and nothing held that closing would let go of.
+                set.write(&mapped, &headers);
+                for (volume, start, len) in shuffled(sent.clone(), seed) {
+                    let bytes = &damaged[volume][start as usize..][..len];
+                    mapped[volume].write_at(start, bytes).unwrap();
+                }
+                extraction.close(false).unwrap();
+            }
+
+            let extraction = set.extraction();
+            let order = shuffled((0..set.volumes.len()).collect(), seed + 1);
+            std::thread::scope(|scope| {
+                for thread in 0..threads {
+                    let mine: Vec<_> = order.iter().skip(thread).step_by(threads).collect();
+                    let (extraction, again) = (&extraction, &again);
+                    scope.spawn(move || {
+                        for &index in mine {
+                            let mapped = extraction.volume(set.path(index), None, None, None);
+                            let mapped = mapped.unwrap();
+                            let here = again.iter().filter(|(volume, ..)| *volume == index);
+                            for (_, start, len) in shuffled(here.copied().collect(), seed + 2) {
+                                let bytes = &set.volumes[index][start as usize..][..len];
+                                mapped.write_at(start, bytes).unwrap();
+                            }
+                        }
+                    });
+                }
+            });
+
+            let status = extraction.finish().unwrap();
+            assert!(status.complete, "{threads} threads, {seed}: {status:?}");
+            assert_eq!(tree(&set.out()), expected, "{threads} threads, {seed}");
+        }
+    }
+}
+
+#[test]
+fn repairs_racing_a_restart_end_as_extractall_does() {
+    let member = [("only.bin", contents(80_000, 3))];
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let set = set_of("mapped-restart-raced", version, &member, 15_000, None);
+        check_repairs_racing_a_restart(&set, 0..4);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn repairs_racing_an_encrypted_restart_end_as_extractall_does() {
+    let member = [("only.bin", contents(80_000, 3))];
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let case = "mapped-restart-raced-encrypted";
+        let set = set_of(case, version, &member, 15_000, Some(PASSWORD));
+        check_repairs_racing_a_restart(&set, 0..4);
+    }
 }

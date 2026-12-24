@@ -164,6 +164,9 @@ struct Shared {
     // Between a copy taking its bytes and writing them.
     #[cfg(test)]
     during_copy: Interruption,
+    // Before the next piece of queued work is done.
+    #[cfg(test)]
+    before_work: Interruption,
     // Between a read finding where its bytes are and reading them.
     #[cfg(test)]
     during_read: Interruption,
@@ -223,7 +226,9 @@ struct VolumeState {
     parked: RangeSet,
     // Member data a run before a restart placed, waiting for the map to place it again.
     claims: Vec<Claim>,
-    // Held for reading while a write's bytes reach outputs, and for writing while older ones are copied there. Taken before `state`.
+    // The ranges of claims not checked yet. A write there is held until they are, as it would spoil what they are checked against.
+    unchecked: Vec<Range<u64>>,
+    // Held for reading by a write, and for writing by a copy of older bytes. Taken before `state`.
     landing: Arc<RwLock<()>>,
     // `volume` failed to take it in, so asking for it again is no second volume of its name.
     untaken: bool,
@@ -362,6 +367,8 @@ impl MappedExtraction {
                 #[cfg(test)]
                 during_copy: Mutex::default(),
                 #[cfg(test)]
+                before_work: Mutex::default(),
+                #[cfg(test)]
                 during_read: Mutex::default(),
             }),
         })
@@ -463,6 +470,7 @@ impl MappedExtraction {
             placed: Runs::default(),
             parked: RangeSet::default(),
             claims: Vec::new(),
+            unchecked: Vec::new(),
             landing: Arc::default(),
             untaken: false,
         });
@@ -730,6 +738,7 @@ impl MappedVolume {
                 state.settle(shared, todo);
                 segments = state.map.place(id, offset, len);
             }
+            let segments = state.volumes[id.index()].hold_back(segments);
             let generations: Vec<u64> = segments
                 .iter()
                 .map(|segment| state.generation(segment))
@@ -1082,6 +1091,7 @@ impl Shared {
                 for (_, later, _) in &placed[index + 1..] {
                     fallback.remove(later.clone());
                 }
+                volume.unchecked.push(range.clone());
                 volume.claims.push(Claim {
                     range: range.clone(),
                     crc: *crc,
@@ -1399,6 +1409,8 @@ impl Shared {
     fn run(&self, todo: &mut Todo) -> Result<(), MappedWriteError> {
         let mut ran = Ok(());
         while let Some(item) = todo.work.pop_front() {
+            #[cfg(test)]
+            run_once(&self.before_work);
             match item {
                 Work::Copy { volume, range } => {
                     if let Err(error) = self.copy(volume, range.clone(), todo) {
@@ -1409,7 +1421,12 @@ impl Shared {
                         ran = ran.and(Err(error));
                     }
                 }
-                Work::Claim { volume, claim } => self.check_claim(volume, claim, todo),
+                Work::Claim { volume, claim } => {
+                    let range = claim.range.clone();
+                    if self.check_claim(volume, claim, todo) {
+                        self.lock().claim_checked(volume, &range, todo);
+                    }
+                }
             }
         }
         ran
@@ -1432,7 +1449,9 @@ impl Shared {
         let mut pos = range.start;
         while pos < range.end {
             let end = range.end.min(pos + COPY_CHUNK);
-            let (sources, held, segments, generations, landing) = {
+            let landing = Arc::clone(&self.lock().volumes[volume.index()].landing);
+            let _landing = landing.write().expect("mapped extraction lock poisoned");
+            let (sources, held, segments, generations) = {
                 let mut state = self.lock();
                 let state = &mut *state;
                 let volume_state = &mut state.volumes[volume.index()];
@@ -1459,16 +1478,13 @@ impl Shared {
                     .iter()
                     .map(|segment| state.generation(segment))
                     .collect();
-                let landing = Arc::clone(&state.volumes[volume.index()].landing);
-                (sources, held, segments, generations, landing)
+                (sources, held, segments, generations)
             };
             let mut bytes = vec![0; (end - pos) as usize];
             self.read_all(&sources, pos, &mut bytes)
                 .map_err(failed(pos..end))?;
             #[cfg(test)]
             run_once(&self.during_copy);
-            let _landing = landing.write().expect("mapped extraction lock poisoned");
-            let (held, overtaken) = self.lock().volumes[volume.index()].hold.still_held(held);
             let from_hold = |part: &Range<u64>| -> Vec<(Range<u64>, u64)> {
                 held.iter()
                     .map(|(piece, serial)| {
@@ -1483,18 +1499,8 @@ impl Shared {
             let mut written = Vec::new();
             let mut unplaced = Vec::new();
             let mut copied = Ok(());
-            let parts = segments
-                .iter()
-                .zip(generations)
-                .flat_map(|(segment, generation)| {
-                    let whole = segment.start..segment.start + segment.len;
-                    overtaken
-                        .split(whole)
-                        .into_iter()
-                        .filter(|(_, overtaken)| !overtaken)
-                        .map(move |(part, _)| (segment, generation, part))
-                });
-            for (segment, generation, part) in parts {
+            for (segment, generation) in segments.iter().zip(generations) {
+                let part = segment.start..segment.start + segment.len;
                 let wrote = match segment.place {
                     Place::Unknown => Ok(false),
                     Place::Member { member, offset } => {
@@ -1504,8 +1510,7 @@ impl Shared {
                         } else {
                             Kept::No
                         };
-                        let bytes = &bytes[(part.start - pos) as usize..(part.end - pos) as usize];
-                        let offset = offset + (part.start - segment.start);
+                        let bytes = slice_of(&bytes, pos, segment);
                         let target = (member, generation);
                         self.write_member(target, offset, bytes, kept, &mut todo.verify)
                             .map_err(failed(part.clone()))
@@ -1547,8 +1552,8 @@ impl Shared {
         Ok(())
     }
 
-    // An output may have lost bytes its journal claims, as to a power cut.
-    fn check_claim(&self, id: VolumeId, claim: Claim, todo: &mut Todo) {
+    // An output may have lost bytes its journal claims, as to a power cut. False while the claim still waits.
+    fn check_claim(&self, id: VolumeId, claim: Claim, todo: &mut Todo) -> bool {
         let len = claim.range.end - claim.range.start;
         let mut guard = self.lock();
         let segments = guard.map.place(id, claim.range.start, len);
@@ -1559,7 +1564,8 @@ impl Shared {
             }] => (*member, *offset),
             _ => {
                 drop(guard);
-                return self.fall_back(id, &claim, todo);
+                self.fall_back(id, &claim, todo);
+                return true;
             }
         };
         let target = (member, guard.generation(&segments[0]));
@@ -1583,19 +1589,20 @@ impl Shared {
             {
                 let volume = &mut state.volumes[id.index()];
                 volume.placed.insert(claim.range.clone(), ());
-                return;
+                return true;
             }
             let file = state.output_file(self, member, false);
             if matches!(file, Ok(None)) && !state.looked.contains(&member) {
                 // Whether it was finalised before the restart is known only once its last part is.
                 state.volumes[id.index()].claims.push(claim);
-                return;
+                return false;
             }
             (file, encrypted)
         };
         drop(guard);
         let Ok(Some(file)) = file else {
-            return self.fall_back(id, &claim, todo);
+            self.fall_back(id, &claim, todo);
+            return true;
         };
         // What another key decrypted is not this member's contents, nor can its ciphertext be rebuilt.
         let key_mark = match encrypted {
@@ -1612,7 +1619,8 @@ impl Shared {
             if !state.is_current(target) {
                 // What it claims went with the output, wherever the map places it now.
                 drop(state);
-                return self.fall_back(id, &claim, todo);
+                self.fall_back(id, &claim, todo);
+                return true;
             }
             if intact {
                 let volume = &mut state.volumes[id.index()];
@@ -1635,13 +1643,15 @@ impl Shared {
             }
         }
         if !intact {
-            return self.fall_back(id, &claim, todo);
+            self.fall_back(id, &claim, todo);
+            return true;
         }
         if encrypted.is_some() {
             self.mark_decrypted(target, range);
             // The kept ciphertext under it is copied, so its cipher holds it.
             self.fall_back(id, &claim, todo);
         }
+        true
     }
 
     // Parks again what the journal held under a claim, so it is copied as any parked range is.
@@ -2165,11 +2175,15 @@ impl State {
             match segment.place {
                 Place::Unknown => {}
                 Place::Member { .. } => {
-                    volume.parked.remove(part.clone());
-                    todo.work.push_back(Work::Copy {
-                        volume: id,
-                        range: part,
-                    });
+                    for (part, unchecked) in volume.unchecked_in(&part).split(part) {
+                        if !unchecked {
+                            volume.parked.remove(part.clone());
+                            todo.work.push_back(Work::Copy {
+                                volume: id,
+                                range: part,
+                            });
+                        }
+                    }
                 }
                 _ => {
                     volume.parked.remove(part.clone());
@@ -2181,6 +2195,17 @@ impl State {
                     }
                 }
             }
+        }
+    }
+
+    // Lets what was held back from a claim's range into its output.
+    fn claim_checked(&mut self, id: VolumeId, range: &Range<u64>, todo: &mut Todo) {
+        let volume = &mut self.volumes[id.index()];
+        if let Some(index) = volume.unchecked.iter().position(|other| other == range) {
+            volume.unchecked.swap_remove(index);
+        }
+        for parked in volume.parked.overlapping(range) {
+            self.claim_placeable(id, parked, todo);
         }
     }
 
@@ -2645,6 +2670,47 @@ impl State {
 }
 
 impl VolumeState {
+    fn unchecked_in(&self, range: &Range<u64>) -> RangeSet {
+        let mut unchecked = RangeSet::default();
+        for other in &self.unchecked {
+            let both = other.start.max(range.start)..other.end.min(range.end);
+            if both.start < both.end {
+                unchecked.insert(both);
+            }
+        }
+        unchecked
+    }
+
+    // Takes a write's member data for unplaceable where a claim is yet to be checked.
+    fn hold_back(&self, segments: Vec<Segment>) -> Vec<Segment> {
+        if self.unchecked.is_empty() {
+            return segments;
+        }
+        let mut held_back = Vec::new();
+        for segment in segments {
+            let Place::Member { member, offset } = segment.place else {
+                held_back.push(segment);
+                continue;
+            };
+            let whole = segment.start..segment.start + segment.len;
+            for (part, unchecked) in self.unchecked_in(&whole).split(whole) {
+                let place = match unchecked {
+                    true => Place::Unknown,
+                    false => Place::Member {
+                        member,
+                        offset: offset + (part.start - segment.start),
+                    },
+                };
+                held_back.push(Segment {
+                    start: part.start,
+                    len: part.end - part.start,
+                    place,
+                });
+            }
+        }
+        held_back
+    }
+
     // Returns room reserved for a record too big to queue; bytes the hold insert `from` let go of are left out.
     fn journal_or_reserve(
         &mut self,
