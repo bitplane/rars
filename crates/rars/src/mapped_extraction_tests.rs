@@ -3817,3 +3817,132 @@ fn writers_racing_a_copy_of_older_bytes_are_never_undone() {
         }
     }
 }
+
+#[test]
+fn a_member_named_into_the_temporary_directory_is_refused() {
+    for (name, compressed) in [
+        (".rars-mapped/set.part3.rar.rars-journal", false),
+        (".rars-mapped/links/kept.bin", false),
+        (".rars-mapped/", false),
+        (".rars-mapped", false),
+        (".rars-mapped/text.txt", true),
+    ] {
+        let refused = if compressed {
+            b"compressible ".repeat(80)
+        } else if name.ends_with('/') {
+            Vec::new()
+        } else {
+            contents(300, 6)
+        };
+        let members = [(name, refused), ("big.bin", contents(9000, 7))];
+        let volumes = build(ArchiveVersion::Rar50, &members, 4000, |builder| {
+            builder.store(!compressed)
+        });
+        let set = Set::new("mapped-reserved-name", volumes.clone(), names(&volumes));
+        // Its journals go in the temporary directory too, and each volume is added after the last was written.
+        let extraction = MappedExtraction::new(set.out(), None).unwrap();
+        for (index, volume) in volumes.iter().enumerate() {
+            let mapped = extraction
+                .volume(set.path(index), None, None, None)
+                .unwrap_or_else(|error| panic!("{name}, volume {index}: {error}"));
+            mapped.write_at(0, volume).unwrap();
+        }
+
+        let status = extraction.finish().unwrap();
+        assert!(!status.complete, "{name}: {status:?}");
+        let unsafe_path = |error: &Error| matches!(error.root_cause(), Error::UnsafePath(_));
+        if compressed {
+            assert!(unsafe_path(&extraction.extract_rest().unwrap_err()));
+            assert!(!extraction.status().complete);
+        } else {
+            let events = extraction.events();
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    MappedEvent::MemberFailed { reason: MemberFailure::Output(error), .. }
+                        if unsafe_path(error)
+                )),
+                "{name}: {events:?}"
+            );
+        }
+        let extracted: Vec<PathBuf> = tree(&set.out()).into_keys().collect();
+        let expected = if compressed {
+            vec![]
+        } else {
+            vec![PathBuf::from("big.bin")]
+        };
+        assert_eq!(extracted, expected, "{name}");
+        for file in fs::read_dir(set.out().join(TEMPORARY_DIR)).unwrap() {
+            assert!(file.unwrap().path().is_file(), "{name}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_named_into_the_temporary_directory_is_refused() {
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    let time = Some(crate::Timestamp::from_unix_seconds(1_600_000_000));
+    builder
+        .add_bytes(b"one.bin".to_vec(), contents(900, 2), time, Some(0o640))
+        .unwrap();
+    builder
+        .add_unix_symlink(
+            b".rars-mapped/way".to_vec(),
+            b"way".to_vec(),
+            false,
+            time,
+            Some(0o777),
+        )
+        .unwrap();
+    let set = Set::new(
+        "mapped-reserved-link",
+        vec![builder.to_bytes().unwrap()],
+        vec!["set.rar".into()],
+    );
+    let (extraction, mapped) = set.open();
+    mapped[0].write_at(0, &set.volumes[0]).unwrap();
+
+    let status = extraction.finish().unwrap();
+
+    assert!(!status.complete, "{status:?}");
+    assert!(set.out().join("one.bin").exists());
+    assert!(fs::symlink_metadata(set.out().join(TEMPORARY_DIR).join("way")).is_err());
+}
+
+#[test]
+fn an_archive_of_a_format_that_is_never_mapped_is_extracted_by_extract_rest() {
+    let mut builder = Builder::new(ArchiveVersion::Rar13).store(true);
+    builder
+        .add_bytes(b"ONE.BIN".to_vec(), contents(900, 2), None, None)
+        .unwrap();
+    let set = Set::new(
+        "mapped-rar13-rest",
+        vec![builder.to_bytes().unwrap()],
+        vec!["set.rar".into()],
+    );
+    let (extraction, mapped) = set.open();
+    mapped[0].write_at(0, &set.volumes[0]).unwrap();
+    let status = extraction.finish().unwrap();
+    assert!(matches!(status.stop, Some(StopReason::Rar13 { .. })));
+
+    extraction.extract_rest().unwrap();
+
+    assert_eq!(
+        fs::read(set.out().join("ONE.BIN")).unwrap(),
+        contents(900, 2)
+    );
+}
+
+#[test]
+fn another_spelling_of_the_temporary_directory_is_refused_where_it_is_the_same_one() {
+    let members = [(".RARS-Mapped/one.bin", contents(300, 6))];
+    let volumes = build(ArchiveVersion::Rar50, &members, 1 << 20, |builder| builder);
+    let set = Set::new("mapped-reserved-case", volumes, vec!["set.rar".into()]);
+    let (extraction, mapped) = set.open();
+    let same = set.out().join(".RARS-Mapped").exists();
+
+    mapped[0].write_at(0, &set.volumes[0]).unwrap();
+
+    assert_eq!(extraction.finish().unwrap().complete, !same);
+}

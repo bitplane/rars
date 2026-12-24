@@ -828,6 +828,23 @@ impl Shared {
         Ok(self.admin.join(name))
     }
 
+    // Refuses a path into the temporary directory, whose files a member could otherwise replace or be deleted with.
+    fn refuse_reserved(&self, name: &[u8], stored: &Path) -> crate::Result<()> {
+        let Some(first) = stored.components().next() else {
+            return Ok(());
+        };
+        let identity = |path: &Path| crate::output_staging::FileIdentity::of_entry(path).ok();
+        let there = identity(&self.out_dir.join(first));
+        // Filesystems differ on which names are the same one.
+        if first.as_os_str() != TEMPORARY_DIR
+            && (there.is_none() || there != identity(&self.temporary))
+        {
+            return Ok(());
+        }
+        let error = Error::UnsafePath("archive path is inside the temporary output directory");
+        Err(crate::output_staging::refused_output(error, name))
+    }
+
     // Each volume is read through the mapping, so a member mapped only in part reads whole from its output.
     fn unmapped(shared: &Arc<Self>) -> crate::Result<Unmapped> {
         let volumes: Vec<VolumeId> = {
@@ -878,6 +895,13 @@ impl Shared {
                     None => true,
                 };
                 ordinal += 1;
+                if chosen {
+                    let meta = crate::output_links::member_meta(&member);
+                    // Extraction refuses any other bad name itself.
+                    if let Ok(Some((_, stored))) = stored_path(&meta, member.meta.family) {
+                        shared.refuse_reserved(&meta.name, &stored)?;
+                    }
+                }
                 match (chosen, open) {
                     (true, true) => runs.last_mut().expect("a run is open").members += 1,
                     (true, false) => runs.push(crate::volume_extract::VolumeSelection {
@@ -2273,17 +2297,7 @@ impl State {
             .map
             .family()
             .expect("a member is known only once a volume's family is");
-        let Some((name, relative)) = crate::extract_engine::member_output_path(
-            &member.meta,
-            family,
-            None,
-            crate::filename::NameRules::host(),
-        )
-        .map_err(|error| crate::output_staging::refused_output(error, &member.meta.name))?
-        else {
-            return Ok(None);
-        };
-        Ok(Some((name.into_owned(), relative)))
+        stored_path(&member.meta, family)
     }
 
     // Where `member` is put once verified: its name, its stored path and its path on disk.
@@ -2295,6 +2309,7 @@ impl State {
         let Some((name, relative)) = self.stored_path(member)? else {
             return Ok(None);
         };
+        shared.refuse_reserved(&member.meta.name, &relative)?;
         let destination = crate::filename::checked_output_path(&shared.out_dir, &relative)
             .map_err(|error| crate::output_staging::refused_output(error, &member.meta.name))?;
         Ok(Some((name, relative, destination)))
@@ -2646,6 +2661,16 @@ fn needs_offer(segment: &Segment) -> bool {
 fn slice_of<'d>(data: &'d [u8], offset: u64, segment: &Segment) -> &'d [u8] {
     let start = (segment.start - offset) as usize;
     &data[start..start + segment.len as usize]
+}
+
+fn stored_path(
+    meta: &crate::ExtractedEntryMeta,
+    family: crate::ArchiveFamily,
+) -> crate::Result<Option<(Vec<u8>, PathBuf)>> {
+    let rules = crate::filename::NameRules::host();
+    let path = crate::extract_engine::member_output_path(meta, family, None, rules)
+        .map_err(|error| crate::output_staging::refused_output(error, &meta.name))?;
+    Ok(path.map(|(name, relative)| (name.into_owned(), relative)))
 }
 
 // The place in the set of the first volume missing from `order`.

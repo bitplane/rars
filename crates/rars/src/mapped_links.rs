@@ -114,7 +114,8 @@ impl Shared {
             )
             .map(|extracted| extracted.paths.into_iter().next())
         };
-        if let Some((_, stored)) = stored {
+        if let Some((name, stored)) = stored {
+            self.refuse_reserved(&name, &stored)?;
             let destination = self.link_path(&stored)?;
             // A run that made it before a restart left no word of it but the link itself.
             if fs::symlink_metadata(&destination).is_ok() {
