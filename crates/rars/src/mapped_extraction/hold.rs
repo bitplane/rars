@@ -209,21 +209,21 @@ impl Hold {
     /// Ends a spill: once `wrote`, what its insert still holds in memory is read from the spill file instead.
     pub(super) fn commit_spill(&mut self, spilling: &Spilling, wrote: bool) {
         self.spilling -= 1;
-        if !wrote {
-            self.drop_unused_spill();
-            return;
-        }
-        for (run, held) in self.runs.overlapping(&spilling.range) {
-            if held.serial != spilling.serial || !matches!(held.data, Data::Memory(..)) {
-                continue;
+        if wrote {
+            for (run, held) in self.runs.overlapping(&spilling.range) {
+                if held.serial != spilling.serial || !matches!(held.data, Data::Memory(..)) {
+                    continue;
+                }
+                let len = run.end - run.start;
+                self.memory -= len;
+                self.spilled += len;
+                let at = spilling.at + (run.start - spilling.range.start);
+                let data = Data::Spilled(Arc::clone(&spilling.file), at);
+                self.runs.insert(run, Run { data, ..held });
             }
-            let len = run.end - run.start;
-            self.memory -= len;
-            self.spilled += len;
-            let at = spilling.at + (run.start - spilling.range.start);
-            let data = Data::Spilled(Arc::clone(&spilling.file), at);
-            self.runs.insert(run, Run { data, ..held });
         }
+        // All of it may have been let go of meanwhile.
+        self.drop_unused_spill();
     }
 
     /// Moves the spill file along with its volume.

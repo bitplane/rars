@@ -4312,3 +4312,18 @@ fn closing_again_with_remove_deletes_what_the_first_close_left() {
     assert_eq!(fs::read_dir(set.admin()).unwrap().count(), 0);
     assert_eq!(temporaries(&set), 0);
 }
+
+#[test]
+fn a_spill_whose_bytes_are_let_go_of_meanwhile_leaves_no_file() {
+    let root = crate::scratch::case("mapped-spill-overtaken");
+    let path = root.join("volume.rars-spill");
+    let mut hold = Hold::new(path.clone()).unwrap();
+    for wrote in [false, true] {
+        let serial = hold.insert(0, contents(100, 1).into());
+        let spilling = hold.reserve_spill(serial).unwrap().unwrap();
+        hold.release(&(0..100), serial);
+        assert!(path.exists());
+        hold.commit_spill(&spilling, wrote);
+        assert!(!path.exists(), "{wrote}");
+    }
+}
