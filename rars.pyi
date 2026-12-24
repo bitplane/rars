@@ -176,7 +176,8 @@ class MappedEventKind(str, Enum):
     MEMBER_VERIFIED = "member_verified"
     """Its checksum passed and its output is at `path`."""
     MEMBER_FAILED = "member_failed"
-    """Its output keeps its temporary name, for a repair to write into; `failure` says why."""
+    """Its output keeps its temporary name, for a repair to write into; `failure` says why.
+    Once repaired it is verified by the next `events()`, `status()` or `finish()`."""
     STOPPED = "stopped"
     """The set stopped being mapped; bytes past `stop` are kept in the journals."""
     RESUMED = "resumed"
@@ -873,7 +874,8 @@ class MappedExtraction:
     def extract_rest(self) -> list[Path]:
         """Once the set stopped at a compressed member and its volumes are complete,
         extracts that member and every one after it from the held bytes and journals, as `extractall`
-        does, and returns the paths written."""
+        does, and returns the paths written. An error leaves none of them in place, so it can
+        be called again after a repair."""
     def infolist(self) -> list[RarInfo]:
         """Every member its headers have shown so far, in set order. A `RarInfo` compares
         equal to the same member's from this extraction."""
