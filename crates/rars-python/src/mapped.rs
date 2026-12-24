@@ -1,6 +1,6 @@
 use crate::positional_io::{self, Fault, PositionalIo};
 use crate::{enum_member, lock, map_error, RarInfo};
-use pyo3::exceptions::{PyOSError, PyValueError};
+use pyo3::exceptions::{PyOSError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyCapsule, PyType};
@@ -24,12 +24,24 @@ const FILETIME_UNIX_EPOCH: i128 = 116_444_736_000_000_000;
 /// Extracts a volume set of stored members while its volumes arrive.
 #[pyclass(frozen, module = "rars")]
 pub(crate) struct MappedExtraction {
-    extraction: RwLock<Option<core::MappedExtraction>>,
+    extraction: core::MappedExtraction,
+    // Held for reading by every call on it but `close`.
+    stage: RwLock<Stage>,
+    // The same for every call on its volumes.
     closed: Arc<RwLock<bool>>,
     volumes: Mutex<HashMap<VolumeId, Py<MappedVolume>>>,
     // Makes the `RarInfo`s of one extraction compare equal across calls.
     identity: Arc<()>,
     indexes: Mutex<HashMap<MemberId, usize>>,
+}
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Stage {
+    Open,
+    // A close failed, so another carries on with it.
+    Closing,
+    Closed,
+    Removed,
 }
 
 /// One volume of a `MappedExtraction`, written through by offset.
@@ -137,7 +149,8 @@ impl MappedExtraction {
             extraction.set_hold_budget(budget);
         }
         Ok(Self {
-            extraction: RwLock::new(Some(extraction)),
+            extraction,
+            stage: RwLock::new(Stage::Open),
             closed: Arc::new(RwLock::new(false)),
             volumes: Mutex::new(HashMap::new()),
             identity: Arc::new(()),
@@ -171,18 +184,7 @@ impl MappedExtraction {
         let volume = self.with(py, |extraction| {
             extraction.volume(&path, name_hint.as_deref(), size, present.as_deref())
         })?;
-        let id = volume.id();
-        let volume = Py::new(
-            py,
-            MappedVolume {
-                target: Arc::new(Target {
-                    volume,
-                    closed: Arc::clone(&self.closed),
-                }),
-            },
-        )?;
-        lock(&self.volumes).insert(id, volume.clone_ref(py));
-        Ok(volume)
+        self.volume_object(py, volume.id())
     }
 
     fn events(&self, py: Python<'_>) -> PyResult<Vec<MappedEvent>> {
@@ -223,20 +225,26 @@ impl MappedExtraction {
         py.detach(|| {
             // Waits for volume calls in flight, so none recreates a journal removed here.
             *self.closed.write().unwrap_or_else(PoisonError::into_inner) = true;
-            let extraction = self
-                .extraction
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            match extraction {
-                Some(extraction) => extraction.close(remove).map_err(map_error),
-                None => Ok(()),
+            let mut stage = self.stage.write().unwrap_or_else(PoisonError::into_inner);
+            let end = if remove {
+                Stage::Removed
+            } else {
+                Stage::Closed
+            };
+            if *stage < end {
+                if *stage == Stage::Open {
+                    *stage = Stage::Closing;
+                }
+                self.extraction.close(remove).map_err(map_error)?;
+                *stage = end;
             }
+            Ok(())
         })
     }
 
-    fn __enter__(slf: Py<Self>) -> Py<Self> {
-        slf
+    fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
+        slf.get().with(py, |_| Ok(()))?;
+        Ok(slf)
     }
 
     fn __exit__(
@@ -258,21 +266,27 @@ impl MappedExtraction {
         call: impl FnOnce(&core::MappedExtraction) -> rars_rs::Result<T> + Send,
     ) -> PyResult<T> {
         py.detach(|| {
-            let extraction = self
-                .extraction
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            extraction
-                .as_ref()
-                .map(|extraction| call(extraction).map_err(map_error))
+            let stage = self.stage.read().unwrap_or_else(PoisonError::into_inner);
+            (*stage == Stage::Open).then(|| call(&self.extraction).map_err(map_error))
         })
         .unwrap_or_else(|| Err(closed_error()))
     }
 
-    fn volume_object(&self, py: Python<'_>, id: VolumeId) -> Option<Py<MappedVolume>> {
-        lock(&self.volumes)
-            .get(&id)
-            .map(|volume| volume.clone_ref(py))
+    // An event can name a volume `volume` is still adding, so whichever comes first makes its object.
+    fn volume_object(&self, py: Python<'_>, id: VolumeId) -> PyResult<Py<MappedVolume>> {
+        if let Some(volume) = lock(&self.volumes).get(&id) {
+            return Ok(volume.clone_ref(py));
+        }
+        let made = Py::new(
+            py,
+            MappedVolume {
+                target: Arc::new(Target {
+                    volume: self.extraction.handle(id),
+                    closed: Arc::clone(&self.closed),
+                }),
+            },
+        )?;
+        Ok(lock(&self.volumes).entry(id).or_insert(made).clone_ref(py))
     }
 
     fn info(&self, status: &core::MemberStatus, set: &core::MappedStatus) -> RarInfo {
@@ -313,7 +327,7 @@ impl MappedExtraction {
             crc,
             host_os: None,
             attr_source: member.meta.attr_source,
-            is_encrypted: false,
+            is_encrypted: member.encryption.is_some(),
             is_stored: true,
             is_solid: false,
             is_split_before: false,
@@ -370,7 +384,7 @@ impl MappedExtraction {
                 let failure = match reason {
                     core::MemberFailure::Checksum => "checksum",
                     core::MemberFailure::PartChecksum { volume } => {
-                        out.volume = self.volume_object(py, volume);
+                        out.volume = Some(self.volume_object(py, volume)?);
                         "part_checksum"
                     }
                     core::MemberFailure::Password => "password",
@@ -455,7 +469,9 @@ impl MappedExtraction {
             _ => ("unknown", None),
         };
         stop.kind = enum_member(py, &STOP_KIND, "MappedStopKind", kind)?.unbind();
-        stop.volume = volume.and_then(|volume| self.volume_object(py, volume));
+        stop.volume = volume
+            .map(|volume| self.volume_object(py, volume))
+            .transpose()?;
         Ok(stop)
     }
 
@@ -484,11 +500,11 @@ impl MappedExtraction {
         let needed = status
             .needed
             .iter()
-            .filter_map(|(volume, range)| {
-                self.volume_object(py, *volume)
-                    .map(|volume| (volume, range.start, range.end - range.start))
+            .map(|(volume, range)| {
+                let volume = self.volume_object(py, *volume)?;
+                Ok((volume, range.start, range.end - range.start))
             })
-            .collect();
+            .collect::<PyResult<_>>()?;
         let stop = status
             .stop
             .as_ref()
@@ -509,13 +525,13 @@ impl MappedExtraction {
 impl MappedVolume {
     /// A `str`, as `FileWriter.path` is.
     #[getter]
-    fn path(&self) -> PyResult<OsString> {
-        self.open(|volume| volume.path().into_os_string())
+    fn path(&self, py: Python<'_>) -> PyResult<OsString> {
+        py.detach(|| self.open(|volume| volume.path().into_os_string()))
     }
 
     #[getter]
-    fn size(&self) -> PyResult<u64> {
-        self.open(core::MappedVolume::size)
+    fn size(&self, py: Python<'_>) -> PyResult<u64> {
+        py.detach(|| self.open(core::MappedVolume::size))
     }
 
     fn set_size(&self, py: Python<'_>, size: u64) -> PyResult<()> {
@@ -548,10 +564,13 @@ impl MappedVolume {
         offset: u64,
         length: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let mut buffer = vec![0; length];
-        py.detach(|| self.open(|volume| volume.read_at(offset, &mut buffer)))?
-            .map_err(|error| os_error(&error, &error.to_string()))?;
-        Ok(PyBytes::new(py, &buffer))
+        if isize::try_from(length).is_err() {
+            return Err(PyOverflowError::new_err("length is too large"));
+        }
+        PyBytes::new_with(py, length, |buffer| {
+            py.detach(|| self.open(|volume| volume.read_at(offset, buffer)))?
+                .map_err(|error| os_error(&error, &error.to_string()))
+        })
     }
 
     fn received(&self, py: Python<'_>) -> PyResult<Vec<(u64, u64)>> {
@@ -568,11 +587,12 @@ impl MappedVolume {
     }
 
     /// The object stays open, as libpar2 may write through it later.
-    fn close(&self) {
-        self.target.volume.close();
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.target.open(core::MappedVolume::close));
     }
 
     fn __rars_positional_io__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
+        py.detach(|| self.open(|_| ()))?;
         positional_io::capsule(py, &self.target)
     }
 }

@@ -179,7 +179,8 @@ class MappedEventKind(str, Enum):
     """Its output keeps its temporary name, for a repair to write into; `failure` says why.
     Once repaired it is verified by the next `events()`, `status()` or `finish()`."""
     STOPPED = "stopped"
-    """The set stopped being mapped; bytes past `stop` are kept in the journals."""
+    """The set stopped being mapped; bytes past `stop` are held for `extract_rest()`, so a
+    restart has to fetch them again."""
     RESUMED = "resumed"
     """A damaged header was written again and passes, so mapping carries on."""
 
@@ -280,6 +281,7 @@ class LimitExceeded(Error):
     required: int | None
     used: int | None
     dictionary_size: int | None
+
 class UnsafeLinkWarning(UserWarning): ...
 
 class Cancelled(Exception):
@@ -878,13 +880,15 @@ class MappedExtraction:
         be called again after a repair."""
     def infolist(self) -> list[RarInfo]:
         """Every member its headers have shown so far, in set order. A `RarInfo` compares
-        equal to the same member's from this extraction."""
+        equal to the same member's from this extraction. Its `host_os` is None; use
+        `file_attr_kind`."""
     def close(self, remove: bool = False) -> None:
         """Lets go of held bytes, and of the journals of a complete set. With `remove`,
         deletes the temporary outputs and every journal, for a download that is deleted;
         outputs already verified stay. Otherwise
-        leaves the rest for a restart. Every later call on it or its volumes raises
-        `ValueError`."""
+        leaves the rest for a restart, or for a later `close(remove=True)` to delete. Closing
+        again carries on with a close that failed. Any other call on it or its volumes then
+        raises `ValueError`."""
     def __enter__(self) -> Self: ...
     def __exit__(
         self,
@@ -923,7 +927,8 @@ class MappedVolume:
     def rename(self, path: _StrPath) -> None:
         """Renames the volume, its journal and its spill file."""
     def close(self) -> None:
-        """Closes the volume's journal; a later write, read or repair opens it again."""
+        """Closes the volume's journal; a later write, read or repair opens it again. Does
+        nothing once the extraction is closed."""
     def __rars_positional_io__(self) -> object:
         """A PyCapsule named "rars_positional_io", for native code to read and write the
         volume by offset from any thread, with or without the GIL. Its pointer is a

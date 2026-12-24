@@ -1,5 +1,8 @@
 from pathlib import Path
 import random
+import sys
+import threading
+import time
 
 import pytest
 import rars
@@ -469,8 +472,6 @@ def test_a_wholly_missing_volume_is_created_and_written_later(tmp_path):
 
 
 def test_reads_racing_writes_return_only_what_was_written(tmp_path):
-    import threading
-
     volumes, names = build(tmp_path, volume_size=60_000, members=[("big.bin", contents(200_000, 13))])
     items, want = open_but_the_end(volumes)
     extraction, mapped = open_set(tmp_path, names)
@@ -516,6 +517,19 @@ def test_an_encrypted_set_extracts_with_its_password(tmp_path, version, header_e
     assert tree(out) == tree(tmp_path / "expected")
 
 
+@pytest.mark.parametrize("version", ["rar50", "rar29"])
+def test_encrypted_members_are_listed_as_rarfile_lists_them(tmp_path, version):
+    volumes, names = build(tmp_path, version=version, password="secret")
+    (tmp_path / "incoming").mkdir()
+    with rars.MappedExtraction(tmp_path / "out", tmp_path / "admin", password="secret") as extraction:
+        for name, data in zip(names, volumes):
+            extraction.volume(tmp_path / "incoming" / name).write(data, 0)
+        listed = [(info.filename, info.is_encrypted) for info in extraction.infolist()]
+    with rars.RarFile(tmp_path / "made" / names[0], password="secret") as archive:
+        assert listed == [(info.filename, info.is_encrypted) for info in archive.infolist()]
+    assert all(encrypted for _, encrypted in listed)
+
+
 def test_an_encrypted_member_without_the_password_fails_and_stays_in_the_journals(tmp_path):
     volumes, names = build(tmp_path, password="secret")
     extraction, mapped = open_set(tmp_path, names)
@@ -530,3 +544,142 @@ def test_an_encrypted_member_without_the_password_fails_and_stays_in_the_journal
         assert failures and set(failures) == {rars.MemberFailureKind.PASSWORD}
         for index, volume in enumerate(volumes):
             assert mapped[index].read(0, len(volume)) == volume
+
+
+def test_offsets_and_lengths_no_volume_has_are_refused(tmp_path):
+    volumes, names = build(tmp_path)
+    extraction, mapped = open_set(tmp_path, names)
+    for length in (2**50, 2**62, 2**63):
+        with pytest.raises((MemoryError, OverflowError)):
+            mapped[0].read(0, length)
+    with pytest.raises(OSError):
+        mapped[0].write(b"data", 2**64 - 2)
+    for volume, data in zip(mapped, volumes):
+        volume.write(data, 0)
+    assert extraction.status().complete
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda volume: volume.size,
+        lambda volume: volume.path,
+        lambda volume: volume.close(),
+        lambda volume: volume.received(),
+        lambda volume: volume.read(0, 16),
+    ],
+    ids=["size", "path", "close", "received", "read"],
+)
+def test_a_volume_call_lets_another_thread_run(tmp_path, call):
+    volumes, names = build(tmp_path)
+    extraction, mapped = open_set(tmp_path, names)
+    mapped[0].write(volumes[0], 0)
+    ran = threading.Event()
+    gate = threading.Lock()
+
+    def other():
+        gate.acquire()
+        ran.set()
+
+    interval = sys.getswitchinterval()
+    # Longer than the test, so the other thread runs only while a call has let go of the GIL.
+    sys.setswitchinterval(3600)
+    try:
+        gate.acquire()
+        thread = threading.Thread(target=other)
+        thread.start()
+        gate.release()
+        deadline = time.monotonic() + 20
+        while not ran.is_set() and time.monotonic() < deadline:
+            call(mapped[0])
+        let_go = ran.is_set()
+    finally:
+        sys.setswitchinterval(interval)
+    thread.join()
+    assert let_go
+
+
+def test_an_event_names_a_volume_still_being_added(tmp_path):
+    builder = rars.RarBuilder(level=3)
+    builder.add_bytes(b"compressible " * 2000, "a.txt")
+    path = tmp_path / "set.part01.rar"
+    path.write_bytes(builder.to_bytes() + bytes(48 << 20))
+    extraction = rars.MappedExtraction(tmp_path / "out", tmp_path / "admin")
+    events = []
+    added = threading.Event()
+
+    def poll():
+        while not added.is_set():
+            events.extend(extraction.events())
+
+    thread = threading.Thread(target=poll)
+    thread.start()
+    try:
+        mapped = extraction.volume(path, present=[(0, path.stat().st_size)])
+    finally:
+        added.set()
+        thread.join()
+    events.extend(extraction.events())
+    assert [event.kind for event in events] == ["stopped"]
+    assert events[0].stop.volume is mapped
+    extraction.close(remove=True)
+
+
+def test_closing_with_remove_finishes_what_an_earlier_close_left(tmp_path):
+    volumes, names = build(tmp_path)
+    admin = tmp_path / "admin"
+
+    def started():
+        extraction, mapped = open_set(tmp_path, names)
+        for volume, data in zip(mapped[:-1], volumes):
+            volume.write(data, 0)
+        return extraction, mapped
+
+    def left():
+        return [path for path in admin.iterdir()] + list((tmp_path / "out").glob(".rars-mapped/*"))
+
+    extraction, mapped = started()
+    extraction.close()
+    assert left()
+    extraction.close(remove=True)
+    assert left() == []
+
+    extraction, mapped = started()
+    mapped[0].close()
+    journal = admin / f"{names[0]}.rars-journal"
+    journal.rename(tmp_path / "aside")
+    journal.mkdir()
+    with pytest.raises(OSError):
+        extraction.close(remove=True)
+    journal.rmdir()
+    extraction.close(remove=True)
+    assert left() == []
+    extraction.close()
+    assert left() == []
+
+
+def test_a_closed_extraction_refuses_every_call_but_close(tmp_path):
+    volumes, names = build(tmp_path)
+    extraction, mapped = open_set(tmp_path, names)
+    extraction.close()
+    for call in (
+        lambda: extraction.volume(tmp_path / "other.rar"),
+        extraction.events,
+        extraction.status,
+        extraction.finish,
+        extraction.extract_rest,
+        extraction.infolist,
+        extraction.__enter__,
+        lambda: mapped[0].path,
+        lambda: mapped[0].size,
+        lambda: mapped[0].set_size(1),
+        lambda: mapped[0].write(b"data", 0),
+        lambda: mapped[0].read(0, 1),
+        mapped[0].received,
+        lambda: mapped[0].rename(tmp_path / "renamed.rar"),
+        mapped[0].__rars_positional_io__,
+    ):
+        with pytest.raises(ValueError, match="closed"):
+            call()
+    mapped[0].close()
+    extraction.close()
