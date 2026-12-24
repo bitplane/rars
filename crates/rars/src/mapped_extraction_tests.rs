@@ -3911,6 +3911,56 @@ fn a_link_named_into_the_temporary_directory_is_refused() {
 }
 
 #[test]
+fn an_adoption_that_failed_can_be_asked_for_again() {
+    let volumes = rar5_set();
+    // Nothing is there, then something that can't be read.
+    for unreadable in [false, true] {
+        let set = Set::new("mapped-adopt-again", volumes.clone(), names(&volumes));
+        let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+        for (index, volume) in volumes.iter().enumerate() {
+            let len = volume.len() as u64;
+            let all = [0..len / 2, len / 2..len];
+            let adopt = || extraction.volume(set.path(index), None, Some(len), Some(&all));
+            if unreadable {
+                fs::create_dir(set.path(index)).unwrap();
+            }
+            assert!(adopt().is_err());
+
+            if unreadable {
+                fs::remove_dir(set.path(index)).unwrap();
+            }
+            fs::write(set.path(index), volume).unwrap();
+            let mapped = adopt().unwrap_or_else(|error| panic!("unreadable {unreadable}: {error}"));
+
+            assert_eq!(mapped.size(), len);
+            assert!(!set.path(index).exists());
+            assert!(adopt().is_err(), "adopted already");
+        }
+
+        let status = extraction.finish().unwrap();
+        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_eq!(tree(&set.out()), set.expected());
+    }
+}
+
+#[test]
+fn a_volume_whose_file_is_missing_leaves_the_set_without_it() {
+    // A set this old is held open by a volume nothing was written to.
+    let member = [("only.bin", contents(900, 3))];
+    let volumes = build(ArchiveVersion::Rar20, &member, 1 << 20, |builder| builder);
+    let set = Set::new("mapped-adopt-missing", volumes.clone(), old_names(&volumes));
+    let (extraction, mapped) = set.open();
+    let absent = set.root.join("download").join("set.r00");
+
+    assert!(extraction
+        .volume(absent, None, None, Some(std::slice::from_ref(&(0..100))))
+        .is_err());
+
+    set.write(&mapped, &pieces(&volumes, 700));
+    assert!(extraction.finish().unwrap().complete);
+}
+
+#[test]
 fn an_archive_of_a_format_that_is_never_mapped_is_extracted_by_extract_rest() {
     let mut builder = Builder::new(ArchiveVersion::Rar13).store(true);
     builder

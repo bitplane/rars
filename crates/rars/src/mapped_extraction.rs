@@ -225,6 +225,8 @@ struct VolumeState {
     claims: Vec<Claim>,
     // Held for reading while a write's bytes reach outputs, and for writing while older ones are copied there. Taken before `state`.
     landing: Arc<RwLock<()>>,
+    // `volume` failed to take it in, so asking for it again is no second volume of its name.
+    untaken: bool,
 }
 
 // A placed record replayed from a journal.
@@ -380,40 +382,77 @@ impl MappedExtraction {
                 .map(|name| name.to_string_lossy().into_owned())
         });
         let journal_path = self.shared.journal_path(&path)?;
-        self.shared.lock().journal_free(&journal_path)?;
-        let (journal, records) = Journal::open(&journal_path)?;
-        let hold = Hold::new(self.shared.admin_path(&path, SPILL_SUFFIX)?)?;
-        let id = {
-            let mut state = self.shared.lock();
-            state.arrivals += 1;
-            let id = state.map.add_volume(hint.as_deref());
-            if let Some(size) = size {
-                state.map.set_size(id, size);
-            }
-            state.volumes.push(VolumeState {
-                path: path.clone(),
-                journal,
-                size,
-                furthest: 0,
-                journaled: RangeSet::default(),
-                kept: Payloads::default(),
-                hold,
-                placed: Runs::default(),
-                parked: RangeSet::default(),
-                claims: Vec::new(),
-                landing: Arc::default(),
-            });
-            id
+        // Opened first, so a file that can't be leaves the set as it was.
+        let adopting = match present {
+            Some(present) => Some((File::open(&path)?, present)),
+            None => None,
         };
-        let volume = MappedVolume {
+        let untaken = self.shared.lock().take_untaken(&journal_path);
+        let taken = match untaken {
+            Some(id) => {
+                let volume = self.handle(id);
+                let known = self.shared.lock().volumes[id.index()].size;
+                match (known, size) {
+                    (None, Some(size)) => volume.set_size(size).map(|()| volume),
+                    _ => Ok(volume),
+                }
+            }
+            None => {
+                let (id, records) = self.add_volume(&path, &journal_path, hint, size)?;
+                self.shared.replay(id, records).map(|()| self.handle(id))
+            }
+        };
+        let volume = taken.and_then(|volume| {
+            if let Some((file, present)) = adopting {
+                adopt(&volume, file, &path, present)?;
+            }
+            Ok(volume)
+        });
+        if volume.is_err() {
+            self.shared.lock().leave_untaken(&journal_path);
+        }
+        volume
+    }
+
+    fn handle(&self, id: VolumeId) -> MappedVolume {
+        MappedVolume {
             shared: Arc::clone(&self.shared),
             id,
-        };
-        self.shared.replay(id, records)?;
-        if let Some(present) = present {
-            adopt(&volume, &path, present)?;
         }
-        Ok(volume)
+    }
+
+    // Returns the records an earlier run left in its journal, to be replayed.
+    fn add_volume(
+        &self,
+        path: &Path,
+        journal_path: &Path,
+        hint: Option<String>,
+        size: Option<u64>,
+    ) -> crate::Result<(VolumeId, Vec<(u64, Record)>)> {
+        self.shared.lock().journal_free(journal_path)?;
+        let (journal, records) = Journal::open(journal_path)?;
+        let hold = Hold::new(self.shared.admin_path(path, SPILL_SUFFIX)?)?;
+        let mut state = self.shared.lock();
+        state.arrivals += 1;
+        let id = state.map.add_volume(hint.as_deref());
+        if let Some(size) = size {
+            state.map.set_size(id, size);
+        }
+        state.volumes.push(VolumeState {
+            path: path.to_path_buf(),
+            journal,
+            size,
+            furthest: 0,
+            journaled: RangeSet::default(),
+            kept: Payloads::default(),
+            hold,
+            placed: Runs::default(),
+            parked: RangeSet::default(),
+            claims: Vec::new(),
+            landing: Arc::default(),
+            untaken: false,
+        });
+        Ok((id, records))
     }
 
     /// Holds at most `bytes` of parked bytes in memory, spilling the rest to a scratch
@@ -513,8 +552,12 @@ impl MappedExtraction {
     }
 }
 
-fn adopt(volume: &MappedVolume, path: &Path, present: &[Range<u64>]) -> crate::Result<()> {
-    let file = File::open(path)?;
+fn adopt(
+    volume: &MappedVolume,
+    file: File,
+    path: &Path,
+    present: &[Range<u64>],
+) -> crate::Result<()> {
     for range in present {
         let mut pos = range.start;
         while pos < range.end {
@@ -1745,6 +1788,22 @@ impl State {
             ));
         }
         Ok(())
+    }
+
+    // The volume with that journal that `volume` last failed to take in, now being tried again.
+    fn take_untaken(&mut self, journal: &Path) -> Option<VolumeId> {
+        let index = self
+            .volumes
+            .iter()
+            .position(|volume| volume.untaken && volume.journal.path() == journal)?;
+        self.volumes[index].untaken = false;
+        Some(VolumeId::from_index(index))
+    }
+
+    fn leave_untaken(&mut self, journal: &Path) {
+        for volume in &mut self.volumes {
+            volume.untaken |= volume.journal.path() == journal;
+        }
     }
 
     fn volume_len(&self, id: VolumeId) -> u64 {
