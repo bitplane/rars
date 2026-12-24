@@ -10,6 +10,8 @@ use crate::output_links::{
 use crate::output_staging::{check_symlink_at_destination, refused_output};
 use crate::output_staging::{ExtractionStaging, FileIdentity, OverwritePolicy};
 use crate::output_tree::{OutputTree, TreeEntry};
+#[cfg(any(unix, windows))]
+pub(crate) use dir::extract_volume_runs;
 pub use dir::{
     extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
     Stopped,
@@ -730,6 +732,14 @@ impl<'a> ExtractEngine<'a> {
                 .cloned(),
         });
         Ok(writer)
+    }
+
+    /// Members an earlier run put in place, by stored path, for hard links and file copies to name.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn made_before(&mut self, made: &[(PathBuf, PathBuf)]) {
+        let mut publisher = self.publisher.link_state();
+        let (created_paths, _) = publisher.link_paths(&self.unpublished);
+        created_paths.extend(made.iter().cloned());
     }
 
     pub fn create_link(

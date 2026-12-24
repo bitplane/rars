@@ -607,3 +607,191 @@ fn parts_whose_offsets_overflow_are_left_unplaced() {
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].len, FORGED);
 }
+
+#[test]
+fn a_volume_runs_to_its_end_block_and_a_size_that_disagrees_stops_the_map() {
+    let volumes = stored_set(&three_members(), 4000);
+    let len = volumes[0].len() as u64;
+    let mut map = VolumeMap::new();
+    let first = map.add_volume(None);
+    map.offer(first, 0, &volumes[0][..100]);
+    assert_eq!(map.len(first), None);
+
+    map.offer(first, 0, &volumes[0]);
+    assert_eq!(map.len(first), Some(len));
+    map.set_size(first, len);
+    assert_eq!(map.stop(), None);
+
+    let second = map.add_volume(None);
+    map.set_size(second, 50);
+    map.offer(second, 0, &volumes[1]);
+    assert_eq!(
+        map.stop(),
+        Some(StopReason::VolumeSize {
+            volume: second,
+            size: 50,
+            headers: volumes[1].len() as u64,
+        })
+    );
+}
+
+#[cfg(feature = "encryption")]
+fn packed_data(
+    map: &VolumeMap,
+    ids: &[VolumeId],
+    volumes: &[Vec<u8>],
+) -> HashMap<Vec<u8>, Vec<u8>> {
+    let names: HashMap<MemberId, MappedMember> = map
+        .members()
+        .into_iter()
+        .map(|member| (member.id, member))
+        .collect();
+    let mut packed: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for (index, bytes) in volumes.iter().enumerate() {
+        for segment in map.place(ids[index], 0, bytes.len() as u64) {
+            let Place::Member { member, offset } = segment.place else {
+                assert_ne!(segment.place, Place::Unknown);
+                continue;
+            };
+            let member = &names[&member];
+            let len: u64 = member.parts.iter().map(|part| part.len).sum();
+            let data = packed
+                .entry(member.name.clone())
+                .or_insert_with(|| vec![0; len as usize]);
+            data[offset as usize..][..segment.len as usize].copy_from_slice(
+                &bytes[segment.start as usize..(segment.start + segment.len) as usize],
+            );
+        }
+    }
+    packed
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_members_are_placed_as_ciphertext_with_how_to_decrypt_it() {
+    let password = b"secret".to_vec();
+    let members = three_members();
+    let volumes = build_set(&members, 1500, |builder| {
+        builder.store(true).password(Some(password.clone()))
+    });
+    let (map, ids) = map_pieces(&volumes, &shuffled(pieces(&volumes, 100), 23));
+    assert_eq!(map.stop(), None);
+    let mapped = map.members();
+    let packed = packed_data(&map, &ids, &volumes);
+    assert_eq!(mapped.len(), members.len());
+    for (member, (name, data)) in mapped.iter().zip(&members) {
+        assert_eq!(member.size, data.len() as u64);
+        let Some(MemberEncryption::Rar50 {
+            salt,
+            kdf_count,
+            iv,
+            check,
+        }) = member.encryption
+        else {
+            panic!("{:?}", member.encryption);
+        };
+        let keys = crate::crypto::rar50::Rar50Keys::derive(&password, salt, kdf_count).unwrap();
+        if let Some(check) = check {
+            keys.check_password(&check).unwrap();
+        }
+        let mut plain = packed[&member.name].clone();
+        assert_eq!(plain.len(), data.len().next_multiple_of(16));
+        crate::crypto::rar50::Rar50Cipher::new(keys.key, iv)
+            .decrypt_in_place(&mut plain)
+            .unwrap();
+        assert_eq!(&plain[..data.len()], &data[..], "{:?}", name);
+        let mac = member
+            .checksum_mac
+            .expect("rars keys an encrypted member's checksum");
+        let keys =
+            crate::crypto::rar50::Rar50Keys::derive(&password, mac.salt, mac.kdf_count).unwrap();
+        assert_eq!(
+            member.checksum,
+            Some(MemberChecksum::Crc32(
+                keys.mac_crc32(crate::crc32::crc32(data))
+            ))
+        );
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_header_encrypted_set_waits_for_its_keys_then_places_every_member() {
+    let password = b"secret".to_vec();
+    let members = three_members();
+    for (version, volume_size) in [(ArchiveVersion::Rar50, 1500), (ArchiveVersion::Rar29, 1500)] {
+        let mut builder = Builder::new(version)
+            .store(true)
+            .password(Some(password.clone()))
+            .header_encryption(true)
+            .volume_size(Some(volume_size));
+        for (name, data) in &members {
+            builder
+                .add_bytes(name.to_vec(), data.clone(), None, None)
+                .unwrap();
+        }
+        let volumes = builder.build_volumes(None).unwrap();
+        let mut map = VolumeMap::new();
+        let ids: Vec<_> = (0..volumes.len())
+            .map(|index| {
+                let name =
+                    crate::volume_name::old_style(std::path::Path::new("set.rar"), index).unwrap();
+                map.add_volume(Some(&name.display().to_string()))
+            })
+            .collect();
+        for &(volume, start, len) in &shuffled(pieces(&volumes, 100), 31) {
+            if needs_offer(&map, ids[volume], start, len) {
+                map.offer(
+                    ids[volume],
+                    start,
+                    &volumes[volume][start as usize..][..len],
+                );
+            }
+        }
+        settle(&mut map, &ids, &volumes);
+        assert!(
+            matches!(map.stop(), Some(StopReason::HeaderEncryption { .. })),
+            "{version:?}: {:?}",
+            map.stop()
+        );
+        assert!(map.members().is_empty(), "{version:?}");
+
+        let wrong = map.header_keys_needed()[0];
+        if version == ArchiveVersion::Rar50 {
+            assert!(wrong.derive(b"wrong").is_err(), "{version:?}");
+        }
+        while let Some(need) = map.header_keys_needed().first().copied() {
+            map.add_header_key(need.derive(&password).unwrap());
+            settle(&mut map, &ids, &volumes);
+        }
+
+        assert_eq!(map.stop(), None, "{version:?}");
+        let packed = packed_data(&map, &ids, &volumes);
+        let mapped = map.members();
+        assert_eq!(mapped.len(), members.len(), "{version:?}");
+        for (member, (_, data)) in mapped.iter().zip(&members) {
+            let mut plain = packed[&member.name].clone();
+            match member.encryption.unwrap() {
+                MemberEncryption::Rar50 {
+                    salt,
+                    kdf_count,
+                    iv,
+                    ..
+                } => {
+                    let keys = crate::crypto::rar50::Rar50Keys::derive(&password, salt, kdf_count)
+                        .unwrap();
+                    crate::crypto::rar50::Rar50Cipher::new(keys.key, iv)
+                        .decrypt_in_place(&mut plain)
+                        .unwrap();
+                }
+                MemberEncryption::Rar30 { salt } => {
+                    crate::crypto::rar30::Rar30Cipher::new(&password, salt)
+                        .unwrap()
+                        .decrypt_in_place(&mut plain)
+                        .unwrap();
+                }
+            }
+            assert_eq!(&plain[..data.len()], &data[..], "{version:?}");
+        }
+    }
+}

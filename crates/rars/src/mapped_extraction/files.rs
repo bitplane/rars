@@ -1,0 +1,88 @@
+use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+
+// Apple's call allocates all of `0..to` again on each call, so it reserves only new outputs.
+pub(super) const RESERVATION_GROWS: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+// Never zero-fills: the raw syscall, not `posix_fallocate`'s fallback.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn reserve_space(file: &File, from: u64, to: u64) -> io::Result<()> {
+    use rustix::fs::FallocateFlags;
+    Ok(rustix::fs::fallocate(
+        file,
+        FallocateFlags::KEEP_SIZE,
+        from,
+        to - from,
+    )?)
+}
+
+#[cfg(target_vendor = "apple")]
+pub(super) fn reserve_space(file: &File, _from: u64, to: u64) -> io::Result<()> {
+    Ok(rustix::fs::fallocate(
+        file,
+        rustix::fs::FallocateFlags::empty(),
+        0,
+        to,
+    )?)
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+pub(super) fn reserve_space(_file: &File, _from: u64, _to: u64) -> io::Result<()> {
+    Ok(())
+}
+
+pub(super) fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
+}
+
+#[cfg(windows)]
+pub(super) fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !bytes.is_empty() {
+        let written = file.seek_write(bytes, offset)?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[written..];
+        offset += written as u64;
+    }
+    Ok(())
+}
+
+// Fills `buffer` from `offset`, with zeros past the end of the file.
+pub(super) fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(
+            file,
+            &mut buffer[filled..],
+            offset + filled as u64,
+        );
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(
+            file,
+            &mut buffer[filled..],
+            offset + filled as u64,
+        );
+        match read {
+            Ok(0) => {
+                buffer[filled..].fill(0);
+                return Ok(());
+            }
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}

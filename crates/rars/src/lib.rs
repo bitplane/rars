@@ -80,6 +80,8 @@ mod io_util;
 mod key_cache;
 #[cfg(feature = "write")]
 mod legacy_write;
+#[cfg(any(unix, windows))]
+pub mod mapped_extraction;
 mod member;
 mod member_batches;
 pub use member::{ArchiveIndex, ArchiveMemberRef, ArchiveMemberRefs};
@@ -2685,7 +2687,7 @@ fn rar13_meta(meta: &rar13::ExtractedEntryMeta) -> ExtractedEntryMeta {
     }
 }
 
-fn rar15_40_meta(meta: &rar15_40::ExtractedEntryMeta) -> ExtractedEntryMeta {
+pub(crate) fn rar15_40_meta(meta: &rar15_40::ExtractedEntryMeta) -> ExtractedEntryMeta {
     ExtractedEntryMeta {
         name_is_unicode: meta.name_is_unicode,
         name: meta.name.clone(),
