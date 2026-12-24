@@ -2963,32 +2963,20 @@ impl io::Seek for VolumeReader {
 }
 
 #[cfg(feature = "encryption")]
-#[path = "mapped_cipher.rs"]
 mod cipher;
 
 #[cfg(feature = "encryption")]
-#[path = "mapped_encrypted.rs"]
 mod encrypted;
 
 #[cfg(not(feature = "encryption"))]
-#[path = "mapped_encrypted_unavailable.rs"]
+#[path = "mapped_extraction/encrypted_unavailable.rs"]
 mod encrypted;
 
-#[path = "mapped_files.rs"]
 mod files;
-
-#[path = "mapped_hold.rs"]
 mod hold;
-
-#[path = "mapped_journal.rs"]
 mod journal;
-
-#[path = "mapped_links.rs"]
 mod links;
-
-#[path = "mapped_ranges.rs"]
 mod ranges;
 
 #[cfg(all(test, feature = "write"))]
-#[path = "mapped_extraction_tests.rs"]
 mod tests;

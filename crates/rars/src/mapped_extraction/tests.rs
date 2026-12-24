@@ -1962,10 +1962,10 @@ fn without_the_password_encrypted_data_stays_in_the_journals_for_a_restart_with_
 #[test]
 fn without_the_encryption_feature_encrypted_members_fail_and_their_volumes_still_read_back() {
     let volumes = [
-        include_bytes!("../tests/fixtures/rar50/encrypted_members_multivol.part1.rar").to_vec(),
-        include_bytes!("../tests/fixtures/rar50/encrypted_members_multivol.part2.rar").to_vec(),
-        include_bytes!("../tests/fixtures/rar50/encrypted_members_multivol.part3.rar").to_vec(),
-        include_bytes!("../tests/fixtures/rar50/encrypted_members_multivol.part4.rar").to_vec(),
+        include_bytes!("../../tests/fixtures/rar50/encrypted_members_multivol.part1.rar").to_vec(),
+        include_bytes!("../../tests/fixtures/rar50/encrypted_members_multivol.part2.rar").to_vec(),
+        include_bytes!("../../tests/fixtures/rar50/encrypted_members_multivol.part3.rar").to_vec(),
+        include_bytes!("../../tests/fixtures/rar50/encrypted_members_multivol.part4.rar").to_vec(),
     ]
     .to_vec();
     let order = shuffled(pieces(&volumes, 300), 5);
@@ -2884,7 +2884,7 @@ fn legacy_link_archive(version: ArchiveVersion, password: Option<&[u8]>) -> Vec<
 #[test]
 fn every_kind_of_rar5_link_is_made_as_extractall_makes_it() {
     use std::os::unix::fs::MetadataExt;
-    let archive = include_bytes!("../tests/fixtures/rar50/flat_links.rar").to_vec();
+    let archive = include_bytes!("../../tests/fixtures/rar50/flat_links.rar").to_vec();
     for (threads, seed) in [(1, 0), (1, 3), (2, 4), (8, 5), (8, 6)] {
         let set = Set::new(
             "mapped-links",
@@ -2968,7 +2968,7 @@ fn encrypted_legacy_symbolic_links_are_made() {
 #[test]
 fn links_made_before_a_restart_are_taken_as_made() {
     let legacy = legacy_link_archive(ArchiveVersion::Rar40, None);
-    let modern = vec![include_bytes!("../tests/fixtures/rar50/flat_links.rar").to_vec()];
+    let modern = vec![include_bytes!("../../tests/fixtures/rar50/flat_links.rar").to_vec()];
     for volumes in [legacy, modern] {
         let set = Set::new("mapped-links-restart", volumes, vec!["set.rar".into()]);
         let (extraction, mapped) = set.open();
