@@ -42,7 +42,7 @@ pub struct MappedVolume {
 pub enum MappedEvent {
     /// The member's checksum passed and its output is at `path`.
     MemberVerified { member: MemberId, path: PathBuf },
-    /// Its output keeps its temporary name, for a repair to write into.
+    /// Its output keeps its temporary name for a repair to write into, and is verified again by the next call for events or status, or to finish.
     MemberFailed {
         member: MemberId,
         reason: MemberFailure,
@@ -248,6 +248,10 @@ struct Output {
     state: OutputState,
     // Written to while it was being verified.
     dirty: bool,
+    // Whole, and failed to verify. A repair takes many writes, so none of them verifies it again.
+    refused: bool,
+    // Written to since it was refused.
+    recheck: bool,
     // Writes holding its file between opening it and recording what they wrote.
     writers: usize,
     // Reserved up to here, or left by an earlier run; `u64::MAX` stops retrying a failure.
@@ -465,13 +469,14 @@ impl MappedExtraction {
 
     /// Takes the events writes have queued since the last call.
     pub fn events(&self) -> Vec<MappedEvent> {
-        let mut state = self.shared.lock();
-        let _ = state.flush();
-        std::mem::take(&mut state.events)
+        let _ = self.shared.lock().flush();
+        Shared::recheck(&self.shared);
+        std::mem::take(&mut self.shared.lock().events)
     }
 
     pub fn status(&self) -> MappedStatus {
         let _ = self.shared.lock().flush();
+        Shared::recheck(&self.shared);
         Shared::look_for_absent(&self.shared);
         self.shared.lock().status()
     }
@@ -485,6 +490,7 @@ impl MappedExtraction {
         self.shared
             .retry()
             .map_err(|error| Error::from(error.error))?;
+        Shared::recheck(&self.shared);
         Shared::complete(&self.shared, true)?;
         Shared::look_for_absent(&self.shared);
         Ok(self.shared.lock().status())
@@ -496,6 +502,7 @@ impl MappedExtraction {
         self.shared
             .retry()
             .map_err(|error| Error::from(error.error))?;
+        Shared::recheck(&self.shared);
         let rest = Shared::unmapped(&self.shared)?;
         Shared::link_if(&self.shared, State::links_ready)?;
         let options = self.shared.extract_options();
@@ -527,6 +534,9 @@ impl MappedExtraction {
     /// set's journals. With `remove`, deletes temporary outputs and journals, for a
     /// download that is deleted.
     pub fn close(self, remove: bool) -> crate::Result<()> {
+        if !remove {
+            Shared::recheck(&self.shared);
+        }
         let mut state = self.shared.lock();
         if state.complete && !state.released {
             return Ok(state.release(&self.shared)?);
@@ -1633,6 +1643,18 @@ impl Shared {
         }
     }
 
+    // Verifies what was written into members refused before.
+    fn recheck(shared: &Arc<Self>) {
+        let again = shared.lock().take_rechecks();
+        if again.is_empty() {
+            return;
+        }
+        shared.verify_all(again);
+        let finished = shared.lock().finished;
+        // A journal left behind is tried again by the next call.
+        let _ = Self::complete(shared, finished);
+    }
+
     fn verify_all(&self, mut verify: Vec<MemberId>) {
         while let Some(member) = verify.pop() {
             let again = self.verify(member);
@@ -1671,6 +1693,12 @@ impl Shared {
         let output = state.outputs.entry(member).or_default();
         if output.generation != generation {
             // Given up meanwhile; the writes that fill its successor verify that.
+            return None;
+        }
+        if output.refused && (output.dirty || output.writers > 0) {
+            // Still being repaired, so it waits for the next recheck.
+            output.recheck |= output.dirty;
+            output.state = OutputState::Failed;
             return None;
         }
         if output.dirty {
@@ -1714,6 +1742,8 @@ impl Shared {
             }
             Err(error) => state.fail(member, MemberFailure::Output(error.into())),
         }
+        let output = state.outputs.entry(member).or_default();
+        output.refused = output.state == OutputState::Failed;
         None
     }
 }
@@ -2074,6 +2104,17 @@ impl State {
         }
     }
 
+    fn take_rechecks(&mut self) -> Vec<MemberId> {
+        let mut again = Vec::new();
+        for (&member, output) in &mut self.outputs {
+            if std::mem::take(&mut output.recheck) && output.state == OutputState::Failed {
+                output.state = OutputState::Verifying;
+                again.push(member);
+            }
+        }
+        again
+    }
+
     fn grow_reservations(&mut self, shared: &Shared) {
         for (member, output) in &mut self.outputs {
             if let Some(&index) = self.by_id.get(member) {
@@ -2291,8 +2332,12 @@ impl State {
             && matches!(output.state, OutputState::Writing | OutputState::Failed)
             && is_complete(mapped, Some(output))
         {
-            output.state = OutputState::Verifying;
-            verify.push(member);
+            if output.refused {
+                output.recheck = true;
+            } else {
+                output.state = OutputState::Verifying;
+                verify.push(member);
+            }
         }
         if let Some(volume) = bad {
             self.events.push(MappedEvent::MemberFailed {

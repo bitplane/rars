@@ -3960,6 +3960,78 @@ fn a_volume_whose_file_is_missing_leaves_the_set_without_it() {
     assert!(extraction.finish().unwrap().complete);
 }
 
+fn check_repair_writes_verify_once(set: &Set) {
+    let volume = &set.volumes[0];
+    let damaged_at: Vec<usize> = (1..=10).map(|index| index * 4000).collect();
+    let mut damaged = volume.clone();
+    for &at in &damaged_at {
+        damaged[at] ^= 0xff;
+    }
+    let (extraction, mapped) = set.open();
+    mapped[0].write_at(0, &damaged).unwrap();
+    let failed = |events: &[MappedEvent]| {
+        matches!(
+            events,
+            [MappedEvent::MemberFailed {
+                reason: MemberFailure::Checksum,
+                ..
+            }]
+        )
+    };
+    let events = extraction.events();
+    assert!(failed(&events), "{events:?}");
+
+    let repair = |at: usize| {
+        mapped[0].write_at(at as u64, &volume[at..at + 1]).unwrap();
+    };
+    repair(damaged_at[0]);
+    repair(damaged_at[1]);
+    let events = extraction.events();
+    assert!(failed(&events), "still damaged: {events:?}");
+    assert!(extraction.events().is_empty(), "nothing written since");
+
+    damaged_at[2..].iter().copied().for_each(repair);
+    let events = extraction.events();
+    assert!(
+        matches!(events[..], [MappedEvent::MemberVerified { .. }]),
+        "{events:?}"
+    );
+    assert!(extraction.status().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn a_repair_verifies_its_member_once_however_many_writes_it_takes() {
+    for blake2sp in [false, true] {
+        let member = [("only.bin", contents(50_000, 6))];
+        let volumes = build(ArchiveVersion::Rar50, &member, 1 << 20, |builder| {
+            builder.blake2sp(blake2sp)
+        });
+        check_repair_writes_verify_once(&Set::new(
+            "mapped-repair-once",
+            volumes,
+            vec!["set.rar".into()],
+        ));
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_repair_verifies_an_encrypted_member_once_however_many_writes_it_takes() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let member = [("only.bin", contents(50_000, 6))];
+        let volumes = build(version, &member, 1 << 20, |builder| {
+            builder.password(Some(PASSWORD.to_vec()))
+        });
+        let set = Set::new(
+            "mapped-repair-once-encrypted",
+            volumes,
+            vec!["set.rar".into()],
+        );
+        check_repair_writes_verify_once(&set.with_password(PASSWORD));
+    }
+}
+
 #[test]
 fn an_archive_of_a_format_that_is_never_mapped_is_extracted_by_extract_rest() {
     let mut builder = Builder::new(ArchiveVersion::Rar13).store(true);
