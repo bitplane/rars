@@ -1958,6 +1958,61 @@ fn without_the_password_encrypted_data_stays_in_the_journals_for_a_restart_with_
     assert_eq!(tree(&set.out()), set.expected());
 }
 
+#[cfg(not(feature = "encryption"))]
+#[test]
+fn without_the_encryption_feature_encrypted_members_fail_and_their_volumes_still_read_back() {
+    let volumes = [
+        include_bytes!("../tests/fixtures/rar50/encrypted_members_multivol.part1.rar").to_vec(),
+        include_bytes!("../tests/fixtures/rar50/encrypted_members_multivol.part2.rar").to_vec(),
+        include_bytes!("../tests/fixtures/rar50/encrypted_members_multivol.part3.rar").to_vec(),
+        include_bytes!("../tests/fixtures/rar50/encrypted_members_multivol.part4.rar").to_vec(),
+    ]
+    .to_vec();
+    let order = shuffled(pieces(&volumes, 300), 5);
+    let (first, second) = order.split_at(order.len() / 2);
+    for password in [None, Some(b"password".to_vec())] {
+        let mut set = Set::new("mapped-encryption-off", volumes.clone(), names(&volumes));
+        set.password = password;
+        {
+            let (extraction, mapped) = set.open();
+            set.write(&mapped, first);
+            extraction.close(false).unwrap();
+        }
+
+        let (extraction, mapped) = set.open();
+        set.write_unreceived(&mapped, first);
+        set.write(&mapped, second);
+
+        let status = extraction.finish().unwrap();
+        assert!(!status.complete && status.needs_repair, "{status:?}");
+        let failures: Vec<MemberFailure> = extraction
+            .events()
+            .into_iter()
+            .map(|event| match event {
+                MappedEvent::MemberFailed { reason, .. } => reason,
+                event => panic!("{event:?}"),
+            })
+            .collect();
+        assert_eq!(failures.len(), 4, "one for each member: {failures:?}");
+        let disabled = Error::FeatureDisabled {
+            feature: "encryption",
+        };
+        assert!(
+            failures.iter().all(|reason| match &set.password {
+                None => matches!(reason, MemberFailure::Password),
+                Some(_) => matches!(reason, MemberFailure::Output(error) if *error == disabled),
+            }),
+            "{failures:?}"
+        );
+        for ((mapped, received), volume) in mapped.iter().zip(received_sets(&mapped)).zip(&volumes)
+        {
+            assert!(received.covers(0..end_block(volume).start));
+            assert!(read_back(mapped, volume.len()) == *volume);
+        }
+        assert!(tree(&set.out()).is_empty());
+    }
+}
+
 #[test]
 fn a_restart_reads_back_legacy_headers_that_end_in_zeros() {
     // A RAR 1.5 to 4 main header ends in reserved zero bytes.

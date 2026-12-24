@@ -1,5 +1,7 @@
 use super::ranges::RangeSet;
+use super::Kept;
 use crate::crc32::crc32;
+use crate::stored_copy::CbcDecrypt;
 use std::io;
 use std::ops::Range;
 
@@ -17,54 +19,30 @@ pub(super) trait CipherIo {
     fn write_plain(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
 }
 
-/// Whether bytes given to [`MemberCipher::write`] are already in the journals.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kept {
-    No,
-    Yes,
-}
-
 pub(super) enum Keys {
-    #[cfg(feature = "encryption")]
     Rar50(crate::crypto::rar50::Rar50Cipher),
-    #[cfg(feature = "encryption")]
     Rar30(crate::crypto::rar30::Rar30Cipher),
 }
 
 impl Keys {
     fn decrypt(&self, iv: [u8; 16], blocks: &mut [u8]) {
-        #[cfg(feature = "encryption")]
-        {
-            use crate::stored_copy::CbcDecrypt;
-            match self {
-                Self::Rar50(cipher) => cipher.decrypt_from(iv, blocks),
-                Self::Rar30(cipher) => cipher.decrypt_from(iv, blocks),
-            }
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            let _ = (iv, blocks);
-            match *self {}
+        match self {
+            Self::Rar50(cipher) => cipher.decrypt_from(iv, blocks),
+            Self::Rar30(cipher) => cipher.decrypt_from(iv, blocks),
         }
     }
 
     fn encrypt(&self, iv: [u8; 16], blocks: &mut [u8]) {
-        #[cfg(feature = "encryption")]
         match self {
             Self::Rar50(cipher) => cipher.encrypt_from(iv, blocks),
             Self::Rar30(cipher) => cipher.encrypt_from(iv, blocks),
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            let _ = (iv, blocks);
-            match *self {}
         }
     }
 }
 
 /// Keeps the ciphertext of each write's edge blocks, which its neighbours decrypt from, and of one block per [`CHECKPOINT`], which the rest is rebuilt from.
 pub(super) struct MemberCipher {
-    keys: Option<Keys>,
+    keys: Keys,
     iv: [u8; 16],
     // Contents length; plaintext past it is cipher padding, and the block holding it is always kept.
     size: u64,
@@ -74,12 +52,7 @@ pub(super) struct MemberCipher {
 
 impl MemberCipher {
     /// `decrypted` is what its output already holds, from a run before a restart.
-    pub(super) fn new(
-        keys: Option<Keys>,
-        iv: [u8; 16],
-        size: u64,
-        decrypted: &[Range<u64>],
-    ) -> Self {
+    pub(super) fn new(keys: Keys, iv: [u8; 16], size: u64, decrypted: &[Range<u64>]) -> Self {
         let mut cipher = Self {
             keys,
             iv,
@@ -109,15 +82,11 @@ impl MemberCipher {
         self.kept.insert(range);
     }
 
-    pub(super) fn has_keys(&self) -> bool {
-        self.keys.is_some()
-    }
-
-    /// Differs between keys, so a restart can tell which one decrypted a range; `None` without one.
-    pub(super) fn key_mark(&self) -> Option<u32> {
+    /// Differs between keys, so a restart can tell which one decrypted a range.
+    pub(super) fn key_mark(&self) -> u32 {
         let mut block = [0; BLOCK as usize];
-        self.keys.as_ref()?.encrypt(self.iv, &mut block);
-        Some(crc32(&block))
+        self.keys.encrypt(self.iv, &mut block);
+        crc32(&block)
     }
 
     /// Takes ciphertext `bytes` at `at` and returns the block ranges it decrypted into the output.
@@ -130,13 +99,6 @@ impl MemberCipher {
     ) -> io::Result<Vec<Range<u64>>> {
         let end = at + bytes.len() as u64;
         if at == end {
-            return Ok(Vec::new());
-        }
-        if self.keys.is_none() {
-            if kept == Kept::No {
-                io.keep(at, bytes)?;
-            }
-            self.kept.insert(at..end);
             return Ok(Vec::new());
         }
         if kept == Kept::No {
@@ -173,7 +135,7 @@ impl MemberCipher {
         if interior.start < interior.end && !self.decrypted.covers(interior.clone()) {
             let chain = block_of(slice(bytes, at, &(first..first + BLOCK)));
             let mut blocks = slice(bytes, at, &interior).to_vec();
-            self.keys().decrypt(chain, &mut blocks);
+            self.keys.decrypt(chain, &mut blocks);
             self.put(io, interior.start, &blocks)?;
             fresh.push(interior);
         }
@@ -212,7 +174,7 @@ impl MemberCipher {
                 let from = run.start.max(piece.start);
                 let to = run.end.min(piece.end);
                 let out = &mut out[(from - piece.start) as usize..(to - piece.start) as usize];
-                if decrypted && self.keys.is_some() {
+                if decrypted {
                     let cipher = self.rebuild(io, run.clone())?;
                     out.copy_from_slice(
                         &cipher[(from - run.start) as usize..(to - run.start) as usize],
@@ -223,10 +185,6 @@ impl MemberCipher {
             }
         }
         Ok(())
-    }
-
-    fn keys(&self) -> &Keys {
-        self.keys.as_ref().expect("only called with keys")
     }
 
     // Whatever was kept before is kept again, as the journals would otherwise give its old bytes.
@@ -302,7 +260,7 @@ impl MemberCipher {
             return Ok(false);
         };
         let mut plain = self.kept_block(io, block, at, bytes)?;
-        self.keys().decrypt(chain, &mut plain);
+        self.keys.decrypt(chain, &mut plain);
         self.put(io, block, &plain)?;
         Ok(true)
     }
@@ -358,7 +316,7 @@ impl MemberCipher {
             let stop = range.end.min(pos + CHUNK);
             let mut blocks = vec![0; (stop - pos) as usize];
             io.read_plain(pos, &mut blocks)?;
-            self.keys().encrypt(chain, &mut blocks);
+            self.keys.encrypt(chain, &mut blocks);
             chain = block_of(&blocks[blocks.len() - BLOCK as usize..]);
             if stop > range.start {
                 let skip = range.start.saturating_sub(pos) as usize;

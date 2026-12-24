@@ -5,7 +5,7 @@ use crate::volume_map::{
     MappedMember, MemberChecksum, MemberId, Place, Segment, StopReason, VolumeId, VolumeMap,
 };
 use crate::Error;
-use cipher::{CipherIo, Kept, MemberCipher};
+use encrypted::CipherView;
 use files::{read_at, remove_if_present, reserve_space, write_all_at, RESERVATION_GROWS};
 use hold::{Data, Hold};
 use journal::{Journal, Payloads, Record};
@@ -136,7 +136,13 @@ impl std::error::Error for MappedWriteError {
 
 // A member's output, by its generation.
 type Target = (MemberId, u64);
-type Ciphers = HashMap<Target, Arc<Mutex<MemberCipher>>>;
+
+// Whether an encrypted member's ciphertext is in the journals already.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    No,
+    Yes,
+}
 
 struct Shared {
     out_dir: PathBuf,
@@ -148,7 +154,8 @@ struct Shared {
     #[cfg(feature = "encryption")]
     keys: crate::key_cache::KeyCache,
     // Taken before `state`, never while holding it.
-    ciphers: Mutex<Ciphers>,
+    #[cfg(feature = "encryption")]
+    ciphers: Mutex<encrypted::Ciphers>,
     // Held while links are made. Taken before `state`.
     linking: Mutex<()>,
     state: Mutex<State>,
@@ -278,22 +285,6 @@ enum Source {
     Zeros,
 }
 
-// An encrypted member's ciphertext as its output held it at one moment, whatever happens to that output since.
-struct CipherView {
-    member: MappedMember,
-    generation: u64,
-    // How the output stood when it was given up; `None` reads it as it is now.
-    given_up: Option<GivenUp>,
-}
-
-struct GivenUp {
-    file: Option<Arc<File>>,
-    decrypted: Vec<Range<u64>>,
-    // By offset in the member's packed data, as the journals hold it.
-    kept: Vec<Range<u64>>,
-    cipher: std::sync::OnceLock<Option<MemberCipher>>,
-}
-
 struct Unmapped {
     // The volumes in set order, read from their files.
     archives: Vec<crate::Archive>,
@@ -354,6 +345,7 @@ impl MappedExtraction {
                 password: password.map(Password::new),
                 #[cfg(feature = "encryption")]
                 keys: crate::key_cache::KeyCache::default(),
+                #[cfg(feature = "encryption")]
                 ciphers: Mutex::default(),
                 linking: Mutex::default(),
                 state: Mutex::new(State::default()),
@@ -811,10 +803,9 @@ impl Shared {
     // Whether the output `source` reads an encrypted member from was given up since.
     fn overtaken(&self, source: &Source) -> bool {
         match source {
-            Source::Cipher(view, _) if view.given_up.is_none() => {
-                let target = (view.member.id, view.generation);
-                !self.lock().is_current(target)
-            }
+            Source::Cipher(view, _) => view
+                .reads_from()
+                .is_some_and(|target| !self.lock().is_current(target)),
             _ => false,
         }
     }
@@ -1025,28 +1016,27 @@ impl Shared {
         kept: Kept,
         verify: &mut Vec<MemberId>,
     ) -> io::Result<bool> {
-        if let Some(cipher) = self.cipher(output) {
-            return self.write_encrypted(output, &cipher, at, bytes, kept, verify);
-        }
         let member = output.0;
-        let io = {
+        let (file, to) = {
             let mut state = self.lock();
             if !state.is_current(output) {
                 return Ok(false);
             }
-            let parts = state.member(member).map(|mapped| mapped.parts.clone());
-            MemberIo {
-                shared: self,
-                target: output,
-                parts: parts.unwrap_or_default(),
-                output: state.output_file(self, member, true)?,
-                key_mark: 0,
+            if state.is_encrypted(member) {
+                drop(state);
+                return self.write_encrypted(output, at, bytes, kept, verify);
             }
+            let to = Placing {
+                target: output,
+                parts: state.parts(member),
+                key_mark: 0,
+            };
+            (state.output_file(self, member, true)?, to)
         };
-        let Some(file) = &io.output else {
+        let Some(file) = file else {
             return Ok(true);
         };
-        let wrote = self.write_member_file(&io, file, at, bytes, verify);
+        let wrote = self.write_member_file(&to, &file, at, bytes, verify);
         if wrote.is_err() {
             self.lock().writer_done(output);
         }
@@ -1055,7 +1045,7 @@ impl Shared {
 
     fn write_member_file(
         &self,
-        io: &MemberIo<'_>,
+        to: &Placing,
         file: &File,
         at: u64,
         bytes: &[u8],
@@ -1063,26 +1053,59 @@ impl Shared {
     ) -> io::Result<bool> {
         write_all_at(file, bytes, at)?;
         let crc = crc32(bytes);
-        self.claim(io, file, at, bytes, crc)?;
+        self.claim(to, file, at, bytes, crc)?;
         let mut state = self.lock();
-        if !state.is_current(io.target) {
+        if !state.is_current(to.target) {
             return Ok(false);
         }
         let range = at..at + bytes.len() as u64;
-        state.record(io.target.0, range, Some(crc), verify);
+        state.record(to.target.0, range, Some(crc), verify);
         Ok(true)
     }
 
-    // Queues a placed record for each volume run `bytes`, now in `file` at `at`, came from.
-    fn claim(
+    // Keeps ciphertext there is no key for in the journals, for a restart that has one.
+    fn keep_ciphertext(
         &self,
-        io: &MemberIo<'_>,
-        file: &File,
+        target: Target,
         at: u64,
         bytes: &[u8],
-        crc: u32,
+        kept: Kept,
+        verify: &mut Vec<MemberId>,
+    ) -> io::Result<bool> {
+        let parts = {
+            let state = self.lock();
+            if !state.is_current(target) {
+                return Ok(false);
+            }
+            state.parts(target.0)
+        };
+        if kept == Kept::No {
+            self.journal_ciphertext(&parts, at, bytes)?;
+        }
+        let mut state = self.lock();
+        if !state.is_current(target) {
+            return Ok(false);
+        }
+        let range = at..at + bytes.len() as u64;
+        state.record_encrypted(target.0, range, Some(crc32(bytes)), &[], verify);
+        Ok(true)
+    }
+
+    fn journal_ciphertext(
+        &self,
+        parts: &[crate::volume_map::MemberPart],
+        at: u64,
+        bytes: &[u8],
     ) -> io::Result<()> {
-        let pieces = member_pieces(&io.parts, at, bytes.len() as u64)?;
+        for (volume, offset, within) in member_pieces(parts, at, bytes.len() as u64)? {
+            self.journal_bytes(volume, offset, &bytes[within], None)?;
+        }
+        Ok(())
+    }
+
+    // Queues a placed record for each volume run `bytes`, now in `file` at `at`, came from.
+    fn claim(&self, to: &Placing, file: &File, at: u64, bytes: &[u8], crc: u32) -> io::Result<()> {
+        let pieces = member_pieces(&to.parts, at, bytes.len() as u64)?;
         let whole = pieces.len() == 1;
         let crcs: Vec<u32> = pieces
             .iter()
@@ -1095,7 +1118,7 @@ impl Shared {
             })
             .collect();
         let mut state = self.lock();
-        if !state.is_current(io.target) {
+        if !state.is_current(to.target) {
             return Ok(());
         }
         for ((volume, offset, within), crc) in pieces.into_iter().zip(crcs) {
@@ -1103,13 +1126,13 @@ impl Shared {
             let range = offset..offset + within.len() as u64;
             volume
                 .journal
-                .queue_placed(range.clone(), crc ^ io.key_mark);
+                .queue_placed(range.clone(), crc ^ to.key_mark);
             // A record written over in part no longer matches, so what is left of it gets its own, read under the lock so no write there is recorded in between.
             for left in volume.placed.left_by(&range) {
                 let from = at + within.start as u64 + left.start - offset;
                 let mut kept = vec![0; (left.end - left.start) as usize];
                 if read_at(file, &mut kept, from).is_ok() {
-                    let crc = crc32(&kept) ^ io.key_mark;
+                    let crc = crc32(&kept) ^ to.key_mark;
                     volume.journal.queue_placed(left, crc);
                 }
             }
@@ -1143,12 +1166,6 @@ impl Shared {
         Ok(())
     }
 
-    // Reads volume bytes `range` from the hold and journal, which have every byte of it.
-    fn read_journal(&self, id: VolumeId, range: Range<u64>, buffer: &mut [u8]) -> io::Result<()> {
-        let sources = self.lock().volumes[id.index()].sources(range.clone())?;
-        read_sources(&sources, range.start, buffer)
-    }
-
     // Only while the set is over its budget; a spill that fails stays in memory.
     fn spill(&self, id: VolumeId, serials: &[u64]) {
         let budget = self.budget.load(std::sync::atomic::Ordering::Relaxed);
@@ -1170,174 +1187,6 @@ impl Shared {
                 .hold
                 .commit_spill(&spilling, wrote);
         }
-    }
-
-    // The cipher state of an encrypted member's output, made when its first data is written.
-    fn cipher(&self, output: Target) -> Option<Arc<Mutex<MemberCipher>>> {
-        let member = output.0;
-        let mut ciphers = self
-            .ciphers
-            .lock()
-            .expect("mapped extraction lock poisoned");
-        if let Some(cipher) = ciphers.get(&output) {
-            return Some(Arc::clone(cipher));
-        }
-        let (mapped, decrypted) = {
-            let state = self.lock();
-            let mapped = state.member(member)?.clone();
-            mapped.encryption?;
-            if !state.is_current(output) {
-                return None;
-            }
-            let decrypted = state
-                .outputs
-                .get(&member)
-                .map(|output| output.written.ranges())
-                .unwrap_or_default();
-            (mapped, decrypted)
-        };
-        let (keys, iv) = match self.member_keys(&mapped) {
-            Ok((keys, iv)) => (Some(keys), iv),
-            Err(reason) => {
-                let mut state = self.lock();
-                if !state.is_done(member) {
-                    state.fail(member, reason);
-                }
-                (None, [0; 16])
-            }
-        };
-        let cipher = Arc::new(Mutex::new(MemberCipher::new(
-            keys,
-            iv,
-            mapped.size,
-            &decrypted,
-        )));
-        ciphers.insert(output, Arc::clone(&cipher));
-        Some(cipher)
-    }
-
-    fn member_keys(
-        &self,
-        member: &MappedMember,
-    ) -> Result<(cipher::Keys, [u8; 16]), MemberFailure> {
-        let Some(password) = &self.password else {
-            return Err(MemberFailure::Password);
-        };
-        #[cfg(feature = "encryption")]
-        {
-            use crate::volume_map::MemberEncryption;
-            let password = password.bytes();
-            let failed = |error: Error| match error {
-                Error::WrongPasswordOrCorruptData | Error::NeedPassword => MemberFailure::Password,
-                error => MemberFailure::Output(error),
-            };
-            match member.encryption.expect("only encrypted members have keys") {
-                MemberEncryption::Rar50 {
-                    salt,
-                    kdf_count,
-                    iv,
-                    check,
-                } => {
-                    let keys = self.keys.rar50(password, salt, kdf_count).map_err(failed)?;
-                    if let Some(check) = check {
-                        keys.check_password(&check)
-                            .map_err(|_| MemberFailure::Password)?;
-                    }
-                    let cipher = crate::crypto::rar50::Rar50Cipher::new(keys.key, iv);
-                    Ok((cipher::Keys::Rar50(cipher), iv))
-                }
-                MemberEncryption::Rar30 { salt } => {
-                    let cipher = self.keys.rar30(password, salt).map_err(failed)?;
-                    let iv = cipher.iv();
-                    Ok((cipher::Keys::Rar30(cipher), iv))
-                }
-            }
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            let _ = (password, member);
-            Err(MemberFailure::Output(Error::FeatureDisabled {
-                feature: "encryption",
-            }))
-        }
-    }
-
-    fn write_encrypted(
-        &self,
-        target: Target,
-        cipher: &Mutex<MemberCipher>,
-        at: u64,
-        bytes: &[u8],
-        kept: Kept,
-        verify: &mut Vec<MemberId>,
-    ) -> io::Result<bool> {
-        let member = target.0;
-        let mut cipher = cipher.lock().expect("mapped extraction lock poisoned");
-        let (parts, output) = {
-            let mut state = self.lock();
-            if !state.is_current(target) {
-                return Ok(false);
-            }
-            let parts = state.member(member).map(|mapped| mapped.parts.clone());
-            let output = if cipher.has_keys() {
-                state.output_file(self, member, true)?
-            } else {
-                None
-            };
-            (parts.unwrap_or_default(), output)
-        };
-        let decrypting = output.is_some();
-        let io = MemberIo {
-            shared: self,
-            target,
-            parts,
-            output,
-            key_mark: cipher.key_mark().unwrap_or_default(),
-        };
-        let wrote = cipher.write(&io, at, bytes, kept);
-        let mut state = self.lock();
-        if !state.is_current(target) {
-            return Ok(false);
-        }
-        if decrypting {
-            state.writer_done(target);
-        }
-        let decrypted = wrote?;
-        let crc = Some(crc32(bytes));
-        state.record_encrypted(member, at..at + bytes.len() as u64, crc, &decrypted, verify);
-        Ok(true)
-    }
-
-    fn read_encrypted(&self, view: &CipherView, at: u64, buffer: &mut [u8]) -> io::Result<()> {
-        let target = (view.member.id, view.generation);
-        let io = |output| MemberIo {
-            shared: self,
-            target,
-            parts: view.member.parts.clone(),
-            output,
-            key_mark: 0,
-        };
-        if let Some(given_up) = &view.given_up {
-            let cipher = given_up.cipher.get_or_init(|| {
-                let (keys, iv) = self.member_keys(&view.member).ok()?;
-                let mut cipher =
-                    MemberCipher::new(Some(keys), iv, view.member.size, &given_up.decrypted);
-                for range in &given_up.kept {
-                    cipher.mark_kept(range.clone());
-                }
-                Some(cipher)
-            });
-            let cipher = cipher
-                .as_ref()
-                .ok_or_else(|| io::Error::other("an encrypted member's key is gone"))?;
-            return cipher.read(&io(given_up.file.clone()), at, buffer);
-        }
-        let Some(cipher) = self.cipher(target) else {
-            buffer.fill(0);
-            return Ok(());
-        };
-        let cipher = cipher.lock().expect("mapped extraction lock poisoned");
-        cipher.read(&io(None), at, buffer)
     }
 
     fn read_all(
@@ -1644,10 +1493,7 @@ impl Shared {
         };
         // What another key decrypted is not this member's contents, nor can its ciphertext be rebuilt.
         let key_mark = match encrypted {
-            Some(_) => self.cipher(target).and_then(|cipher| {
-                let cipher = cipher.lock().expect("mapped extraction lock poisoned");
-                cipher.key_mark()
-            }),
+            Some(_) => self.key_mark(target),
             None => Some(0),
         };
         let mut bytes = vec![0; len as usize];
@@ -1686,18 +1532,7 @@ impl Shared {
             return self.fall_back(id, &claim, todo);
         }
         if encrypted.is_some() {
-            let cipher = self
-                .ciphers
-                .lock()
-                .expect("mapped extraction lock poisoned")
-                .get(&target)
-                .cloned();
-            if let Some(cipher) = cipher {
-                cipher
-                    .lock()
-                    .expect("mapped extraction lock poisoned")
-                    .mark_decrypted(range);
-            }
+            self.mark_decrypted(target, range);
             // The kept ciphertext under it is copied, so its cipher holds it.
             self.fall_back(id, &claim, todo);
         }
@@ -1821,26 +1656,8 @@ impl State {
                 reads.extend(self.journal_sources(id, range)?);
                 continue;
             };
-            if self
-                .member(member)
-                .is_some_and(|mapped| mapped.encryption.is_some())
-            {
-                let mut view = None;
-                for (piece, held) in self.volumes[id.index()].hold.pieces(range.clone()) {
-                    if held.is_some() {
-                        reads.extend(self.journal_sources(id, piece)?);
-                        continue;
-                    }
-                    let view = view.get_or_insert_with(|| {
-                        Arc::new(CipherView {
-                            member: self.known[self.by_id[&member]].clone(),
-                            generation: self.generation(&segment),
-                            given_up: None,
-                        })
-                    });
-                    let at = at + (piece.start - range.start);
-                    reads.push((piece, Source::Cipher(Arc::clone(view), at)));
-                }
+            if self.is_encrypted(member) {
+                reads.extend(self.cipher_sources(id, &segment, member, at)?);
                 continue;
             }
             let written = self
@@ -2000,29 +1817,7 @@ impl State {
                     ..Output::default()
                 };
             }
-            let view = old.encryption.is_some().then(|| {
-                let kept = old.parts.iter().flat_map(|part| {
-                    let span = part.volume_offset..part.volume_offset + part.len;
-                    self.volumes[part.volume.index()]
-                        .journaled
-                        .overlapping(&span)
-                        .into_iter()
-                        .map(|run| {
-                            let at = |pos: u64| part.offset + (pos - part.volume_offset);
-                            at(run.start)..at(run.end)
-                        })
-                });
-                Arc::new(CipherView {
-                    member: old.clone(),
-                    generation,
-                    given_up: Some(GivenUp {
-                        file: file.clone(),
-                        decrypted: written.ranges(),
-                        kept: kept.collect(),
-                        cipher: std::sync::OnceLock::new(),
-                    }),
-                })
-            });
+            let view = self.given_up_cipher(&old, generation, file.clone(), &written);
             for part in &old.parts {
                 // A finished member keeps its file, which the parts still placed read from.
                 if done
@@ -2046,8 +1841,10 @@ impl State {
                         let from = part.offset + (piece.start - part.volume_offset);
                         let data = match (&view, &file) {
                             (Some(view), Some(_)) => Data::Cipher(Arc::clone(view), from),
-                            (None, Some(file)) => Data::Spilled(Arc::clone(file), from),
-                            (_, None) => continue,
+                            (None, Some(file)) if old.encryption.is_none() => {
+                                Data::Spilled(Arc::clone(file), from)
+                            }
+                            _ => continue,
                         };
                         volume.hold.insert_data(piece.clone(), data);
                         volume.parked.insert(piece);
@@ -2195,6 +1992,16 @@ impl State {
 
     fn member(&self, member: MemberId) -> Option<&MappedMember> {
         self.by_id.get(&member).map(|&index| &self.known[index])
+    }
+
+    fn is_encrypted(&self, member: MemberId) -> bool {
+        self.member(member)
+            .is_some_and(|mapped| mapped.encryption.is_some())
+    }
+
+    fn parts(&self, member: MemberId) -> Vec<crate::volume_map::MemberPart> {
+        self.member(member)
+            .map_or_else(Vec::new, |mapped| mapped.parts.clone())
     }
 
     // Headers and service data are copied only from the hold, as the journal has the rest.
@@ -2970,60 +2777,12 @@ fn member_pieces(
     Ok(pieces)
 }
 
-// A member's output and, when it is encrypted, its ciphertext in the journals, by the volume runs its parts take.
-struct MemberIo<'s> {
-    shared: &'s Shared,
+// What the placed records of a member's data are made from.
+struct Placing {
     target: Target,
     parts: Vec<crate::volume_map::MemberPart>,
-    output: Option<Arc<File>>,
-    // Goes into the CRC32 of each placed record; 0 for a member that isn't encrypted.
+    // Goes into the CRC32 of each record; 0 for a member that isn't encrypted.
     key_mark: u32,
-}
-
-impl CipherIo for MemberIo<'_> {
-    fn keep(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
-        for (volume, offset, within) in member_pieces(&self.parts, at, bytes.len() as u64)? {
-            self.shared
-                .journal_bytes(volume, offset, &bytes[within], None)?;
-        }
-        Ok(())
-    }
-
-    fn read_kept(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
-        for (volume, offset, within) in member_pieces(&self.parts, at, buffer.len() as u64)? {
-            if self.shared.lock().released {
-                return Err(journals_removed());
-            }
-            let range = offset..offset + within.len() as u64;
-            self.shared
-                .read_journal(volume, range, &mut buffer[within])?;
-        }
-        Ok(())
-    }
-
-    fn read_plain(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
-        let file = match &self.output {
-            Some(file) => Some(Arc::clone(file)),
-            None => self.shared.lock().output_reader(self.target.0)?,
-        };
-        match file {
-            Some(file) => read_at(&file, buffer, at),
-            None => {
-                buffer.fill(0);
-                Ok(())
-            }
-        }
-    }
-
-    fn write_plain(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
-        match &self.output {
-            Some(file) => {
-                write_all_at(file, bytes, at)?;
-                self.shared.claim(self, file, at, bytes, crc32(bytes))
-            }
-            None => Ok(()),
-        }
-    }
 }
 
 struct VolumeReader {
@@ -3055,8 +2814,17 @@ impl io::Seek for VolumeReader {
     }
 }
 
+#[cfg(feature = "encryption")]
 #[path = "mapped_cipher.rs"]
 mod cipher;
+
+#[cfg(feature = "encryption")]
+#[path = "mapped_encrypted.rs"]
+mod encrypted;
+
+#[cfg(not(feature = "encryption"))]
+#[path = "mapped_encrypted_unavailable.rs"]
+mod encrypted;
 
 #[path = "mapped_files.rs"]
 mod files;
