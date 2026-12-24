@@ -1728,6 +1728,12 @@ impl Shared {
             return None;
         }
         match passed {
+            Ok(true) if !is_declared_size(&mapped) => state.fail(
+                member,
+                MemberFailure::Output(Error::InvalidHeader(
+                    "stored member has mismatched packed and unpacked sizes",
+                )),
+            ),
             Ok(true) if mapped.is_link => {
                 output.file = None;
                 output.state = OutputState::Linking;
@@ -2804,6 +2810,16 @@ fn absent_volume(order: &[(u64, VolumeId, crate::Archive)]) -> Option<u64> {
 
 fn total_len(member: &MappedMember) -> u64 {
     member.parts.iter().map(|part| part.len).sum()
+}
+
+// Whether its data is the size it declares, as extraction requires; making a link checks that link's own.
+fn is_declared_size(member: &MappedMember) -> bool {
+    member.is_directory
+        || member.is_link
+        || match member.encryption {
+            Some(_) => total_len(member) >= member.size,
+            None => total_len(member) == member.size,
+        }
 }
 
 // Its output's length: ciphertext is padded to a whole block past it.

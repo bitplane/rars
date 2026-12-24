@@ -3383,3 +3383,59 @@ fn a_stopped_set_missing_a_whole_volume_needs_repair_until_it_is_written() {
         }
     }
 }
+
+fn declaring_size(version: ArchiveVersion, declared: u32) -> Vec<u8> {
+    let member = [("big.bin", contents(5000, 5))];
+    let mut volume = build(version, &member, 1 << 20, |builder| builder).remove(0);
+    let (at, data) = {
+        let mut map = VolumeMap::new();
+        let id = map.add_volume(None);
+        map.offer(id, 0, &volume);
+        let member = &map.members()[0];
+        (
+            member.id.header_offset() as usize,
+            member.parts[0].volume_offset as usize,
+        )
+    };
+    if version == ArchiveVersion::Rar50 {
+        let vint = |size: u32| [size as u8 | 0x80, (size >> 7) as u8];
+        let unpacked = (at..data - 1)
+            .rfind(|&pos| volume[pos..pos + 2] == vint(5000))
+            .unwrap();
+        volume[unpacked..unpacked + 2].copy_from_slice(&vint(declared));
+        let crc = crc32(&volume[at + 4..data]);
+        volume[at..at + 4].copy_from_slice(&crc.to_le_bytes());
+    } else {
+        volume[at + 11..at + 15].copy_from_slice(&declared.to_le_bytes());
+        let crc = crc32(&volume[at + 2..data]) as u16;
+        volume[at..at + 2].copy_from_slice(&crc.to_le_bytes());
+    }
+    volume
+}
+
+#[test]
+fn a_member_whose_data_is_not_its_declared_size_fails_as_extractall_refuses_it() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        for declared in [0, 4000, 6000] {
+            let volume = declaring_size(version, declared);
+            let set = Set::new("mapped-size", vec![volume.clone()], vec!["set.rar".into()]);
+            let (extraction, mapped) = set.open();
+
+            mapped[0].write_at(0, &volume).unwrap();
+
+            let status = extraction.finish().unwrap();
+            assert_eq!(status.members[0].member.size, u64::from(declared));
+            assert_eq!(status.members[0].state, MemberState::Failed, "{version:?}");
+            assert!(!status.complete, "{version:?} declaring {declared}");
+            assert!(tree(&set.out()).is_empty(), "{version:?} {declared}");
+
+            let archive = crate::ArchiveReader::read_owned(volume).unwrap();
+            let refused = crate::extract_volumes_to_dir(
+                &[archive],
+                set.root.join("expected"),
+                &crate::ExtractDirOptions::default(),
+            );
+            assert!(refused.is_err(), "{version:?} declaring {declared}");
+        }
+    }
+}
