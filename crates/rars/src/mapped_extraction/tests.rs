@@ -4068,3 +4068,34 @@ fn another_spelling_of_the_temporary_directory_is_refused_where_it_is_the_same_o
 
     assert_eq!(extraction.finish().unwrap().complete, !same);
 }
+
+#[test]
+fn a_file_shorter_than_what_is_said_to_be_present_is_not_adopted() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-adopt-short", volumes.clone(), names(&volumes));
+    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let mut mapped = Vec::new();
+    let mut rest = Vec::new();
+    for (index, volume) in volumes.iter().enumerate() {
+        let (len, half) = (volume.len() as u64, volume.len() / 2);
+        fs::write(set.path(index), &volume[..half]).unwrap();
+        let adopt = |present: Range<u64>| {
+            extraction.volume(
+                set.path(index),
+                None,
+                None,
+                Some(std::slice::from_ref(&present)),
+            )
+        };
+
+        assert!(adopt(0..len).is_err());
+        assert!(set.path(index).exists());
+
+        mapped.push(adopt(0..half as u64).unwrap());
+        rest.push((index, half as u64, volume.len() - half));
+    }
+    set.write(&mapped, &rest);
+
+    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(tree(&set.out()), set.expected());
+}

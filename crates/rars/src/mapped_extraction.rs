@@ -373,6 +373,7 @@ impl MappedExtraction {
     ///
     /// With `present`, the ranges of a plain file already written at `path` are taken in
     /// as received, and the file is then removed: this adopts a file written before its set was known.
+    /// A file that ends before they do is refused and kept.
     pub fn volume(
         &self,
         path: impl AsRef<Path>,
@@ -386,9 +387,18 @@ impl MappedExtraction {
                 .map(|name| name.to_string_lossy().into_owned())
         });
         let journal_path = self.shared.journal_path(&path)?;
-        // Opened first, so a file that can't be leaves the set as it was.
+        // Looked at first, so a file that can't be taken in leaves the set as it was.
         let adopting = match present {
-            Some(present) => Some((File::open(&path)?, present)),
+            Some(present) => {
+                let file = File::open(&path)?;
+                let len = file.metadata()?.len();
+                if present.iter().any(|range| range.end > len) {
+                    return Err(Error::InvalidArgument(
+                        "the file ends before what is present of it does",
+                    ));
+                }
+                Some((file, present))
+            }
             None => None,
         };
         let untaken = self.shared.lock().take_untaken(&journal_path);
