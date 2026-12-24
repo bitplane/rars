@@ -687,6 +687,13 @@ impl MappedVolume {
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), MappedWriteError> {
         let shared = &self.shared;
+        if offset.checked_add(data.len() as u64).is_none() {
+            return Err(MappedWriteError {
+                volume: self.id,
+                range: offset..u64::MAX,
+                error: io::Error::new(io::ErrorKind::InvalidInput, "no volume is that long"),
+            });
+        }
         let retried = shared.retry();
         let mut todo = Todo::default();
         let mut serials = Vec::new();

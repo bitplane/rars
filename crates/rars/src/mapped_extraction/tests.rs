@@ -4281,3 +4281,19 @@ fn repairs_racing_an_encrypted_restart_end_as_extractall_does() {
         check_repairs_racing_a_restart(&set, 0..4);
     }
 }
+
+#[test]
+fn a_write_past_the_largest_offset_is_refused_and_leaves_the_set_as_it_was() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-past-end", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+
+    let refused = mapped[0].write_at(u64::MAX - 1, b"data").unwrap_err();
+
+    assert_eq!(refused.volume, mapped[0].id());
+    assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(mapped[0].size(), 0);
+    set.write(&mapped, &pieces(&volumes, 700));
+    assert!(extraction.status().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
