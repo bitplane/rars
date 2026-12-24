@@ -3483,3 +3483,161 @@ fn extract_rest_that_met_damage_extracts_the_rest_once_it_is_repaired() {
         assert_eq!(tree(&set.out()), set.expected(), "{order:?}");
     }
 }
+
+fn check_restart_after_repairing_part_of_a_write(set: &Set) {
+    let volume = &set.volumes[0];
+    let len = volume.len() as u64;
+    let hole = 40_000..41_000;
+    let mut damaged = volume.clone();
+    for at in [20_000, 30_000] {
+        damaged[at] ^= 0xff;
+    }
+    {
+        let (extraction, mapped) = set.open();
+        mapped[0].write_at(0, &damaged[..hole.start]).unwrap();
+        mapped[0]
+            .write_at(hole.end as u64, &damaged[hole.end..])
+            .unwrap();
+        extraction.finish().unwrap();
+        extraction.close(false).unwrap();
+    }
+    // Each repairs part of the first write, the second one a run after the first.
+    for repaired in [19_968..20_480, 29_952..30_464] {
+        let (extraction, mapped) = set.open();
+        mapped[0]
+            .write_at(repaired.start as u64, &volume[repaired])
+            .unwrap();
+        extraction.close(false).unwrap();
+    }
+
+    let (extraction, mapped) = set.open();
+    assert_eq!(
+        mapped[0].received(),
+        [0..hole.start as u64, hole.end as u64..len]
+    );
+    let read = read_back(&mapped[0], hole.start);
+    assert!(read == volume[..hole.start], "reads back as repaired");
+
+    mapped[0]
+        .write_at(hole.start as u64, &volume[hole])
+        .unwrap();
+    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn a_restart_keeps_the_rest_of_a_write_repaired_in_part() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let member = [("only.bin", contents(60_000, 6))];
+        let volumes = build(version, &member, 1 << 20, |builder| builder);
+        check_restart_after_repairing_part_of_a_write(&Set::new(
+            "mapped-restart-repair",
+            volumes,
+            vec!["set.rar".into()],
+        ));
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_restart_keeps_the_rest_of_an_encrypted_write_repaired_in_part() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let member = [("only.bin", contents(60_000, 6))];
+        let volumes = build(version, &member, 1 << 20, |builder| {
+            builder.password(Some(PASSWORD.to_vec()))
+        });
+        let set = Set::new(
+            "mapped-restart-repair-encrypted",
+            volumes,
+            vec!["set.rar".into()],
+        );
+        check_restart_after_repairing_part_of_a_write(&set.with_password(PASSWORD));
+    }
+}
+
+#[test]
+fn a_restart_keeps_everything_that_racing_repairs_placed() {
+    let member = [("only.bin", contents(300_000, 6))];
+    let volumes = build(ArchiveVersion::Rar50, &member, 1 << 20, |builder| builder);
+    let volume = &volumes[0];
+    let kept = volume.len() - 8;
+    let mut repaired = volume[..kept].to_vec();
+    // Never repaired, as a member that verified would be found in place whatever its records say.
+    repaired[1000] ^= 0xff;
+    let mut damaged = repaired.clone();
+    // Apart, so each cuts what the others left of the one long record.
+    let repairs: Vec<(usize, u64, usize)> = (150..kept - 300)
+        .step_by(3000)
+        .map(|start| (0, start as u64, 300))
+        .collect();
+    for &(_, start, _) in &repairs {
+        damaged[start as usize] ^= 0xff;
+    }
+    for threads in [1, 2, 8] {
+        for seed in 0..4 {
+            let set = Set::new(
+                "mapped-racing-repairs",
+                volumes.clone(),
+                vec!["set.rar".into()],
+            );
+            {
+                let (extraction, mapped) = set.open();
+                mapped[0].write_at(0, &damaged).unwrap();
+                let order = shuffled(repairs.clone(), seed);
+                std::thread::scope(|scope| {
+                    for thread in 0..threads {
+                        let mine: Vec<_> = order.iter().skip(thread).step_by(threads).collect();
+                        let (mapped, set) = (&mapped, &set);
+                        scope.spawn(move || {
+                            for piece in mine {
+                                set.write(mapped, std::slice::from_ref(piece));
+                            }
+                        });
+                    }
+                });
+                extraction.close(false).unwrap();
+            }
+
+            let (_extraction, mapped) = set.open();
+            assert_eq!(
+                mapped[0].received(),
+                std::slice::from_ref(&(0..kept as u64)),
+                "{threads} threads, seed {seed}"
+            );
+            assert!(read_back(&mapped[0], kept) == repaired);
+        }
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn data_decrypted_with_a_wrong_password_is_not_received_after_a_restart_with_the_right_one() {
+    let volumes = encrypted_set(ArchiveVersion::Rar29, 4000);
+    let names = old_names(&volumes);
+    let order = shuffled(pieces(&volumes, 700), 5);
+    let set = Set::new("mapped-wrong-password", volumes.clone(), names).with_password(b"wrong");
+    {
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, &order);
+        assert!(extraction.finish().unwrap().needs_repair);
+        extraction.close(false).unwrap();
+    }
+
+    let set = set.with_password(PASSWORD);
+    let (extraction, mapped) = set.open();
+    for (index, received) in received_sets(&mapped).iter().enumerate() {
+        let read = read_back(&mapped[index], volumes[index].len());
+        for range in received.ranges() {
+            let range = range.start as usize..range.end as usize;
+            assert!(
+                read[range.clone()] == volumes[index][range.clone()],
+                "volume {index} {range:?}"
+            );
+        }
+    }
+    set.write_unreceived(&mapped, &order);
+
+    let status = extraction.finish().unwrap();
+    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(tree(&set.out()), set.expected());
+}

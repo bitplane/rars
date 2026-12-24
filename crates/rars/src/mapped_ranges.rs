@@ -109,6 +109,10 @@ pub(super) trait Advance: Clone {
     fn advance(&self, by: u64) -> Self;
 }
 
+impl Advance for () {
+    fn advance(&self, _: u64) {}
+}
+
 // Disjoint ranges, each with what holds its bytes.
 pub(super) struct Runs<T>(BTreeMap<u64, (u64, T)>);
 
@@ -142,6 +146,15 @@ impl<T: Advance> Runs<T> {
             }
         }
         removed
+    }
+
+    /// The parts outside `range` of the runs that cutting it would shorten.
+    pub(super) fn left_by(&self, range: &Range<u64>) -> Vec<Range<u64>> {
+        self.0
+            .range(self.first_from(range.start).unwrap_or(range.start)..range.end)
+            .flat_map(|(&start, &(end, _))| [start..range.start, range.end..end])
+            .filter(|left| left.start < left.end)
+            .collect()
     }
 
     /// The held parts of `range`.

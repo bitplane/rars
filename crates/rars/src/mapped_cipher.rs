@@ -1,4 +1,5 @@
 use super::ranges::RangeSet;
+use crate::crc32::crc32;
 use std::io;
 use std::ops::Range;
 
@@ -110,6 +111,13 @@ impl MemberCipher {
 
     pub(super) fn has_keys(&self) -> bool {
         self.keys.is_some()
+    }
+
+    /// Differs between keys, so a restart can tell which one decrypted a range; `None` without one.
+    pub(super) fn key_mark(&self) -> Option<u32> {
+        let mut block = [0; BLOCK as usize];
+        self.keys.as_ref()?.encrypt(self.iv, &mut block);
+        Some(crc32(&block))
     }
 
     /// Takes ciphertext `bytes` at `at` and returns the block ranges it decrypted into the output.

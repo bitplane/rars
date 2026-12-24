@@ -9,7 +9,7 @@ use cipher::{CipherIo, Kept, MemberCipher};
 use files::{read_at, remove_if_present, reserve_space, write_all_at, RESERVATION_GROWS};
 use hold::{Data, Hold};
 use journal::{Journal, Payloads, Record};
-use ranges::RangeSet;
+use ranges::{RangeSet, Runs};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -210,8 +210,8 @@ struct VolumeState {
     kept: Payloads,
     // Bytes no header placed when they arrived.
     hold: Hold,
-    // Member data whose output holds it.
-    placed: RangeSet,
+    // Member data whose output holds it, a run for each record that vouches for it.
+    placed: Runs<()>,
     // Received bytes not placeable when registered, and not copied out since.
     parked: RangeSet,
     // Member data a run before a restart placed, waiting for the map to place it again.
@@ -404,7 +404,7 @@ impl MappedExtraction {
                 journaled: RangeSet::default(),
                 kept: Payloads::default(),
                 hold,
-                placed: RangeSet::default(),
+                placed: Runs::default(),
                 parked: RangeSet::default(),
                 claims: Vec::new(),
             });
@@ -1029,19 +1029,24 @@ impl Shared {
             return self.write_encrypted(output, &cipher, at, bytes, kept, verify);
         }
         let member = output.0;
-        let (file, parts) = {
+        let io = {
             let mut state = self.lock();
             if !state.is_current(output) {
                 return Ok(false);
             }
             let parts = state.member(member).map(|mapped| mapped.parts.clone());
-            (state.output_file(self, member, true)?, parts)
+            MemberIo {
+                shared: self,
+                target: output,
+                parts: parts.unwrap_or_default(),
+                output: state.output_file(self, member, true)?,
+                key_mark: 0,
+            }
         };
-        let Some(file) = file else {
+        let Some(file) = &io.output else {
             return Ok(true);
         };
-        let wrote =
-            self.write_member_file(output, &file, &parts.unwrap_or_default(), at, bytes, verify);
+        let wrote = self.write_member_file(&io, file, at, bytes, verify);
         if wrote.is_err() {
             self.lock().writer_done(output);
         }
@@ -1050,51 +1055,65 @@ impl Shared {
 
     fn write_member_file(
         &self,
-        output: Target,
+        io: &MemberIo<'_>,
         file: &File,
-        parts: &[crate::volume_map::MemberPart],
         at: u64,
         bytes: &[u8],
         verify: &mut Vec<MemberId>,
     ) -> io::Result<bool> {
         write_all_at(file, bytes, at)?;
         let crc = crc32(bytes);
-        self.claim(output, parts, at, bytes, Some(crc))?;
+        self.claim(io, file, at, bytes, crc)?;
         let mut state = self.lock();
-        if !state.is_current(output) {
+        if !state.is_current(io.target) {
             return Ok(false);
         }
-        state.record(output.0, at..at + bytes.len() as u64, Some(crc), verify);
+        let range = at..at + bytes.len() as u64;
+        state.record(io.target.0, range, Some(crc), verify);
         Ok(true)
     }
 
-    // Queues a placed record for each volume run `bytes`, now in `output` at `at`, came from.
+    // Queues a placed record for each volume run `bytes`, now in `file` at `at`, came from.
     fn claim(
         &self,
-        output: Target,
-        parts: &[crate::volume_map::MemberPart],
+        io: &MemberIo<'_>,
+        file: &File,
         at: u64,
         bytes: &[u8],
-        crc: Option<u32>,
+        crc: u32,
     ) -> io::Result<()> {
-        let pieces = member_pieces(parts, at, bytes.len() as u64)?;
+        let pieces = member_pieces(&io.parts, at, bytes.len() as u64)?;
         let whole = pieces.len() == 1;
         let crcs: Vec<u32> = pieces
             .iter()
-            .map(|(_, _, within)| match crc {
-                Some(crc) if whole => crc,
-                _ => crc32(&bytes[within.clone()]),
+            .map(|(_, _, within)| {
+                if whole {
+                    crc
+                } else {
+                    crc32(&bytes[within.clone()])
+                }
             })
             .collect();
         let mut state = self.lock();
-        if !state.is_current(output) {
+        if !state.is_current(io.target) {
             return Ok(());
         }
         for ((volume, offset, within), crc) in pieces.into_iter().zip(crcs) {
             let volume = &mut state.volumes[volume.index()];
             let range = offset..offset + within.len() as u64;
-            volume.journal.queue_placed(range.clone(), crc);
-            volume.placed.insert(range);
+            volume
+                .journal
+                .queue_placed(range.clone(), crc ^ io.key_mark);
+            // A record written over in part no longer matches, so what is left of it gets its own, read under the lock so no write there is recorded in between.
+            for left in volume.placed.left_by(&range) {
+                let from = at + within.start as u64 + left.start - offset;
+                let mut kept = vec![0; (left.end - left.start) as usize];
+                if read_at(file, &mut kept, from).is_ok() {
+                    let crc = crc32(&kept) ^ io.key_mark;
+                    volume.journal.queue_placed(left, crc);
+                }
+            }
+            volume.placed.insert(range, ());
             volume.journal.flush_full()?;
         }
         Ok(())
@@ -1273,6 +1292,7 @@ impl Shared {
             target,
             parts,
             output,
+            key_mark: cipher.key_mark().unwrap_or_default(),
         };
         let wrote = cipher.write(&io, at, bytes, kept);
         let mut state = self.lock();
@@ -1295,6 +1315,7 @@ impl Shared {
             target,
             parts: view.member.parts.clone(),
             output,
+            key_mark: 0,
         };
         if let Some(given_up) = &view.given_up {
             let cipher = given_up.cipher.get_or_init(|| {
@@ -1605,7 +1626,8 @@ impl Shared {
                 .get(&member)
                 .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
             {
-                state.volumes[id.index()].placed.insert(claim.range.clone());
+                let volume = &mut state.volumes[id.index()];
+                volume.placed.insert(claim.range.clone(), ());
                 return;
             }
             let file = state.output_file(self, member, false);
@@ -1620,8 +1642,18 @@ impl Shared {
         let Ok(Some(file)) = file else {
             return self.fall_back(id, &claim, todo);
         };
+        // What another key decrypted is not this member's contents, nor can its ciphertext be rebuilt.
+        let key_mark = match encrypted {
+            Some(_) => self.cipher(target).and_then(|cipher| {
+                let cipher = cipher.lock().expect("mapped extraction lock poisoned");
+                cipher.key_mark()
+            }),
+            None => Some(0),
+        };
         let mut bytes = vec![0; len as usize];
-        let intact = read_at(&file, &mut bytes, at).is_ok() && crc32(&bytes) == claim.crc;
+        let intact = key_mark.is_some_and(|key_mark| {
+            read_at(&file, &mut bytes, at).is_ok() && crc32(&bytes) ^ key_mark == claim.crc
+        });
         let range = at..at + len;
         {
             let mut state = self.lock();
@@ -1631,7 +1663,8 @@ impl Shared {
                 return self.fall_back(id, &claim, todo);
             }
             if intact {
-                state.volumes[id.index()].placed.insert(claim.range.clone());
+                let volume = &mut state.volumes[id.index()];
+                volume.placed.insert(claim.range.clone(), ());
             }
             if !intact {
                 state.writer_done(target);
@@ -2002,7 +2035,7 @@ impl State {
                 let span = part.volume_offset..part.volume_offset + part.len;
                 let volume = &mut self.volumes[part.volume.index()];
                 if !done {
-                    volume.placed.remove(span.clone());
+                    volume.placed.cut(&span);
                 }
                 for run in written.overlapping(&(part.offset..part.offset + part.len)) {
                     let at = |pos: u64| part.volume_offset + (pos - part.offset);
@@ -2637,7 +2670,7 @@ impl State {
     fn received(&self, id: VolumeId) -> RangeSet {
         let volume = &self.volumes[id.index()];
         let mut received = volume.journaled.clone();
-        for range in volume.placed.ranges() {
+        for (range, ()) in volume.placed.iter() {
             received.insert(range);
         }
         for member in &self.known {
@@ -2937,12 +2970,14 @@ fn member_pieces(
     Ok(pieces)
 }
 
-// An encrypted member's ciphertext in the journals, by the volume runs its parts take.
+// A member's output and, when it is encrypted, its ciphertext in the journals, by the volume runs its parts take.
 struct MemberIo<'s> {
     shared: &'s Shared,
     target: Target,
     parts: Vec<crate::volume_map::MemberPart>,
     output: Option<Arc<File>>,
+    // Goes into the CRC32 of each placed record; 0 for a member that isn't encrypted.
+    key_mark: u32,
 }
 
 impl CipherIo for MemberIo<'_> {
@@ -2984,7 +3019,7 @@ impl CipherIo for MemberIo<'_> {
         match &self.output {
             Some(file) => {
                 write_all_at(file, bytes, at)?;
-                self.shared.claim(self.target, &self.parts, at, bytes, None)
+                self.shared.claim(self, file, at, bytes, crc32(bytes))
             }
             None => Ok(()),
         }
