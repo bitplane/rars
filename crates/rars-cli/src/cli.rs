@@ -397,6 +397,33 @@ pub(crate) struct AddArgs {
     pub files: Vec<std::path::PathBuf>,
 }
 
+#[derive(Args)]
+pub(crate) struct DeleteArgs {
+    #[command(flatten)]
+    pub password: PasswordArgs,
+    /// Directory for temporary compressed payloads
+    #[arg(long, value_name = "PATH")]
+    pub temp_dir: Option<std::path::PathBuf>,
+    /// Read more names from this file, one per line, like NAME arguments ("-" for stdin)
+    ///
+    /// Blank lines are skipped and a trailing carriage return is dropped, so
+    /// lists written on Windows read the same.
+    #[arg(short = 'T', long = "files-from", value_name = "PATH")]
+    pub files_from: Option<std::path::PathBuf>,
+    /// Code page of the archive's legacy names without Unicode (e.g. cp437 or detect)
+    ///
+    /// A name then also matches a member whose name reads the same in it.
+    /// Left unset, such names are compared as stored bytes.
+    #[arg(long, value_name = "ENCODING")]
+    pub legacy_name_encoding: Option<rars::filename::LegacyNameEncoding>,
+    /// Archive to delete from
+    #[arg(value_name = "ARCHIVE")]
+    pub archive: std::path::PathBuf,
+    /// Member names to delete (at least one unless --files-from is given)
+    #[arg(value_name = "NAME", required_unless_present = "files_from")]
+    pub names: Vec<std::path::PathBuf>,
+}
+
 #[derive(Copy, Clone, ValueEnum)]
 pub(crate) enum TargetFormat {
     Rar14,
@@ -632,31 +659,4 @@ mod tests {
             crate::output::OverwritePolicy::Always
         ));
     }
-}
-
-#[derive(Args)]
-pub(crate) struct DeleteArgs {
-    #[command(flatten)]
-    pub password: PasswordArgs,
-    /// Directory for temporary compressed payloads
-    #[arg(long, value_name = "PATH")]
-    pub temp_dir: Option<std::path::PathBuf>,
-    /// Read more names from this file, one per line, like NAME arguments ("-" for stdin)
-    ///
-    /// Blank lines are skipped and a trailing carriage return is dropped, so
-    /// lists written on Windows read the same.
-    #[arg(short = 'T', long = "files-from", value_name = "PATH")]
-    pub files_from: Option<std::path::PathBuf>,
-    /// Code page of the archive's legacy names without Unicode (e.g. cp437 or detect)
-    ///
-    /// A name then also matches a member whose name reads the same in it.
-    /// Left unset, such names are compared as stored bytes.
-    #[arg(long, value_name = "ENCODING")]
-    pub legacy_name_encoding: Option<rars::filename::LegacyNameEncoding>,
-    /// Archive to delete from
-    #[arg(value_name = "ARCHIVE")]
-    pub archive: std::path::PathBuf,
-    /// Member names to delete (at least one unless --files-from is given)
-    #[arg(value_name = "NAME", required_unless_present = "files_from")]
-    pub names: Vec<std::path::PathBuf>,
 }
