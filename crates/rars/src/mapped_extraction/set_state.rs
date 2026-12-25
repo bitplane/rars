@@ -69,7 +69,7 @@ impl SetState {
         }
         let damaged =
             has(Member::Damaged) || matches!(stop, Some(StopReason::HeaderChecksum { .. }));
-        if damaged || (set.is_finished() && lacks(set, stop.is_some())) {
+        if damaged || (set.is_finished() && lacks(set, stop.as_ref())) {
             return Self::NeedsRepair;
         }
         if stop.as_ref().is_some_and(is_for_extract_rest) {
@@ -95,12 +95,16 @@ pub(super) fn completes(set: &impl Facts) -> bool {
     !set.is_complete() && set.members().all(|member| member == Member::InPlace) && is_over(set)
 }
 
-fn lacks(set: &impl Facts, stopped: bool) -> bool {
-    if stopped {
-        return set.lacks_past_stop();
+fn lacks(set: &impl Facts, stop: Option<&StopReason>) -> bool {
+    match stop {
+        // Damage to a volume's first bytes looks no different from a file that is not RAR.
+        Some(StopReason::NoSignature { .. }) => true,
+        Some(_) => set.lacks_past_stop(),
+        None => {
+            set.members().any(|member| member == Member::Lacking)
+                || (!set.is_rest_extracted() && is_cut_short(set))
+        }
     }
-    set.members().any(|member| member == Member::Lacking)
-        || (!set.is_rest_extracted() && is_cut_short(set))
 }
 
 // An older set need not say that it ends, but one without members can't then be told from one

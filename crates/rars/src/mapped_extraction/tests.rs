@@ -822,6 +822,25 @@ fn an_archive_without_members_is_complete_once_its_end_block_comes() {
 }
 
 #[test]
+fn a_set_none_of_whose_volumes_has_a_signature_asks_for_a_repair_once_finished() {
+    let volumes = build(ArchiveVersion::Rar50, &members(), 1 << 20, |builder| {
+        builder
+    });
+    let set = Set::new("mapped-unsigned", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    let mut damaged = volumes[0].clone();
+    damaged[..6].fill(0x55);
+
+    mapped[0].write_at(0, &damaged).unwrap();
+    assert_eq!(extraction.status().state, SetState::Waiting);
+    assert_eq!(extraction.finish().unwrap().state, SetState::NeedsRepair);
+    mapped[0].write_at(0, &volumes[0][..6]).unwrap();
+
+    assert_eq!(extraction.status().state, SetState::Complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
 fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten() {
     let volumes = build(
         ArchiveVersion::Rar50,

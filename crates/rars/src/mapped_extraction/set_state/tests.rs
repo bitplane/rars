@@ -304,7 +304,7 @@ fn a_stop_is_for_extract_rest_unless_that_fails_on_it_too() {
         (
             StopReason::NoSignature { volume },
             SetState::Waiting,
-            SetState::Failed,
+            SetState::NeedsRepair,
         ),
         (
             StopReason::InvalidHeader { volume, offset },
