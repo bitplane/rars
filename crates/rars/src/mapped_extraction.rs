@@ -16,7 +16,7 @@ use files::{
 use hold::{Data, Hold};
 use journal::{Journal, Payloads, Record};
 use ranges::{RangeSet, Runs};
-use set_walk::{Missing, SetWalk, VolumeReader, STARVED};
+use set_walk::{Missing, SetHeaders, SetWalk, VolumeReader, STARVED};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io;
@@ -222,12 +222,8 @@ struct State {
     phase: Phase,
     // The volumes `extract_rest` took for the set's once it has extracted past a stop, which no longer keeps the set open.
     extracted_rest: Option<HashSet<VolumeId>>,
-    // What is left out past a permanent stop, where the map takes in no more headers.
-    left_out_past_stop: Option<Vec<(VolumeId, LeftOutReason)>>,
-    // How many writes and new volumes there have been, which date `absent`.
-    arrivals: u64,
-    // Whether a set the map stopped in skips a volume, and the arrivals that was read at.
-    absent: Option<(u64, bool)>,
+    // Reads the headers past a permanent stop, where `map` takes in no more, once they are asked about.
+    past_stop: Option<SetHeaders>,
     renames: RenameCounters,
     directories: Vec<ExtractedOutput>,
 }
@@ -517,7 +513,6 @@ impl MappedExtraction {
             let _ = fs::remove_dir(&self.shared.temporary);
             return Err(removed().into());
         }
-        state.arrivals += 1;
         let id = state.map.add_volume(hint.as_deref());
         if let Some(size) = size {
             state.map.set_size(id, size);
@@ -575,8 +570,7 @@ impl MappedExtraction {
     pub fn status(&self) -> MappedStatus {
         let _ = self.shared.lock().flush();
         Shared::recheck(&self.shared);
-        Shared::look_for_absent(&self.shared);
-        self.shared.lock().status()
+        self.shared.status()
     }
 
     /// Says nothing more is coming, since a missing piece never arrives and older sets never mark their last volume.
@@ -591,8 +585,7 @@ impl MappedExtraction {
             .map_err(|error| Error::from(error.error))?;
         Shared::recheck(&self.shared);
         Shared::complete(&self.shared)?;
-        Shared::look_for_absent(&self.shared);
-        Ok(self.shared.lock().status())
+        Ok(self.shared.status())
     }
 
     /// Extracts what a permanent stop left unmapped, never reading what was mapped.
@@ -944,7 +937,6 @@ impl MappedVolume {
             if state.is_released(id) {
                 return self.after_release(&state, offset..offset + len);
             }
-            state.arrivals += 1;
             let volume = &mut state.volumes[id.index()];
             volume.furthest = volume.furthest.max(offset + len);
             if !state.phase.has_journals() {
@@ -1195,7 +1187,10 @@ impl Shared {
                 break;
             };
             let mapped = by_volume.remove(&id).unwrap_or_default();
-            by_volume.retain(|&id, _| !walk.headers.is_left_out(id));
+            {
+                let state = shared.lock();
+                by_volume.retain(|&id, _| !state.headers().is_left_out(id));
+            }
             let mut ordinal = 0;
             for (file, member) in archive.members().enumerate() {
                 if member.meta.is_split_before {
@@ -1240,17 +1235,17 @@ impl Shared {
         })
     }
 
-    // Only reading every volume's headers can say, as the map reads none past a stop.
-    fn look_for_absent(shared: &Arc<Self>) {
-        let mut walk = SetWalk::new(shared);
-        let mut state = shared.lock();
-        let read = state.absent.is_some_and(|(at, _)| at == state.arrivals);
-        if read || !state.finished || state.extracted_rest.is_some() || state.stop.is_none() {
-            return;
-        }
-        // One whose headers can't be read says nothing about the others.
-        let absent = walk.read_headers(&mut state).is_ok() && walk.lacks_volume();
-        state.absent = Some((state.arrivals, absent));
+    fn status(&self) -> MappedStatus {
+        let mut state = self.lock();
+        // Only reading every volume's headers can say, as the map reads none past a stop.
+        let absent = state.finished
+            && state.extracted_rest.is_none()
+            && state.map.is_frozen()
+            // One whose headers can't be read says nothing about the others.
+            && state
+                .read_past_stop(self)
+                .is_ok_and(SetHeaders::lacks_volume);
+        state.status(absent)
     }
 
     fn read_volumes(
@@ -2173,8 +2168,8 @@ impl State {
     }
 
     fn left_out(&self) -> Vec<(VolumeId, LeftOutReason)> {
-        match &self.left_out_past_stop {
-            Some(left_out) if self.map.is_frozen() => left_out.clone(),
+        match &self.past_stop {
+            Some(headers) if self.map.is_frozen() => headers.map().left_out(),
             _ => self.map.left_out(),
         }
     }
@@ -3049,7 +3044,8 @@ impl State {
         placed.checked_sub(1) == Some(count)
     }
 
-    fn status(&self) -> MappedStatus {
+    // `absent` is whether a set the map stopped in for good skips a volume.
+    fn status(&self, absent: bool) -> MappedStatus {
         let members: Vec<MemberStatus> = self
             .known
             .iter()
@@ -3082,7 +3078,6 @@ impl State {
         };
         let lacking = || match &stop {
             Some(_) => {
-                let absent = self.absent.is_some_and(|(_, absent)| absent);
                 if self.extracted_rest.is_some() {
                     unverified()
                 } else {

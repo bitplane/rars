@@ -6363,6 +6363,68 @@ fn extract_rest_starts_over_once_a_volume_it_took_proves_a_stray() {
 }
 
 #[test]
+fn of_two_copies_of_a_volume_past_a_stop_the_one_that_came_later_is_left_out() {
+    let volumes = build(
+        ArchiveVersion::Rar50,
+        &arriving_members(),
+        1500,
+        |builder| builder.store(false),
+    );
+    let set = Set::new("mapped-stray-copy", volumes.clone(), names(&volumes));
+    let (extraction, mapped, copy) = open_with_stray(&set, 0);
+    for (volume, bytes) in mapped.iter().zip(&volumes) {
+        volume.write_at(0, bytes).unwrap();
+    }
+    extraction.finish().unwrap();
+
+    copy.write_at(0, &volumes[2]).unwrap();
+
+    let left_out = [(copy.id(), LeftOutReason::NoPlace)];
+    assert_eq!(extraction.status().left_out, left_out);
+    extraction.extract_rest().unwrap();
+    let status = extraction.status();
+    assert!(status.complete, "{status:?}");
+    assert_eq!(status.left_out, left_out);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn a_header_refused_past_a_stop_is_read_again_once_it_is_repaired() {
+    let volumes = build(
+        ArchiveVersion::Rar50,
+        &arriving_members(),
+        1500,
+        |builder| builder.store(false),
+    );
+    let set = Set::new("mapped-refused", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    // An end block passes its checksum, but no volume starts with one.
+    let stored = &build(ArchiveVersion::Rar50, &members(), 1500, |builder| builder)[1];
+    let end = end_block(stored);
+    let end = &stored[end.start as usize..end.end as usize];
+    let mut refused = volumes[1].clone();
+    refused[8..8 + end.len()].copy_from_slice(end);
+    for (index, volume) in mapped.iter().enumerate() {
+        let bytes = if index == 1 {
+            &refused
+        } else {
+            &volumes[index]
+        };
+        volume.write_at(0, bytes).unwrap();
+    }
+    extraction.finish().unwrap();
+    assert!(extraction.extract_rest().is_err());
+
+    mapped[1]
+        .write_at(8, &volumes[1][8..8 + end.len()])
+        .unwrap();
+
+    extraction.extract_rest().unwrap();
+    assert!(extraction.status().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
 fn a_stray_volume_only_part_of_which_came_needs_no_repair() {
     for (store, members) in [(true, members()), (false, arriving_members())] {
         let volumes = build(ArchiveVersion::Rar50, &members, 3000, |builder| {
