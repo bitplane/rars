@@ -7664,3 +7664,394 @@ fn a_volume_taken_in_while_others_complete_the_set_is_no_error() {
         assert_nothing_left(&set, "taken late");
     }
 }
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_volume_read_before_or_while_a_file_in_place_is_read_reads_back_after_too() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let member = [("only.bin", contents(60_000, 6))];
+        let set = set_of(
+            "mapped-read-early",
+            version,
+            &member,
+            25_000,
+            Some(PASSWORD),
+        );
+        {
+            let (extraction, mapped) = set.open();
+            set.write(&mapped, &all_but_the_end(&set.volumes, 700));
+            assert!(set.out().join("only.bin").exists());
+            extraction.close(false).unwrap();
+        }
+
+        let extraction = set.extraction();
+        let read = |extraction: &MappedExtraction| {
+            let added = extraction.shared.lock().volumes.len();
+            for index in 0..added {
+                read_back(&extraction.handle(VolumeId::from_index(index)), 30_000);
+            }
+        };
+        during_look(&extraction, read);
+        let mapped: Vec<_> = (0..set.volumes.len())
+            .map(|index| {
+                read(&extraction);
+                let volume = extraction.volume(set.path(index), None, None, None);
+                volume.unwrap()
+            })
+            .collect();
+        assert!(has_looked(&extraction));
+
+        assert_reads_back_all_but_the_end(&set.volumes, &mapped, &format!("{version:?}"));
+    }
+}
+
+fn set_with_a_file_in_place(
+    case: &str,
+    version: ArchiveVersion,
+    password: Option<&[u8]>,
+    forgotten: bool,
+) -> Set {
+    let members = [
+        ("first.bin", contents(900, 1)),
+        ("done.bin", contents(9000, 2)),
+        ("last.bin", contents(900, 3)),
+    ];
+    let set = set_of(case, version, &members, 4000, password);
+    let (extraction, mapped) = set.open();
+    let started: Vec<u64> = (0..mapped.len()).map(|at| set.journal_len(at)).collect();
+    let order = pieces(&set.volumes, 250);
+    // All but some of `first.bin`.
+    set.write(&mapped, &order[..2]);
+    set.write(&mapped, &order[3..]);
+    extraction.close(false).unwrap();
+    assert!(!set.out().join("first.bin").exists());
+    assert!(set.out().join("done.bin").exists());
+    if forgotten {
+        forget_records(&set, &started);
+    }
+    set
+}
+
+fn during_look(
+    extraction: &MappedExtraction,
+    act: impl FnOnce(&MappedExtraction) + Send + 'static,
+) {
+    let shared = Arc::clone(&extraction.shared);
+    let hook = move || act(&MappedExtraction { shared });
+    *extraction.shared.during_look.lock().unwrap() = Some(Box::new(hook));
+}
+
+fn has_looked(extraction: &MappedExtraction) -> bool {
+    extraction.shared.during_look.lock().unwrap().is_none()
+}
+
+fn restart_over_a_file_in_place(
+    set: &Set,
+    forgotten: bool,
+    act: impl FnOnce(&MappedExtraction) + Send + 'static,
+) -> (MappedExtraction, Vec<MappedVolume>) {
+    let extraction = set.extraction();
+    during_look(&extraction, act);
+    let add = |index| extraction.volume(set.path(index), None, None, None);
+    let mapped: Vec<_> = (0..set.volumes.len()).map(|at| add(at).unwrap()).collect();
+    if forgotten {
+        assert!(!has_looked(&extraction));
+        for (index, headers) in header_ranges(&set.volumes).iter().enumerate() {
+            for range in headers {
+                let len = (range.end - range.start) as usize;
+                set.write(&mapped, &[(index, range.start, len)]);
+            }
+        }
+    }
+    assert!(has_looked(&extraction));
+    (extraction, mapped)
+}
+
+fn check_writes_land_during_a_look(version: ArchiveVersion, password: Option<&[u8]>) {
+    for forgotten in [false, true] {
+        let case = format!("{version:?}, forgotten {forgotten}");
+        let set = set_with_a_file_in_place("mapped-look", version, password, forgotten);
+        let done = set.out().join("done.bin");
+        let found = files::mark(&done).unwrap();
+        let (first, out) = (set.volumes[0].clone(), set.out());
+
+        let (extraction, mapped) = restart_over_a_file_in_place(&set, forgotten, move |during| {
+            assert_eq!(during.status().state, SetState::Waiting);
+            let volume = during.handle(VolumeId::from_index(0));
+            volume.write_at(0, &first).unwrap();
+            assert!(out.join("first.bin").exists());
+            assert!(during.status().held > 0);
+            assert!(read_back(&volume, first.len()) == first);
+        });
+
+        assert_eq!(extraction.status().held, 0, "{case}");
+        set.write_unreceived(&mapped, &pieces(&set.volumes, 700));
+        let status = extraction.finish().unwrap();
+        assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
+        assert_eq!(files::mark(&done).unwrap(), found, "{case}");
+        assert_eq!(tree(&set.out()), set.expected(), "{case}");
+        extraction.close(false).unwrap();
+        assert_nothing_left(&set, &case);
+    }
+}
+
+#[test]
+fn writes_land_while_a_restart_reads_a_file_it_found_in_place() {
+    for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+        check_writes_land_during_a_look(version, None);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_writes_land_while_a_restart_reads_a_file_it_found_in_place() {
+    for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+        check_writes_land_during_a_look(version, Some(PASSWORD));
+    }
+}
+
+#[test]
+fn what_is_written_while_a_file_in_place_turns_out_to_be_another_is_kept() {
+    for forgotten in [false, true] {
+        let version = ArchiveVersion::Rar50;
+        let set = set_with_a_file_in_place("mapped-look-other", version, None, forgotten);
+        let done = set.out().join("done.bin");
+        fs::write(&done, contents(9000, 9)).unwrap();
+        let volumes = set.volumes.clone();
+
+        let (extraction, mapped) = restart_over_a_file_in_place(&set, forgotten, move |during| {
+            // Those not added yet have nothing to be written to.
+            let added = during.shared.lock().volumes.len();
+            for (index, bytes) in volumes.iter().enumerate().take(added) {
+                let volume = during.handle(VolumeId::from_index(index));
+                volume.write_at(0, bytes).unwrap();
+            }
+        });
+        set.write_unreceived(&mapped, &pieces(&set.volumes, 700));
+
+        let status = extraction.finish().unwrap();
+        assert_eq!(status.state, SetState::Failed, "{forgotten}: {status:?}");
+        assert_eq!(status.held, 0, "{forgotten}");
+        for (volume, bytes) in mapped.iter().zip(&set.volumes) {
+            assert!(read_back(volume, bytes.len()) == *bytes, "{forgotten}");
+        }
+        assert_eq!(fs::read(&done).unwrap(), contents(9000, 9));
+        extraction.close(true).unwrap();
+        assert_nothing_left(&set, "another file");
+    }
+}
+
+#[test]
+fn a_set_finished_while_a_file_in_place_is_read_completes_once_it_has_been() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-look-finish", volumes.clone(), names(&volumes));
+    {
+        let (extraction, mapped) = set.open();
+        extraction.finish().unwrap();
+        set.write(&mapped, &pieces(&volumes, 700));
+        assert_eq!(extraction.status().state, SetState::Complete);
+        // Never closed, so its journals are still there.
+    }
+
+    let extraction = set.extraction();
+    for index in 0..volumes.len() {
+        if index + 1 == volumes.len() {
+            during_look(&extraction, |during| {
+                assert_eq!(during.finish().unwrap().state, SetState::Waiting);
+            });
+        }
+        let added = extraction.volume(set.path(index), None, None, None);
+        added.unwrap();
+    }
+    assert!(has_looked(&extraction));
+
+    assert_eq!(extraction.status().state, SetState::Complete);
+    extraction.close(false).unwrap();
+    assert_nothing_left(&set, "finished");
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn a_position_corrected_while_a_file_in_place_is_read_leaves_it_there() {
+    let version = ArchiveVersion::Rar40;
+    let (volumes, names) = misnamed_volumes(version, |builder| builder);
+    let [bodies, tails] = end_blocks_last(&volumes, 130, 1);
+    let set = Set::new("mapped-look-misnamed", volumes.clone(), names);
+    let before_ends: Vec<u64> = {
+        let (extraction, mapped) = set.open();
+        extraction.finish().unwrap();
+        set.write(&mapped, &bodies);
+        extraction.status();
+        let lens = (0..mapped.len()).map(|at| set.journal_len(at)).collect();
+        set.write(&mapped, &tails);
+        assert_eq!(extraction.status().state, SetState::Complete);
+        lens
+    };
+    forget_records(&set, &before_ends);
+    let big = set.out().join("big.bin");
+    let found = files::mark(&big).unwrap();
+
+    let extraction = set.extraction();
+    let corrections = tails.clone();
+    let bytes = volumes.clone();
+    during_look(&extraction, move |during| {
+        let added = during.shared.lock().volumes.len();
+        for (index, start, len) in corrections.into_iter().filter(|tail| tail.0 < added) {
+            let volume = during.handle(VolumeId::from_index(index));
+            let tail = &bytes[index][start as usize..][..len];
+            volume.write_at(start, tail).unwrap();
+        }
+    });
+    let add = |index| extraction.volume(set.path(index), None, None, None);
+    let mapped: Vec<_> = (0..volumes.len()).map(|at| add(at).unwrap()).collect();
+    assert!(has_looked(&extraction));
+    set.write_unreceived(&mapped, &pieces(&volumes, 700));
+
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
+    assert_eq!(files::mark(&big).unwrap(), found);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+fn check_writers_racing_a_look(password: Option<&[u8]>) {
+    for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+        for threads in [1, 2, 8] {
+            for seed in 0..6 {
+                let case = format!("{version:?}, {threads} threads, seed {seed}");
+                let set = set_with_a_file_in_place("mapped-look-race", version, password, false);
+                let found = files::mark(&set.out().join("done.bin")).unwrap();
+                let extraction = set.extraction();
+                let order = shuffled((0..set.volumes.len()).collect(), seed);
+                std::thread::scope(|scope| {
+                    for thread in 0..threads {
+                        let mine = order.iter().skip(thread).step_by(threads);
+                        let (extraction, set) = (&extraction, &set);
+                        scope.spawn(move || {
+                            for &index in mine {
+                                let volume = extraction.volume(set.path(index), None, None, None);
+                                let volume = volume.unwrap();
+                                let all = pieces(&set.volumes[index..=index], 97);
+                                for (_, start, len) in shuffled(all, seed + 1) {
+                                    let bytes = &set.volumes[index][start as usize..][..len];
+                                    volume.write_at(start, bytes).unwrap();
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let status = extraction.finish().unwrap();
+                assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
+                assert_eq!(status.held, 0, "{case}");
+                let done = files::mark(&set.out().join("done.bin")).unwrap();
+                assert_eq!(done, found, "{case}");
+                assert_eq!(tree(&set.out()), set.expected(), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn writers_racing_a_restart_over_a_file_in_place_give_identical_outputs() {
+    check_writers_racing_a_look(None);
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_writers_racing_a_restart_over_a_file_in_place_give_identical_outputs() {
+    check_writers_racing_a_look(Some(PASSWORD));
+}
+
+#[test]
+fn closing_with_remove_while_a_file_in_place_is_read_leaves_only_that() {
+    let set = set_with_a_file_in_place("mapped-look-close", ArchiveVersion::Rar50, None, false);
+    let extraction = set.extraction();
+    during_look(&extraction, |during| during.close(true).unwrap());
+
+    for index in 0..set.volumes.len() {
+        let _ = extraction.volume(set.path(index), None, None, None);
+    }
+
+    assert!(has_looked(&extraction));
+    extraction.status();
+    assert_nothing_left(&set, "closed");
+    let left: Vec<_> = tree(&set.out()).into_keys().collect();
+    assert_eq!(left, [PathBuf::from("done.bin"), PathBuf::from("last.bin")]);
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_volume_read_without_its_password_leaves_a_file_being_read_in_place() {
+    // Its checksum is of its contents alone, so the file needs no password.
+    let version = ArchiveVersion::Rar40;
+    let mut set = set_with_a_file_in_place("mapped-look-locked", version, Some(PASSWORD), false);
+    set.password = None;
+
+    let (extraction, _mapped) = restart_over_a_file_in_place(&set, false, |during| {
+        let added = during.shared.lock().volumes.len();
+        for index in 0..added {
+            let _ = read_back(&during.handle(VolumeId::from_index(index)), 3000);
+        }
+    });
+
+    let mut members = extraction.status().members.into_iter();
+    let done = members.find(|member| member.member.name == b"done.bin");
+    let done = done.unwrap();
+    let path = set.out().join("done.bin");
+    assert_eq!(done.state, MemberState::Verified(Some(path)));
+    let events = extraction.events();
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            MappedEvent::MemberFailed { member, .. } if *member == done.member.id
+        )),
+        "{events:?}"
+    );
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_write_that_began_before_a_file_in_place_was_found_makes_no_output() {
+    let version = ArchiveVersion::Rar40;
+    let set = set_with_a_file_in_place("mapped-look-begun", version, Some(PASSWORD), true);
+    let extraction = &set.extraction();
+    let add = |index| extraction.volume(set.path(index), None, None, None);
+    let mapped: Vec<_> = (0..set.volumes.len()).map(|at| add(at).unwrap()).collect();
+    let headers = header_ranges(&set.volumes);
+    let write = |index: usize, range: &Range<u64>| {
+        let bytes = &set.volumes[index][range.start as usize..range.end as usize];
+        mapped[index].write_at(range.start, bytes).unwrap();
+    };
+    let (last, before) = headers.split_last().unwrap();
+    for (index, ranges) in before.iter().enumerate() {
+        ranges.iter().for_each(|range| write(index, range));
+    }
+    let data = headers[1][0].end..headers[1][0].end + 160;
+    let (found, wait_for_found) = std::sync::mpsc::channel();
+    let (wrote, wait_for_wrote) = std::sync::mpsc::channel();
+    during_look(extraction, move |_| {
+        found.send(()).unwrap();
+        wait_for_wrote.recv().unwrap();
+    });
+    std::thread::scope(|scope| {
+        // Stops the write between finding where its bytes go and opening an output for them.
+        let ciphers = extraction.shared.ciphers.lock().unwrap();
+        let writer = scope.spawn(|| write(1, &data));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let finder = scope.spawn(|| last.iter().for_each(|range| write(before.len(), range)));
+        wait_for_found
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
+        drop(ciphers);
+        writer.join().unwrap();
+        wrote.send(()).unwrap();
+        finder.join().unwrap();
+    });
+
+    set.write(&mapped, &pieces(&set.volumes, 700));
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
+    assert_eq!(tree(&set.out()), set.expected());
+    extraction.close(false).unwrap();
+    assert_nothing_left(&set, "begun");
+}
