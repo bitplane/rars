@@ -5731,6 +5731,53 @@ fn sets_come_and_go_in_one_output_directory() {
 }
 
 #[cfg(unix)]
+fn lose_the_next_made(extraction: &MappedExtraction) {
+    let temporary = extraction.shared.temporary.clone();
+    *extraction.shared.during_create.lock().unwrap() =
+        Some(Box::new(move || fs::remove_dir_all(temporary).unwrap()));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_output_lost_with_the_directory_it_was_made_in_is_made_again() {
+    for (case, data) in [("contents", contents(5000, 2)), ("empty", Vec::new())] {
+        let set = named_set("mapped-shared-lost", "a", &[("a.bin", data)]);
+        let (extraction, mapped) = set.open();
+        lose_the_next_made(&extraction);
+
+        set.write(&mapped, &pieces(&set.volumes, 300));
+
+        assert!(extraction.shared.during_create.lock().unwrap().is_none());
+        let status = extraction.finish().unwrap();
+        let events = extraction.events();
+        assert!(status.complete, "{case}: {events:?}");
+        assert_eq!(tree(&set.out()), set.expected(), "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_journal_lost_with_the_directory_it_was_made_in_is_made_again() {
+    let set = named_set("mapped-journal-lost", "a", &[("a.bin", contents(5000, 2))]);
+    let order = pieces(&set.volumes, 300);
+    let (first, late) = order.split_at(order.len() / 2);
+    let sharing = Sharing::new(&set, &set.out(), None);
+    lose_the_next_made(&sharing.extraction);
+    let mapped = sharing.volumes();
+    set.write(&mapped, first);
+    let received = mapped[0].received();
+    sharing.extraction.close(false).unwrap();
+    drop((mapped, sharing));
+
+    let sharing = Sharing::new(&set, &set.out(), None);
+    let mapped = sharing.volumes();
+    assert_eq!(mapped[0].received(), received);
+    set.write(&mapped, late);
+    assert!(sharing.extraction.finish().unwrap().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[cfg(unix)]
 fn without_checksum(archive: &[u8], checksum: u32) -> Vec<u8> {
     let mut blocks = rar5_blocks(archive).into_iter();
     let start = blocks.find(|(kind, _)| *kind == 2).unwrap().1.start;

@@ -1,4 +1,4 @@
-use super::files::{create_in, read_at, remove_dir_if_present, remove_if_present};
+use super::files::{read_at, remove_dir_if_present, remove_if_present};
 use super::{
     MappedEvent, MappedMember, MemberFailure, OutputState, Shared, State, VolumeId, COPY_CHUNK,
 };
@@ -125,7 +125,7 @@ impl Shared {
             if fs::symlink_metadata(&destination).is_ok() {
                 // One cut off by a crash left what it had made.
                 remove_dir_if_present(&scratch)?;
-                create_in(&self.temporary, || fs::create_dir(&scratch))?;
+                self.create_at(&scratch, || fs::create_dir(&scratch))?;
                 let same =
                     matches!(extract(&scratch), Ok(Some(made)) if same_link(&made, &destination));
                 let _ = fs::remove_dir_all(&scratch);

@@ -62,9 +62,16 @@ pub(super) fn remove_if_present(path: &Path) -> io::Result<()> {
 // How often in a row a directory may be found gone, each for another set completing.
 const REMAKES: usize = 64;
 
-/// Runs `create`, which makes something in `dir`, and makes `dir` again if it is gone: a set
-/// that shares it removes it on completing, if it is empty then.
-pub(super) fn create_in<T>(dir: &Path, create: impl Fn() -> io::Result<T>) -> io::Result<T> {
+/// Runs `create`, which makes something at `path`, and makes its directory again if that is gone:
+/// a set that shares it removes it on completing, if it is empty then.
+pub(super) fn create_at<T>(path: &Path, create: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let dir = path.parent().expect("it is made in a directory");
+    let create = || {
+        let made = create()?;
+        // macOS can remove a directory as a file is made in it, which leaves the file open but nowhere.
+        fs::symlink_metadata(path)?;
+        Ok(made)
+    };
     // While it is being removed, macOS calls it invalid.
     let gone = |error: &io::Error| match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::InvalidInput => true,
