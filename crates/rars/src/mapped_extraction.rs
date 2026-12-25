@@ -764,8 +764,8 @@ impl MappedExtraction {
     /// Lets go of held bytes, which a restart reports as not received, and of a complete
     /// set's journals. With `remove`, deletes temporary outputs and journals, for a
     /// download that is deleted; an unfinished set then refuses any later write or volume,
-    /// and keeps nothing of one under way. An [`extract_rest`](Self::extract_rest) under way
-    /// ends first, with an error.
+    /// and keeps nothing of one under way. What an earlier run left of a volume not added since
+    /// stays. An [`extract_rest`](Self::extract_rest) under way ends first, with an error.
     pub fn close(&self, remove: bool) -> crate::Result<()> {
         // While reads still work, as they end once it is closed.
         if !remove {
@@ -798,16 +798,11 @@ impl MappedExtraction {
         if !state.phase.is_complete() {
             state.phase = Phase::Removed;
         }
-        state.remove_link_data()?;
         state.remove_rest(&self.shared)?;
         for output in state.outputs.values_mut() {
             output.file = None;
-            if let (false, Some(path)) =
-                (matches!(output.state, OutputState::Done(_)), &output.path)
-            {
-                remove_if_present(path)?;
-            }
         }
+        state.remove_temporaries(&self.shared)?;
         for volume in &mut state.volumes {
             volume.hold.remove()?;
             volume.journal.remove()?;
@@ -3035,6 +3030,25 @@ impl State {
             remove_if_present(&listed)?;
             remove_dir_if_present(&staged)?;
             remove_dir_if_present(&self.link_scratch(shared, volume))?;
+        }
+        Ok(())
+    }
+
+    // By name, as an earlier run may have left some for members this one has not learned of.
+    fn remove_temporaries(&self, shared: &Shared) -> io::Result<()> {
+        let volumes = self.volumes.iter();
+        let journals: HashSet<String> = volumes.map(|volume| volume.journal.identity()).collect();
+        let entries = match once_gone(|| fs::read_dir(&shared.temporary)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let journal = name.to_str().and_then(|name| name.split_once('-'));
+            if journal.is_some_and(|(journal, _)| journals.contains(journal)) {
+                remove_if_present(&entry.path())?;
+            }
         }
         Ok(())
     }

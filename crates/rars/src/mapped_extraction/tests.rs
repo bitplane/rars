@@ -7563,3 +7563,44 @@ fn a_stray_volume_is_left_out_of_an_encrypted_set() {
         }
     }
 }
+
+fn forget_records(set: &Set, started: &[u64]) {
+    for (name, &len) in set.names.iter().zip(started) {
+        let journal = set.admin().join(format!("{name}{JOURNAL_SUFFIX}"));
+        let journal = File::options().write(true).open(journal).unwrap();
+        journal.set_len(len).unwrap();
+    }
+}
+
+#[test]
+fn closing_with_remove_deletes_outputs_whose_members_a_restart_has_not_learned_of() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-close-forgotten", volumes.clone(), names(&volumes));
+    let other = named_set("mapped-close-beside", "other", &members());
+    let admin = other.admin();
+    let sharing = Sharing::new(&other, &set.out(), Some(&admin));
+    let others = sharing.volumes();
+    let order = pieces(&other.volumes, 700);
+    let (first, second) = order.split_at(order.len() / 2);
+    other.write(&others, first);
+    let beside = temporaries(&set);
+    assert!(beside > 0);
+
+    let (extraction, mapped) = set.open();
+    let started: Vec<u64> = (0..volumes.len()).map(|at| set.journal_len(at)).collect();
+    let order = pieces(&volumes, 700);
+    set.write(&mapped, &order[..order.len() / 2]);
+    extraction.close(false).unwrap();
+    assert!(temporaries(&set) > beside);
+    // A crash loses the records still queued, and those of headers can be among them.
+    forget_records(&set, &started);
+
+    let (extraction, _) = set.open();
+    assert!(extraction.status().members.is_empty());
+    extraction.close(true).unwrap();
+
+    assert_eq!(set.volume_files_left(), 0);
+    assert_eq!(temporaries(&set), beside);
+    other.write(&others, second);
+    assert_eq!(sharing.extraction.status().state, SetState::Complete);
+}
