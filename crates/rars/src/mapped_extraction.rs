@@ -213,7 +213,8 @@ struct State {
     finished: bool,
     closed: bool,
     complete: bool,
-    // The journals are deleted: on completion while volumes arrive, else on `close`.
+    // The journals are deleted: on completion while volumes arrive, else on `close`. If the set
+    // is not `complete`, so are its temporary outputs, and nothing may be made in their place.
     released: bool,
     // A stop no longer keeps the set open once `extract_rest` has extracted past it.
     extracted_rest: bool,
@@ -471,10 +472,21 @@ impl MappedExtraction {
         hint: Option<String>,
         size: Option<u64>,
     ) -> crate::Result<(VolumeId, Vec<(u64, Record)>)> {
-        self.shared.lock().journal_free(journal_path)?;
-        let (journal, records) = create_in(&self.shared.admin, || Journal::open(journal_path))?;
+        {
+            let state = self.shared.lock();
+            if state.is_removed() {
+                return Err(removed().into());
+            }
+            state.journal_free(journal_path)?;
+        }
+        let (mut journal, records) = create_in(&self.shared.admin, || Journal::open(journal_path))?;
         let hold = Hold::new(self.shared.admin_path(path, SPILL_SUFFIX)?)?;
         let mut state = self.shared.lock();
+        if state.is_removed() {
+            journal.remove()?;
+            let _ = fs::remove_dir(&self.shared.temporary);
+            return Err(removed().into());
+        }
         state.arrivals += 1;
         let id = state.map.add_volume(hint.as_deref());
         if let Some(size) = size {
@@ -662,8 +674,9 @@ impl MappedExtraction {
 
     /// Lets go of held bytes, which a restart reports as not received, and of a complete
     /// set's journals. With `remove`, deletes temporary outputs and journals, for a
-    /// download that is deleted. An [`extract_rest`](Self::extract_rest) under way ends
-    /// first, with an error.
+    /// download that is deleted; an unfinished set then refuses any later write or volume,
+    /// and keeps nothing of one under way. An [`extract_rest`](Self::extract_rest) under way
+    /// ends first, with an error.
     pub fn close(&self, remove: bool) -> crate::Result<()> {
         // While reads still work, as they end once it is closed.
         if !remove {
@@ -676,6 +689,11 @@ impl MappedExtraction {
             .extracting
             .lock()
             .expect("mapped extraction lock poisoned");
+        // A link being made would otherwise go in place after this returns.
+        let _linking = remove.then(|| {
+            let linking = self.shared.linking.lock();
+            linking.expect("mapped extraction lock poisoned")
+        });
         let mut state = self.shared.lock();
         if state.complete && !state.released {
             return Ok(state.release(&self.shared)?);
@@ -684,6 +702,7 @@ impl MappedExtraction {
         if !remove {
             return Ok(state.flush()?);
         }
+        state.released = true;
         state.remove_link_data()?;
         state.remove_rest(&self.shared)?;
         for output in state.outputs.values_mut() {
@@ -695,6 +714,7 @@ impl MappedExtraction {
             }
         }
         for volume in &mut state.volumes {
+            volume.hold.remove()?;
             volume.journal.remove()?;
         }
         let _ = fs::remove_dir(&self.shared.temporary);
@@ -799,13 +819,26 @@ impl MappedVolume {
     }
 
     /// Returns once every byte is in an output, the journal or held. Held bytes are lost
-    /// on a crash, and a restart leaves them out of [`received`](Self::received).
+    /// on a crash, and a restart leaves them out of [`received`](Self::received). An error,
+    /// with nothing kept, once [`close`](MappedExtraction::close) has deleted an unfinished set.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), MappedWriteError> {
         match self.write(offset, data) {
             // Another write completed the set and removed the journals this one was using.
-            Err(_) if self.shared.lock().released => Ok(()),
+            Err(_) if self.shared.lock().needs_nothing() => Ok(()),
             wrote => wrote,
         }
+    }
+
+    // What a write gets once the journals are deleted.
+    fn after_release(&self, state: &State, range: Range<u64>) -> Result<(), MappedWriteError> {
+        if state.needs_nothing() {
+            return Ok(());
+        }
+        Err(MappedWriteError {
+            volume: self.id,
+            range,
+            error: removed(),
+        })
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), MappedWriteError> {
@@ -854,8 +887,7 @@ impl MappedVolume {
         let (segments, generations, large, held_before) = {
             let mut state = shared.lock();
             if state.released {
-                // Every member is in place, so nothing more is needed.
-                return Ok(());
+                return self.after_release(&state, offset..offset + len);
             }
             state.arrivals += 1;
             let volume = &mut state.volumes[id.index()];
@@ -915,6 +947,9 @@ impl MappedVolume {
             }
         }
         let mut state = shared.lock();
+        if state.released {
+            return self.after_release(&state, offset..offset + len);
+        }
         let volume = &mut state.volumes[id.index()];
         for (range, order, at) in landed {
             volume.landed(range, order, at, None);
@@ -1441,7 +1476,8 @@ impl Shared {
             })
             .collect();
         let mut state = self.lock();
-        if !state.is_current(to.target) {
+        // Its path may name another extraction's journal by now.
+        if state.released || !state.is_current(to.target) {
             return Ok(());
         }
         for ((volume, offset, within), crc) in pieces.into_iter().zip(crcs) {
@@ -1932,6 +1968,10 @@ impl Shared {
             (Some(_), _, file) => self.checksum_matches(file.as_deref(), &mapped),
         };
         let mut state = self.lock();
+        if state.is_removed() {
+            // Its output is deleted, and an empty one would be put in place.
+            return None;
+        }
         let output = state.outputs.entry(member).or_default();
         if output.generation != generation {
             // Given up meanwhile; the writes that fill its successor verify that.
@@ -2046,6 +2086,15 @@ impl State {
             return Err(journals_removed());
         }
         self.volumes[id.index()].sources(range)
+    }
+
+    fn needs_nothing(&self) -> bool {
+        self.released && self.complete
+    }
+
+    // Closed with `remove` before it was complete.
+    fn is_removed(&self) -> bool {
+        self.released && !self.complete
     }
 
     // Refuses a journal another volume of the set already has, since a journal names one volume.
@@ -2518,6 +2567,9 @@ impl State {
                 "member data placed before its member is known",
             ));
         };
+        if self.is_removed() {
+            return Err(removed());
+        }
         let path = self.temporary_path(shared, &self.known[*index]);
         let covered = covered_len(&self.known[*index], &self.volumes);
         // One given up may still be there, and is never written into again.
@@ -3140,8 +3192,12 @@ fn read_sources(sources: &[(Range<u64>, Source)], start: u64, buffer: &mut [u8])
 fn journals_removed() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
-        "the set is complete and its journals are removed",
+        "the set is complete or closed and its journals are removed",
     )
+}
+
+fn removed() -> io::Error {
+    io::Error::other("the extraction is closed and what it had written is deleted")
 }
 
 fn needs_offer(segment: &Segment) -> bool {

@@ -172,6 +172,13 @@ impl Hold {
         self.cut(&(0..u64::MAX));
     }
 
+    /// Lets go of everything, and of the spill file even while a spill is being written to it.
+    pub(super) fn remove(&mut self) -> io::Result<()> {
+        self.clear();
+        self.spill = None;
+        remove_if_present(&self.spill_path)
+    }
+
     /// Reserves spill room for what the insert `serial` still holds in memory.
     pub(super) fn reserve_spill(&mut self, serial: u64) -> io::Result<Option<Spilling>> {
         let mut found: Option<(Range<u64>, Arc<[u8]>, usize)> = None;

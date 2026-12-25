@@ -5845,3 +5845,234 @@ fn a_restart_closes_to_others_what_an_earlier_version_left_open() {
     assert!(extraction.status().complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
+
+fn assert_nothing_left(set: &Set, case: &str) {
+    assert_eq!(set.volume_files_left(), 0, "{case}");
+    assert!(!set.out().join(TEMPORARY_DIR).exists(), "{case}");
+}
+
+#[test]
+fn what_comes_after_closing_with_remove_is_refused_and_leaves_nothing() {
+    let volumes = rar5_set();
+    let order = shuffled(pieces(&volumes, 700), 3);
+    let (first, late) = order.split_at(order.len() / 2);
+    for own_admin in [true, false] {
+        let case = format!("own admin {own_admin}");
+        let set = Set::new("mapped-late", volumes.clone(), names(&volumes));
+        let admin = set.admin();
+        let sharing = Sharing::new(&set, &set.out(), own_admin.then_some(&admin));
+        sharing.extraction.set_hold_budget(0);
+        let mapped = sharing.volumes();
+        set.write(&mapped, first);
+        sharing.extraction.close(true).unwrap();
+        let put_in_place = tree(&set.out());
+
+        let wrote: Vec<_> = late
+            .iter()
+            .map(|&(volume, start, len)| {
+                let bytes = &volumes[volume][start as usize..][..len];
+                (
+                    start..start + len as u64,
+                    mapped[volume].write_at(start, bytes),
+                )
+            })
+            .collect();
+        let path = set.root.join("download").join("late.rar");
+        fs::write(&path, &volumes[0]).unwrap();
+        let whole = 0..volumes[0].len() as u64;
+        let added =
+            sharing
+                .extraction
+                .volume(&path, None, None, Some(std::slice::from_ref(&whole)));
+        for volume in &mapped {
+            volume.close();
+        }
+        let _ = sharing.extraction.finish();
+        assert_nothing_left(&set, &case);
+        assert_eq!(tree(&set.out()), put_in_place, "{case}");
+        for (range, wrote) in wrote {
+            assert_eq!(wrote.unwrap_err().range, range, "{case}");
+        }
+        assert!(added.is_err(), "{case}");
+        assert!(path.exists(), "{case}");
+    }
+}
+
+#[test]
+fn closing_without_remove_or_once_complete_leaves_later_writes_as_they_were() {
+    let volumes = rar5_set();
+    let order = pieces(&volumes, 700);
+    let set = Set::new("mapped-late-kept", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    set.write(&mapped, &order[..order.len() / 2]);
+    extraction.close(false).unwrap();
+    set.write(&mapped, &order[order.len() / 2..]);
+    assert!(extraction.status().complete);
+
+    extraction.close(true).unwrap();
+    set.write(&mapped, &order);
+    assert_nothing_left(&set, "complete");
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn closing_with_remove_during_a_write_leaves_nothing_of_it() {
+    let members = [
+        ("one.bin", contents(3000, 1)),
+        ("two.bin", contents(2000, 2)),
+    ];
+    let volumes = build(ArchiveVersion::Rar50, &members, 1 << 20, |builder| builder);
+    let second = {
+        let mut map = VolumeMap::new();
+        let id = map.add_volume(None);
+        map.offer(id, 0, &volumes[0]);
+        map.members()[1].parts[0].volume_offset as usize
+    };
+    // The second member's data is held until its header comes, and copied then.
+    for copying in [true, false] {
+        let case = if copying { "copying" } else { "to verify" };
+        let set = Set::new("mapped-close-during", volumes.clone(), names(&volumes));
+        let (extraction, mapped) = set.open();
+        mapped[0]
+            .write_at(second as u64, &volumes[0][second..])
+            .unwrap();
+        let closing = MappedExtraction {
+            shared: Arc::clone(&extraction.shared),
+        };
+        let shared = &extraction.shared;
+        let hook = if copying {
+            &shared.during_copy
+        } else {
+            &shared.before_work
+        };
+        *hook.lock().unwrap() = Some(Box::new(move || closing.close(true).unwrap()));
+        let _ = mapped[0].write_at(0, &volumes[0][..second]);
+
+        assert!(hook.lock().unwrap().is_none());
+        assert_nothing_left(&set, case);
+        assert_eq!(tree(&set.out()), Tree::new(), "{case}");
+        extraction.status();
+        assert_eq!(tree(&set.out()), Tree::new(), "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_with_remove_waits_for_links_being_made() {
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    for link in 0..200 {
+        let link = format!("link-{link}").into_bytes();
+        builder
+            .add_unix_symlink(link, b"one.bin".to_vec(), false, None, None)
+            .unwrap();
+    }
+    let volume = builder.to_bytes().unwrap();
+    let set = Set::new("mapped-close-links", vec![volume], vec!["set.rar".into()]);
+    let (extraction, mapped) = set.open();
+    let made = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| mapped[0].write_at(0, &set.volumes[0]));
+        while links(&set.out()).is_empty() && !writer.is_finished() {
+            std::thread::yield_now();
+        }
+        extraction.close(true).unwrap();
+        links(&set.out())
+    });
+    assert!(!made.is_empty());
+    assert_eq!(links(&set.out()), made);
+    assert_nothing_left(&set, "links");
+}
+
+fn close_while_writing(set: &Set, own_admin: bool, seed: u64) {
+    let case = format!("own admin {own_admin}, seed {seed}");
+    let admin = set.admin();
+    let extraction = match &set.password {
+        Some(password) => MappedExtraction::with_password(
+            set.out(),
+            own_admin.then_some(admin.as_path()),
+            password,
+        ),
+        None => MappedExtraction::new(set.out(), own_admin.then_some(admin.as_path())),
+    }
+    .unwrap();
+    extraction.set_hold_budget(0);
+    let sharing = Sharing { set, extraction };
+    let mapped = sharing.volumes();
+    let order = shuffled(pieces(&set.volumes, 300), seed);
+    let until = order.len() * (seed as usize % 10) / 10;
+    let landed = std::sync::atomic::AtomicUsize::new(0);
+    let ordering = std::sync::atomic::Ordering::Relaxed;
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let (mapped, order, landed, case) = (&mapped, &order, &landed, &case);
+            scope.spawn(move || {
+                let mut refused = false;
+                for &(volume, start, len) in order.iter().skip(thread).step_by(4) {
+                    let bytes = &set.volumes[volume][start as usize..][..len];
+                    let wrote = mapped[volume].write_at(start, bytes);
+                    assert!(wrote.is_err() || !refused, "{case}");
+                    refused = wrote.is_err();
+                    landed.fetch_add(1, ordering);
+                }
+            });
+        }
+        while landed.load(ordering) < until {
+            std::thread::yield_now();
+        }
+        sharing.extraction.close(true).unwrap();
+    });
+    assert_nothing_left(set, &case);
+    let expected = set.expected();
+    for (path, (contents, ..)) in tree(&set.out()) {
+        assert!(contents == expected[&path].0, "{case}: {}", path.display());
+    }
+}
+
+#[test]
+fn writers_racing_a_close_with_remove_leave_only_whole_members() {
+    let volumes = rar5_set();
+    for seed in 0..60 {
+        let set = Set::new("mapped-race-close", volumes.clone(), names(&volumes));
+        close_while_writing(&set, seed % 2 == 0, seed);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_writers_racing_a_close_with_remove_leave_only_whole_members() {
+    let volumes = encrypted_set(ArchiveVersion::Rar50, 4000);
+    for seed in 0..30 {
+        let set = Set::new("mapped-race-close-aes", volumes.clone(), names(&volumes))
+            .with_password(PASSWORD);
+        close_while_writing(&set, seed % 2 == 0, seed);
+    }
+}
+
+#[test]
+fn volumes_added_while_closing_with_remove_leave_no_journal() {
+    for round in 0..60 {
+        let own_admin = round % 2 == 0;
+        let set = Set::new("mapped-race-volume", Vec::new(), Vec::new());
+        let admin = set.admin();
+        let out = set.out();
+        let extraction = MappedExtraction::new(&out, own_admin.then_some(admin.as_path())).unwrap();
+        let added = std::sync::atomic::AtomicUsize::new(0);
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        std::thread::scope(|scope| {
+            for thread in 0..3 {
+                let (extraction, set, added) = (&extraction, &set, &added);
+                scope.spawn(move || {
+                    let path = |index| set.root.join(format!("{thread}-{index}.rar"));
+                    let add = |index| extraction.volume(path(index), None, None, None);
+                    (0..).take_while(|&index| add(index).is_ok()).for_each(|_| {
+                        added.fetch_add(1, ordering);
+                    });
+                });
+            }
+            while added.load(ordering) < round {
+                std::thread::yield_now();
+            }
+            extraction.close(true).unwrap();
+        });
+        assert_nothing_left(&set, &format!("round {round}"));
+    }
+}
