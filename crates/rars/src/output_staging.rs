@@ -442,7 +442,7 @@ pub fn open_in_place(
 }
 
 /// Options that create a file with the permission bits `mode`, where there are any.
-fn with_create_mode(mode: u32) -> OpenOptions {
+pub(crate) fn with_create_mode(mode: u32) -> OpenOptions {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut options = OpenOptions::new();
     #[cfg(unix)]

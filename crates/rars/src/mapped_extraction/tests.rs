@@ -5739,3 +5739,109 @@ fn sets_restarted_in_one_output_directory_each_find_the_links_they_made() {
         assert_eq!(links(&out).len(), 120);
     }
 }
+
+#[cfg(unix)]
+fn owners_only(path: &Path) -> bool {
+    mode(&fs::symlink_metadata(path).unwrap()) & 0o077 == 0
+}
+
+#[cfg(unix)]
+fn open_to_others(dir: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir).unwrap();
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| !owners_only(path))
+        .collect()
+}
+
+// The first member records no mode, and the last one that only its owner may read.
+#[cfg(unix)]
+fn secret_set(case: &str) -> Set {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .volume_size(Some(2000));
+    let time = crate::Timestamp::from_unix_seconds(1_600_000_000);
+    for (name, len, mode) in [("plain.bin", 500, None), ("secret.bin", 9000, Some(0o400))] {
+        builder
+            .add_bytes(name.into(), contents(len, 1), Some(time), mode)
+            .unwrap();
+    }
+    let volumes = builder.build_volumes(None).unwrap();
+    let names = names(&volumes);
+    Set::new(case, volumes, names)
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_set_keeps_while_it_downloads_is_open_only_to_its_owner() {
+    for (own_admin, remade) in [(true, false), (true, true), (false, false), (false, true)] {
+        let set = secret_set("mapped-private");
+        let (admin, temporary) = (set.admin(), set.out().join(TEMPORARY_DIR));
+        let sharing = Sharing::new(&set, &set.out(), own_admin.then_some(&admin));
+        sharing.extraction.set_hold_budget(0);
+        if remade {
+            fs::remove_dir(&temporary).unwrap();
+        }
+        let mapped = sharing.volumes();
+        let last = set.volumes.len() - 1;
+        // Without its signature nothing of the last volume can be placed, so it is spilled.
+        let (signature, rest) = set.volumes[last].split_at(8);
+        for (volume, bytes) in mapped.iter().zip(&set.volumes[..last]) {
+            volume.write_at(0, bytes).unwrap();
+        }
+        mapped[last].write_at(8, rest).unwrap();
+
+        let kept = if own_admin { &admin } else { &temporary };
+        let count = |suffix: &str| {
+            let entries = fs::read_dir(kept).unwrap();
+            entries
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().ends_with(suffix)
+                })
+                .count()
+        };
+        assert_eq!(count(JOURNAL_SUFFIX), set.volumes.len());
+        assert_eq!(count(SPILL_SUFFIX), 1);
+        let case = format!("own admin {own_admin}, remade {remade}");
+        assert!(owners_only(&temporary), "{case}");
+        assert_eq!(open_to_others(&temporary), Vec::<PathBuf>::new(), "{case}");
+        assert_eq!(open_to_others(kept), Vec::<PathBuf>::new(), "{case}");
+
+        mapped[last].write_at(0, signature).unwrap();
+        assert!(sharing.extraction.status().complete, "{case}");
+        assert_eq!(tree(&set.out()), set.expected(), "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restart_closes_to_others_what_an_earlier_version_left_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let set = secret_set("mapped-private-restart");
+    let order = pieces(&set.volumes, 700);
+    let temporary = set.out().join(TEMPORARY_DIR);
+    {
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, &order[..order.len() / 2]);
+        extraction.close(false).unwrap();
+    }
+    let open_up = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for dir in [set.admin(), temporary.clone()] {
+        open_up(&dir, 0o755);
+        for entry in fs::read_dir(&dir).unwrap() {
+            open_up(&entry.unwrap().path(), 0o644);
+        }
+    }
+
+    let (extraction, mapped) = set.open();
+    assert!(owners_only(&temporary));
+    assert_eq!(open_to_others(&set.admin()), Vec::<PathBuf>::new());
+    // The caller's own directory keeps the mode it gave it.
+    assert_eq!(mode(&fs::metadata(set.admin()).unwrap()), 0o755);
+    set.write_unreceived(&mapped, &order);
+    assert!(extraction.status().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}

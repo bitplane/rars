@@ -1,6 +1,7 @@
-use super::files::remove_if_present;
+use super::files::{remove_if_present, PRIVATE};
 use super::ranges::{Advance, RangeSet, Runs};
-use std::fs::{File, OpenOptions};
+use crate::output_staging::with_create_mode;
+use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -190,7 +191,7 @@ impl Hold {
             Some(file) => Arc::clone(file),
             None => {
                 let file = Arc::new(
-                    OpenOptions::new()
+                    with_create_mode(PRIVATE)
                         .read(true)
                         .write(true)
                         .create(true)

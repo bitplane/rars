@@ -1,20 +1,22 @@
 use crate::crc32::{crc32, crc32_combine};
 use crate::extract_engine::{restore_output_metadata, ExtractedOutput};
-use crate::output_staging::{publish_verified_output, OverwritePolicy, RenameCounters};
+use crate::output_staging::{
+    publish_verified_output, with_create_mode, OverwritePolicy, RenameCounters,
+};
 use crate::volume_map::{
     MappedMember, MemberChecksum, MemberId, Place, Segment, StopReason, VolumeId, VolumeMap,
 };
 use crate::Error;
 use encrypted::CipherView;
 use files::{
-    create_in, make_dir, read_at, remove_dir_if_present, remove_if_present, reserve_space,
-    write_all_at, RESERVATION_GROWS,
+    create_in, make_dir, make_private, read_at, remove_dir_if_present, remove_if_present,
+    reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
 };
 use hold::{Data, Hold};
 use journal::{Journal, Payloads, Record};
 use ranges::{RangeSet, Runs};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -357,6 +359,7 @@ impl MappedExtraction {
         fs::create_dir_all(&out_dir)?;
         let temporary = crate::filename::checked_output_path(&out_dir, Path::new(TEMPORARY_DIR))?;
         make_dir(&temporary)?;
+        make_private(&temporary);
         if let Some(admin) = admin {
             fs::create_dir_all(admin)?;
         }
@@ -593,7 +596,11 @@ impl MappedExtraction {
         shared.remove_listed(&listed)?;
         remove_dir_if_present(&staged)?;
         create_in(&shared.temporary, || fs::create_dir(&staged))?;
-        let mut list = File::create(&listed)?;
+        let mut list = with_create_mode(PRIVATE)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&listed)?;
         let mut last = Vec::new();
         let directories = Arc::new(Mutex::new(Vec::new()));
         let made_directories = Arc::clone(&directories);
@@ -2518,7 +2525,9 @@ impl State {
             .outputs
             .get(&member)
             .is_some_and(|output| output.generation > 0 && output.path.is_none());
-        let mut options = OpenOptions::new();
+        // A mode finalising won't set is left as created; a restart writes to it, whatever its own.
+        let mode = crate::output_modes::applied_mode(&self.known[*index].meta);
+        let mut options = with_create_mode(mode.map_or(0o666, |mode| mode | 0o600));
         options.read(true).write(true);
         let open = || options.clone().create_new(create).open(&path);
         let opened = if create {
