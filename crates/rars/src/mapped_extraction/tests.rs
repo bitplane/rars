@@ -7029,6 +7029,52 @@ fn extract_rest_starts_over_once_a_volume_it_took_proves_a_stray() {
 }
 
 #[test]
+fn a_whole_archive_that_comes_first_is_not_taken_for_the_set_while_volumes_may_follow() {
+    let others = [("other.txt", b"other ".repeat(900))];
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar40] {
+        let volumes = build(version, &arriving_members(), 1500, |builder| {
+            builder.store(false)
+        });
+        let names = volume_names(version, &volumes);
+        let alone = strays(version, false).pop().unwrap().1;
+        let mut one_volume = build(version, &others, 1 << 20, |builder| builder.store(false));
+        assert_eq!(one_volume.len(), 1);
+        for (what, stray) in [("archive", alone), ("volume", one_volume.remove(0))] {
+            for comes in [true, false] {
+                let case = format!("{version:?}, {what}, the set comes {comes}");
+                let set = Set::new("mapped-stray-whole", volumes.clone(), names.clone());
+                let (extraction, mapped, volume) = open_with_stray(&set, 0);
+                volume.write_at(0, &stray).unwrap();
+
+                while_it_waits(&extraction, || {
+                    if comes {
+                        set.write(&mapped, &pieces(&volumes, 750));
+                    } else {
+                        let needed = extraction.status().needed;
+                        assert_eq!(needed.len(), volumes.len(), "{case}: {needed:?}");
+                        extraction.finish().unwrap();
+                    }
+                })
+                .unwrap();
+
+                let status = extraction.finish().unwrap();
+                assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
+                let left_out: Vec<_> = status.left_out.iter().map(|(id, _)| *id).collect();
+                if comes {
+                    assert_eq!(left_out, [volume.id()], "{case}");
+                    assert_eq!(tree(&set.out()), set.expected(), "{case}");
+                } else {
+                    let unread: Vec<_> = mapped.iter().map(MappedVolume::id).collect();
+                    assert_eq!(left_out, unread, "{case}");
+                    let extracted = fs::read(set.out().join("other.txt")).unwrap();
+                    assert!(extracted == others[0].1, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn of_two_copies_of_a_volume_past_a_stop_the_one_that_came_later_is_left_out() {
     let volumes = build(
         ArchiveVersion::Rar50,

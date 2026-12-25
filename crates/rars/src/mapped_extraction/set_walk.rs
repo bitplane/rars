@@ -175,7 +175,13 @@ impl SetWalk {
                 return Err(Error::InvalidHeader("a volume given is not of the set"));
             }
             if ends_before(state.headers(), position) {
-                return Ok(None);
+                // No other volume vouches for one on its own, so any not placed yet may show it is a stray.
+                if position > 1 || state.finished || !is_any_unplaced(&state) {
+                    return Ok(None);
+                }
+                let needed = headers_sought(&state, None);
+                state = shared.wait_for(state, needed);
+                continue;
             }
             // A stray may have come before the volume whose place it takes.
             let id = volume_at(&state, position).filter(|&id| !self.breaks_off(&state, id));
@@ -283,6 +289,11 @@ fn is_sought(headers: &VolumeMap, id: Option<VolumeId>, volume: VolumeId) -> boo
         Some(id) => id == volume,
         None => headers.position(volume).is_none() && !headers.is_left_out(volume),
     }
+}
+
+fn is_any_unplaced(state: &State) -> bool {
+    let mut volumes = (0..state.volumes.len()).map(VolumeId::from_index);
+    volumes.any(|volume| is_sought(state.headers(), None, volume))
 }
 
 // The volume sought, if its next header is damaged.

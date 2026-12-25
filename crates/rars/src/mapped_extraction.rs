@@ -623,7 +623,8 @@ impl MappedExtraction {
     /// May be called as soon as the set stops: it waits for the bytes it needs, so it is for a
     /// thread that writes no volume. It returns once the set's last volume is extracted. RAR 1.3
     /// to 2.x volumes don't say which is last, so a set of those also waits for
-    /// [`finish`](Self::finish). [`status`](Self::status) says how far it has got and what it waits for.
+    /// [`finish`](Self::finish), as does a lone archive while other volumes given have yet to show
+    /// where they belong. [`status`](Self::status) says how far it has got and what it waits for.
     ///
     /// Bytes still missing once `finish` is called are an [`Error::InvalidArgument`], and a volume
     /// none of which came is an [`Error::MissingVolume`]. After an error no file or link it
