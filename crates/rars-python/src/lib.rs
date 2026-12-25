@@ -149,6 +149,15 @@ class MappedMemberState(str, enum.Enum):
     FAILED = 'failed'
 
 
+class MappedSetState(str, enum.Enum):
+    COMPLETE = 'complete'
+    NEEDS_REPAIR = 'needs_repair'
+    STOPPED = 'stopped'
+    WAITING = 'waiting'
+    FAILED = 'failed'
+    UNKNOWN = 'unknown'
+
+
 class MappedStopKind(str, enum.Enum):
     HEADER_CHECKSUM = 'header_checksum'
     NOT_STORED = 'not_stored'
@@ -183,6 +192,7 @@ ENUMS = (
     MappedEventKind,
     MemberFailureKind,
     MappedMemberState,
+    MappedSetState,
     MappedStopKind,
     LeftOutKind,
 )
@@ -4217,6 +4227,7 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "MappedEventKind",
         "MemberFailureKind",
         "MappedMemberState",
+        "MappedSetState",
         "MappedStopKind",
         "LeftOutKind",
     ] {

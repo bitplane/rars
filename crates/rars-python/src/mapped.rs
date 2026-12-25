@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 static EVENT_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static FAILURE_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static MEMBER_STATE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static SET_STATE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static STOP_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static LEFT_OUT_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
@@ -111,6 +112,8 @@ pub(crate) struct MappedMemberStatus {
 #[pyclass(frozen, module = "rars")]
 pub(crate) struct MappedStatus {
     #[pyo3(get)]
+    state: Py<PyAny>,
+    #[pyo3(get)]
     members: Vec<Py<MappedMemberStatus>>,
     #[pyo3(get)]
     needed: Vec<(Py<MappedVolume>, u64, u64)>,
@@ -118,10 +121,6 @@ pub(crate) struct MappedStatus {
     stop: Option<Py<MappedStop>>,
     #[pyo3(get)]
     left_out: Vec<(Py<MappedVolume>, Py<PyAny>)>,
-    #[pyo3(get)]
-    needs_repair: bool,
-    #[pyo3(get)]
-    complete: bool,
     #[pyo3(get)]
     held: u64,
 }
@@ -531,13 +530,20 @@ impl MappedExtraction {
                 Ok((self.volume_object(py, *volume)?, kind))
             })
             .collect::<PyResult<_>>()?;
+        let state = match status.state {
+            core::SetState::Complete => "complete",
+            core::SetState::NeedsRepair => "needs_repair",
+            core::SetState::Stopped => "stopped",
+            core::SetState::Waiting => "waiting",
+            core::SetState::Failed => "failed",
+            _ => "unknown",
+        };
         Ok(MappedStatus {
+            state: enum_member(py, &SET_STATE, "MappedSetState", state)?.unbind(),
             members,
             needed,
             stop,
             left_out,
-            needs_repair: status.needs_repair,
-            complete: status.complete,
             held: status.held,
         })
     }

@@ -16,6 +16,7 @@ use files::{
 use hold::{Data, Hold};
 use journal::{Journal, Payloads, Record};
 use ranges::{RangeSet, Runs};
+use set_state::{completes, is_over};
 use set_walk::{Missing, SetHeaders, SetWalk, VolumeReader, STARVED};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -25,6 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 
 // Under the output directory, so a verified output is renamed into place without crossing a filesystem.
+pub use set_state::SetState;
+
 const TEMPORARY_DIR: &str = ".rars-mapped";
 const COPY_CHUNK: u64 = 1 << 20;
 const JOURNAL_SUFFIX: &str = ".rars-journal";
@@ -103,18 +106,15 @@ pub struct MemberStatus {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct MappedStatus {
+    pub state: SetState,
     pub members: Vec<MemberStatus>,
     pub family: Option<crate::ArchiveFamily>,
     /// The volume ranges the map waits on before it can place more.
     pub needed: Vec<(VolumeId, Range<u64>)>,
     pub stop: Option<StopReason>,
-    /// The volumes that are no part of the set, which nothing else here counts. Until `complete`,
-    /// more headers can change which they are. Their bytes can be read until [`MappedExtraction::close`].
+    /// The volumes that are no part of the set, which nothing else here counts. Until the set is
+    /// complete, more headers can change which they are. Their bytes can be read until [`MappedExtraction::close`].
     pub left_out: Vec<(VolumeId, LeftOutReason)>,
-    /// A member failed, a header is damaged, or after [`MappedExtraction::finish`] something never arrived.
-    pub needs_repair: bool,
-    /// Every member is in place and nothing more is needed.
-    pub complete: bool,
     /// Bytes received before the headers that place them, held in memory or spilled;
     /// a downloader throttles the set as this nears its budget.
     pub held: u64,
@@ -1237,15 +1237,11 @@ impl Shared {
 
     fn status(&self) -> MappedStatus {
         let mut state = self.lock();
-        // Only reading every volume's headers can say, as the map reads none past a stop.
-        let absent = state.finished
-            && state.extracted_rest.is_none()
-            && state.map.is_frozen()
-            // One whose headers can't be read says nothing about the others.
-            && state
-                .read_past_stop(self)
-                .is_ok_and(SetHeaders::lacks_volume);
-        state.status(absent)
+        // Only a finished set asks what it lacks past a stop.
+        if state.finished && state.extracted_rest.is_none() && state.map.is_frozen() {
+            let _ = state.read_past_stop(self);
+        }
+        state.status()
     }
 
     fn read_volumes(
@@ -1312,7 +1308,7 @@ impl Shared {
     // A header is known before the write that brought it has stored it, and that write may be waiting for `linking`.
     fn complete(shared: &Arc<Self>) -> crate::Result<()> {
         let gap = Arc::default();
-        let due = |state: &State| state.links_ready() && state.all_known() && state.at_end();
+        let due = |state: &State| state.links_ready() && state.all_known() && is_over(state);
         let linked = Self::link_if(shared, due, |volumes| {
             Self::read_volumes(shared, volumes, &gap)
         });
@@ -2869,14 +2865,7 @@ impl State {
 
     // The journals go now unless `finish` was called, when a repair may still read them.
     fn complete_if_done(&mut self, shared: &Shared) -> crate::Result<()> {
-        if self.phase.is_complete()
-            || (self.extracted_rest.is_none()
-                && (self.map.stop().is_some() || self.known.is_empty()))
-        {
-            return Ok(());
-        }
-        let all_done = self.known.iter().all(|member| self.is_done(member.id));
-        if !all_done || !self.at_end() {
+        if !completes(self) {
             return Ok(());
         }
         restore_output_metadata(&self.directories)?;
@@ -2890,30 +2879,6 @@ impl State {
         }
         let _ = fs::remove_dir(&shared.temporary);
         Ok(())
-    }
-
-    // Whether the set is known to end, or nothing more of it is coming or needed.
-    fn at_end(&self) -> bool {
-        if self.extracted_rest.is_some() {
-            return true;
-        }
-        self.map.stop().is_none() && (self.set_ends() || (self.finished && !self.lacks_bytes()))
-    }
-
-    fn lacks_bytes(&self) -> bool {
-        self.map.lacks_volume() || !self.missing().is_empty()
-    }
-
-    // Whether a volume has bytes that never arrived, which past a stop the map can't say.
-    fn has_holes(&self) -> bool {
-        self.of_set().any(|id| {
-            let mut arrived = self.received(id);
-            for held in self.volumes[id.index()].hold.ranges().ranges() {
-                arrived.insert(held);
-            }
-            let len = self.volume_len(id);
-            len == 0 || !arrived.covers(0..len)
-        })
     }
 
     fn is(&self, member: MemberId, state: &OutputState) -> bool {
@@ -3007,17 +2972,6 @@ impl State {
         Ok(())
     }
 
-    // Leaves out the header the map looks for past the end of a volume no end block ends.
-    fn missing(&self) -> Vec<(VolumeId, Range<u64>)> {
-        self.needed()
-            .into_iter()
-            .filter(|(id, range)| {
-                let volume = &self.volumes[id.index()];
-                range.start == 0 || range.start < volume.size.unwrap_or(volume.furthest)
-            })
-            .collect()
-    }
-
     fn needed(&self) -> Vec<(VolumeId, Range<u64>)> {
         let of_set: HashSet<VolumeId> = self.of_set().collect();
         let mut needed = self.map.needed();
@@ -3025,27 +2979,7 @@ impl State {
         needed
     }
 
-    fn set_ends(&self) -> bool {
-        let Some(last) = self.map.last_volume() else {
-            return false;
-        };
-        let Some(count) = self.map.position(last) else {
-            return false;
-        };
-        // One whose headers have not come may yet show that another here is the stray.
-        let mut placed = 0u64;
-        for id in self.of_set() {
-            let position = self.map.position(id);
-            if self.map.len(id).is_none() || position.is_none_or(|position| position > count) {
-                return false;
-            }
-            placed += 1;
-        }
-        placed.checked_sub(1) == Some(count)
-    }
-
-    // `absent` is whether a set the map stopped in for good skips a volume.
-    fn status(&self, absent: bool) -> MappedStatus {
+    fn status(&self) -> MappedStatus {
         let members: Vec<MemberStatus> = self
             .known
             .iter()
@@ -3067,36 +3001,13 @@ impl State {
                 }
             })
             .collect();
-        let stop = self.map.stop();
-        let needed = self.needed();
-        let failed = members
-            .iter()
-            .any(|member| member.state == MemberState::Failed);
-        let unverified = || {
-            let mut members = members.iter();
-            members.any(|member| !matches!(member.state, MemberState::Verified(_)))
-        };
-        let lacking = || match &stop {
-            Some(_) => {
-                if self.extracted_rest.is_some() {
-                    unverified()
-                } else {
-                    absent || self.has_holes()
-                }
-            }
-            None => self.lacks_bytes() || unverified(),
-        };
-        let needs_repair = failed
-            || matches!(stop, Some(StopReason::HeaderChecksum { .. }))
-            || (self.finished && lacking());
         MappedStatus {
+            state: SetState::of(self),
             members,
             family: self.map.family(),
-            needed,
-            stop,
+            needed: self.needed(),
+            stop: self.map.stop(),
             left_out: self.left_out(),
-            needs_repair,
-            complete: self.phase.is_complete(),
             held: self
                 .of_set()
                 .map(|id| self.volumes[id.index()].hold.len())
@@ -3481,6 +3392,7 @@ mod hold;
 mod journal;
 mod links;
 mod ranges;
+mod set_state;
 mod set_walk;
 
 #[cfg(all(test, feature = "write"))]

@@ -43,6 +43,7 @@ __all__ = [
     "MappedStatus",
     "MappedMemberStatus",
     "MappedMemberState",
+    "MappedSetState",
     "MemberFailureKind",
     "check_password",
     "is_rarfile",
@@ -203,6 +204,24 @@ class MappedMemberState(str, Enum):
     WRITING = "writing"
     VERIFIED = "verified"
     FAILED = "failed"
+
+class MappedSetState(str, Enum):
+    """What a mapped extraction's volume set needs from its caller next. Of several, the first
+    listed here."""
+    def __new__(cls, value: str) -> Self: ...
+    COMPLETE = "complete"
+    """Every member is in place and nothing more is needed."""
+    NEEDS_REPAIR = "needs_repair"
+    """A header or a member is damaged, or something never arrived before `finish()`. Writing
+    the right bytes again carries the set on, wherever they come from."""
+    STOPPED = "stopped"
+    """It stopped at a member that can't be mapped. That one and those after it are for
+    `extract_rest()`, and this is the state until that returns."""
+    WAITING = "waiting"
+    """More is still to arrive or to be done."""
+    FAILED = "failed"
+    """Nothing written to it can complete the set: `stop` says why."""
+    UNKNOWN = "unknown"
 
 class MappedStopKind(str, Enum):
     """Why a mapped extraction stopped. Only `HEADER_CHECKSUM` can resume, once the
@@ -1047,6 +1066,8 @@ class MappedMemberStatus:
 @final
 class MappedStatus:
     @property
+    def state(self) -> MappedSetState: ...
+    @property
     def members(self) -> list[MappedMemberStatus]: ...
     @property
     def needed(self) -> list[tuple[MappedVolume, int, int]]:
@@ -1057,14 +1078,8 @@ class MappedStatus:
     @property
     def left_out(self) -> list[tuple[MappedVolume, LeftOutKind]]:
         """The volumes that are no part of the set, such as another download's file, which
-        nothing else here counts. Until `complete`, more headers can change which they are, so
-        go on writing them. Each can be read as received until the extraction closes."""
-    @property
-    def needs_repair(self) -> bool:
-        """A member failed, a header is damaged, or after `finish()` something never arrived."""
-    @property
-    def complete(self) -> bool:
-        """Every member is in place and nothing more is needed."""
+        nothing else here counts. Until the set is complete, more headers can change which
+        they are, so go on writing them. Each can be read as received until the extraction closes."""
     @property
     def held(self) -> int:
         """Bytes held in memory or spilled, waiting on headers; a downloader throttles the

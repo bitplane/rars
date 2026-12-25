@@ -11,6 +11,8 @@ pub(super) struct SetHeaders {
     map: VolumeMap,
     // How many volumes `map` has, by the same ids as the set's.
     volumes: usize,
+    // Whether all that had arrived when they were last read could be.
+    is_read: bool,
 }
 
 // A stopped set's volumes in set order, each waited for until its place and its end are known.
@@ -29,6 +31,7 @@ impl SetHeaders {
         Self {
             map: VolumeMap::of_any_member(),
             volumes: 0,
+            is_read: false,
         }
     }
 
@@ -36,9 +39,11 @@ impl SetHeaders {
         &self.map
     }
 
-    // Volumes before RAR 2.9 don't say another follows, but a member that goes on does.
+    // Volumes before RAR 2.9 don't say another follows, but a member that goes on does. One
+    // whose headers can't be read says nothing about the others.
     pub(super) fn lacks_volume(&self) -> bool {
-        self.map.lacks_volume() || self.map.members().iter().any(|member| !member.ends)
+        self.is_read
+            && (self.map.lacks_volume() || self.map.members().iter().any(|member| !member.ends))
     }
 
     // Whether it stopped for good too, so only one that starts over sees the header repaired. RAR 1.3 volumes are not mapped, which no repair changes.
@@ -101,12 +106,13 @@ impl SetHeaders {
 }
 
 impl State {
-    pub(super) fn read_past_stop(&mut self, shared: &Shared) -> crate::Result<&SetHeaders> {
+    pub(super) fn read_past_stop(&mut self, shared: &Shared) -> crate::Result<()> {
         let kept = self.past_stop.take().filter(|kept| !kept.is_stuck());
         let mut headers = kept.unwrap_or_else(SetHeaders::new);
         let read = headers.read(self, shared);
-        let headers = &*self.past_stop.insert(headers);
-        read.map(|()| headers)
+        headers.is_read = read.is_ok();
+        self.past_stop = Some(headers);
+        read
     }
 
     pub(super) fn headers(&self) -> &VolumeMap {

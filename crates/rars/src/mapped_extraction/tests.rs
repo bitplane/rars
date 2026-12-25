@@ -301,8 +301,8 @@ fn shuffled_pieces_of_a_rar5_set_extract_as_extractall_does_and_leave_no_volume_
     set.write(&mapped, std::slice::from_ref(last));
 
     let status = extraction.status();
-    assert!(status.complete, "{status:?}");
-    assert!(!status.needs_repair);
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
+    assert_ne!(status.state, SetState::NeedsRepair);
     assert_eq!(tree(&set.out()), set.expected());
     assert_eq!(set.volume_files_left(), 0);
     assert!(!set.out().join(TEMPORARY_DIR).exists());
@@ -350,7 +350,12 @@ fn without_an_admin_directory_journals_go_with_the_temporary_outputs() {
     set.write_unreceived(&mapped, first);
     set.write(&mapped, second);
 
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
     assert!(!set.out().join(TEMPORARY_DIR).exists());
 }
@@ -371,7 +376,7 @@ fn a_set_ends_once_its_end_block_lands_even_when_its_last_byte_was_parked_first(
         set.write(&mapped, &shuffled(pieces(&volumes, 400), seed));
 
         let status = extraction.status();
-        assert!(status.complete, "seed {seed}: {status:?}");
+        assert_eq!(status.state, SetState::Complete, "seed {seed}: {status:?}");
         assert_eq!(set.volume_files_left(), 0, "seed {seed}");
     }
 }
@@ -390,10 +395,7 @@ fn shuffled_pieces_of_old_style_legacy_sets_extract_as_extractall_does() {
         set.write(&mapped, &shuffled(pieces(&volumes, 500), 11));
         let status = extraction.finish().unwrap();
 
-        assert!(
-            status.complete && !status.needs_repair,
-            "{version:?}: {status:?}"
-        );
+        assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
         assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
         drop(mapped);
         extraction.close(false).unwrap();
@@ -428,7 +430,12 @@ fn written_from_threads_with(
             scope.spawn(move || set.write(mapped, &order));
         }
     });
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(set.volume_files_left(), 0);
     tree(&set.out())
 }
@@ -477,10 +484,10 @@ fn a_middle_volume_written_last_parks_the_later_parts_until_it_arrives() {
             .sum()
     };
     assert!(parked > 0);
-    assert!(!extraction.status().complete);
+    assert_ne!(extraction.status().state, SetState::Complete);
 
     set.write(&mapped, &last);
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -560,7 +567,12 @@ fn a_restart_over_the_same_paths_carries_on_to_the_same_outputs() {
     set.write_unreceived(&mapped, first);
     set.write(&mapped, second);
 
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
     assert_eq!(set.volume_files_left(), 0);
 }
@@ -602,7 +614,11 @@ fn a_restart_from_any_point_gives_the_same_outputs_with_zero_runs_in_the_data() 
             set.write(&mapped, second);
 
             let status = extraction.status();
-            assert!(status.complete, "{version:?} at {stop}: {status:?}");
+            assert_eq!(
+                status.state,
+                SetState::Complete,
+                "{version:?} at {stop}: {status:?}"
+            );
             assert_eq!(tree(&set.out()), set.expected(), "{version:?} at {stop}");
             assert_eq!(set.volume_files_left(), 0, "{version:?} at {stop}");
         }
@@ -665,7 +681,12 @@ fn output_bytes_lost_before_a_restart_read_back_as_never_received() {
     );
     let rest = lost.end + 3000;
     set.write(&mapped, &[(0, rest, volumes[0].len() - rest as usize)]);
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -697,7 +718,7 @@ fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten()
         "{events:?}"
     );
     let status = extraction.status();
-    assert!(status.needs_repair);
+    assert_eq!(status.state, SetState::NeedsRepair);
     let temporary = status.members[0].temporary.clone().unwrap();
     assert!(temporary.exists());
     assert!(!set.out().join("only.bin").exists());
@@ -736,7 +757,7 @@ fn a_corrupt_header_parks_what_follows_until_it_is_written_again() {
         extraction.status().stop,
         Some(StopReason::HeaderChecksum { .. })
     ));
-    assert!(extraction.status().needs_repair);
+    assert_eq!(extraction.status().state, SetState::NeedsRepair);
 
     mapped[0]
         .write_at(header as u64, &volumes[0][header..header + 16])
@@ -746,7 +767,12 @@ fn a_corrupt_header_parks_what_follows_until_it_is_written_again() {
     assert!(events
         .iter()
         .any(|event| matches!(event, MappedEvent::Resumed)));
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -867,7 +893,12 @@ fn a_journal_torn_in_its_own_header_starts_again_empty() {
 
     set.write(&mapped, &shuffled(pieces(&volumes, 600), 9));
 
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -911,7 +942,12 @@ fn an_adopted_file_is_taken_in_for_its_present_ranges_and_removed() {
     assert_eq!(set.files_at_volume_paths(), 0);
     set.write(&mapped, &rest);
 
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -1009,7 +1045,12 @@ fn a_write_that_fails_in_an_output_reports_its_range_and_can_be_written_again() 
 
     fs::remove_dir(&blocker).unwrap();
     mapped[0].write_at(0, &volumes[0]).unwrap();
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -1073,7 +1114,7 @@ fn reading_back_gives_each_volume_as_received_before_and_after_members_are_final
         .members
         .iter()
         .all(|member| matches!(member.state, MemberState::Verified(_))));
-    assert!(!status.complete);
+    assert_ne!(status.state, SetState::Complete);
     assert_reads_back_all_but_the_end(&volumes, &mapped, "once finalised");
 }
 
@@ -1226,7 +1267,7 @@ fn zeros_padding_volumes_past_their_end_blocks_to_their_given_sizes_still_extrac
     set.write(&mapped, &shuffled(pieces(&volumes, 700), 7));
 
     let status = extraction.status();
-    assert!(status.complete, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -1291,7 +1332,7 @@ fn repaired_set(
         }
     }
     let status = extraction.finish().unwrap();
-    assert!(status.needs_repair, "{case}: {status:?}");
+    assert_eq!(status.state, SetState::NeedsRepair, "{case}: {status:?}");
     for (volume, range) in damaged {
         let mut got = vec![0; (range.end - range.start) as usize];
         mapped[*volume].read_at(range.start, &mut got).unwrap();
@@ -1312,7 +1353,7 @@ fn repaired_set(
     }
 
     let status = extraction.status();
-    assert!(status.complete, "{case}: {status:?}");
+    assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
     assert_eq!(tree(&set.out()), set.expected(), "{case}");
 }
 
@@ -1357,8 +1398,8 @@ fn a_finished_set_missing_its_first_bytes_is_not_complete_until_they_are_written
     set.write(&mapped, &shuffled(order, 5));
 
     let status = extraction.finish().unwrap();
-    assert!(status.needs_repair, "{status:?}");
-    assert!(!status.complete, "{status:?}");
+    assert_eq!(status.state, SetState::NeedsRepair, "{status:?}");
+    assert_ne!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(read_back(&mapped[1], volumes[1].len()), volumes[1]);
 
     mapped[0]
@@ -1368,7 +1409,7 @@ fn a_finished_set_missing_its_first_bytes_is_not_complete_until_they_are_written
         )
         .unwrap();
     let status = extraction.status();
-    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -1387,7 +1428,7 @@ fn a_set_completed_after_finish_reads_back_until_it_is_closed() {
         .filter(|&(volume, start, _)| volume != hole.0 || !hole.1.contains(&start))
         .collect();
     set.write(&mapped, &order);
-    assert!(extraction.finish().unwrap().needs_repair);
+    assert_eq!(extraction.finish().unwrap().state, SetState::NeedsRepair);
 
     mapped[hole.0]
         .write_at(
@@ -1395,7 +1436,7 @@ fn a_set_completed_after_finish_reads_back_until_it_is_closed() {
             &volumes[hole.0][hole.1.start as usize..hole.1.end as usize],
         )
         .unwrap();
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     for (index, bytes) in volumes.iter().enumerate() {
         assert!(
             read_back(&mapped[index], bytes.len()) == *bytes,
@@ -1423,7 +1464,7 @@ fn a_wholly_missing_volume_is_created_and_written_by_a_repair() {
         volume.write_at(0, &volumes[index]).unwrap();
         mapped.insert(index, volume);
     }
-    assert!(extraction.finish().unwrap().needs_repair);
+    assert_eq!(extraction.finish().unwrap().state, SetState::NeedsRepair);
 
     let created = extraction
         .volume(
@@ -1438,7 +1479,7 @@ fn a_wholly_missing_volume_is_created_and_written_by_a_repair() {
     }
 
     let status = extraction.status();
-    assert!(status.complete, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -1524,7 +1565,7 @@ fn members_from_a_stop_on_are_extracted_from_the_journals_as_extractall_does() {
         extraction.extract_rest().unwrap();
 
         assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
-        assert!(extraction.status().complete);
+        assert_eq!(extraction.status().state, SetState::Complete);
         assert_eq!(set.volume_files_left(), 0);
     }
 }
@@ -1583,7 +1624,7 @@ fn a_member_mapped_only_in_part_before_the_stop_is_extracted_whole_by_extract_re
     extraction.extract_rest().unwrap();
 
     assert_eq!(tree(&set.out()), set.expected());
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(temporaries(&set), 0);
 }
 
@@ -1624,7 +1665,7 @@ fn a_member_finalised_before_a_restart_stays_in_place() {
     set.write(&mapped, second);
 
     let status = extraction.finish().unwrap();
-    assert!(status.complete, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -1661,8 +1702,8 @@ fn shuffled_pieces_of_encrypted_sets_extract_as_extractall_does() {
             let status = extraction.finish().unwrap();
 
             let case = format!("{version:?} piece {piece}");
-            assert!(status.complete, "{case}: {status:?}");
-            assert!(!status.needs_repair, "{case}");
+            assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
+            assert_ne!(status.state, SetState::NeedsRepair, "{case}");
             assert_eq!(tree(&set.out()), set.expected(), "{case}");
             assert_eq!(set.volume_files_left(), 0, "{case}");
         }
@@ -1699,7 +1740,7 @@ fn encrypted_members_from_a_stop_on_are_extracted_with_the_password_by_extract_r
             extraction.extract_rest().unwrap();
 
             assert_eq!(tree(&set.out()), set.expected(), "{case}");
-            assert!(extraction.status().complete, "{case}");
+            assert_eq!(extraction.status().state, SetState::Complete, "{case}");
             assert_eq!(set.volume_files_left(), 0, "{case}");
         }
     }
@@ -1780,7 +1821,12 @@ fn a_renamed_volume_carries_on_from_its_new_path_after_a_restart() {
     set.write_unreceived(&mapped, first);
     set.write(&mapped, second);
 
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
     assert_eq!(set.volume_files_left(), 0);
 }
@@ -1921,10 +1967,7 @@ fn an_encrypted_set_restarted_part_way_carries_on_to_the_same_outputs() {
         set.write(&mapped, second);
         let status = extraction.finish().unwrap();
 
-        assert!(
-            status.complete && !status.needs_repair,
-            "{version:?}: {status:?}"
-        );
+        assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
         assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
         drop(mapped);
         extraction.close(false).unwrap();
@@ -1972,7 +2015,7 @@ fn without_the_password_encrypted_data_stays_in_the_journals_for_a_restart_with_
         .unwrap();
     let status = extraction.finish().unwrap();
 
-    assert!(status.complete, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -2002,7 +2045,7 @@ fn without_the_encryption_feature_encrypted_members_fail_and_their_volumes_still
         set.write(&mapped, second);
 
         let status = extraction.finish().unwrap();
-        assert!(!status.complete && status.needs_repair, "{status:?}");
+        assert_eq!(status.state, SetState::NeedsRepair, "{status:?}");
         let failures: Vec<MemberFailure> = extraction
             .events()
             .into_iter()
@@ -2054,7 +2097,7 @@ fn a_restart_reads_back_legacy_headers_that_end_in_zeros() {
     set.write(&mapped, &second);
 
     let status = extraction.finish().unwrap();
-    assert!(status.complete, "{:?}", status.needed);
+    assert_eq!(status.state, SetState::Complete, "{:?}", status.needed);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -2096,10 +2139,7 @@ fn header_encrypted_sets_extract_read_back_and_restart_as_extractall_does() {
             .unwrap();
         let status = extraction.finish().unwrap();
 
-        assert!(
-            status.complete && !status.needs_repair,
-            "{version:?}: {status:?}"
-        );
+        assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
         assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
         drop(mapped);
         extraction.close(false).unwrap();
@@ -2238,10 +2278,7 @@ fn a_set_written_headers_last_extracts_with_no_member_data_in_its_journals() {
         }
         set.write(&mapped, std::slice::from_ref(last));
         let status = extraction.finish().unwrap();
-        assert!(
-            status.complete && !status.needs_repair,
-            "{version:?}: {status:?}"
-        );
+        assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
         assert_eq!(status.held, 0);
         assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
         assert_eq!(set.volume_files_left(), 0, "{version:?}");
@@ -2287,7 +2324,7 @@ fn past_its_budget_a_set_spills_what_it_holds_and_lets_the_spill_go_once_placed(
 
     set.write(&mapped, &late);
     let status = extraction.finish().unwrap();
-    assert!(status.complete, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(status.held, 0);
     assert_eq!(tree(&set.out()), set.expected());
     assert_eq!(set.volume_files_left(), 0);
@@ -2332,7 +2369,7 @@ fn a_restart_after_a_drop_reports_held_ranges_as_not_received() {
     }
     set.write_unreceived(&mapped, first);
     set.write(&mapped, second);
-    assert!(extraction.finish().unwrap().complete);
+    assert_eq!(extraction.finish().unwrap().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -2361,7 +2398,7 @@ fn held_and_spilled_bytes_read_back_and_are_extracted_past_a_stop() {
         }
         extraction.extract_rest().unwrap();
         assert_eq!(tree(&set.out()), set.expected(), "budget {budget}");
-        assert!(extraction.status().complete);
+        assert_eq!(extraction.status().state, SetState::Complete);
         assert_eq!(set.volume_files_left(), 0, "budget {budget}");
     }
 }
@@ -2386,7 +2423,12 @@ fn outputs_are_identical_from_any_thread_count_while_spilling() {
                 scope.spawn(move || set.write(mapped, &order));
             }
         });
-        assert!(extraction.status().complete, "{:?}", extraction.status());
+        assert_eq!(
+            extraction.status().state,
+            SetState::Complete,
+            "{:?}",
+            extraction.status()
+        );
         assert_eq!(set.volume_files_left(), 0);
         tree(&set.out())
     };
@@ -2482,7 +2524,12 @@ fn a_reservation_that_fails_leaves_the_set_extracting_as_extractall_does() {
     assert!(allocated(&temporary_output_metadata(&set)) < 64 << 10);
     set.write(&mapped, &shuffled(pieces(&volumes, 7000), 11));
 
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -2537,7 +2584,7 @@ fn members_with_equal_name_crcs_at_one_header_offset_keep_their_own_contents() {
         set.write(&mapped, &order);
         let status = extraction.finish().unwrap();
 
-        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_eq!(status.state, SetState::Complete, "{status:?}");
         assert_eq!(tree(&set.out()), set.expected(), "seed {seed}");
     }
 }
@@ -2568,7 +2615,7 @@ fn a_restart_adding_volumes_in_another_order_finds_each_members_output() {
     let status = extraction.finish().unwrap();
 
     assert!(kept > 0);
-    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -2597,7 +2644,7 @@ fn a_volume_renamed_part_way_through_its_member_keeps_its_output() {
         let status = extraction.finish().unwrap();
 
         assert!(temporary > 0);
-        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_eq!(status.state, SetState::Complete, "{status:?}");
         assert_eq!(tree(&set.out()), set.expected(), "restart: {restart}");
         assert_eq!(temporaries(&set), 0, "restart: {restart}");
     }
@@ -2672,7 +2719,7 @@ fn check_misnamed(case: &str, version: ArchiveVersion, set: impl Fn() -> Set, re
             set.write(&mapped, &[tail]);
             upto[tail.0] = volumes[tail.0].len();
             assert_reads_back(&set, &mapped, &upto, "between end blocks");
-            if extraction.status().complete {
+            if extraction.status().state == SetState::Complete {
                 break;
             }
             // Finishing now keeps the journals, so the last volume reads back too.
@@ -2680,8 +2727,9 @@ fn check_misnamed(case: &str, version: ArchiveVersion, set: impl Fn() -> Set, re
         }
         let status = extraction.finish().unwrap();
 
-        assert!(
-            status.complete && !status.needs_repair,
+        assert_eq!(
+            status.state,
+            SetState::Complete,
             "{case} {version:?} {seed}: {status:?}"
         );
         assert_eq!(status.held, 0);
@@ -2752,8 +2800,9 @@ fn race_misnamed(seeds: std::ops::Range<u64>, set: impl Fn() -> Set) {
             });
             let status = extraction.finish().unwrap();
 
-            assert!(
-                status.complete && !status.needs_repair,
+            assert_eq!(
+                status.state,
+                SetState::Complete,
                 "{threads} threads, seed {seed}: {status:?}"
             );
             assert!(tree(&set.out()) == set.expected(), "{threads} {seed}");
@@ -2821,10 +2870,7 @@ fn a_write_overtaken_by_the_one_completing_the_set_succeeds() {
         assert!(extraction.shared.before_work.lock().unwrap().is_none());
         assert!(wrote.is_ok(), "{version:?}: {wrote:?}");
         let status = extraction.finish().unwrap();
-        assert!(
-            status.complete && !status.needs_repair,
-            "{version:?}: {status:?}"
-        );
+        assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
         assert!(tree(&set.out()) == set.expected(), "{version:?}");
         assert_eq!(set.volume_files_left(), 0, "{version:?}");
     }
@@ -2926,7 +2972,7 @@ fn every_kind_of_rar5_link_is_made_as_extractall_makes_it() {
         });
 
         let status = extraction.finish().unwrap();
-        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_eq!(status.state, SetState::Complete, "{status:?}");
         assert_extracted_as_extractall_does(&set, "links");
         let made = links(&set.out());
         assert!(made.contains_key(Path::new("a/sym.txt")));
@@ -2970,12 +3016,12 @@ fn a_write_leaves_links_for_the_one_still_storing_their_headers() {
         "the write waits for bytes"
     );
     assert!(links(&set.out()).is_empty());
-    assert!(!extraction.finish().unwrap().complete);
+    assert_ne!(extraction.finish().unwrap().state, SetState::Complete);
 
     mapped[0].write_at(end as u64, &bytes[end..]).unwrap();
 
     let status = extraction.status();
-    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_extracted_as_extractall_does(&set, "links");
 }
 
@@ -2993,7 +3039,7 @@ fn legacy_symbolic_links_are_made_and_their_volume_still_reads_back() {
 
         let status = extraction.finish().unwrap();
 
-        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_eq!(status.state, SetState::Complete, "{status:?}");
         assert_extracted_as_extractall_does(&set, "legacy links");
         assert_eq!(links(&set.out()).len(), 1);
         assert_reads_back(&set, &mapped, &[set.volumes[0].len()], "once complete");
@@ -3015,7 +3061,7 @@ fn encrypted_legacy_symbolic_links_are_made() {
     set.write(&mapped, &shuffled(pieces(&set.volumes, 23), 5));
     let status = extraction.finish().unwrap();
 
-    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_extracted_as_extractall_does(&set, "encrypted links");
 }
 
@@ -3031,7 +3077,7 @@ fn links_made_before_a_restart_are_taken_as_made() {
         set.write(&mapped, &[(0, 0, len - 1)]);
         extraction.finish().unwrap();
         set.write(&mapped, &[(0, len as u64 - 1, 1)]);
-        assert!(extraction.status().complete);
+        assert_eq!(extraction.status().state, SetState::Complete);
         // Dropped without a close, as a crash leaves it: the journals are still there.
         let state = extraction.shared.lock();
         let scratch = state.link_scratch(&extraction.shared, mapped[0].id());
@@ -3049,7 +3095,7 @@ fn links_made_before_a_restart_are_taken_as_made() {
         set.write_unreceived(&mapped, &[(0, 0, len)]);
         let status = extraction.finish().unwrap();
 
-        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_eq!(status.state, SetState::Complete, "{status:?}");
         assert_extracted_as_extractall_does(&set, "after a restart");
     }
 }
@@ -3075,7 +3121,7 @@ fn a_link_with_a_later_member_stored_under_it_gives_way_to_a_directory() {
     set.write(&mapped, &shuffled(pieces(&set.volumes, 50), 3));
     let status = extraction.finish().unwrap();
 
-    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     // The directory's own time is when each run made it.
     let files = |root: &Path| {
         let mut files = tree(root);
@@ -3099,7 +3145,7 @@ fn a_link_never_replaces_what_is_already_there() {
     set.write(&mapped, &pieces(&set.volumes, 500));
     let status = extraction.finish().unwrap();
 
-    assert!(!status.complete && status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::NeedsRepair, "{status:?}");
     assert_eq!(fs::read(set.out().join("early")).unwrap(), b"mine");
     assert!(extraction.events().iter().any(|event| matches!(
         event,
@@ -3132,15 +3178,17 @@ fn a_finished_set_missing_a_whole_volume_is_not_complete_until_it_is_written() {
             }
 
             let status = extraction.finish().unwrap();
-            assert!(
-                !status.complete && status.needs_repair,
+            assert_eq!(
+                status.state,
+                SetState::NeedsRepair,
                 "{version:?} without volume {missing}: {status:?}"
             );
 
             open(missing).write_at(0, &volumes[missing]).unwrap();
             let status = extraction.status();
-            assert!(
-                status.complete && !status.needs_repair,
+            assert_eq!(
+                status.state,
+                SetState::Complete,
                 "{version:?} given volume {missing}: {status:?}"
             );
             assert_eq!(tree(&set.out()), set.expected());
@@ -3166,7 +3214,7 @@ fn a_volume_nothing_was_written_to_keeps_a_finished_set_open() {
 
     let status = extraction.finish().unwrap();
 
-    assert!(!status.complete && status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::NeedsRepair, "{status:?}");
 }
 
 #[test]
@@ -3196,7 +3244,7 @@ fn a_volume_number_past_any_set_leaves_the_set_unfinished() {
         Some(u64::MAX)
     );
     let status = extraction.finish().unwrap();
-    assert!(!status.complete && status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::NeedsRepair, "{status:?}");
 }
 
 #[test]
@@ -3241,7 +3289,11 @@ fn a_failed_write_strands_nothing_it_made_placeable() {
                 .unwrap();
 
             let status = extraction.status();
-            assert!(status.complete, "encrypted {encrypted}: {status:?}");
+            assert_eq!(
+                status.state,
+                SetState::Complete,
+                "encrypted {encrypted}: {status:?}"
+            );
             assert_eq!(tree(&set.out()), set.expected());
         }
     }
@@ -3277,7 +3329,7 @@ fn held_bytes_that_fail_to_reach_an_output_are_tried_again_by_finish() {
 
     let status = extraction.finish().unwrap();
 
-    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -3310,7 +3362,12 @@ fn bytes_written_over_ones_a_failed_copy_still_holds_are_kept() {
 
     mapped[0].write_at(0, &volumes[0]).unwrap();
 
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -3338,7 +3395,7 @@ fn compressed_legacy_sets_are_extracted_whole_by_extract_rest() {
             extraction.extract_rest().unwrap();
 
             assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
-            assert!(extraction.status().complete, "{version:?}");
+            assert_eq!(extraction.status().state, SetState::Complete, "{version:?}");
         }
     }
 }
@@ -3401,16 +3458,20 @@ fn a_finished_set_the_map_stopped_in_needs_repair_only_where_bytes_are_missing()
 
             let status = extraction.finish().unwrap();
             assert!(status.stop.is_some());
-            assert_eq!(status.needs_repair, hole.is_some(), "{hole:?}: {status:?}");
+            assert_eq!(
+                status.state == SetState::NeedsRepair,
+                hole.is_some(),
+                "{hole:?}: {status:?}"
+            );
 
             if let Some((index, range)) = hole {
                 mapped[index]
                     .write_at(range.start as u64, &volumes[index][range])
                     .unwrap();
-                assert!(!extraction.status().needs_repair);
+                assert_ne!(extraction.status().state, SetState::NeedsRepair);
             }
             extraction.extract_rest().unwrap();
-            assert!(!extraction.status().needs_repair);
+            assert_ne!(extraction.status().state, SetState::NeedsRepair);
             assert_eq!(tree(&set.out()), set.expected());
         }
     }
@@ -3597,7 +3658,7 @@ fn extract_while_arriving(set: &Set, piece: usize, seed: u64, writers: usize, th
         assert!(!paths.is_empty());
     });
     let status = extraction.finish().unwrap();
-    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert!(
         tree(&set.out()) == set.expected(),
         "piece {piece}, seed {seed}, {writers} writers, {threads} threads"
@@ -3738,7 +3799,7 @@ fn extract_rest_waits_for_volumes_added_and_written_after_it_is_called() {
         rest.join().unwrap().unwrap();
     });
 
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -3774,7 +3835,7 @@ fn members_mapped_after_ones_that_were_not_are_left_where_they_are() {
 
         let paths = extraction.extract_rest().unwrap().paths;
 
-        assert!(extraction.status().complete, "seed {seed}");
+        assert_eq!(extraction.status().state, SetState::Complete, "seed {seed}");
         assert_eq!(tree(&set.out()), set.expected(), "seed {seed}");
         assert_eq!(paths.len() + mapped_before, members.len(), "seed {seed}");
     }
@@ -3840,6 +3901,24 @@ fn extracted_files(set: &Set, extraction: &MappedExtraction) -> Vec<PathBuf> {
 }
 
 #[test]
+fn a_set_that_extract_rest_is_for_is_stopped_until_that_returns() {
+    for set in stopping_sets() {
+        let (extraction, mapped) = set.open();
+        assert_eq!(extraction.status().state, SetState::Waiting);
+        for (volume, bytes) in mapped.iter().zip(&set.volumes) {
+            volume.write_at(0, bytes).unwrap();
+        }
+        let status = extraction.status();
+        assert_eq!(status.state, SetState::Stopped, "{:?}", status.stop);
+        assert_eq!(extraction.finish().unwrap().state, SetState::Stopped);
+
+        extraction.extract_rest().unwrap();
+
+        assert_eq!(extraction.status().state, SetState::Complete);
+    }
+}
+
+#[test]
 fn finishing_ends_a_decode_that_waits_and_it_can_be_done_again() {
     for set in stopping_sets() {
         let (extraction, mapped) = set.open();
@@ -3874,7 +3953,7 @@ fn finishing_ends_a_decode_that_waits_and_it_can_be_done_again() {
             .unwrap();
         extraction.extract_rest().unwrap();
 
-        assert!(extraction.status().complete);
+        assert_eq!(extraction.status().state, SetState::Complete);
         assert_eq!(tree(&set.out()), set.expected());
         assert!(extraction.extract_rest().is_err());
         extraction.close(false).unwrap();
@@ -3909,7 +3988,7 @@ fn a_damaged_member_past_the_stop_is_named_and_extracts_once_repaired() {
             .write_at(at as u64, &set.volumes[index][at..=at])
             .unwrap();
         extraction.extract_rest().unwrap();
-        assert!(extraction.status().complete);
+        assert_eq!(extraction.status().state, SetState::Complete);
         assert_eq!(tree(&set.out()), set.expected());
     }
 }
@@ -3960,7 +4039,7 @@ fn what_a_decode_cut_off_by_a_crash_put_in_place_is_extracted_again() {
         set.write_unreceived(&mapped, &whole);
         extraction.extract_rest().unwrap();
 
-        assert!(extraction.status().complete);
+        assert_eq!(extraction.status().state, SetState::Complete);
         assert_eq!(fs::read(set.out().join("mine.txt")).unwrap(), b"mine");
         fs::remove_file(set.out().join("mine.txt")).unwrap();
         assert_eq!(tree(&set.out()), set.expected());
@@ -3997,15 +4076,15 @@ fn a_stopped_set_missing_a_whole_volume_needs_repair_until_it_is_written() {
             }
 
             let status = extraction.finish().unwrap();
-            assert!(status.needs_repair, "{case}: {status:?}");
+            assert_eq!(status.state, SetState::NeedsRepair, "{case}: {status:?}");
             assert!(extraction.extract_rest().is_err(), "{case}");
-            assert!(!extraction.status().complete, "{case}");
+            assert_ne!(extraction.status().state, SetState::Complete, "{case}");
 
             open(missing).write_at(0, &volumes[missing]).unwrap();
             let status = extraction.status();
-            assert!(!status.needs_repair, "{case}: {status:?}");
+            assert_ne!(status.state, SetState::NeedsRepair, "{case}: {status:?}");
             extraction.extract_rest().unwrap();
-            assert!(extraction.status().complete, "{case}");
+            assert_eq!(extraction.status().state, SetState::Complete, "{case}");
             assert_eq!(tree(&set.out()), set.expected(), "{case}");
         }
     }
@@ -4053,7 +4132,11 @@ fn a_member_whose_data_is_not_its_declared_size_fails_as_extractall_refuses_it()
             let status = extraction.finish().unwrap();
             assert_eq!(status.members[0].member.size, u64::from(declared));
             assert_eq!(status.members[0].state, MemberState::Failed, "{version:?}");
-            assert!(!status.complete, "{version:?} declaring {declared}");
+            assert_ne!(
+                status.state,
+                SetState::Complete,
+                "{version:?} declaring {declared}"
+            );
             assert!(tree(&set.out()).is_empty(), "{version:?} {declared}");
 
             let archive = crate::ArchiveReader::read_owned(volume).unwrap();
@@ -4100,13 +4183,13 @@ fn extract_rest_that_met_damage_extracts_the_rest_once_it_is_repaired() {
 
         assert!(extraction.extract_rest().is_err());
         assert_eq!(files(), before, "{order:?}");
-        assert!(!extraction.status().complete);
+        assert_ne!(extraction.status().state, SetState::Complete);
 
         mapped[last]
             .write_at(at as u64, &volumes[last][at..at + 1])
             .unwrap();
         extraction.extract_rest().unwrap();
-        assert!(extraction.status().complete);
+        assert_eq!(extraction.status().state, SetState::Complete);
         assert_eq!(tree(&set.out()), set.expected(), "{order:?}");
     }
 }
@@ -4148,7 +4231,12 @@ fn check_restart_after_repairing_part_of_a_write(set: &Set) {
     mapped[0]
         .write_at(hole.start as u64, &volume[hole])
         .unwrap();
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -4246,7 +4334,7 @@ fn data_decrypted_with_a_wrong_password_is_not_received_after_a_restart_with_the
     {
         let (extraction, mapped) = set.open();
         set.write(&mapped, &order);
-        assert!(extraction.finish().unwrap().needs_repair);
+        assert_eq!(extraction.finish().unwrap().state, SetState::NeedsRepair);
         extraction.close(false).unwrap();
     }
 
@@ -4265,7 +4353,7 @@ fn data_decrypted_with_a_wrong_password_is_not_received_after_a_restart_with_the
     set.write_unreceived(&mapped, &order);
 
     let status = extraction.finish().unwrap();
-    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -4315,7 +4403,12 @@ fn check_a_write_landing_during_a_copy(set: &Set) {
             assert!(read == expected, "{newer:?}, budget {budget}");
 
             mapped[0].write_at(data as u64, &volume[data..]).unwrap();
-            assert!(extraction.status().complete, "{:?}", extraction.status());
+            assert_eq!(
+                extraction.status().state,
+                SetState::Complete,
+                "{:?}",
+                extraction.status()
+            );
             assert_eq!(tree(&set.out()), extracted);
         }
     }
@@ -4389,7 +4482,11 @@ fn writers_racing_a_copy_of_older_bytes_are_never_undone() {
             });
 
             let status = extraction.finish().unwrap();
-            assert!(status.complete, "{threads} threads, {seed}: {status:?}");
+            assert_eq!(
+                status.state,
+                SetState::Complete,
+                "{threads} threads, {seed}: {status:?}"
+            );
             assert_eq!(tree(&set.out()), set.expected());
         }
     }
@@ -4426,11 +4523,11 @@ fn a_member_named_into_the_temporary_directory_is_refused() {
         }
 
         let status = extraction.finish().unwrap();
-        assert!(!status.complete, "{name}: {status:?}");
+        assert_ne!(status.state, SetState::Complete, "{name}: {status:?}");
         let unsafe_path = |error: &Error| matches!(error.root_cause(), Error::UnsafePath(_));
         if compressed {
             assert!(unsafe_path(&extraction.extract_rest().unwrap_err()));
-            assert!(!extraction.status().complete);
+            assert_ne!(extraction.status().state, SetState::Complete);
         } else {
             let events = extraction.events();
             assert!(
@@ -4483,7 +4580,11 @@ fn a_member_named_into_the_temporary_directory_is_refused_in_a_volume_still_to_a
             matches!(refused.root_cause(), Error::UnsafePath(_)),
             "{name}: {refused}"
         );
-        assert!(!extraction.finish().unwrap().complete, "{name}");
+        assert_ne!(
+            extraction.finish().unwrap().state,
+            SetState::Complete,
+            "{name}"
+        );
     }
 }
 
@@ -4514,7 +4615,7 @@ fn a_link_named_into_the_temporary_directory_is_refused() {
 
     let status = extraction.finish().unwrap();
 
-    assert!(!status.complete, "{status:?}");
+    assert_ne!(status.state, SetState::Complete, "{status:?}");
     assert!(set.out().join("one.bin").exists());
     assert!(fs::symlink_metadata(set.out().join(TEMPORARY_DIR).join("way")).is_err());
 }
@@ -4547,7 +4648,7 @@ fn an_adoption_that_failed_can_be_asked_for_again() {
         }
 
         let status = extraction.finish().unwrap();
-        assert!(status.complete && !status.needs_repair, "{status:?}");
+        assert_eq!(status.state, SetState::Complete, "{status:?}");
         assert_eq!(tree(&set.out()), set.expected());
     }
 }
@@ -4566,7 +4667,7 @@ fn a_volume_whose_file_is_missing_leaves_the_set_without_it() {
         .is_err());
 
     set.write(&mapped, &pieces(&volumes, 700));
-    assert!(extraction.finish().unwrap().complete);
+    assert_eq!(extraction.finish().unwrap().state, SetState::Complete);
 }
 
 fn check_repair_writes_verify_once(set: &Set) {
@@ -4605,7 +4706,7 @@ fn check_repair_writes_verify_once(set: &Set) {
         matches!(events[..], [MappedEvent::MemberVerified { .. }]),
         "{events:?}"
     );
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -4675,7 +4776,8 @@ fn another_spelling_of_the_temporary_directory_is_refused_where_it_is_the_same_o
 
     mapped[0].write_at(0, &set.volumes[0]).unwrap();
 
-    assert_eq!(extraction.finish().unwrap().complete, !same);
+    let state = extraction.finish().unwrap().state;
+    assert_eq!(state == SetState::Complete, !same);
 }
 
 #[test]
@@ -4705,7 +4807,12 @@ fn a_file_shorter_than_what_is_said_to_be_present_is_not_adopted() {
     }
     set.write(&mapped, &rest);
 
-    assert!(extraction.status().complete, "{:?}", extraction.status());
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -4753,7 +4860,7 @@ fn check_a_repair_landing_in_a_restart(set: &Set, password_at_first: bool) {
 
         assert!(read_back(&mapped, second.len()) == *second, "{queued}");
         let status = extraction.finish().unwrap();
-        assert!(status.complete, "{queued}: {status:?}");
+        assert_eq!(status.state, SetState::Complete, "{queued}: {status:?}");
         assert_eq!(tree(&set.out()), expected);
     }
 }
@@ -4856,7 +4963,11 @@ fn check_repairs_racing_a_restart(set: &Set, seeds: Range<u64>) {
             });
 
             let status = extraction.finish().unwrap();
-            assert!(status.complete, "{threads} threads, {seed}: {status:?}");
+            assert_eq!(
+                status.state,
+                SetState::Complete,
+                "{threads} threads, {seed}: {status:?}"
+            );
             assert_eq!(tree(&set.out()), expected, "{threads} threads, {seed}");
         }
     }
@@ -4894,7 +5005,7 @@ fn a_write_past_the_largest_offset_is_refused_and_leaves_the_set_as_it_was() {
     assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(mapped[0].size(), 0);
     set.write(&mapped, &pieces(&volumes, 700));
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -5003,7 +5114,7 @@ fn a_set_whose_last_volumes_never_come_is_not_extracted_as_if_it_ended_there() {
                 for (volume, bytes) in mapped.iter().zip(&volumes[..present]) {
                     volume.write_at(0, bytes).unwrap();
                 }
-                assert!(extraction.finish().unwrap().needs_repair);
+                assert_eq!(extraction.finish().unwrap().state, SetState::NeedsRepair);
 
                 let error = extraction.extract_rest().unwrap_err();
 
@@ -5011,12 +5122,12 @@ fn a_set_whose_last_volumes_never_come_is_not_extracted_as_if_it_ended_there() {
                     matches!(error.root_cause(), Error::MissingVolume),
                     "{error:?}"
                 );
-                assert!(!extraction.status().complete);
+                assert_ne!(extraction.status().state, SetState::Complete);
                 for (volume, bytes) in mapped.iter().zip(&volumes).skip(present) {
                     volume.write_at(0, bytes).unwrap();
                 }
                 extraction.extract_rest().unwrap();
-                assert!(extraction.status().complete);
+                assert_eq!(extraction.status().state, SetState::Complete);
                 assert_eq!(tree(&set.out()), set.expected());
             }
         }
@@ -5075,7 +5186,7 @@ fn a_file_put_in_place_of_one_a_crash_left_is_never_removed() {
     assert_eq!(fs::read(&theirs).unwrap(), b"another's");
     fs::remove_file(&theirs).unwrap();
     extraction.extract_rest().unwrap();
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -5127,7 +5238,7 @@ fn what_a_decode_cut_off_by_a_crash_staged_is_removed() {
     let (extraction, mapped) = set.open();
     set.write_unreceived(&mapped, &pieces(&volumes, 1 << 20));
     extraction.extract_rest().unwrap();
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(temporaries(&set), 0);
     assert_eq!(tree(&set.out()), set.expected());
 }
@@ -5145,11 +5256,11 @@ fn a_set_whose_rest_is_extracted_needs_repair_while_a_mapped_member_lacks_bytes(
     extraction.extract_rest().unwrap();
 
     let status = extraction.finish().unwrap();
-    assert!(!status.complete && status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::NeedsRepair, "{status:?}");
 
     set.write(&mapped, &[(0, 1000, 100)]);
     let status = extraction.status();
-    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -5238,7 +5349,7 @@ fn a_link_past_the_stop_waits_for_the_mapped_member_it_names() {
                 .unwrap();
         })
         .unwrap();
-        assert!(extraction.status().complete, "{link}");
+        assert_eq!(extraction.status().state, SetState::Complete, "{link}");
         assert_extracted_as_extractall_does(&set, link);
         extraction.close(false).unwrap();
 
@@ -5322,7 +5433,7 @@ fn a_damaged_header_past_the_stop_ends_the_wait_for_it_and_extracts_once_repaire
                 .write_at(at, &volumes[index][at as usize..][..1])
                 .unwrap();
             extraction.extract_rest().unwrap();
-            assert!(extraction.status().complete);
+            assert_eq!(extraction.status().state, SetState::Complete);
             assert_eq!(tree(&set.out()), set.expected());
         }
     }
@@ -5355,7 +5466,7 @@ fn a_damaged_header_repaired_before_the_decode_comes_to_it_is_no_error() {
         mapped[late].write_at(0, &volumes[late]).unwrap();
     })
     .unwrap();
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -5390,7 +5501,11 @@ fn a_link_before_the_stop_is_made_while_a_later_volume_has_part_of_a_header() {
             }
         })
         .unwrap();
-        assert!(extraction.status().complete, "cut at {cut}");
+        assert_eq!(
+            extraction.status().state,
+            SetState::Complete,
+            "cut at {cut}"
+        );
         assert_extracted_as_extractall_does(&set, "cut header");
     }
 }
@@ -5430,7 +5545,11 @@ fn volumes_misnamed_for_one_another_are_extracted_in_their_order_while_they_arri
             }
         })
         .unwrap();
-        assert!(extraction.finish().unwrap().complete, "sized {sized}");
+        assert_eq!(
+            extraction.finish().unwrap().state,
+            SetState::Complete,
+            "sized {sized}"
+        );
         for (name, data) in &members {
             assert_eq!(fs::read(set.out().join(name)).unwrap(), *data);
         }
@@ -5460,7 +5579,7 @@ fn a_size_that_says_where_a_volume_ends_wakes_a_decode_that_waits_for_it() {
         extraction.finish().unwrap();
     })
     .unwrap();
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -5485,7 +5604,7 @@ fn a_directory_keeps_its_time_when_a_mapped_member_in_it_ends_after_the_rest() {
             extraction.finish().unwrap();
         }
         set.write(&mapped, &[(0, 1000, 100)]);
-        assert!(extraction.status().complete);
+        assert_eq!(extraction.status().state, SetState::Complete);
         assert_eq!(tree(&set.out()), set.expected(), "finish {finish}");
     }
 }
@@ -5551,7 +5670,7 @@ fn a_journal_that_cannot_be_removed_is_no_failure_of_what_extract_rest_did() {
     });
     allow(0o700);
     ended.unwrap();
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
     extraction.close(false).unwrap();
     assert_eq!(set.volume_files_left(), 0);
@@ -5600,11 +5719,11 @@ fn a_mapped_member_that_starts_to_arrive_after_the_rest_is_still_put_in_place() 
         .write_at(data.end as u64, &volumes[0][data.end..])
         .unwrap();
     extraction.extract_rest().unwrap();
-    assert!(!extraction.status().complete);
+    assert_ne!(extraction.status().state, SetState::Complete);
     mapped[0]
         .write_at(data.start as u64, &volumes[0][data])
         .unwrap();
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -5638,7 +5757,7 @@ impl<'s> Sharing<'s> {
             self.extraction.extract_rest().unwrap();
         }
         let status = self.extraction.status();
-        assert!(status.complete, "{status:?}");
+        assert_eq!(status.state, SetState::Complete, "{status:?}");
         self.extraction.close(false).unwrap();
     }
 }
@@ -5832,7 +5951,11 @@ fn what_a_set_keeps_while_it_downloads_is_open_only_to_its_owner() {
         assert_eq!(open_to_others(kept), Vec::<PathBuf>::new(), "{case}");
 
         mapped[last].write_at(0, signature).unwrap();
-        assert!(sharing.extraction.status().complete, "{case}");
+        assert_eq!(
+            sharing.extraction.status().state,
+            SetState::Complete,
+            "{case}"
+        );
         assert_eq!(tree(&set.out()), set.expected(), "{case}");
     }
 }
@@ -5865,7 +5988,7 @@ fn a_restart_closes_to_others_what_an_earlier_version_left_open() {
     // The caller's own directory keeps the mode it gave it.
     assert_eq!(mode(&fs::metadata(set.admin()).unwrap()), 0o755);
     set.write_unreceived(&mapped, &order);
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -5930,7 +6053,7 @@ fn closing_without_remove_or_once_complete_leaves_later_writes_as_they_were() {
     set.write(&mapped, &order[..order.len() / 2]);
     extraction.close(false).unwrap();
     set.write(&mapped, &order[order.len() / 2..]);
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
 
     extraction.close(true).unwrap();
     set.write(&mapped, &order);
@@ -6124,7 +6247,7 @@ fn times_and_modes_are_restored_only_where_extractall_would() {
             if extraction.finish().unwrap().stop.is_some() {
                 extraction.extract_rest().unwrap();
             }
-            assert!(extraction.status().complete, "{case}");
+            assert_eq!(extraction.status().state, SetState::Complete, "{case}");
 
             let extracted = tree(&set.out());
             let expected = set.expected_with(times, modes);
@@ -6252,8 +6375,9 @@ fn a_stray_volume_leaves_the_set_to_extract_as_extractall_does() {
                     write_with_stray(&set, &mapped, (&volume, &stray), offered, threads);
 
                     let status = extraction.status();
-                    assert!(status.complete, "{case}: {status:?}");
-                    assert!(!status.needs_repair && status.stop.is_none(), "{case}");
+                    assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
+                    assert_ne!(status.state, SetState::NeedsRepair, "{case}");
+                    assert_eq!(status.stop, None, "{case}");
                     assert_eq!(status.held, 0, "{case}");
                     let left_out: Vec<_> = status.left_out.iter().map(|(id, _)| *id).collect();
                     assert_eq!(left_out, [volume.id()], "{case}");
@@ -6301,10 +6425,7 @@ fn a_set_that_stops_is_extracted_while_it_arrives_with_a_stray_volume() {
                     });
 
                     let status = extraction.finish().unwrap();
-                    assert!(
-                        status.complete && !status.needs_repair,
-                        "{case}: {status:?}"
-                    );
+                    assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
                     let left_out: Vec<_> = status.left_out.iter().map(|(id, _)| *id).collect();
                     assert_eq!(left_out, [volume.id()], "{case}");
                     assert!(without_strays(tree(&set.out())) == expected, "{case}");
@@ -6343,7 +6464,7 @@ fn extract_rest_waits_for_the_volume_whose_place_a_stray_volume_took() {
     })
     .unwrap();
 
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -6375,7 +6496,7 @@ fn extract_rest_starts_over_once_a_volume_it_took_proves_a_stray() {
     })
     .unwrap();
 
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert!(without_strays(tree(&set.out())) == set.expected());
 }
 
@@ -6400,7 +6521,7 @@ fn of_two_copies_of_a_volume_past_a_stop_the_one_that_came_later_is_left_out() {
     assert_eq!(extraction.status().left_out, left_out);
     extraction.extract_rest().unwrap();
     let status = extraction.status();
-    assert!(status.complete, "{status:?}");
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
     assert_eq!(status.left_out, left_out);
     assert_eq!(tree(&set.out()), set.expected());
 }
@@ -6437,7 +6558,7 @@ fn a_header_refused_past_a_stop_is_read_again_once_it_is_repaired() {
         .unwrap();
 
     extraction.extract_rest().unwrap();
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -6455,13 +6576,18 @@ fn a_stray_volume_only_part_of_which_came_needs_no_repair() {
             set.write(&mapped, &pieces(&volumes, 700));
 
             let status = extraction.finish().unwrap();
-            assert!(!status.needs_repair, "{store}, {what}: {status:?}");
+            assert_ne!(
+                status.state,
+                SetState::NeedsRepair,
+                "{store}, {what}: {status:?}"
+            );
             if !store {
                 extraction.extract_rest().unwrap();
             }
             let status = extraction.status();
-            assert!(
-                status.complete && !status.needs_repair,
+            assert_eq!(
+                status.state,
+                SetState::Complete,
                 "{store}, {what}: {status:?}"
             );
             assert!(
@@ -6481,7 +6607,7 @@ fn bytes_of_a_stray_volume_written_after_the_set_is_complete_are_kept() {
     extraction.set_hold_budget(1000);
     volume.write_at(0, &stray[..500]).unwrap();
     set.write(&mapped, &pieces(&volumes, 700));
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
 
     volume.write_at(500, &stray[500..]).unwrap();
     assert!(read_back(&volume, stray.len()) == stray);
@@ -6515,7 +6641,8 @@ fn closing_lets_go_of_a_stray_volume_and_refuses_more_of_it() {
         if finish {
             extraction.finish().unwrap();
         }
-        assert_eq!(extraction.status().complete, whole, "{case}");
+        let state = extraction.status().state;
+        assert_eq!(state == SetState::Complete, whole, "{case}");
 
         extraction.close(remove).unwrap();
 
@@ -6536,7 +6663,7 @@ fn a_journal_made_since_a_set_was_complete_outlives_its_closing() {
     let set = Set::new("mapped-journal-again", volumes.clone(), names(&volumes));
     let (extraction, mapped) = set.open();
     set.write(&mapped, &pieces(&volumes, 700));
-    assert!(extraction.status().complete);
+    assert_eq!(extraction.status().state, SetState::Complete);
     let (_again, _volumes) = set.open();
     let journals = set.volume_files_left();
     assert_eq!(journals, volumes.len());
@@ -6563,8 +6690,9 @@ fn a_volume_damaged_at_its_start_needs_a_repair_and_is_taken_in_after_it() {
                 mapped[index].write_at(0, &bytes).unwrap();
             }
             let status = extraction.finish().unwrap();
-            assert!(
-                !status.complete && status.needs_repair,
+            assert_eq!(
+                status.state,
+                SetState::NeedsRepair,
                 "{store}, {damaged}: {status:?}"
             );
             if !store {
@@ -6576,8 +6704,9 @@ fn a_volume_damaged_at_its_start_needs_a_repair_and_is_taken_in_after_it() {
                 extraction.extract_rest().unwrap();
             }
             let status = extraction.status();
-            assert!(
-                status.complete && !status.needs_repair,
+            assert_eq!(
+                status.state,
+                SetState::Complete,
                 "{store}, {damaged}: {status:?}"
             );
             assert_eq!(status.left_out, []);
@@ -6611,7 +6740,11 @@ fn a_set_restarted_with_its_stray_volume_carries_on() {
             write_with_stray(&set, &mapped, (&volume, &stray), second, 1);
 
             let status = extraction.status();
-            assert!(status.complete, "{what}, order {order}: {status:?}");
+            assert_eq!(
+                status.state,
+                SetState::Complete,
+                "{what}, order {order}: {status:?}"
+            );
             assert!(
                 without_strays(tree(&set.out())) == expected,
                 "{what}, order {order}"
@@ -6662,7 +6795,7 @@ fn a_stray_volume_is_left_out_of_an_encrypted_set() {
                 write_with_stray(&set, &mapped, (&volume, &stray), offered, 2);
 
                 let status = extraction.status();
-                assert!(status.complete, "{case}: {status:?}");
+                assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
                 assert!(without_strays(tree(&set.out())) == expected, "{case}");
                 assert!(read_back(&volume, stray.len()) == stray, "{case}");
                 extraction.close(false).unwrap();

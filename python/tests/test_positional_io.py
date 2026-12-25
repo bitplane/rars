@@ -147,4 +147,4 @@ def test_a_write_that_landed_tells_held_bytes_that_did_not_from_its_own(tmp_path
 
     unblock()
     assert write_at(entries[0], start, volumes[0][start:])[0] == 0
-    assert extraction.finish().complete
+    assert extraction.finish().state == "complete"
