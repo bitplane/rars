@@ -10,7 +10,7 @@ use crate::volume_map::{
 use crate::Error;
 use encrypted::CipherView;
 use files::{
-    create_in, make_dir, make_private, once_gone, read_at, remove_dir_if_present,
+    create_at, make_dir, make_private, once_gone, read_at, remove_dir_if_present,
     remove_if_present, reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
 };
 use hold::{Data, Hold};
@@ -191,6 +191,9 @@ struct Shared {
     // Between a read finding where its bytes are and reading them.
     #[cfg(test)]
     during_read: Interruption,
+    // Between making something in a directory sets share and looking for it there.
+    #[cfg(test)]
+    during_create: Interruption,
 }
 
 #[cfg(test)]
@@ -425,6 +428,8 @@ impl MappedExtraction {
                 before_work: Mutex::default(),
                 #[cfg(test)]
                 during_read: Mutex::default(),
+                #[cfg(test)]
+                during_create: Mutex::default(),
             }),
         })
     }
@@ -515,7 +520,9 @@ impl MappedExtraction {
             }
             state.journal_free(journal_path)?;
         }
-        let (mut journal, records) = create_in(&self.shared.admin, || Journal::open(journal_path))?;
+        let (mut journal, records) = self
+            .shared
+            .create_at(journal_path, || Journal::open(journal_path))?;
         let hold = Hold::new(self.shared.admin_path(path, SPILL_SUFFIX)?)?;
         let mut state = self.shared.lock();
         if state.is_removed() {
@@ -657,7 +664,7 @@ impl MappedExtraction {
         // What a run cut off by a crash left.
         shared.remove_listed(&listed)?;
         remove_dir_if_present(&staged)?;
-        create_in(&shared.temporary, || fs::create_dir(&staged))?;
+        shared.create_at(&staged, || fs::create_dir(&staged))?;
         let mut list = with_create_mode(PRIVATE)
             .write(true)
             .create(true)
@@ -1121,6 +1128,15 @@ impl Shared {
                 .is_some_and(|target| !self.lock().is_current(target)),
             _ => false,
         }
+    }
+
+    fn create_at<T>(&self, path: &Path, create: impl Fn() -> io::Result<T>) -> io::Result<T> {
+        create_at(path, || {
+            let made = create()?;
+            #[cfg(test)]
+            run_once(&self.during_create);
+            Ok(made)
+        })
     }
 
     fn journal_path(&self, path: &Path) -> crate::Result<PathBuf> {
@@ -2684,7 +2700,7 @@ impl State {
         options.read(true).write(true);
         let open = || options.clone().create_new(create).open(&path);
         let opened = if create {
-            create_in(&shared.temporary, open)
+            shared.create_at(&path, open)
         } else {
             once_gone(open)
         };
@@ -2700,6 +2716,11 @@ impl State {
             Err(error) => return Err(error),
         };
         let output = self.outputs.entry(member).or_default();
+        if created {
+            // What was written went with the one before it, if that is gone.
+            output.written = RangeSet::default();
+            output.checked_parts = 0;
+        }
         if output.written.is_empty() {
             output.crcs = Some(BTreeMap::new());
         }
@@ -2826,8 +2847,9 @@ impl State {
         // Again, now its directories exist: one made meanwhile could be a link.
         crate::filename::checked_output_path(&shared.out_dir, &relative)
             .map_err(|error| crate::output_staging::refused_output(error, &member.meta.name))?;
-        if !temporary.exists() {
-            create_in(&shared.temporary, || File::create(&temporary))?;
+        // Any other member without its output has lost its contents.
+        if contents_len(member) == 0 && !temporary.exists() {
+            shared.create_at(&temporary, || File::create(&temporary))?;
         }
         let path = publish_verified_output(
             &temporary,

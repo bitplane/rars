@@ -6005,6 +6005,126 @@ fn sets_come_and_go_in_one_output_directory() {
 }
 
 #[cfg(unix)]
+fn lose_the_next_made(extraction: &MappedExtraction) {
+    let temporary = extraction.shared.temporary.clone();
+    *extraction.shared.during_create.lock().unwrap() =
+        Some(Box::new(move || fs::remove_dir_all(temporary).unwrap()));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_output_lost_with_the_directory_it_was_made_in_is_made_again() {
+    for (case, data) in [("contents", contents(5000, 2)), ("empty", Vec::new())] {
+        let set = named_set("mapped-shared-lost", "a", &[("a.bin", data)]);
+        let (extraction, mapped) = set.open();
+        lose_the_next_made(&extraction);
+
+        set.write(&mapped, &pieces(&set.volumes, 300));
+
+        assert!(extraction.shared.during_create.lock().unwrap().is_none());
+        let status = extraction.finish().unwrap();
+        let events = extraction.events();
+        assert!(status.complete, "{case}: {events:?}");
+        assert_eq!(tree(&set.out()), set.expected(), "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_journal_lost_with_the_directory_it_was_made_in_is_made_again() {
+    let set = named_set("mapped-journal-lost", "a", &[("a.bin", contents(5000, 2))]);
+    let order = pieces(&set.volumes, 300);
+    let (first, late) = order.split_at(order.len() / 2);
+    let sharing = Sharing::new(&set, &set.out(), None);
+    lose_the_next_made(&sharing.extraction);
+    let mapped = sharing.volumes();
+    set.write(&mapped, first);
+    let received = mapped[0].received();
+    sharing.extraction.close(false).unwrap();
+    drop((mapped, sharing));
+
+    let sharing = Sharing::new(&set, &set.out(), None);
+    let mapped = sharing.volumes();
+    assert_eq!(mapped[0].received(), received);
+    set.write(&mapped, late);
+    assert!(sharing.extraction.finish().unwrap().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[cfg(unix)]
+fn without_checksum(archive: &[u8], checksum: u32) -> Vec<u8> {
+    let mut blocks = rar5_blocks(archive).into_iter();
+    let start = blocks.find(|(kind, _)| *kind == 2).unwrap().1.start;
+    let mut archive = archive.to_vec();
+    let size = usize::from(archive[start + 4]);
+    let header = start + 5..start + 5 + size;
+    let stored = checksum.to_le_bytes();
+    let at = archive[header.clone()]
+        .windows(4)
+        .position(|window| window == stored);
+    let at = header.start + at.unwrap();
+
+    let block_flags = archive[header.start + 1];
+    let mut file_flags = header.start + 2;
+    for _ in 0..(block_flags & 3).count_ones() {
+        while archive[file_flags] & 0x80 != 0 {
+            file_flags += 1;
+        }
+        file_flags += 1;
+    }
+    archive[file_flags] &= !4;
+    archive[start + 4] -= 4;
+    archive.drain(at..at + 4);
+    let sealed = crc32(&archive[start + 4..header.end - 4]);
+    archive[start..start + 4].copy_from_slice(&sealed.to_le_bytes());
+    archive
+}
+
+// It has no checksum to fail, so only what was written can tell.
+#[cfg(unix)]
+#[test]
+fn a_member_whose_output_is_gone_is_verified_only_once_all_of_it_is_written_again() {
+    let data = contents(5000, 2);
+    let volume = build(
+        ArchiveVersion::Rar50,
+        &[("a.bin", data.clone())],
+        1 << 20,
+        |builder| builder,
+    );
+    let volume = without_checksum(&volume[0], crc32(&data));
+    let set = Set::new("mapped-output-gone", vec![volume], vec!["set.rar".into()]);
+    let (extraction, mapped) = set.open();
+    let order = pieces(&set.volumes, 3000);
+    let destination = set.out().join("a.bin");
+
+    set.write(&mapped, &order[..1]);
+    fs::remove_dir_all(set.out().join(TEMPORARY_DIR)).unwrap();
+    set.write(&mapped, &order[1..]);
+
+    let failed = |event: &MappedEvent| {
+        matches!(
+            event,
+            MappedEvent::MemberFailed {
+                reason: MemberFailure::Output(error),
+                ..
+            } if error.kind() == crate::ErrorKind::Io
+        )
+    };
+    let events = extraction.events();
+    assert!(events.iter().any(failed), "{events:?}");
+    assert!(!destination.exists());
+
+    set.write(&mapped, &order[1..]);
+    let status = extraction.finish().unwrap();
+    assert!(!status.complete && status.needs_repair, "{status:?}");
+    assert!(!destination.exists());
+
+    set.write(&mapped, &order[..1]);
+    assert!(extraction.finish().unwrap().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[cfg(unix)]
 #[test]
 fn sets_restarted_in_one_output_directory_each_find_the_links_they_made() {
     let linking = |name: &str| {
