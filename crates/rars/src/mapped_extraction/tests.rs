@@ -165,6 +165,10 @@ impl Set {
     }
 
     fn expected(&self) -> Tree {
+        self.expected_with(true, true)
+    }
+
+    fn expected_with(&self, restore_times: bool, restore_modes: bool) -> Tree {
         let plain = self.root.join("plain");
         fs::create_dir_all(&plain).unwrap();
         let archives: Vec<crate::Archive> = self
@@ -181,7 +185,9 @@ impl Set {
             })
             .collect();
         let expected = self.root.join("expected");
-        let mut options = crate::ExtractDirOptions::default();
+        let mut options = crate::ExtractDirOptions::default()
+            .with_restore_times(restore_times)
+            .with_restore_modes(restore_modes);
         options.read.password = self.password.as_deref();
         crate::extract_volumes_to_dir(&archives, &expected, &options).unwrap();
         tree(&expected)
@@ -5737,5 +5743,388 @@ fn sets_restarted_in_one_output_directory_each_find_the_links_they_made() {
             }
         });
         assert_eq!(links(&out).len(), 120);
+    }
+}
+
+#[cfg(unix)]
+fn owners_only(path: &Path) -> bool {
+    mode(&fs::symlink_metadata(path).unwrap()) & 0o077 == 0
+}
+
+#[cfg(unix)]
+fn open_to_others(dir: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir).unwrap();
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| !owners_only(path))
+        .collect()
+}
+
+// The first member records no mode, and the last one that only its owner may read.
+#[cfg(unix)]
+fn secret_set(case: &str) -> Set {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .volume_size(Some(2000));
+    let time = crate::Timestamp::from_unix_seconds(1_600_000_000);
+    for (name, len, mode) in [("plain.bin", 500, None), ("secret.bin", 9000, Some(0o400))] {
+        builder
+            .add_bytes(name.into(), contents(len, 1), Some(time), mode)
+            .unwrap();
+    }
+    let volumes = builder.build_volumes(None).unwrap();
+    let names = names(&volumes);
+    Set::new(case, volumes, names)
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_set_keeps_while_it_downloads_is_open_only_to_its_owner() {
+    for (own_admin, remade) in [(true, false), (true, true), (false, false), (false, true)] {
+        let set = secret_set("mapped-private");
+        let (admin, temporary) = (set.admin(), set.out().join(TEMPORARY_DIR));
+        let sharing = Sharing::new(&set, &set.out(), own_admin.then_some(&admin));
+        sharing.extraction.set_hold_budget(0);
+        if remade {
+            fs::remove_dir(&temporary).unwrap();
+        }
+        let mapped = sharing.volumes();
+        let last = set.volumes.len() - 1;
+        // Without its signature nothing of the last volume can be placed, so it is spilled.
+        let (signature, rest) = set.volumes[last].split_at(8);
+        for (volume, bytes) in mapped.iter().zip(&set.volumes[..last]) {
+            volume.write_at(0, bytes).unwrap();
+        }
+        mapped[last].write_at(8, rest).unwrap();
+
+        let kept = if own_admin { &admin } else { &temporary };
+        let count = |suffix: &str| {
+            let entries = fs::read_dir(kept).unwrap();
+            entries
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().ends_with(suffix)
+                })
+                .count()
+        };
+        assert_eq!(count(JOURNAL_SUFFIX), set.volumes.len());
+        assert_eq!(count(SPILL_SUFFIX), 1);
+        let case = format!("own admin {own_admin}, remade {remade}");
+        assert!(owners_only(&temporary), "{case}");
+        assert_eq!(open_to_others(&temporary), Vec::<PathBuf>::new(), "{case}");
+        assert_eq!(open_to_others(kept), Vec::<PathBuf>::new(), "{case}");
+
+        mapped[last].write_at(0, signature).unwrap();
+        assert!(sharing.extraction.status().complete, "{case}");
+        assert_eq!(tree(&set.out()), set.expected(), "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restart_closes_to_others_what_an_earlier_version_left_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let set = secret_set("mapped-private-restart");
+    let order = pieces(&set.volumes, 700);
+    let temporary = set.out().join(TEMPORARY_DIR);
+    {
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, &order[..order.len() / 2]);
+        extraction.close(false).unwrap();
+    }
+    let open_up = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for dir in [set.admin(), temporary.clone()] {
+        open_up(&dir, 0o755);
+        for entry in fs::read_dir(&dir).unwrap() {
+            open_up(&entry.unwrap().path(), 0o644);
+        }
+    }
+
+    let (extraction, mapped) = set.open();
+    assert!(owners_only(&temporary));
+    assert_eq!(open_to_others(&set.admin()), Vec::<PathBuf>::new());
+    // The caller's own directory keeps the mode it gave it.
+    assert_eq!(mode(&fs::metadata(set.admin()).unwrap()), 0o755);
+    set.write_unreceived(&mapped, &order);
+    assert!(extraction.status().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+fn assert_nothing_left(set: &Set, case: &str) {
+    assert_eq!(set.volume_files_left(), 0, "{case}");
+    assert!(!set.out().join(TEMPORARY_DIR).exists(), "{case}");
+}
+
+#[test]
+fn what_comes_after_closing_with_remove_is_refused_and_leaves_nothing() {
+    let volumes = rar5_set();
+    let order = shuffled(pieces(&volumes, 700), 3);
+    let (first, late) = order.split_at(order.len() / 2);
+    for own_admin in [true, false] {
+        let case = format!("own admin {own_admin}");
+        let set = Set::new("mapped-late", volumes.clone(), names(&volumes));
+        let admin = set.admin();
+        let sharing = Sharing::new(&set, &set.out(), own_admin.then_some(&admin));
+        sharing.extraction.set_hold_budget(0);
+        let mapped = sharing.volumes();
+        set.write(&mapped, first);
+        sharing.extraction.close(true).unwrap();
+        let put_in_place = tree(&set.out());
+
+        let wrote: Vec<_> = late
+            .iter()
+            .map(|&(volume, start, len)| {
+                let bytes = &volumes[volume][start as usize..][..len];
+                (
+                    start..start + len as u64,
+                    mapped[volume].write_at(start, bytes),
+                )
+            })
+            .collect();
+        let path = set.root.join("download").join("late.rar");
+        fs::write(&path, &volumes[0]).unwrap();
+        let whole = 0..volumes[0].len() as u64;
+        let added =
+            sharing
+                .extraction
+                .volume(&path, None, None, Some(std::slice::from_ref(&whole)));
+        for volume in &mapped {
+            volume.close();
+        }
+        let _ = sharing.extraction.finish();
+        assert_nothing_left(&set, &case);
+        assert_eq!(tree(&set.out()), put_in_place, "{case}");
+        for (range, wrote) in wrote {
+            assert_eq!(wrote.unwrap_err().range, range, "{case}");
+        }
+        assert!(added.is_err(), "{case}");
+        assert!(path.exists(), "{case}");
+    }
+}
+
+#[test]
+fn closing_without_remove_or_once_complete_leaves_later_writes_as_they_were() {
+    let volumes = rar5_set();
+    let order = pieces(&volumes, 700);
+    let set = Set::new("mapped-late-kept", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    set.write(&mapped, &order[..order.len() / 2]);
+    extraction.close(false).unwrap();
+    set.write(&mapped, &order[order.len() / 2..]);
+    assert!(extraction.status().complete);
+
+    extraction.close(true).unwrap();
+    set.write(&mapped, &order);
+    assert_nothing_left(&set, "complete");
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn closing_with_remove_during_a_write_leaves_nothing_of_it() {
+    let members = [
+        ("one.bin", contents(3000, 1)),
+        ("two.bin", contents(2000, 2)),
+    ];
+    let volumes = build(ArchiveVersion::Rar50, &members, 1 << 20, |builder| builder);
+    let second = {
+        let mut map = VolumeMap::new();
+        let id = map.add_volume(None);
+        map.offer(id, 0, &volumes[0]);
+        map.members()[1].parts[0].volume_offset as usize
+    };
+    // The second member's data is held until its header comes, and copied then.
+    for copying in [true, false] {
+        let case = if copying { "copying" } else { "to verify" };
+        let set = Set::new("mapped-close-during", volumes.clone(), names(&volumes));
+        let (extraction, mapped) = set.open();
+        mapped[0]
+            .write_at(second as u64, &volumes[0][second..])
+            .unwrap();
+        let closing = MappedExtraction {
+            shared: Arc::clone(&extraction.shared),
+        };
+        let shared = &extraction.shared;
+        let hook = if copying {
+            &shared.during_copy
+        } else {
+            &shared.before_work
+        };
+        *hook.lock().unwrap() = Some(Box::new(move || closing.close(true).unwrap()));
+        let _ = mapped[0].write_at(0, &volumes[0][..second]);
+
+        assert!(hook.lock().unwrap().is_none());
+        assert_nothing_left(&set, case);
+        assert_eq!(tree(&set.out()), Tree::new(), "{case}");
+        extraction.status();
+        assert_eq!(tree(&set.out()), Tree::new(), "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_with_remove_waits_for_links_being_made() {
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    for link in 0..200 {
+        let link = format!("link-{link}").into_bytes();
+        builder
+            .add_unix_symlink(link, b"one.bin".to_vec(), false, None, None)
+            .unwrap();
+    }
+    let volume = builder.to_bytes().unwrap();
+    let set = Set::new("mapped-close-links", vec![volume], vec!["set.rar".into()]);
+    let (extraction, mapped) = set.open();
+    let made = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| mapped[0].write_at(0, &set.volumes[0]));
+        // Not by listing the directory, which has what is being staged come and go.
+        let first = set.out().join("link-0");
+        while fs::symlink_metadata(&first).is_err() && !writer.is_finished() {
+            std::thread::yield_now();
+        }
+        extraction.close(true).unwrap();
+        links(&set.out())
+    });
+    assert!(!made.is_empty());
+    assert_eq!(links(&set.out()), made);
+    assert_nothing_left(&set, "links");
+}
+
+fn close_while_writing(set: &Set, own_admin: bool, seed: u64) {
+    let case = format!("own admin {own_admin}, seed {seed}");
+    let admin = set.admin();
+    let extraction = match &set.password {
+        Some(password) => MappedExtraction::with_password(
+            set.out(),
+            own_admin.then_some(admin.as_path()),
+            password,
+        ),
+        None => MappedExtraction::new(set.out(), own_admin.then_some(admin.as_path())),
+    }
+    .unwrap();
+    extraction.set_hold_budget(0);
+    let sharing = Sharing { set, extraction };
+    let mapped = sharing.volumes();
+    let order = shuffled(pieces(&set.volumes, 300), seed);
+    let until = order.len() * (seed as usize % 10) / 10;
+    let landed = std::sync::atomic::AtomicUsize::new(0);
+    let ordering = std::sync::atomic::Ordering::Relaxed;
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let (mapped, order, landed, case) = (&mapped, &order, &landed, &case);
+            scope.spawn(move || {
+                let mut refused = false;
+                for &(volume, start, len) in order.iter().skip(thread).step_by(4) {
+                    let bytes = &set.volumes[volume][start as usize..][..len];
+                    let wrote = mapped[volume].write_at(start, bytes);
+                    assert!(wrote.is_err() || !refused, "{case}");
+                    refused = wrote.is_err();
+                    landed.fetch_add(1, ordering);
+                }
+            });
+        }
+        while landed.load(ordering) < until {
+            std::thread::yield_now();
+        }
+        sharing.extraction.close(true).unwrap();
+    });
+    assert_nothing_left(set, &case);
+    let expected = set.expected();
+    for (path, (contents, ..)) in tree(&set.out()) {
+        assert!(contents == expected[&path].0, "{case}: {}", path.display());
+    }
+}
+
+#[test]
+fn writers_racing_a_close_with_remove_leave_only_whole_members() {
+    let volumes = rar5_set();
+    for seed in 0..60 {
+        let set = Set::new("mapped-race-close", volumes.clone(), names(&volumes));
+        close_while_writing(&set, seed % 2 == 0, seed);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_writers_racing_a_close_with_remove_leave_only_whole_members() {
+    let volumes = encrypted_set(ArchiveVersion::Rar50, 4000);
+    for seed in 0..30 {
+        let set = Set::new("mapped-race-close-aes", volumes.clone(), names(&volumes))
+            .with_password(PASSWORD);
+        close_while_writing(&set, seed % 2 == 0, seed);
+    }
+}
+
+#[test]
+fn volumes_added_while_closing_with_remove_leave_no_journal() {
+    for round in 0..60 {
+        let own_admin = round % 2 == 0;
+        let set = Set::new("mapped-race-volume", Vec::new(), Vec::new());
+        let admin = set.admin();
+        let out = set.out();
+        let extraction = MappedExtraction::new(&out, own_admin.then_some(admin.as_path())).unwrap();
+        let added = std::sync::atomic::AtomicUsize::new(0);
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        std::thread::scope(|scope| {
+            for thread in 0..3 {
+                let (extraction, set, added) = (&extraction, &set, &added);
+                scope.spawn(move || {
+                    let path = |index| set.root.join(format!("{thread}-{index}.rar"));
+                    let add = |index| extraction.volume(path(index), None, None, None);
+                    (0..).take_while(|&index| add(index).is_ok()).for_each(|_| {
+                        added.fetch_add(1, ordering);
+                    });
+                });
+            }
+            while added.load(ordering) < round {
+                std::thread::yield_now();
+            }
+            extraction.close(true).unwrap();
+        });
+        assert_nothing_left(&set, &format!("round {round}"));
+    }
+}
+
+#[test]
+fn times_and_modes_are_restored_only_where_extractall_would() {
+    // The second set stops, so its last members and directory come from `extract_rest`.
+    for (case, members) in [("stored", members()), ("stops", mixed_members())] {
+        let volumes = build(ArchiveVersion::Rar50, &members, 3000, |builder| {
+            builder.store(case == "stored")
+        });
+        for (times, modes) in [(true, false), (false, true), (false, false)] {
+            let case = format!("{case}, times {times}, modes {modes}");
+            let set = Set::new("mapped-restoring", volumes.clone(), names(&volumes));
+            let (extraction, mapped) = set.open();
+            extraction.set_restore_times(times);
+            extraction.set_restore_modes(modes);
+            let order = pieces(&volumes, 700);
+            let (last, rest) = order.split_last().unwrap();
+            set.write(&mapped, rest);
+            #[cfg(unix)]
+            assert!(owners_only(&set.out().join(TEMPORARY_DIR)), "{case}");
+            set.write(&mapped, std::slice::from_ref(last));
+            if extraction.finish().unwrap().stop.is_some() {
+                extraction.extract_rest().unwrap();
+            }
+            assert!(extraction.status().complete, "{case}");
+
+            let extracted = tree(&set.out());
+            let expected = set.expected_with(times, modes);
+            assert!(extracted.keys().eq(expected.keys()), "{case}");
+            let after_recorded =
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            for (path, (contents, time, mode)) in extracted {
+                let (their_contents, their_time, their_mode) = &expected[&path];
+                let path = path.display();
+                assert!(contents == *their_contents, "{case}: {path}");
+                assert_eq!(mode, *their_mode, "{case}: {path}");
+                if times {
+                    assert_eq!(time, *their_time, "{case}: {path}");
+                } else {
+                    assert!(time > after_recorded, "{case}: {path}");
+                }
+            }
+        }
     }
 }

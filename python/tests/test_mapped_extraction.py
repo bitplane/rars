@@ -1,5 +1,6 @@
 from pathlib import Path
 import gc
+import os
 import random
 import sys
 import threading
@@ -7,6 +8,7 @@ import time
 
 import pytest
 import rars
+from test_extract_modes import mode_of
 
 
 def contents(length, seed):
@@ -817,3 +819,34 @@ def test_finishing_ends_an_extract_rest_that_waits_and_it_can_be_called_again(tm
     extraction.close()
     with pytest.raises(ValueError):
         extraction.extract_rest()
+
+
+def extract_mixed(tmp_path, **options):
+    volumes, names = build(tmp_path, MIXED, level=3, volume_size=3000)
+    extraction = rars.MappedExtraction(tmp_path / "out", tmp_path / "admin", **options)
+    mapped = [extraction.volume(tmp_path / name) for name in names]
+    write_all(mapped, pieces(volumes, 400, 5))
+    # The set stops at a compressed member, so its last ones come from here.
+    extraction.extract_rest()
+    assert extraction.status().complete
+    return [tmp_path / "out" / name for name, _ in MIXED]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="modes are Unix only")
+@pytest.mark.parametrize("options, mode", [({}, 0o640), ({"restore_modes": False}, 0o644)])
+def test_restore_modes_works_as_in_extractall(tmp_path, options, mode):
+    umask = os.umask(0o022)
+    try:
+        paths = extract_mixed(tmp_path, **options)
+    finally:
+        os.umask(umask)
+    assert [mode_of(path) for path in paths] == [mode] * len(MIXED)
+
+
+@pytest.mark.parametrize("options, restored", [({}, True), ({"restore_times": False}, False)])
+def test_restore_times_works_as_in_extractall(tmp_path, options, restored):
+    paths = extract_mixed(tmp_path, **options)
+    recorded = [1_600_000_000 + index * 3600 for index in range(len(MIXED))]
+    assert [os.stat(path).st_mtime == time for path, time in zip(paths, recorded)] == [
+        restored
+    ] * len(MIXED)

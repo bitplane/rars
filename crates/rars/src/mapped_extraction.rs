@@ -1,20 +1,22 @@
 use crate::crc32::{crc32, crc32_combine};
 use crate::extract_engine::{restore_output_metadata, ExtractedOutput};
-use crate::output_staging::{publish_verified_output, OverwritePolicy, RenameCounters};
+use crate::output_staging::{
+    publish_verified_output, with_create_mode, OverwritePolicy, RenameCounters,
+};
 use crate::volume_map::{
     MappedMember, MemberChecksum, MemberId, Place, Segment, StopReason, VolumeId, VolumeMap,
 };
 use crate::Error;
 use encrypted::CipherView;
 use files::{
-    create_in, make_dir, read_at, remove_dir_if_present, remove_if_present, reserve_space,
-    write_all_at, RESERVATION_GROWS,
+    create_in, make_dir, make_private, read_at, remove_dir_if_present, remove_if_present,
+    reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
 };
 use hold::{Data, Hold};
 use journal::{Journal, Payloads, Record};
 use ranges::{RangeSet, Runs};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -156,6 +158,8 @@ struct Shared {
     temporary: PathBuf,
     // Held bytes past this many in memory are spilled.
     budget: crate::atomic64::AtomicU64,
+    restore_times: std::sync::atomic::AtomicBool,
+    restore_modes: std::sync::atomic::AtomicBool,
     password: Option<Password>,
     #[cfg(feature = "encryption")]
     keys: crate::key_cache::KeyCache,
@@ -211,7 +215,8 @@ struct State {
     finished: bool,
     closed: bool,
     complete: bool,
-    // The journals are deleted: on completion while volumes arrive, else on `close`.
+    // The journals are deleted: on completion while volumes arrive, else on `close`. If the set
+    // is not `complete`, so are its temporary outputs, and nothing may be made in their place.
     released: bool,
     // A stop no longer keeps the set open once `extract_rest` has extracted past it.
     extracted_rest: bool,
@@ -357,6 +362,7 @@ impl MappedExtraction {
         fs::create_dir_all(&out_dir)?;
         let temporary = crate::filename::checked_output_path(&out_dir, Path::new(TEMPORARY_DIR))?;
         make_dir(&temporary)?;
+        make_private(&temporary);
         if let Some(admin) = admin {
             fs::create_dir_all(admin)?;
         }
@@ -367,6 +373,8 @@ impl MappedExtraction {
                 admin: admin.to_path_buf(),
                 temporary,
                 budget: crate::atomic64::AtomicU64::new(DEFAULT_HOLD_BUDGET),
+                restore_times: true.into(),
+                restore_modes: true.into(),
                 password: password.map(Password::new),
                 #[cfg(feature = "encryption")]
                 keys: crate::key_cache::KeyCache::default(),
@@ -468,10 +476,21 @@ impl MappedExtraction {
         hint: Option<String>,
         size: Option<u64>,
     ) -> crate::Result<(VolumeId, Vec<(u64, Record)>)> {
-        self.shared.lock().journal_free(journal_path)?;
-        let (journal, records) = create_in(&self.shared.admin, || Journal::open(journal_path))?;
+        {
+            let state = self.shared.lock();
+            if state.is_removed() {
+                return Err(removed().into());
+            }
+            state.journal_free(journal_path)?;
+        }
+        let (mut journal, records) = create_in(&self.shared.admin, || Journal::open(journal_path))?;
         let hold = Hold::new(self.shared.admin_path(path, SPILL_SUFFIX)?)?;
         let mut state = self.shared.lock();
+        if state.is_removed() {
+            journal.remove()?;
+            let _ = fs::remove_dir(&self.shared.temporary);
+            return Err(removed().into());
+        }
         state.arrivals += 1;
         let id = state.map.add_volume(hint.as_deref());
         if let Some(size) = size {
@@ -501,6 +520,23 @@ impl MappedExtraction {
         self.shared
             .budget
             .store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// As [`ExtractDirOptions::restore_times`](crate::ExtractDirOptions::restore_times), for
+    /// members put in place from now on.
+    pub fn set_restore_times(&self, restore_times: bool) {
+        self.shared
+            .restore_times
+            .store(restore_times, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// As [`ExtractDirOptions::restore_modes`](crate::ExtractDirOptions::restore_modes). Set it
+    /// before adding a volume, and the same after a restart, as an output is created with the
+    /// mode it is to have.
+    pub fn set_restore_modes(&self, restore_modes: bool) {
+        self.shared
+            .restore_modes
+            .store(restore_modes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Takes the events writes have queued since the last call.
@@ -593,7 +629,11 @@ impl MappedExtraction {
         shared.remove_listed(&listed)?;
         remove_dir_if_present(&staged)?;
         create_in(&shared.temporary, || fs::create_dir(&staged))?;
-        let mut list = File::create(&listed)?;
+        let mut list = with_create_mode(PRIVATE)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&listed)?;
         let mut last = Vec::new();
         let directories = Arc::new(Mutex::new(Vec::new()));
         let made_directories = Arc::clone(&directories);
@@ -655,8 +695,9 @@ impl MappedExtraction {
 
     /// Lets go of held bytes, which a restart reports as not received, and of a complete
     /// set's journals. With `remove`, deletes temporary outputs and journals, for a
-    /// download that is deleted. An [`extract_rest`](Self::extract_rest) under way ends
-    /// first, with an error.
+    /// download that is deleted; an unfinished set then refuses any later write or volume,
+    /// and keeps nothing of one under way. An [`extract_rest`](Self::extract_rest) under way
+    /// ends first, with an error.
     pub fn close(&self, remove: bool) -> crate::Result<()> {
         // While reads still work, as they end once it is closed.
         if !remove {
@@ -669,6 +710,11 @@ impl MappedExtraction {
             .extracting
             .lock()
             .expect("mapped extraction lock poisoned");
+        // A link being made would otherwise go in place after this returns.
+        let _linking = remove.then(|| {
+            let linking = self.shared.linking.lock();
+            linking.expect("mapped extraction lock poisoned")
+        });
         let mut state = self.shared.lock();
         if state.complete && !state.released {
             return Ok(state.release(&self.shared)?);
@@ -677,6 +723,7 @@ impl MappedExtraction {
         if !remove {
             return Ok(state.flush()?);
         }
+        state.released = true;
         state.remove_link_data()?;
         state.remove_rest(&self.shared)?;
         for output in state.outputs.values_mut() {
@@ -688,6 +735,7 @@ impl MappedExtraction {
             }
         }
         for volume in &mut state.volumes {
+            volume.hold.remove()?;
             volume.journal.remove()?;
         }
         let _ = fs::remove_dir(&self.shared.temporary);
@@ -792,13 +840,26 @@ impl MappedVolume {
     }
 
     /// Returns once every byte is in an output, the journal or held. Held bytes are lost
-    /// on a crash, and a restart leaves them out of [`received`](Self::received).
+    /// on a crash, and a restart leaves them out of [`received`](Self::received). An error,
+    /// with nothing kept, once [`close`](MappedExtraction::close) has deleted an unfinished set.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), MappedWriteError> {
         match self.write(offset, data) {
             // Another write completed the set and removed the journals this one was using.
-            Err(_) if self.shared.lock().released => Ok(()),
+            Err(_) if self.shared.lock().needs_nothing() => Ok(()),
             wrote => wrote,
         }
+    }
+
+    // What a write gets once the journals are deleted.
+    fn after_release(&self, state: &State, range: Range<u64>) -> Result<(), MappedWriteError> {
+        if state.needs_nothing() {
+            return Ok(());
+        }
+        Err(MappedWriteError {
+            volume: self.id,
+            range,
+            error: removed(),
+        })
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), MappedWriteError> {
@@ -847,8 +908,7 @@ impl MappedVolume {
         let (segments, generations, large, held_before) = {
             let mut state = shared.lock();
             if state.released {
-                // Every member is in place, so nothing more is needed.
-                return Ok(());
+                return self.after_release(&state, offset..offset + len);
             }
             state.arrivals += 1;
             let volume = &mut state.volumes[id.index()];
@@ -908,6 +968,9 @@ impl MappedVolume {
             }
         }
         let mut state = shared.lock();
+        if state.released {
+            return self.after_release(&state, offset..offset + len);
+        }
         let volume = &mut state.volumes[id.index()];
         for (range, order, at) in landed {
             volume.landed(range, order, at, None);
@@ -1198,8 +1261,20 @@ impl Shared {
         crate::ArchiveReader::read_reader_with_options(reader, options)
     }
 
+    fn restores_times(&self) -> bool {
+        self.restore_times
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn restores_modes(&self) -> bool {
+        self.restore_modes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn extract_options(&self) -> crate::ExtractDirOptions<'_> {
-        let mut options = crate::ExtractDirOptions::default();
+        let mut options = crate::ExtractDirOptions::default()
+            .with_restore_times(self.restores_times())
+            .with_restore_modes(self.restores_modes());
         options.read.password = self.password.as_ref().map(Password::bytes);
         options
     }
@@ -1434,7 +1509,8 @@ impl Shared {
             })
             .collect();
         let mut state = self.lock();
-        if !state.is_current(to.target) {
+        // Its path may name another extraction's journal by now.
+        if state.released || !state.is_current(to.target) {
             return Ok(());
         }
         for ((volume, offset, within), crc) in pieces.into_iter().zip(crcs) {
@@ -1925,6 +2001,10 @@ impl Shared {
             (Some(_), _, file) => self.checksum_matches(file.as_deref(), &mapped),
         };
         let mut state = self.lock();
+        if state.is_removed() {
+            // Its output is deleted, and an empty one would be put in place.
+            return None;
+        }
         let output = state.outputs.entry(member).or_default();
         if output.generation != generation {
             // Given up meanwhile; the writes that fill its successor verify that.
@@ -2039,6 +2119,15 @@ impl State {
             return Err(journals_removed());
         }
         self.volumes[id.index()].sources(range)
+    }
+
+    fn needs_nothing(&self) -> bool {
+        self.released && self.complete
+    }
+
+    // Closed with `remove` before it was complete.
+    fn is_removed(&self) -> bool {
+        self.released && !self.complete
     }
 
     // Refuses a journal another volume of the set already has, since a journal names one volume.
@@ -2511,6 +2600,9 @@ impl State {
                 "member data placed before its member is known",
             ));
         };
+        if self.is_removed() {
+            return Err(removed());
+        }
         let path = self.temporary_path(shared, &self.known[*index]);
         let covered = covered_len(&self.known[*index], &self.volumes);
         // One given up may still be there, and is never written into again.
@@ -2518,7 +2610,10 @@ impl State {
             .outputs
             .get(&member)
             .is_some_and(|output| output.generation > 0 && output.path.is_none());
-        let mut options = OpenOptions::new();
+        // A mode finalising won't set is left as created; a restart writes to it, whatever its own.
+        let mode = crate::output_modes::applied_mode(&self.known[*index].meta)
+            .filter(|_| shared.restores_modes());
+        let mut options = with_create_mode(mode.map_or(0o666, |mode| mode | 0o600));
         options.read(true).write(true);
         let open = || options.clone().create_new(create).open(&path);
         let opened = if create {
@@ -2650,8 +2745,8 @@ impl State {
             path: destination.clone(),
             meta: member.meta.clone(),
             restore_metadata: true,
-            restore_mode: true,
-            restore_time: true,
+            restore_mode: shared.restores_modes(),
+            restore_time: shared.restores_times(),
         };
         if member.is_directory {
             fs::create_dir_all(&destination)?;
@@ -3131,8 +3226,12 @@ fn read_sources(sources: &[(Range<u64>, Source)], start: u64, buffer: &mut [u8])
 fn journals_removed() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
-        "the set is complete and its journals are removed",
+        "the set is complete or closed and its journals are removed",
     )
+}
+
+fn removed() -> io::Error {
+    io::Error::other("the extraction is closed and what it had written is deleted")
 }
 
 fn needs_offer(segment: &Segment) -> bool {

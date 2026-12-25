@@ -1,6 +1,7 @@
-use super::files::remove_if_present;
+use super::files::{remove_if_present, PRIVATE};
 use super::ranges::{Advance, RangeSet, Runs};
-use std::fs::{File, OpenOptions};
+use crate::output_staging::with_create_mode;
+use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -171,6 +172,13 @@ impl Hold {
         self.cut(&(0..u64::MAX));
     }
 
+    /// Lets go of everything, and of the spill file even while a spill is being written to it.
+    pub(super) fn remove(&mut self) -> io::Result<()> {
+        self.clear();
+        self.spill = None;
+        remove_if_present(&self.spill_path)
+    }
+
     /// Reserves spill room for what the insert `serial` still holds in memory.
     pub(super) fn reserve_spill(&mut self, serial: u64) -> io::Result<Option<Spilling>> {
         let mut found: Option<(Range<u64>, Arc<[u8]>, usize)> = None;
@@ -190,7 +198,7 @@ impl Hold {
             Some(file) => Arc::clone(file),
             None => {
                 let file = Arc::new(
-                    OpenOptions::new()
+                    with_create_mode(PRIVATE)
                         .read(true)
                         .write(true)
                         .create(true)

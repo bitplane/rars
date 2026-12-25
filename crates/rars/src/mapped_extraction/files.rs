@@ -5,6 +5,9 @@ use std::path::Path;
 // Apple's call allocates all of `0..to` again on each call, so it reserves only new outputs.
 pub(super) const RESERVATION_GROWS: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
+// For what is kept in the caller's own directory, which other users may be able to read.
+pub(super) const PRIVATE: u32 = 0o600;
+
 // Never zero-fills: the raw syscall, not `posix_fallocate`'s fallback.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn reserve_space(file: &File, from: u64, to: u64) -> io::Result<()> {
@@ -76,9 +79,13 @@ pub(super) fn create_in<T>(dir: &Path, create: impl Fn() -> io::Result<T>) -> io
     create()
 }
 
-/// Makes `path` unless a directory is there, which may be gone again by the time this returns.
+/// Makes `path`, for its owner only, unless a directory is there, which may be gone again by the time this returns.
 pub(super) fn make_dir(path: &Path) -> io::Result<()> {
-    match fs::create_dir(path) {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(path) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             match fs::symlink_metadata(path) {
                 Ok(there) if !there.is_dir() => Err(error),
@@ -87,6 +94,20 @@ pub(super) fn make_dir(path: &Path) -> io::Result<()> {
         }
         made => made,
     }
+}
+
+/// Closes to other users what an earlier version left open to them, where it is this user's.
+pub(super) fn make_private(path: &Path) {
+    #[cfg(unix)]
+    if let Ok(metadata) = fs::metadata(path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o7777;
+        if mode & 0o077 != 0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o077));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 pub(super) fn remove_dir_if_present(path: &Path) -> io::Result<()> {

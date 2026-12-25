@@ -1,6 +1,7 @@
-use super::files::{read_at, remove_if_present, write_all_at};
+use super::files::{make_private, read_at, remove_if_present, write_all_at, PRIVATE};
 use super::ranges::{Advance, Runs};
 use crate::crc32::Crc32;
+use crate::output_staging::with_create_mode;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::ops::Range;
@@ -47,7 +48,7 @@ pub(super) struct Slot {
 impl Journal {
     /// Opens the journal at `path`, or starts one, with its records in the order they were reserved.
     pub(super) fn open(path: &Path) -> io::Result<(Self, Vec<(u64, Record)>)> {
-        let file = OpenOptions::new()
+        let file = with_create_mode(PRIVATE)
             .read(true)
             .write(true)
             .create(true)
@@ -76,6 +77,7 @@ impl Journal {
                 format!("{} is not a mapped extraction journal", path.display()),
             ));
         };
+        make_private(path);
         Ok((
             Self {
                 path: path.to_path_buf(),
