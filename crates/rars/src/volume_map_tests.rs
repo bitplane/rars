@@ -795,3 +795,198 @@ fn a_header_encrypted_set_waits_for_its_keys_then_places_every_member() {
         }
     }
 }
+
+fn strays() -> Vec<(&'static str, Vec<u8>, LeftOutReason)> {
+    let others: Vec<(&[u8], Vec<u8>)> = vec![(b"other.bin", contents(40_000, 9))];
+    let other = stored_set(&others, 1500);
+    let with_text = |version: ArchiveVersion| {
+        let mut builder = Builder::new(version).store(true);
+        let text = b"other text ".repeat(300);
+        builder
+            .add_bytes(b"other.txt".to_vec(), text, None, None)
+            .unwrap();
+        builder
+    };
+    let archive = |version| with_text(version).to_bytes().unwrap();
+    let old = with_text(ArchiveVersion::Rar40).volume_size(Some(1500));
+    vec![
+        ("not RAR", contents(3000, 8), LeftOutReason::NoSignature),
+        ("short", b"text".repeat(3), LeftOutReason::NoSignature),
+        ("first", other[0].clone(), LeftOutReason::NoPlace),
+        ("inner", other[2].clone(), LeftOutReason::NoPlace),
+        ("past", other[20].clone(), LeftOutReason::NoPlace),
+        ("end", other.last().unwrap().clone(), LeftOutReason::NoPlace),
+        (
+            "archive",
+            archive(ArchiveVersion::Rar50),
+            LeftOutReason::OtherFormat,
+        ),
+        (
+            "old archive",
+            archive(ArchiveVersion::Rar40),
+            LeftOutReason::OtherFormat,
+        ),
+        (
+            "old volume",
+            old.build_volumes(None).unwrap().remove(1),
+            LeftOutReason::OtherFormat,
+        ),
+    ]
+}
+
+#[test]
+fn a_stray_volume_is_left_out_whenever_it_arrives() {
+    let volumes = stored_set(&three_members(), 1000);
+    let (alone, alone_ids) = map_pieces(&volumes, &pieces(&volumes, 700));
+    let expected = rebuild(&alone, &alone_ids, &volumes);
+    for (what, stray, reason) in strays() {
+        for at in [0, 3, volumes.len()] {
+            let mut given = volumes.clone();
+            given.insert(at, stray.clone());
+            // Volume by volume in order, so the stray comes first, among them or last; then in shuffled pieces.
+            let mut orders = vec![pieces(&given, 700), pieces(&given, 1 << 20)];
+            orders.extend((1..6).map(|seed| shuffled(pieces(&given, 170), seed)));
+            for (order, offered) in orders.iter().enumerate() {
+                let (map, mut ids) = map_pieces(&given, offered);
+                let case = format!("{what} at {at}, order {order}");
+
+                assert_eq!(map.stop(), None, "{case}");
+                assert_eq!(map.left_out(), [(ids[at], reason)], "{case}");
+                assert_eq!(map.position(ids[at]), None, "{case}");
+                let unknown = map.place(ids[at], 0, stray.len() as u64);
+                assert!(
+                    unknown.iter().all(|part| part.place == Place::Unknown),
+                    "{case}"
+                );
+                ids.remove(at);
+                assert!(rebuild(&map, &ids, &volumes) == expected, "{case}");
+                for (index, id) in ids.iter().enumerate() {
+                    assert_eq!(map.position(*id), Some(index as u64), "{case}");
+                }
+                assert_eq!(map.last_volume(), ids.last().copied(), "{case}");
+                assert_eq!(map.members().len(), 3, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_volume_given_twice_is_left_out_once() {
+    let mut volumes = stored_set(&three_members(), 1000);
+    volumes.push(volumes[2].clone());
+    let (map, ids) = map_pieces(&volumes, &pieces(&volumes, 700));
+
+    assert_eq!(map.stop(), None);
+    assert_eq!(
+        map.left_out(),
+        [(*ids.last().unwrap(), LeftOutReason::NoPlace)]
+    );
+    let set = volumes.len() - 1;
+    assert_eq!(rebuild(&map, &ids[..set], &volumes[..set]).len(), 3);
+}
+
+#[test]
+fn a_volume_damaged_at_its_start_is_taken_in_once_its_bytes_are_right() {
+    let volumes = stored_set(&three_members(), 1000);
+    let mut damaged = volumes.clone();
+    damaged[1][..4].fill(0x55);
+    let (mut map, ids) = map_pieces(&damaged, &pieces(&damaged, 700));
+    assert_eq!(map.stop(), None);
+    assert_eq!(map.left_out(), [(ids[1], LeftOutReason::NoSignature)]);
+    assert!(map.lacks_volume());
+
+    map.offer(ids[1], 0, &volumes[1][..8]);
+    settle(&mut map, &ids, &volumes);
+
+    assert_eq!(map.left_out(), []);
+    assert!(!map.lacks_volume());
+    assert_eq!(rebuild(&map, &ids, &volumes).len(), 3);
+}
+
+#[test]
+fn volumes_without_a_signature_stop_the_map_until_one_has_one() {
+    let volumes = stored_set(&three_members(), 1000);
+    let mut map = VolumeMap::new();
+    let stray = map.add_volume(None);
+    map.offer(stray, 0, b"not a RAR volume");
+    assert_eq!(map.stop(), Some(StopReason::NoSignature { volume: stray }));
+    assert_eq!(map.left_out(), []);
+
+    let first = map.add_volume(None);
+    map.offer(first, 0, &volumes[0]);
+
+    assert_eq!(map.stop(), None);
+    assert_eq!(map.left_out(), [(stray, LeftOutReason::NoSignature)]);
+}
+
+#[test]
+fn volumes_of_two_formats_by_turns_change_what_the_set_is_only_so_often() {
+    let modern = stored_set(&[(b"new.bin", contents(60_000, 1))], 1000);
+    let older = {
+        let mut builder = Builder::new(ArchiveVersion::Rar40)
+            .store(true)
+            .volume_size(Some(1000));
+        builder
+            .add_bytes(b"old.bin".to_vec(), contents(60_000, 2), None, None)
+            .unwrap();
+        builder.build_volumes(None).unwrap()
+    };
+    let mut map = VolumeMap::new();
+    let mut changes = 0;
+    let mut family = None;
+    let (mut new, mut old) = (modern.iter(), older.iter());
+    // One more of the one, then two more of the other than it had, and so on.
+    'turns: for turn in 0.. {
+        for _ in 0..if turn == 0 { 1 } else { 2 } {
+            let next = if turn % 2 == 0 {
+                new.next()
+            } else {
+                old.next()
+            };
+            let Some(volume) = next else { break 'turns };
+            let id = map.add_volume(None);
+            map.offer(id, 0, volume);
+            changes += usize::from(map.family() != family);
+            family = map.family();
+        }
+    }
+
+    assert!((3..=20).contains(&changes), "{changes}");
+}
+
+#[test]
+fn a_stray_volume_is_told_from_the_one_whose_place_it_takes_wherever_members_end() {
+    let others = stored_set(&[(b"other.bin", contents(40_000, 9))], 1500);
+    let mut between_members = 0;
+    for volume_size in (700..900).step_by(9) {
+        let volumes = stored_set(&three_members(), volume_size);
+        for at in 1..volumes.len() {
+            let mut given = volumes.clone();
+            given.insert(0, others[at].clone());
+            let (map, ids) = map_pieces(&given, &pieces(&given, 1 << 20));
+            let volume = &map.volumes[ids[at + 1].0];
+            between_members += usize::from(volume.goes_on_from().is_none());
+
+            assert_eq!(map.stop(), None);
+            let expected = [(ids[0], LeftOutReason::NoPlace)];
+            assert_eq!(map.left_out(), expected, "{volume_size}, volume {at}");
+        }
+    }
+    assert!(between_members > 0);
+}
+
+#[test]
+fn two_strays_of_one_set_are_both_left_out() {
+    let volumes = stored_set(&three_members(), 1000);
+    let others = stored_set(&[(b"other.bin", contents(40_000, 9))], 1500);
+    for seed in 0..20 {
+        let mut given = others[1..3].to_vec();
+        given.extend(volumes.iter().cloned());
+        let (map, ids) = map_pieces(&given, &shuffled(pieces(&given, 170), seed));
+
+        assert_eq!(map.stop(), None);
+        let left_out: Vec<_> = map.left_out().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(left_out, ids[..2], "{seed}");
+        assert_eq!(rebuild(&map, &ids[2..], &volumes).len(), 3, "{seed}");
+    }
+}

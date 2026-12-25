@@ -850,3 +850,31 @@ def test_restore_times_works_as_in_extractall(tmp_path, options, restored):
     assert [os.stat(path).st_mtime == time for path, time in zip(paths, recorded)] == [
         restored
     ] * len(MIXED)
+
+
+@pytest.mark.parametrize("level", [0, 3])
+def test_a_stray_volume_is_left_out_and_can_be_read_back(tmp_path, level):
+    members = [("one.bin", contents(9000, 5)), ("two.txt", b"some text " * 900)]
+    volumes, names = build(tmp_path, members, level=level, volume_size=2000)
+    other = tmp_path / "other"
+    other.mkdir()
+    another_set, _ = build(other, [("other.bin", contents(9000, 6))], level=0, volume_size=2000)
+    strays = {rars.LeftOutKind.NO_SIGNATURE: b"not a RAR volume" * 9, rars.LeftOutKind.NO_PLACE: another_set[1]}
+    extraction = rars.MappedExtraction(tmp_path / "out", tmp_path / "admin")
+    left_out = [(extraction.volume(tmp_path / f"{kind.value}.rar"), kind) for kind in strays]
+    for volume, kind in left_out:
+        volume.write(strays[kind], 0)
+    for name, data in zip(names, volumes):
+        extraction.volume(name).write(data, 0)
+    if level:
+        assert extraction.status().stop.kind == rars.MappedStopKind.NOT_STORED
+        extraction.extract_rest()
+
+    status = extraction.status()
+    assert status.complete and not status.needs_repair
+    assert status.left_out == left_out
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+    for volume, kind in left_out:
+        assert volume.read(0, volume.size) == strays[kind]
+    extraction.close()
+    assert not list((tmp_path / "admin").iterdir())

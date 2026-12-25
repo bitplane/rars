@@ -315,22 +315,47 @@ fn a_rar_1_3_volume_is_refused() {
 }
 
 #[test]
-fn a_rar_5_volume_in_a_rar_4_set_is_refused() {
-    let legacy = legacy_volume_set(ArchiveVersion::Rar40, &three_members(), 1500);
-    let modern = stored_set(&three_members(), 1500);
-    let mut map = VolumeMap::new();
-    let first = map.add_volume(None);
-    let second = map.add_volume(None);
-    settle(
-        &mut map,
-        &[first, second],
-        &[legacy[0].clone(), modern[1].clone()],
-    );
+fn a_stray_volume_is_left_out_of_a_legacy_set() {
+    let volumes = legacy_volume_set(ArchiveVersion::Rar40, &three_members(), 1000);
+    let others: Vec<(&[u8], Vec<u8>)> = vec![(b"other.bin", contents(40_000, 9))];
+    let other = legacy_volume_set(ArchiveVersion::Rar40, &others, 1500);
+    for (what, stray, reason) in [
+        ("first", other[0].clone(), LeftOutReason::NoPlace),
+        ("inner", other[2].clone(), LeftOutReason::NoPlace),
+        ("past", other[20].clone(), LeftOutReason::NoPlace),
+        (
+            "RAR 5",
+            stored_set(&others, 1500)[1].clone(),
+            LeftOutReason::OtherFormat,
+        ),
+        ("not RAR", contents(3000, 8), LeftOutReason::NoSignature),
+    ] {
+        for named in [false, true] {
+            for at in [0, 2, volumes.len()] {
+                let mut names = old_names(volumes.len());
+                if !named {
+                    names = (0..volumes.len()).map(|n| format!("{n:x}")).collect();
+                }
+                let mut given = volumes.clone();
+                given.insert(at, stray.clone());
+                names.insert(at, "stray".into());
+                let mut orders = vec![pieces(&given, 1 << 20)];
+                orders.extend((1..6).map(|seed| shuffled(pieces(&given, 170), seed)));
+                for (order, offered) in orders.iter().enumerate() {
+                    let (map, mut ids) = map_named(&given, &names, offered);
+                    let case = format!("{what} at {at}, named {named}, order {order}");
 
-    assert_eq!(
-        map.stop(),
-        Some(StopReason::MixedFormats { volume: second })
-    );
+                    assert_eq!(map.stop(), None, "{case}");
+                    assert_eq!(map.left_out(), [(ids.remove(at), reason)], "{case}");
+                    let rebuilt = rebuild(&map, &ids, &volumes);
+                    for (name, contents) in three_members() {
+                        assert!(rebuilt[name] == contents, "{case}");
+                    }
+                    assert_eq!(map.last_volume(), ids.last().copied(), "{case}");
+                }
+            }
+        }
+    }
 }
 
 fn legacy_stop(version: ArchiveVersion, configure: impl FnOnce(Builder) -> Builder) -> StopReason {

@@ -157,10 +157,15 @@ class MappedStopKind(str, enum.Enum):
     HEADER_ENCRYPTION = 'header_encryption'
     NO_SIGNATURE = 'no_signature'
     RAR13 = 'rar13'
-    MIXED_FORMATS = 'mixed_formats'
-    DUPLICATE_VOLUME = 'duplicate_volume'
     INVALID_HEADER = 'invalid_header'
     VOLUME_SIZE = 'volume_size'
+    UNKNOWN = 'unknown'
+
+
+class LeftOutKind(str, enum.Enum):
+    NO_SIGNATURE = 'no_signature'
+    OTHER_FORMAT = 'other_format'
+    NO_PLACE = 'no_place'
     UNKNOWN = 'unknown'
 
 
@@ -179,6 +184,7 @@ ENUMS = (
     MemberFailureKind,
     MappedMemberState,
     MappedStopKind,
+    LeftOutKind,
 )
 for cls in ENUMS:
     cls.__str__ = str.__str__
@@ -4212,6 +4218,7 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "MemberFailureKind",
         "MappedMemberState",
         "MappedStopKind",
+        "LeftOutKind",
     ] {
         m.add(name, enums.getattr(name)?)?;
     }
