@@ -884,10 +884,13 @@ class MappedExtraction:
         """Says nothing more is coming, since a missing article never arrives and older
         sets may not mark their last volume, and reports what needs repair."""
     def extract_rest(self) -> list[Path]:
-        """Once the set stopped at a compressed member and its volumes are complete,
-        extracts that member and every one after it from the held bytes and journals, as `extractall`
-        does, and returns the paths written. An error leaves none of them in place, so it can
-        be called again after a repair."""
+        """Once the set stopped at a compressed member, extracts that member and every
+        one after it, as `extractall` does, and returns the paths written. It waits for bytes
+        still to arrive, so call it from a thread that writes no volume. A RAR 1.3 to 2.x set
+        also waits for `finish()`. Raises `ValueError` if the extraction is finished with bytes
+        missing, and `MissingVolume` if none of a volume came. After an error no file or link it
+        extracted is left, though directories are, and it may be called again once what was
+        missing or damaged is written. `close()` ends it with `ValueError`, for good."""
     def infolist(self) -> list[RarInfo]:
         """Every member its headers have shown so far, in set order. A `RarInfo` compares
         equal to the same member's from this extraction. Its `host_os` is None; use

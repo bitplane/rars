@@ -32,8 +32,65 @@ pub(super) fn reserve_space(_file: &File, _from: u64, _to: u64) -> io::Result<()
     Ok(())
 }
 
+/// What tells the file or link at `path` from another put there in its place: moving it keeps this.
+pub(super) fn mark(path: &Path) -> io::Result<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    let made = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    // std has no stable way to ask Windows for a file's id.
+    #[cfg(windows)]
+    let made = (
+        0,
+        std::os::windows::fs::MetadataExt::creation_time(&metadata),
+    );
+    Ok(format!("{:x}-{:x}-{:x}", made.0, made.1, metadata.len()))
+}
+
 pub(super) fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+// How often in a row a directory may be found gone, each for another set completing.
+const REMAKES: usize = 64;
+
+/// Runs `create`, which makes something in `dir`, and makes `dir` again if it is gone: a set
+/// that shares it removes it on completing, if it is empty then.
+pub(super) fn create_in<T>(dir: &Path, create: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    // While it is being removed, macOS calls it invalid and Windows denies access to it.
+    let gone = |error: &io::Error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput => true,
+        kind => cfg!(windows) && kind == io::ErrorKind::PermissionDenied,
+    };
+    for _ in 0..REMAKES {
+        match create() {
+            Err(error) if gone(&error) => make_dir(dir)?,
+            created => return created,
+        }
+    }
+    create()
+}
+
+/// Makes `path` unless a directory is there, which may be gone again by the time this returns.
+pub(super) fn make_dir(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            match fs::symlink_metadata(path) {
+                Ok(there) if !there.is_dir() => Err(error),
+                _ => Ok(()),
+            }
+        }
+        made => made,
+    }
+}
+
+pub(super) fn remove_dir_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }

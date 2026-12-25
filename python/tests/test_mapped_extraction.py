@@ -740,3 +740,80 @@ def test_a_closed_extraction_refuses_every_call_but_close(tmp_path):
             call()
     mapped[0].close()
     extraction.close()
+
+
+def test_closing_ends_an_extract_rest_that_waits_for_bytes(tmp_path):
+    text = b"compressible " * 200 + contents(5000, 21)
+    volumes, _ = build(tmp_path, [("a.bin", text)], level=3, volume_size=1000)
+    extraction = rars.MappedExtraction(tmp_path / "out")
+    volume = extraction.volume(tmp_path / "set.part1.rar")
+    volume.write(volumes[0], 0)
+    assert extraction.status().stop is not None
+    raised = []
+
+    def extract():
+        with pytest.raises(ValueError) as error:
+            extraction.extract_rest()
+        raised.append(error)
+
+    thread = threading.Thread(target=extract)
+    thread.start()
+    thread.join(0.1)
+    assert thread.is_alive()
+    extraction.close()
+    thread.join(10)
+    assert not thread.is_alive() and raised
+
+
+def test_a_set_whose_last_volume_never_comes_is_not_extracted_as_if_it_ended_there(tmp_path):
+    members = [(name, contents(1500, 3).translate(bytes(i & 63 for i in range(256)))) for name in ("one", "two", "three")]
+    between_members = 0
+    for volume_size in range(1200, 1330, 7):
+        root = tmp_path / str(volume_size)
+        root.mkdir()
+        volumes, names = build(root, members, level=3, volume_size=volume_size)
+        extraction, mapped = open_set(root, names)
+        for volume, data in list(zip(mapped, volumes))[:-1]:
+            volume.write(data, 0)
+        extraction.finish()
+        with pytest.raises((rars.MissingVolume, rars.BadRarFile)) as error:
+            extraction.extract_rest()
+        between_members += error.type is rars.MissingVolume
+        assert not extraction.status().complete
+        mapped[-1].write(volumes[-1], 0)
+        extraction.extract_rest()
+        assert extraction.status().complete
+        assert tree(root / "out") == expected(root, names)
+        extraction.close()
+    assert between_members
+
+
+def test_finishing_ends_an_extract_rest_that_waits_and_it_can_be_called_again(tmp_path):
+    text = contents(400_000, 21).translate(bytes(i & 63 for i in range(256)))
+    volumes, names = build(tmp_path, [("a.txt", text), ("b.txt", text[:9000])], level=3, volume_size=60_000)
+    extraction, mapped = open_set(tmp_path, names)
+    for volume, data in list(zip(mapped, volumes))[:-1]:
+        volume.write(data, 0)
+    mapped[-1].write(volumes[-1][:900], 0)
+    raised = []
+
+    def extract():
+        with pytest.raises(ValueError) as error:
+            extraction.extract_rest()
+        raised.append(error)
+
+    thread = threading.Thread(target=extract)
+    thread.start()
+    thread.join(0.2)
+    assert thread.is_alive()
+    extraction.finish()
+    thread.join(10)
+    assert not thread.is_alive() and raised
+    assert not [path for path in (tmp_path / "out").rglob("*") if path.is_file()]
+    mapped[-1].write(volumes[-1][900:], 900)
+    extraction.extract_rest()
+    assert extraction.status().complete
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+    extraction.close()
+    with pytest.raises(ValueError):
+        extraction.extract_rest()

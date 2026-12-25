@@ -505,3 +505,19 @@ fn unnumbered_end_blocks_neither_order_nor_end_a_volume_set() {
         assert_eq!(outputs.get(*name), Some(data));
     }
 }
+
+#[test]
+fn an_archive_that_is_no_volume_is_the_last_of_its_set() {
+    for version in [ArchiveVersion::Rar20, ArchiveVersion::Rar29] {
+        let mut builder = Builder::new(version).store(true);
+        builder
+            .add_bytes(b"only.bin".to_vec(), contents(300, 2), None, None)
+            .unwrap();
+        let mut map = VolumeMap::new();
+        let id = map.add_volume(Some("only.rar"));
+
+        map.offer(id, 0, &builder.to_bytes().unwrap());
+
+        assert_eq!(map.last_volume(), Some(id), "{version:?}");
+    }
+}

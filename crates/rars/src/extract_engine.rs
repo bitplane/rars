@@ -10,12 +10,14 @@ use crate::output_links::{
 use crate::output_staging::{check_symlink_at_destination, refused_output};
 use crate::output_staging::{ExtractionStaging, FileIdentity, OverwritePolicy};
 use crate::output_tree::{OutputTree, TreeEntry};
-#[cfg(any(unix, windows))]
-pub(crate) use dir::extract_volume_runs;
 pub use dir::{
     extract_archive, extract_selected_volumes, extract_volumes, DirExtraction, DirMode, Outputs,
     Stopped,
 };
+#[cfg(any(unix, windows))]
+pub(crate) use dir::{extract_volume_runs, LinkTarget};
+#[cfg(any(unix, windows))]
+pub(crate) use publisher::PlacingReport;
 pub use publisher::{Ended, OutputKind, PublishReport, Uncreated, UncreatedReport};
 use publisher::{InPlace, Pending, Publisher, Staged, Unpublished};
 use staged::open_output_writer;
@@ -113,6 +115,8 @@ pub struct ExtractEngine<'a> {
     planned_paths: HashSet<PathBuf>,
     /// The stored name behind each planned path, kept only for [`Self::refuse_decoded_repeats`].
     decoded_names: HashMap<PathBuf, Vec<u8>>,
+    /// Where the staging storage is made, if not in the output directory.
+    stage_in: Option<PathBuf>,
     /// Where the staging storage is, once made: publishing never moves it.
     staging_at: Option<PathBuf>,
     /// The staging storage, walked the same way; present only with `out_tree`.
@@ -206,6 +210,7 @@ impl<'a> ExtractEngine<'a> {
             publisher: Publisher::new(out_dir, overwrite, in_place),
             planned_paths: HashSet::new(),
             decoded_names: HashMap::new(),
+            stage_in: None,
             staging_at: None,
             staging_tree: None,
             staging_files: None,
@@ -734,12 +739,29 @@ impl<'a> ExtractEngine<'a> {
         Ok(writer)
     }
 
-    /// Members an earlier run put in place, by stored path, for hard links and file copies to name.
+    /// Stages in `dir`, on the output directory's filesystem, instead of in that directory.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn stage_in(&mut self, dir: PathBuf) {
+        self.stage_in = Some(dir);
+    }
+
+    /// `report` is given each output and where it is, first staged and then in place.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn report_placing_to(&mut self, report: Box<PlacingReport>) {
+        self.publisher.report_placing_to(report);
+    }
+
+    /// Members put in place outside this run, by stored path, for hard links and file copies to name.
     #[cfg(any(unix, windows))]
     pub(crate) fn made_before(&mut self, made: &[(PathBuf, PathBuf)]) {
         let mut publisher = self.publisher.link_state();
         let (created_paths, _) = publisher.link_paths(&self.unpublished);
-        created_paths.extend(made.iter().cloned());
+        for (stored, path) in made {
+            // One of this run's own by the same name came later.
+            created_paths
+                .entry(stored.clone())
+                .or_insert_with(|| path.clone());
+        }
     }
 
     pub fn create_link(
@@ -1181,7 +1203,7 @@ impl<'a> ExtractEngine<'a> {
             return Ok(());
         }
         if self.staging_at.is_none() {
-            let staging = ExtractionStaging::new(self.out_dir)?;
+            let staging = ExtractionStaging::new(self.stage_in.as_deref().unwrap_or(self.out_dir))?;
             let staging_at = staging.root.clone();
             if let Some(out_tree) = self.publisher.state().tree()? {
                 self.staging_tree = OutputTree::open(&staging.root)?;

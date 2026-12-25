@@ -1,6 +1,6 @@
 //! Extracting an archive or a volume set into a directory.
 
-use crate::extract_engine::{DirExtraction, DirMode, Stopped};
+use crate::extract_engine::{DirExtraction, DirMode};
 use crate::extraction_control::ExtractionErrorAction;
 use crate::output_staging::OverwritePolicy;
 use crate::{Archive, ArchiveMember, ArchiveReadOptions, Error, Result};
@@ -205,7 +205,6 @@ impl Archive {
         extract_into(dir.as_ref(), self, options, |read, outputs| {
             crate::extract_engine::extract_archive(self, read, None, outputs)
         })
-        .map_err(|stopped| stopped.error)
     }
 }
 
@@ -234,39 +233,61 @@ pub fn extract_volumes_to_dir(
     extract_into(dir.as_ref(), first, options, |read, outputs| {
         crate::extract_engine::extract_volumes(volumes, read, outputs)
     })
-    .map_err(|stopped| stopped.error)
 }
 
-/// For a set whose other members are in place already: `made`, by stored path. An error leaves no file or link behind, so it can be called again.
+/// The members of a volume set that are left to extract, the others being in place already.
 #[cfg(any(unix, windows))]
-pub(crate) fn extract_volume_runs_to_dir(
-    volumes: &[Archive],
-    dir: &Path,
-    options: &ExtractDirOptions<'_>,
-    runs: &[crate::volume_extract::VolumeSelection],
-    made: &[(PathBuf, PathBuf)],
-) -> Result<ExtractedDir> {
-    let first = volumes
-        .first()
-        .ok_or(Error::InvalidHeader("volume set is empty"))?;
-    extract_into(dir, first, options, |read, outputs| {
-        if !made.is_empty() {
-            outputs
-                .lock()
-                .expect("outputs lock poisoned")
-                .made_before(made);
-        }
-        crate::extract_engine::extract_volume_runs(volumes, runs, read, outputs)
-    })
-    .map_err(|stopped| {
-        for path in stopped.written {
-            if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir()) {
-                // The error that stopped it says more than one left behind would.
-                let _ = crate::output_staging::remove_symlink(&path);
+pub(crate) struct RestOfSet<'a> {
+    pub volumes: &'a [Archive],
+    /// The volumes after `volumes`, into which the last of `runs` goes on.
+    pub arriving: &'a mut (dyn Iterator<Item = Result<Archive>> + Send),
+    pub runs: &'a [crate::volume_extract::VolumeSelection],
+    /// The members in place already, by stored path.
+    pub made: Vec<(PathBuf, PathBuf)>,
+    /// Asked for members a link names that may only come to be in place meanwhile.
+    pub link_target: Option<Box<crate::extract_engine::LinkTarget>>,
+    /// Where outputs stage, if not in the directory itself.
+    pub stage_in: Option<PathBuf>,
+    /// Given each output and where it is, first staged and then in place. An error leaves
+    /// what was put in place, for the caller to remove by this.
+    pub placing: Option<Box<crate::extract_engine::PlacingReport>>,
+}
+
+#[cfg(any(unix, windows))]
+impl RestOfSet<'_> {
+    pub(crate) fn extract_to_dir(
+        self,
+        dir: &Path,
+        options: &ExtractDirOptions<'_>,
+    ) -> Result<ExtractedDir> {
+        let first = self
+            .volumes
+            .first()
+            .ok_or(Error::InvalidHeader("volume set is empty"))?;
+        let set_up = |outputs: &mut DirExtraction<'_>| {
+            if let Some(target) = self.link_target {
+                outputs.ask_for_link_targets(target);
             }
-        }
-        stopped.error
-    })
+            let engine = outputs.engine();
+            engine.made_before(&self.made);
+            if let Some(stage_in) = self.stage_in {
+                engine.stage_in(stage_in);
+            }
+            if let Some(placing) = self.placing {
+                engine.report_placing_to(placing);
+            }
+        };
+        extract_into(dir, first, options, |read, outputs| {
+            set_up(&mut outputs.lock().expect("outputs lock poisoned"));
+            crate::extract_engine::extract_volume_runs(
+                self.volumes,
+                self.arriving,
+                self.runs,
+                read,
+                outputs,
+            )
+        })
+    }
 }
 
 fn extract_into(
@@ -274,11 +295,8 @@ fn extract_into(
     source: &Archive,
     options: &ExtractDirOptions<'_>,
     extract: impl FnOnce(ArchiveReadOptions<'_>, &Mutex<DirExtraction<'_>>) -> Result<()>,
-) -> std::result::Result<ExtractedDir, Stopped> {
-    options.read.check_cancelled().map_err(|error| Stopped {
-        error,
-        written: Vec::new(),
-    })?;
+) -> Result<ExtractedDir> {
+    options.read.check_cancelled()?;
     let caller = options.read.member_errors;
     let handler = |member: &ArchiveMember, error: &Error| {
         let Some(caller) = caller else {
@@ -310,4 +328,5 @@ fn extract_into(
         .into_inner()
         .expect("outputs lock poisoned")
         .finish(result)
+        .map_err(|stopped| stopped.error)
 }

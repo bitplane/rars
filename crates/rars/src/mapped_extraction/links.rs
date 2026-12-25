@@ -1,4 +1,4 @@
-use super::files::{read_at, remove_if_present};
+use super::files::{create_in, read_at, remove_dir_if_present, remove_if_present};
 use super::{
     MappedEvent, MappedMember, MemberFailure, OutputState, Shared, State, VolumeId, COPY_CHUNK,
 };
@@ -8,11 +8,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const LINK_SCRATCH: &str = "links";
-
 impl Shared {
     // Makes the links waiting to be made, outside the state's lock, as reading them takes it.
-    pub(super) fn link_if(shared: &Arc<Self>, due: impl Fn(&State) -> bool) -> crate::Result<()> {
+    // `read` gives the volumes they are in, in set order, from those the map placed.
+    pub(super) fn link_if(
+        shared: &Arc<Self>,
+        due: impl Fn(&State) -> bool,
+        read: impl FnOnce(Vec<VolumeId>) -> crate::Result<Vec<(VolumeId, crate::Archive)>>,
+    ) -> crate::Result<()> {
         if !due(&shared.lock()) {
             return Ok(());
         }
@@ -37,10 +40,7 @@ impl Shared {
                 .collect();
             (links, volumes)
         };
-        let (ids, archives): (Vec<_>, Vec<_>) = Self::read_volumes(shared, volumes)?
-            .into_iter()
-            .map(|(_, id, archive)| (id, archive))
-            .unzip();
+        let (ids, archives): (Vec<_>, Vec<_>) = read(volumes)?.into_iter().unzip();
         for link in links {
             let made = shared.make_link(&link, &ids, &archives);
             let mut state = shared.lock();
@@ -73,7 +73,7 @@ impl Shared {
         ids: &[VolumeId],
         archives: &[crate::Archive],
     ) -> crate::Result<Option<PathBuf>> {
-        let (made, ordinal, stored) = {
+        let (made, ordinal, stored, scratch) = {
             let state = self.lock();
             if state.gives_way(link)? {
                 return Ok(None);
@@ -87,7 +87,8 @@ impl Shared {
                         && member.id.header_offset() < link.id.header_offset()
                 })
                 .count();
-            (state.made(), ordinal, state.stored_path(link)?)
+            let scratch = state.link_scratch(self, link.id.volume());
+            (state.made(), ordinal, state.stored_path(link)?, scratch)
         };
         let volume = ids.iter().position(|&id| id == link.id.volume());
         let run = volume.and_then(|volume| {
@@ -105,13 +106,16 @@ impl Shared {
         });
         let run = run.ok_or(Error::InvalidHeader("a link's header is gone"))?;
         let extract = |dir: &Path| {
-            crate::extract_dir::extract_volume_runs_to_dir(
-                archives,
-                dir,
-                &self.extract_options(),
-                &[run],
-                &made,
-            )
+            crate::extract_dir::RestOfSet {
+                volumes: archives,
+                arriving: &mut std::iter::empty(),
+                runs: &[run],
+                made: made.clone(),
+                link_target: None,
+                stage_in: None,
+                placing: None,
+            }
+            .extract_to_dir(dir, &self.extract_options())
             .map(|extracted| extracted.paths.into_iter().next())
         };
         if let Some((name, stored)) = stored {
@@ -119,7 +123,9 @@ impl Shared {
             let destination = self.link_path(&stored)?;
             // A run that made it before a restart left no word of it but the link itself.
             if fs::symlink_metadata(&destination).is_ok() {
-                let scratch = self.temporary.join(LINK_SCRATCH);
+                // One cut off by a crash left what it had made.
+                remove_dir_if_present(&scratch)?;
+                create_in(&self.temporary, || fs::create_dir(&scratch))?;
                 let same =
                     matches!(extract(&scratch), Ok(Some(made)) if same_link(&made, &destination));
                 let _ = fs::remove_dir_all(&scratch);
@@ -132,7 +138,7 @@ impl Shared {
     }
 
     // A link's path on disk, which unlike any other member's may be a symbolic link already.
-    fn link_path(&self, stored: &Path) -> crate::Result<PathBuf> {
+    pub(super) fn link_path(&self, stored: &Path) -> crate::Result<PathBuf> {
         let parent = stored.parent().filter(|parent| parent != &Path::new(""));
         let parent = match parent {
             Some(parent) => crate::filename::checked_output_path(&self.out_dir, parent)?,
