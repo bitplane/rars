@@ -109,15 +109,15 @@ impl Shared {
         });
         let run = run.ok_or(Error::InvalidHeader("a link's header is gone"))?;
         let extract = |dir: &Path| {
-            crate::extract_dir::extract_volume_runs_to_dir(
-                archives,
-                &mut std::iter::empty(),
-                dir,
-                &self.extract_options(),
-                &[run],
-                &made,
-                &mut |_| Ok(()),
-            )
+            crate::extract_dir::RestOfSet {
+                volumes: archives,
+                arriving: &mut std::iter::empty(),
+                runs: &[run],
+                made: made.clone(),
+                stage_in: None,
+                placing: None,
+            }
+            .extract_to_dir(dir, &self.extract_options())
             .map(|extracted| extracted.paths.into_iter().next())
         };
         if let Some((name, stored)) = stored {

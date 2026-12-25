@@ -32,8 +32,32 @@ pub(super) fn reserve_space(_file: &File, _from: u64, _to: u64) -> io::Result<()
     Ok(())
 }
 
+/// What tells the file or link at `path` from another put there in its place: moving it keeps this.
+pub(super) fn mark(path: &Path) -> io::Result<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    let made = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    // std has no stable way to ask Windows for a file's id.
+    #[cfg(windows)]
+    let made = (
+        0,
+        std::os::windows::fs::MetadataExt::creation_time(&metadata),
+    );
+    Ok(format!("{:x}-{:x}-{:x}", made.0, made.1, metadata.len()))
+}
+
 pub(super) fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn remove_dir_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }

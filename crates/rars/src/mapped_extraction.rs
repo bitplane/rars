@@ -6,7 +6,10 @@ use crate::volume_map::{
 };
 use crate::Error;
 use encrypted::CipherView;
-use files::{read_at, remove_if_present, reserve_space, write_all_at, RESERVATION_GROWS};
+use files::{
+    read_at, remove_dir_if_present, remove_if_present, reserve_space, write_all_at,
+    RESERVATION_GROWS,
+};
 use hold::{Data, Hold};
 use journal::{Journal, Payloads, Record};
 use ranges::{RangeSet, Runs};
@@ -23,6 +26,7 @@ const COPY_CHUNK: u64 = 1 << 20;
 const JOURNAL_SUFFIX: &str = ".rars-journal";
 const SPILL_SUFFIX: &str = ".rars-spill";
 const EXTRACTED_SUFFIX: &str = ".rars-extracted";
+const STAGED_SUFFIX: &str = "-rest";
 const DEFAULT_HOLD_BUDGET: u64 = 256 << 20;
 
 /// Extracts stored members while their volumes arrive, so no volume is ever written whole.
@@ -575,29 +579,44 @@ impl MappedExtraction {
         let shared = &self.shared;
         let mut rest = Shared::unmapped(shared)?;
         Shared::link_if(shared, State::links_ready, &Missing::Wait)?;
-        let made = shared.lock().made();
-        let listed = shared.lock().extracted_list(shared, rest.first);
-        // What a run cut off by a crash put in place.
-        shared.remove_extracted(&listed, &made)?;
+        let (made, listed, staged) = {
+            let state = shared.lock();
+            let (listed, staged) = state.rest_paths(shared, rest.first);
+            (state.made(), listed, staged)
+        };
+        // What a run cut off by a crash left.
+        shared.remove_listed(&listed)?;
+        remove_dir_if_present(&staged)?;
         let mut list = File::create(&listed)?;
-        let extracted = crate::extract_dir::extract_volume_runs_to_dir(
-            &rest.archives,
-            &mut rest.arriving,
-            &shared.out_dir,
-            &shared.extract_options(),
-            &rest.runs,
-            &made,
-            &mut |stored| {
-                let mut name = crate::filename::native_bytes(stored.as_os_str())?.to_vec();
-                name.push(0);
-                Ok(io::Write::write_all(&mut list, &name)?)
-            },
-        );
-        drop(list);
+        let mut last = Vec::new();
+        let extracted = crate::extract_dir::RestOfSet {
+            volumes: &rest.archives,
+            arriving: &mut rest.arriving,
+            runs: &rest.runs,
+            made,
+            stage_in: Some(staged.clone()),
+            placing: Some(Box::new(move |output, at| {
+                if output.meta.is_directory {
+                    return Ok(());
+                }
+                let mut entry = files::mark(at)?.into_bytes();
+                entry.push(b' ');
+                entry.extend_from_slice(crate::filename::native_bytes(output.stored.as_os_str())?);
+                entry.push(0);
+                // Putting it in place gives it another mark only where it has to be copied there.
+                if entry != last {
+                    io::Write::write_all(&mut list, &entry)?;
+                    last = entry;
+                }
+                Ok(())
+            })),
+        }
+        .extract_to_dir(&shared.out_dir, &shared.extract_options());
+        let _ = remove_dir_if_present(&staged);
         let extracted = match extracted {
             Ok(extracted) => extracted,
             Err(error) => {
-                shared.remove_extracted(&listed, &made)?;
+                shared.remove_listed(&listed)?;
                 return Err(error);
             }
         };
@@ -640,7 +659,7 @@ impl MappedExtraction {
             return Ok(state.flush()?);
         }
         state.remove_link_data()?;
-        state.remove_extracted_lists(&self.shared)?;
+        state.remove_rest(&self.shared)?;
         for output in state.outputs.values_mut() {
             output.file = None;
             if let (false, Some(path)) =
@@ -1179,28 +1198,36 @@ impl Shared {
         shared.lock().complete_if_done(shared, finished)
     }
 
-    // Removes the files and links `listed` names, but for what the map put in place itself.
-    fn remove_extracted(&self, listed: &Path, made: &[(PathBuf, PathBuf)]) -> crate::Result<()> {
-        let names = match fs::read(listed) {
+    // Removes the files and links `listed` tells of, but none that took the place of one, nor
+    // one a restart found there and took for a member's output.
+    fn remove_listed(&self, listed: &Path) -> crate::Result<()> {
+        let entries = match fs::read(listed) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            names => names?,
+            entries => entries?,
         };
-        // The last is cut short if writing it was, and then nothing was put there.
-        for name in names.split_inclusive(|&byte| byte == 0) {
-            let Some(name) = name.strip_suffix(&[0]) else {
-                break;
-            };
-            let stored = Path::new(crate::filename::native_str(name)?);
-            if made.iter().any(|(made, _)| made == stored) {
-                continue;
-            }
-            let path = self.link_path(stored)?;
-            if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir()) {
-                fs::remove_file(&path)?;
+        let made = self.lock().made();
+        for entry in entries.split_inclusive(|&byte| byte == 0) {
+            let path = self.listed_path(entry);
+            if let Some(path) = path.filter(|path| made.iter().all(|(_, made)| made != path)) {
+                crate::output_staging::remove_symlink(&path)?;
             }
         }
         remove_if_present(listed)?;
         Ok(())
+    }
+
+    // Where an entry's output is, if that is still the one it tells of. The last entry is cut
+    // short if writing it was, and then nothing was put there.
+    fn listed_path(&self, entry: &[u8]) -> Option<PathBuf> {
+        let entry = entry.strip_suffix(&[0])?;
+        let space = entry.iter().position(|&byte| byte == b' ')?;
+        let stored = Path::new(crate::filename::native_str(&entry[space + 1..]).ok()?);
+        let inside = stored
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        let path = self.link_path(stored).ok().filter(|_| inside)?;
+        let mark = files::mark(&path).ok()?;
+        (mark.as_bytes() == &entry[..space]).then_some(path)
     }
 
     // Member data an earlier run placed is trusted only once its output is seen to hold it.
@@ -2707,24 +2734,28 @@ impl State {
         }
     }
 
-    // Named by the set's first volume, as sets can share an admin directory.
-    fn extracted_list(&self, shared: &Shared, first: VolumeId) -> PathBuf {
-        let journal = &self.volumes[first.index()].journal;
-        shared
-            .admin
-            .join(format!("{}{EXTRACTED_SUFFIX}", journal.identity()))
+    // Where an `extract_rest` lists what it puts in place, and where it stages that. Named by
+    // the set's first volume, as sets can share a directory.
+    fn rest_paths(&self, shared: &Shared, first: VolumeId) -> (PathBuf, PathBuf) {
+        let set = self.volumes[first.index()].journal.identity();
+        (
+            shared.admin.join(format!("{set}{EXTRACTED_SUFFIX}")),
+            shared.temporary.join(format!("{set}{STAGED_SUFFIX}")),
+        )
     }
 
-    fn remove_extracted_lists(&self, shared: &Shared) -> io::Result<()> {
+    fn remove_rest(&self, shared: &Shared) -> io::Result<()> {
         for index in 0..self.volumes.len() {
-            remove_if_present(&self.extracted_list(shared, VolumeId::from_index(index)))?;
+            let (listed, staged) = self.rest_paths(shared, VolumeId::from_index(index));
+            remove_if_present(&listed)?;
+            remove_dir_if_present(&staged)?;
         }
         Ok(())
     }
 
     fn release(&mut self, shared: &Shared) -> io::Result<()> {
         self.remove_link_data()?;
-        self.remove_extracted_lists(shared)?;
+        self.remove_rest(shared)?;
         self.let_go();
         for volume in &mut self.volumes {
             volume.journal.remove()?;

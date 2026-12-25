@@ -61,6 +61,8 @@ pub(crate) struct Unpublished {
 }
 
 pub type PublishReport = dyn FnMut(&ExtractedOutput) + Send;
+/// Given an output and where it is, first staged and then in place.
+pub(crate) type PlacingReport = dyn FnMut(&ExtractedOutput, &Path) -> crate::Result<()> + Send;
 
 /// An output that couldn't be created.
 pub struct Uncreated<'u> {
@@ -116,6 +118,8 @@ pub(crate) struct PublishState {
     /// bits have them, as [`crate::output_modes::CreatedModes`] says for staged files.
     in_place_modes: HashMap<(FileIdentity, u32), bool>,
     directory_times: Vec<(PathBuf, std::time::SystemTime)>,
+    /// Told about each output as it is put in place, which an error from it ends.
+    on_placing: Option<Box<PlacingReport>>,
     /// Told about each output once it is verified and in place.
     on_published: Option<Box<PublishReport>>,
     /// Told about each output that couldn't be created, which publishing goes past.
@@ -143,6 +147,7 @@ impl PublishState {
             created_paths: None,
             in_place_modes: HashMap::new(),
             directory_times: Vec::new(),
+            on_placing: None,
             on_published: None,
             past_uncreated: None,
         }
@@ -329,6 +334,17 @@ impl PublishState {
     pub(crate) fn forget_created(&mut self, opened: &VecDeque<Unpublished>, staged: &Path) {
         let (created, _) = self.link_paths(opened);
         created.retain(|_, path| path != staged);
+    }
+
+    fn place(&mut self, next: &mut Unpublished) -> crate::Result<()> {
+        if let Some(report) = &mut self.on_placing {
+            report(&next.output, &next.staged)?;
+        }
+        self.publish_one(next)?;
+        if let Some(report) = &mut self.on_placing {
+            report(&next.output, &next.output.path)?;
+        }
+        Ok(())
     }
 
     // Publish new inodes rather than truncating any existing hard-link target.
@@ -608,7 +624,7 @@ impl PublishStep for PublishState {
     type Job = Unpublished;
 
     fn publish(&mut self, mut next: Unpublished) -> crate::Result<()> {
-        if let Err(error) = self.publish_one(&mut next) {
+        if let Err(error) = self.place(&mut next) {
             let error = match error {
                 crate::Error::UnsafePath(_) | crate::Error::Io(_) => {
                     error.unpublished(&next.output.meta.name)
@@ -721,6 +737,11 @@ impl Publisher {
 
     pub(crate) fn report_to(&mut self, report: Box<PublishReport>) {
         self.state().on_published = Some(report);
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn report_placing_to(&mut self, report: Box<PlacingReport>) {
+        self.state().on_placing = Some(report);
     }
 
     pub(crate) fn go_past_uncreated(&mut self, report: Arc<UncreatedReport>) {

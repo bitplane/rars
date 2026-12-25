@@ -235,31 +235,54 @@ pub fn extract_volumes_to_dir(
     })
 }
 
-/// For a set whose other members are in place already: `made`, by stored path. `list`
-/// is told of each file and link, by stored path, before it is put in place.
+/// The members of a volume set that are left to extract, the others being in place already.
 #[cfg(any(unix, windows))]
-pub(crate) fn extract_volume_runs_to_dir(
-    volumes: &[Archive],
-    arriving: &mut (dyn Iterator<Item = Result<Archive>> + Send),
-    dir: &Path,
-    options: &ExtractDirOptions<'_>,
-    runs: &[crate::volume_extract::VolumeSelection],
-    made: &[(PathBuf, PathBuf)],
-    list: &mut (dyn FnMut(&Path) -> Result<()> + Send),
-) -> Result<ExtractedDir> {
-    let first = volumes
-        .first()
-        .ok_or(Error::InvalidHeader("volume set is empty"))?;
-    extract_into(dir, first, options, |read, outputs| {
-        if !made.is_empty() {
-            outputs
-                .lock()
-                .expect("outputs lock poisoned")
-                .made_before(made);
-        }
-        let outputs = Mutex::new(crate::extract_engine::Listed { outputs, list });
-        crate::extract_engine::extract_volume_runs(volumes, arriving, runs, read, &outputs)
-    })
+pub(crate) struct RestOfSet<'a> {
+    pub volumes: &'a [Archive],
+    /// The volumes after `volumes`, into which the last of `runs` goes on.
+    pub arriving: &'a mut (dyn Iterator<Item = Result<Archive>> + Send),
+    pub runs: &'a [crate::volume_extract::VolumeSelection],
+    /// The members in place already, by stored path.
+    pub made: Vec<(PathBuf, PathBuf)>,
+    /// Where outputs stage, if not in the directory itself.
+    pub stage_in: Option<PathBuf>,
+    /// Given each output and where it is, first staged and then in place. An error leaves
+    /// what was put in place, for the caller to remove by this.
+    pub placing: Option<Box<crate::extract_engine::PlacingReport>>,
+}
+
+#[cfg(any(unix, windows))]
+impl RestOfSet<'_> {
+    pub(crate) fn extract_to_dir(
+        self,
+        dir: &Path,
+        options: &ExtractDirOptions<'_>,
+    ) -> Result<ExtractedDir> {
+        let first = self
+            .volumes
+            .first()
+            .ok_or(Error::InvalidHeader("volume set is empty"))?;
+        let set_up = |outputs: &mut DirExtraction<'_>| {
+            let engine = outputs.engine();
+            engine.made_before(&self.made);
+            if let Some(stage_in) = self.stage_in {
+                engine.stage_in(stage_in);
+            }
+            if let Some(placing) = self.placing {
+                engine.report_placing_to(placing);
+            }
+        };
+        extract_into(dir, first, options, |read, outputs| {
+            set_up(&mut outputs.lock().expect("outputs lock poisoned"));
+            crate::extract_engine::extract_volume_runs(
+                self.volumes,
+                self.arriving,
+                self.runs,
+                read,
+                outputs,
+            )
+        })
+    }
 }
 
 fn extract_into(
