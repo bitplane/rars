@@ -3027,9 +3027,17 @@ fn links_made_before_a_restart_are_taken_as_made() {
         set.write(&mapped, &[(0, len as u64 - 1, 1)]);
         assert!(extraction.status().complete);
         // Dropped without a close, as a crash leaves it: the journals are still there.
+        let state = extraction.shared.lock();
+        let scratch = state.link_scratch(&extraction.shared, mapped[0].id());
+        drop(state);
         drop(mapped);
         drop(extraction);
         assert!(set.volume_files_left() > 0);
+        // And as one leaves it that came while an earlier restart compared them.
+        fs::create_dir_all(scratch.join("b")).unwrap();
+        for link in ["early", "b/hard.txt"] {
+            fs::write(scratch.join(link), b"cut off").unwrap();
+        }
 
         let (extraction, mapped) = set.open();
         set.write_unreceived(&mapped, &[(0, 0, len)]);
@@ -5592,4 +5600,142 @@ fn a_mapped_member_that_starts_to_arrive_after_the_rest_is_still_put_in_place() 
         .unwrap();
     assert!(extraction.status().complete);
     assert_eq!(tree(&set.out()), set.expected());
+}
+
+// A set of its own names whose outputs go in `out`, as another's do.
+struct Sharing<'s> {
+    set: &'s Set,
+    extraction: MappedExtraction,
+}
+
+impl<'s> Sharing<'s> {
+    fn new(set: &'s Set, out: &Path, admin: Option<&Path>) -> Self {
+        let extraction = MappedExtraction::new(out, admin).unwrap();
+        Self { set, extraction }
+    }
+
+    fn volumes(&self) -> Vec<MappedVolume> {
+        (0..self.set.volumes.len())
+            .map(|index| {
+                let volume = self
+                    .extraction
+                    .volume(self.set.path(index), None, None, None);
+                volume.unwrap()
+            })
+            .collect()
+    }
+
+    fn extract(&self) {
+        self.set
+            .write(&self.volumes(), &pieces(&self.set.volumes, 300));
+        if self.extraction.finish().unwrap().stop.is_some() {
+            self.extraction.extract_rest().unwrap();
+        }
+        let status = self.extraction.status();
+        assert!(status.complete, "{status:?}");
+        self.extraction.close(false).unwrap();
+    }
+}
+
+fn named_set(case: &str, name: &str, members: &[(&str, Vec<u8>)]) -> Set {
+    let volumes = build(ArchiveVersion::Rar50, members, 2000, |builder| {
+        builder.store(false)
+    });
+    let names = names(&volumes)
+        .into_iter()
+        .map(|volume| format!("{name}-{volume}"))
+        .collect();
+    Set::new(case, volumes, names)
+}
+
+#[test]
+fn a_set_carries_on_once_another_in_its_output_directory_is_complete() {
+    // What a set starts with decides what it is first to put in the directory they share.
+    for (case, members) in [
+        ("stored", vec![("stored.bin", contents(5000, 2))]),
+        ("empty", vec![("empty.bin", Vec::new())]),
+        (
+            "compressed",
+            vec![("text.txt", text(9000, 4)), ("last.bin", contents(2500, 5))],
+        ),
+    ] {
+        for own_admin in [true, false] {
+            let first = named_set("mapped-shared-one", "a", &[("a.bin", contents(4000, 1))]);
+            let second = named_set("mapped-shared-other", "b", &members);
+            let out = first.out();
+            let admins = [first.admin(), second.admin()];
+            let [one, other] = [(&first, &admins[0]), (&second, &admins[1])]
+                .map(|(set, admin)| Sharing::new(set, &out, own_admin.then_some(admin)));
+
+            one.extract();
+            assert!(!out.join(TEMPORARY_DIR).exists());
+            other.extract();
+
+            let mut expected = first.expected();
+            expected.extend(second.expected());
+            assert_eq!(tree(&out), expected, "{case}, own admin {own_admin}");
+            assert!(!out.join(TEMPORARY_DIR).exists());
+        }
+    }
+}
+
+#[test]
+fn sets_come_and_go_in_one_output_directory() {
+    let root = crate::scratch::case("mapped-shared-many");
+    let out = root.join("out");
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let out = &out;
+            scope.spawn(move || {
+                for round in 0..40 {
+                    let name = format!("{thread}-{round}");
+                    let file = format!("{name}.bin");
+                    let members = [
+                        (file.as_str(), contents(900 * (round % 3), 7)),
+                        ("dir/", Vec::new()),
+                    ];
+                    let kept = if round % 2 == 0 { 1 } else { 2 };
+                    let set = named_set("mapped-shared-many", &name, &members[..kept]);
+                    let admin = set.admin();
+                    let own_admin = (thread % 2 == 0).then_some(admin.as_path());
+                    Sharing::new(&set, out, own_admin).extract();
+                    assert_eq!(fs::read(out.join(&file)).unwrap(), members[0].1);
+                }
+            });
+        }
+    });
+    assert!(!out.join(TEMPORARY_DIR).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn sets_restarted_in_one_output_directory_each_find_the_links_they_made() {
+    let linking = |name: &str| {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        for link in 0..40 {
+            let link = format!("{name}-{link}").into_bytes();
+            builder
+                .add_unix_symlink(link, b"one.bin".to_vec(), false, None, None)
+                .unwrap();
+        }
+        let volumes = vec![builder.to_bytes().unwrap()];
+        Set::new("mapped-shared-links", volumes, vec![format!("{name}.rar")])
+    };
+    let sets = [linking("a"), linking("b"), linking("c")];
+    let out = sets[0].out();
+    for restarted in [false, true] {
+        std::thread::scope(|scope| {
+            for set in &sets {
+                let out = &out;
+                scope.spawn(move || {
+                    let admin = set.admin();
+                    if restarted {
+                        fs::remove_dir_all(&admin).unwrap();
+                    }
+                    Sharing::new(set, out, Some(&admin)).extract();
+                });
+            }
+        });
+        assert_eq!(links(&out).len(), 120);
+    }
 }

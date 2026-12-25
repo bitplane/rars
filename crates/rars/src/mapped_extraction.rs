@@ -7,8 +7,8 @@ use crate::volume_map::{
 use crate::Error;
 use encrypted::CipherView;
 use files::{
-    read_at, remove_dir_if_present, remove_if_present, reserve_space, write_all_at,
-    RESERVATION_GROWS,
+    create_in, make_dir, read_at, remove_dir_if_present, remove_if_present, reserve_space,
+    write_all_at, RESERVATION_GROWS,
 };
 use hold::{Data, Hold};
 use journal::{Journal, Payloads, Record};
@@ -27,6 +27,7 @@ const JOURNAL_SUFFIX: &str = ".rars-journal";
 const SPILL_SUFFIX: &str = ".rars-spill";
 const EXTRACTED_SUFFIX: &str = ".rars-extracted";
 const STAGED_SUFFIX: &str = "-rest";
+const LINKS_SUFFIX: &str = "-links";
 const DEFAULT_HOLD_BUDGET: u64 = 256 << 20;
 
 /// Extracts stored members while their volumes arrive, so no volume is ever written whole.
@@ -355,13 +356,11 @@ impl MappedExtraction {
         let out_dir = out_dir.to_path_buf();
         fs::create_dir_all(&out_dir)?;
         let temporary = crate::filename::checked_output_path(&out_dir, Path::new(TEMPORARY_DIR))?;
-        match fs::create_dir(&temporary) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && temporary.is_dir() => {}
-            Err(error) => return Err(error.into()),
+        make_dir(&temporary)?;
+        if let Some(admin) = admin {
+            fs::create_dir_all(admin)?;
         }
         let admin = admin.unwrap_or(&temporary);
-        fs::create_dir_all(admin)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 out_dir,
@@ -470,7 +469,7 @@ impl MappedExtraction {
         size: Option<u64>,
     ) -> crate::Result<(VolumeId, Vec<(u64, Record)>)> {
         self.shared.lock().journal_free(journal_path)?;
-        let (journal, records) = Journal::open(journal_path)?;
+        let (journal, records) = create_in(&self.shared.admin, || Journal::open(journal_path))?;
         let hold = Hold::new(self.shared.admin_path(path, SPILL_SUFFIX)?)?;
         let mut state = self.shared.lock();
         state.arrivals += 1;
@@ -593,6 +592,7 @@ impl MappedExtraction {
         // What a run cut off by a crash left.
         shared.remove_listed(&listed)?;
         remove_dir_if_present(&staged)?;
+        create_in(&shared.temporary, || fs::create_dir(&staged))?;
         let mut list = File::create(&listed)?;
         let mut last = Vec::new();
         let directories = Arc::new(Mutex::new(Vec::new()));
@@ -2520,7 +2520,13 @@ impl State {
             .is_some_and(|output| output.generation > 0 && output.path.is_none());
         let mut options = OpenOptions::new();
         options.read(true).write(true);
-        let opened = match options.clone().create_new(create).open(&path) {
+        let open = || options.clone().create_new(create).open(&path);
+        let opened = if create {
+            create_in(&shared.temporary, open)
+        } else {
+            open()
+        };
+        let opened = match opened {
             Err(error) if create && !replaces && error.kind() == io::ErrorKind::AlreadyExists => {
                 options.open(&path).map(|file| (file, false))
             }
@@ -2659,7 +2665,7 @@ impl State {
         crate::filename::checked_output_path(&shared.out_dir, &relative)
             .map_err(|error| crate::output_staging::refused_output(error, &member.meta.name))?;
         if !temporary.exists() {
-            File::create(&temporary)?;
+            create_in(&shared.temporary, || File::create(&temporary))?;
         }
         let path = publish_verified_output(
             &temporary,
@@ -2791,11 +2797,21 @@ impl State {
         )
     }
 
+    // Where the links of `volume` are made to compare with those found in place.
+    fn link_scratch(&self, shared: &Shared, volume: VolumeId) -> PathBuf {
+        let journal = &self.volumes[volume.index()].journal;
+        shared
+            .temporary
+            .join(format!("{}{LINKS_SUFFIX}", journal.identity()))
+    }
+
     fn remove_rest(&self, shared: &Shared) -> io::Result<()> {
         for index in 0..self.volumes.len() {
-            let (listed, staged) = self.rest_paths(shared, VolumeId::from_index(index));
+            let volume = VolumeId::from_index(index);
+            let (listed, staged) = self.rest_paths(shared, volume);
             remove_if_present(&listed)?;
             remove_dir_if_present(&staged)?;
+            remove_dir_if_present(&self.link_scratch(shared, volume))?;
         }
         Ok(())
     }

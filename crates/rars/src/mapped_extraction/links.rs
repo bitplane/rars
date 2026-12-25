@@ -1,4 +1,4 @@
-use super::files::{read_at, remove_if_present};
+use super::files::{create_in, read_at, remove_dir_if_present, remove_if_present};
 use super::{
     MappedEvent, MappedMember, MemberFailure, OutputState, Shared, State, VolumeId, COPY_CHUNK,
 };
@@ -7,8 +7,6 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-const LINK_SCRATCH: &str = "links";
 
 impl Shared {
     // Makes the links waiting to be made, outside the state's lock, as reading them takes it.
@@ -75,7 +73,7 @@ impl Shared {
         ids: &[VolumeId],
         archives: &[crate::Archive],
     ) -> crate::Result<Option<PathBuf>> {
-        let (made, ordinal, stored) = {
+        let (made, ordinal, stored, scratch) = {
             let state = self.lock();
             if state.gives_way(link)? {
                 return Ok(None);
@@ -89,7 +87,8 @@ impl Shared {
                         && member.id.header_offset() < link.id.header_offset()
                 })
                 .count();
-            (state.made(), ordinal, state.stored_path(link)?)
+            let scratch = state.link_scratch(self, link.id.volume());
+            (state.made(), ordinal, state.stored_path(link)?, scratch)
         };
         let volume = ids.iter().position(|&id| id == link.id.volume());
         let run = volume.and_then(|volume| {
@@ -124,7 +123,9 @@ impl Shared {
             let destination = self.link_path(&stored)?;
             // A run that made it before a restart left no word of it but the link itself.
             if fs::symlink_metadata(&destination).is_ok() {
-                let scratch = self.temporary.join(LINK_SCRATCH);
+                // One cut off by a crash left what it had made.
+                remove_dir_if_present(&scratch)?;
+                create_in(&self.temporary, || fs::create_dir(&scratch))?;
                 let same =
                     matches!(extract(&scratch), Ok(Some(made)) if same_link(&made, &destination));
                 let _ = fs::remove_dir_all(&scratch);
