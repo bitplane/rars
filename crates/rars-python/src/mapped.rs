@@ -25,7 +25,7 @@ const FILETIME_UNIX_EPOCH: i128 = 116_444_736_000_000_000;
 #[pyclass(frozen, module = "rars")]
 pub(crate) struct MappedExtraction {
     extraction: core::MappedExtraction,
-    // Held for reading by every call on it but `close`.
+    // Held for reading by every call on it but `close` and `extract_rest`, which `close` ends.
     stage: RwLock<Stage>,
     // The same for every call on its volumes.
     closed: Arc<RwLock<bool>>,
@@ -212,7 +212,7 @@ impl MappedExtraction {
     }
 
     fn extract_rest(&self, py: Python<'_>) -> PyResult<Vec<PathBuf>> {
-        // Closing waits for the other calls on it, but is what ends this one while it waits for bytes.
+        // Not held for it, as closing waits for those that hold it and this may wait for bytes.
         self.with(py, |_| Ok(()))?;
         let extracted = py.detach(|| self.extraction.extract_rest());
         Ok(extracted.map_err(map_error)?.paths)
