@@ -198,6 +198,27 @@ fn damage_asks_for_a_repair_at_once_and_what_never_came_once_the_set_is_finished
 }
 
 #[test]
+fn what_only_waits_for_the_extraction_itself_is_not_lacking() {
+    use Member::{InPlace, Lacking, Link, Pending, Unplaced};
+    for (members, before, after) in [
+        (&[Pending][..], SetState::Waiting, SetState::Waiting),
+        (&[InPlace, Link], SetState::Waiting, SetState::Waiting),
+        (&[Pending, Unplaced], SetState::Waiting, SetState::Waiting),
+        (&[Link, Unplaced], SetState::Waiting, SetState::Failed),
+        (
+            &[Pending, Lacking],
+            SetState::Waiting,
+            SetState::NeedsRepair,
+        ),
+    ] {
+        assert_eq!(SetState::of(&with(members)), before, "{members:?}");
+        let table = finished(with(members));
+        assert_eq!(SetState::of(&table), after, "{members:?}");
+        assert!(!completes(&table), "{members:?}");
+    }
+}
+
+#[test]
 fn an_output_with_no_place_fails_the_set_once_nothing_else_is_due() {
     use Member::{Damaged, InPlace, Lacking, Unplaced};
     for (members, before, after) in [

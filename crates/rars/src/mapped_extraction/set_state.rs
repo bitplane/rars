@@ -31,6 +31,10 @@ pub enum SetState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Member {
     InPlace,
+    // All of it came, and it is being verified.
+    Pending,
+    // A link, which is made once every other member is in place.
+    Link,
     Lacking,
     Damaged,
     Locked,
@@ -71,8 +75,9 @@ impl SetState {
         if stop.as_ref().is_some_and(is_for_extract_rest) {
             return Self::Stopped;
         }
-        let due = !set.is_finished()
+        let coming = !set.is_finished()
             && (has(Member::Lacking) || !(set.is_rest_extracted() || set.ends()));
+        let due = coming || has(Member::Pending);
         if (stop.is_some() || has(Member::Unplaced)) && !due {
             return Self::Failed;
         }
@@ -130,12 +135,19 @@ impl Facts for State {
 
     fn members(&self) -> impl Iterator<Item = Member> {
         self.known.iter().map(|member| {
-            match self.outputs.get(&member.id).map(|output| &output.state) {
-                Some(OutputState::Done(_)) => Member::InPlace,
-                Some(OutputState::Failed(Failure::Damaged)) => Member::Damaged,
-                Some(OutputState::Failed(Failure::Locked)) => Member::Locked,
-                Some(OutputState::Failed(Failure::Unplaced)) => Member::Unplaced,
-                _ => Member::Lacking,
+            let Some(output) = self.outputs.get(&member.id) else {
+                return Member::Lacking;
+            };
+            match output.state {
+                OutputState::Done(_) => Member::InPlace,
+                OutputState::Verifying => Member::Pending,
+                // A write may be bringing the last of it.
+                OutputState::Writing if output.writers > 0 => Member::Pending,
+                OutputState::Writing => Member::Lacking,
+                OutputState::Linking => Member::Link,
+                OutputState::Failed(Failure::Damaged) => Member::Damaged,
+                OutputState::Failed(Failure::Locked) => Member::Locked,
+                OutputState::Failed(Failure::Unplaced) => Member::Unplaced,
             }
         })
     }

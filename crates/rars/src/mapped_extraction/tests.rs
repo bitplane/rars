@@ -738,6 +738,63 @@ fn a_missing_or_wrong_password_is_asked_for_where_it_can_be_told_from_damage() {
 }
 
 #[test]
+fn a_member_still_being_verified_once_a_set_is_finished_lacks_nothing() {
+    let volumes = build(
+        ArchiveVersion::Rar50,
+        &[("only.bin", contents(5000, 6))],
+        1 << 20,
+        |builder| builder,
+    );
+    let set = Set::new("mapped-verifying", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    let hole = 2000..2100;
+    mapped[0].write_at(0, &volumes[0][..hole.start]).unwrap();
+    mapped[0]
+        .write_at(hole.end as u64, &volumes[0][hole.end..])
+        .unwrap();
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::NeedsRepair);
+    let only = status.members[0].member.id;
+
+    let state_as = |state: OutputState, writers: usize| {
+        let mut set = extraction.shared.lock();
+        let output = set.outputs.get_mut(&only).unwrap();
+        (output.state, output.writers) = (state, writers);
+        drop(set);
+        extraction.status().state
+    };
+    for (state, writers) in [
+        (OutputState::Verifying, 0),
+        (OutputState::Linking, 0),
+        (OutputState::Writing, 1),
+    ] {
+        assert_eq!(state_as(state, writers), SetState::Waiting, "{writers}");
+    }
+    assert_eq!(state_as(OutputState::Writing, 0), SetState::NeedsRepair);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_waiting_for_an_output_with_no_place_fails_with_it() {
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    builder
+        .add_bytes(b"one.bin".to_vec(), contents(3000, 1), None, None)
+        .unwrap();
+    builder
+        .add_unix_symlink(b"link".to_vec(), b"one.bin".to_vec(), false, None, None)
+        .unwrap();
+    let volumes = vec![builder.to_bytes().unwrap()];
+    let set = Set::new("mapped-link-behind", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    fs::write(set.out().join("one.bin"), b"here first").unwrap();
+
+    mapped[0].write_at(0, &volumes[0]).unwrap();
+
+    assert_eq!(extraction.status().state, SetState::Failed);
+    assert_eq!(extraction.finish().unwrap().state, SetState::Failed);
+}
+
+#[test]
 fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten() {
     let volumes = build(
         ArchiveVersion::Rar50,
