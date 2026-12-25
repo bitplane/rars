@@ -33,25 +33,29 @@ pub fn version() -> String {
 }
 
 /// Tries `candidates` in order against one volume, stopping at the first proved correct.
-/// Returns `{ correct, undetermined, needsPassword, headersEncrypted }`, with candidates
-/// given by their index in `candidates`.
+/// Returns `{ correct, undetermined, needsPassword, opens }`, with candidates given by their
+/// index in `candidates`; `opens` is false when none fits encrypted headers, or for a volume
+/// cut short, which `allow_truncated` accepts.
 #[wasm_bindgen(js_name = checkPassword)]
 pub fn check_password(
     data: Vec<u8>,
     candidates: js_sys::Array,
     settings: JsValue,
+    allow_truncated: bool,
 ) -> Result<JsValue, JsValue> {
     use rars_rs::password_check::{PasswordProbe, PasswordVerdict};
     let options = read_options(None, &settings)?;
-    let probe = PasswordProbe::read_owned(data, options).map_err(js_error)?;
+    let probe = PasswordProbe::read_owned(data, options, allow_truncated).map_err(js_error)?;
     let result = js_sys::Object::new();
     let undetermined = js_sys::Array::new();
+    let mut winner = None;
     if probe.needs_password() {
         for (index, candidate) in candidates.iter().enumerate() {
             let password = password_bytes(Some(candidate.unchecked_into()))?.unwrap_or_default();
             match probe.check(&password, options).map_err(js_error)? {
                 PasswordVerdict::Correct => {
                     set_error_field(&result, "correct", &(index as f64).into());
+                    winner = Some(password);
                     break;
                 }
                 PasswordVerdict::Undetermined => {
@@ -63,11 +67,13 @@ pub fn check_password(
     }
     set_error_field(&result, "undetermined", &undetermined);
     set_error_field(&result, "needsPassword", &probe.needs_password().into());
-    set_error_field(
-        &result,
-        "headersEncrypted",
-        &probe.headers_encrypted().into(),
-    );
+    let opens = match winner {
+        Some(password) if probe.headers_encrypted() => {
+            probe.open(&password, options).map_err(js_error)?.is_some()
+        }
+        _ => probe.into_archive().is_some(),
+    };
+    set_error_field(&result, "opens", &opens.into());
     Ok(result.into())
 }
 

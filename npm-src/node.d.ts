@@ -153,7 +153,7 @@ export class RarWriter {
 export function checkPassword(
   input: NodeRarInput,
   candidates: Iterable<string | Uint8Array>,
-  options?: OpenOptions,
+  options?: OpenOptions & { allowTruncated?: boolean },
 ): Promise<import("./base.js").PasswordCheck<RarArchive>>;
 /** Whether the input starts with a RAR signature; an unreadable path is not RAR. */
 export function isRarFile(input: NodeRarInput): Promise<boolean>;

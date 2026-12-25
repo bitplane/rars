@@ -690,10 +690,12 @@ export function createApi(runtime) {
    * Tries `candidates` in order against one volume and stops at the first proved
    * correct, as Python's check_password(). `archive` is opened with it, or without one
    * when the headers aren't encrypted; it is undefined only when they are and no
-   * candidate opened them.
+   * candidate opened them, or when `allowTruncated` let a volume cut short through.
    */
   async function checkPassword(input, candidates, options) {
     const operation = operationOptions(options);
+    const allowTruncated = operation.allowTruncated ?? false;
+    if (typeof allowTruncated !== "boolean") throw new TypeError("allowTruncated must be a boolean");
     const list = Array.from(candidates);
     for (const candidate of list) {
       if (typeof candidate !== "string" && !(candidate instanceof Uint8Array)) {
@@ -702,10 +704,10 @@ export function createApi(runtime) {
     }
     const [source] = await runtime.prepareArchiveSources(input);
     const found = await runtime.request("checkPassword", {
-      sources: [source], candidates: list, readOptions: readOptions(operation),
+      sources: [source], candidates: list, readOptions: readOptions(operation), allowTruncated,
     }, operation);
     const correct = found.correct === undefined ? undefined : list[found.correct];
-    const archive = correct !== undefined || !found.headersEncrypted
+    const archive = found.opens
       ? await RarArchive.open(input, { ...operation, password: correct })
       : undefined;
     return {

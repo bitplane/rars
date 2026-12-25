@@ -407,6 +407,15 @@ await check("checkPassword finds the right candidate and opens the archive", asy
   assert.equal(plain.correct, undefined);
   assert.deepEqual(plain.archive.entries.map((entry) => entry.name), ["a.txt"]);
   await assert.rejects(checkPassword(new Uint8Array(1), [1]), TypeError);
+  for (const encryptHeaders of [false, true]) {
+    const bytes = await new RarWriter({ level: 0, password: "right", encryptHeaders })
+      .add("a.txt", "a".repeat(5000)).bytes();
+    const cut = bytes.subarray(0, 1000);
+    await assert.rejects(checkPassword(cut, ["wrong", "right"]), RarError);
+    const found = await checkPassword(cut, ["wrong", "right"], { allowTruncated: true });
+    assert.equal(found.correct, "right");
+    assert.equal(found.archive, undefined);
+  }
 });
 
 await check("RarWriter.fromArchive carries members over, and edits before writing", async () => {
