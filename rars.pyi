@@ -940,10 +940,10 @@ class MappedExtraction:
     def close(self, remove: bool = False) -> None:
         """Lets go of held bytes, and of the journals of a complete set. With `remove`,
         deletes the temporary outputs and every journal, for a download that is deleted;
-        outputs already verified stay. Otherwise
-        leaves the rest for a restart, or for a later `close(remove=True)` to delete. Closing
-        again carries on with a close that failed. Any other call on it or its volumes then
-        raises `ValueError`."""
+        outputs already verified stay, as does what an earlier run left of a volume not
+        added since. Otherwise leaves the rest for a restart, or for a later
+        `close(remove=True)` to delete. Closing again carries on with a close that failed.
+        Any other call on it or its volumes then raises `ValueError`."""
     def __enter__(self) -> Self: ...
     def __exit__(
         self,

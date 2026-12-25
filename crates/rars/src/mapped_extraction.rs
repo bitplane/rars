@@ -199,6 +199,9 @@ struct Shared {
     // Between a read finding where its bytes are and reading them.
     #[cfg(test)]
     during_read: Interruption,
+    // Between reading back a file found in a member's place and acting on what it held.
+    #[cfg(test)]
+    during_look: Interruption,
     // Between making something in a directory sets share and looking for it there.
     #[cfg(test)]
     during_create: Interruption,
@@ -316,11 +319,19 @@ struct Output {
     writers: usize,
     // Reserved up to here, or left by an earlier run; `u64::MAX` stops retrying a failure.
     reserved: u64,
-    // How many before it were given up as misplaced, so a write that began into one of those holds its bytes again.
+    // How many before it were given up as misplaced, or looked for in place, so a write that began into one of those holds its bytes again.
     generation: u64,
 }
 
 impl Output {
+    // The one after this, which has nothing yet.
+    fn successor(&self) -> Self {
+        Self {
+            generation: self.generation + 1,
+            ..Self::default()
+        }
+    }
+
     // Extraction carries on without a reservation where one fails.
     fn reserve_to(&mut self, shared: &Shared, covered: u64) {
         if let Some(file) = &self.file {
@@ -348,6 +359,8 @@ enum Failure {
 enum OutputState {
     #[default]
     Writing,
+    // A file is where it goes, which is being read to tell whether an earlier run put it there. Its data is held until then.
+    Looking,
     Verifying,
     Failed(Failure),
     // A link that has all it needs, made once every other member is in place.
@@ -382,9 +395,21 @@ struct Todo {
 
 enum Work {
     // Copies a parked volume range from the hold or journal into outputs and the journal.
-    Copy { volume: VolumeId, range: Range<u64> },
+    Copy {
+        volume: VolumeId,
+        range: Range<u64>,
+    },
     // Checks a replayed claim against its output.
-    Claim { volume: VolumeId, claim: Claim },
+    Claim {
+        volume: VolumeId,
+        claim: Claim,
+    },
+    // Reads the file at `path`, found where `output` goes.
+    Look {
+        output: Target,
+        file: File,
+        path: PathBuf,
+    },
 }
 
 impl MappedExtraction {
@@ -440,6 +465,8 @@ impl MappedExtraction {
                 before_work: Mutex::default(),
                 #[cfg(test)]
                 during_read: Mutex::default(),
+                #[cfg(test)]
+                during_look: Mutex::default(),
                 #[cfg(test)]
                 during_create: Mutex::default(),
             }),
@@ -506,6 +533,7 @@ impl MappedExtraction {
         if volume.is_err() {
             self.shared.lock().leave_untaken(&journal_path);
         }
+        Shared::complete_if_finished(&self.shared);
         volume
     }
 
@@ -764,8 +792,8 @@ impl MappedExtraction {
     /// Lets go of held bytes, which a restart reports as not received, and of a complete
     /// set's journals. With `remove`, deletes temporary outputs and journals, for a
     /// download that is deleted; an unfinished set then refuses any later write or volume,
-    /// and keeps nothing of one under way. An [`extract_rest`](Self::extract_rest) under way
-    /// ends first, with an error.
+    /// and keeps nothing of one under way. What an earlier run left of a volume not added since
+    /// stays. An [`extract_rest`](Self::extract_rest) under way ends first, with an error.
     pub fn close(&self, remove: bool) -> crate::Result<()> {
         // While reads still work, as they end once it is closed.
         if !remove {
@@ -798,16 +826,11 @@ impl MappedExtraction {
         if !state.phase.is_complete() {
             state.phase = Phase::Removed;
         }
-        state.remove_link_data()?;
         state.remove_rest(&self.shared)?;
         for output in state.outputs.values_mut() {
             output.file = None;
-            if let (false, Some(path)) =
-                (matches!(output.state, OutputState::Done(_)), &output.path)
-            {
-                remove_if_present(path)?;
-            }
         }
+        state.remove_temporaries(&self.shared)?;
         for volume in &mut state.volumes {
             volume.hold.remove()?;
             volume.journal.remove()?;
@@ -869,9 +892,9 @@ impl MappedVolume {
             state.map.set_size(self.id, size);
             state.learn(&self.shared, Vec::new(), &mut todo);
         }
-        self.shared
-            .work_off(todo)
-            .map_err(|error| Error::from(error.error))
+        let worked = self.shared.work_off(todo);
+        Shared::complete_if_finished(&self.shared);
+        worked.map_err(|error| Error::from(error.error))
     }
 
     /// Renames the volume and its journal; the volume map knows it by handle, not path.
@@ -1375,6 +1398,13 @@ impl Shared {
         shared.lock().complete_if_done(shared)
     }
 
+    // Where `finish` came while a file was read or a member verified, nothing may come after it to complete the set.
+    fn complete_if_finished(shared: &Arc<Self>) {
+        if shared.lock().finished {
+            let _ = Self::complete(shared);
+        }
+    }
+
     // Removes the files and links `listed` tells of, but none that took the place of one, nor
     // one a restart found there and took for a member's output.
     fn remove_listed(&self, listed: &Path) -> crate::Result<()> {
@@ -1500,7 +1530,7 @@ impl Shared {
         let member = output.0;
         let (file, to) = {
             let mut state = self.lock();
-            if !state.is_current(output) {
+            if !state.is_current(output) || state.is(member, &OutputState::Looking) {
                 return Ok(false);
             }
             if state.is_encrypted(member) {
@@ -1774,7 +1804,11 @@ impl Shared {
     fn work_off(&self, mut todo: Todo) -> Result<(), MappedWriteError> {
         let ran = self.run(&mut todo);
         self.verify_all(todo.verify);
-        ran
+        match ran {
+            // Another thread completed the set and removed the journals this was reading.
+            Err(error) if self.lock().needs_nothing(error.volume) => Ok(()),
+            ran => ran,
+        }
     }
 
     fn retry(&self) -> Result<(), MappedWriteError> {
@@ -1807,6 +1841,7 @@ impl Shared {
                         self.lock().claim_checked(volume, &range, todo);
                     }
                 }
+                Work::Look { output, file, path } => self.look(output, &file, path, todo),
             }
         }
         ran
@@ -1930,6 +1965,40 @@ impl Shared {
             pos = end;
         }
         Ok(())
+    }
+
+    // Outside the lock, as the file may be long.
+    fn look(&self, target: Target, file: &File, path: PathBuf, todo: &mut Todo) {
+        let member = target.0;
+        let Some(mapped) = self.lock().member(member).cloned() else {
+            return;
+        };
+        let is_it = self.checksum_matches(Some(file), &mapped).unwrap_or(false);
+        #[cfg(test)]
+        run_once(&self.during_look);
+        let mut state = self.lock();
+        // Given up meanwhile, which looks for its successor.
+        if !state.is_current(target) {
+            return;
+        }
+        let output = state.outputs.entry(member).or_default();
+        *output = output.successor();
+        if is_it {
+            output.written.insert(0..mapped.size);
+            output.state = OutputState::Done(Some(path));
+        }
+        state.looked.insert(member);
+        for part in &mapped.parts {
+            let range = part.volume_offset..part.volume_offset + part.len;
+            for parked in state.volumes[part.volume.index()]
+                .parked
+                .overlapping(&range)
+            {
+                state.claim_placeable(part.volume, parked, todo);
+            }
+            state.place_claims(part.volume, Some(&range), todo);
+        }
+        state.queue_complete(todo);
     }
 
     // An output may have lost bytes its journal claims, as to a power cut. False while the claim still waits.
@@ -2431,10 +2500,7 @@ impl State {
                 if let Some(path) = &output.path {
                     let _ = remove_if_present(path);
                 }
-                *output = Output {
-                    generation: generation + 1,
-                    ..Output::default()
-                };
+                *output = output.successor();
             }
             let view = self.given_up_cipher(&old, generation, file.clone(), &written);
             for part in &old.parts {
@@ -2508,7 +2574,7 @@ impl State {
         if RESERVATION_GROWS {
             self.grow_reservations(shared);
         }
-        if self.look_for_outputs(shared) {
+        if self.look_for_outputs(shared, todo) {
             for index in 0..self.volumes.len() {
                 self.place_claims(VolumeId::from_index(index), None, todo);
             }
@@ -2528,7 +2594,7 @@ impl State {
     }
 
     // Finds the outputs an earlier run left; whether any member was looked for the last time.
-    fn look_for_outputs(&mut self, shared: &Shared) -> bool {
+    fn look_for_outputs(&mut self, shared: &Shared, todo: &mut Todo) -> bool {
         let unseen: Vec<MemberId> = self
             .known
             .iter()
@@ -2551,25 +2617,28 @@ impl State {
                 continue;
             }
             match self.outputs.get(&member) {
-                None => {}
-                Some(output) if output.writers > 0 => continue,
-                Some(_) => {
+                Some(output) if output.writers > 0 || output.state == OutputState::Looking => {
+                    continue;
+                }
+                // One given up has nothing until it is written again.
+                Some(output) if output.path.is_some() || output.state != OutputState::Writing => {
                     self.looked.insert(member);
                     continue;
                 }
+                _ => {}
             }
-            self.looked.insert(member);
-            let size = mapped.size;
-            if let Some(path) = self.finalised_before(shared, mapped) {
-                let output = self.outputs.entry(member).or_default();
-                output.file = None;
-                if let Some(temporary) = output.path.take() {
-                    let _ = remove_if_present(&temporary);
-                }
-                output.written = RangeSet::default();
-                output.written.insert(0..size);
-                output.state = OutputState::Done(Some(path));
-            }
+            let Some((file, path)) = self.found_in_place(shared, mapped) else {
+                self.looked.insert(member);
+                continue;
+            };
+            let output = self.outputs.entry(member).or_default();
+            *output = output.successor();
+            output.state = OutputState::Looking;
+            todo.work.push_back(Work::Look {
+                output: (member, output.generation),
+                file,
+                path,
+            });
         }
         self.looked.len() > looked
     }
@@ -2642,11 +2711,17 @@ impl State {
 
     // Headers and service data are copied only from the hold, as the journal has the rest.
     fn claim_placeable(&mut self, id: VolumeId, range: Range<u64>, todo: &mut Todo) {
+        let outputs = &self.outputs;
+        let looking = |member: MemberId| {
+            let output = outputs.get(&member);
+            output.is_some_and(|output| output.state == OutputState::Looking)
+        };
         for segment in self.map.place(id, range.start, range.end - range.start) {
             let part = segment.start..segment.start + segment.len;
             let volume = &mut self.volumes[id.index()];
             match segment.place {
                 Place::Unknown => {}
+                Place::Member { member, .. } if looking(member) => {}
                 Place::Member { .. } => {
                     for (part, unchecked) in volume.unchecked_in(&part).split(part) {
                         if !unchecked {
@@ -2945,8 +3020,8 @@ impl State {
         Ok(Some((name, relative, destination)))
     }
 
-    // A file a run before a restart already verified and put in place, which no write brings again.
-    fn finalised_before(&self, shared: &Shared, member: &MappedMember) -> Option<PathBuf> {
+    // A file that a run before a restart may have verified and put in place, which no write brings again.
+    fn found_in_place(&self, shared: &Shared, member: &MappedMember) -> Option<(File, PathBuf)> {
         member.checksum?;
         if member.is_directory || member.is_link {
             return None;
@@ -2954,10 +3029,7 @@ impl State {
         let (_, _, destination) = self.destination(shared, member).ok()??;
         let file = File::open(&destination).ok()?;
         let metadata = file.metadata().ok()?;
-        (metadata.is_file()
-            && metadata.len() == member.size
-            && shared.checksum_matches(Some(&file), member).ok()?)
-        .then_some(destination)
+        (metadata.is_file() && metadata.len() == member.size).then_some((file, destination))
     }
 
     // The journals go now unless `finish` was called, when a repair may still read them.
@@ -3039,6 +3111,25 @@ impl State {
         Ok(())
     }
 
+    // By name, as an earlier run may have left some for members this one has not learned of.
+    fn remove_temporaries(&self, shared: &Shared) -> io::Result<()> {
+        let volumes = self.volumes.iter();
+        let journals: HashSet<String> = volumes.map(|volume| volume.journal.identity()).collect();
+        let entries = match once_gone(|| fs::read_dir(&shared.temporary)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let journal = name.to_str().and_then(|name| name.split_once('-'));
+            if journal.is_some_and(|(journal, _)| journals.contains(journal)) {
+                remove_if_present(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     // Whether the member of this name that is mapped whole and has yet to be put in place, if
     // there is one, and whether it has all its bytes.
     fn coming(&self, name: &[u8]) -> Option<(&MappedMember, bool)> {
@@ -3050,7 +3141,7 @@ impl State {
             None => Some((member, false)),
             Some(output) => match output.state {
                 OutputState::Writing => Some((member, false)),
-                OutputState::Verifying => Some((member, true)),
+                OutputState::Looking | OutputState::Verifying => Some((member, true)),
                 OutputState::Failed(_) | OutputState::Linking | OutputState::Done(_) => None,
             },
         })

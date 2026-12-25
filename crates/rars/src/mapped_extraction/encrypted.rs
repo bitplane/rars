@@ -3,7 +3,7 @@ use super::files::{read_at, write_all_at};
 use super::ranges::RangeSet;
 use super::{
     journals_removed, member_pieces, read_sources, Kept, MappedMember, MemberFailure, MemberId,
-    Placing, Segment, Shared, Source, State, Target, VolumeId,
+    OutputState, Placing, Segment, Shared, Source, State, Target, VolumeId,
 };
 use crate::crc32::crc32;
 use crate::volume_map::{MemberEncryption, MemberPart};
@@ -72,7 +72,7 @@ impl Shared {
             }
             Err(reason) => {
                 let mut state = self.lock();
-                if !state.is_done(member) {
+                if !state.is_done(member) && !state.is(member, &OutputState::Looking) {
                     state.fail(member, reason);
                 }
                 None

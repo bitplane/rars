@@ -30,7 +30,7 @@ pub enum SetState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Member {
     InPlace,
-    // All of it came, and it is being verified.
+    // All of it came and is being verified, or a file found in its place is.
     Pending,
     // A link, which is made once every other member is in place.
     Link,
@@ -146,7 +146,7 @@ impl Facts for State {
             };
             match output.state {
                 OutputState::Done(_) => Member::InPlace,
-                OutputState::Verifying => Member::Pending,
+                OutputState::Looking | OutputState::Verifying => Member::Pending,
                 // A write may be bringing the last of it.
                 OutputState::Writing if output.writers > 0 => Member::Pending,
                 OutputState::Writing => Member::Lacking,
