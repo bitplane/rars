@@ -42,6 +42,7 @@ __all__ = [
     "LeftOutKind",
     "MappedStatus",
     "MappedMemberStatus",
+    "MappedRestStatus",
     "MappedMemberState",
     "MappedSetState",
     "MemberFailureKind",
@@ -925,7 +926,8 @@ class MappedExtraction:
         """Once the set stopped at a compressed member, extracts that member and every
         one after it, as `extractall` does, and returns the paths written. It waits for bytes
         still to arrive, so call it from a thread that writes no volume. A RAR 1.3 to 2.x set
-        also waits for `finish()`. Raises `ValueError` if the extraction is finished with bytes
+        also waits for `finish()`. `status()` says how far it has got and what it waits for.
+        Raises `ValueError` if the extraction is finished with bytes
         missing, and `MissingVolume` if none of a volume came. After an error no file or link it
         extracted is left, though directories are, and it may be called again once what was
         missing or damaged is written. `close()` ends it with `ValueError`, for good."""
@@ -1069,6 +1071,17 @@ class MappedMemberStatus:
         """Where its output is until it verifies."""
 
 @final
+class MappedRestStatus:
+    """How far an `extract_rest()` has got."""
+    @property
+    def extracted(self) -> int:
+        """How many members it has put in place, directories and links among them."""
+    @property
+    def read(self) -> list[tuple[MappedVolume, int]]:
+        """How far into each volume it has read, in set order up to the one it is reading.
+        Those before that count in full."""
+
+@final
 class MappedStatus:
     @property
     def state(self) -> MappedSetState: ...
@@ -1076,8 +1089,8 @@ class MappedStatus:
     def members(self) -> list[MappedMemberStatus]: ...
     @property
     def needed(self) -> list[tuple[MappedVolume, int, int]]:
-        """The `(volume, offset, length)` ranges the set waits on before it can place more,
-        for a downloader to fetch first."""
+        """The `(volume, offset, length)` ranges the set waits on before it can place more, or
+        an `extract_rest()` before it can go on, for a downloader to fetch first."""
     @property
     def stop(self) -> MappedStop | None: ...
     @property
@@ -1087,8 +1100,14 @@ class MappedStatus:
         they are, so go on writing them. Each can be read as received until the extraction closes."""
     @property
     def held(self) -> int:
-        """Bytes held in memory or spilled, waiting on headers; a downloader throttles the
-        set as this nears its `hold_budget`."""
+        """Bytes in memory or spilled that wait for the headers that place them, or for an
+        `extract_rest()` to read them. A downloader throttles the set as this nears its
+        `hold_budget`, but goes on fetching what is `needed`, or neither moves again. That
+        can't name a volume not added yet, so add them all first, and those of a RAR 1.3 to
+        2.x set with their `size`, as without it they are only read after `finish()`."""
+    @property
+    def rest(self) -> MappedRestStatus | None:
+        """None until `extract_rest()` is called, and once it fails, as it then starts over."""
 
 def is_rarfile(source: _Source) -> bool: ...
 def is_rarfile_sfx(source: _Source) -> bool: ...

@@ -3996,6 +3996,253 @@ fn members_mapped_after_ones_that_were_not_are_left_where_they_are() {
     }
 }
 
+// Or a scope would wait for good for an `extract_rest` a failed test leaves waiting.
+struct CloseOnPanic<'e>(&'e MappedExtraction);
+
+impl Drop for CloseOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.close(false);
+        }
+    }
+}
+
+// Writes `set` while an `extract_rest` runs, sending only what is needed once `budget` is held.
+fn download_throttled(set: &Set, order: &[(usize, u64, usize)], budget: u64, threads: usize) {
+    let extraction = set.extraction();
+    extraction.set_hold_budget(budget);
+    let mapped: Vec<_> = (0..set.volumes.len())
+        .map(|index| {
+            let size = Some(set.volumes[index].len() as u64);
+            extraction
+                .volume(set.path(index), None, size, None)
+                .unwrap()
+        })
+        .collect();
+    let mut order = order.to_vec();
+    std::thread::scope(|scope| {
+        let rest = scope.spawn(|| {
+            let _cap = crate::parallel::ThreadCap::set(Some(threads));
+            loop {
+                match extraction.extract_rest() {
+                    Err(Error::InvalidArgument("the volume map has not stopped for good")) => {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    ended => return ended.map(|extracted| extracted.paths),
+                }
+            }
+        });
+        let _close = CloseOnPanic(&extraction);
+        let mut moved = std::time::Instant::now();
+        while !order.is_empty() {
+            let status = extraction.status();
+            let is_needed = |&(volume, start, len): &(usize, u64, usize)| {
+                status.needed.iter().any(|(id, range)| {
+                    *id == mapped[volume].id()
+                        && start < range.end
+                        && range.start < start + len as u64
+                })
+            };
+            let next = match order.iter().position(is_needed) {
+                None if status.held < budget => Some(0),
+                needed => needed,
+            };
+            let Some(next) = next else {
+                assert!(
+                    moved.elapsed() < std::time::Duration::from_secs(5),
+                    "stalled with {} pieces to go: {status:?}",
+                    order.len()
+                );
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                continue;
+            };
+            moved = std::time::Instant::now();
+            let piece = order.remove(next);
+            set.write(&mapped, &[piece]);
+        }
+        if !extraction_marks_its_last(set) {
+            extraction.finish().unwrap();
+        }
+        rest.join().unwrap().unwrap();
+    });
+    assert_eq!(extraction.status().state, SetState::Complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn a_download_throttled_by_what_is_held_ends_for_a_set_over_its_budget() {
+    for version in [
+        ArchiveVersion::Rar50,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar14,
+    ] {
+        for solid in [false, true] {
+            let mut members = arriving_members();
+            members.push(("over.txt", text(40_000, 5)));
+            members.push(("end.txt", text(3000, 6)));
+            // The writer puts one member in a RAR 1.3 volume set.
+            if version == ArchiveVersion::Rar14 {
+                if solid {
+                    continue;
+                }
+                members = vec![("OVER.TXT", text(40_000, 5))];
+            }
+            let volumes = build(version, &members, 5000, |builder| {
+                builder.store(false).solid(solid)
+            });
+            let budget = 4000;
+            assert!(volumes.iter().map(Vec::len).sum::<usize>() > 4 * budget as usize);
+            let names = volume_names(version, &volumes);
+            for (seed, threads) in [(None, 1), (Some(1), 2), (Some(2), 8)] {
+                let set = Set::new("mapped-throttled", volumes.clone(), names.clone());
+                let mut order = pieces(&volumes, 700);
+                if let Some(seed) = seed {
+                    order = shuffled(order, seed);
+                }
+                download_throttled(&set, &order, budget, threads);
+            }
+        }
+    }
+}
+
+#[test]
+fn status_says_how_far_an_extract_rest_has_got() {
+    let mut members = arriving_members();
+    members.push(("later/", Vec::new()));
+    members.push(("later/long.txt", text(9000, 7)));
+    let recovery = cfg!(feature = "recovery").then_some(10);
+    for (version, recovery, solid) in [
+        (ArchiveVersion::Rar50, recovery, false),
+        (ArchiveVersion::Rar50, recovery, true),
+        (ArchiveVersion::Rar29, None, false),
+        (ArchiveVersion::Rar29, None, true),
+    ] {
+        let volumes = build(version, &members, 2500, |builder| {
+            builder.store(false).solid(solid).recovery_percent(recovery)
+        });
+        for threads in [1, 2, 8] {
+            let names = volume_names(version, &volumes);
+            let set = Set::new("mapped-rest-progress", volumes.clone(), names);
+            let (extraction, mapped) = set.open();
+            let read = |count: usize| -> Vec<_> {
+                (0..count)
+                    .map(|index| (mapped[index].id(), volumes[index].len() as u64))
+                    .collect()
+            };
+            let mut given = 0;
+            while extraction.status().stop.is_none() {
+                mapped[given].write_at(0, &volumes[given]).unwrap();
+                given += 1;
+            }
+            assert_eq!(extraction.status().rest, None);
+            assert!(given < volumes.len() - 2);
+
+            let paths = std::thread::scope(|scope| {
+                let rest = scope.spawn(|| {
+                    let _cap = crate::parallel::ThreadCap::set(Some(threads));
+                    extraction.extract_rest()
+                });
+                let _close = CloseOnPanic(&extraction);
+                let mut extracted = 0;
+                for index in given..volumes.len() {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let ids: Vec<_> = mapped[..index].iter().map(MappedVolume::id).collect();
+                    let status = loop {
+                        let status = extraction.status();
+                        let mut needed = status.needed.iter();
+                        let reached = status.rest.as_ref().map_or(0, |rest| rest.read.len());
+                        // The next volume is asked for before the last is read.
+                        if !status.needed.is_empty()
+                            && needed.all(|(id, _)| !ids.contains(id))
+                            && reached == index
+                        {
+                            break status;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "volume {index}: {status:?}"
+                        );
+                    };
+                    let mut rest = status.rest.unwrap();
+                    let (id, at) = rest.read.pop().unwrap();
+                    assert_eq!(rest.read, read(index - 1), "{version:?}");
+                    assert_eq!((id, at + status.held), read(index)[index - 1]);
+                    assert!(rest.extracted >= extracted);
+                    extracted = rest.extracted;
+                    mapped[index].write_at(0, &volumes[index]).unwrap();
+                }
+                assert!(extracted > 0);
+                rest.join().unwrap().unwrap().paths
+            });
+
+            let rest = extraction.status().rest.unwrap();
+            assert_eq!(rest.extracted, paths.len());
+            assert_eq!(rest.read, read(volumes.len()));
+            assert_eq!(tree(&set.out()), set.expected());
+        }
+    }
+}
+
+#[test]
+fn what_an_extract_rest_waits_for_is_needed_and_only_what_it_has_yet_to_read_is_held() {
+    for set in stopping_sets() {
+        let expected = set.expected();
+        let last = set.volumes.len() - 1;
+        let len = |index: usize| set.volumes[index].len();
+        // In a member's data, and in the headers that say where a volume ends.
+        for (missing, hole) in [
+            (last - 1, 200..260),
+            (last - 1, len(last - 1) - 5..len(last - 1)),
+        ] {
+            let (extraction, mapped) = set.open();
+            for (index, volume) in set.volumes.iter().enumerate() {
+                let hole = if index == missing { hole.clone() } else { 0..0 };
+                for part in [0..hole.start, hole.end..volume.len()] {
+                    mapped[index]
+                        .write_at(part.start as u64, &volume[part])
+                        .unwrap();
+                }
+            }
+            let held = extraction.status().held;
+            let id = mapped[missing].id();
+            let ended = while_it_waits(&extraction, || {
+                let status = extraction.status();
+                let read = status.rest.unwrap().read;
+                if hole.end < len(missing) {
+                    assert_eq!(status.needed, [(id, hole.start as u64..hole.end as u64)]);
+                    assert_eq!(read.last(), Some(&(id, hole.start as u64)));
+                    let unread = len(missing) - hole.end + len(last);
+                    assert_eq!(status.held, unread as u64);
+                } else {
+                    let (volume, range) = &status.needed[0];
+                    assert_eq!((*volume, range.start), (id, hole.start as u64));
+                    assert_eq!(status.needed.len(), 1);
+                    let (before, at) = *read.last().unwrap();
+                    assert_eq!(before, mapped[missing - 1].id());
+                    let unread = len(missing - 1) - at as usize + hole.start + len(last);
+                    assert_eq!(status.held, unread as u64);
+                }
+                extraction.finish().unwrap();
+            });
+            assert!(ended.is_err());
+
+            let status = extraction.status();
+            assert_eq!((status.rest, status.held), (None, held));
+            assert!(status.needed.is_empty());
+
+            mapped[missing]
+                .write_at(hole.start as u64, &set.volumes[missing][hole])
+                .unwrap();
+            extraction.extract_rest().unwrap();
+            assert_eq!(extraction.status().held, 0);
+            assert_eq!(tree(&set.out()), expected);
+            extraction.close(false).unwrap();
+            fs::remove_dir_all(set.out()).unwrap();
+        }
+    }
+}
+
 // The writer filters RAR 2.9 members only outside volume sets.
 #[test]
 fn a_filtered_rar_2_9_archive_is_extracted_while_it_arrives() {
@@ -5498,13 +5745,17 @@ fn a_link_past_the_stop_waits_for_the_mapped_member_it_names() {
         mapped[0]
             .write_at(hole as u64 + 1, &archive[hole + 1..])
             .unwrap();
-        while_it_waits(&extraction, || {
+        let paths = while_it_waits(&extraction, || {
+            let needed = hole as u64..hole as u64 + 1;
+            assert_eq!(extraction.status().needed, [(mapped[0].id(), needed)]);
             mapped[0]
                 .write_at(hole as u64, &archive[hole..=hole])
                 .unwrap();
         })
         .unwrap();
-        assert_eq!(extraction.status().state, SetState::Complete, "{link}");
+        let status = extraction.status();
+        assert_eq!(status.state, SetState::Complete, "{link}");
+        assert_eq!(status.rest.unwrap().extracted, paths.len(), "{link}");
         assert_extracted_as_extractall_does(&set, link);
         extraction.close(false).unwrap();
 
@@ -6024,7 +6275,7 @@ fn an_output_lost_with_the_directory_it_was_made_in_is_made_again() {
         assert!(extraction.shared.during_create.lock().unwrap().is_none());
         let status = extraction.finish().unwrap();
         let events = extraction.events();
-        assert!(status.complete, "{case}: {events:?}");
+        assert_eq!(status.state, SetState::Complete, "{case}: {events:?}");
         assert_eq!(tree(&set.out()), set.expected(), "{case}");
     }
 }
@@ -6047,7 +6298,8 @@ fn a_journal_lost_with_the_directory_it_was_made_in_is_made_again() {
     let mapped = sharing.volumes();
     assert_eq!(mapped[0].received(), received);
     set.write(&mapped, late);
-    assert!(sharing.extraction.finish().unwrap().complete);
+    let status = sharing.extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -6113,14 +6365,15 @@ fn a_member_whose_output_is_gone_is_verified_only_once_all_of_it_is_written_agai
     let events = extraction.events();
     assert!(events.iter().any(failed), "{events:?}");
     assert!(!destination.exists());
+    assert_eq!(extraction.status().state, SetState::NeedsRepair);
 
     set.write(&mapped, &order[1..]);
     let status = extraction.finish().unwrap();
-    assert!(!status.complete && status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::NeedsRepair);
     assert!(!destination.exists());
 
     set.write(&mapped, &order[..1]);
-    assert!(extraction.finish().unwrap().complete);
+    assert_eq!(extraction.finish().unwrap().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 

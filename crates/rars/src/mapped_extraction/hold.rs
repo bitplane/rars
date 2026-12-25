@@ -81,9 +81,13 @@ impl Hold {
         self.memory
     }
 
-    /// Bytes held, in memory and spilled.
-    pub(super) fn len(&self) -> u64 {
-        self.memory + self.spilled
+    /// Bytes held from `start` on, in memory and spilled.
+    pub(super) fn len_from(&self, start: u64) -> u64 {
+        if start == 0 {
+            return self.memory + self.spilled;
+        }
+        let held = self.runs.overlapping(&(start..u64::MAX)).into_iter();
+        held.map(|(run, _)| run.end - run.start).sum()
     }
 
     /// Holds `bytes` at `start`, over anything held there before; returns its serial.

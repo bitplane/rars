@@ -4146,6 +4146,7 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mapped::MappedStop>()?;
     m.add_class::<mapped::MappedStatus>()?;
     m.add_class::<mapped::MappedMemberStatus>()?;
+    m.add_class::<mapped::MappedRestStatus>()?;
     m.add_class::<RarBuilder>()?;
     m.add_class::<ProgressEvent>()?;
     m.add_class::<CancellationToken>()?;

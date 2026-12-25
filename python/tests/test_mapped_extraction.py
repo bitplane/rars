@@ -1,4 +1,5 @@
 from pathlib import Path
+import concurrent.futures
 import gc
 import os
 import random
@@ -157,8 +158,6 @@ def test_times_past_32_bits_are_listed_as_rarfile_lists_them(tmp_path, mtime_ns)
 
 
 def test_writes_from_many_threads_give_the_same_outputs(tmp_path):
-    import concurrent.futures
-
     volumes, names = build(tmp_path)
     want = expected(tmp_path, names)
     for threads in (1, 2, 8):
@@ -820,6 +819,111 @@ def test_finishing_ends_an_extract_rest_that_waits_and_it_can_be_called_again(tm
     extraction.close()
     with pytest.raises(ValueError):
         extraction.extract_rest()
+
+
+def until_it_stops(extraction, mapped, order):
+    order = iter(order)
+    while extraction.status().stop is None:
+        index, offset, data = next(order)
+        mapped[index].write(data, offset)
+    return list(order)
+
+
+LONG = [*MIXED, ("long.txt", contents(60_000, 32).translate(bytes(i & 63 for i in range(256))))]
+
+
+@pytest.mark.parametrize("solid", [False, True])
+@pytest.mark.parametrize("writers", [1, 2, 8])
+def test_writers_racing_an_extract_rest_give_the_same_outputs(tmp_path, solid, writers):
+    volumes, names = build(tmp_path, LONG, level=3, volume_size=5000, solid=solid)
+    extraction, mapped = open_set(tmp_path, names)
+    order = until_it_stops(extraction, mapped, pieces(volumes, 400, writers))
+    assert extraction.status().rest is None
+    with concurrent.futures.ThreadPoolExecutor(writers + 1) as pool:
+        rest = pool.submit(extraction.extract_rest)
+        try:
+            for writer in [pool.submit(write_all, mapped, order[start::writers]) for start in range(writers)]:
+                writer.result()
+            written = rest.result(30)
+        finally:
+            extraction.close()
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+    assert set(written) <= {tmp_path / "out" / name for name, _ in LONG}
+
+
+@pytest.mark.parametrize("options", [{}, {"solid": True}, {"version": "rar29"}, {"version": "rar20"}])
+def test_a_download_throttled_by_what_is_held_ends_for_a_set_over_its_budget(tmp_path, options):
+    budget = 6000
+    volumes, names = build(tmp_path, LONG, level=3, volume_size=5000, **options)
+    assert sum(map(len, volumes)) > 5 * budget
+    extraction = rars.MappedExtraction(tmp_path / "out", tmp_path / "admin", hold_budget=budget)
+    mapped = [extraction.volume(tmp_path / name, size=len(data)) for name, data in zip(names, volumes)]
+    order = until_it_stops(extraction, mapped, pieces(volumes, 700, 3))
+
+    def is_needed(piece, needed):
+        index, start, data = piece
+        return any(
+            volume is mapped[index] and start < offset + length and offset < start + len(data)
+            for volume, offset, length in needed
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        rest = pool.submit(extraction.extract_rest)
+        try:
+            deadline = time.monotonic() + 30
+            extracted = 0
+            while order:
+                status = extraction.status()
+                if status.rest is not None:
+                    assert status.rest.extracted >= extracted
+                    extracted = status.rest.extracted
+                piece = next((piece for piece in order if is_needed(piece, status.needed)), None)
+                if piece is None and status.held < budget:
+                    piece = order[0]
+                if piece is None:
+                    assert time.monotonic() < deadline, "stalled"
+                    time.sleep(0.001)
+                    continue
+                order.remove(piece)
+                mapped[piece[0]].write(piece[2], piece[1])
+            if options.get("version") == "rar20":
+                extraction.finish()
+            written = rest.result(30)
+            status = extraction.status()
+        finally:
+            extraction.close()
+    assert status.state is rars.MappedSetState.COMPLETE
+    assert status.held == 0 and status.needed == []
+    assert status.rest.extracted == len(written)
+    assert status.rest.read == [(volume, len(data)) for volume, data in zip(mapped, volumes)]
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+
+
+def test_what_an_extract_rest_waits_for_is_needed_and_its_failure_starts_it_over(tmp_path):
+    volumes, names = build(tmp_path, LONG, level=3, volume_size=5000)
+    extraction, mapped = open_set(tmp_path, names)
+    missing = len(volumes) - 2
+    for index, (volume, data) in enumerate(zip(mapped, volumes)):
+        volume.write(data[:900] if index == missing else data, 0)
+        if index == missing:
+            volume.write(data[1000:], 1000)
+    held = extraction.status().held
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        rest = pool.submit(extraction.extract_rest)
+        try:
+            deadline = time.monotonic() + 30
+            while not (status := extraction.status()).needed:
+                assert time.monotonic() < deadline
+            assert status.needed == [(mapped[missing], 900, 100)]
+            assert status.rest.read[-1] == (mapped[missing], 900)
+            assert status.held == len(volumes[missing]) - 1000 + len(volumes[-1])
+        finally:
+            extraction.finish()
+        with pytest.raises(ValueError):
+            rest.result(30)
+    status = extraction.status()
+    assert (status.rest, status.held, status.needed) == (None, held, [])
+    extraction.close()
 
 
 def extract_mixed(tmp_path, **options):

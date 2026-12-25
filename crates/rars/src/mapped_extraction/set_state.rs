@@ -1,4 +1,3 @@
-use super::ranges::RangeSet;
 use super::set_walk::SetHeaders;
 use super::{Failure, OutputState, State};
 use crate::volume_map::{StopReason, VolumeId};
@@ -205,12 +204,8 @@ impl State {
     // Whether a volume has bytes that never arrived, which past a stop the map can't say.
     fn has_holes(&self) -> bool {
         self.of_set().any(|id| {
-            let mut arrived: RangeSet = self.received(id);
-            for held in self.volumes[id.index()].hold.ranges().ranges() {
-                arrived.insert(held);
-            }
             let len = self.volume_len(id);
-            len == 0 || !arrived.covers(0..len)
+            len == 0 || !self.arrived(id).covers(0..len)
         })
     }
 }
