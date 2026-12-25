@@ -713,6 +713,30 @@ fn an_output_that_cannot_be_put_in_place_asks_for_no_repair() {
     assert_eq!(extraction.finish().unwrap().state, SetState::Failed);
 }
 
+#[cfg(feature = "encryption")]
+#[test]
+fn a_missing_or_wrong_password_is_asked_for_where_it_can_be_told_from_damage() {
+    let state = |version, password: Option<&[u8]>| {
+        let volumes = encrypted_set(version, 4000);
+        let set = Set::new("mapped-asks-password", volumes.clone(), names(&volumes));
+        let set = match password {
+            Some(password) => set.with_password(password),
+            None => set,
+        };
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, &pieces(&volumes, 700));
+        extraction.finish().unwrap().state
+    };
+    let asked = SetState::NeedsPassword;
+    assert_eq!(state(ArchiveVersion::Rar50, None), asked);
+    assert_eq!(state(ArchiveVersion::Rar50, Some(b"wrong")), asked);
+    assert_eq!(state(ArchiveVersion::Rar29, None), asked);
+    assert_eq!(
+        state(ArchiveVersion::Rar29, Some(b"wrong")),
+        SetState::NeedsRepair
+    );
+}
+
 #[test]
 fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten() {
     let volumes = build(
@@ -2069,7 +2093,7 @@ fn without_the_encryption_feature_encrypted_members_fail_and_their_volumes_still
 
         let status = extraction.finish().unwrap();
         let state = match set.password {
-            None => SetState::NeedsRepair,
+            None => SetState::NeedsPassword,
             Some(_) => SetState::Failed,
         };
         assert_eq!(status.state, state, "{status:?}");
@@ -2197,6 +2221,7 @@ fn a_header_encrypted_set_without_its_password_waits_holding_everything_it_recei
         matches!(status.stop, Some(StopReason::HeaderEncryption { .. })),
         "{status:?}"
     );
+    assert_eq!(status.state, SetState::NeedsPassword);
     assert!(status.members.is_empty());
     for (index, bytes) in volumes.iter().enumerate() {
         assert!(

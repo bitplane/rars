@@ -532,6 +532,7 @@ impl MappedExtraction {
             .collect::<PyResult<_>>()?;
         let state = match status.state {
             core::SetState::Complete => "complete",
+            core::SetState::NeedsPassword => "needs_password",
             core::SetState::NeedsRepair => "needs_repair",
             core::SetState::Stopped => "stopped",
             core::SetState::Waiting => "waiting",

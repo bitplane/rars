@@ -323,6 +323,8 @@ impl Output {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
     Damaged,
+    // The password is missing, or is not its own.
+    Locked,
     // It has its contents, but no place to go.
     Unplaced,
 }
@@ -2543,8 +2545,9 @@ impl State {
     // Leaves the member's output under its temporary name, for a repair to write into.
     fn fail(&mut self, member: MemberId, reason: MemberFailure) {
         let failure = match reason {
+            MemberFailure::Checksum | MemberFailure::PartChecksum { .. } => Failure::Damaged,
+            MemberFailure::Password => Failure::Locked,
             MemberFailure::Output(_) => Failure::Unplaced,
-            _ => Failure::Damaged,
         };
         self.outputs.entry(member).or_default().state = OutputState::Failed(failure);
         self.events

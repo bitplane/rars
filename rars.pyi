@@ -211,6 +211,10 @@ class MappedSetState(str, Enum):
     def __new__(cls, value: str) -> Self: ...
     COMPLETE = "complete"
     """Every member is in place and nothing more is needed."""
+    NEEDS_PASSWORD = "needs_password"
+    """The headers or a member need a password that was not given, or another than the one
+    that was, for an extraction opened again with it. RAR 2.9 to 4.x often can't tell a wrong
+    one from damage."""
     NEEDS_REPAIR = "needs_repair"
     """A header or a member is damaged, or something never arrived before `finish()`. Writing
     the right bytes again carries the set on, wherever they come from."""

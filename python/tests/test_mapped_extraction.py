@@ -545,6 +545,7 @@ def test_an_encrypted_member_without_the_password_fails_and_stays_in_the_journal
             if event.kind == rars.MappedEventKind.MEMBER_FAILED
         ]
         assert failures and set(failures) == {rars.MemberFailureKind.PASSWORD}
+        assert extraction.status().state is rars.MappedSetState.NEEDS_PASSWORD
         for index, volume in enumerate(volumes):
             assert mapped[index].read(0, len(volume)) == volume
 

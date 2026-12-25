@@ -11,6 +11,10 @@ use std::ops::Range;
 pub enum SetState {
     /// Every member is in place and nothing more is needed.
     Complete,
+    /// The headers or a member need a password that was not given, or another than the one that
+    /// was, for an extraction opened again with it. RAR 2.9 to 4.x often can't tell a wrong one
+    /// from damage.
+    NeedsPassword,
     /// A header or a member is damaged, or something never arrived before
     /// [`finish`](super::MappedExtraction::finish). Writing the right bytes again carries the set on.
     NeedsRepair,
@@ -29,6 +33,7 @@ pub(super) enum Member {
     InPlace,
     Lacking,
     Damaged,
+    Locked,
     // It has its contents, but could not be put in place.
     Unplaced,
 }
@@ -55,6 +60,9 @@ impl SetState {
         }
         let stop = set.stop().filter(|_| !set.is_rest_extracted());
         let has = |wanted| set.members().any(|member| member == wanted);
+        if has(Member::Locked) || matches!(stop, Some(StopReason::HeaderEncryption { .. })) {
+            return Self::NeedsPassword;
+        }
         let damaged =
             has(Member::Damaged) || matches!(stop, Some(StopReason::HeaderChecksum { .. }));
         if damaged || (set.is_finished() && lacks(set, stop.is_some())) {
@@ -125,6 +133,7 @@ impl Facts for State {
             match self.outputs.get(&member.id).map(|output| &output.state) {
                 Some(OutputState::Done(_)) => Member::InPlace,
                 Some(OutputState::Failed(Failure::Damaged)) => Member::Damaged,
+                Some(OutputState::Failed(Failure::Locked)) => Member::Locked,
                 Some(OutputState::Failed(Failure::Unplaced)) => Member::Unplaced,
                 _ => Member::Lacking,
             }

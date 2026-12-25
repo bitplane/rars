@@ -151,6 +151,7 @@ class MappedMemberState(str, enum.Enum):
 
 class MappedSetState(str, enum.Enum):
     COMPLETE = 'complete'
+    NEEDS_PASSWORD = 'needs_password'
     NEEDS_REPAIR = 'needs_repair'
     STOPPED = 'stopped'
     WAITING = 'waiting'

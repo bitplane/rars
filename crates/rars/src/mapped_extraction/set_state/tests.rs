@@ -264,8 +264,8 @@ fn a_stop_is_for_extract_rest_unless_that_fails_on_it_too() {
         ),
         (
             StopReason::HeaderEncryption { volume },
-            SetState::Waiting,
-            SetState::Failed,
+            SetState::NeedsPassword,
+            SetState::NeedsPassword,
         ),
         (
             StopReason::NoSignature { volume },
@@ -298,12 +298,14 @@ fn a_stop_is_for_extract_rest_unless_that_fails_on_it_too() {
 fn of_several_states_the_one_to_act_on_first_is_given() {
     let mut table = finished(Table {
         complete: true,
-        members: vec![Member::Damaged, Member::Lacking],
+        members: vec![Member::Locked, Member::Damaged, Member::Lacking],
         lacks_past_stop: true,
         ..stopped_by(compressed())
     });
     assert_eq!(SetState::of(&table), SetState::Complete);
     table.complete = false;
+    assert_eq!(SetState::of(&table), SetState::NeedsPassword);
+    table.members.remove(0);
     assert_eq!(SetState::of(&table), SetState::NeedsRepair);
     table.members = vec![Member::InPlace, Member::Lacking];
     table.lacks_past_stop = false;
