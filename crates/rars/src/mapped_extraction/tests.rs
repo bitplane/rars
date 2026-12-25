@@ -2814,7 +2814,7 @@ fn a_write_overtaken_by_the_one_completing_the_set_succeeds() {
         let missing = bytes[data..end].to_vec();
         *extraction.shared.before_work.lock().unwrap() = Some(Box::new(move || {
             overtaking.write_at(data as u64, &missing).unwrap();
-            assert!(overtaking.shared.lock().released);
+            assert!(!overtaking.shared.lock().phase.has_journals());
         }));
         let wrote = last.write_at(cut as u64, &bytes[cut..]);
 

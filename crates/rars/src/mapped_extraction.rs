@@ -218,10 +218,7 @@ struct State {
     stop: Option<StopReason>,
     finished: bool,
     closed: bool,
-    complete: bool,
-    // The journals are deleted: on completion while volumes arrive, else on `close`. If the set
-    // is not `complete`, so are its temporary outputs, and nothing may be made in their place.
-    released: bool,
+    phase: Phase,
     // The volumes `extract_rest` took for the set's once it has extracted past a stop, which no longer keeps the set open.
     extracted_rest: Option<HashSet<VolumeId>>,
     // What is left out past a permanent stop, where the map takes in no more headers.
@@ -232,6 +229,28 @@ struct State {
     absent: Option<(u64, bool)>,
     renames: RenameCounters,
     directories: Vec<ExtractedOutput>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Open,
+    // Every member is in place. The journals stay until `close`, as `finish` was called and a repair may still read them.
+    Complete,
+    // Every member is in place and the set's journals are deleted. Those of a volume left out stay until `close`.
+    Released,
+    // Closed with `remove` before it was complete, so its temporary outputs are deleted with the journals, and nothing may be made in their place.
+    Removed,
+}
+
+impl Phase {
+    fn is_complete(self) -> bool {
+        matches!(self, Self::Complete | Self::Released)
+    }
+
+    fn has_journals(self) -> bool {
+        matches!(self, Self::Open | Self::Complete)
+    }
 }
 
 struct VolumeState {
@@ -729,14 +748,16 @@ impl MappedExtraction {
             linking.expect("mapped extraction lock poisoned")
         });
         let mut state = self.shared.lock();
-        if state.complete && !(state.released && remove) {
+        if state.phase == Phase::Complete || (state.phase == Phase::Released && !remove) {
             return Ok(state.release(&self.shared)?);
         }
         state.let_go();
         if !remove {
             return Ok(state.flush()?);
         }
-        state.released = true;
+        if !state.phase.is_complete() {
+            state.phase = Phase::Removed;
+        }
         state.remove_link_data()?;
         state.remove_rest(&self.shared)?;
         for output in state.outputs.values_mut() {
@@ -925,7 +946,7 @@ impl MappedVolume {
             state.arrivals += 1;
             let volume = &mut state.volumes[id.index()];
             volume.furthest = volume.furthest.max(offset + len);
-            if state.released {
+            if !state.phase.has_journals() {
                 serials.push(state.volumes[id.index()].hold.insert(offset, data.into()));
                 return Ok(());
             }
@@ -1522,7 +1543,7 @@ impl Shared {
             .collect();
         let mut state = self.lock();
         // Its path may name another extraction's journal by now.
-        if state.released || !state.is_current(to.target) {
+        if !state.phase.has_journals() || !state.is_current(to.target) {
             return Ok(());
         }
         for ((volume, offset, within), crc) in pieces.into_iter().zip(crcs) {
@@ -2134,7 +2155,7 @@ impl State {
 
     // Whether its journal and held bytes are gone. Those of a volume that was left out are its caller's to read until the extraction closes.
     fn is_released(&self, id: VolumeId) -> bool {
-        self.released && (self.closed || self.is_taken(id))
+        !self.phase.has_journals() && (self.closed || self.is_taken(id))
     }
 
     // Whether a complete set has it among its volumes.
@@ -2147,7 +2168,7 @@ impl State {
 
     // Whether the set is complete with what it has of the volume.
     fn needs_nothing(&self, id: VolumeId) -> bool {
-        self.released && self.complete && self.is_taken(id)
+        self.phase == Phase::Released && self.is_taken(id)
     }
 
     fn left_out(&self) -> Vec<(VolumeId, LeftOutReason)> {
@@ -2164,9 +2185,8 @@ impl State {
             .filter(move |id| !left_out.contains(id))
     }
 
-    // Closed with `remove` before it was complete.
     fn is_removed(&self) -> bool {
-        self.released && !self.complete
+        self.phase == Phase::Removed
     }
 
     // Refuses a journal another volume of the set already has, since a journal names one volume.
@@ -2288,7 +2308,7 @@ impl State {
     // Offers what the map needs from bytes already held or journaled, until it needs none of them.
     fn settle(&mut self, shared: &Shared, todo: &mut Todo) {
         // Which volumes are the set's is settled once their journals are gone.
-        while !self.released {
+        while self.phase.has_journals() {
             let mut offered = false;
             for (id, range) in self.map.needed() {
                 let volume = &mut self.volumes[id.index()];
@@ -2853,7 +2873,7 @@ impl State {
 
     // The journals go now unless `finish` was called, when a repair may still read them.
     fn complete_if_done(&mut self, shared: &Shared) -> crate::Result<()> {
-        if self.complete
+        if self.phase.is_complete()
             || (self.extracted_rest.is_none()
                 && (self.map.stop().is_some() || self.known.is_empty()))
         {
@@ -2864,7 +2884,11 @@ impl State {
             return Ok(());
         }
         restore_output_metadata(&self.directories)?;
-        self.complete = true;
+        // Completing brings back no journal that closing has deleted.
+        self.phase = match self.phase {
+            Phase::Removed => Phase::Released,
+            _ => Phase::Complete,
+        };
         if !self.finished {
             self.release(shared)?;
         }
@@ -2972,7 +2996,7 @@ impl State {
         for index in 0..self.volumes.len() {
             // Another extraction may have made a journal of the same name since the set's own went.
             let due = if self.is_taken(VolumeId::from_index(index)) {
-                !self.released
+                self.phase.has_journals()
             } else {
                 self.closed
             };
@@ -2982,7 +3006,7 @@ impl State {
                 volume.journal.remove()?;
             }
         }
-        self.released = true;
+        self.phase = Phase::Released;
         let _ = fs::remove_dir(&shared.temporary);
         Ok(())
     }
@@ -3076,7 +3100,7 @@ impl State {
             stop,
             left_out: self.left_out(),
             needs_repair,
-            complete: self.complete,
+            complete: self.phase.is_complete(),
             held: self
                 .of_set()
                 .map(|id| self.volumes[id.index()].hold.len())
@@ -3089,7 +3113,7 @@ impl State {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.released {
+        if !self.phase.has_journals() {
             return Ok(());
         }
         for volume in &mut self.volumes {
