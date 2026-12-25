@@ -8055,3 +8055,145 @@ fn a_write_that_began_before_a_file_in_place_was_found_makes_no_output() {
     extraction.close(false).unwrap();
     assert_nothing_left(&set, "begun");
 }
+
+fn escaping_set(version: ArchiveVersion) -> Set {
+    let member = [("xx/escape.bin", contents(5000, 5))];
+    let mut volumes = build(version, &member, 1 << 20, |builder| builder);
+    let volume = &mut volumes[0];
+    let mut map = VolumeMap::new();
+    let id = map.add_volume(None);
+    map.offer(id, 0, volume);
+    let member = &map.members()[0];
+    let at = member.id.header_offset() as usize;
+    let data = member.parts[0].volume_offset as usize;
+    let name = (at..data)
+        .find(|&pos| volume[pos..].starts_with(b"xx/") || volume[pos..].starts_with(b"xx\\"))
+        .unwrap();
+    volume[name..name + 2].copy_from_slice(b"..");
+    if version == ArchiveVersion::Rar50 {
+        let crc = crc32(&volume[at + 4..data]);
+        volume[at..at + 4].copy_from_slice(&crc.to_le_bytes());
+    } else {
+        let crc = crc32(&volume[at + 2..data]) as u16;
+        volume[at..at + 2].copy_from_slice(&crc.to_le_bytes());
+    }
+    Set::new("mapped-escaping", volumes, vec!["set.rar".into()])
+}
+
+#[test]
+fn a_member_named_out_of_the_output_directory_lands_inside_it_as_extractall_puts_it() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let set = escaping_set(version);
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, &pieces(&set.volumes, 700));
+
+        let status = extraction.finish().unwrap();
+
+        assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
+        assert_eq!(status.members[0].member.name, b"../escape.bin");
+        let extracted = tree(&set.out());
+        assert_eq!(extracted, set.expected(), "{version:?}");
+        assert_eq!(
+            extracted.into_keys().collect::<Vec<_>>(),
+            [PathBuf::from("escape.bin")]
+        );
+        assert!(!set.root.join("escape.bin").exists(), "{version:?}");
+    }
+}
+
+#[test]
+fn a_member_never_replaces_what_is_already_in_its_place() {
+    let volumes = rar5_set();
+    for directory in [false, true] {
+        let set = Set::new("mapped-place-taken", volumes.clone(), names(&volumes));
+        let taken = set.out().join("three.bin");
+        fs::create_dir_all(set.out()).unwrap();
+        if directory {
+            fs::create_dir(&taken).unwrap();
+            fs::write(taken.join("mine"), b"mine").unwrap();
+        } else {
+            fs::write(&taken, b"mine").unwrap();
+        }
+        let before = tree(&set.out());
+        let (extraction, mapped) = set.open();
+
+        set.write(&mapped, &pieces(&volumes, 700));
+
+        let status = extraction.finish().unwrap();
+        assert_eq!(status.state, SetState::Failed, "{directory}: {status:?}");
+        let events = extraction.events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                MappedEvent::MemberFailed { reason: MemberFailure::Output(Error::Io(error)), .. }
+                    if error.kind == io::ErrorKind::AlreadyExists
+            )),
+            "{directory}: {events:?}"
+        );
+        let mut extracted = tree(&set.out());
+        let mut expected = set.expected();
+        extracted.retain(|path, _| !before.contains_key(path));
+        expected.remove(Path::new("three.bin"));
+        // Only a complete set's directories get their times.
+        for tree in [&mut extracted, &mut expected] {
+            assert!(tree.remove(Path::new("dir")).is_some());
+        }
+        assert_eq!(extracted, expected, "{directory}");
+        for (path, entry) in &before {
+            assert_eq!(tree(&set.out()).get(path), Some(entry), "{directory}");
+        }
+
+        let archives: Vec<_> = volumes
+            .iter()
+            .map(|volume| crate::ArchiveReader::read_owned(volume.clone()).unwrap())
+            .collect();
+        let options = crate::ExtractDirOptions::default();
+        assert!(crate::extract_volumes_to_dir(&archives, set.out(), &options).is_err());
+    }
+}
+
+#[test]
+fn a_restarted_member_with_a_blake2sp_checksum_is_verified_by_reading_it_back() {
+    let member = [("only.bin", contents(20_000, 6))];
+    let volumes = build(ArchiveVersion::Rar50, &member, 6000, |builder| {
+        builder.blake2sp(true)
+    });
+    let order = shuffled(pieces(&volumes, 700), 5);
+    let (first, second) = order.split_at(order.len() / 2);
+    for damage in [false, true] {
+        let set = Set::new("mapped-restart-blake", volumes.clone(), names(&volumes));
+        {
+            let (extraction, mapped) = set.open();
+            set.write(&mapped, first);
+            extraction.close(false).unwrap();
+        }
+        let (extraction, mapped) = set.open();
+        if damage {
+            // Past what the restart checked piece by piece, so only the whole checksum tells.
+            let output = {
+                let state = extraction.shared.lock();
+                let output = state.outputs.values().next().unwrap();
+                (
+                    output.path.clone().unwrap(),
+                    output.written.ranges()[0].start,
+                )
+            };
+            let file = File::options().write(true).open(output.0).unwrap();
+            write_all_at(&file, &[!member[0].1[output.1 as usize]], output.1).unwrap();
+        }
+        set.write_unreceived(&mapped, first);
+        set.write(&mapped, second);
+
+        let status = extraction.finish().unwrap();
+        let checksum = &status.members[0].member.checksum;
+        assert!(matches!(checksum, Some(MemberChecksum::Blake2sp(_))));
+        let state = match damage {
+            false => SetState::Complete,
+            true => SetState::NeedsRepair,
+        };
+        assert_eq!(status.state, state, "{damage}: {status:?}");
+        if !damage {
+            assert_eq!(tree(&set.out()), set.expected());
+        }
+    }
+}
