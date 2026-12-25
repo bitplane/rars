@@ -5971,7 +5971,9 @@ fn closing_with_remove_waits_for_links_being_made() {
     let (extraction, mapped) = set.open();
     let made = std::thread::scope(|scope| {
         let writer = scope.spawn(|| mapped[0].write_at(0, &set.volumes[0]));
-        while links(&set.out()).is_empty() && !writer.is_finished() {
+        // Not by listing the directory, which has what is being staged come and go.
+        let first = set.out().join("link-0");
+        while fs::symlink_metadata(&first).is_err() && !writer.is_finished() {
             std::thread::yield_now();
         }
         extraction.close(true).unwrap();
