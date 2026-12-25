@@ -2159,29 +2159,10 @@ impl Shared {
             (Some(_), _, file) => self.checksum_matches(file.as_deref(), &mapped),
         };
         let mut state = self.lock();
-        if state.is_removed() {
-            // Its output is deleted, and an empty one would be put in place.
-            return None;
+        if let Err(again) = state.still_verifying((member, generation)) {
+            return again;
         }
         let output = state.outputs.entry(member).or_default();
-        if output.generation != generation {
-            // Given up meanwhile; the writes that fill its successor verify that.
-            return None;
-        }
-        if let (Some(failure), true) = (output.refused, output.dirty || output.writers > 0) {
-            // Still being repaired, so it waits for the next recheck.
-            output.recheck |= output.dirty;
-            output.state = OutputState::Failed(failure);
-            return None;
-        }
-        if output.dirty {
-            return Some(member);
-        }
-        if output.writers > 0 {
-            // A write is landing in it now; recording that write verifies it again.
-            output.state = OutputState::Writing;
-            return None;
-        }
         match passed {
             Ok(true) if !is_declared_size(&mapped) => state.fail(
                 member,
@@ -2199,7 +2180,25 @@ impl Shared {
                 // Its contents went with it, so writing them again is what helps.
                 let is_gone =
                     contents_len(&mapped) > 0 && !state.temporary_path(self, &mapped).exists();
-                match state.finalise(self, &mapped) {
+                let mut finalised = state.finalise(self, &mapped);
+                if finalised.as_ref().is_err_and(is_taken) {
+                    // A crash can lose the records that tell of an output put in place.
+                    if let Some((file, path)) = state.may_be_in_place(self, &mapped) {
+                        drop(state);
+                        let is_it = self.checksum_matches(Some(&file), &mapped);
+                        #[cfg(test)]
+                        run_once(&self.during_look);
+                        state = self.lock();
+                        if let Err(again) = state.still_verifying((member, generation)) {
+                            return again;
+                        }
+                        if is_it.unwrap_or(false) {
+                            let _ = remove_if_present(&state.temporary_path(self, &mapped));
+                            finalised = Ok(Some(path));
+                        }
+                    }
+                }
+                match finalised {
                     Ok(path) => {
                         state.outputs.entry(member).or_default().state =
                             OutputState::Done(path.clone());
@@ -2683,6 +2682,34 @@ impl State {
         }
     }
 
+    // Whether nothing came in the way while the lock was let go, or else whether it is to be verified again now.
+    fn still_verifying(&mut self, target: Target) -> Result<(), Option<MemberId>> {
+        if self.is_removed() {
+            // Its output is deleted, and an empty one would be put in place.
+            return Err(None);
+        }
+        let output = self.outputs.entry(target.0).or_default();
+        if output.generation != target.1 {
+            // Given up meanwhile; the writes that fill its successor verify that.
+            return Err(None);
+        }
+        if let (Some(failure), true) = (output.refused, output.dirty || output.writers > 0) {
+            // Still being repaired, so it waits for the next recheck.
+            output.recheck |= output.dirty;
+            output.state = OutputState::Failed(failure);
+            return Err(None);
+        }
+        if output.dirty {
+            return Err(Some(target.0));
+        }
+        if output.writers > 0 {
+            // A write is landing in it now; recording that write verifies it again.
+            output.state = OutputState::Writing;
+            return Err(None);
+        }
+        Ok(())
+    }
+
     // Leaves the member's output under its temporary name, for a repair to write into.
     fn fail(&mut self, member: MemberId, reason: MemberFailure) {
         let failure = match reason {
@@ -3030,6 +3057,20 @@ impl State {
         let file = File::open(&destination).ok()?;
         let metadata = file.metadata().ok()?;
         (metadata.is_file() && metadata.len() == member.size).then_some((file, destination))
+    }
+
+    // As above, unless it is another member's, as extraction refuses a second one of a name.
+    fn may_be_in_place(&self, shared: &Shared, member: &MappedMember) -> Option<(File, PathBuf)> {
+        use crate::output_staging::FileIdentity;
+        let found = self.found_in_place(shared, member)?;
+        let there = FileIdentity::of_entry(&found.1).ok()?;
+        let is_there = |output: &Output| match &output.state {
+            OutputState::Done(Some(path)) => {
+                FileIdentity::of_entry(path).is_ok_and(|other| other == there)
+            }
+            _ => false,
+        };
+        (!self.outputs.values().any(is_there)).then_some(found)
     }
 
     // The journals go now unless `finish` was called, when a repair may still read them.
@@ -3439,6 +3480,10 @@ fn stored_path(
 
 fn total_len(member: &MappedMember) -> u64 {
     member.parts.iter().map(|part| part.len).sum()
+}
+
+fn is_taken(error: &Error) -> bool {
+    matches!(error, Error::Io(error) if error.kind == io::ErrorKind::AlreadyExists)
 }
 
 // Whether its data is the size it declares, as extraction requires; making a link checks that link's own.
