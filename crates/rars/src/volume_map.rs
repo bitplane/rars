@@ -431,6 +431,22 @@ impl VolumeMap {
         }
     }
 
+    // Whether a volume of which only `len` bytes came may end there, having no end block to say so.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn may_end_at(&self, volume: VolumeId, len: u64) -> bool {
+        // RAR 5 volumes always have one, and in older sets all do or none does.
+        let ended = self.volumes.iter().any(|volume| volume.ended);
+        let volume = &self.volumes[volume.0];
+        volume.family == Some(Family::Rar15) && !ended && volume.cursor == len
+    }
+
+    // Where the damaged header that keeps the volume from being read on starts, if it has one.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn damaged(&self, volume: VolumeId) -> Option<u64> {
+        let volume = &self.volumes[volume.0];
+        volume.damaged.map(|_| volume.cursor)
+    }
+
     #[cfg(any(unix, windows))]
     pub(crate) fn volume_at(&self, position: u64) -> Option<VolumeId> {
         self.by_position.get(&position).copied()

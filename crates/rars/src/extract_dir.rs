@@ -244,6 +244,8 @@ pub(crate) struct RestOfSet<'a> {
     pub runs: &'a [crate::volume_extract::VolumeSelection],
     /// The members in place already, by stored path.
     pub made: Vec<(PathBuf, PathBuf)>,
+    /// Asked for members a link names that may only come to be in place meanwhile.
+    pub link_target: Option<Box<crate::extract_engine::LinkTarget>>,
     /// Where outputs stage, if not in the directory itself.
     pub stage_in: Option<PathBuf>,
     /// Given each output and where it is, first staged and then in place. An error leaves
@@ -263,6 +265,9 @@ impl RestOfSet<'_> {
             .first()
             .ok_or(Error::InvalidHeader("volume set is empty"))?;
         let set_up = |outputs: &mut DirExtraction<'_>| {
+            if let Some(target) = self.link_target {
+                outputs.ask_for_link_targets(target);
+            }
             let engine = outputs.engine();
             engine.made_before(&self.made);
             if let Some(stage_in) = self.stage_in {

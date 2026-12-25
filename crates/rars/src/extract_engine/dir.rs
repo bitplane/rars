@@ -33,7 +33,16 @@ pub struct DirExtraction<'a> {
     skipped_links: Arc<Mutex<Vec<SkippedLink>>>,
     /// Under `Always`: a member that replaced an earlier one is listed once.
     listed_once: bool,
+    /// Asked for the member a hard link or file copy names, which this run may not extract itself.
+    #[cfg(any(unix, windows))]
+    link_target: Option<Box<LinkTarget>>,
 }
+
+/// Given the name a link stores for its target, returns the members put in place outside this
+/// run, by stored path, once the target is one of them if it is to be.
+#[cfg(any(unix, windows))]
+pub(crate) type LinkTarget =
+    dyn FnMut(&[u8]) -> crate::Result<Vec<(std::path::PathBuf, std::path::PathBuf)>> + Send;
 
 impl<'a> DirExtraction<'a> {
     pub fn new(
@@ -76,6 +85,8 @@ impl<'a> DirExtraction<'a> {
             engine,
             skipped_links,
             listed_once: mode.overwrite == OverwritePolicy::Always,
+            #[cfg(any(unix, windows))]
+            link_target: None,
         }
     }
 
@@ -88,6 +99,11 @@ impl<'a> DirExtraction<'a> {
     #[cfg(any(unix, windows))]
     pub(crate) fn engine(&mut self) -> &mut ExtractEngine<'a> {
         &mut self.engine
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn ask_for_link_targets(&mut self, target: Box<LinkTarget>) {
+        self.link_target = Some(target);
     }
 
     /// See [`ExtractEngine::publish_waiter`].
@@ -185,6 +201,13 @@ impl Outputs for DirExtraction<'_> {
         meta: &crate::ExtractedEntryMeta,
         link: ExtractedLink<'_>,
     ) -> crate::Result<()> {
+        #[cfg(any(unix, windows))]
+        if let (Some(made), ExtractedLink::HardLink { .. } | ExtractedLink::FileCopy { .. }) =
+            (&mut self.link_target, link)
+        {
+            let made = made(link.target())?;
+            self.engine.made_before(&made);
+        }
         self.engine.create_link(meta, link)
     }
 

@@ -3545,8 +3545,7 @@ fn code(len: usize) -> Vec<u8> {
     code
 }
 
-// Extracts past the stop on one thread while others write the set, and says whether
-// that ended before anything said no more was coming.
+// Extracts past the stop on one thread while others write the set.
 fn extract_while_arriving(set: &Set, piece: usize, seed: u64, writers: usize, threads: usize) {
     let (extraction, mapped) = set.open();
     let order = shuffled(pieces(&set.volumes, piece), seed);
@@ -3825,8 +3824,6 @@ fn extracted_files(set: &Set, extraction: &MappedExtraction) -> Vec<PathBuf> {
         .map(|(path, _)| path)
         .collect()
 }
-
-const STARVED: &str = "the extraction was finished or closed before every byte arrived";
 
 #[test]
 fn finishing_ends_a_decode_that_waits_and_it_can_be_done_again() {
@@ -4972,6 +4969,48 @@ fn while_it_waits(
 }
 
 #[test]
+fn a_set_whose_last_volumes_never_come_is_not_extracted_as_if_it_ended_there() {
+    let members = ["one", "two", "three", "four"].map(|name| (name, text(1500, 1)));
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        let mut between_members = 0;
+        for volume_size in (1200..1330).step_by(3) {
+            let volumes = build(version, &members, volume_size, |builder| {
+                builder.store(false)
+            });
+            for present in 1..volumes.len() {
+                let last = crate::ArchiveReader::read_owned(volumes[present - 1].clone()).unwrap();
+                if last.members().last().unwrap().meta.is_split_after {
+                    continue;
+                }
+                between_members += 1;
+                let names = volume_names(version, &volumes);
+                let set = Set::new("mapped-rest-cut-short", volumes.clone(), names);
+                let (extraction, mapped) = set.open();
+                for (volume, bytes) in mapped.iter().zip(&volumes[..present]) {
+                    volume.write_at(0, bytes).unwrap();
+                }
+                assert!(extraction.finish().unwrap().needs_repair);
+
+                let error = extraction.extract_rest().unwrap_err();
+
+                assert!(
+                    matches!(error.root_cause(), Error::MissingVolume),
+                    "{error:?}"
+                );
+                assert!(!extraction.status().complete);
+                for (volume, bytes) in mapped.iter().zip(&volumes).skip(present) {
+                    volume.write_at(0, bytes).unwrap();
+                }
+                extraction.extract_rest().unwrap();
+                assert!(extraction.status().complete);
+                assert_eq!(tree(&set.out()), set.expected());
+            }
+        }
+        assert!(between_members > 0, "{version:?}");
+    }
+}
+
+#[test]
 fn a_file_that_takes_the_name_of_one_to_come_is_never_removed() {
     let mut members = mixed_members();
     members.insert(1, ("long.txt", text(9000, 3)));
@@ -5080,28 +5119,24 @@ fn what_a_decode_cut_off_by_a_crash_staged_is_removed() {
 }
 
 #[test]
-fn a_file_put_in_place_of_one_extracted_is_not_removed_when_a_later_one_fails() {
-    let volumes = build(
-        ArchiveVersion::Rar50,
-        &arriving_members(),
-        1500,
-        |builder| builder.store(false),
-    );
-    let set = Set::new("mapped-rest-swapped", volumes.clone(), names(&volumes));
-    let (extraction, mapped) = set.open();
-    let last = volumes.len() - 1;
-    for (volume, bytes) in mapped.iter().zip(&volumes[..last]) {
-        volume.write_at(0, bytes).unwrap();
-    }
-    let theirs = set.out().join("text.txt");
-    let ended = while_it_waits(&extraction, || {
-        fs::write(set.out().join("new"), b"another's").unwrap();
-        fs::rename(set.out().join("new"), &theirs).unwrap();
-        extraction.finish().unwrap();
+fn a_set_whose_rest_is_extracted_needs_repair_while_a_mapped_member_lacks_bytes() {
+    let volumes = build(ArchiveVersion::Rar50, &mixed_members(), 3000, |builder| {
+        builder.store(false)
     });
-    assert!(ended.is_err());
-    assert_eq!(fs::read(&theirs).unwrap(), b"another's");
-    assert!(!set.out().join("last.bin").exists());
+    let set = Set::new("mapped-rest-lacks", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    let mut order = pieces(&volumes, 100);
+    order.retain(|&piece| piece != (0, 1000, 100));
+    set.write(&mapped, &order);
+    extraction.extract_rest().unwrap();
+
+    let status = extraction.finish().unwrap();
+    assert!(!status.complete && status.needs_repair, "{status:?}");
+
+    set.write(&mapped, &[(0, 1000, 100)]);
+    let status = extraction.status();
+    assert!(status.complete && !status.needs_repair, "{status:?}");
+    assert_eq!(tree(&set.out()), set.expected());
 }
 
 // The blocks of a RAR 5 archive by type, each with its data.
@@ -5135,6 +5170,402 @@ fn rar5_blocks(archive: &[u8]) -> Vec<(u64, Range<usize>)> {
         start = end;
     }
     blocks
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_past_the_stop_waits_for_the_mapped_member_it_names() {
+    let links = include_bytes!("../../tests/fixtures/rar50/flat_links.rar");
+    let block = |name: &str| {
+        let holds = |range: &Range<usize>| {
+            let mut windows = links[range.clone()].windows(name.len());
+            windows.any(|window| window == name.as_bytes())
+        };
+        let mut files = rar5_blocks(links).into_iter();
+        files
+            .find(|(kind, range)| *kind == 2 && holds(range))
+            .unwrap()
+            .1
+    };
+    let of_kind = |wanted: u64| {
+        let mut blocks = rar5_blocks(links).into_iter();
+        blocks.find(|(kind, _)| *kind == wanted).unwrap().1
+    };
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(false);
+    builder
+        .add_bytes(b"text.txt".to_vec(), text(9000, 9), None, None)
+        .unwrap();
+    let packed = builder.to_bytes().unwrap();
+    for link in ["b/hard.txt", "b/copy.txt"] {
+        let mut archive = links[..8].to_vec();
+        archive.extend(&links[of_kind(1)]);
+        archive.extend(&links[block("c/target.txt")]);
+        // The target's last byte comes once the link is all that is left.
+        let hole = archive.len() - 1;
+        for (_, range) in rar5_blocks(&packed).iter().filter(|(kind, _)| *kind == 2) {
+            archive.extend(&packed[range.clone()]);
+        }
+        archive.extend(&links[block(link)]);
+        archive.extend(&links[of_kind(5)]);
+        let set = Set::new(
+            "mapped-rest-link",
+            vec![archive.clone()],
+            vec!["set.rar".into()],
+        );
+
+        let (extraction, mapped) = set.open();
+        mapped[0].write_at(0, &archive[..hole]).unwrap();
+        mapped[0]
+            .write_at(hole as u64 + 1, &archive[hole + 1..])
+            .unwrap();
+        while_it_waits(&extraction, || {
+            mapped[0]
+                .write_at(hole as u64, &archive[hole..=hole])
+                .unwrap();
+        })
+        .unwrap();
+        assert!(extraction.status().complete, "{link}");
+        assert_extracted_as_extractall_does(&set, link);
+        extraction.close(false).unwrap();
+
+        fs::remove_dir_all(set.out()).unwrap();
+        let (extraction, mapped) = set.open();
+        mapped[0].write_at(0, &archive[..hole]).unwrap();
+        mapped[0]
+            .write_at(hole as u64 + 1, &archive[hole + 1..])
+            .unwrap();
+        let ended = while_it_waits(&extraction, || {
+            extraction.finish().unwrap();
+        });
+        assert!(ended.is_err());
+        assert_eq!(extracted_files(&set, &extraction), Vec::<PathBuf>::new());
+    }
+}
+
+#[test]
+fn a_volume_is_read_to_its_end_whatever_larger_size_it_was_given() {
+    let volumes = build(
+        ArchiveVersion::Rar50,
+        &arriving_members(),
+        1500,
+        |builder| builder.store(false),
+    );
+    for larger in [0, 3, volumes.len() - 1] {
+        let set = Set::new("mapped-rest-larger", volumes.clone(), names(&volumes));
+        let extraction = set.extraction();
+        for (index, bytes) in volumes.iter().enumerate() {
+            let size = bytes.len() as u64 + if index == larger { 10 } else { 0 };
+            let volume = extraction.volume(set.path(index), None, Some(size), None);
+            volume.unwrap().write_at(0, bytes).unwrap();
+        }
+        // Before the extraction it is for would wait.
+        let ended = std::thread::scope(|scope| {
+            let rest = scope.spawn(|| extraction.extract_rest());
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let ended = rest.is_finished();
+            extraction.finish().unwrap();
+            ended && rest.join().unwrap().is_ok()
+        });
+        assert!(ended, "volume {larger}");
+        assert_eq!(tree(&set.out()), set.expected());
+    }
+}
+
+#[test]
+fn a_damaged_header_past_the_stop_ends_the_wait_for_it_and_extracts_once_repaired() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        let volumes = build(version, &arriving_members(), 800, |builder| {
+            builder.store(false)
+        });
+        let index = volumes.len() - 2;
+        let names = volume_names(version, &volumes);
+        // In the main header, which says where the volume goes, and in the first file header.
+        for at in [12, 30] {
+            let set = Set::new("mapped-rest-header", volumes.clone(), names.clone());
+            let (extraction, mapped) = set.open();
+            for (volume, bytes) in mapped.iter().zip(&volumes) {
+                volume.write_at(0, bytes).unwrap();
+            }
+            mapped[index]
+                .write_at(at, &[!volumes[index][at as usize]])
+                .unwrap();
+            let ended = std::thread::scope(|scope| {
+                let rest = scope.spawn(|| extraction.extract_rest());
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let ended = rest.is_finished();
+                extraction.finish().unwrap();
+                (ended, rest.join().unwrap().unwrap_err())
+            });
+            assert!(ended.0, "{version:?}, byte {at}: waits");
+            assert!(
+                !matches!(ended.1.root_cause(), Error::InvalidArgument(_)),
+                "{version:?}, byte {at}: {:?}",
+                ended.1
+            );
+            assert_eq!(extracted_files(&set, &extraction), Vec::<PathBuf>::new());
+
+            mapped[index]
+                .write_at(at, &volumes[index][at as usize..][..1])
+                .unwrap();
+            extraction.extract_rest().unwrap();
+            assert!(extraction.status().complete);
+            assert_eq!(tree(&set.out()), set.expected());
+        }
+    }
+}
+
+#[test]
+fn a_damaged_header_repaired_before_the_decode_comes_to_it_is_no_error() {
+    let volumes = build(ArchiveVersion::Rar50, &arriving_members(), 800, |builder| {
+        builder.store(false)
+    });
+    let set = Set::new(
+        "mapped-rest-header-repaired",
+        volumes.clone(),
+        names(&volumes),
+    );
+    let (extraction, mapped) = set.open();
+    let (late, index) = (volumes.len() - 4, volumes.len() - 2);
+    for (volume, bytes) in mapped.iter().zip(&volumes).take(late) {
+        volume.write_at(0, bytes).unwrap();
+    }
+    mapped[late + 1].write_at(0, &volumes[late + 1]).unwrap();
+    mapped[late + 3].write_at(0, &volumes[late + 3]).unwrap();
+    while_it_waits(&extraction, || {
+        let mut damaged = volumes[index].clone();
+        // Past the main header, so its place is known.
+        damaged[30] ^= 0xff;
+        mapped[index].write_at(0, &damaged).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        mapped[index].write_at(0, &volumes[index]).unwrap();
+        mapped[late].write_at(0, &volumes[late]).unwrap();
+    })
+    .unwrap();
+    assert!(extraction.status().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_before_the_stop_is_made_while_a_later_volume_has_part_of_a_header() {
+    let time = Some(crate::Timestamp::from_unix_seconds(1_600_000_000));
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(false)
+        .volume_size(Some(2000));
+    builder
+        .add_unix_symlink(
+            b"link".to_vec(),
+            b"text.txt".to_vec(),
+            false,
+            time,
+            Some(0o777),
+        )
+        .unwrap();
+    builder
+        .add_bytes(b"text.txt".to_vec(), text(9000, 4), time, Some(0o640))
+        .unwrap();
+    let volumes = builder.build_volumes(None).unwrap();
+    for cut in (8..60).step_by(3) {
+        let set = Set::new("mapped-rest-cut-header", volumes.clone(), names(&volumes));
+        let (extraction, mapped) = set.open();
+        mapped[2].write_at(0, &volumes[2][..cut]).unwrap();
+        mapped[0].write_at(0, &volumes[0]).unwrap();
+        while_it_waits(&extraction, || {
+            for (volume, bytes) in mapped.iter().zip(&volumes) {
+                volume.write_at(0, bytes).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(extraction.status().complete, "cut at {cut}");
+        assert_extracted_as_extractall_does(&set, "cut header");
+    }
+}
+
+#[test]
+fn volumes_misnamed_for_one_another_are_extracted_in_their_order_while_they_arrive() {
+    let members = [("text.txt", text(9000, 4)), ("more.txt", text(9000, 5))];
+    let volumes = build(ArchiveVersion::Rar40, &members, 3000, |builder| {
+        builder.store(false)
+    });
+    let mut swapped = old_names(&volumes);
+    swapped.swap(1, 2);
+    for sized in [false, true] {
+        let set = Set::new("mapped-rest-misnamed", volumes.clone(), swapped.clone());
+        let extraction = set.extraction();
+        let mapped: Vec<_> = volumes
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                let size = sized.then_some(bytes.len() as u64);
+                extraction
+                    .volume(set.path(index), None, size, None)
+                    .unwrap()
+            })
+            .collect();
+        // The end of each volume says where it goes.
+        let end = |bytes: &[u8]| bytes.len() - 30;
+        mapped[0].write_at(0, &volumes[0]).unwrap();
+        for (volume, bytes) in mapped.iter().zip(&volumes).skip(1) {
+            volume.write_at(0, &bytes[..end(bytes)]).unwrap();
+        }
+        while_it_waits(&extraction, || {
+            for (volume, bytes) in mapped.iter().zip(&volumes).skip(1) {
+                volume
+                    .write_at(end(bytes) as u64, &bytes[end(bytes)..])
+                    .unwrap();
+            }
+        })
+        .unwrap();
+        assert!(extraction.finish().unwrap().complete, "sized {sized}");
+        for (name, data) in &members {
+            assert_eq!(fs::read(set.out().join(name)).unwrap(), *data);
+        }
+    }
+}
+
+#[test]
+fn a_size_that_says_where_a_volume_ends_wakes_a_decode_that_waits_for_it() {
+    // RAR 2.0 archives have no end block.
+    let volumes = build(
+        ArchiveVersion::Rar20,
+        &mixed_members(),
+        1 << 20,
+        |builder| builder.store(false).volume_size(None),
+    );
+    let set = Set::new("mapped-rest-size", volumes.clone(), vec!["set.rar".into()]);
+    let (extraction, mapped) = set.open();
+    mapped[0].write_at(0, &volumes[0]).unwrap();
+    while_it_waits(&extraction, || {
+        assert!(!set.out().join("text.txt").exists());
+        mapped[0].set_size(volumes[0].len() as u64).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !set.out().join("text.txt").exists() {
+            assert!(std::time::Instant::now() < deadline, "still waits");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        extraction.finish().unwrap();
+    })
+    .unwrap();
+    assert!(extraction.status().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn a_directory_keeps_its_time_when_a_mapped_member_in_it_ends_after_the_rest() {
+    let members = [
+        ("dir/first.bin", contents(5000, 30)),
+        ("text.txt", b"compressible ".repeat(800)),
+        ("dir/", Vec::new()),
+    ];
+    let volumes = build(ArchiveVersion::Rar50, &members, 3000, |builder| {
+        builder.store(false)
+    });
+    for finish in [false, true] {
+        let set = Set::new("mapped-rest-directory", volumes.clone(), names(&volumes));
+        let (extraction, mapped) = set.open();
+        let mut order = pieces(&volumes, 100);
+        order.retain(|&piece| piece != (0, 1000, 100));
+        set.write(&mapped, &order);
+        extraction.extract_rest().unwrap();
+        if finish {
+            extraction.finish().unwrap();
+        }
+        set.write(&mapped, &[(0, 1000, 100)]);
+        assert!(extraction.status().complete);
+        assert_eq!(tree(&set.out()), set.expected(), "finish {finish}");
+    }
+}
+
+#[test]
+fn a_member_too_large_to_decode_inline_is_extracted_while_its_volumes_arrive() {
+    let members = [
+        ("first.bin", contents(30_000, 1)),
+        ("large.txt", text(1_500_000, 2)),
+        ("last.txt", text(20_000, 3)),
+    ];
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        let volumes = build(version, &members, 200_000, |builder| builder.store(false));
+        let names = volume_names(version, &volumes);
+        for (writers, threads) in [(1, 1), (3, 2), (4, 8)] {
+            let set = Set::new("mapped-arriving-large", volumes.clone(), names.clone());
+            extract_while_arriving(&set, 30_000, 7, writers, threads);
+        }
+        for close in [false, true] {
+            let set = Set::new("mapped-sealed-large", volumes.clone(), names.clone());
+            let (extraction, mapped) = set.open();
+            for (volume, bytes) in mapped.iter().zip(&volumes[..3]) {
+                volume.write_at(0, bytes).unwrap();
+            }
+            mapped[3].write_at(0, &volumes[3][..1000]).unwrap();
+            let ended = while_it_waits(&extraction, || {
+                if close {
+                    extraction.close(false).unwrap();
+                } else {
+                    extraction.finish().unwrap();
+                }
+            });
+            assert!(
+                matches!(ended, Err(Error::InvalidArgument(STARVED))),
+                "{ended:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_journal_that_cannot_be_removed_is_no_failure_of_what_extract_rest_did() {
+    use std::os::unix::fs::PermissionsExt;
+    let volumes = build(
+        ArchiveVersion::Rar50,
+        &arriving_members(),
+        1500,
+        |builder| builder.store(false),
+    );
+    let set = Set::new("mapped-rest-journal", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    let last = volumes.len() - 1;
+    for (volume, bytes) in mapped.iter().zip(&volumes[..last]) {
+        volume.write_at(0, bytes).unwrap();
+    }
+    let allow = |mode| {
+        fs::set_permissions(set.admin(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let ended = while_it_waits(&extraction, || {
+        allow(0o500);
+        mapped[last].write_at(0, &volumes[last]).unwrap();
+    });
+    allow(0o700);
+    ended.unwrap();
+    assert!(extraction.status().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+    extraction.close(false).unwrap();
+    assert_eq!(set.volume_files_left(), 0);
+}
+
+#[test]
+fn a_file_put_in_place_of_one_extracted_is_not_removed_when_a_later_one_fails() {
+    let volumes = build(
+        ArchiveVersion::Rar50,
+        &arriving_members(),
+        1500,
+        |builder| builder.store(false),
+    );
+    let set = Set::new("mapped-rest-swapped", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    let last = volumes.len() - 1;
+    for (volume, bytes) in mapped.iter().zip(&volumes[..last]) {
+        volume.write_at(0, bytes).unwrap();
+    }
+    let theirs = set.out().join("text.txt");
+    let ended = while_it_waits(&extraction, || {
+        fs::write(set.out().join("new"), b"another's").unwrap();
+        fs::rename(set.out().join("new"), &theirs).unwrap();
+        extraction.finish().unwrap();
+    });
+    assert!(ended.is_err());
+    assert_eq!(fs::read(&theirs).unwrap(), b"another's");
+    assert!(!set.out().join("last.bin").exists());
 }
 
 #[test]
