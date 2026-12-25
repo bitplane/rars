@@ -53,7 +53,7 @@ pub(super) fn mark(path: &Path) -> io::Result<String> {
 }
 
 pub(super) fn remove_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
+    match once_gone(|| fs::remove_file(path)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
@@ -79,22 +79,22 @@ pub(super) fn create_in<T>(dir: &Path, create: impl Fn() -> io::Result<T>) -> io
     create()
 }
 
-// Windows denies access to a directory while it is being removed, and to making one of its name.
+// Windows denies access to a directory while it is being removed, to what was in it, and to making one of its name.
 fn may_be_going(error: &io::Error) -> bool {
     cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied
 }
 
-/// Runs `make`, which makes a directory, again while one of its name may still be being removed.
-pub(super) fn once_gone(mut make: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+/// Runs `act` again while a directory it goes by may still be being removed.
+pub(super) fn once_gone<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for _ in 0..REMAKES {
-        match make() {
+        match act() {
             Err(error) if may_be_going(&error) => {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            made => return made,
+            done => return done,
         }
     }
-    make()
+    act()
 }
 
 /// Makes `path`, for its owner only, unless a directory is there, which may be gone again by the time this returns.
@@ -133,7 +133,7 @@ pub(super) fn make_private(path: &Path) {
 }
 
 pub(super) fn remove_dir_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(path) {
+    match once_gone(|| fs::remove_dir_all(path)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }

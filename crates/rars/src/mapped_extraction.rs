@@ -10,8 +10,8 @@ use crate::volume_map::{
 use crate::Error;
 use encrypted::CipherView;
 use files::{
-    create_in, make_dir, make_private, read_at, remove_dir_if_present, remove_if_present,
-    reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
+    create_in, make_dir, make_private, once_gone, read_at, remove_dir_if_present,
+    remove_if_present, reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
 };
 use hold::{Data, Hold};
 use journal::{Journal, Payloads, Record};
@@ -2671,7 +2671,7 @@ impl State {
         let opened = if create {
             create_in(&shared.temporary, open)
         } else {
-            open()
+            once_gone(open)
         };
         let opened = match opened {
             Err(error) if create && !replaces && error.kind() == io::ErrorKind::AlreadyExists => {
