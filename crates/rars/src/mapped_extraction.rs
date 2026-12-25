@@ -570,7 +570,7 @@ impl MappedExtraction {
             .retry()
             .map_err(|error| Error::from(error.error))?;
         Shared::recheck(&self.shared);
-        Shared::complete(&self.shared, true)?;
+        Shared::complete(&self.shared)?;
         Shared::look_for_absent(&self.shared);
         Ok(self.shared.lock().status())
     }
@@ -618,7 +618,7 @@ impl MappedExtraction {
         }
         let extracted = extracted?;
         // It is extracted whether or not a journal can be removed now, which closing tries again.
-        let _ = Shared::complete(shared, true);
+        let _ = Shared::complete(shared);
         Ok(extracted)
     }
 
@@ -893,8 +893,7 @@ impl MappedVolume {
         shared.spill(self.id, &serials);
         shared.verify_all(todo.verify);
         // An end block may come after every member is in place; a journal left behind is tried again next write.
-        let finished = shared.lock().finished;
-        let _ = Shared::complete(shared, finished);
+        let _ = Shared::complete(shared);
         placed.and(copied).and(retried)
     }
 
@@ -1294,10 +1293,9 @@ impl Shared {
     }
 
     // A header is known before the write that brought it has stored it, and that write may be waiting for `linking`.
-    fn complete(shared: &Arc<Self>, finished: bool) -> crate::Result<()> {
+    fn complete(shared: &Arc<Self>) -> crate::Result<()> {
         let gap = Arc::default();
-        let due =
-            |state: &State| state.links_ready() && state.all_known() && state.at_end(finished);
+        let due = |state: &State| state.links_ready() && state.all_known() && state.at_end();
         let linked = Self::link_if(shared, due, |volumes| {
             Self::read_volumes(shared, volumes, &gap)
         });
@@ -1305,7 +1303,7 @@ impl Shared {
             return Ok(());
         }
         linked?;
-        shared.lock().complete_if_done(shared, finished)
+        shared.lock().complete_if_done(shared)
     }
 
     // Removes the files and links `listed` tells of, but none that took the place of one, nor
@@ -1974,9 +1972,8 @@ impl Shared {
             return;
         }
         shared.verify_all(again);
-        let finished = shared.lock().finished;
         // A journal left behind is tried again by the next call.
-        let _ = Self::complete(shared, finished);
+        let _ = Self::complete(shared);
     }
 
     fn verify_all(&self, mut verify: Vec<MemberId>) {
@@ -2855,7 +2852,7 @@ impl State {
     }
 
     // The journals go now unless `finish` was called, when a repair may still read them.
-    fn complete_if_done(&mut self, shared: &Shared, finished: bool) -> crate::Result<()> {
+    fn complete_if_done(&mut self, shared: &Shared) -> crate::Result<()> {
         if self.complete
             || (self.extracted_rest.is_none()
                 && (self.map.stop().is_some() || self.known.is_empty()))
@@ -2863,7 +2860,7 @@ impl State {
             return Ok(());
         }
         let all_done = self.known.iter().all(|member| self.is_done(member.id));
-        if !all_done || !self.at_end(finished) {
+        if !all_done || !self.at_end() {
             return Ok(());
         }
         restore_output_metadata(&self.directories)?;
@@ -2876,11 +2873,11 @@ impl State {
     }
 
     // Whether the set is known to end, or nothing more of it is coming or needed.
-    fn at_end(&self, finished: bool) -> bool {
+    fn at_end(&self) -> bool {
         if self.extracted_rest.is_some() {
             return true;
         }
-        self.map.stop().is_none() && (self.set_ends() || (finished && !self.lacks_bytes()))
+        self.map.stop().is_none() && (self.set_ends() || (self.finished && !self.lacks_bytes()))
     }
 
     fn lacks_bytes(&self) -> bool {
