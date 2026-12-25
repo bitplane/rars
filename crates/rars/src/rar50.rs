@@ -2605,6 +2605,39 @@ pub(crate) fn header_encryption(
     }))
 }
 
+/// The members whose headers `input` holds, whether it holds their data or not; it starts at the
+/// signature of an archive with plaintext headers.
+pub(crate) fn leading_files(
+    input: &[u8],
+    options: crate::ArchiveReadOptions<'_>,
+) -> Result<Vec<FileHeader>> {
+    let mut budget = crate::parse_budget::ParseBudget::new(options);
+    let mut files = Vec::new();
+    let mut pos = RAR50_SIGNATURE.len();
+    while pos < input.len() {
+        let parsed = read_block_header(
+            &mut |offset, len| Ok(input[offset..offset + len].to_vec()),
+            pos,
+            input.len(),
+            0,
+            None,
+            &mut budget,
+            usize::MAX,
+        );
+        let parsed = match parsed {
+            Err(Error::TooShort) => break,
+            parsed => parsed?,
+        };
+        match parsed.block.header_type {
+            HEAD_FILE => files.push(parse_file_header_bytes(&parsed)?),
+            HEAD_END => break,
+            _ => {}
+        }
+        pos = parsed.next_offset;
+    }
+    Ok(files)
+}
+
 /// `at_volume_end` says a short main header is garbage from a wrong key, not a cut-off read.
 pub(crate) fn header_password_matches(
     input: &[u8],

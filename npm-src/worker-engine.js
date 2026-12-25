@@ -403,7 +403,7 @@ export function startWorker(port, wasm, platform) {
         }
       } else if (operation === "checkPassword") {
         const bytes = await sourceBytes(payload.sources[0], platform);
-        result = wasm.checkPassword(bytes, payload.candidates, payload.readOptions);
+        result = wasm.checkPassword(bytes, payload.candidates, payload.readOptions, payload.allowTruncated);
       } else if (operation === "probe") {
         // Only the signature at offset 0, or an archive start within the SFX scan; a
         // source that can't be read is not RAR, as Python's is_rarfile has it.

@@ -2868,6 +2868,37 @@ pub(crate) fn first_encrypted_header_offset(input: &[u8]) -> Result<Option<usize
     Ok(main.has_encrypted_headers().then_some(end))
 }
 
+/// The members whose headers `input` holds, whether it holds their data or not; it starts at the
+/// signature of an archive with plaintext headers.
+pub(crate) fn leading_files(
+    input: &[u8],
+    options: crate::ArchiveReadOptions<'_>,
+) -> Result<Vec<FileHeader>> {
+    let mut budget = crate::parse_budget::ParseBudget::new(options);
+    let mut files = Vec::new();
+    let mut pos = RAR15_SIGNATURE.len();
+    while pos < input.len() {
+        let block = match parse_block_header(input, pos) {
+            Err(Error::TooShort) => break,
+            block => block?,
+        };
+        budget.admit(block.head_size as usize, pos)?;
+        let mut total = block_total_size(&block)?;
+        match block.head_type {
+            FILE_HEAD => {
+                let header = &input[pos..pos + block.head_size as usize];
+                let file = parse_file_like_header(header, relative_block(&block), 0)?;
+                total = file_block_total_size(&block, total, file.pack_size)?;
+                files.push(file);
+            }
+            ENDARC_HEAD => break,
+            _ => {}
+        }
+        pos = pos.saturating_add(total);
+    }
+    Ok(files)
+}
+
 /// The same first-header test that makes opening raise a wrong password.
 pub(crate) fn header_password_matches(
     input: &[u8],

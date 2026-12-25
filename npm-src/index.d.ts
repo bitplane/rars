@@ -345,18 +345,24 @@ export interface PasswordCheck<Archive = RarArchive> {
   /** Candidates the archive couldn't prove right or wrong without decoding data. */
   undetermined: (string | Uint8Array)[];
   needsPassword: boolean;
-  /** Opened with `correct`, or without a password when the headers aren't encrypted. */
+  /**
+   * Opened with `correct`, or without a password when the headers aren't encrypted.
+   * Undefined for a volume cut short, which `allowTruncated` accepts.
+   */
   archive?: Archive;
 }
 
 /**
  * Tries candidates in order against one volume, stopping at the first proved correct.
  * One is correct only if it fits every encrypted member.
+ *
+ * With `allowTruncated`, a volume cut short inside a member, as one still downloading is, goes by
+ * the member headers in its first 128 KiB. An encrypted member after those is not seen.
  */
 export function checkPassword(
   input: RarInput,
   candidates: Iterable<string | Uint8Array>,
-  options?: OpenOptions,
+  options?: OpenOptions & { allowTruncated?: boolean },
 ): Promise<PasswordCheck>;
 export function repair(input: RarInput, options?: OperationOptions): Promise<RepairResult>;
 /**

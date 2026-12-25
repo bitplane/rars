@@ -1117,11 +1117,16 @@ def check_password(
     source: Buffer | _StrPath,
     candidates: Iterable[_Password],
     *,
+    allow_truncated: bool = False,
     options: ReadOptions | None = None,
     cancellation: CancellationToken | None = None,
 ) -> PasswordCheck:
     """Tries `candidates` in order against one volume, stopping at the first proved correct.
-    One is correct only if it fits every encrypted member."""
+    One is correct only if it fits every encrypted member.
+
+    With `allow_truncated`, a volume cut short inside a member, as one still downloading is, goes
+    by the member headers in its first 128 KiB, and the check's `archive` is None. An encrypted
+    member after those is not seen. Without it such a volume raises `BadRarFile`."""
 def repair(
     source: _Source,
     *,

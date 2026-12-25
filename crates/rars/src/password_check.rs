@@ -22,6 +22,7 @@ pub struct PasswordProbe {
     evidence: Evidence,
     archive: Option<Archive>,
     key_cache: Arc<KeyCache>,
+    allow_truncated: bool,
 }
 
 enum Source {
@@ -46,7 +47,12 @@ enum Evidence {
 }
 
 impl PasswordProbe {
-    pub fn read_path(path: impl AsRef<Path>, options: ArchiveReadOptions<'_>) -> Result<Self> {
+    /// With `allow_truncated`, a volume cut short goes by the member headers it holds.
+    pub fn read_path(
+        path: impl AsRef<Path>,
+        options: ArchiveReadOptions<'_>,
+        allow_truncated: bool,
+    ) -> Result<Self> {
         let path = path.as_ref();
         let (mut file, len, signature) = crate::open_archive_path(path, &options)?;
         let available = (len - signature.offset as u64).min(HEADER_PREFIX_LEN as u64) as usize;
@@ -58,10 +64,16 @@ impl PasswordProbe {
             (prefix, at_volume_end),
             signature.offset,
             options,
+            allow_truncated,
         )
     }
 
-    pub fn read_owned(input: Vec<u8>, options: ArchiveReadOptions<'_>) -> Result<Self> {
+    /// As [`read_path`](Self::read_path), from a volume's bytes.
+    pub fn read_owned(
+        input: Vec<u8>,
+        options: ArchiveReadOptions<'_>,
+        allow_truncated: bool,
+    ) -> Result<Self> {
         options.check_cancelled()?;
         let signature =
             find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
@@ -73,6 +85,7 @@ impl PasswordProbe {
             prefix,
             signature.offset,
             options,
+            allow_truncated,
         )
     }
 
@@ -82,17 +95,24 @@ impl PasswordProbe {
         (prefix, at_volume_end): (Vec<u8>, bool),
         sfx_offset: usize,
         options: ArchiveReadOptions<'_>,
+        allow_truncated: bool,
     ) -> Result<Self> {
         let header_evidence = match family {
             ArchiveFamily::Rar50Plus => rar50::header_encryption(&prefix, sfx_offset, options)?
                 .map(|encryption| Evidence::Rar50Headers {
-                    prefix,
+                    prefix: prefix.clone(),
                     at_volume_end,
                     sfx_offset,
                     encryption,
                 }),
-            ArchiveFamily::Rar15To40 => rar15_40::first_encrypted_header_offset(&prefix)?
-                .map(|offset| Evidence::Rar15To40Headers { prefix, offset }),
+            ArchiveFamily::Rar15To40 => {
+                rar15_40::first_encrypted_header_offset(&prefix)?.map(|offset| {
+                    Evidence::Rar15To40Headers {
+                        prefix: prefix.clone(),
+                        offset,
+                    }
+                })
+            }
             ArchiveFamily::Rar13 => None,
         };
         let mut probe = Self {
@@ -100,14 +120,20 @@ impl PasswordProbe {
             evidence: Evidence::Unencrypted,
             archive: None,
             key_cache: Arc::default(),
+            allow_truncated,
         };
         match header_evidence {
             Some(evidence) => probe.evidence = evidence,
-            None => {
-                let archive = probe.parse(options)?;
-                probe.evidence = file_evidence(&archive);
-                probe.archive = Some(archive);
-            }
+            None => match probe.parse(options) {
+                Err(error) if allow_truncated && is_cut_short(&error) => {
+                    probe.evidence = leading_evidence(family, &prefix, options)?.ok_or(error)?;
+                }
+                archive => {
+                    let archive = archive?;
+                    probe.evidence = file_evidence(&archive);
+                    probe.archive = Some(archive);
+                }
+            },
         }
         Ok(probe)
     }
@@ -171,15 +197,25 @@ impl PasswordProbe {
         })
     }
 
-    /// Opens the volume with `password`, reusing the keys checking derived.
-    pub fn open(&self, password: &[u8], options: ArchiveReadOptions<'_>) -> Result<Archive> {
-        self.parse(ArchiveReadOptions {
+    /// Opens the volume with `password`, reusing the keys checking derived; None for one
+    /// cut short, where that is allowed.
+    pub fn open(
+        &self,
+        password: &[u8],
+        options: ArchiveReadOptions<'_>,
+    ) -> Result<Option<Archive>> {
+        let archive = self.parse(ArchiveReadOptions {
             password: Some(password),
             ..options
-        })
+        });
+        match archive {
+            Err(error) if self.allow_truncated && is_cut_short(&error) => Ok(None),
+            archive => archive.map(Some),
+        }
     }
 
-    /// None when the headers are encrypted, since it was read without a password.
+    /// None when the headers are encrypted, since it was read without a password, or when the
+    /// volume is cut short.
     pub fn into_archive(self) -> Option<Archive> {
         self.archive
     }
@@ -225,23 +261,62 @@ pub fn fits_any_member(
     })
 }
 
+fn is_cut_short(error: &Error) -> bool {
+    matches!(error.root_cause(), Error::TooShort)
+}
+
 fn file_evidence(archive: &Archive) -> Evidence {
-    if !archive.members().any(|member| member.meta.is_encrypted) {
-        return Evidence::Unencrypted;
+    match archive {
+        Archive::Rar50Plus(archive) => rar50_evidence(archive.files()),
+        _ => unchecked_evidence(archive.members().any(|member| member.meta.is_encrypted)),
     }
-    let Archive::Rar50Plus(archive) = archive else {
-        return Evidence::Undetermined;
-    };
+}
+
+/// What the members at the start of a volume cut short say; None when no member's header is whole.
+fn leading_evidence(
+    family: ArchiveFamily,
+    prefix: &[u8],
+    options: ArchiveReadOptions<'_>,
+) -> Result<Option<Evidence>> {
+    Ok(match family {
+        ArchiveFamily::Rar50Plus => {
+            let files = rar50::leading_files(prefix, options)?;
+            (!files.is_empty()).then(|| rar50_evidence(files.iter()))
+        }
+        ArchiveFamily::Rar15To40 => {
+            let files = rar15_40::leading_files(prefix, options)?;
+            (!files.is_empty())
+                .then(|| unchecked_evidence(files.iter().any(rar15_40::FileHeader::is_encrypted)))
+        }
+        ArchiveFamily::Rar13 => None,
+    })
+}
+
+fn unchecked_evidence(encrypted: bool) -> Evidence {
+    if encrypted {
+        Evidence::Undetermined
+    } else {
+        Evidence::Unencrypted
+    }
+}
+
+fn rar50_evidence<'a>(files: impl Iterator<Item = &'a rar50::FileHeader>) -> Evidence {
+    let mut encrypted = false;
     let mut check_values = Vec::new();
-    for encryption in archive.files().filter_map(|file| file.encryption.as_ref()) {
-        if let Some(check_value) = rar50::PasswordCheckValue::of_file(encryption) {
+    for file in files {
+        encrypted |= file.encrypted;
+        let check_value = file
+            .encryption
+            .as_ref()
+            .and_then(rar50::PasswordCheckValue::of_file);
+        if let Some(check_value) = check_value {
             if !check_values.contains(&check_value) {
                 check_values.push(check_value);
             }
         }
     }
     if check_values.is_empty() {
-        Evidence::Undetermined
+        unchecked_evidence(encrypted)
     } else {
         Evidence::Rar50Files(check_values)
     }

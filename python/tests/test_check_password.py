@@ -184,3 +184,74 @@ def test_without_a_header_check_value_the_main_header_decides():
     assert check.correct is None
     assert check.undetermined == []
     assert check.archive is None
+
+
+def split_volumes(tmp_path, format, *, encrypt_headers=False, password="right"):
+    builder = rars.RarBuilder(
+        version=format, level=0, volume_size=8192, password=password, encrypt_headers=encrypt_headers
+    )
+    builder.add_bytes(random.Random(8).randbytes(20_000), "large.bin")
+    tmp_path.mkdir(exist_ok=True)
+    return [path.read_bytes() for path in builder.write(tmp_path / "set.part1.rar")]
+
+
+@pytest.mark.parametrize("as_path", [False, True])
+@pytest.mark.parametrize("encrypt_headers", [False, True])
+@pytest.mark.parametrize("volume", [0, 1, -1])
+def test_a_rar5_volume_cut_short_in_its_data_is_checked(tmp_path, volume, encrypt_headers, as_path):
+    source = split_volumes(tmp_path, "rar50", encrypt_headers=encrypt_headers)[volume][:1000]
+    if as_path:
+        path = tmp_path / "cut.rar"
+        path.write_bytes(source)
+        source = path
+    check = rars.check_password(source, ["wrong", "right"], allow_truncated=True)
+    assert check.needs_password
+    assert check.correct == "right"
+    assert check.archive is None
+    check = rars.check_password(source, ["wrong"], allow_truncated=True)
+    assert check.needs_password
+    assert check.correct is None
+    assert check.undetermined == []
+
+
+@pytest.mark.parametrize("volume", [0, 1, -1])
+def test_a_rar4_volume_cut_short_in_its_data_is_checked(tmp_path, volume):
+    files = split_volumes(tmp_path, "rar29")[volume][:1000]
+    check = rars.check_password(files, ["wrong", "right"], allow_truncated=True)
+    assert check.needs_password
+    assert check.correct is None
+    assert check.undetermined == ["wrong", "right"]
+    assert check.archive is None
+    headers = split_volumes(tmp_path / "headers", "rar29", encrypt_headers=True)[volume][:1000]
+    check = rars.check_password(headers, ["wrong", "right"], allow_truncated=True)
+    assert check.correct == "right"
+    assert check.archive is None
+
+
+@pytest.mark.parametrize("format", ["rar29", "rar50"])
+def test_an_unencrypted_volume_cut_short_needs_no_password(tmp_path, format):
+    volume = split_volumes(tmp_path, format, password=None)[0][:1000]
+    check = rars.check_password(volume, ["wrong"], allow_truncated=True)
+    assert not check.needs_password
+    assert check.archive is None
+
+
+@pytest.mark.parametrize("format", ["rar29", "rar50"])
+def test_a_volume_cut_inside_its_first_member_header_can_not_be_checked(tmp_path, format):
+    with pytest.raises(rars.BadRarFile):
+        rars.check_password(split_volumes(tmp_path, format)[0][:100], ["right"], allow_truncated=True)
+
+
+@pytest.mark.parametrize("format", ["rar29", "rar50"])
+@pytest.mark.parametrize("password, encrypt_headers", [(None, False), ("right", False), ("right", True)])
+def test_a_volume_cut_short_is_refused_unless_allowed(tmp_path, format, password, encrypt_headers):
+    volume = split_volumes(tmp_path, format, password=password, encrypt_headers=encrypt_headers)[0][:1000]
+    with pytest.raises(rars.BadRarFile):
+        rars.check_password(volume, ["wrong", "right"])
+
+
+def test_allowing_a_cut_volume_checks_a_whole_one_the_same(tmp_path):
+    volume = split_volumes(tmp_path, "rar50")[0]
+    check = rars.check_password(volume, ["wrong", "right"], allow_truncated=True)
+    assert check.correct == "right"
+    assert check.archive is not None

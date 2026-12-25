@@ -3865,11 +3865,12 @@ fn probe_source(
 /// Candidates are taken one at a time, and none after the first proved correct.
 /// A candidate is correct only if it fits every encrypted member.
 #[pyfunction]
-#[pyo3(signature = (source, candidates, *, options = None, cancellation = None))]
+#[pyo3(signature = (source, candidates, *, allow_truncated = false, options = None, cancellation = None))]
 fn check_password(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
     candidates: &Bound<'_, PyAny>,
+    allow_truncated: bool,
     options: Option<&ReadOptions>,
     cancellation: Option<&CancellationToken>,
 ) -> PyResult<PasswordCheck> {
@@ -3879,13 +3880,13 @@ fn check_password(
     let read_options = python_read_options(options, None);
     let (probe, path) = match py_bytes_like(source)? {
         Some(bytes) => (
-            py.detach(|| PasswordProbe::read_owned(bytes, read_options)),
+            py.detach(|| PasswordProbe::read_owned(bytes, read_options, allow_truncated)),
             None,
         ),
         None => {
             let path = std::path::absolute(py_path_buf(py, source)?)?;
             (
-                py.detach(|| PasswordProbe::read_path(&path, read_options)),
+                py.detach(|| PasswordProbe::read_path(&path, read_options, allow_truncated)),
                 Some(path),
             )
         }
@@ -3916,7 +3917,7 @@ fn check_password(
             let archive = py
                 .detach(|| probe.open(password, read_options))
                 .map_err(map_error)?;
-            (Some(archive), Some(password.clone()))
+            (archive, Some(password.clone()))
         }
         _ => (probe.into_archive(), None),
     };
