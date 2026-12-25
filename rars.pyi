@@ -854,7 +854,10 @@ class MappedExtraction:
     `password` decrypts AES-encrypted members and headers. Without it, or with one a RAR 5
     check value refuses, a header-encrypted set stops with `MappedStopKind.HEADER_ENCRYPTION`
     and an encrypted member fails with `MemberFailureKind.PASSWORD`. RAR 2.9-4 records no
-    check value, so there a wrong password shows as checksum failures."""
+    check value, so there a wrong password shows as checksum failures.
+
+    `restore_times` and `restore_modes` work as in `extractall`. A restart is to be given the
+    same `restore_modes`, as an output is created with the mode it is to have."""
     def __new__(
         cls,
         directory: _StrPath,
@@ -862,6 +865,8 @@ class MappedExtraction:
         *,
         password: _Password | None = None,
         hold_budget: int | None = None,
+        restore_times: bool = True,
+        restore_modes: bool = True,
     ) -> Self: ...
     def volume(
         self,

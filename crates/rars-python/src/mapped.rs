@@ -132,13 +132,15 @@ fn closed_error() -> PyErr {
 #[pymethods]
 impl MappedExtraction {
     #[new]
-    #[pyo3(signature = (directory, admin = None, *, password = None, hold_budget = None))]
+    #[pyo3(signature = (directory, admin = None, *, password = None, hold_budget = None, restore_times = true, restore_modes = true))]
     fn new(
         py: Python<'_>,
         directory: PathBuf,
         admin: Option<PathBuf>,
         password: Option<&Bound<'_, PyAny>>,
         hold_budget: Option<u64>,
+        restore_times: bool,
+        restore_modes: bool,
     ) -> PyResult<Self> {
         let password = crate::py_optional_bytes(password)?;
         let extraction = py
@@ -152,6 +154,8 @@ impl MappedExtraction {
         if let Some(budget) = hold_budget {
             extraction.set_hold_budget(budget);
         }
+        extraction.set_restore_times(restore_times);
+        extraction.set_restore_modes(restore_modes);
         Ok(Self {
             extraction,
             stage: RwLock::new(Stage::Open),
