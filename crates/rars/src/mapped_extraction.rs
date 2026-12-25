@@ -625,10 +625,10 @@ impl MappedExtraction {
             shared
                 .starved
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            let mut arriving = Arriving::new(shared);
-            let extracted = self.extract_unmapped(&mut arriving);
+            let mut walk = SetWalk::new(shared);
+            let extracted = self.extract_unmapped(&mut walk);
             // A volume's name or given size may have been wrong, which its end says.
-            if extracted.is_ok() || !arriving.was_misled() {
+            if extracted.is_ok() || !walk.was_misled() {
                 break extracted;
             }
         };
@@ -641,9 +641,9 @@ impl MappedExtraction {
         Ok(extracted)
     }
 
-    fn extract_unmapped(&self, arriving: &mut Arriving) -> crate::Result<crate::ExtractedDir> {
+    fn extract_unmapped(&self, walk: &mut SetWalk) -> crate::Result<crate::ExtractedDir> {
         let shared = &self.shared;
-        let rest = Shared::unmapped(shared, arriving)?;
+        let rest = Shared::unmapped(shared, walk)?;
         Shared::link_if(shared, State::links_ready, |_| Ok(rest.first.clone()))?;
         let (made, listed, staged) = {
             let state = shared.lock();
@@ -666,7 +666,7 @@ impl MappedExtraction {
         let volumes: Vec<_> = rest.first.into_iter().map(|(_, archive)| archive).collect();
         let extracted = crate::extract_dir::RestOfSet {
             volumes: &volumes,
-            arriving: &mut *arriving,
+            arriving: &mut *walk,
             runs: &rest.runs,
             made,
             link_target: Some(Box::new(move |name| asked.made_with(name))),
@@ -714,7 +714,7 @@ impl MappedExtraction {
                 remove_if_present(&path)?;
             }
         }
-        let given = arriving.given.iter().map(|&(id, _)| id).collect();
+        let given = walk.given.iter().map(|&(id, _)| id).collect();
         let changed = state.map.keep_only(&given);
         state.extracted_rest = Some(given);
         let mut todo = Todo::default();
@@ -1162,7 +1162,7 @@ impl Shared {
     // Waits for the set's first volumes, up to the last the map placed a member of and
     // then to the first member it did not. Each is read through the mapping, so a member
     // mapped only in part reads whole from its output.
-    fn unmapped(shared: &Arc<Self>, arriving: &mut Arriving) -> crate::Result<Unmapped> {
+    fn unmapped(shared: &Arc<Self>, walk: &mut SetWalk) -> crate::Result<Unmapped> {
         let mut by_volume: HashMap<VolumeId, Vec<(MemberId, bool)>> = HashMap::new();
         {
             let state = shared.lock();
@@ -1190,11 +1190,11 @@ impl Shared {
         let mut partial = Vec::new();
         let mut open = false;
         while !open || !by_volume.is_empty() {
-            let Some((id, archive)) = arriving.volume()? else {
+            let Some((id, archive)) = walk.volume()? else {
                 break;
             };
             let mapped = by_volume.remove(&id).unwrap_or_default();
-            by_volume.retain(|&id, _| !arriving.headers.is_left_out(id));
+            by_volume.retain(|&id, _| !walk.headers.is_left_out(id));
             let mut ordinal = 0;
             for (file, member) in archive.members().enumerate() {
                 if member.meta.is_split_before {
@@ -1241,14 +1241,14 @@ impl Shared {
 
     // Only reading every volume's headers can say, as the map reads none past a stop.
     fn look_for_absent(shared: &Arc<Self>) {
-        let mut arriving = Arriving::new(shared);
+        let mut walk = SetWalk::new(shared);
         let mut state = shared.lock();
         let read = state.absent.is_some_and(|(at, _)| at == state.arrivals);
         if read || !state.finished || state.extracted_rest.is_some() || state.stop.is_none() {
             return;
         }
         // One whose headers can't be read says nothing about the others.
-        let absent = arriving.read_headers(&mut state).is_ok() && arriving.lacks_volume();
+        let absent = walk.read_headers(&mut state).is_ok() && walk.lacks_volume();
         state.absent = Some((state.arrivals, absent));
     }
 
@@ -3472,7 +3472,7 @@ struct Placing {
 
 // A stopped set's volumes in set order, each waited for until its place and its end are
 // known. The map took in nothing after it stopped, so another reads the headers.
-struct Arriving {
+struct SetWalk {
     shared: Arc<Shared>,
     headers: VolumeMap,
     // How many volumes `headers` has, by the same ids.
@@ -3485,7 +3485,7 @@ struct Arriving {
     displaced: bool,
 }
 
-impl Arriving {
+impl SetWalk {
     fn new(shared: &Arc<Shared>) -> Self {
         Self {
             shared: Arc::clone(shared),
@@ -3709,7 +3709,7 @@ impl Arriving {
     }
 }
 
-impl Iterator for Arriving {
+impl Iterator for SetWalk {
     type Item = crate::Result<crate::Archive>;
 
     fn next(&mut self) -> Option<Self::Item> {
