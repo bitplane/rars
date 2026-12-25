@@ -1,6 +1,6 @@
 use super::ranges::RangeSet;
 use super::set_walk::SetHeaders;
-use super::{OutputState, State};
+use super::{Failure, OutputState, State};
 use crate::volume_map::{StopReason, VolumeId};
 use std::ops::Range;
 
@@ -19,7 +19,8 @@ pub enum SetState {
     Stopped,
     /// More is still to arrive or to be done.
     Waiting,
-    /// Nothing written to it can complete the set: `stop` says why.
+    /// Nothing written to it can complete the set, as an output could not be put in place or a
+    /// header is invalid. The events and `stop` say which.
     Failed,
 }
 
@@ -28,6 +29,8 @@ pub(super) enum Member {
     InPlace,
     Lacking,
     Damaged,
+    // It has its contents, but could not be put in place.
+    Unplaced,
 }
 
 // Asked one at a time, as some are slow to answer and each write asks whether the set is complete.
@@ -62,7 +65,7 @@ impl SetState {
         }
         let due = !set.is_finished()
             && (has(Member::Lacking) || !(set.is_rest_extracted() || set.ends()));
-        if stop.is_some() && !due {
+        if (stop.is_some() || has(Member::Unplaced)) && !due {
             return Self::Failed;
         }
         Self::Waiting
@@ -86,7 +89,7 @@ fn lacks(set: &impl Facts, stopped: bool) -> bool {
     if stopped {
         return set.lacks_past_stop();
     }
-    set.members().any(|member| member != Member::InPlace)
+    set.members().any(|member| member == Member::Lacking)
         || (!set.is_rest_extracted() && set.lacks_headers())
 }
 
@@ -121,7 +124,8 @@ impl Facts for State {
         self.known.iter().map(|member| {
             match self.outputs.get(&member.id).map(|output| &output.state) {
                 Some(OutputState::Done(_)) => Member::InPlace,
-                Some(OutputState::Failed) => Member::Damaged,
+                Some(OutputState::Failed(Failure::Damaged)) => Member::Damaged,
+                Some(OutputState::Failed(Failure::Unplaced)) => Member::Unplaced,
                 _ => Member::Lacking,
             }
         })

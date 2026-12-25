@@ -220,7 +220,8 @@ class MappedSetState(str, Enum):
     WAITING = "waiting"
     """More is still to arrive or to be done."""
     FAILED = "failed"
-    """Nothing written to it can complete the set: `stop` says why."""
+    """Nothing written to it can complete the set, as an output could not be put in place or a
+    header is invalid. `events()` and `stop` say which."""
     UNKNOWN = "unknown"
 
 class MappedStopKind(str, Enum):

@@ -691,6 +691,29 @@ fn output_bytes_lost_before_a_restart_read_back_as_never_received() {
 }
 
 #[test]
+fn an_output_that_cannot_be_put_in_place_asks_for_no_repair() {
+    let volumes = build(ArchiveVersion::Rar50, &members(), 1500, |builder| builder);
+    let set = Set::new("mapped-output-taken", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    fs::write(set.out().join("one.bin"), b"here first").unwrap();
+    let (last, first) = mapped.split_last().unwrap();
+
+    for (volume, bytes) in first.iter().zip(&volumes) {
+        volume.write_at(0, bytes).unwrap();
+    }
+    assert_eq!(extraction.status().state, SetState::Waiting);
+    last.write_at(0, volumes.last().unwrap()).unwrap();
+
+    let failures = extraction.events().into_iter().filter(|event| {
+        let taken = |error: &Error| matches!(error, Error::Io(error) if error.kind == io::ErrorKind::AlreadyExists);
+        matches!(event, MappedEvent::MemberFailed { reason: MemberFailure::Output(error), .. } if taken(error))
+    });
+    assert_eq!(failures.count(), 1);
+    assert_eq!(extraction.status().state, SetState::Failed);
+    assert_eq!(extraction.finish().unwrap().state, SetState::Failed);
+}
+
+#[test]
 fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten() {
     let volumes = build(
         ArchiveVersion::Rar50,
@@ -2045,7 +2068,11 @@ fn without_the_encryption_feature_encrypted_members_fail_and_their_volumes_still
         set.write(&mapped, second);
 
         let status = extraction.finish().unwrap();
-        assert_eq!(status.state, SetState::NeedsRepair, "{status:?}");
+        let state = match set.password {
+            None => SetState::NeedsRepair,
+            Some(_) => SetState::Failed,
+        };
+        assert_eq!(status.state, state, "{status:?}");
         let failures: Vec<MemberFailure> = extraction
             .events()
             .into_iter()
@@ -3145,7 +3172,7 @@ fn a_link_never_replaces_what_is_already_there() {
     set.write(&mapped, &pieces(&set.volumes, 500));
     let status = extraction.finish().unwrap();
 
-    assert_eq!(status.state, SetState::NeedsRepair, "{status:?}");
+    assert_eq!(status.state, SetState::Failed, "{status:?}");
     assert_eq!(fs::read(set.out().join("early")).unwrap(), b"mine");
     assert!(extraction.events().iter().any(|event| matches!(
         event,

@@ -36,7 +36,9 @@ impl Shared {
         {
             let mut state = self.lock();
             let member = target.0;
-            let ended = state.is(member, &OutputState::Failed) || state.is_done(member);
+            let ended = state.outputs.get(&member).is_some_and(|output| {
+                matches!(output.state, OutputState::Failed(_) | OutputState::Done(_))
+            });
             if state.is_current(target) && !ended {
                 let reason = match &self.password {
                     None => MemberFailure::Password,

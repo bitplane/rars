@@ -294,7 +294,7 @@ struct Output {
     // Written to while it was being verified.
     dirty: bool,
     // Whole, and failed to verify. A repair takes many writes, so none of them verifies it again.
-    refused: bool,
+    refused: Option<Failure>,
     // Written to since it was refused.
     recheck: bool,
     // Writes holding its file between opening it and recording what they wrote.
@@ -319,12 +319,20 @@ impl Output {
     }
 }
 
+// What a member that failed needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    Damaged,
+    // It has its contents, but no place to go.
+    Unplaced,
+}
+
 #[derive(Default, Clone, PartialEq, Eq)]
 enum OutputState {
     #[default]
     Writing,
     Verifying,
-    Failed,
+    Failed(Failure),
     // A link that has all it needs, made once every other member is in place.
     Linking,
     Done(Option<PathBuf>),
@@ -2034,10 +2042,10 @@ impl Shared {
             // Given up meanwhile; the writes that fill its successor verify that.
             return None;
         }
-        if output.refused && (output.dirty || output.writers > 0) {
+        if let (Some(failure), true) = (output.refused, output.dirty || output.writers > 0) {
             // Still being repaired, so it waits for the next recheck.
             output.recheck |= output.dirty;
-            output.state = OutputState::Failed;
+            output.state = OutputState::Failed(failure);
             return None;
         }
         if output.dirty {
@@ -2082,7 +2090,10 @@ impl Shared {
             Err(error) => state.fail(member, MemberFailure::Output(error.into())),
         }
         let output = state.outputs.entry(member).or_default();
-        output.refused = output.state == OutputState::Failed;
+        output.refused = match output.state {
+            OutputState::Failed(failure) => Some(failure),
+            _ => None,
+        };
         None
     }
 }
@@ -2509,7 +2520,8 @@ impl State {
     fn take_rechecks(&mut self) -> Vec<MemberId> {
         let mut again = Vec::new();
         for (&member, output) in &mut self.outputs {
-            if std::mem::take(&mut output.recheck) && output.state == OutputState::Failed {
+            if std::mem::take(&mut output.recheck) && matches!(output.state, OutputState::Failed(_))
+            {
                 output.state = OutputState::Verifying;
                 again.push(member);
             }
@@ -2530,7 +2542,11 @@ impl State {
 
     // Leaves the member's output under its temporary name, for a repair to write into.
     fn fail(&mut self, member: MemberId, reason: MemberFailure) {
-        self.outputs.entry(member).or_default().state = OutputState::Failed;
+        let failure = match reason {
+            MemberFailure::Output(_) => Failure::Unplaced,
+            _ => Failure::Damaged,
+        };
+        self.outputs.entry(member).or_default().state = OutputState::Failed(failure);
         self.events
             .push(MappedEvent::MemberFailed { member, reason });
     }
@@ -2753,15 +2769,15 @@ impl State {
         let mapped = &self.known[index];
         let bad = failed_part(mapped, output).filter(|_| output.state == OutputState::Writing);
         if bad.is_some() {
-            output.state = OutputState::Failed;
+            output.state = OutputState::Failed(Failure::Damaged);
         }
         if added && output.state == OutputState::Verifying {
             output.dirty = true;
         } else if added
-            && matches!(output.state, OutputState::Writing | OutputState::Failed)
+            && matches!(output.state, OutputState::Writing | OutputState::Failed(_))
             && is_complete(mapped, Some(output))
         {
-            if output.refused {
+            if output.refused.is_some() {
                 output.recheck = true;
             } else {
                 output.state = OutputState::Verifying;
@@ -2945,7 +2961,7 @@ impl State {
             Some(output) => match output.state {
                 OutputState::Writing => Some(false),
                 OutputState::Verifying => Some(true),
-                OutputState::Failed | OutputState::Linking | OutputState::Done(_) => None,
+                OutputState::Failed(_) | OutputState::Linking | OutputState::Done(_) => None,
             },
         })
     }
@@ -2987,7 +3003,7 @@ impl State {
                 let output = self.outputs.get(&member.id);
                 let state = match output.map(|output| &output.state) {
                     Some(OutputState::Done(path)) => MemberState::Verified(path.clone()),
-                    Some(OutputState::Failed) => MemberState::Failed,
+                    Some(OutputState::Failed(_)) => MemberState::Failed,
                     _ => MemberState::Writing,
                 };
                 MemberStatus {

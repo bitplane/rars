@@ -198,6 +198,47 @@ fn damage_asks_for_a_repair_at_once_and_what_never_came_once_the_set_is_finished
 }
 
 #[test]
+fn an_output_with_no_place_fails_the_set_once_nothing_else_is_due() {
+    use Member::{Damaged, InPlace, Lacking, Unplaced};
+    for (members, before, after) in [
+        (
+            &[InPlace, Unplaced][..],
+            SetState::Waiting,
+            SetState::Failed,
+        ),
+        (
+            &[Lacking, Unplaced],
+            SetState::Waiting,
+            SetState::NeedsRepair,
+        ),
+        (
+            &[Damaged, Unplaced],
+            SetState::NeedsRepair,
+            SetState::NeedsRepair,
+        ),
+    ] {
+        assert_eq!(SetState::of(&with(members)), before, "{members:?}");
+        assert_eq!(SetState::of(&finished(with(members))), after, "{members:?}");
+    }
+    let ended = Table {
+        ends: true,
+        ..with(&[InPlace, Unplaced])
+    };
+    assert_eq!(SetState::of(&ended), SetState::Failed);
+    assert!(!completes(&ended));
+    let stopped = Table {
+        members: vec![Unplaced],
+        ..stopped_by(compressed())
+    };
+    assert_eq!(SetState::of(&stopped), SetState::Stopped);
+    let extracted = Table {
+        rest_extracted: true,
+        ..stopped
+    };
+    assert_eq!(SetState::of(&extracted), SetState::Failed);
+}
+
+#[test]
 fn a_stop_is_for_extract_rest_unless_that_fails_on_it_too() {
     let (volume, offset, name) = (VolumeId::from_index(0), 0, Vec::new());
     for (stop, before, after) in [
