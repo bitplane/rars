@@ -158,6 +158,8 @@ struct Shared {
     temporary: PathBuf,
     // Held bytes past this many in memory are spilled.
     budget: crate::atomic64::AtomicU64,
+    restore_times: std::sync::atomic::AtomicBool,
+    restore_modes: std::sync::atomic::AtomicBool,
     password: Option<Password>,
     #[cfg(feature = "encryption")]
     keys: crate::key_cache::KeyCache,
@@ -371,6 +373,8 @@ impl MappedExtraction {
                 admin: admin.to_path_buf(),
                 temporary,
                 budget: crate::atomic64::AtomicU64::new(DEFAULT_HOLD_BUDGET),
+                restore_times: true.into(),
+                restore_modes: true.into(),
                 password: password.map(Password::new),
                 #[cfg(feature = "encryption")]
                 keys: crate::key_cache::KeyCache::default(),
@@ -516,6 +520,23 @@ impl MappedExtraction {
         self.shared
             .budget
             .store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// As [`ExtractDirOptions::restore_times`](crate::ExtractDirOptions::restore_times), for
+    /// members put in place from now on.
+    pub fn set_restore_times(&self, restore_times: bool) {
+        self.shared
+            .restore_times
+            .store(restore_times, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// As [`ExtractDirOptions::restore_modes`](crate::ExtractDirOptions::restore_modes). Set it
+    /// before adding a volume, and the same after a restart, as an output is created with the
+    /// mode it is to have.
+    pub fn set_restore_modes(&self, restore_modes: bool) {
+        self.shared
+            .restore_modes
+            .store(restore_modes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Takes the events writes have queued since the last call.
@@ -1240,8 +1261,20 @@ impl Shared {
         crate::ArchiveReader::read_reader_with_options(reader, options)
     }
 
+    fn restores_times(&self) -> bool {
+        self.restore_times
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn restores_modes(&self) -> bool {
+        self.restore_modes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn extract_options(&self) -> crate::ExtractDirOptions<'_> {
-        let mut options = crate::ExtractDirOptions::default();
+        let mut options = crate::ExtractDirOptions::default()
+            .with_restore_times(self.restores_times())
+            .with_restore_modes(self.restores_modes());
         options.read.password = self.password.as_ref().map(Password::bytes);
         options
     }
@@ -2578,7 +2611,8 @@ impl State {
             .get(&member)
             .is_some_and(|output| output.generation > 0 && output.path.is_none());
         // A mode finalising won't set is left as created; a restart writes to it, whatever its own.
-        let mode = crate::output_modes::applied_mode(&self.known[*index].meta);
+        let mode = crate::output_modes::applied_mode(&self.known[*index].meta)
+            .filter(|_| shared.restores_modes());
         let mut options = with_create_mode(mode.map_or(0o666, |mode| mode | 0o600));
         options.read(true).write(true);
         let open = || options.clone().create_new(create).open(&path);
@@ -2711,8 +2745,8 @@ impl State {
             path: destination.clone(),
             meta: member.meta.clone(),
             restore_metadata: true,
-            restore_mode: true,
-            restore_time: true,
+            restore_mode: shared.restores_modes(),
+            restore_time: shared.restores_times(),
         };
         if member.is_directory {
             fs::create_dir_all(&destination)?;

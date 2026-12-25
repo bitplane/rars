@@ -165,6 +165,10 @@ impl Set {
     }
 
     fn expected(&self) -> Tree {
+        self.expected_with(true, true)
+    }
+
+    fn expected_with(&self, restore_times: bool, restore_modes: bool) -> Tree {
         let plain = self.root.join("plain");
         fs::create_dir_all(&plain).unwrap();
         let archives: Vec<crate::Archive> = self
@@ -181,7 +185,9 @@ impl Set {
             })
             .collect();
         let expected = self.root.join("expected");
-        let mut options = crate::ExtractDirOptions::default();
+        let mut options = crate::ExtractDirOptions::default()
+            .with_restore_times(restore_times)
+            .with_restore_modes(restore_modes);
         options.read.password = self.password.as_deref();
         crate::extract_volumes_to_dir(&archives, &expected, &options).unwrap();
         tree(&expected)
@@ -6076,5 +6082,49 @@ fn volumes_added_while_closing_with_remove_leave_no_journal() {
             extraction.close(true).unwrap();
         });
         assert_nothing_left(&set, &format!("round {round}"));
+    }
+}
+
+#[test]
+fn times_and_modes_are_restored_only_where_extractall_would() {
+    // The second set stops, so its last members and directory come from `extract_rest`.
+    for (case, members) in [("stored", members()), ("stops", mixed_members())] {
+        let volumes = build(ArchiveVersion::Rar50, &members, 3000, |builder| {
+            builder.store(case == "stored")
+        });
+        for (times, modes) in [(true, false), (false, true), (false, false)] {
+            let case = format!("{case}, times {times}, modes {modes}");
+            let set = Set::new("mapped-restoring", volumes.clone(), names(&volumes));
+            let (extraction, mapped) = set.open();
+            extraction.set_restore_times(times);
+            extraction.set_restore_modes(modes);
+            let order = pieces(&volumes, 700);
+            let (last, rest) = order.split_last().unwrap();
+            set.write(&mapped, rest);
+            #[cfg(unix)]
+            assert!(owners_only(&set.out().join(TEMPORARY_DIR)), "{case}");
+            set.write(&mapped, std::slice::from_ref(last));
+            if extraction.finish().unwrap().stop.is_some() {
+                extraction.extract_rest().unwrap();
+            }
+            assert!(extraction.status().complete, "{case}");
+
+            let extracted = tree(&set.out());
+            let expected = set.expected_with(times, modes);
+            assert!(extracted.keys().eq(expected.keys()), "{case}");
+            let after_recorded =
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            for (path, (contents, time, mode)) in extracted {
+                let (their_contents, their_time, their_mode) = &expected[&path];
+                let path = path.display();
+                assert!(contents == *their_contents, "{case}: {path}");
+                assert_eq!(mode, *their_mode, "{case}: {path}");
+                if times {
+                    assert_eq!(time, *their_time, "{case}: {path}");
+                } else {
+                    assert!(time > after_recorded, "{case}: {path}");
+                }
+            }
+        }
     }
 }
