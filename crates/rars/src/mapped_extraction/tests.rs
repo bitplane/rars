@@ -7604,3 +7604,63 @@ fn closing_with_remove_deletes_outputs_whose_members_a_restart_has_not_learned_o
     other.write(&others, second);
     assert_eq!(sharing.extraction.status().state, SetState::Complete);
 }
+
+#[cfg(feature = "encryption")]
+fn once_checked(shared: &Arc<Shared>, act: impl FnOnce() + Send + 'static) {
+    let waiting = Arc::clone(shared);
+    let hook = move || {
+        // Until what an earlier run placed is checked, writes there are held.
+        let is_checked = |volume: &VolumeState| volume.unchecked.is_empty();
+        if waiting.lock().volumes.iter().all(is_checked) {
+            act();
+        } else {
+            once_checked(&waiting, act);
+        }
+    };
+    *shared.before_work.lock().unwrap() = Some(Box::new(hook));
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_volume_taken_in_while_others_complete_the_set_is_no_error() {
+    let member = [("only.bin", contents(20_000, 6))];
+    for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+        let set = set_of(
+            "mapped-taken-late",
+            version,
+            &member,
+            12_000,
+            Some(PASSWORD),
+        );
+        assert_eq!(set.volumes.len(), 2);
+        {
+            // Not whole blocks, so their ciphertext is journaled too.
+            let (extraction, mapped) = set.open();
+            let mut order = pieces(&set.volumes, 97);
+            order.remove(9);
+            set.write(&mapped, &order);
+            extraction.close(false).unwrap();
+        }
+
+        let extraction = set.extraction();
+        extraction.volume(set.path(0), None, None, None).unwrap();
+        let shared = Arc::clone(&extraction.shared);
+        let volumes = set.volumes.clone();
+        once_checked(&extraction.shared, move || {
+            let writing = MappedExtraction { shared };
+            for (index, bytes) in volumes.iter().enumerate() {
+                let volume = writing.handle(VolumeId::from_index(index));
+                volume.write_at(0, bytes).unwrap();
+            }
+            assert_eq!(writing.status().state, SetState::Complete);
+        });
+
+        let last = extraction.volume(set.path(1), None, None, None);
+
+        assert!(extraction.shared.before_work.lock().unwrap().is_none());
+        assert!(last.is_ok(), "{version:?}: {:?}", last.err());
+        assert_eq!(extraction.status().state, SetState::Complete);
+        assert_eq!(tree(&set.out()), set.expected());
+        assert_nothing_left(&set, "taken late");
+    }
+}

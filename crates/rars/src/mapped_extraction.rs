@@ -1769,7 +1769,11 @@ impl Shared {
     fn work_off(&self, mut todo: Todo) -> Result<(), MappedWriteError> {
         let ran = self.run(&mut todo);
         self.verify_all(todo.verify);
-        ran
+        match ran {
+            // Another thread completed the set and removed the journals this was reading.
+            Err(error) if self.lock().needs_nothing(error.volume) => Ok(()),
+            ran => ran,
+        }
     }
 
     fn retry(&self) -> Result<(), MappedWriteError> {
