@@ -259,7 +259,8 @@ class LeftOutKind(str, Enum):
     OTHER_FORMAT = "other_format"
     """It is of another format than most volumes, or an archive of its own among them."""
     NO_PLACE = "no_place"
-    """The place its headers record is another volume's, or past the set's last."""
+    """The place its headers record is another volume's, or past the set's last. Also given
+    for one the set was extracted without, until its headers say more."""
     UNKNOWN = "unknown"
 
 class Error(Exception):
@@ -926,7 +927,8 @@ class MappedExtraction:
         """Once the set stopped at a compressed member, extracts that member and every
         one after it, as `extractall` does, and returns the paths written. It waits for bytes
         still to arrive, so call it from a thread that writes no volume. A RAR 1.3 to 2.x set
-        also waits for `finish()`. `status()` says how far it has got and what it waits for.
+        also waits for `finish()`, as does a lone archive while other volumes given have yet to
+        show where they belong. `status()` says how far it has got and what it waits for.
         Raises `ValueError` if the extraction is finished with bytes
         missing, and `MissingVolume` if none of a volume came. After an error no file or link it
         extracted is left, though directories are, and it may be called again once what was

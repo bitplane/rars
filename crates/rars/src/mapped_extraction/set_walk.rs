@@ -1,4 +1,4 @@
-use super::{Shared, State};
+use super::{Shared, State, VolumeState};
 use crate::volume_map::{StopReason, VolumeId, VolumeMap};
 use crate::Error;
 use std::io;
@@ -71,33 +71,7 @@ impl SetHeaders {
                 self.map.offer(id, held.start, &bytes);
             }
         }
-        loop {
-            let mut offered = false;
-            for (id, range) in self.map.needed() {
-                let volume = &mut state.volumes[id.index()];
-                let Some(held) = volume.readable_run(range.start, range.end) else {
-                    continue;
-                };
-                let mut bytes = vec![0; (held.end - held.start) as usize];
-                volume.read(held.clone(), &mut bytes)?;
-                self.map.offer(id, held.start, &bytes);
-                offered = true;
-            }
-            for need in self.map.header_keys_needed() {
-                let Some(key) = shared.header_key(&need) else {
-                    return Err(if shared.password.is_none() {
-                        Error::NeedPassword
-                    } else {
-                        Error::WrongPasswordOrCorruptData
-                    });
-                };
-                self.map.add_header_key(key);
-                offered = true;
-            }
-            if !offered {
-                break;
-            }
-        }
+        while offer_headers(&mut self.map, &mut state.volumes, shared)? {}
         match self.map.stop() {
             None | Some(StopReason::HeaderChecksum { .. } | StopReason::Rar13 { .. }) => Ok(()),
             Some(StopReason::NoSignature { .. }) => Err(Error::UnsupportedSignature),
@@ -106,7 +80,61 @@ impl SetHeaders {
     }
 }
 
+// Offers `map` what it needs next of `volumes`, which are all it has; whether there was any.
+fn offer_headers(
+    map: &mut VolumeMap,
+    volumes: &mut [VolumeState],
+    shared: &Shared,
+) -> crate::Result<bool> {
+    let mut offered = false;
+    for (id, range) in map.needed() {
+        let volume = &mut volumes[id.index()];
+        let Some(held) = volume.readable_run(range.start, range.end) else {
+            continue;
+        };
+        let mut bytes = vec![0; (held.end - held.start) as usize];
+        volume.read(held.clone(), &mut bytes)?;
+        map.offer(id, held.start, &bytes);
+        offered = true;
+    }
+    for need in map.header_keys_needed() {
+        let Some(key) = shared.header_key(&need) else {
+            return Err(if shared.password.is_none() {
+                Error::NeedPassword
+            } else {
+                Error::WrongPasswordOrCorruptData
+            });
+        };
+        map.add_header_key(key);
+        offered = true;
+    }
+    Ok(offered)
+}
+
 impl State {
+    // Each has a map of its own, as a stray can stop the set's for good, whose volumes may be gone by now.
+    pub(super) fn read_strays(&mut self, shared: &Shared) {
+        let (Some(given), Some(set)) = (&self.extracted_rest, &self.past_stop) else {
+            return;
+        };
+        if self.closed {
+            return;
+        }
+        for (index, volume) in self.volumes.iter_mut().enumerate() {
+            if given.contains(&VolumeId::from_index(index)) {
+                continue;
+            }
+            let mut stray = VolumeMap::of_any_member();
+            let id = stray.add_volume(None);
+            let mut offered = true;
+            while offered && !stray.has_main_header(id) {
+                let volumes = std::slice::from_mut(volume);
+                offered = offer_headers(&mut stray, volumes, shared).unwrap_or(false);
+            }
+            volume.left_out = Some(set.map.why_apart(given, &stray));
+        }
+    }
+
     pub(super) fn read_past_stop(&mut self, shared: &Shared) -> crate::Result<()> {
         let kept = self.past_stop.take().filter(|kept| !kept.is_stuck());
         let mut headers = kept.unwrap_or_else(SetHeaders::new);
@@ -147,7 +175,13 @@ impl SetWalk {
                 return Err(Error::InvalidHeader("a volume given is not of the set"));
             }
             if ends_before(state.headers(), position) {
-                return Ok(None);
+                // No other volume vouches for one on its own, so any not placed yet may show it is a stray.
+                if position > 1 || state.finished || !is_any_unplaced(&state) {
+                    return Ok(None);
+                }
+                let needed = headers_sought(&state, None);
+                state = shared.wait_for(state, needed);
+                continue;
             }
             // A stray may have come before the volume whose place it takes.
             let id = volume_at(&state, position).filter(|&id| !self.breaks_off(&state, id));
@@ -255,6 +289,11 @@ fn is_sought(headers: &VolumeMap, id: Option<VolumeId>, volume: VolumeId) -> boo
         Some(id) => id == volume,
         None => headers.position(volume).is_none() && !headers.is_left_out(volume),
     }
+}
+
+fn is_any_unplaced(state: &State) -> bool {
+    let mut volumes = (0..state.volumes.len()).map(VolumeId::from_index);
+    volumes.any(|volume| is_sought(state.headers(), None, volume))
 }
 
 // The volume sought, if its next header is damaged.

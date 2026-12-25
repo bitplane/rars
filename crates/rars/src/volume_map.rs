@@ -212,7 +212,8 @@ pub enum LeftOutReason {
     NoSignature,
     /// It is of another format than most of the volumes, or an archive of its own among them.
     OtherFormat,
-    /// The place its headers record is another volume's, or past the set's last.
+    /// The place its headers record is another volume's, or past the set's last. Also given for
+    /// one the set was extracted without, until its headers say more.
     NoPlace,
 }
 
@@ -508,6 +509,19 @@ impl VolumeMap {
         }
         self.resolve();
         self.changed_since(before)
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn has_main_header(&self, volume: VolumeId) -> bool {
+        self.volumes[volume.0].headers.is_some()
+    }
+
+    // Why the only volume of `stray` is no part of the set whose volumes `given` are.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn why_apart(&self, given: &HashSet<VolumeId>, stray: &Self) -> LeftOutReason {
+        let set = given.iter().find_map(|id| self.volumes[id.0].format());
+        let misfit = stray.volumes[0].misfit(set);
+        misfit.unwrap_or(LeftOutReason::NoPlace)
     }
 
     // Whether it stopped for good.
@@ -1220,14 +1234,7 @@ impl VolumeMap {
         }
         if let Some(set) = self.set_format() {
             for volume in &mut self.volumes {
-                let rar13 = matches!(volume.refused, Some(StopReason::Rar13 { .. }));
-                volume.left_out = if volume.unsigned {
-                    Some(LeftOutReason::NoSignature)
-                } else if rar13 || volume.format().is_some_and(|format| format != set) {
-                    Some(LeftOutReason::OtherFormat)
-                } else {
-                    None
-                };
+                volume.left_out = volume.misfit(Some(set));
             }
         }
         let mut by_position = self.recorded_positions();
@@ -1438,6 +1445,16 @@ impl Volume {
             encrypted,
             family: self.family?,
         })
+    }
+
+    // Why it can't be of a set of that format, which RAR 1.3 volumes have none of.
+    fn misfit(&self, set: Option<Format>) -> Option<LeftOutReason> {
+        if self.unsigned {
+            return Some(LeftOutReason::NoSignature);
+        }
+        let rar13 = matches!(self.refused, Some(StopReason::Rar13 { .. }));
+        let format = self.format();
+        ((rar13 || format.is_some()) && format != set).then_some(LeftOutReason::OtherFormat)
     }
 
     // The member that goes on into the next volume.

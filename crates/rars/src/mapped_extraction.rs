@@ -285,6 +285,8 @@ struct VolumeState {
     landing: Arc<RwLock<()>>,
     // `volume` failed to take it in, so asking for it again is no second volume of its name.
     untaken: bool,
+    // Why the rest was extracted without it, as far as its headers have said.
+    left_out: Option<LeftOutReason>,
 }
 
 // A placed record replayed from a journal.
@@ -558,6 +560,7 @@ impl MappedExtraction {
             unchecked: Vec::new(),
             landing: Arc::default(),
             untaken: false,
+            left_out: None,
         });
         Ok((id, records))
     }
@@ -620,7 +623,8 @@ impl MappedExtraction {
     /// May be called as soon as the set stops: it waits for the bytes it needs, so it is for a
     /// thread that writes no volume. It returns once the set's last volume is extracted. RAR 1.3
     /// to 2.x volumes don't say which is last, so a set of those also waits for
-    /// [`finish`](Self::finish). [`status`](Self::status) says how far it has got and what it waits for.
+    /// [`finish`](Self::finish), as does a lone archive while other volumes given have yet to show
+    /// where they belong. [`status`](Self::status) says how far it has got and what it waits for.
     ///
     /// Bytes still missing once `finish` is called are an [`Error::InvalidArgument`], and a volume
     /// none of which came is an [`Error::MissingVolume`]. After an error no file or link it
@@ -767,7 +771,11 @@ impl MappedExtraction {
         if !remove {
             Shared::recheck(&self.shared);
         }
-        self.shared.lock().closed = true;
+        {
+            let mut state = self.shared.lock();
+            state.read_strays(&self.shared);
+            state.closed = true;
+        }
         self.shared.arrived.notify_all();
         let _extracting = self
             .shared
@@ -1284,6 +1292,7 @@ impl Shared {
 
     fn status(&self) -> MappedStatus {
         let mut state = self.lock();
+        state.read_strays(self);
         // Only a finished set asks what it lacks past a stop.
         if state.finished && state.extracted_rest.is_none() && state.map.is_frozen() {
             let _ = state.read_past_stop(self);
@@ -2232,6 +2241,14 @@ impl State {
     }
 
     fn left_out(&self) -> Vec<(VolumeId, LeftOutReason)> {
+        if let Some(given) = &self.extracted_rest {
+            let volumes = self.volumes.iter().enumerate();
+            return volumes
+                .map(|(index, volume)| (VolumeId::from_index(index), volume.left_out))
+                .filter(|(id, _)| !given.contains(id))
+                .map(|(id, reason)| (id, reason.unwrap_or(LeftOutReason::NoPlace)))
+                .collect();
+        }
         match &self.past_stop {
             Some(headers) if self.map.is_frozen() => headers.map().left_out(),
             _ => self.map.left_out(),
