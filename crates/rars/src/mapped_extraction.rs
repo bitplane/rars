@@ -16,6 +16,7 @@ use files::{
 use hold::{Data, Hold};
 use journal::{Journal, Payloads, Record};
 use ranges::{RangeSet, Runs};
+use rest::Rest;
 use set_state::{completes, is_over};
 use set_walk::{Missing, SetHeaders, SetWalk, VolumeReader, STARVED};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -25,9 +26,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 
-// Under the output directory, so a verified output is renamed into place without crossing a filesystem.
+pub use rest::RestStatus;
 pub use set_state::SetState;
 
+// Under the output directory, so a verified output is renamed into place without crossing a filesystem.
 const TEMPORARY_DIR: &str = ".rars-mapped";
 const COPY_CHUNK: u64 = 1 << 20;
 const JOURNAL_SUFFIX: &str = ".rars-journal";
@@ -109,15 +111,21 @@ pub struct MappedStatus {
     pub state: SetState,
     pub members: Vec<MemberStatus>,
     pub family: Option<crate::ArchiveFamily>,
-    /// The volume ranges the map waits on before it can place more.
+    /// The volume ranges the map waits on before it can place more, or an
+    /// [`extract_rest`](MappedExtraction::extract_rest) before it can go on.
     pub needed: Vec<(VolumeId, Range<u64>)>,
     pub stop: Option<StopReason>,
     /// The volumes that are no part of the set, which nothing else here counts. Until the set is
     /// complete, more headers can change which they are. Their bytes can be read until [`MappedExtraction::close`].
     pub left_out: Vec<(VolumeId, LeftOutReason)>,
-    /// Bytes received before the headers that place them, held in memory or spilled;
-    /// a downloader throttles the set as this nears its budget.
+    /// Bytes in memory or spilled that wait for the headers that place them, or for an
+    /// [`extract_rest`](MappedExtraction::extract_rest) to read them. A downloader throttles the
+    /// set as this nears its budget, but goes on fetching what is `needed`, or neither moves
+    /// again. That can't name a volume not added yet, so it adds them all first, and those of a
+    /// RAR 1.3 to 2.x set with their size, as without it they are only read once finished.
     pub held: u64,
+    /// `None` until [`extract_rest`](MappedExtraction::extract_rest) is called, and once it fails, as it then starts over.
+    pub rest: Option<RestStatus>,
 }
 
 /// Bytes that did not land, and why. Those of the write itself, in its own volume, are to be
@@ -227,6 +235,8 @@ struct State {
     extracted_rest: Option<HashSet<VolumeId>>,
     // Reads the headers past a permanent stop, where `map` takes in no more, once they are asked about.
     past_stop: Option<SetHeaders>,
+    // What the `extract_rest` under way has done, or the one that extracted the set.
+    rest: Option<Rest>,
     renames: RenameCounters,
     directories: Vec<ExtractedOutput>,
 }
@@ -610,7 +620,7 @@ impl MappedExtraction {
     /// May be called as soon as the set stops: it waits for the bytes it needs, so it is for a
     /// thread that writes no volume. It returns once the set's last volume is extracted. RAR 1.3
     /// to 2.x volumes don't say which is last, so a set of those also waits for
-    /// [`finish`](Self::finish).
+    /// [`finish`](Self::finish). [`status`](Self::status) says how far it has got and what it waits for.
     ///
     /// Bytes still missing once `finish` is called are an [`Error::InvalidArgument`], and a volume
     /// none of which came is an [`Error::MissingVolume`]. After an error no file or link it
@@ -636,8 +646,12 @@ impl MappedExtraction {
             shared
                 .starved
                 .store(false, std::sync::atomic::Ordering::Relaxed);
+            shared.lock().rest = Some(Rest::default());
             let mut walk = SetWalk::new(shared);
             let extracted = self.extract_unmapped(&mut walk);
+            if extracted.is_err() {
+                shared.lock().rest = None;
+            }
             // A volume's name or given size may have been wrong, which its end says.
             if extracted.is_ok() || !walk.was_misled() {
                 break extracted;
@@ -671,6 +685,8 @@ impl MappedExtraction {
             .truncate(true)
             .open(&listed)?;
         let mut last = Vec::new();
+        shared.with_rest(Rest::start);
+        let placed_by = Arc::clone(shared);
         let directories = Arc::new(Mutex::new(Vec::new()));
         let made_directories = Arc::clone(&directories);
         let asked = Arc::clone(shared);
@@ -683,8 +699,12 @@ impl MappedExtraction {
             link_target: Some(Box::new(move |name| asked.made_with(name))),
             stage_in: Some(staged.clone()),
             placing: Some(Box::new(move |output, at| {
+                let placed = at == output.path;
+                if placed {
+                    placed_by.with_rest(|rest| rest.extracted += 1);
+                }
                 if output.meta.is_directory {
-                    if at == output.path {
+                    if placed {
                         let mut made = made_directories.lock().expect("directories poisoned");
                         made.push(output.clone());
                     }
@@ -711,6 +731,7 @@ impl MappedExtraction {
                 return Err(error);
             }
         };
+        shared.with_rest(Rest::pass_all);
         let mut state = shared.lock();
         // Restored again on completion, as a mapped member may yet be put in one.
         state
@@ -1381,11 +1402,20 @@ impl Shared {
     // mapped and yet to be.
     fn made_with(&self, name: &[u8]) -> crate::Result<Vec<(PathBuf, PathBuf)>> {
         let mut state = self.lock();
-        while let Some(verifying) = state.coming(name) {
+        while let Some((member, verifying)) = state.coming(name) {
             if state.closed || (state.finished && !verifying) {
                 return Err(self.starve().into());
             }
-            state = self.wait_for_more(state);
+            let parts = member.parts.iter();
+            let needed = parts
+                .map(|part| {
+                    (
+                        part.volume,
+                        part.volume_offset..part.volume_offset + part.len,
+                    )
+                })
+                .collect();
+            state = self.wait_for(state, needed);
         }
         Ok(state.made())
     }
@@ -2931,6 +2961,15 @@ impl State {
         Ok(())
     }
 
+    // Every byte of a volume that is kept or held.
+    fn arrived(&self, id: VolumeId) -> RangeSet {
+        let mut arrived = self.received(id);
+        for held in self.volumes[id.index()].hold.ranges().ranges() {
+            arrived.insert(held);
+        }
+        arrived
+    }
+
     fn is(&self, member: MemberId, state: &OutputState) -> bool {
         self.outputs
             .get(&member)
@@ -2984,17 +3023,17 @@ impl State {
     }
 
     // Whether the member of this name that is mapped whole and has yet to be put in place, if
-    // there is one, has all its bytes.
-    fn coming(&self, name: &[u8]) -> Option<bool> {
+    // there is one, and whether it has all its bytes.
+    fn coming(&self, name: &[u8]) -> Option<(&MappedMember, bool)> {
         let mut named = self
             .known
             .iter()
             .filter(|member| member.ends && member.name == name);
         named.find_map(|member| match self.outputs.get(&member.id) {
-            None => Some(false),
+            None => Some((member, false)),
             Some(output) => match output.state {
-                OutputState::Writing => Some(false),
-                OutputState::Verifying => Some(true),
+                OutputState::Writing => Some((member, false)),
+                OutputState::Verifying => Some((member, true)),
                 OutputState::Failed(_) | OutputState::Linking | OutputState::Done(_) => None,
             },
         })
@@ -3051,17 +3090,17 @@ impl State {
                 }
             })
             .collect();
+        let mut needed = self.needed();
+        needed.extend(self.needed_by_rest());
         MappedStatus {
             state: SetState::of(self),
             members,
             family: self.map.family(),
-            needed: self.needed(),
+            needed,
             stop: self.map.stop(),
             left_out: self.left_out(),
-            held: self
-                .of_set()
-                .map(|id| self.volumes[id.index()].hold.len())
-                .sum(),
+            held: self.held(),
+            rest: self.rest.as_ref().map(Rest::status),
         }
     }
 
@@ -3442,6 +3481,7 @@ mod hold;
 mod journal;
 mod links;
 mod ranges;
+mod rest;
 mod set_state;
 mod set_walk;
 

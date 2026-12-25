@@ -2,6 +2,7 @@ use super::{Shared, State};
 use crate::volume_map::{StopReason, VolumeId, VolumeMap};
 use crate::Error;
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -169,11 +170,13 @@ impl SetWalk {
             if state.finished {
                 return self.end(&state).map(|()| None);
             }
-            state = shared.wait_for_more(state);
+            let needed = headers_sought(&state, id);
+            state = shared.wait_for(state, needed);
         };
         drop(state);
         self.given.push((id, len));
         let archive = Shared::read_volume_archive(&shared, id, len, Missing::Wait)?;
+        shared.with_rest(|rest| rest.add(id, len));
         // Volumes before RAR 2.9 don't say another follows, but a member that goes on does.
         self.goes_on = archive.has_next_volume() == Some(true)
             || archive
@@ -246,17 +249,26 @@ fn volume_end(state: &State, id: VolumeId) -> Option<u64> {
     })
 }
 
-// The volume `id`, or without one any whose place is not known, if its next header is damaged.
+// Whether `volume` is `id`, or without one may be, as its place is not known.
+fn is_sought(headers: &VolumeMap, id: Option<VolumeId>, volume: VolumeId) -> bool {
+    match id {
+        Some(id) => id == volume,
+        None => headers.position(volume).is_none() && !headers.is_left_out(volume),
+    }
+}
+
+// The volume sought, if its next header is damaged.
 fn damaged(state: &State, id: Option<VolumeId>) -> Option<VolumeId> {
     let headers = state.headers();
     let mut volumes = (0..state.volumes.len()).map(VolumeId::from_index);
-    volumes.find(|&volume| {
-        let looked_for = match id {
-            Some(id) => id == volume,
-            None => headers.position(volume).is_none() && !headers.is_left_out(volume),
-        };
-        looked_for && headers.damaged(volume).is_some()
-    })
+    volumes.find(|&volume| is_sought(headers, id, volume) && headers.damaged(volume).is_some())
+}
+
+fn headers_sought(state: &State, id: Option<VolumeId>) -> Vec<(VolumeId, Range<u64>)> {
+    let headers = state.headers();
+    let mut needed = headers.needed();
+    needed.retain(|&(volume, _)| is_sought(headers, id, volume));
+    needed
 }
 
 fn ends_before(headers: &VolumeMap, position: u64) -> bool {
@@ -344,6 +356,9 @@ impl io::Read for VolumeReader {
                 return Err(self.shared.starve());
             }
             let to = state.received_to(self.id, self.pos, end);
+            if let (Missing::Wait, Some(rest)) = (&self.missing, &mut state.rest) {
+                rest.read_to(self.id, to);
+            }
             if to > self.pos {
                 break to;
             }
@@ -354,7 +369,7 @@ impl io::Read for VolumeReader {
             if state.finished {
                 return Err(self.shared.starve());
             }
-            state = self.shared.wait_for_more(state);
+            state = self.shared.wait_for(state, vec![(self.id, self.pos..end)]);
         };
         drop(state);
         let take = (to - self.pos) as usize;
