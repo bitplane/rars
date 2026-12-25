@@ -7916,9 +7916,11 @@ fn a_position_corrected_while_a_file_in_place_is_read_leaves_it_there() {
 fn check_writers_racing_a_look(password: Option<&[u8]>) {
     for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
         for threads in [1, 2, 8] {
-            for seed in 0..6 {
-                let case = format!("{version:?}, {threads} threads, seed {seed}");
-                let set = set_with_a_file_in_place("mapped-look-race", version, password, false);
+            for (seed, forgotten) in (0..6).flat_map(|seed| [(seed, false), (seed, true)]) {
+                let case =
+                    format!("{version:?}, {threads} threads, seed {seed}, forgotten {forgotten}");
+                let set =
+                    set_with_a_file_in_place("mapped-look-race", version, password, forgotten);
                 let found = files::mark(&set.out().join("done.bin")).unwrap();
                 let extraction = set.extraction();
                 let order = shuffled((0..set.volumes.len()).collect(), seed);
@@ -8104,15 +8106,17 @@ fn a_member_named_out_of_the_output_directory_lands_inside_it_as_extractall_puts
 #[test]
 fn a_member_never_replaces_what_is_already_in_its_place() {
     let volumes = rar5_set();
-    for directory in [false, true] {
+    for taken_by in ["a file", "a file as long", "a directory"] {
         let set = Set::new("mapped-place-taken", volumes.clone(), names(&volumes));
         let taken = set.out().join("three.bin");
         fs::create_dir_all(set.out()).unwrap();
-        if directory {
-            fs::create_dir(&taken).unwrap();
-            fs::write(taken.join("mine"), b"mine").unwrap();
-        } else {
-            fs::write(&taken, b"mine").unwrap();
+        match taken_by {
+            "a file" => fs::write(&taken, b"mine").unwrap(),
+            "a file as long" => fs::write(&taken, contents(9000, 9)).unwrap(),
+            _ => {
+                fs::create_dir(&taken).unwrap();
+                fs::write(taken.join("mine"), b"mine").unwrap();
+            }
         }
         let before = tree(&set.out());
         let (extraction, mapped) = set.open();
@@ -8120,7 +8124,7 @@ fn a_member_never_replaces_what_is_already_in_its_place() {
         set.write(&mapped, &pieces(&volumes, 700));
 
         let status = extraction.finish().unwrap();
-        assert_eq!(status.state, SetState::Failed, "{directory}: {status:?}");
+        assert_eq!(status.state, SetState::Failed, "{taken_by}: {status:?}");
         let events = extraction.events();
         assert!(
             events.iter().any(|event| matches!(
@@ -8128,7 +8132,7 @@ fn a_member_never_replaces_what_is_already_in_its_place() {
                 MappedEvent::MemberFailed { reason: MemberFailure::Output(Error::Io(error)), .. }
                     if error.kind == io::ErrorKind::AlreadyExists
             )),
-            "{directory}: {events:?}"
+            "{taken_by}: {events:?}"
         );
         let mut extracted = tree(&set.out());
         let mut expected = set.expected();
@@ -8138,9 +8142,9 @@ fn a_member_never_replaces_what_is_already_in_its_place() {
         for tree in [&mut extracted, &mut expected] {
             assert!(tree.remove(Path::new("dir")).is_some());
         }
-        assert_eq!(extracted, expected, "{directory}");
+        assert_eq!(extracted, expected, "{taken_by}");
         for (path, entry) in &before {
-            assert_eq!(tree(&set.out()).get(path), Some(entry), "{directory}");
+            assert_eq!(tree(&set.out()).get(path), Some(entry), "{taken_by}");
         }
 
         let archives: Vec<_> = volumes
@@ -8196,4 +8200,141 @@ fn a_restarted_member_with_a_blake2sp_checksum_is_verified_by_reading_it_back() 
             assert_eq!(tree(&set.out()), set.expected());
         }
     }
+}
+
+fn check_a_finished_member_sent_again(version: ArchiveVersion, password: Option<&[u8]>) {
+    let set = set_with_a_file_in_place("mapped-sent-again", version, password, true);
+    let done = set.out().join("done.bin");
+    let found = files::mark(&done).unwrap();
+    let (extraction, mapped) = set.open();
+
+    set.write(&mapped, &all_but_the_end(&set.volumes, 700));
+
+    assert_eq!(files::mark(&done).unwrap(), found, "{version:?}");
+    assert_reads_back_all_but_the_end(&set.volumes, &mapped, &format!("{version:?}"));
+    let mut verified = Vec::new();
+    for event in extraction.events() {
+        match event {
+            MappedEvent::MemberVerified { path, .. } => verified.push(path),
+            event => panic!("{version:?}: {event:?}"),
+        }
+    }
+    verified.sort();
+    // `last.bin` ends in the volume it starts in, so it was found before any of it was sent.
+    let expected = ["done.bin", "first.bin"].map(|name| set.out().join(name));
+    assert_eq!(verified, expected, "{version:?}");
+
+    set.write(&mapped, &pieces(&set.volumes, 700));
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
+    assert_eq!(tree(&set.out()), set.expected(), "{version:?}");
+    extraction.close(false).unwrap();
+    assert_nothing_left(&set, "sent again");
+}
+
+#[test]
+fn a_finished_member_sent_again_after_a_crash_stays_in_place() {
+    for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+        check_a_finished_member_sent_again(version, None);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_finished_encrypted_member_sent_again_after_a_crash_stays_in_place() {
+    for version in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+        check_a_finished_member_sent_again(version, Some(PASSWORD));
+    }
+}
+
+fn send_again(
+    set: &Set,
+    during: impl FnOnce(&MappedExtraction) + Send + 'static,
+) -> (MappedExtraction, Vec<MappedVolume>) {
+    // The one other file that would be read.
+    fs::remove_file(set.out().join("last.bin")).unwrap();
+    let (extraction, mapped) = set.open();
+    during_look(&extraction, |extraction| {
+        let mut members = extraction.status().members.into_iter();
+        let done = members.find(|member| member.member.name == b"done.bin");
+        assert_eq!(done.unwrap().written, 9000);
+        during(extraction);
+    });
+    for (index, start, len) in pieces(&set.volumes, 700) {
+        let bytes = &set.volumes[index][start as usize..][..len];
+        // Refused once it is closed.
+        let _ = mapped[index].write_at(start, bytes);
+    }
+    assert!(has_looked(&extraction));
+    (extraction, mapped)
+}
+
+#[test]
+fn damage_sent_while_a_finished_member_is_found_in_place_is_not_taken_for_it() {
+    let version = ArchiveVersion::Rar50;
+    let set = set_with_a_file_in_place("mapped-sent-damaged", version, None, true);
+    let done = set.out().join("done.bin");
+    let found = files::mark(&done).unwrap();
+    let at = 1000;
+    let good = set.volumes[1][at..at + 50].to_vec();
+    let bad: Vec<u8> = good.iter().map(|byte| !byte).collect();
+
+    let (extraction, mapped) = send_again(&set, move |during| {
+        assert_eq!(during.status().state, SetState::Waiting);
+        let volume = during.handle(VolumeId::from_index(1));
+        volume.write_at(at as u64, &bad).unwrap();
+    });
+
+    assert_eq!(extraction.status().state, SetState::NeedsRepair);
+    mapped[1].write_at(at as u64, &good).unwrap();
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
+    assert_eq!(files::mark(&done).unwrap(), found);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn closing_with_remove_while_a_finished_member_is_found_in_place_leaves_only_that() {
+    let version = ArchiveVersion::Rar50;
+    let set = set_with_a_file_in_place("mapped-sent-close", version, None, true);
+    let done = set.out().join("done.bin");
+    let found = files::mark(&done).unwrap();
+
+    let (extraction, _) = send_again(&set, |during| during.close(true).unwrap());
+
+    extraction.status();
+    assert_nothing_left(&set, "closed");
+    assert_eq!(files::mark(&done).unwrap(), found);
+}
+
+#[test]
+fn a_member_is_not_taken_for_an_earlier_one_of_its_name() {
+    let data = contents(9000, 4);
+    let members = [("same.bin", data.clone()), ("same.bin", data.clone())];
+    let volumes = build(ArchiveVersion::Rar50, &members, 4000, |builder| {
+        builder.allow_duplicate_names(true)
+    });
+    let set = Set::new("mapped-same-member", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+
+    set.write(&mapped, &pieces(&volumes, 700));
+
+    let status = extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Failed, "{status:?}");
+    let states: Vec<_> = status
+        .members
+        .into_iter()
+        .map(|member| member.state)
+        .collect();
+    let path = set.out().join("same.bin");
+    let first = MemberState::Verified(Some(path.clone()));
+    assert_eq!(states, [first, MemberState::Failed]);
+    assert_eq!(fs::read(&path).unwrap(), data);
+    let archives: Vec<_> = volumes
+        .iter()
+        .map(|volume| crate::ArchiveReader::read_owned(volume.clone()).unwrap())
+        .collect();
+    let options = crate::ExtractDirOptions::default();
+    let refused = crate::extract_volumes_to_dir(&archives, set.root.join("expected"), &options);
+    assert!(refused.is_err());
 }
