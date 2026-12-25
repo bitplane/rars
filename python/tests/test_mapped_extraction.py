@@ -72,8 +72,7 @@ def test_shuffled_pieces_extract_as_extractall_does(tmp_path):
         index, offset, data = items[-1]
         mapped[index].write(data, offset)
         status = extraction.status()
-        assert status.complete
-        assert not status.needs_repair
+        assert status.state is rars.MappedSetState.COMPLETE
         assert [member.state for member in status.members] == ["verified"] * 4
     assert tree(out) == expected(tmp_path, names)
     assert list((tmp_path / "admin").iterdir()) == []
@@ -93,7 +92,7 @@ def test_without_an_admin_directory_journals_go_with_the_temporary_outputs(tmp_p
     with rars.MappedExtraction(out) as extraction:
         mapped = [extraction.volume(tmp_path / "incoming" / name) for name in names]
         write_unreceived(mapped, volumes)
-        assert extraction.status().complete
+        assert extraction.status().state == "complete"
     assert tree(out) == expected(tmp_path, names)
     assert not (out / ".rars-mapped").exists()
     assert list((tmp_path / "incoming").iterdir()) == []
@@ -168,7 +167,7 @@ def test_writes_from_many_threads_give_the_same_outputs(tmp_path):
         )
         with concurrent.futures.ThreadPoolExecutor(threads) as pool:
             list(pool.map(lambda item: mapped[item[0]].write(item[2], item[1]), pieces(volumes, 300, threads)))
-        assert extraction.status().complete
+        assert extraction.status().state == "complete"
         assert tree(tmp_path / f"out{threads}") == want
         extraction.close()
 
@@ -178,11 +177,11 @@ def test_a_middle_volume_written_last_parks_the_later_parts(tmp_path):
     extraction, mapped = open_set(tmp_path, names)
     for index in [0, *range(2, len(volumes))]:
         mapped[index].write(volumes[index], 0)
-    assert not extraction.status().complete
+    assert extraction.status().state != "complete"
     needed = extraction.status().needed
     assert needed and all(volume is mapped[1] for volume, _, _ in needed)
     mapped[1].write(volumes[1], 0)
-    assert extraction.status().complete
+    assert extraction.status().state == "complete"
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
 
@@ -203,7 +202,7 @@ def test_a_restart_carries_on_to_the_same_outputs(tmp_path):
     extraction, mapped = open_set(tmp_path, names)
     write_unreceived(mapped, volumes)
     write_all(mapped, items[half:])
-    assert extraction.finish().complete
+    assert extraction.finish().state == "complete"
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
 
@@ -225,7 +224,7 @@ def test_held_bytes_spill_past_the_budget_and_a_restart_leaves_them_out_of_recei
     assert sum(length for volume in mapped for _, length in volume.received()) < sum(map(len, volumes)) - held
     write_unreceived(mapped, volumes)
     status = extraction.finish()
-    assert status.complete
+    assert status.state == "complete"
     assert status.held == 0
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
@@ -246,7 +245,7 @@ def test_a_corrupt_member_fails_and_verifies_once_rewritten(tmp_path):
     failed = [event for event in extraction.events() if event.kind == "member_failed"]
     assert [(event.member.filename, event.failure) for event in failed] == [(first.filename, "checksum")]
     status = extraction.status()
-    assert status.needs_repair
+    assert status.state == "needs_repair"
     broken = status.members[0]
     assert broken.state == rars.MappedMemberState.FAILED
     assert broken.temporary is not None and broken.temporary.exists()
@@ -255,7 +254,7 @@ def test_a_corrupt_member_fails_and_verifies_once_rewritten(tmp_path):
     verified = [event for event in extraction.events() if event.kind == "member_verified"]
     assert [event.member.filename for event in verified] == [first.filename]
     assert verified[0].path == tmp_path / "out" / first.filename
-    assert extraction.status().complete
+    assert extraction.status().state == "complete"
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
 
@@ -271,11 +270,11 @@ def test_a_corrupt_header_stops_until_it_is_written_again(tmp_path):
     stopped = [event for event in extraction.events() if event.kind == "stopped"]
     assert stopped and stopped[0].stop.kind == rars.MappedStopKind.HEADER_CHECKSUM
     assert stopped[0].stop.volume is mapped[1]
-    assert extraction.status().needs_repair
+    assert extraction.status().state == "needs_repair"
 
     mapped[1].write(volumes[1][at : at + 1], at)
     assert "resumed" in [event.kind for event in extraction.events()]
-    assert extraction.status().complete
+    assert extraction.status().state == "complete"
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
 
@@ -300,7 +299,7 @@ def test_members_from_a_stop_on_are_extracted_by_extract_rest(tmp_path, version)
 
     assert {path.name for path in written} == {"text.txt", "last.bin"}
     assert tree(tmp_path / "out") == expected(tmp_path, names)
-    assert extraction.status().complete
+    assert extraction.status().state == "complete"
 
 
 def test_a_compressed_set_stops_holding_everything_it_received(tmp_path):
@@ -308,6 +307,7 @@ def test_a_compressed_set_stops_holding_everything_it_received(tmp_path):
     volumes, names = build(tmp_path, [("text.txt", b"".join(words))], level=3, volume_size=1000)
     extraction, mapped = open_set(tmp_path, names)
     write_all(mapped, pieces(volumes, 300, 2))
+    assert extraction.status().state is rars.MappedSetState.STOPPED
     assert extraction.status().stop.kind == "not_stored"
     assert tree(tmp_path / "out") == {}
     for volume, data in zip(mapped, volumes):
@@ -332,7 +332,7 @@ def test_an_adopted_file_is_taken_in_and_carries_on_through_the_mapped_volume(tm
     for volume, data in zip(mapped, volumes):
         half = len(data) // 2
         volume.write(data[half:], half)
-    assert extraction.status().complete
+    assert extraction.status().state == "complete"
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
 
@@ -373,7 +373,7 @@ def test_rename_renames_the_journal(tmp_path):
     mapped[0].close()
     for index, volume in enumerate(volumes):
         mapped[index].write(volume, 0)
-    assert extraction.status().complete
+    assert extraction.status().state == "complete"
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
 
@@ -466,11 +466,11 @@ def test_a_wholly_missing_volume_is_created_and_written_later(tmp_path):
         if index != missing
     }
     write_all(mapped, [item for item in pieces(volumes, 500, 2) if item[0] != missing])
-    assert not extraction.finish().complete
+    assert extraction.finish().state != "complete"
     # As a PAR2 repair's Create would: a new volume, then its blocks written.
     mapped[missing] = extraction.volume(tmp_path / "incoming" / names[missing], size=len(volumes[missing]))
     mapped[missing].write(volumes[missing], 0)
-    assert extraction.status().complete
+    assert extraction.status().state == "complete"
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
 
@@ -514,7 +514,7 @@ def test_an_encrypted_set_extracts_with_its_password(tmp_path, version, header_e
         for index, offset, data in pieces(volumes, 333, 9):
             mapped[index].write(data, offset)
         status = extraction.finish()
-        assert status.complete
+        assert status.state == "complete"
     with rars.RarFile(tmp_path / "made" / names[0], password="secret") as archive:
         archive.extractall(tmp_path / "expected")
     assert tree(out) == tree(tmp_path / "expected")
@@ -545,6 +545,7 @@ def test_an_encrypted_member_without_the_password_fails_and_stays_in_the_journal
             if event.kind == rars.MappedEventKind.MEMBER_FAILED
         ]
         assert failures and set(failures) == {rars.MemberFailureKind.PASSWORD}
+        assert extraction.status().state is rars.MappedSetState.NEEDS_PASSWORD
         for index, volume in enumerate(volumes):
             assert mapped[index].read(0, len(volume)) == volume
 
@@ -589,7 +590,7 @@ def test_a_failed_write_names_the_volume_and_range_that_did_not_land(tmp_path):
 
     unblock()
     mapped[0].write(volumes[0][start:], start)
-    assert extraction.finish().complete
+    assert extraction.finish().state == "complete"
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
 
@@ -615,7 +616,7 @@ def test_offsets_and_lengths_no_volume_has_are_refused(tmp_path):
         mapped[0].write(b"data", 2**64 - 2)
     for volume, data in zip(mapped, volumes):
         volume.write(data, 0)
-    assert extraction.status().complete
+    assert extraction.status().state == "complete"
 
 
 @pytest.mark.parametrize(
@@ -781,10 +782,10 @@ def test_a_set_whose_last_volume_never_comes_is_not_extracted_as_if_it_ended_the
         with pytest.raises((rars.MissingVolume, rars.BadRarFile)) as error:
             extraction.extract_rest()
         between_members += error.type is rars.MissingVolume
-        assert not extraction.status().complete
+        assert extraction.status().state != "complete"
         mapped[-1].write(volumes[-1], 0)
         extraction.extract_rest()
-        assert extraction.status().complete
+        assert extraction.status().state == "complete"
         assert tree(root / "out") == expected(root, names)
         extraction.close()
     assert between_members
@@ -814,7 +815,7 @@ def test_finishing_ends_an_extract_rest_that_waits_and_it_can_be_called_again(tm
     assert not [path for path in (tmp_path / "out").rglob("*") if path.is_file()]
     mapped[-1].write(volumes[-1][900:], 900)
     extraction.extract_rest()
-    assert extraction.status().complete
+    assert extraction.status().state == "complete"
     assert tree(tmp_path / "out") == expected(tmp_path, names)
     extraction.close()
     with pytest.raises(ValueError):
@@ -828,7 +829,7 @@ def extract_mixed(tmp_path, **options):
     write_all(mapped, pieces(volumes, 400, 5))
     # The set stops at a compressed member, so its last ones come from here.
     extraction.extract_rest()
-    assert extraction.status().complete
+    assert extraction.status().state == "complete"
     return [tmp_path / "out" / name for name, _ in MIXED]
 
 
@@ -871,7 +872,7 @@ def test_a_stray_volume_is_left_out_and_can_be_read_back(tmp_path, level):
         extraction.extract_rest()
 
     status = extraction.status()
-    assert status.complete and not status.needs_repair
+    assert status.state == "complete"
     assert status.left_out == left_out
     assert tree(tmp_path / "out") == expected(tmp_path, names)
     for volume, kind in left_out:

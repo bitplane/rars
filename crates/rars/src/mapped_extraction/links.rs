@@ -1,6 +1,7 @@
 use super::files::{create_in, read_at, remove_dir_if_present, remove_if_present};
 use super::{
-    MappedEvent, MappedMember, MemberFailure, OutputState, Shared, State, VolumeId, COPY_CHUNK,
+    Failure, MappedEvent, MappedMember, MemberFailure, OutputState, Shared, State, VolumeId,
+    COPY_CHUNK,
 };
 use crate::Error;
 use std::fs::{self, File};
@@ -53,7 +54,7 @@ impl Shared {
                     }),
                 ),
                 Err(error) => (
-                    OutputState::Failed,
+                    OutputState::Failed(Failure::Unplaced),
                     Some(MappedEvent::MemberFailed {
                         member: link.id,
                         reason: MemberFailure::Output(error),
