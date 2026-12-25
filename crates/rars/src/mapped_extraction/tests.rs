@@ -6024,7 +6024,7 @@ fn an_output_lost_with_the_directory_it_was_made_in_is_made_again() {
         assert!(extraction.shared.during_create.lock().unwrap().is_none());
         let status = extraction.finish().unwrap();
         let events = extraction.events();
-        assert!(status.complete, "{case}: {events:?}");
+        assert_eq!(status.state, SetState::Complete, "{case}: {events:?}");
         assert_eq!(tree(&set.out()), set.expected(), "{case}");
     }
 }
@@ -6047,7 +6047,8 @@ fn a_journal_lost_with_the_directory_it_was_made_in_is_made_again() {
     let mapped = sharing.volumes();
     assert_eq!(mapped[0].received(), received);
     set.write(&mapped, late);
-    assert!(sharing.extraction.finish().unwrap().complete);
+    let status = sharing.extraction.finish().unwrap();
+    assert_eq!(status.state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -6113,14 +6114,15 @@ fn a_member_whose_output_is_gone_is_verified_only_once_all_of_it_is_written_agai
     let events = extraction.events();
     assert!(events.iter().any(failed), "{events:?}");
     assert!(!destination.exists());
+    assert_eq!(extraction.status().state, SetState::NeedsRepair);
 
     set.write(&mapped, &order[1..]);
     let status = extraction.finish().unwrap();
-    assert!(!status.complete && status.needs_repair, "{status:?}");
+    assert_eq!(status.state, SetState::NeedsRepair);
     assert!(!destination.exists());
 
     set.write(&mapped, &order[..1]);
-    assert!(extraction.finish().unwrap().complete);
+    assert_eq!(extraction.finish().unwrap().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 

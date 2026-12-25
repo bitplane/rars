@@ -2088,6 +2088,9 @@ impl Shared {
             Ok(true) => {
                 output.file = None;
                 drop(file);
+                // Its contents went with it, so writing them again is what helps.
+                let is_gone =
+                    contents_len(&mapped) > 0 && !state.temporary_path(self, &mapped).exists();
                 match state.finalise(self, &mapped) {
                     Ok(path) => {
                         state.outputs.entry(member).or_default().state =
@@ -2098,7 +2101,13 @@ impl Shared {
                                 .push(MappedEvent::MemberVerified { member, path });
                         }
                     }
-                    Err(error) => state.fail(member, MemberFailure::Output(error)),
+                    Err(error) => {
+                        state.fail(member, MemberFailure::Output(error));
+                        if is_gone {
+                            state.outputs.entry(member).or_default().state =
+                                OutputState::Failed(Failure::Damaged);
+                        }
+                    }
                 }
             }
             Ok(false) => state.fail(member, MemberFailure::Checksum),
