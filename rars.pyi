@@ -259,7 +259,8 @@ class LeftOutKind(str, Enum):
     OTHER_FORMAT = "other_format"
     """It is of another format than most volumes, or an archive of its own among them."""
     NO_PLACE = "no_place"
-    """The place its headers record is another volume's, or past the set's last."""
+    """The place its headers record is another volume's, or past the set's last. Also given
+    for one the set was extracted without, until its headers say more."""
     UNKNOWN = "unknown"
 
 class Error(Exception):
