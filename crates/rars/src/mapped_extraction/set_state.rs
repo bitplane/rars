@@ -88,14 +88,11 @@ impl SetState {
 // Whether the set is known to end, or nothing more of it is coming or needed.
 pub(super) fn is_over(set: &impl Facts) -> bool {
     set.is_rest_extracted()
-        || (set.stop().is_none() && (set.ends() || (set.is_finished() && !set.lacks_headers())))
+        || (set.stop().is_none() && (set.ends() || (set.is_finished() && !is_cut_short(set))))
 }
 
 pub(super) fn completes(set: &impl Facts) -> bool {
-    !set.is_complete()
-        && set.members().all(|member| member == Member::InPlace)
-        && (set.is_rest_extracted() || set.members().next().is_some())
-        && is_over(set)
+    !set.is_complete() && set.members().all(|member| member == Member::InPlace) && is_over(set)
 }
 
 fn lacks(set: &impl Facts, stopped: bool) -> bool {
@@ -103,7 +100,13 @@ fn lacks(set: &impl Facts, stopped: bool) -> bool {
         return set.lacks_past_stop();
     }
     set.members().any(|member| member == Member::Lacking)
-        || (!set.is_rest_extracted() && set.lacks_headers())
+        || (!set.is_rest_extracted() && is_cut_short(set))
+}
+
+// An older set need not say that it ends, but one without members can't then be told from one
+// cut off before its first.
+fn is_cut_short(set: &impl Facts) -> bool {
+    set.lacks_headers() || (!set.ends() && set.members().next().is_none())
 }
 
 fn is_for_extract_rest(stop: &StopReason) -> bool {

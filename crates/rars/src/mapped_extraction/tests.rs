@@ -795,6 +795,33 @@ fn a_link_waiting_for_an_output_with_no_place_fails_with_it() {
 }
 
 #[test]
+fn an_archive_without_members_is_complete_once_its_end_block_comes() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar40] {
+        // The builder writes none, so this is one with its only member cut out.
+        let mut archive = build(version, &[("a", vec![1])], 1 << 20, |builder| builder).remove(0);
+        let mut map = VolumeMap::new();
+        let id = map.add_volume(None);
+        map.offer(id, 0, &archive);
+        let end = map.members()[0].id.header_offset() as usize;
+        archive.drain(end..end_block(&archive).start as usize);
+        let volumes = vec![archive];
+        let set = Set::new("mapped-no-members", volumes.clone(), names(&volumes));
+        let (extraction, mapped) = set.open();
+
+        mapped[0].write_at(0, &volumes[0][..end]).unwrap();
+        assert_eq!(extraction.status().state, SetState::Waiting);
+        // Nothing tells it from a download cut off before its first member.
+        let state = extraction.finish().unwrap().state;
+        assert_eq!(state, SetState::NeedsRepair, "{version:?}");
+        mapped[0].write_at(end as u64, &volumes[0][end..]).unwrap();
+
+        let status = extraction.status();
+        assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
+        assert_eq!(status.members.len(), 0);
+    }
+}
+
+#[test]
 fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten() {
     let volumes = build(
         ArchiveVersion::Rar50,

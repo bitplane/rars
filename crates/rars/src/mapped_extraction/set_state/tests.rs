@@ -160,6 +160,19 @@ fn a_set_completes_once_its_members_are_in_place_and_no_more_is_coming() {
 }
 
 #[test]
+fn a_set_without_members_completes_only_once_its_headers_say_it_ends() {
+    let mut empty = Table::default();
+    assert_eq!(SetState::of(&empty), SetState::Waiting);
+    assert_eq!(
+        SetState::of(&finished(empty.clone())),
+        SetState::NeedsRepair
+    );
+    assert!(!completes(&empty) && !completes(&finished(empty.clone())));
+    empty.ends = true;
+    assert!(completes(&empty) && completes(&finished(empty)));
+}
+
+#[test]
 fn damage_asks_for_a_repair_at_once_and_what_never_came_once_the_set_is_finished() {
     let damaged_header = StopReason::HeaderChecksum {
         volume: VolumeId::from_index(0),
