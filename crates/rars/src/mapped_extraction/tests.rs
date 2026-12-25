@@ -5686,6 +5686,23 @@ fn a_set_carries_on_once_another_in_its_output_directory_is_complete() {
 }
 
 #[test]
+fn a_directory_is_made_once_one_of_its_name_is_gone() {
+    let denied = || Err(io::ErrorKind::PermissionDenied.into());
+    let mut denials = 3;
+    let made = files::once_gone(|| {
+        if denials == 0 {
+            return Ok(());
+        }
+        denials -= 1;
+        denied()
+    });
+    assert_eq!(made.is_ok(), cfg!(windows));
+
+    let kind = files::once_gone(denied).unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::PermissionDenied);
+}
+
+#[test]
 fn sets_come_and_go_in_one_output_directory() {
     let root = crate::scratch::case("mapped-shared-many");
     let out = root.join("out");

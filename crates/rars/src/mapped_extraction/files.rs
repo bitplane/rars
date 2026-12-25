@@ -65,10 +65,10 @@ const REMAKES: usize = 64;
 /// Runs `create`, which makes something in `dir`, and makes `dir` again if it is gone: a set
 /// that shares it removes it on completing, if it is empty then.
 pub(super) fn create_in<T>(dir: &Path, create: impl Fn() -> io::Result<T>) -> io::Result<T> {
-    // While it is being removed, macOS calls it invalid and Windows denies access to it.
+    // While it is being removed, macOS calls it invalid.
     let gone = |error: &io::Error| match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::InvalidInput => true,
-        kind => cfg!(windows) && kind == io::ErrorKind::PermissionDenied,
+        _ => may_be_going(error),
     };
     for _ in 0..REMAKES {
         match create() {
@@ -79,8 +79,30 @@ pub(super) fn create_in<T>(dir: &Path, create: impl Fn() -> io::Result<T>) -> io
     create()
 }
 
+// Windows denies access to a directory while it is being removed, and to making one of its name.
+fn may_be_going(error: &io::Error) -> bool {
+    cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Runs `make`, which makes a directory, again while one of its name may still be being removed.
+pub(super) fn once_gone(mut make: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 0..REMAKES {
+        match make() {
+            Err(error) if may_be_going(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            made => return made,
+        }
+    }
+    make()
+}
+
 /// Makes `path`, for its owner only, unless a directory is there, which may be gone again by the time this returns.
 pub(super) fn make_dir(path: &Path) -> io::Result<()> {
+    once_gone(|| try_make_dir(path))
+}
+
+fn try_make_dir(path: &Path) -> io::Result<()> {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
