@@ -110,6 +110,14 @@ pub(crate) struct MappedMemberStatus {
 }
 
 #[pyclass(frozen, module = "rars")]
+pub(crate) struct MappedRestStatus {
+    #[pyo3(get)]
+    extracted: usize,
+    #[pyo3(get)]
+    read: Vec<(Py<MappedVolume>, u64)>,
+}
+
+#[pyclass(frozen, module = "rars")]
 pub(crate) struct MappedStatus {
     #[pyo3(get)]
     state: Py<PyAny>,
@@ -123,6 +131,8 @@ pub(crate) struct MappedStatus {
     left_out: Vec<(Py<MappedVolume>, Py<PyAny>)>,
     #[pyo3(get)]
     held: u64,
+    #[pyo3(get)]
+    rest: Option<Py<MappedRestStatus>>,
 }
 
 fn closed_error() -> PyErr {
@@ -539,6 +549,19 @@ impl MappedExtraction {
             core::SetState::Failed => "failed",
             _ => "unknown",
         };
+        let rest = status
+            .rest
+            .as_ref()
+            .map(|rest| {
+                let read = rest
+                    .read
+                    .iter()
+                    .map(|&(volume, to)| Ok((self.volume_object(py, volume)?, to)))
+                    .collect::<PyResult<_>>()?;
+                let extracted = rest.extracted;
+                Py::new(py, MappedRestStatus { extracted, read })
+            })
+            .transpose()?;
         Ok(MappedStatus {
             state: enum_member(py, &SET_STATE, "MappedSetState", state)?.unbind(),
             members,
@@ -546,6 +569,7 @@ impl MappedExtraction {
             stop,
             left_out,
             held: status.held,
+            rest,
         })
     }
 }
