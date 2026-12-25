@@ -2685,6 +2685,11 @@ impl State {
             Err(error) => return Err(error),
         };
         let output = self.outputs.entry(member).or_default();
+        if created {
+            // What was written went with the one before it, if that is gone.
+            output.written = RangeSet::default();
+            output.checked_parts = 0;
+        }
         if output.written.is_empty() {
             output.crcs = Some(BTreeMap::new());
         }
@@ -2811,7 +2816,8 @@ impl State {
         // Again, now its directories exist: one made meanwhile could be a link.
         crate::filename::checked_output_path(&shared.out_dir, &relative)
             .map_err(|error| crate::output_staging::refused_output(error, &member.meta.name))?;
-        if !temporary.exists() {
+        // Any other member without its output has lost its contents.
+        if contents_len(member) == 0 && !temporary.exists() {
             create_in(&shared.temporary, || File::create(&temporary))?;
         }
         let path = publish_verified_output(
