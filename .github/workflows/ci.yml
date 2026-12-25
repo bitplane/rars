@@ -264,6 +264,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Test the CLI on the native filesystem
         run: cargo test -p rars-cli --locked
+      - name: Test mapped extraction on the native filesystem
+        run: cargo test -p rars --lib --locked -- mapped_extraction
 
   arm-linux:
     name: ARM Linux
