@@ -39,6 +39,7 @@ __all__ = [
     "MappedEventKind",
     "MappedStop",
     "MappedStopKind",
+    "LeftOutKind",
     "MappedStatus",
     "MappedMemberStatus",
     "MappedMemberState",
@@ -205,7 +206,7 @@ class MappedMemberState(str, Enum):
 
 class MappedStopKind(str, Enum):
     """Why a mapped extraction stopped. Only `HEADER_CHECKSUM` can resume, once the
-    header's bytes are written again and pass."""
+    header's bytes are written again and pass, and `NO_SIGNATURE`, once a volume has one."""
     def __new__(cls, value: str) -> Self: ...
     HEADER_CHECKSUM = "header_checksum"
     NOT_STORED = "not_stored"
@@ -217,16 +218,24 @@ class MappedStopKind(str, Enum):
     """The headers are encrypted and the extraction has no password for them, or the wrong
     one. A restart with the password carries on."""
     NO_SIGNATURE = "no_signature"
-    """The volume does not start with a RAR signature: an SFX volume, or not RAR."""
+    """No volume starts with a RAR signature: SFX volumes, or not RAR."""
     RAR13 = "rar13"
-    MIXED_FORMATS = "mixed_formats"
-    DUPLICATE_VOLUME = "duplicate_volume"
-    """Another volume's headers already record this `position` in the set."""
     INVALID_HEADER = "invalid_header"
     VOLUME_SIZE = "volume_size"
     """The volume's headers run to `headers` bytes, not the `size` it was given."""
     UNKNOWN = "unknown"
 
+class LeftOutKind(str, Enum):
+    """Why a volume is no part of the set it was given for."""
+    def __new__(cls, value: str) -> Self: ...
+    NO_SIGNATURE = "no_signature"
+    """It does not start with a RAR signature: an SFX volume, not RAR, or damaged there.
+    Once its first bytes are written again and right, it is taken in."""
+    OTHER_FORMAT = "other_format"
+    """It is of another format than most volumes, or an archive of its own among them."""
+    NO_PLACE = "no_place"
+    """The place its headers record is another volume's, or past the set's last."""
+    UNKNOWN = "unknown"
 
 class Error(Exception):
     member: str | None
@@ -996,8 +1005,6 @@ class MappedStop:
     def name(self) -> str | None:
         """The member it stopped at, for `NOT_STORED` and `FILE_ENCRYPTION`."""
     @property
-    def position(self) -> int | None: ...
-    @property
     def size(self) -> int | None: ...
     @property
     def headers(self) -> int | None: ...
@@ -1047,6 +1054,11 @@ class MappedStatus:
         for a downloader to fetch first."""
     @property
     def stop(self) -> MappedStop | None: ...
+    @property
+    def left_out(self) -> list[tuple[MappedVolume, LeftOutKind]]:
+        """The volumes that are no part of the set, such as another download's file, which
+        nothing else here counts. Until `complete`, more headers can change which they are, so
+        go on writing them. Each can be read as received until the extraction closes."""
     @property
     def needs_repair(self) -> bool:
         """A member failed, a header is damaged, or after `finish()` something never arrived."""

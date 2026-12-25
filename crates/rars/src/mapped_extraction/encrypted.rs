@@ -322,7 +322,7 @@ impl CipherIo for MemberIo<'_> {
 
     fn read_kept(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
         for (volume, offset, within) in member_pieces(&self.to.parts, at, buffer.len() as u64)? {
-            if self.shared.lock().released {
+            if self.shared.lock().is_released(volume) {
                 return Err(journals_removed());
             }
             let range = offset..offset + within.len() as u64;

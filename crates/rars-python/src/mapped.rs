@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyCapsule, PyType};
 use rars_rs::mapped_extraction as core;
-use rars_rs::volume_map::{MemberId, StopReason, VolumeId};
+use rars_rs::volume_map::{LeftOutReason, MemberId, StopReason, VolumeId};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
@@ -17,6 +17,7 @@ static EVENT_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static FAILURE_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static MEMBER_STATE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static STOP_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static LEFT_OUT_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 /// 1970 in Windows FILETIME ticks, 100 ns each since 1601.
 const FILETIME_UNIX_EPOCH: i128 = 116_444_736_000_000_000;
@@ -70,8 +71,6 @@ pub(crate) struct MappedStop {
     #[pyo3(get)]
     name: Option<String>,
     #[pyo3(get)]
-    position: Option<u64>,
-    #[pyo3(get)]
     size: Option<u64>,
     #[pyo3(get)]
     headers: Option<u64>,
@@ -117,6 +116,8 @@ pub(crate) struct MappedStatus {
     needed: Vec<(Py<MappedVolume>, u64, u64)>,
     #[pyo3(get)]
     stop: Option<Py<MappedStop>>,
+    #[pyo3(get)]
+    left_out: Vec<(Py<MappedVolume>, Py<PyAny>)>,
     #[pyo3(get)]
     needs_repair: bool,
     #[pyo3(get)]
@@ -428,7 +429,6 @@ impl MappedExtraction {
             volume: None,
             offset: None,
             name: None,
-            position: None,
             size: None,
             headers: None,
         };
@@ -460,11 +460,6 @@ impl MappedExtraction {
             StopReason::HeaderEncryption { volume } => ("header_encryption", Some(*volume)),
             StopReason::NoSignature { volume } => ("no_signature", Some(*volume)),
             StopReason::Rar13 { volume } => ("rar13", Some(*volume)),
-            StopReason::MixedFormats { volume } => ("mixed_formats", Some(*volume)),
-            StopReason::DuplicateVolume { volume, position } => {
-                stop.position = Some(*position);
-                ("duplicate_volume", Some(*volume))
-            }
             StopReason::InvalidHeader { volume, offset } => {
                 stop.offset = Some(*offset);
                 ("invalid_header", Some(*volume))
@@ -522,10 +517,25 @@ impl MappedExtraction {
             .as_ref()
             .map(|reason| Py::new(py, self.stop(py, reason)?))
             .transpose()?;
+        let left_out = status
+            .left_out
+            .iter()
+            .map(|(volume, reason)| {
+                let kind = match reason {
+                    LeftOutReason::NoSignature => "no_signature",
+                    LeftOutReason::OtherFormat => "other_format",
+                    LeftOutReason::NoPlace => "no_place",
+                    _ => "unknown",
+                };
+                let kind = enum_member(py, &LEFT_OUT_KIND, "LeftOutKind", kind)?.unbind();
+                Ok((self.volume_object(py, *volume)?, kind))
+            })
+            .collect::<PyResult<_>>()?;
         Ok(MappedStatus {
             members,
             needed,
             stop,
+            left_out,
             needs_repair: status.needs_repair,
             complete: status.complete,
             held: status.held,

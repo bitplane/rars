@@ -6128,3 +6128,467 @@ fn times_and_modes_are_restored_only_where_extractall_would() {
         }
     }
 }
+
+// What a downloader may take for a volume of the set, none of whose members has a name the set's do.
+fn strays(version: ArchiveVersion, store: bool) -> Vec<(&'static str, Vec<u8>)> {
+    let others = [
+        ("other.bin", contents(30_000, 77)),
+        ("other.txt", b"other ".repeat(900)),
+    ];
+    let volumes = |version, size| build(version, &others, size, |builder| builder.store(store));
+    let another = match version {
+        ArchiveVersion::Rar50 => ArchiveVersion::Rar40,
+        _ => ArchiveVersion::Rar50,
+    };
+    let own = volumes(version, 3000);
+    let mut archive = Builder::new(another).store(store);
+    archive
+        .add_bytes(b"other.txt".to_vec(), others[1].1.clone(), None, None)
+        .unwrap();
+    vec![
+        ("not RAR", contents(5000, 78)),
+        ("first", own[0].clone()),
+        ("inner", own[1].clone()),
+        ("another format", volumes(another, 3000).remove(1)),
+        ("archive", archive.to_bytes().unwrap()),
+    ]
+}
+
+fn without_strays(mut tree: Tree) -> Tree {
+    tree.retain(|path, _| !path.starts_with("other.bin") && !path.starts_with("other.txt"));
+    tree
+}
+
+// The set's volumes, with `stray` added as the `at`th.
+fn open_with_stray(set: &Set, at: usize) -> (MappedExtraction, Vec<MappedVolume>, MappedVolume) {
+    let extraction = set.extraction();
+    let mut mapped = Vec::new();
+    let mut stray = None;
+    for index in 0..=set.volumes.len() {
+        if index == at {
+            let path = set.root.join("download").join("stray.rar");
+            stray = Some(extraction.volume(path, None, None, None).unwrap());
+        }
+        if index < set.volumes.len() {
+            let path = set.path(index);
+            mapped.push(extraction.volume(path, None, None, None).unwrap());
+        }
+    }
+    (extraction, mapped, stray.unwrap())
+}
+
+type Pieces = Vec<(usize, u64, usize)>;
+
+// Pieces of the set's volumes and of `stray`, which counts as the volume after them, in turn stray first, last and shuffled.
+fn stray_orders(set: &Set, stray: &[u8], piece: usize) -> Vec<(usize, Pieces)> {
+    let count = set.volumes.len();
+    let mut given = set.volumes.clone();
+    given.push(stray.to_vec());
+    let last = pieces(&given, piece);
+    let (strays, volumes): (Vec<_>, Vec<_>) = last.iter().partition(|piece| piece.0 == count);
+    let first = strays.into_iter().chain(volumes).collect();
+    vec![
+        (0, first),
+        (count, last.clone()),
+        (0, shuffled(last.clone(), 11)),
+        (2, shuffled(last, 12)),
+    ]
+}
+
+fn write_with_stray(
+    set: &Set,
+    mapped: &[MappedVolume],
+    (volume, stray): (&MappedVolume, &[u8]),
+    order: &[(usize, u64, usize)],
+    threads: usize,
+) {
+    std::thread::scope(|scope| {
+        for thread in 0..threads {
+            scope.spawn(move || {
+                for &(index, start, len) in order.iter().skip(thread).step_by(threads) {
+                    let range = start as usize..start as usize + len;
+                    match mapped.get(index) {
+                        Some(mapped) => mapped.write_at(start, &set.volumes[index][range]),
+                        None => volume.write_at(start, &stray[range]),
+                    }
+                    .unwrap();
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_stray_volume_leaves_the_set_to_extract_as_extractall_does() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar40] {
+        let volumes = build(version, &members(), 4000, |builder| builder);
+        let names = volume_names(version, &volumes);
+        for (what, stray) in strays(version, true) {
+            let set = Set::new("mapped-stray", volumes.clone(), names.clone());
+            let expected = set.expected();
+            for (order, (at, offered)) in stray_orders(&set, &stray, 700).iter().enumerate() {
+                for threads in [1, 2, 8] {
+                    let case = format!("{version:?}, {what}, order {order}, {threads} threads");
+                    let _ = fs::remove_dir_all(set.out());
+                    let (extraction, mapped, volume) = open_with_stray(&set, *at);
+
+                    write_with_stray(&set, &mapped, (&volume, &stray), offered, threads);
+
+                    let status = extraction.status();
+                    assert!(status.complete, "{case}: {status:?}");
+                    assert!(!status.needs_repair && status.stop.is_none(), "{case}");
+                    assert_eq!(status.held, 0, "{case}");
+                    let left_out: Vec<_> = status.left_out.iter().map(|(id, _)| *id).collect();
+                    assert_eq!(left_out, [volume.id()], "{case}");
+                    assert!(without_strays(tree(&set.out())) == expected, "{case}");
+                    assert!(read_back(&volume, stray.len()) == stray, "{case}");
+                    extraction.close(false).unwrap();
+                    assert_eq!(set.volume_files_left(), 0, "{case}");
+                    assert!(!set.out().join(TEMPORARY_DIR).exists(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_set_that_stops_is_extracted_while_it_arrives_with_a_stray_volume() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar40] {
+        let volumes = build(version, &arriving_members(), 1500, |builder| {
+            builder.store(false)
+        });
+        let names = volume_names(version, &volumes);
+        for (what, stray) in [true, false]
+            .into_iter()
+            .flat_map(|store| strays(version, store))
+        {
+            let set = Set::new("mapped-stray-rest", volumes.clone(), names.clone());
+            let expected = set.expected();
+            for (order, (at, offered)) in stray_orders(&set, &stray, 750).iter().enumerate() {
+                for threads in [1, 8] {
+                    let case = format!("{version:?}, {what}, order {order}, {threads} threads");
+                    let _ = fs::remove_dir_all(set.out());
+                    let (extraction, mapped, volume) = open_with_stray(&set, *at);
+                    std::thread::scope(|scope| {
+                        let rest = scope.spawn(|| loop {
+                            match extraction.extract_rest() {
+                                Err(Error::InvalidArgument(
+                                    "the volume map has not stopped for good",
+                                )) => std::thread::sleep(std::time::Duration::from_micros(200)),
+                                ended => return ended,
+                            }
+                        });
+                        write_with_stray(&set, &mapped, (&volume, &stray), offered, threads);
+                        let ended = rest.join().unwrap();
+                        assert!(ended.is_ok(), "{case}: {ended:?}");
+                    });
+
+                    let status = extraction.finish().unwrap();
+                    assert!(
+                        status.complete && !status.needs_repair,
+                        "{case}: {status:?}"
+                    );
+                    let left_out: Vec<_> = status.left_out.iter().map(|(id, _)| *id).collect();
+                    assert_eq!(left_out, [volume.id()], "{case}");
+                    assert!(without_strays(tree(&set.out())) == expected, "{case}");
+                    assert!(read_back(&volume, stray.len()) == stray, "{case}");
+                    extraction.close(false).unwrap();
+                    assert_eq!(set.volume_files_left(), 0, "{case}");
+                    assert!(!set.out().join(TEMPORARY_DIR).exists(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn extract_rest_waits_for_the_volume_whose_place_a_stray_volume_took() {
+    let volumes = build(
+        ArchiveVersion::Rar50,
+        &arriving_members(),
+        1500,
+        |builder| builder.store(false),
+    );
+    let others = [("other.bin", contents(40_000, 77))];
+    let others = build(ArchiveVersion::Rar50, &others, 1500, |builder| builder);
+    let set = Set::new("mapped-stray-taken", volumes.clone(), names(&volumes));
+    let (extraction, mapped, stray) = open_with_stray(&set, 0);
+    let first = volumes.len() - 2;
+    for index in 0..first {
+        mapped[index].write_at(0, &volumes[index]).unwrap();
+    }
+    stray.write_at(0, &others[first]).unwrap();
+
+    while_it_waits(&extraction, || {
+        for index in first..volumes.len() {
+            mapped[index].write_at(0, &volumes[index]).unwrap();
+        }
+    })
+    .unwrap();
+
+    assert!(extraction.status().complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn extract_rest_starts_over_once_a_volume_it_took_proves_a_stray() {
+    let volumes = build(
+        ArchiveVersion::Rar50,
+        &arriving_members(),
+        1500,
+        |builder| builder.store(false),
+    );
+    let others = build(
+        ArchiveVersion::Rar50,
+        &[("other.bin", contents(40_000, 77))],
+        1500,
+        |builder| builder.store(false),
+    );
+    let set = Set::new("mapped-stray-taken-first", volumes.clone(), names(&volumes));
+    let (extraction, mapped, stray) = open_with_stray(&set, 0);
+    stray.write_at(0, &others[0]).unwrap();
+    let last = volumes.len() - 1;
+    for index in (1..last).rev() {
+        mapped[index].write_at(0, &volumes[index]).unwrap();
+    }
+
+    while_it_waits(&extraction, || {
+        mapped[0].write_at(0, &volumes[0]).unwrap();
+        mapped[last].write_at(0, &volumes[last]).unwrap();
+    })
+    .unwrap();
+
+    assert!(extraction.status().complete);
+    assert!(without_strays(tree(&set.out())) == set.expected());
+}
+
+#[test]
+fn a_stray_volume_only_part_of_which_came_needs_no_repair() {
+    for (store, members) in [(true, members()), (false, arriving_members())] {
+        let volumes = build(ArchiveVersion::Rar50, &members, 3000, |builder| {
+            builder.store(store)
+        });
+        for (what, stray) in strays(ArchiveVersion::Rar50, true) {
+            let set = Set::new("mapped-stray-part", volumes.clone(), names(&volumes));
+            let (extraction, mapped, volume) = open_with_stray(&set, 1);
+            volume.write_at(0, &stray[..1000]).unwrap();
+            volume.write_at(1500, &stray[1500..2000]).unwrap();
+            set.write(&mapped, &pieces(&volumes, 700));
+
+            let status = extraction.finish().unwrap();
+            assert!(!status.needs_repair, "{store}, {what}: {status:?}");
+            if !store {
+                extraction.extract_rest().unwrap();
+            }
+            let status = extraction.status();
+            assert!(
+                status.complete && !status.needs_repair,
+                "{store}, {what}: {status:?}"
+            );
+            assert!(
+                without_strays(tree(&set.out())) == set.expected(),
+                "{store}, {what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bytes_of_a_stray_volume_written_after_the_set_is_complete_are_kept() {
+    let volumes = rar5_set();
+    let (_, stray) = strays(ArchiveVersion::Rar50, true).remove(2);
+    let set = Set::new("mapped-stray-late", volumes.clone(), names(&volumes));
+    let (extraction, mapped, volume) = open_with_stray(&set, 0);
+    extraction.set_hold_budget(1000);
+    volume.write_at(0, &stray[..500]).unwrap();
+    set.write(&mapped, &pieces(&volumes, 700));
+    assert!(extraction.status().complete);
+
+    volume.write_at(500, &stray[500..]).unwrap();
+    assert!(read_back(&volume, stray.len()) == stray);
+    volume
+        .rename(set.root.join("download").join("found.rar"))
+        .unwrap();
+    assert!(read_back(&volume, stray.len()) == stray);
+    assert_eq!(volume.size(), stray.len() as u64);
+
+    extraction.close(false).unwrap();
+    assert_eq!(set.volume_files_left(), 0);
+}
+
+#[test]
+fn closing_lets_go_of_a_stray_volume_and_refuses_more_of_it() {
+    let volumes = rar5_set();
+    let (_, stray) = strays(ArchiveVersion::Rar50, true).remove(2);
+    for (whole, finish, remove) in [
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let case = format!("whole {whole}, finish {finish}, remove {remove}");
+        let set = Set::new("mapped-stray-closed", volumes.clone(), names(&volumes));
+        let (extraction, mapped, volume) = open_with_stray(&set, 0);
+        extraction.set_hold_budget(1000);
+        volume.write_at(0, &stray[..2500]).unwrap();
+        let order = pieces(&volumes, 700);
+        set.write(&mapped, &order[..if whole { order.len() } else { 9 }]);
+        if finish {
+            extraction.finish().unwrap();
+        }
+        assert_eq!(extraction.status().complete, whole, "{case}");
+
+        extraction.close(remove).unwrap();
+
+        assert_nothing_left(&set, &case);
+        assert!(volume.write_at(2500, &stray[2500..]).is_err(), "{case}");
+        assert!(volume.read_at(0, &mut [0; 100]).is_err(), "{case}");
+        assert_nothing_left(&set, &case);
+        if whole {
+            set.write(&mapped, &order);
+            assert_eq!(tree(&set.out()), set.expected(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_journal_made_since_a_set_was_complete_outlives_its_closing() {
+    let volumes = rar5_set();
+    let set = Set::new("mapped-journal-again", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    set.write(&mapped, &pieces(&volumes, 700));
+    assert!(extraction.status().complete);
+    let (_again, _volumes) = set.open();
+    let journals = set.volume_files_left();
+    assert_eq!(journals, volumes.len());
+
+    extraction.close(false).unwrap();
+
+    assert_eq!(set.volume_files_left(), journals);
+}
+
+#[test]
+fn a_volume_damaged_at_its_start_needs_a_repair_and_is_taken_in_after_it() {
+    for (store, members) in [(true, members()), (false, arriving_members())] {
+        let volumes = build(ArchiveVersion::Rar50, &members, 3000, |builder| {
+            builder.store(store)
+        });
+        for damaged in 0..volumes.len() {
+            let set = Set::new("mapped-signature", volumes.clone(), names(&volumes));
+            let (extraction, mapped) = set.open();
+            for (index, bytes) in volumes.iter().enumerate() {
+                let mut bytes = bytes.clone();
+                if index == damaged {
+                    bytes[..6].fill(0x55);
+                }
+                mapped[index].write_at(0, &bytes).unwrap();
+            }
+            let status = extraction.finish().unwrap();
+            assert!(
+                !status.complete && status.needs_repair,
+                "{store}, {damaged}: {status:?}"
+            );
+            if !store {
+                assert!(extraction.extract_rest().is_err(), "{damaged}");
+            }
+
+            mapped[damaged].write_at(0, &volumes[damaged][..6]).unwrap();
+            if !store {
+                extraction.extract_rest().unwrap();
+            }
+            let status = extraction.status();
+            assert!(
+                status.complete && !status.needs_repair,
+                "{store}, {damaged}: {status:?}"
+            );
+            assert_eq!(status.left_out, []);
+            assert_eq!(tree(&set.out()), set.expected());
+        }
+    }
+}
+
+#[test]
+fn a_set_restarted_with_its_stray_volume_carries_on() {
+    let volumes = rar5_set();
+    for (what, stray) in strays(ArchiveVersion::Rar50, true) {
+        let set = Set::new("mapped-stray-restart", volumes.clone(), names(&volumes));
+        let expected = set.expected();
+        for (order, (at, offered)) in stray_orders(&set, &stray, 700).iter().enumerate() {
+            let _ = fs::remove_dir_all(set.out());
+            let (first, second) = offered.split_at(offered.len() / 2);
+            let (extraction, mapped, volume) = open_with_stray(&set, *at);
+            write_with_stray(&set, &mapped, (&volume, &stray), first, 1);
+            extraction.close(false).unwrap();
+
+            let (extraction, mapped, volume) = open_with_stray(&set, *at);
+            set.write_unreceived(&mapped, &pieces(&volumes, 700));
+            let received = received_sets(std::slice::from_ref(&volume)).remove(0);
+            for (range, kept) in received.split(0..stray.len() as u64) {
+                if !kept {
+                    let bytes = &stray[range.start as usize..range.end as usize];
+                    volume.write_at(range.start, bytes).unwrap();
+                }
+            }
+            write_with_stray(&set, &mapped, (&volume, &stray), second, 1);
+
+            let status = extraction.status();
+            assert!(status.complete, "{what}, order {order}: {status:?}");
+            assert!(
+                without_strays(tree(&set.out())) == expected,
+                "{what}, order {order}"
+            );
+            assert!(
+                read_back(&volume, stray.len()) == stray,
+                "{what}, order {order}"
+            );
+            extraction.close(false).unwrap();
+            assert_eq!(set.volume_files_left(), 0, "{what}, order {order}");
+        }
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_stray_volume_is_left_out_of_an_encrypted_set() {
+    for (version, headers) in [
+        (ArchiveVersion::Rar50, false),
+        (ArchiveVersion::Rar50, true),
+        (ArchiveVersion::Rar40, true),
+    ] {
+        let volumes = build(version, &members(), 4000, |builder| {
+            builder
+                .password(Some(PASSWORD.to_vec()))
+                .header_encryption(headers)
+        });
+        let names = volume_names(version, &volumes);
+        let mut strays = strays(version, true);
+        let others = [("other.bin", contents(30_000, 77))];
+        for password in [PASSWORD, b"another"] {
+            let encrypted = build(version, &others, 3000, |builder| {
+                builder
+                    .password(Some(password.to_vec()))
+                    .header_encryption(!headers)
+            });
+            strays.push(("encrypted", encrypted[1].clone()));
+        }
+        for (what, stray) in strays {
+            let set = Set::new("mapped-stray-aes", volumes.clone(), names.clone())
+                .with_password(PASSWORD);
+            let expected = set.expected();
+            for (order, (at, offered)) in stray_orders(&set, &stray, 700).iter().enumerate() {
+                let case = format!("{version:?}, headers {headers}, {what}, order {order}");
+                let _ = fs::remove_dir_all(set.out());
+                let (extraction, mapped, volume) = open_with_stray(&set, *at);
+
+                write_with_stray(&set, &mapped, (&volume, &stray), offered, 2);
+
+                let status = extraction.status();
+                assert!(status.complete, "{case}: {status:?}");
+                assert!(without_strays(tree(&set.out())) == expected, "{case}");
+                assert!(read_back(&volume, stray.len()) == stray, "{case}");
+                extraction.close(false).unwrap();
+                assert_eq!(set.volume_files_left(), 0, "{case}");
+            }
+        }
+    }
+}

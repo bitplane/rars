@@ -2,6 +2,8 @@ use crate::detect::{RAR13_SIGNATURE, RAR15_SIGNATURE, RAR50_SIGNATURE};
 use crate::error::Error;
 use crate::volume_name::{self, VolumeNaming};
 use crate::{rar15_40, rar50};
+#[cfg(any(unix, windows))]
+use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
@@ -13,6 +15,8 @@ const HEADER_PREFIX: u64 = 18;
 const ENCRYPTED_PREFIX: u64 = 32;
 // How far past an unparsed header offered bytes are held, so a header split across pieces needs no re-offer.
 const LOOKAHEAD: u64 = 4096;
+// How often volumes placed may be left out after all, as each time moves data already placed.
+const MAX_OUSTED: u32 = 8;
 
 /// A volume registered with a [`VolumeMap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -179,22 +183,14 @@ pub enum StopReason {
     HeaderEncryption {
         volume: VolumeId,
     },
-    /// The volume does not start with a RAR signature: an SFX volume, or not RAR at all.
+    /// No volume starts with a RAR signature: SFX volumes, or not RAR at all. One that
+    /// does, or bytes that make `volume` do so, let the map carry on.
     NoSignature {
         volume: VolumeId,
     },
     /// A RAR 1.3 or 1.4 volume.
     Rar13 {
         volume: VolumeId,
-    },
-    /// The volume is not in the format of the volumes before it.
-    MixedFormats {
-        volume: VolumeId,
-    },
-    /// Another volume's headers already record this position in the set.
-    DuplicateVolume {
-        volume: VolumeId,
-        position: u64,
     },
     InvalidHeader {
         volume: VolumeId,
@@ -206,6 +202,18 @@ pub enum StopReason {
         size: u64,
         headers: u64,
     },
+}
+
+/// Why a volume is no part of the set it was given for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LeftOutReason {
+    /// It does not start with a RAR signature: an SFX volume, not RAR at all, or damaged there.
+    NoSignature,
+    /// It is of another format than most of the volumes, or an archive of its own among them.
+    OtherFormat,
+    /// The place its headers record is another volume's, or past the set's last.
+    NoPlace,
 }
 
 /// What a volume with encrypted headers waits on, from [`VolumeMap::header_keys_needed`].
@@ -329,9 +337,12 @@ enum HeaderCrypt {
 /// Encrypted headers are read with keys the caller gives once
 /// [`header_keys_needed`](Self::header_keys_needed) asks for them.
 ///
-/// Every stop but [`StopReason::HeaderChecksum`] and [`StopReason::HeaderEncryption`]
-/// is permanent and freezes the map: it takes in nothing more, and answers
-/// placement as it stood.
+/// A volume whose headers show it is not of the set is [left out](Self::left_out), and none of
+/// it is placed. Which one that is can change as more headers arrive.
+///
+/// Every stop but [`StopReason::HeaderChecksum`], [`StopReason::HeaderEncryption`] and
+/// [`StopReason::NoSignature`] is permanent and freezes the map: it takes in nothing more,
+/// and answers placement as it stood.
 #[derive(Debug, Default)]
 pub struct VolumeMap {
     volumes: Vec<Volume>,
@@ -340,6 +351,8 @@ pub struct VolumeMap {
     header_keys: Vec<HeaderKey>,
     // Reads on past members it can't place, to order a set's volumes and find where each ends.
     any_member: bool,
+    // How often a volume placed was left out after all.
+    ousted: u32,
 }
 
 // Each volume's unknown ranges and where its file parts start, to tell what a change placed.
@@ -351,9 +364,23 @@ enum Family {
     Rar50,
 }
 
+// What the volumes of one set have in common.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Format {
+    // Taken for true while encrypted headers hide it.
+    is_volume: bool,
+    encrypted: bool,
+    family: Family,
+}
+
 #[derive(Debug, Default)]
 struct Volume {
     name_hint: Option<String>,
+    // Its first bytes are no RAR signature.
+    unsigned: bool,
+    // Why the map can't place it, which stops the map if it is of the set.
+    refused: Option<StopReason>,
+    left_out: Option<LeftOutReason>,
     // Offered bytes at and past the cursor that the next header may need.
     pending: BTreeMap<u64, Vec<u8>>,
     family: Option<Family>,
@@ -414,6 +441,15 @@ struct FilePart {
     part_crc32: Option<u32>,
 }
 
+impl Entry {
+    fn file_part(&self) -> Option<&FilePart> {
+        match &self.kind {
+            Kind::File(part) => Some(part),
+            _ => None,
+        }
+    }
+}
+
 enum HeaderLen {
     Need(u64),
     Len(u64),
@@ -435,16 +471,49 @@ impl VolumeMap {
     #[cfg(any(unix, windows))]
     pub(crate) fn may_end_at(&self, volume: VolumeId, len: u64) -> bool {
         // RAR 5 volumes always have one, and in older sets all do or none does.
-        let ended = self.volumes.iter().any(|volume| volume.ended);
+        let ended = self.of_set().any(|volume| volume.ended);
         let volume = &self.volumes[volume.0];
         volume.family == Some(Family::Rar15) && !ended && volume.cursor == len
     }
 
-    // Where the damaged header that keeps the volume from being read on starts, if it has one.
+    // Where the damaged header or missing signature that keeps the volume from being read on starts, if it has one.
     #[cfg(any(unix, windows))]
     pub(crate) fn damaged(&self, volume: VolumeId) -> Option<u64> {
         let volume = &self.volumes[volume.0];
-        volume.damaged.map(|_| volume.cursor)
+        (volume.damaged.is_some() || volume.unsigned).then_some(volume.cursor)
+    }
+
+    // Whether `next`, going by its first member, can't be the volume after `before`, whose headers are all read.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn breaks_off(&self, before: VolumeId, next: VolumeId) -> bool {
+        let (before, next) = (&self.volumes[before.0], &self.volumes[next.0]);
+        next.start_is_known() && before.goes_on() != next.goes_on_from()
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn is_left_out(&self, volume: VolumeId) -> bool {
+        self.volumes[volume.0].left_out.is_some()
+    }
+
+    // Leaves out all but `given`, which reading on past a permanent stop found to be the set.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn keep_only(&mut self, given: &HashSet<VolumeId>) -> Vec<(VolumeId, Range<u64>)> {
+        let before = self.placements();
+        self.by_position.retain(|_, id| given.contains(id));
+        for (index, volume) in self.volumes.iter_mut().enumerate() {
+            if !given.contains(&VolumeId(index)) {
+                volume.left_out.get_or_insert(LeftOutReason::NoPlace);
+                volume.position = None;
+            }
+        }
+        self.resolve();
+        self.changed_since(before)
+    }
+
+    // Whether it stopped for good.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.stopped.is_some()
     }
 
     #[cfg(any(unix, windows))]
@@ -469,6 +538,7 @@ impl VolumeMap {
     pub fn set_size(&mut self, volume: VolumeId, size: u64) {
         self.volumes[volume.0].size = Some(size);
         self.check_size(volume);
+        self.stop_if_refused();
     }
 
     /// None until the end block fixes it, since RAR records no volume length up front.
@@ -486,9 +556,21 @@ impl VolumeMap {
         self.volumes[volume.0].position
     }
 
+    /// The volumes that are no part of the set, going by the headers known so far.
+    pub fn left_out(&self) -> Vec<(VolumeId, LeftOutReason)> {
+        let volumes = self.volumes.iter().enumerate();
+        volumes
+            .filter_map(|(index, volume)| Some((VolumeId(index), volume.left_out?)))
+            .collect()
+    }
+
+    fn of_set(&self) -> impl Iterator<Item = &Volume> {
+        let volumes = self.volumes.iter();
+        volumes.filter(|volume| volume.left_out.is_none())
+    }
+
     pub fn family(&self) -> Option<crate::ArchiveFamily> {
-        self.volumes
-            .iter()
+        self.of_set()
             .find_map(|volume| volume.family)
             .map(|family| match family {
                 Family::Rar15 => crate::ArchiveFamily::Rar15To40,
@@ -504,7 +586,7 @@ impl VolumeMap {
     pub fn last_volume(&self) -> Option<VolumeId> {
         self.volumes
             .iter()
-            .position(|volume| volume.last)
+            .position(|volume| volume.last && volume.left_out.is_none())
             .map(VolumeId)
     }
 
@@ -517,7 +599,7 @@ impl VolumeMap {
             .is_some_and(|(&last, id)| {
                 self.by_position.len() as u64 <= last || self.volumes[id.0].continues
             });
-        gap || self.volumes.iter().any(|volume| {
+        gap || self.of_set().any(|volume| {
             let mut parts = volume.entries.iter().zip(&volume.starts);
             parts.any(|(entry, start)| matches!(entry.kind, Kind::File(_)) && start.is_none())
         })
@@ -526,8 +608,16 @@ impl VolumeMap {
     /// Why the map stopped, if it has: a permanent stop, or else the first volume with a damaged header.
     pub fn stop(&self) -> Option<StopReason> {
         self.stopped.clone().or_else(|| {
+            if !self.volumes.is_empty() && self.volumes.iter().all(|volume| volume.unsigned) {
+                return Some(StopReason::NoSignature {
+                    volume: VolumeId(0),
+                });
+            }
             self.volumes.iter().enumerate().find_map(|(index, volume)| {
                 let volume_id = VolumeId(index);
+                if volume.left_out.is_some() {
+                    return None;
+                }
                 match (volume.damaged, volume.waiting) {
                     (Some(_), _) => Some(StopReason::HeaderChecksum {
                         volume: volume_id,
@@ -667,6 +757,7 @@ impl VolumeMap {
         self.check_size(volume);
         self.reorder();
         self.resolve();
+        self.stop_if_refused();
         if self.stopped.is_some() {
             for volume in &mut self.volumes {
                 volume.pending.clear();
@@ -785,6 +876,9 @@ impl VolumeMap {
 
     fn place_at(&self, id: VolumeId, pos: u64) -> (u64, Place) {
         let volume = &self.volumes[id.0];
+        if volume.left_out.is_some() {
+            return (u64::MAX, Place::Unknown);
+        }
         if pos >= volume.cursor {
             let place = if volume.ended {
                 Place::Header
@@ -829,14 +923,12 @@ impl VolumeMap {
     fn advance(&mut self, id: VolumeId) {
         while self.stopped.is_none() {
             let volume = &mut self.volumes[id.0];
-            if volume.ended {
+            if volume.ended || volume.refused.is_some() {
                 return;
             }
             let Some(family) = volume.family else {
-                if let Err(reason) = self.read_signature(id) {
-                    self.stop_with(reason);
-                }
-                if self.volumes[id.0].family.is_none() {
+                volume.read_signature(id);
+                if volume.family.is_none() {
                     return;
                 }
                 continue;
@@ -859,7 +951,7 @@ impl VolumeMap {
                 _ => return,
             };
             let Ok(offset) = usize::try_from(at) else {
-                self.stop_with(StopReason::InvalidHeader {
+                volume.refused = Some(StopReason::InvalidHeader {
                     volume: id,
                     offset: at,
                 });
@@ -881,7 +973,7 @@ impl VolumeMap {
                     return;
                 }
                 Err(_) => {
-                    self.stop_with(StopReason::InvalidHeader {
+                    volume.refused = Some(StopReason::InvalidHeader {
                         volume: id,
                         offset: at,
                     });
@@ -894,43 +986,13 @@ impl VolumeMap {
                         Parsed::Rar50(block) => self.accept_rar50(id, block, at, next as u64),
                     };
                     if let Err(reason) = accepted {
-                        self.stop_with(reason);
+                        self.volumes[id.0].refused = Some(reason);
                         return;
                     }
                     self.volumes[id.0].cursor = next as u64;
                 }
             }
         }
-    }
-
-    // Sets the volume's family once its first bytes are offered.
-    fn read_signature(&mut self, id: VolumeId) -> Result<(), StopReason> {
-        let volume = &self.volumes[id.0];
-        let len = RAR50_SIGNATURE.len() as u64;
-        let Some(signature) = contiguous(&volume.pending, 0, len).filter(|s| s.len() as u64 == len)
-        else {
-            return Ok(());
-        };
-        let (family, cursor) = if signature.starts_with(RAR50_SIGNATURE) {
-            (Family::Rar50, RAR50_SIGNATURE.len())
-        } else if signature.starts_with(RAR15_SIGNATURE) {
-            (Family::Rar15, RAR15_SIGNATURE.len())
-        } else if signature.starts_with(RAR13_SIGNATURE) {
-            return Err(StopReason::Rar13 { volume: id });
-        } else {
-            return Err(StopReason::NoSignature { volume: id });
-        };
-        if self
-            .volumes
-            .iter()
-            .any(|other| other.family.is_some_and(|other| other != family))
-        {
-            return Err(StopReason::MixedFormats { volume: id });
-        }
-        let volume = &mut self.volumes[id.0];
-        volume.family = Some(family);
-        volume.cursor = cursor as u64;
-        Ok(())
     }
 
     fn accept_rar50(
@@ -964,9 +1026,7 @@ impl VolumeMap {
                 }
             }
             rar50::MappedBlock::Main(main) => {
-                if main.is_solid() && !any_member {
-                    return Err(StopReason::Solid { volume: id });
-                }
+                let solid = main.is_solid() && !any_member;
                 volume.recorded = Some(if main.is_volume() {
                     main.volume_number.unwrap_or(0)
                 } else {
@@ -974,7 +1034,7 @@ impl VolumeMap {
                 });
                 volume.last = !main.is_volume();
                 volume.headers = Some(Headers::Rar50(main, Vec::new()));
-                return Ok(());
+                return refuse_solid(id, solid);
             }
             rar50::MappedBlock::Block(block) => *block,
         };
@@ -1055,16 +1115,14 @@ impl VolumeMap {
                         volume.header_crypt = Some(HeaderCrypt::Rar30);
                     }
                 }
-                if main.is_solid() && !any_member {
-                    return Err(StopReason::Solid { volume: id });
-                }
+                let solid = main.is_solid() && !any_member;
                 if !main.is_volume() || main.is_first_volume() {
                     volume.recorded = Some(0);
                 }
                 volume.last = !main.is_volume();
                 let blocks = comment.map(rar15_40::Block::Comment).into_iter().collect();
                 volume.headers = Some(Headers::Rar15(main, blocks));
-                return Ok(());
+                return refuse_solid(id, solid);
             }
             rar15_40::MappedBlock::Block(block) => block,
         };
@@ -1130,35 +1188,59 @@ impl VolumeMap {
         Ok(())
     }
 
-    // Gives each volume the position its headers record, or else the one its
+    // The format of most volumes, where archives of their own count only among themselves. On a
+    // tie it stays what it was.
+    fn set_format(&self) -> Option<Format> {
+        let current = self
+            .by_position
+            .values()
+            .find_map(|id| self.volumes[id.0].format());
+        if self.ousted >= MAX_OUSTED && current.is_some() {
+            return current;
+        }
+        let mut tally: Vec<(Format, usize)> = Vec::new();
+        for format in self.volumes.iter().filter_map(Volume::format) {
+            match tally.iter_mut().find(|(other, _)| *other == format) {
+                Some((_, count)) => *count += 1,
+                None => tally.push((format, 1)),
+            }
+        }
+        let most = tally
+            .into_iter()
+            .rev()
+            .max_by_key(|&(format, count)| (format.is_volume, count, Some(format) == current));
+        most.map(|(format, _)| format)
+    }
+
+    // Gives each volume of the set the position its headers record, or else the one its
     // name hint gives when no other volume claims it.
     fn reorder(&mut self) {
         if self.stopped.is_some() {
             return;
         }
+        if let Some(set) = self.set_format() {
+            for volume in &mut self.volumes {
+                let rar13 = matches!(volume.refused, Some(StopReason::Rar13 { .. }));
+                volume.left_out = if volume.unsigned {
+                    Some(LeftOutReason::NoSignature)
+                } else if rar13 || volume.format().is_some_and(|format| format != set) {
+                    Some(LeftOutReason::OtherFormat)
+                } else {
+                    None
+                };
+            }
+        }
+        let mut by_position = self.recorded_positions();
         // One wrong name makes the rest doubtful, and following them could move data again and again.
-        let misnamed = self.volumes.iter().any(|volume| {
+        let misnamed = self.of_set().any(|volume| {
             volume
                 .recorded
                 .is_some_and(|position| volume.hinted().is_some_and(|hinted| hinted != position))
         });
-        let mut by_position = BTreeMap::new();
         let mut hinted: BTreeMap<u64, Vec<VolumeId>> = BTreeMap::new();
-        for (index, volume) in self.volumes.iter().enumerate() {
-            match volume.claim() {
-                Some((position, true)) => {
-                    if by_position.insert(position, VolumeId(index)).is_some() {
-                        self.stop_with(StopReason::DuplicateVolume {
-                            volume: VolumeId(index),
-                            position,
-                        });
-                        return;
-                    }
-                }
-                Some((position, false)) if !misnamed => {
-                    hinted.entry(position).or_default().push(VolumeId(index))
-                }
-                _ => {}
+        for (index, volume) in self.volumes.iter().enumerate().filter(|_| !misnamed) {
+            if let (None, Some((position, false))) = (volume.left_out, volume.claim()) {
+                hinted.entry(position).or_default().push(VolumeId(index));
             }
         }
         for (position, ids) in hinted {
@@ -1166,6 +1248,11 @@ impl VolumeMap {
                 by_position.entry(position).or_insert(id);
             }
         }
+        let ousted = self
+            .by_position
+            .values()
+            .any(|id| self.volumes[id.0].left_out.is_some());
+        self.ousted += u32::from(ousted);
         for volume in &mut self.volumes {
             volume.position = None;
         }
@@ -1173,6 +1260,63 @@ impl VolumeMap {
             self.volumes[id.0].position = Some(position);
         }
         self.by_position = by_position;
+    }
+
+    // The volume of the set at each position that headers record, leaving out any other there and any past the last.
+    fn recorded_positions(&mut self) -> BTreeMap<u64, VolumeId> {
+        let mut by_position = BTreeMap::new();
+        let mut contested: BTreeMap<u64, Vec<VolumeId>> = BTreeMap::new();
+        for (index, volume) in self.volumes.iter().enumerate() {
+            if let (None, Some((position, true))) = (volume.left_out, volume.claim()) {
+                let id = VolumeId(index);
+                if let Some(other) = by_position.insert(position, id) {
+                    let rivals = contested.entry(position).or_insert_with(|| vec![other]);
+                    rivals.push(id);
+                }
+            }
+        }
+        let mut strays = Vec::new();
+        for (position, mut rivals) in contested {
+            let best = self.best_at(position, &rivals);
+            by_position.insert(position, best);
+            rivals.retain(|&id| id != best);
+            strays.append(&mut rivals);
+        }
+        // A stray can be the last of its own set, but the volume before does not run into it.
+        let last = by_position.iter().find_map(|(&position, id)| {
+            let last = Some(&self.volumes[id.0]).filter(|volume| volume.last)?;
+            let before = by_position.get(&position.checked_sub(1)?)?;
+            self.volumes[before.0].runs_into(last).then_some(position)
+        });
+        if let Some(past) = last.and_then(|last| last.checked_add(1)) {
+            strays.extend(by_position.split_off(&past).into_values());
+        }
+        for id in strays {
+            self.volumes[id.0].left_out = Some(LeftOutReason::NoPlace);
+        }
+        by_position
+    }
+
+    // Which of `rivals` for `position` goes on from the volume before and into the one after,
+    // as a stray does not. A tie keeps the volume already there.
+    fn best_at(&self, position: u64, rivals: &[VolumeId]) -> VolumeId {
+        let at = |position: Option<u64>| {
+            self.of_set().filter(move |volume| {
+                position.is_some() && volume.claim().map(|(position, _)| position) == position
+            })
+        };
+        let there = self.by_position.get(&position);
+        let settled = self.ousted >= MAX_OUSTED;
+        let fit = |id: &VolumeId| {
+            let volume = &self.volumes[id.0];
+            let before = at(position.checked_sub(1)).any(|before| before.runs_into(volume));
+            let after = at(position.checked_add(1)).any(|after| volume.runs_into(after));
+            let is_there = there == Some(id);
+            let joined = usize::from(before) + usize::from(after);
+            (settled && is_there, joined, is_there)
+        };
+        let best = rivals.iter().rev().max_by_key(|id| fit(id));
+        *best.expect("a contested position has volumes")
     }
 
     // Works out every file part's member, chaining split members through the volumes in set order.
@@ -1186,13 +1330,15 @@ impl VolumeMap {
                     .entries
                     .iter()
                     .map(|entry| match &entry.kind {
-                        Kind::File(part) if !part.split_before => Some((
-                            MemberId {
-                                volume: VolumeId(index),
-                                header: entry.span.start,
-                            },
-                            0,
-                        )),
+                        Kind::File(part) if !part.split_before && volume.left_out.is_none() => {
+                            Some((
+                                MemberId {
+                                    volume: VolumeId(index),
+                                    header: entry.span.start,
+                                },
+                                0,
+                            ))
+                        }
                         _ => None,
                     })
                     .collect()
@@ -1231,16 +1377,22 @@ impl VolumeMap {
             return;
         };
         if volume.cursor > size {
-            self.stop_with(StopReason::VolumeSize {
-                volume: id,
-                size,
-                headers: volume.cursor,
-            });
+            let headers = volume.cursor;
+            self.volumes[id.0]
+                .refused
+                .get_or_insert(StopReason::VolumeSize {
+                    volume: id,
+                    size,
+                    headers,
+                });
         }
     }
 
-    fn stop_with(&mut self, reason: StopReason) {
-        self.stopped.get_or_insert(reason);
+    fn stop_if_refused(&mut self) {
+        if self.stopped.is_none() {
+            let refused = self.of_set().find_map(|volume| volume.refused.clone());
+            self.stopped = refused;
+        }
     }
 }
 
@@ -1250,6 +1402,67 @@ enum Parsed {
 }
 
 impl Volume {
+    // Sets the family once its first bytes are offered.
+    fn read_signature(&mut self, id: VolumeId) {
+        let len = RAR50_SIGNATURE.len() as u64;
+        let Some(signature) = contiguous(&self.pending, 0, len).filter(|s| s.len() as u64 == len)
+        else {
+            return;
+        };
+        let (family, cursor) = if signature.starts_with(RAR50_SIGNATURE) {
+            (Family::Rar50, RAR50_SIGNATURE.len())
+        } else if signature.starts_with(RAR15_SIGNATURE) {
+            (Family::Rar15, RAR15_SIGNATURE.len())
+        } else {
+            let rar13 = signature.starts_with(RAR13_SIGNATURE);
+            self.refused = rar13.then_some(StopReason::Rar13 { volume: id });
+            self.unsigned = !rar13;
+            return;
+        };
+        self.unsigned = false;
+        self.family = Some(family);
+        self.cursor = cursor as u64;
+    }
+
+    // None until its headers say.
+    fn format(&self) -> Option<Format> {
+        let encrypted = self.header_crypt.is_some();
+        let is_volume = match &self.headers {
+            Some(Headers::Rar15(main, _)) => main.is_volume(),
+            Some(Headers::Rar50(main, _)) => main.is_volume(),
+            None if encrypted => true,
+            None => return None,
+        };
+        Some(Format {
+            is_volume,
+            encrypted,
+            family: self.family?,
+        })
+    }
+
+    // The member that goes on into the next volume.
+    fn goes_on(&self) -> Option<&[u8]> {
+        let last = self.entries.iter().rev().find_map(Entry::file_part)?;
+        last.split_after.then_some(&last.name)
+    }
+
+    // The member that goes on from the volume before.
+    fn goes_on_from(&self) -> Option<&[u8]> {
+        let first = self.entries.iter().find_map(Entry::file_part)?;
+        first.split_before.then_some(&first.name)
+    }
+
+    fn start_is_known(&self) -> bool {
+        self.ended || self.entries.iter().any(|entry| entry.file_part().is_some())
+    }
+
+    // Whether `next` starts with what this one ends with, which between two members is nothing.
+    fn runs_into(&self, next: &Volume) -> bool {
+        (self.ended || self.goes_on().is_some())
+            && next.start_is_known()
+            && self.goes_on() == next.goes_on_from()
+    }
+
     fn push(&mut self, span: Range<u64>, data: Range<u64>, kind: Kind) {
         self.entries.push(Entry { span, data, kind });
         self.starts.push(None);
@@ -1275,11 +1488,7 @@ impl Volume {
             (false, VolumeNaming::Part) => 0,
             (false, VolumeNaming::Old) => name.index.unwrap_or(0),
         };
-        let continues = self.entries.iter().find_map(|entry| match &entry.kind {
-            Kind::File(part) => Some(part.split_before),
-            _ => None,
-        });
-        if index == 0 && continues == Some(true) {
+        if index == 0 && self.goes_on_from().is_some() {
             return None;
         }
         Some(index as u64)
@@ -1322,6 +1531,9 @@ impl Volume {
 
     // The ranges not yet placeable, in order.
     fn unknown(&self) -> Vec<Range<u64>> {
+        if self.left_out.is_some() {
+            return std::iter::once(0..u64::MAX).collect();
+        }
         let mut unknown: Vec<Range<u64>> = self
             .entries
             .iter()
@@ -1461,6 +1673,13 @@ fn parse_encrypted(
     match crypt {}
 }
 
+fn refuse_solid(volume: VolumeId, solid: bool) -> Result<(), StopReason> {
+    if solid {
+        return Err(StopReason::Solid { volume });
+    }
+    Ok(())
+}
+
 // Why a file part stops the map, if it does.
 fn refuse(
     volume: VolumeId,
@@ -1477,9 +1696,7 @@ fn refuse(
             name: name.to_vec(),
         });
     }
-    if solid {
-        return Err(StopReason::Solid { volume });
-    }
+    refuse_solid(volume, solid)?;
     if !stored {
         return Err(StopReason::NotStored {
             volume,
