@@ -133,6 +133,11 @@ impl Journal {
         (HEADER as u64 + len) < BATCH as u64
     }
 
+    /// The place of the next record, past that of every one so far.
+    pub(super) fn next_order(&self) -> u64 {
+        self.end
+    }
+
     /// Queues a bytes record; returns its place among the records and where its payload starts.
     pub(super) fn queue_bytes(&mut self, start: u64, bytes: &[u8]) -> (u64, u64) {
         let order = self.end;
@@ -386,6 +391,15 @@ impl Payloads {
             .filter(|(_, payload)| payload.order < order)
             .map(|(run, _)| run)
             .collect()
+    }
+
+    /// Lets go of the parts of `range` held by records placed before `order`, which it returns.
+    pub(super) fn let_go_older(&mut self, range: &Range<u64>, order: u64) -> Vec<Range<u64>> {
+        let older = self.older_than(range, order);
+        for part in &older {
+            self.0.cut(part);
+        }
+        older
     }
 
     /// `range` cut into the journal runs that hold it, `None` where nothing does.
