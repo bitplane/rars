@@ -1583,8 +1583,8 @@ impl Shared {
     ) -> io::Result<bool> {
         write_all_at(file, bytes, at)?;
         let crc = crc32(bytes);
-        self.claim(to, file, at, bytes, crc)?;
-        let mut state = self.lock();
+        // Not let go of in between, as what is claimed counts as received and so has to read back.
+        let mut state = self.claim(to, file, at, bytes, crc)?;
         if !state.is_current(to.target) {
             return Ok(false);
         }
@@ -1634,7 +1634,14 @@ impl Shared {
     }
 
     // Queues a placed record for each volume run `bytes`, now in `file` at `at`, came from.
-    fn claim(&self, to: &Placing, file: &File, at: u64, bytes: &[u8], crc: u32) -> io::Result<()> {
+    fn claim(
+        &self,
+        to: &Placing,
+        file: &File,
+        at: u64,
+        bytes: &[u8],
+        crc: u32,
+    ) -> io::Result<MutexGuard<'_, State>> {
         let pieces = member_pieces(&to.parts, at, bytes.len() as u64)?;
         let whole = pieces.len() == 1;
         let crcs: Vec<u32> = pieces
@@ -1650,7 +1657,7 @@ impl Shared {
         let mut state = self.lock();
         // Its path may name another extraction's journal by now.
         if !state.phase.has_journals() || !state.is_current(to.target) {
-            return Ok(());
+            return Ok(state);
         }
         for ((volume, offset, within), crc) in pieces.into_iter().zip(crcs) {
             let volume = &mut state.volumes[volume.index()];
@@ -1670,7 +1677,7 @@ impl Shared {
             volume.placed.insert(range, ());
             volume.journal.flush_full()?;
         }
-        Ok(())
+        Ok(state)
     }
 
     // Bytes from the hold insert `from` go in only while it holds them, so a newer write is never overwritten.
