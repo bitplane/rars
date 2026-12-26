@@ -5533,6 +5533,73 @@ fn repairs_of_neighbouring_blocks_held_over_a_restart_are_both_kept() {
     }
 }
 
+// A set whose one member ends in a cipher block that only the last volume completes.
+#[cfg(feature = "encryption")]
+fn set_ending_in_a_split_block(version: ArchiveVersion) -> Set {
+    let member = [("only.bin", contents(9_000, 6))];
+    let mut volume_size = 2_000;
+    loop {
+        let case = "mapped-split-block";
+        let set = set_of(case, version, &member, volume_size, Some(PASSWORD));
+        let (extraction, mapped) = set.open();
+        for (volume, bytes) in mapped.iter().zip(&set.volumes) {
+            volume.write_at(0, bytes).unwrap();
+        }
+        let status = extraction.status();
+        let parts = &status.members[0].member.parts;
+        let last = parts.last().unwrap().len;
+        if last < 16 {
+            extraction.close(true).unwrap();
+            fs::remove_dir_all(set.out()).unwrap();
+            return set;
+        }
+        volume_size += (last as usize / parts.len()).max(1);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn the_end_of_an_encrypted_member_is_written_again_before_its_last_volume_is_added() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let set = set_ending_in_a_split_block(version);
+        let expected = set.expected();
+        let volumes = &set.volumes;
+        let last = volumes.len() - 1;
+        // So the member is not whole, and its output still to be written.
+        let hole = 500..600;
+        {
+            let (extraction, mapped) = set.open();
+            mapped[0].write_at(0, &volumes[0][..hole.start]).unwrap();
+            mapped[0]
+                .write_at(hole.end as u64, &volumes[0][hole.end..])
+                .unwrap();
+            for (volume, bytes) in mapped.iter().zip(volumes).skip(1) {
+                volume.write_at(0, bytes).unwrap();
+            }
+            extraction.close(false).unwrap();
+        }
+
+        let extraction = set.extraction();
+        let add = |index: usize| {
+            let volume = extraction.volume(set.path(index), None, None, None);
+            volume.unwrap()
+        };
+        let mapped: Vec<_> = (0..last).map(add).collect();
+        let again = mapped[last - 1].write_at(0, &volumes[last - 1]);
+        assert!(again.is_ok(), "{version:?}: {again:?}");
+        let read = read_back(&mapped[last - 1], volumes[last - 1].len());
+        assert!(read == volumes[last - 1], "{version:?}");
+        add(last);
+        mapped[0]
+            .write_at(hole.start as u64, &volumes[0][hole])
+            .unwrap();
+
+        let status = extraction.finish().unwrap();
+        assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
+        assert_eq!(tree(&set.out()), expected);
+    }
+}
+
 fn check_repairs_racing_a_restart(set: &Set, seeds: Range<u64>) {
     let expected = set.expected();
     let mut damaged = set.volumes.clone();

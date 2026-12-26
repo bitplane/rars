@@ -338,6 +338,11 @@ impl CipherIo for MemberIo<'_> {
         Ok(())
     }
 
+    fn end(&self) -> u64 {
+        let last = self.to.parts.last();
+        last.map_or(0, |part| part.offset + part.len)
+    }
+
     fn read_plain(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
         let file = match &self.output {
             Some(file) => Some(Arc::clone(file)),
