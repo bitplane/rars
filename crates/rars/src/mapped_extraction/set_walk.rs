@@ -60,8 +60,8 @@ impl SetHeaders {
         }
         self.volumes = state.volumes.len();
         for id in (0..self.volumes).map(VolumeId::from_index) {
-            // It may have been repaired since.
-            let Some(at) = self.map.damaged(id) else {
+            // It may have been repaired since. A damaged length has it wait for bytes that never come.
+            let Some(at) = self.map.begun(id) else {
                 continue;
             };
             let volume = &mut state.volumes[id.index()];

@@ -484,6 +484,14 @@ impl VolumeMap {
         (volume.damaged.is_some() || volume.unsigned).then_some(volume.cursor)
     }
 
+    // Where the header that keeps the volume from being read on starts, once any of it has come.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn begun(&self, volume: VolumeId) -> Option<u64> {
+        let volume = &self.volumes[volume.0];
+        let begun = !volume.ended && contiguous(&volume.pending, volume.cursor, 1).is_some();
+        begun.then_some(volume.cursor)
+    }
+
     // Whether `next`, going by its first member, can't be the volume after `before`, whose headers are all read.
     #[cfg(any(unix, windows))]
     pub(crate) fn breaks_off(&self, before: VolumeId, next: VolumeId) -> bool {
