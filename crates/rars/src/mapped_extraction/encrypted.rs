@@ -350,7 +350,8 @@ impl CipherIo for MemberIo<'_> {
         match &self.output {
             Some(file) => {
                 write_all_at(file, bytes, at)?;
-                self.shared.claim(&self.to, file, at, bytes, crc32(bytes))
+                let claimed = self.shared.claim(&self.to, file, at, bytes, crc32(bytes));
+                claimed.map(drop)
             }
             None => Ok(()),
         }
