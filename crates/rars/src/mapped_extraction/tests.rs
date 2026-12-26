@@ -5407,6 +5407,89 @@ fn a_file_shorter_than_what_is_said_to_be_present_is_not_adopted() {
     assert_eq!(tree(&set.out()), set.expected());
 }
 
+// Leaves `damaged` bytes of a volume in its journal, as they came before any header said where they go.
+fn close_with_damage(set: &Set, index: usize, damaged: Range<usize>) {
+    let (extraction, mapped) = set.open();
+    let bytes: Vec<u8> = set.volumes[index][damaged.clone()]
+        .iter()
+        .map(|byte| !byte)
+        .collect();
+    mapped[index]
+        .write_at(damaged.start as u64, &bytes)
+        .unwrap();
+    extraction.close(false).unwrap();
+}
+
+fn check_a_volume_written_over_damage_from_before_a_restart(set: &Set) {
+    let expected = set.expected();
+    let volume = &set.volumes[0];
+    let damaged = 1000..1300;
+    // Written with its header, and before it, so held until that comes.
+    for header_first in [true, false] {
+        close_with_damage(set, 0, damaged.clone());
+
+        let (extraction, mapped) = set.open();
+        let split = if header_first { 0 } else { 500 };
+        mapped[0].write_at(split as u64, &volume[split..]).unwrap();
+        mapped[0].write_at(0, &volume[..split]).unwrap();
+        assert!(read_back(&mapped[0], volume.len()) == *volume);
+        for (volume, bytes) in mapped.iter().zip(&set.volumes).skip(1) {
+            volume.write_at(0, bytes).unwrap();
+        }
+
+        let status = extraction.finish().unwrap();
+        assert_eq!(
+            status.state,
+            SetState::Complete,
+            "{header_first}: {status:?}"
+        );
+        assert_eq!(tree(&set.out()), expected);
+        extraction.close(false).unwrap();
+        fs::remove_dir_all(set.out()).unwrap();
+    }
+}
+
+#[test]
+fn a_volume_written_over_damage_from_before_a_restart_wins() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let member = [("only.bin", contents(6000, 6))];
+        let set = set_of("mapped-restart-damage", version, &member, 4000, None);
+        check_a_volume_written_over_damage_from_before_a_restart(&set);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn an_encrypted_volume_written_over_damage_from_before_a_restart_wins() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let member = [("only.bin", contents(6000, 6))];
+        let case = "mapped-restart-damage-encrypted";
+        let set = set_of(case, version, &member, 4000, Some(PASSWORD));
+        check_a_volume_written_over_damage_from_before_a_restart(&set);
+    }
+}
+
+#[test]
+fn a_volume_position_corrected_after_a_restart_moves_the_newest_bytes() {
+    let (volumes, names) = misnamed_volumes(ArchiveVersion::Rar29, |builder| builder);
+    let set = Set::new("mapped-misnamed-damage", volumes, names);
+    let [bodies, tails] = end_blocks_last(&set.volumes, 1 << 20, 1);
+    // Of `big.bin`, in one of the two volumes that change places.
+    close_with_damage(&set, 1, 1000..1300);
+    {
+        let (extraction, mapped) = set.open();
+        set.write(&mapped, &bodies);
+        extraction.close(false).unwrap();
+    }
+
+    let (extraction, mapped) = set.open();
+    set.write(&mapped, &tails);
+    let status = extraction.finish().unwrap();
+
+    assert_eq!(status.state, SetState::Complete, "{status:?}");
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
 fn check_a_repair_landing_in_a_restart(set: &Set, password_at_first: bool) {
     let without_password =
         || MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
