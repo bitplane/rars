@@ -659,6 +659,9 @@ impl MappedExtraction {
     /// none of which came is an [`Error::MissingVolume`]. After an error no file or link it
     /// extracted is left, though directories are, and it may be called again once what was
     /// missing or damaged is written. [`close`](Self::close) ends it for good.
+    ///
+    /// Where a file or link goes may hold it already, from before a restart. One that is the same is
+    /// kept, and any other is an error.
     pub fn extract_rest(&self) -> crate::Result<crate::ExtractedDir> {
         let _extracting = self
             .shared
@@ -723,6 +726,7 @@ impl MappedExtraction {
         let directories = Arc::new(Mutex::new(Vec::new()));
         let made_directories = Arc::clone(&directories);
         let asked = Arc::clone(shared);
+        let kept_by = Arc::clone(shared);
         let volumes: Vec<_> = rest.first.into_iter().map(|(_, archive)| archive).collect();
         let extracted = crate::extract_dir::RestOfSet {
             volumes: &volumes,
@@ -753,6 +757,13 @@ impl MappedExtraction {
                     last = entry;
                 }
                 Ok(())
+            })),
+            already_there: Some(Box::new(move |output, staged| {
+                let is_there = kept_by.is_from_before(output, staged);
+                if is_there {
+                    kept_by.with_rest(|rest| rest.extracted += 1);
+                }
+                is_there
             })),
         }
         .extract_to_dir(&shared.out_dir, &shared.extract_options());
@@ -3126,13 +3137,7 @@ impl State {
         use crate::output_staging::FileIdentity;
         let found = self.found_in_place(shared, member)?;
         let there = FileIdentity::of_entry(&found.1).ok()?;
-        let is_there = |output: &Output| match &output.state {
-            OutputState::Done(Some(path)) => {
-                FileIdentity::of_entry(path).is_ok_and(|other| other == there)
-            }
-            _ => false,
-        };
-        (!self.outputs.values().any(is_there)).then_some(found)
+        (!self.has_made(&there)).then_some(found)
     }
 
     // The journals go now unless `finish` was called, when a repair may still read them.
