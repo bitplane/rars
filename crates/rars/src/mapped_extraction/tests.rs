@@ -4548,6 +4548,102 @@ fn finishing_ends_a_decode_that_waits_and_it_can_be_done_again() {
     }
 }
 
+fn check_a_part_repaired_before_the_rest_arrives(set: &Set) {
+    let expected = set.expected();
+    let volumes = &set.volumes;
+    // Within the member's part in the second volume and in the third.
+    let bad = 600..700;
+    let failed_volumes = |extraction: &MappedExtraction| -> Vec<VolumeId> {
+        let events = extraction.events().into_iter();
+        events
+            .filter_map(|event| match event {
+                MappedEvent::MemberFailed {
+                    reason: MemberFailure::PartChecksum { volume },
+                    ..
+                } => Some(volume),
+                _ => None,
+            })
+            .collect()
+    };
+    // With the last volume here already, the map stops before it knows where the member ends.
+    for stopped in [false, true] {
+        let (extraction, mapped) = set.open();
+        let last = volumes.len() - 1;
+        let state = if stopped {
+            SetState::Stopped
+        } else {
+            SetState::Waiting
+        };
+        // An encrypted part ends in a block that the next completes.
+        for index in 0..4 {
+            let mut damaged = volumes[index].clone();
+            if index == 1 || index == 2 {
+                damaged[650] ^= 0xff;
+            }
+            mapped[index].write_at(0, &damaged).unwrap();
+        }
+        if stopped {
+            mapped[last].write_at(0, &volumes[last]).unwrap();
+        }
+        assert_eq!(extraction.status().state, SetState::NeedsRepair);
+        let failed = failed_volumes(&extraction);
+        assert_eq!(failed, [mapped[1].id(), mapped[2].id()]);
+
+        for index in [1, 2] {
+            // One is not repaired by writing to it.
+            mapped[index]
+                .write_at(600, &volumes[index][600..620])
+                .unwrap();
+            assert_eq!(extraction.status().state, SetState::NeedsRepair);
+            mapped[index]
+                .write_at(bad.start as u64, &volumes[index][bad.clone()])
+                .unwrap();
+            let expected = if index == 1 {
+                SetState::NeedsRepair
+            } else {
+                state
+            };
+            assert_eq!(extraction.status().state, expected, "{index}, {stopped}");
+        }
+        let status = extraction.status();
+        assert_eq!(status.members[0].state, MemberState::Writing);
+
+        for index in 4..volumes.len() {
+            mapped[index].write_at(0, &volumes[index]).unwrap();
+        }
+        extraction.extract_rest().unwrap();
+        assert_eq!(extraction.status().state, SetState::Complete);
+        assert_eq!(tree(&set.out()), expected);
+        extraction.close(false).unwrap();
+        fs::remove_dir_all(set.out()).unwrap();
+    }
+}
+
+#[test]
+fn a_part_repaired_before_the_rest_of_its_member_arrives_is_no_longer_damaged() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let volumes = build(version, &arriving_members(), 1200, |builder| {
+            builder.store(false)
+        });
+        let names = volume_names(version, &volumes);
+        let set = Set::new("mapped-part-repaired", volumes, names);
+        check_a_part_repaired_before_the_rest_arrives(&set);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn an_encrypted_part_repaired_before_the_rest_of_its_member_arrives_is_no_longer_damaged() {
+    // RAR 5 parts of an encrypted member have no plain CRC32 to fail.
+    let version = ArchiveVersion::Rar29;
+    let volumes = build(version, &arriving_members(), 1200, |builder| {
+        builder.store(false).password(Some(PASSWORD.to_vec()))
+    });
+    let names = volume_names(version, &volumes);
+    let set = Set::new("mapped-part-repaired-aes", volumes, names).with_password(PASSWORD);
+    check_a_part_repaired_before_the_rest_arrives(&set);
+}
+
 #[test]
 fn a_damaged_member_past_the_stop_is_named_and_extracts_once_repaired() {
     for set in stopping_sets() {

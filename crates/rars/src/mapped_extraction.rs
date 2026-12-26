@@ -4,8 +4,8 @@ use crate::output_staging::{
     publish_verified_output, with_create_mode, OverwritePolicy, RenameCounters,
 };
 use crate::volume_map::{
-    LeftOutReason, MappedMember, MemberChecksum, MemberId, Place, Segment, StopReason, VolumeId,
-    VolumeMap,
+    LeftOutReason, MappedMember, MemberChecksum, MemberId, MemberPart, Place, Segment, StopReason,
+    VolumeId, VolumeMap,
 };
 use crate::Error;
 use encrypted::CipherView;
@@ -308,6 +308,8 @@ struct Output {
     // The CRC32 of each write by member offset, while no two overlap.
     crcs: Option<BTreeMap<u64, (u64, u32)>>,
     checked_parts: usize,
+    // The parts that failed their CRC32, and whether each was written to since.
+    bad_parts: Vec<(MemberPart, bool)>,
     state: OutputState,
     // Written to while it was being verified.
     dirty: bool,
@@ -324,6 +326,13 @@ struct Output {
 }
 
 impl Output {
+    // Whether it failed by its parts alone, not having been verified whole.
+    fn is_waiting_for_parts(&self) -> bool {
+        self.state == OutputState::Failed(Failure::Damaged)
+            && self.refused.is_none()
+            && !self.bad_parts.is_empty()
+    }
+
     // The one after this, which has nothing yet.
     fn successor(&self) -> Self {
         Self {
@@ -2169,8 +2178,14 @@ impl Shared {
         }
     }
 
-    // Verifies what was written into members refused before.
+    // Verifies what was written into parts that failed and members refused before.
     fn recheck(shared: &Arc<Self>) {
+        let rewritten = shared.lock().take_rewritten_parts();
+        for (target, part) in rewritten {
+            if shared.part_matches(&part).unwrap_or(false) {
+                shared.lock().part_passed(target, &part);
+            }
+        }
         let again = shared.lock().take_rechecks();
         if again.is_empty() {
             return;
@@ -2178,6 +2193,21 @@ impl Shared {
         shared.verify_all(again);
         // A journal left behind is tried again by the next call.
         let _ = Self::complete(shared);
+    }
+
+    // An encrypted member's part is checked as the ciphertext it came as, which its CRC32 is of.
+    fn part_matches(&self, part: &MemberPart) -> io::Result<bool> {
+        let mut crc = crate::crc32::Crc32::new();
+        let mut buffer = vec![0; part.len.min(COPY_CHUNK) as usize];
+        let end = part.volume_offset + part.len;
+        let mut pos = part.volume_offset;
+        while pos < end {
+            let take = (end - pos).min(COPY_CHUNK) as usize;
+            self.read_volume(part.volume, pos, &mut buffer[..take])?;
+            crc.update(&buffer[..take]);
+            pos += take as u64;
+        }
+        Ok(Some(crc.finish()) == part.crc32)
     }
 
     fn verify_all(&self, mut verify: Vec<MemberId>) {
@@ -2716,6 +2746,39 @@ impl State {
         }
     }
 
+    fn take_rewritten_parts(&mut self) -> Vec<(Target, MemberPart)> {
+        let mut rewritten = Vec::new();
+        for (&member, output) in &mut self.outputs {
+            if !output.is_waiting_for_parts() {
+                continue;
+            }
+            for (part, written) in &mut output.bad_parts {
+                if std::mem::take(written) {
+                    rewritten.push(((member, output.generation), *part));
+                }
+            }
+        }
+        rewritten
+    }
+
+    // With none left that failed, the member is as one still arriving.
+    fn part_passed(&mut self, target: Target, part: &MemberPart) {
+        if !self.is_current(target) {
+            return;
+        }
+        let output = self.outputs.entry(target.0).or_default();
+        if !output.is_waiting_for_parts() {
+            return;
+        }
+        // One written to again meanwhile is read again.
+        output
+            .bad_parts
+            .retain(|(bad, written)| bad != part || *written);
+        if output.bad_parts.is_empty() {
+            output.state = OutputState::Writing;
+        }
+    }
+
     fn take_rechecks(&mut self) -> Vec<MemberId> {
         let mut again = Vec::new();
         for (&member, output) in &mut self.outputs {
@@ -2940,6 +3003,7 @@ impl State {
             // What was written went with the one before it, if that is gone.
             output.written = RangeSet::default();
             output.checked_parts = 0;
+            output.bad_parts.clear();
         }
         if output.written.is_empty() {
             output.crcs = Some(BTreeMap::new());
@@ -2974,7 +3038,7 @@ impl State {
             }
             _ => output.crcs = None,
         }
-        self.recorded(member, true, verify);
+        self.recorded(member, &range, true, verify);
     }
 
     // `range` is of ciphertext, whose CRC32 part headers record, and `decrypted` of the contents.
@@ -3001,19 +3065,33 @@ impl State {
         for blocks in decrypted {
             output.written.insert(blocks.clone());
         }
-        self.recorded(member, !decrypted.is_empty(), verify);
+        self.recorded(member, &range, !decrypted.is_empty(), verify);
     }
 
     // Fails a member with a bad part, and queues one to verify that what was `added` to its contents completes.
-    fn recorded(&mut self, member: MemberId, added: bool, verify: &mut Vec<MemberId>) {
+    // `range` is what was written of its packed data.
+    fn recorded(
+        &mut self,
+        member: MemberId,
+        range: &Range<u64>,
+        added: bool,
+        verify: &mut Vec<MemberId>,
+    ) {
         let (Some(&index), Some(output)) = (self.by_id.get(&member), self.outputs.get_mut(&member))
         else {
             return;
         };
         let mapped = &self.known[index];
-        let bad = failed_part(mapped, output).filter(|_| output.state == OutputState::Writing);
-        if bad.is_some() {
-            output.state = OutputState::Failed(Failure::Damaged);
+        for (part, written) in &mut output.bad_parts {
+            *written |= part.offset < range.end && range.start < part.offset + part.len;
+        }
+        let mut bad = Vec::new();
+        while let Some(part) = failed_part(mapped, output) {
+            if output.state == OutputState::Writing || output.is_waiting_for_parts() {
+                output.state = OutputState::Failed(Failure::Damaged);
+                output.bad_parts.push((part, false));
+                bad.push(part.volume);
+            }
         }
         if added && output.state == OutputState::Verifying {
             output.dirty = true;
@@ -3028,7 +3106,7 @@ impl State {
                 verify.push(member);
             }
         }
-        if let Some(volume) = bad {
+        for volume in bad {
             self.events.push(MappedEvent::MemberFailed {
                 member,
                 reason: MemberFailure::PartChecksum { volume },
@@ -3626,8 +3704,8 @@ fn is_complete(member: &MappedMember, output: Option<&Output>) -> bool {
     output.is_some_and(|output| output.written.covers(0..total))
 }
 
-// The volume of the first fully written part whose CRC32 fails, checking each part once.
-fn failed_part(member: &MappedMember, output: &mut Output) -> Option<VolumeId> {
+// The next fully written part whose CRC32 fails, checking each part once.
+fn failed_part(member: &MappedMember, output: &mut Output) -> Option<MemberPart> {
     let crcs = output.crcs.as_ref()?;
     while let Some(part) = member.parts.get(output.checked_parts) {
         let range = part.offset..part.offset + part.len;
@@ -3643,7 +3721,7 @@ fn failed_part(member: &MappedMember, output: &mut Output) -> Option<VolumeId> {
             .map(|(&start, &run)| (start - range.start, run))
             .collect();
         if combined(&within, part.len).is_some_and(|crc| crc != expected) {
-            return Some(part.volume);
+            return Some(*part);
         }
     }
     None
