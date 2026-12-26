@@ -42,7 +42,7 @@ mod backend {
 ))]
 mod backend {
     use super::OUT_BYTES;
-    use crate::simd::blake2s::{
+    use crate::unsafe_code::simd::blake2s::{
         compress, compress_half, join_halves, split_halves, Words, BLOCK_BYTES, IV, LANES,
     };
 

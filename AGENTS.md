@@ -15,7 +15,8 @@
   belongs in the commit message or PR.
 - Clean room: never read or copy UnRAR's source, or 7-Zip's `Rar*` code. Learn
   behaviour by running the tools and from bitplane/rar-research when needed.
-- `unsafe` goes only in `crates/rars/src/simd.rs`; a test enforces it.
+- `unsafe` goes only in the `src/unsafe_code/` of `crates/rars` and `crates/rars-python`,
+  behind safe functions; a test enforces where.
 - Parallel work uses rayon, not a hand-rolled thread pool or queue.
   Output must be byte-identical at any thread count: pin new parallel
   paths with a test at 1, 2 and many threads.

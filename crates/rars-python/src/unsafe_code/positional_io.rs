@@ -1,6 +1,5 @@
 // Exporting a C function table means dereferencing the pointers a C caller
 // passes in; that is all the `unsafe` here does.
-#![allow(unsafe_code)]
 
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;

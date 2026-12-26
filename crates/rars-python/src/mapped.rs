@@ -1,4 +1,4 @@
-use crate::positional_io::{self, Fault, PositionalIo};
+use crate::unsafe_code::positional_io::{self, Fault, PositionalIo};
 use crate::{enum_member, lock, map_error, MappedWriteError, RarInfo};
 use pyo3::exceptions::{PyOSError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;

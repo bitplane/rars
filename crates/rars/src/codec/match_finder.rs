@@ -84,12 +84,12 @@ pub(super) fn mixed(value: u32) -> u32 {
 ///
 /// It takes no branch per position, since a share owns about one position
 /// in as many as there are shares and no branch predicts that. A whole 64
-/// goes to [`crate::simd::products_in_range`] where the CPU allows.
+/// goes to [`crate::unsafe_code::simd::products_in_range`] where the CPU allows.
 #[cfg(feature = "write")]
 #[inline]
 fn owned_positions(bytes: &[u8], low: u32, most: u32) -> u64 {
     if let Ok(block) = <&[u8; 67]>::try_from(bytes) {
-        if let Some(owned) = crate::simd::products_in_range(block, MIX, low, most) {
+        if let Some(owned) = crate::unsafe_code::simd::products_in_range(block, MIX, low, most) {
             return owned;
         }
     }
@@ -925,7 +925,7 @@ impl TreeMatchFinder {
                 Links::Wide(son) => son.prefetch(pair),
                 Links::Narrow(son) => son.prefetch(pair),
             }
-            crate::simd::prefetch(input, newest);
+            crate::unsafe_code::simd::prefetch(input, newest);
         }
     }
 
@@ -1573,7 +1573,7 @@ impl Son for Buffer<AtomicU32> {
     #[cfg(feature = "write")]
     #[inline(always)]
     fn prefetch(&self, index: usize) {
-        crate::simd::prefetch(self, index);
+        crate::unsafe_code::simd::prefetch(self, index);
     }
 
     #[cfg(feature = "write")]
@@ -1662,7 +1662,7 @@ impl Son for NarrowLinks {
     #[cfg(feature = "write")]
     #[inline(always)]
     fn prefetch(&self, index: usize) {
-        crate::simd::prefetch(&self.0, index >> 1);
+        crate::unsafe_code::simd::prefetch(&self.0, index >> 1);
     }
 
     #[cfg(feature = "write")]

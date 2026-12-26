@@ -2840,7 +2840,7 @@ fn a_new_output_is_sparse_from_its_first_write() {
 #[test]
 fn what_has_no_sparse_files_refuses_to_be_marked() {
     let device = fs::File::open("NUL").unwrap();
-    assert!(crate::simd::set_sparse(&device).is_err());
+    assert!(crate::unsafe_code::windows::set_sparse(&device).is_err());
 }
 
 #[cfg(any(
