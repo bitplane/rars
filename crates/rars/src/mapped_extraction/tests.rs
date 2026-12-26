@@ -6034,6 +6034,61 @@ fn a_damaged_header_past_the_stop_ends_the_wait_for_it_and_extracts_once_repaire
     }
 }
 
+fn check_headers_damaged_past_the_stop(
+    version: ArchiveVersion,
+    password: Option<&[u8]>,
+    damaged_at: impl Iterator<Item = usize>,
+) {
+    let volumes = build(version, &arriving_members(), 800, |builder| {
+        builder
+            .store(false)
+            .password(password.map(<[u8]>::to_vec))
+            .header_encryption(password.is_some())
+    });
+    let names = volume_names(version, &volumes);
+    let mut set = Set::new("mapped-rest-header-anywhere", volumes, names);
+    set.password = password.map(<[u8]>::to_vec);
+    let expected = set.expected();
+    let index = set.volumes.len() - 1;
+    for at in damaged_at {
+        let (extraction, mapped) = set.open();
+        let mut damaged = set.volumes.clone();
+        // In a length, the top bit is enough to run past the volume's end.
+        damaged[index][at] ^= 0x80;
+        for (volume, bytes) in mapped.iter().zip(&damaged) {
+            volume.write_at(0, bytes).unwrap();
+        }
+        extraction.finish().unwrap();
+        // Damage to the padding after an encrypted header does no harm.
+        let ended = extraction.extract_rest();
+
+        mapped[index].write_at(0, &set.volumes[index]).unwrap();
+        let ended = ended.or_else(|_| extraction.extract_rest());
+
+        assert!(ended.is_ok(), "{version:?}, byte {at}: {ended:?}");
+        assert_eq!(extraction.status().state, SetState::Complete);
+        assert_eq!(tree(&set.out()), expected);
+        extraction.close(false).unwrap();
+        fs::remove_dir_all(set.out()).unwrap();
+    }
+}
+
+#[test]
+fn a_header_damaged_anywhere_past_the_stop_is_read_again_once_repaired() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        check_headers_damaged_past_the_stop(version, None, 8..100);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn an_encrypted_header_damaged_anywhere_past_the_stop_is_read_again_once_repaired() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        // Not every byte, as each needs its keys derived again.
+        check_headers_damaged_past_the_stop(version, Some(PASSWORD), (12..100).step_by(11));
+    }
+}
+
 #[test]
 fn a_damaged_header_repaired_before_the_decode_comes_to_it_is_no_error() {
     let volumes = build(ArchiveVersion::Rar50, &arriving_members(), 800, |builder| {
