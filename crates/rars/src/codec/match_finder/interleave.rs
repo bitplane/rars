@@ -190,7 +190,7 @@ impl Interleaved {
         let descent = &mut lane.descent;
         if !tree.go_on::<true, _, _>(son, chunk.input, chunk.cut, descent, &mut visitor)? {
             son.prefetch(tree.slot(descent.current) << 1);
-            crate::simd::prefetch(chunk.input, descent.current + descent.shared());
+            crate::unsafe_code::simd::prefetch(chunk.input, descent.current + descent.shared());
             self.turn += 1;
             return Ok(());
         }

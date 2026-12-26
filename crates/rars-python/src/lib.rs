@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod scratch;
 
 mod mapped;
-mod positional_io;
 mod unrars;
+mod unsafe_code;
 
 create_exception!(rars, Error, pyo3::exceptions::PyException);
 // `BadRarFile` is damage; a password or a volume still to come is not.

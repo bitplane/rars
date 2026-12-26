@@ -1172,7 +1172,7 @@ impl Shared {
         {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        crate::simd::set_sparse(file)
+        crate::unsafe_code::windows::set_sparse(file)
     }
 
     fn read_volume(&self, id: VolumeId, offset: u64, buffer: &mut [u8]) -> io::Result<()> {

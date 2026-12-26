@@ -186,7 +186,7 @@ impl RSCoder8 {
             _ => {
                 let low: [u8; 16] = std::array::from_fn(|n| self.mul(coefficient, n as u8));
                 let high: [u8; 16] = std::array::from_fn(|n| self.mul(coefficient, (n as u8) << 4));
-                let done = crate::simd::gf8::mul_add(destination, source, &low, &high);
+                let done = crate::unsafe_code::simd::gf8::mul_add(destination, source, &low, &high);
                 if done == source.len() {
                     return;
                 }
