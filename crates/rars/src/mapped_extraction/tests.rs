@@ -2529,6 +2529,53 @@ fn a_restart_after_a_drop_reports_held_ranges_as_not_received() {
 }
 
 #[test]
+fn the_rest_keeps_only_the_volumes_it_reads_open() {
+    let volumes = build(ArchiveVersion::Rar50, &mixed_members(), 1000, |builder| {
+        builder.store(false)
+    });
+    assert!(volumes.len() > 5);
+    let set = Set::new("mapped-rest-closes", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    extraction.set_hold_budget(0);
+    let last = volumes.len() - 1;
+    let open = || -> Vec<usize> {
+        let state = extraction.shared.lock();
+        let volumes = state.volumes.iter().enumerate();
+        let open = volumes.filter(|(_, volume)| volume.journal.is_open());
+        open.map(|(index, _)| index).collect()
+    };
+    let (after_headers, while_waiting) = std::thread::scope(|scope| {
+        set.write(&mapped, &pieces(&volumes[..last], 400));
+        for volume in &mapped {
+            volume.close();
+        }
+        let shared = &extraction.shared;
+        shared.lock().read_past_stop(shared).unwrap();
+        let after_headers = open();
+        let rest = scope.spawn(|| extraction.extract_rest());
+        // Every header of the volumes written is read once it wants one of the last.
+        let wants_last = || {
+            let needed = extraction.status().needed;
+            needed.iter().any(|(volume, _)| volume.index() == last)
+        };
+        while !rest.is_finished() && !wants_last() {
+            std::thread::yield_now();
+        }
+        let while_waiting = open();
+        set.write(&mapped, &pieces(&volumes, 400));
+        rest.join().unwrap().unwrap();
+        (after_headers, while_waiting)
+    });
+    assert!(after_headers.is_empty(), "{after_headers:?}");
+    let read = [last - 1, last];
+    assert!(
+        while_waiting.iter().all(|index| read.contains(index)),
+        "{while_waiting:?}"
+    );
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
 fn what_a_stopped_set_holds_is_kept_over_a_restart() {
     // Hex, so every member is compressed and the set stops at its first header.
     let hex = |seed| -> Vec<u8> {

@@ -1367,7 +1367,10 @@ impl Shared {
             len,
             missing,
         };
-        crate::ArchiveReader::read_reader_with_options(reader, options)
+        let archive = crate::ArchiveReader::read_reader_with_options(reader, options);
+        // A set can have more volumes than there may be files open, and its data may not be read for long.
+        let _ = shared.lock().volumes[id.index()].journal.close();
+        archive
     }
 
     fn restores_times(&self) -> bool {
