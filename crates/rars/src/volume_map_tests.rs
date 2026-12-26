@@ -904,6 +904,24 @@ fn a_volume_damaged_at_its_start_is_taken_in_once_its_bytes_are_right() {
 }
 
 #[test]
+fn part_of_a_signature_offered_again_loses_nothing() {
+    let volumes = stored_set(&three_members(), 2000);
+    for at in 0..8 {
+        let mut map = VolumeMap::new();
+        let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
+        // No header is whole yet.
+        map.offer(ids[0], 0, &volumes[0][..12]);
+        let needed = map.needed();
+
+        map.offer(ids[0], at as u64, &volumes[0][at..=at]);
+
+        assert_eq!(map.needed(), needed, "byte {at}");
+        settle(&mut map, &ids, &volumes);
+        assert_eq!(rebuild(&map, &ids, &volumes).len(), three_members().len());
+    }
+}
+
+#[test]
 fn volumes_without_a_signature_stop_the_map_until_one_has_one() {
     let volumes = stored_set(&three_members(), 1000);
     let mut map = VolumeMap::new();

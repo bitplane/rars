@@ -47,9 +47,11 @@ impl SetHeaders {
             && (self.map.lacks_volume() || self.map.members().iter().any(|member| !member.ends))
     }
 
-    // Whether it stopped for good too, so only one that starts over sees the header repaired. RAR 1.3 volumes are not mapped, which no repair changes.
+    // Whether it stopped for good too, so only one that starts over sees the header repaired. RAR 1.3 volumes are not mapped, which no repair changes but of a signature.
     fn is_stuck(&self) -> bool {
-        self.map.is_frozen() && !matches!(self.map.stop(), Some(StopReason::Rar13 { .. }))
+        let mut ids = (0..self.volumes).map(VolumeId::from_index);
+        let rar13 = matches!(self.map.stop(), Some(StopReason::Rar13 { .. }));
+        self.map.is_frozen() && (!rar13 || ids.any(|id| self.map.damaged(id).is_some()))
     }
 
     // Offers every header that has arrived, and fails on what no further byte can put right.
