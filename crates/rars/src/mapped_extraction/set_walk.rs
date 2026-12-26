@@ -93,7 +93,12 @@ fn offer_headers(
             continue;
         };
         let mut bytes = vec![0; (held.end - held.start) as usize];
+        let was_open = volume.journal.is_open();
         volume.read(held.clone(), &mut bytes)?;
+        if !was_open {
+            // This can go on to every volume there is.
+            volume.journal.close()?;
+        }
         map.offer(id, held.start, &bytes);
         offered = true;
     }
@@ -396,7 +401,9 @@ impl io::Read for VolumeReader {
             }
             let to = state.received_to(self.id, self.pos, end);
             if let (Missing::Wait, Some(rest)) = (&self.missing, &mut state.rest) {
-                rest.read_to(self.id, to);
+                for passed in rest.read_to(self.id, to) {
+                    let _ = state.volumes[passed.index()].journal.close();
+                }
             }
             if to > self.pos {
                 break to;

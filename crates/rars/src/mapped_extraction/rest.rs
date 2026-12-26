@@ -41,12 +41,17 @@ impl Rest {
         self.volumes.push((id, len));
     }
 
-    pub(super) fn read_to(&mut self, id: VolumeId, pos: u64) {
+    /// The volumes this takes it past.
+    pub(super) fn read_to(&mut self, id: VolumeId, pos: u64) -> Vec<VolumeId> {
         // One not added yet is having its headers read.
         let index = self.volumes.iter().rposition(|&(volume, _)| volume == id);
-        if let (Some(at), Some(index)) = (&mut self.at, index) {
-            *at = (*at).max((index, pos));
-        }
+        let (Some(at), Some(index)) = (&mut self.at, index) else {
+            return Vec::new();
+        };
+        let past = at.0;
+        *at = (*at).max((index, pos));
+        let passed = self.volumes[past..at.0].iter();
+        passed.map(|&(volume, _)| volume).collect()
     }
 
     pub(super) fn status(&self) -> RestStatus {
@@ -108,7 +113,12 @@ impl State {
         self.of_set()
             .map(|id| {
                 let from = read.get(&id).copied().unwrap_or(0);
-                self.volumes[id.index()].hold.len_from(from)
+                let volume = &self.volumes[id.index()];
+                let mut held = volume.hold.len_from(from);
+                if self.stopped_for_rest() {
+                    held += volume.journaled_from(from);
+                }
+                held
             })
             .sum()
     }

@@ -112,7 +112,7 @@ fn is_cut_short(set: &impl Facts) -> bool {
     set.lacks_headers() || (!set.ends() && set.members().next().is_none())
 }
 
-fn is_for_extract_rest(stop: &StopReason) -> bool {
+pub(super) fn is_for_extract_rest(stop: &StopReason) -> bool {
     matches!(
         stop,
         StopReason::NotStored { .. }

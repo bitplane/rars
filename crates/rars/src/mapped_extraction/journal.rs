@@ -109,6 +109,10 @@ impl Journal {
         flushed
     }
 
+    pub(super) fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
     pub(super) fn remove(&mut self) -> io::Result<()> {
         self.pending.clear();
         self.file = None;

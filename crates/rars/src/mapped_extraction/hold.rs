@@ -1,6 +1,7 @@
-use super::files::{remove_if_present, PRIVATE};
+use super::files::{read_at, remove_if_present, PRIVATE};
 use super::ranges::{Advance, RangeSet, Runs};
 use crate::output_staging::with_create_mode;
+use std::borrow::Cow;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
@@ -18,6 +19,7 @@ pub(super) struct Hold {
     spill_path: PathBuf,
     spill: Option<Arc<File>>,
     spill_end: u64,
+    claimed: bool,
 }
 
 #[derive(Clone)]
@@ -51,6 +53,26 @@ impl Advance for Run {
     }
 }
 
+impl Run {
+    pub(super) fn is_spilled(&self) -> bool {
+        matches!(self.data, Data::Spilled(..))
+    }
+
+    /// The bytes held for `range`, all of the run.
+    pub(super) fn bytes(&self, range: &Range<u64>) -> io::Result<Cow<'_, [u8]>> {
+        let len = (range.end - range.start) as usize;
+        match &self.data {
+            Data::Memory(bytes, from) => Ok(Cow::Borrowed(&bytes[*from..][..len])),
+            Data::Spilled(file, at) => {
+                let mut bytes = vec![0; len];
+                read_at(file, &mut bytes, *at)?;
+                Ok(Cow::Owned(bytes))
+            }
+            Data::Cipher(..) => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+}
+
 /// Held bytes a spill writes out, and where.
 pub(super) struct Spilling {
     pub(super) serial: u64,
@@ -74,6 +96,7 @@ impl Hold {
             spill_path,
             spill: None,
             spill_end: 0,
+            claimed: false,
         })
     }
 
@@ -108,6 +131,24 @@ impl Hold {
         let serial = self.last_serial;
         self.runs.insert(range, Run { data, serial });
         serial
+    }
+
+    /// Whether there is a spill file, and nothing has claimed it to empty it yet.
+    pub(super) fn claim_spill(&mut self) -> bool {
+        self.spill.is_some() && !std::mem::replace(&mut self.claimed, true)
+    }
+
+    pub(super) fn unclaim_spill(&mut self) {
+        self.claimed = false;
+    }
+
+    /// The runs held that are `wanted`.
+    pub(super) fn runs(&self, wanted: impl Fn(&Run) -> bool) -> Vec<(Range<u64>, Run)> {
+        self.runs
+            .iter()
+            .filter(|(_, run)| wanted(run))
+            .map(|(range, run)| (range, run.clone()))
+            .collect()
     }
 
     /// The serial of the latest insert.
