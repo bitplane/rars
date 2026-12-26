@@ -17,7 +17,7 @@ pub use dir::{
 #[cfg(any(unix, windows))]
 pub(crate) use dir::{extract_volume_runs, LinkTarget};
 #[cfg(any(unix, windows))]
-pub(crate) use publisher::PlacingReport;
+pub(crate) use publisher::{AlreadyThere, PlacingReport};
 pub use publisher::{Ended, OutputKind, PublishReport, Uncreated, UncreatedReport};
 use publisher::{InPlace, Pending, Publisher, Staged, Unpublished};
 use staged::open_output_writer;
@@ -751,6 +751,12 @@ impl<'a> ExtractEngine<'a> {
         self.publisher.report_placing_to(report);
     }
 
+    /// Leaves an output in place that `already_there` says is, instead of refusing it as it opens.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn keep_what_is(&mut self, already_there: Box<AlreadyThere>) {
+        self.publisher.keep_what_is(already_there);
+    }
+
     /// Members put in place outside this run, by stored path, for hard links and file copies to name.
     #[cfg(any(unix, windows))]
     pub(crate) fn made_before(&mut self, made: &[(PathBuf, PathBuf)]) {
@@ -807,7 +813,7 @@ impl<'a> ExtractEngine<'a> {
         if self.passed_over(meta, &destination, None) {
             return Ok(());
         }
-        if symlink {
+        if symlink && !self.publisher.state().may_be_there() {
             check_symlink_at_destination(false, self.overwrite)
                 .map_err(|error| refused_output(error, &meta.name))?;
         }
@@ -1172,7 +1178,9 @@ impl<'a> ExtractEngine<'a> {
                     "multiple archive entries map to the same output path",
                 ));
             }
-            return Err(self.already_exists(destination));
+            if !self.publisher.state().may_be_there() {
+                return Err(self.already_exists(destination));
+            }
         }
         if self.in_place {
             // A collision would otherwise overwrite an earlier member before any check.

@@ -63,6 +63,8 @@ pub(crate) struct Unpublished {
 pub type PublishReport = dyn FnMut(&ExtractedOutput) + Send;
 /// Given an output and where it is, first staged and then in place.
 pub(crate) type PlacingReport = dyn FnMut(&ExtractedOutput, &Path) -> crate::Result<()> + Send;
+/// Whether what is where an output goes, from before this run, is what is staged for it.
+pub(crate) type AlreadyThere = dyn Fn(&ExtractedOutput, &Path) -> bool + Send;
 
 /// An output that couldn't be created.
 pub struct Uncreated<'u> {
@@ -120,6 +122,8 @@ pub(crate) struct PublishState {
     directory_times: Vec<(PathBuf, std::time::SystemTime)>,
     /// Told about each output as it is put in place, which an error from it ends.
     on_placing: Option<Box<PlacingReport>>,
+    /// Asked about an output whose place is taken, which is otherwise refused as it opens.
+    already_there: Option<Box<AlreadyThere>>,
     /// Told about each output once it is verified and in place.
     on_published: Option<Box<PublishReport>>,
     /// Told about each output that couldn't be created, which publishing goes past.
@@ -148,6 +152,7 @@ impl PublishState {
             in_place_modes: HashMap::new(),
             directory_times: Vec::new(),
             on_placing: None,
+            already_there: None,
             on_published: None,
             past_uncreated: None,
         }
@@ -336,7 +341,38 @@ impl PublishState {
         created.retain(|_, path| path != staged);
     }
 
+    pub(crate) fn may_be_there(&self) -> bool {
+        self.already_there.is_some()
+    }
+
+    /// Whether `next` is in place from before this run, which leaves it as it is. Anything else there is refused.
+    fn is_there(&mut self, next: &mut Unpublished) -> crate::Result<bool> {
+        let path = &next.output.path;
+        let Some(already_there) = &self.already_there else {
+            return Ok(false);
+        };
+        let Ok(identity) = FileIdentity::of_entry(path) else {
+            return Ok(false);
+        };
+        // Publishing says what becomes of one of this run's own.
+        if next.output.meta.is_directory || self.made_here(&identity) {
+            return Ok(false);
+        }
+        if !already_there(&next.output, &next.staged) {
+            let error = format!("{} already exists", path.display());
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, error).into());
+        }
+        fs::remove_file(&next.staged)?;
+        self.identities.insert(identity);
+        next.output.restore_metadata = false;
+        self.note_placed(next);
+        Ok(true)
+    }
+
     fn place(&mut self, next: &mut Unpublished) -> crate::Result<()> {
+        if self.is_there(next)? {
+            return Ok(());
+        }
         if let Some(report) = &mut self.on_placing {
             report(&next.output, &next.staged)?;
         }
@@ -367,6 +403,11 @@ impl PublishState {
         if !self.publish_by_descriptor(next)? {
             self.publish_by_path(next)?;
         }
+        self.note_placed(next);
+        Ok(())
+    }
+
+    fn note_placed(&mut self, next: &mut Unpublished) {
         let output = &next.output;
         // Later redirections resolve this entry at its published location.
         if let Some(created) = &mut self.created_paths {
@@ -378,7 +419,6 @@ impl PublishState {
         if let Some(published) = &mut self.published_paths {
             published.insert(std::mem::take(&mut next.staged), output.path.clone());
         }
-        Ok(())
     }
 
     /// Finishes a file written in place once it has verified: records its
@@ -742,6 +782,11 @@ impl Publisher {
     #[cfg(any(unix, windows))]
     pub(crate) fn report_placing_to(&mut self, report: Box<PlacingReport>) {
         self.state().on_placing = Some(report);
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn keep_what_is(&mut self, already_there: Box<AlreadyThere>) {
+        self.state().already_there = Some(already_there);
     }
 
     pub(crate) fn go_past_uncreated(&mut self, report: Arc<UncreatedReport>) {

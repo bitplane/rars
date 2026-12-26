@@ -4609,6 +4609,138 @@ fn closing_ends_a_decode_that_waits() {
     }
 }
 
+// Restarts `set` with its volumes added last first, so the map stops before it knows the first members.
+fn restarted_last_first(set: &Set) -> (MappedExtraction, Vec<MappedVolume>) {
+    let extraction = set.extraction();
+    let mut mapped: Vec<_> = (0..set.volumes.len())
+        .rev()
+        .map(|index| {
+            extraction
+                .volume(set.path(index), None, None, None)
+                .unwrap()
+        })
+        .collect();
+    mapped.reverse();
+    (extraction, mapped)
+}
+
+#[test]
+fn a_member_in_place_before_a_restart_that_the_map_now_stops_before_is_kept() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        let volumes = build(version, &arriving_members(), 1500, |builder| {
+            builder.store(false)
+        });
+        let names = volume_names(version, &volumes);
+        let set = Set::new("mapped-rest-kept", volumes.clone(), names);
+        let first = set.out().join("first.bin");
+        let last = volumes.len() - 1;
+        {
+            let (extraction, mapped) = set.open();
+            for (volume, bytes) in mapped.iter().zip(&volumes[..last]) {
+                volume.write_at(0, bytes).unwrap();
+            }
+            extraction.close(false).unwrap();
+        }
+        let mark = files::mark(&first).unwrap();
+
+        let (extraction, mapped) = restarted_last_first(&set);
+        assert!(extraction.status().members.is_empty());
+        for (volume, bytes) in mapped.iter().zip(&volumes[..last]) {
+            volume.write_at(0, bytes).unwrap();
+        }
+        extraction.finish().unwrap();
+        assert!(extraction.extract_rest().is_err());
+        // Not among what that extracted and so removed.
+        assert_eq!(files::mark(&first).unwrap(), mark);
+
+        mapped[last].write_at(0, &volumes[last]).unwrap();
+        let paths = extraction.extract_rest().unwrap().paths;
+
+        assert_eq!(files::mark(&first).unwrap(), mark);
+        assert_eq!(paths.len(), arriving_members().len());
+        let status = extraction.status();
+        assert_eq!(status.state, SetState::Complete, "{version:?}");
+        assert_eq!(status.rest.unwrap().extracted, paths.len());
+        assert_eq!(tree(&set.out()), set.expected());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_in_place_before_a_restart_that_the_map_now_stops_before_are_kept() {
+    let time = Some(crate::Timestamp::from_unix_seconds(1_600_000_000));
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(false)
+        .volume_size(Some(1500));
+    let add = |builder: &mut Builder, name: &str, data| {
+        let name = name.as_bytes().to_vec();
+        builder.add_bytes(name, data, time, Some(0o640)).unwrap();
+    };
+    add(&mut builder, "one.bin", contents(2000, 1));
+    builder
+        .add_unix_symlink(b"link".to_vec(), b"one.bin".to_vec(), false, time, None)
+        .unwrap();
+    add(&mut builder, "text.txt", text(9000, 2));
+    let volumes = builder.build_volumes(None).unwrap();
+    let set = Set::new("mapped-rest-links-kept", volumes.clone(), names(&volumes));
+    let last = volumes.len() - 1;
+    {
+        let (extraction, mapped) = set.open();
+        for (volume, bytes) in mapped.iter().zip(&volumes[..last]) {
+            volume.write_at(0, bytes).unwrap();
+        }
+        extraction.finish().unwrap();
+        // It makes the mapped links first.
+        assert!(extraction.extract_rest().is_err());
+        extraction.close(false).unwrap();
+    }
+    assert!(set.out().join("link").is_symlink());
+
+    let (extraction, mapped) = restarted_last_first(&set);
+    for (volume, bytes) in mapped.iter().zip(&volumes) {
+        volume.write_at(0, bytes).unwrap();
+    }
+    assert!(extraction.status().members.is_empty());
+    extraction.extract_rest().unwrap();
+
+    assert_eq!(extraction.status().state, SetState::Complete);
+    assert_extracted_as_extractall_does(&set, "links kept");
+}
+
+#[test]
+fn a_file_like_no_member_where_one_was_before_a_restart_is_refused_and_kept() {
+    let volumes = build(
+        ArchiveVersion::Rar50,
+        &arriving_members(),
+        1500,
+        |builder| builder.store(false),
+    );
+    let set = Set::new("mapped-rest-changed", volumes.clone(), names(&volumes));
+    let first = set.out().join("first.bin");
+    {
+        let (extraction, mapped) = set.open();
+        for (volume, bytes) in mapped.iter().zip(&volumes[..volumes.len() - 1]) {
+            volume.write_at(0, bytes).unwrap();
+        }
+        extraction.close(false).unwrap();
+    }
+    // Of the member's size, so only what it holds tells.
+    let theirs = contents(5000, 99);
+    fs::write(&first, &theirs).unwrap();
+
+    let (extraction, mapped) = restarted_last_first(&set);
+    for (volume, bytes) in mapped.iter().zip(&volumes) {
+        volume.write_at(0, bytes).unwrap();
+    }
+    let error = extraction.extract_rest().unwrap_err();
+    assert!(is_taken(error.root_cause()), "{error:?}");
+    assert_eq!(fs::read(&first).unwrap(), theirs);
+
+    fs::remove_file(&first).unwrap();
+    extraction.extract_rest().unwrap();
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
 #[test]
 fn what_a_decode_cut_off_by_a_crash_put_in_place_is_extracted_again() {
     for set in stopping_sets() {
