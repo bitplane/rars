@@ -316,6 +316,8 @@ struct Claim {
 struct Output {
     path: Option<PathBuf>,
     file: Option<Arc<File>>,
+    // Where `extract_rest` put the member, which its volumes read back from and nothing here removes.
+    extracted: Option<PathBuf>,
     written: RangeSet,
     // The CRC32 of each write by member offset, while no two overlap.
     crcs: Option<BTreeMap<u64, (u64, u32)>>,
@@ -783,10 +785,15 @@ impl MappedExtraction {
             .directories
             .append(&mut directories.lock().expect("directories poisoned"));
         for member in rest.partial {
+            let extracted = state.member(member).and_then(|mapped| {
+                let (.., path) = state.destination(shared, mapped).ok()??;
+                Some(path)
+            });
             // Done, so a late write into its range no longer opens an output.
             let output = state.outputs.entry(member).or_default();
             output.state = OutputState::Done(None);
             output.file = None;
+            output.extracted = extracted;
             if let Some(path) = output.path.take() {
                 remove_if_present(&path)?;
             }
@@ -2511,7 +2518,7 @@ impl State {
         let is_link = self.member(member).is_some_and(|member| member.is_link);
         let path = match &output.state {
             // A link made keeps its data under its temporary name, for the volume to read back from.
-            OutputState::Done(path) if !is_link => path.as_ref(),
+            OutputState::Done(path) if !is_link => path.as_ref().or(output.extracted.as_ref()),
             _ => output.path.as_ref(),
         };
         path.map(|path| File::open(path).map(Arc::new)).transpose()
