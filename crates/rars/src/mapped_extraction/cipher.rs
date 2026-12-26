@@ -17,6 +17,8 @@ pub(super) trait CipherIo {
     /// As [`keep`](Self::keep), for ciphertext rebuilt from the output, which newer may be waiting to replace.
     fn keep_rebuilt(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
     fn read_kept(&self, at: u64, buffer: &mut [u8]) -> io::Result<()>;
+    /// Where the parts known end, past which nothing can be kept.
+    fn end(&self) -> u64;
     fn read_plain(&self, at: u64, buffer: &mut [u8]) -> io::Result<()>;
     fn write_plain(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
 }
@@ -229,6 +231,8 @@ impl MemberCipher {
             (head, head..at),
             (tail, end..tail + BLOCK),
         ] {
+            // The padding can go on into a volume a restart has yet to add, whose journal has it.
+            let keep = keep.start..keep.end.min(io.end());
             if keep.start < keep.end
                 && !self.kept.covers(keep.clone())
                 && self.decrypted.covers(block..block + BLOCK)
