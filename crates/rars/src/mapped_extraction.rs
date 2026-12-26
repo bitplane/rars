@@ -165,6 +165,18 @@ enum Kept {
     Yes,
 }
 
+// Where bytes kept in a journal come from, which says what is held there that they replace.
+#[derive(Clone, Copy)]
+enum Origin {
+    // A write: all of it.
+    Written,
+    // The hold insert of this serial: only that.
+    Held(u64),
+    // Rebuilt from an output: nothing, as what is held is yet to be copied over that.
+    #[cfg(feature = "encryption")]
+    Rebuilt,
+}
+
 struct Shared {
     out_dir: PathBuf,
     admin: PathBuf,
@@ -1033,7 +1045,7 @@ impl MappedVolume {
             let volume = &mut state.volumes[id.index()];
             let mut large = Vec::new();
             for run in journal_runs(&segments) {
-                let slot = volume.journal_or_reserve(run.start, bytes_of(&run), None);
+                let slot = volume.journal_or_reserve(run.start, bytes_of(&run), Origin::Written);
                 if let Some(Some(slot)) = failures.note(&run, slot) {
                     large.push((run, slot));
                 }
@@ -1076,7 +1088,7 @@ impl MappedVolume {
         }
         let volume = &mut state.volumes[id.index()];
         for (range, order, at) in landed {
-            volume.landed(range, order, at, None);
+            volume.landed(range, order, at, Origin::Written);
         }
         for range in placed {
             volume.hold.release_until(&range, held_before);
@@ -1502,7 +1514,9 @@ impl Shared {
                     Record::Bytes { range, .. } | Record::Placed { range, .. } => range.end,
                 });
                 match record {
-                    Record::Bytes { range, at } => volume.landed(range, order, at, None),
+                    Record::Bytes { range, at } => {
+                        volume.landed(range, order, at, Origin::Written);
+                    }
                     Record::Placed { range, crc } => placed.push((order, range, crc)),
                 }
             }
@@ -1610,7 +1624,7 @@ impl Shared {
             state.parts(target.0)
         };
         if kept == Kept::No {
-            self.journal_ciphertext(&parts, at, bytes)?;
+            self.journal_ciphertext(&parts, at, bytes, Origin::Written)?;
         }
         let mut state = self.lock();
         if !state.is_current(target) {
@@ -1626,9 +1640,10 @@ impl Shared {
         parts: &[crate::volume_map::MemberPart],
         at: u64,
         bytes: &[u8],
+        origin: Origin,
     ) -> io::Result<()> {
         for (volume, offset, within) in member_pieces(parts, at, bytes.len() as u64)? {
-            self.journal_bytes(volume, offset, &bytes[within], None)?;
+            self.journal_bytes(volume, offset, &bytes[within], origin)?;
         }
         Ok(())
     }
@@ -1673,13 +1688,13 @@ impl Shared {
         Ok(())
     }
 
-    // Bytes from the hold insert `from` go in only while it holds them, so a newer write is never overwritten.
+    // Bytes from a hold insert go in only while it holds them, so a newer write is never overwritten.
     fn journal_bytes(
         &self,
         id: VolumeId,
         start: u64,
         bytes: &[u8],
-        from: Option<u64>,
+        origin: Origin,
     ) -> io::Result<()> {
         let range = start..start + bytes.len() as u64;
         let slot = {
@@ -1687,13 +1702,13 @@ impl Shared {
             if state.is_released(id) {
                 return Err(journals_removed());
             }
-            match state.volumes[id.index()].journal_or_reserve(start, bytes, from)? {
+            match state.volumes[id.index()].journal_or_reserve(start, bytes, origin)? {
                 Some(slot) => slot,
                 None => return Ok(()),
             }
         };
         let at = slot.write_bytes(start, bytes)?;
-        self.lock().volumes[id.index()].landed(range, slot.order(), at, from);
+        self.lock().volumes[id.index()].landed(range, slot.order(), at, origin);
         Ok(())
     }
 
@@ -1753,7 +1768,7 @@ impl Shared {
     fn keep(&self, id: VolumeId, held: Vec<(Range<u64>, hold::Run)>) {
         for (range, run) in held {
             if let Ok(bytes) = run.bytes(&range) {
-                let _ = self.journal_bytes(id, range.start, &bytes, Some(run.serial));
+                let _ = self.journal_bytes(id, range.start, &bytes, Origin::Held(run.serial));
             }
         }
     }
@@ -1992,7 +2007,7 @@ impl Shared {
                         .try_for_each(|(run, serial)| {
                             let bytes =
                                 &bytes[(run.start - pos) as usize..(run.end - pos) as usize];
-                            self.journal_bytes(volume, run.start, bytes, Some(serial))
+                            self.journal_bytes(volume, run.start, bytes, Origin::Held(serial))
                                 .map_err(failed(run))
                         })
                         .map(|()| true),
@@ -3410,22 +3425,22 @@ impl VolumeState {
         held_back
     }
 
-    // Returns room reserved for a record too big to queue; bytes the hold insert `from` let go of are left out.
+    // Returns room reserved for a record too big to queue; bytes the hold insert they come from let go of are left out.
     fn journal_or_reserve(
         &mut self,
         start: u64,
         bytes: &[u8],
-        from: Option<u64>,
+        origin: Origin,
     ) -> io::Result<Option<journal::Slot>> {
         let range = start..start + bytes.len() as u64;
-        if from.is_some_and(|serial| !self.hold.holds(&range, serial)) {
+        if matches!(origin, Origin::Held(serial) if !self.hold.holds(&range, serial)) {
             return Ok(None);
         }
         if !Journal::queues(range.end - range.start) {
             return self.journal.reserve(range.end - range.start).map(Some);
         }
         let (order, at) = self.journal.queue_bytes(start, bytes);
-        self.landed(range, order, at, from);
+        self.landed(range, order, at, origin);
         self.journal.flush_full()?;
         Ok(None)
     }
@@ -3433,9 +3448,11 @@ impl VolumeState {
     // Journals the held `run` of bytes at `range`.
     fn keep(&mut self, range: Range<u64>, run: &hold::Run) -> io::Result<()> {
         let bytes = run.bytes(&range)?;
-        if let Some(slot) = self.journal_or_reserve(range.start, &bytes, Some(run.serial))? {
+        if let Some(slot) =
+            self.journal_or_reserve(range.start, &bytes, Origin::Held(run.serial))?
+        {
             let at = slot.write_bytes(range.start, &bytes)?;
-            self.landed(range, slot.order(), at, Some(run.serial));
+            self.landed(range, slot.order(), at, Origin::Held(run.serial));
         }
         Ok(())
     }
@@ -3452,11 +3469,12 @@ impl VolumeState {
             .sum()
     }
 
-    // Fresh bytes replace what is held there; ones copied `from` a hold insert replace only that.
-    fn landed(&mut self, range: Range<u64>, order: u64, at: u64, from: Option<u64>) {
-        match from {
-            Some(serial) => self.hold.release(&range, serial),
-            None => self.hold.release_all(&range),
+    fn landed(&mut self, range: Range<u64>, order: u64, at: u64, origin: Origin) {
+        match origin {
+            Origin::Written => self.hold.release_all(&range),
+            Origin::Held(serial) => self.hold.release(&range, serial),
+            #[cfg(feature = "encryption")]
+            Origin::Rebuilt => {}
         }
         self.kept.insert(range.clone(), order, at);
         self.journaled.insert(range);
@@ -3499,29 +3517,32 @@ impl VolumeState {
                     data: Data::Cipher(view, at),
                     ..
                 }) => sources.push((piece, Source::Cipher(view, at))),
-                None => {
-                    let pieces = self.kept.pieces(piece);
-                    let end = pieces
-                        .iter()
-                        .filter_map(|(piece, at)| at.map(|at| at + (piece.end - piece.start)))
-                        .max();
-                    let file = match end {
-                        Some(end) => {
-                            if !self.journal.written_to(end) {
-                                self.journal.flush()?;
-                            }
-                            Some(self.journal.file()?)
-                        }
-                        None => None,
-                    };
-                    sources.extend(pieces.into_iter().map(|(piece, at)| match (at, &file) {
-                        (Some(at), Some(file)) => (piece, Source::File(Arc::clone(file), at)),
-                        _ => (piece, Source::Zeros),
-                    }));
-                }
+                None => sources.extend(self.journaled_sources(piece)?),
             }
         }
         Ok(sources)
+    }
+
+    fn journaled_sources(&mut self, range: Range<u64>) -> io::Result<Vec<(Range<u64>, Source)>> {
+        let pieces = self.kept.pieces(range);
+        let end = pieces
+            .iter()
+            .filter_map(|(piece, at)| at.map(|at| at + (piece.end - piece.start)))
+            .max();
+        let file = match end {
+            Some(end) => {
+                if !self.journal.written_to(end) {
+                    self.journal.flush()?;
+                }
+                Some(self.journal.file()?)
+            }
+            None => None,
+        };
+        let sources = pieces.into_iter().map(|(piece, at)| match (at, &file) {
+            (Some(at), Some(file)) => (piece, Source::File(Arc::clone(file), at)),
+            _ => (piece, Source::Zeros),
+        });
+        Ok(sources.collect())
     }
 
     fn read(&mut self, range: Range<u64>, buffer: &mut [u8]) -> io::Result<()> {

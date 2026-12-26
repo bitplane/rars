@@ -3,7 +3,7 @@ use super::files::{read_at, write_all_at};
 use super::ranges::RangeSet;
 use super::{
     journals_removed, member_pieces, read_sources, Kept, MappedMember, MemberFailure, MemberId,
-    OutputState, Placing, Segment, Shared, Source, State, Target, VolumeId,
+    Origin, OutputState, Placing, Segment, Shared, Source, State, Target, VolumeId,
 };
 use crate::crc32::crc32;
 use crate::volume_map::{MemberEncryption, MemberPart};
@@ -217,9 +217,9 @@ impl Shared {
         cipher.read(&io(None), at, buffer)
     }
 
-    // Reads volume bytes `range` from the hold and journal, which have every byte of it.
+    // Reads volume bytes `range` from the journal, which has every byte of it. What is held is newer than the output the rest is rebuilt from.
     fn read_journal(&self, id: VolumeId, range: Range<u64>, buffer: &mut [u8]) -> io::Result<()> {
-        let sources = self.lock().volumes[id.index()].sources(range.clone())?;
+        let sources = self.lock().volumes[id.index()].journaled_sources(range.clone())?;
         read_sources(&sources, range.start, buffer)
     }
 }
@@ -317,7 +317,13 @@ struct MemberIo<'s> {
 
 impl CipherIo for MemberIo<'_> {
     fn keep(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
-        self.shared.journal_ciphertext(&self.to.parts, at, bytes)
+        self.shared
+            .journal_ciphertext(&self.to.parts, at, bytes, Origin::Written)
+    }
+
+    fn keep_rebuilt(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        self.shared
+            .journal_ciphertext(&self.to.parts, at, bytes, Origin::Rebuilt)
     }
 
     fn read_kept(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
