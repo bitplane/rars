@@ -2733,7 +2733,12 @@ fn outputs_are_identical_from_any_thread_count_while_spilling() {
     assert_eq!(written(8), one);
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    windows,
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android"
+))]
 fn temporary_output_metadata(set: &Set) -> fs::Metadata {
     let mut outputs = fs::read_dir(set.out().join(TEMPORARY_DIR))
         .unwrap()
@@ -2804,9 +2809,48 @@ fn a_new_output_reserves_what_its_known_parts_cover_on_its_first_write() {
     assert!(allocated(&temporary_output_metadata(&set)) >= 2 * first_part - (128 << 10));
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(windows)]
+fn is_sparse(metadata: &fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+    std::os::windows::fs::MetadataExt::file_attributes(metadata) & FILE_ATTRIBUTE_SPARSE_FILE != 0
+}
+
+#[cfg(windows)]
 #[test]
-fn a_reservation_that_fails_leaves_the_set_extracting_as_extractall_does() {
+fn a_new_output_is_sparse_from_its_first_write() {
+    let member = [("big.bin", contents(1 << 20, 5))];
+    let volumes = build(ArchiveVersion::Rar50, &member, 300 << 10, |builder| builder);
+    let set = Set::new("mapped-sparse", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+
+    set.write(&mapped, &[(0, 0, 8192)]);
+    assert!(is_sparse(&temporary_output_metadata(&set)));
+
+    set.write(&mapped, &shuffled(pieces(&volumes, 7000), 11));
+    assert_eq!(
+        extraction.status().state,
+        SetState::Complete,
+        "{:?}",
+        extraction.status()
+    );
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[cfg(windows)]
+#[test]
+fn what_has_no_sparse_files_refuses_to_be_marked() {
+    let device = fs::File::open("NUL").unwrap();
+    assert!(crate::simd::set_sparse(&device).is_err());
+}
+
+#[cfg(any(
+    windows,
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android"
+))]
+#[test]
+fn a_file_system_that_refuses_to_reserve_or_mark_leaves_the_set_extracting_as_extractall_does() {
     let member = [("big.bin", contents(1 << 20, 6))];
     let volumes = build(ArchiveVersion::Rar50, &member, 300 << 10, |builder| builder);
     let set = Set::new("mapped-reserve-refused", volumes.clone(), names(&volumes));
@@ -2814,10 +2858,14 @@ fn a_reservation_that_fails_leaves_the_set_extracting_as_extractall_does() {
     for (volume, bytes) in mapped.iter().zip(&volumes) {
         volume.set_size(bytes.len() as u64).unwrap();
     }
-    extraction.shared.refuse_reservations();
+    extraction.shared.refuse_space_calls();
 
     set.write(&mapped, &[(0, 0, 8192)]);
-    assert!(allocated(&temporary_output_metadata(&set)) < 64 << 10);
+    let output = temporary_output_metadata(&set);
+    #[cfg(windows)]
+    assert!(!is_sparse(&output));
+    #[cfg(not(windows))]
+    assert!(allocated(&output) < 64 << 10);
     set.write(&mapped, &shuffled(pieces(&volumes, 7000), 11));
 
     assert_eq!(

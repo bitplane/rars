@@ -189,7 +189,7 @@ struct Shared {
     // A read gave up on bytes that will not arrive, since `extract_rest` began.
     starved: std::sync::atomic::AtomicBool,
     #[cfg(test)]
-    refuse_reservations: std::sync::atomic::AtomicBool,
+    refuse_space_calls: std::sync::atomic::AtomicBool,
     // Between a copy taking its bytes and writing them.
     #[cfg(test)]
     during_copy: Interruption,
@@ -458,7 +458,7 @@ impl MappedExtraction {
                 arrived: Condvar::new(),
                 starved: Default::default(),
                 #[cfg(test)]
-                refuse_reservations: Default::default(),
+                refuse_space_calls: Default::default(),
                 #[cfg(test)]
                 during_copy: Mutex::default(),
                 #[cfg(test)]
@@ -1147,20 +1147,32 @@ impl Shared {
     }
 
     #[cfg(all(test, feature = "write"))]
-    fn refuse_reservations(&self) {
-        self.refuse_reservations
+    fn refuse_space_calls(&self) {
+        self.refuse_space_calls
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn reserve(&self, file: &File, from: u64, to: u64) -> io::Result<()> {
         #[cfg(test)]
         if self
-            .refuse_reservations
+            .refuse_space_calls
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             return Err(io::ErrorKind::StorageFull.into());
         }
         reserve_space(file, from, to)
+    }
+
+    #[cfg(windows)]
+    fn mark_sparse(&self, file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if self
+            .refuse_space_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        crate::simd::set_sparse(file)
     }
 
     fn read_volume(&self, id: VolumeId, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
@@ -2918,6 +2930,11 @@ impl State {
             Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        // Extraction carries on unmarked where a filesystem has no sparse files.
+        #[cfg(windows)]
+        if created {
+            let _ = shared.mark_sparse(&file);
+        }
         let output = self.outputs.entry(member).or_default();
         if created {
             // What was written went with the one before it, if that is gone.
