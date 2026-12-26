@@ -761,7 +761,7 @@ fn accumulate_scaled(destination: &mut [u8], source: &[u8], coefficient: u16) {
     let nibble_bytes: [[u8; 16]; 8] = std::array::from_fn(|index| {
         std::array::from_fn(|n| nibbles[index % 4][n].to_le_bytes()[index / 4])
     });
-    let done = crate::simd::gf16::mul_add(destination, source, &nibble_bytes);
+    let done = crate::unsafe_code::simd::gf16::mul_add(destination, source, &nibble_bytes);
     let (destination, source) = (&mut destination[done..], &source[done..]);
     // Byte tables cost more to build than a kernel's leftover bytes take.
     if source.len() < 512 {

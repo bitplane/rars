@@ -914,11 +914,17 @@ impl Ahead {
             }
         };
         if let Some(source) = start.checked_sub(distance) {
-            crate::simd::prefetch_read(bytes, source);
+            crate::unsafe_code::simd::prefetch_read(bytes, source);
         } else if before.is_empty() {
-            crate::simd::prefetch_read(bytes, (bytes.len() + start).wrapping_sub(distance));
+            crate::unsafe_code::simd::prefetch_read(
+                bytes,
+                (bytes.len() + start).wrapping_sub(distance),
+            );
         } else {
-            crate::simd::prefetch_read(before, (before.len() + start).wrapping_sub(distance));
+            crate::unsafe_code::simd::prefetch_read(
+                before,
+                (before.len() + start).wrapping_sub(distance),
+            );
         }
         self.reps = next;
         self.last_length = length;

@@ -1,30 +1,27 @@
 // The workspace denies `unsafe_code`, but any module can lift that with one
 // attribute, and `rars-wasm` and the separate workspaces under `fuzz` and
-// `scripts` don't inherit the lint. This keeps the exceptions to the files in
-// `ALLOWED`: the library's one is `crates/rars/src/simd.rs`. A new exception
+// `scripts` don't inherit the lint. This keeps the exceptions to `ALLOWED`,
+// where a crate's own `unsafe` goes in its `src/unsafe_code/`. A new exception
 // should be argued for in review and added there, not slipped in.
 
 use std::path::{Path, PathBuf};
 
-/// Files allowed unsafe code, relative to the repository.
+/// Files and directories allowed unsafe code, relative to the repository.
 const ALLOWED: &[&str] = &[
-    "crates/rars/src/simd.rs",
+    "crates/rars/src/unsafe_code/",
     // The `rars_positional_io` C table a native caller writes through without the GIL.
-    "crates/rars-python/src/positional_io.rs",
+    "crates/rars-python/src/unsafe_code/",
     // A counting `#[global_allocator]` forwarding to `System`.
     "crates/rars/tests/charge_covers_peak.rs",
 ];
 
-/// The modules of `simd.rs`, which are under the attribute it carries.
-const SIMD_MODULES: &str = "crates/rars/src/simd/";
-
 const CHECKER: &str = "crates/rars/tests/unsafe_code_policy.rs";
 
 #[test]
-fn only_simd_has_unsafe_code() {
+fn only_what_is_allowed_has_unsafe_code() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // The published crate carries this test but not the workspace around it.
-    if !repo.join("crates/rars/src/simd.rs").is_file() {
+    if !repo.join("crates/rars/Cargo.toml").is_file() {
         eprintln!("not in the rars repository; nothing to check");
         return;
     }
@@ -32,27 +29,25 @@ fn only_simd_has_unsafe_code() {
     for dir in ["crates", "fuzz", "scripts"] {
         rust_files(&repo.join(dir), &mut files);
     }
-    assert!(
-        files
-            .iter()
-            .any(|file| file.ends_with("crates/rars/src/simd.rs")),
-        "the walk found no sources under {}",
-        repo.display()
-    );
-
+    let mut unused = ALLOWED.to_vec();
     let mut offenders = Vec::new();
     for file in &files {
         let relative = file.strip_prefix(&repo).unwrap_or(file);
         let relative = relative.to_string_lossy().replace('\\', "/");
+        let allowed = ALLOWED
+            .iter()
+            .find(|allowed| relative.starts_with(**allowed));
+        if let Some(allowed) = allowed {
+            unused.retain(|entry| entry != allowed);
+            continue;
+        }
         // This file names what it looks for.
-        if ALLOWED.contains(&relative.as_str()) || relative == CHECKER {
+        if relative == CHECKER {
             continue;
         }
         let text = std::fs::read_to_string(file).unwrap_or_default();
         let mut lines = lifting_lines(&text);
-        if !relative.starts_with(SIMD_MODULES) {
-            lines.extend(unsafe_lines(&text));
-        }
+        lines.extend(unsafe_lines(&text));
         for line in lines {
             let shown = text.lines().nth(line - 1).unwrap_or_default().trim();
             offenders.push(format!("{relative}:{line}: {shown}"));
@@ -60,14 +55,15 @@ fn only_simd_has_unsafe_code() {
     }
     assert!(
         offenders.is_empty(),
-        "`unsafe` is confined to the files in ALLOWED: in the library, \
-         crates/rars/src/simd.rs. Only those files may use the keyword or lift \
-         the `unsafe_code` lint. Find a safe \
+        "`unsafe` is confined to ALLOWED: in the library, \
+         crates/rars/src/unsafe_code/. Only the files there may use the keyword or \
+         lift the `unsafe_code` lint. Find a safe \
          alternative (a vetted crate's safe API, as the PPMd pool uses \
-         memmap2), or make the case for a new exception in review and add the \
-         file to ALLOWED in {CHECKER}. Found:\n{}",
+         memmap2), or make the case for new `unsafe` in review and put it \
+         behind a safe function there. Found:\n{}",
         offenders.join("\n")
     );
+    assert!(unused.is_empty(), "nothing is there to allow: {unused:?}");
 }
 
 #[test]

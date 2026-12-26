@@ -155,7 +155,6 @@ mod motw;
 #[doc(hidden)]
 pub mod old_volumes;
 mod output_pipeline;
-mod simd;
 mod source;
 mod stored_copy;
 #[cfg(feature = "write")]
@@ -163,6 +162,7 @@ mod streaming;
 mod temp_file;
 pub mod timestamp;
 mod truncation;
+mod unsafe_code;
 #[doc(hidden)]
 mod volume_members;
 pub mod volume_order;
