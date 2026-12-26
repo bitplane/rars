@@ -23,7 +23,7 @@ pub(super) struct Rest {
     // How many of them it is past, and how far it is into the next; `None` until it decodes.
     // It only goes back once a member has failed, to say which part is damaged.
     at: Option<(usize, u64)>,
-    waits: HashMap<ThreadId, Vec<(VolumeId, Range<u64>)>>,
+    pub(super) waits: HashMap<ThreadId, Vec<(VolumeId, Range<u64>)>>,
 }
 
 impl Rest {

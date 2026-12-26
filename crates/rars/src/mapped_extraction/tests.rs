@@ -4525,17 +4525,13 @@ fn finishing_ends_a_decode_that_waits_and_it_can_be_done_again() {
         mapped[missing]
             .write_at(hole.end as u64, &volume[hole.end..])
             .unwrap();
-        std::thread::scope(|scope| {
-            let rest = scope.spawn(|| extraction.extract_rest());
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            assert!(!rest.is_finished());
+        let ended = while_it_waits(&extraction, || {
             extraction.finish().unwrap();
-            let error = rest.join().unwrap().unwrap_err();
-            assert!(
-                matches!(error, Error::InvalidArgument(STARVED)),
-                "{error:?}"
-            );
         });
+        assert!(
+            matches!(ended, Err(Error::InvalidArgument(STARVED))),
+            "{ended:?}"
+        );
         assert_eq!(extracted_files(&set, &extraction), Vec::<PathBuf>::new());
         assert!(extraction.extract_rest().is_err());
 
@@ -4592,13 +4588,8 @@ fn closing_ends_a_decode_that_waits() {
             for (volume, bytes) in mapped.iter().zip(&set.volumes).take(set.volumes.len() - 1) {
                 volume.write_at(0, bytes).unwrap();
             }
-            std::thread::scope(|scope| {
-                let rest = scope.spawn(|| extraction.extract_rest());
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                assert!(!rest.is_finished());
-                extraction.close(remove).unwrap();
-                assert!(rest.join().unwrap().is_err());
-            });
+            let ended = while_it_waits(&extraction, || extraction.close(remove).unwrap());
+            assert!(ended.is_err());
             assert_eq!(extracted_files(&set, &extraction), Vec::<PathBuf>::new());
             assert!(extraction.extract_rest().is_err());
             if remove {
@@ -5658,6 +5649,30 @@ fn text(len: usize, seed: u32) -> Vec<u8> {
     text
 }
 
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "never {what}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+// Whether `rest`, which is in `extract_rest`, comes to wait before it ends, while nothing is written.
+fn comes_to_wait<T>(
+    extraction: &MappedExtraction,
+    rest: &std::thread::ScopedJoinHandle<'_, T>,
+) -> bool {
+    let waits = || {
+        let state = extraction.shared.lock();
+        state
+            .rest
+            .as_ref()
+            .is_some_and(|rest| !rest.waits.is_empty())
+    };
+    until("waited or ended", || rest.is_finished() || waits());
+    !rest.is_finished()
+}
+
 // Runs `meanwhile` once an `extract_rest` on another thread waits, and returns how that ended.
 fn while_it_waits(
     extraction: &MappedExtraction,
@@ -5665,21 +5680,10 @@ fn while_it_waits(
 ) -> crate::Result<Vec<PathBuf>> {
     std::thread::scope(|scope| {
         let rest = scope.spawn(|| extraction.extract_rest());
-        let until = |millis| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(millis);
-            while !rest.is_finished() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            rest.is_finished()
-        };
-        assert!(!until(100), "did not wait");
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(meanwhile));
-        if ran.is_err() || !until(20_000) {
-            // Or the scope would wait for it for good.
-            extraction.close(false).unwrap();
-            ran.unwrap();
-            panic!("still waits");
-        }
+        let _close = CloseOnPanic(extraction);
+        assert!(comes_to_wait(extraction, &rest), "did not wait");
+        meanwhile();
+        until("ended", || rest.is_finished());
         rest.join().unwrap().map(|extracted| extracted.paths)
     })
 }
@@ -5812,6 +5816,7 @@ fn what_a_decode_cut_off_by_a_crash_staged_is_removed() {
     let mapped_only = temporaries(&set);
 
     let ended = while_it_waits(&extraction, || {
+        until("placed", || set.out().join("text.txt").exists());
         let staged = fs::read_dir(set.out()).unwrap().any(|entry| {
             let name = entry.unwrap().file_name();
             name != TEMPORARY_DIR && name.to_string_lossy().starts_with('.')
@@ -5978,15 +5983,12 @@ fn a_volume_is_read_to_its_end_whatever_larger_size_it_was_given() {
             let volume = extraction.volume(set.path(index), None, Some(size), None);
             volume.unwrap().write_at(0, bytes).unwrap();
         }
-        // Before the extraction it is for would wait.
-        let ended = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             let rest = scope.spawn(|| extraction.extract_rest());
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            let ended = rest.is_finished();
-            extraction.finish().unwrap();
-            ended && rest.join().unwrap().is_ok()
+            let _close = CloseOnPanic(&extraction);
+            assert!(!comes_to_wait(&extraction, &rest), "volume {larger}");
+            rest.join().unwrap().unwrap();
         });
-        assert!(ended, "volume {larger}");
         assert_eq!(tree(&set.out()), set.expected());
     }
 }
@@ -6009,18 +6011,16 @@ fn a_damaged_header_past_the_stop_ends_the_wait_for_it_and_extracts_once_repaire
             mapped[index]
                 .write_at(at, &[!volumes[index][at as usize]])
                 .unwrap();
-            let ended = std::thread::scope(|scope| {
+            let error = std::thread::scope(|scope| {
                 let rest = scope.spawn(|| extraction.extract_rest());
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                let ended = rest.is_finished();
-                extraction.finish().unwrap();
-                (ended, rest.join().unwrap().unwrap_err())
+                let _close = CloseOnPanic(&extraction);
+                let waits = comes_to_wait(&extraction, &rest);
+                assert!(!waits, "{version:?}, byte {at}: waits");
+                rest.join().unwrap().unwrap_err()
             });
-            assert!(ended.0, "{version:?}, byte {at}: waits");
             assert!(
-                !matches!(ended.1.root_cause(), Error::InvalidArgument(_)),
-                "{version:?}, byte {at}: {:?}",
-                ended.1
+                !matches!(error.root_cause(), Error::InvalidArgument(_)),
+                "{version:?}, byte {at}: {error:?}"
             );
             assert_eq!(extracted_files(&set, &extraction), Vec::<PathBuf>::new());
 
@@ -6166,11 +6166,7 @@ fn a_size_that_says_where_a_volume_ends_wakes_a_decode_that_waits_for_it() {
     while_it_waits(&extraction, || {
         assert!(!set.out().join("text.txt").exists());
         mapped[0].set_size(volumes[0].len() as u64).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !set.out().join("text.txt").exists() {
-            assert!(std::time::Instant::now() < deadline, "still waits");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        until("placed", || set.out().join("text.txt").exists());
         extraction.finish().unwrap();
     })
     .unwrap();
@@ -6287,6 +6283,7 @@ fn a_file_put_in_place_of_one_extracted_is_not_removed_when_a_later_one_fails() 
     }
     let theirs = set.out().join("text.txt");
     let ended = while_it_waits(&extraction, || {
+        until("placed", || theirs.exists());
         fs::write(set.out().join("new"), b"another's").unwrap();
         fs::rename(set.out().join("new"), &theirs).unwrap();
         extraction.finish().unwrap();
