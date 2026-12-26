@@ -14,6 +14,8 @@ const CHUNK: u64 = 1 << 16;
 pub(super) trait CipherIo {
     /// Writes ciphertext into the journals.
     fn keep(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
+    /// As [`keep`](Self::keep), for ciphertext rebuilt from the output, which newer may be waiting to replace.
+    fn keep_rebuilt(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
     fn read_kept(&self, at: u64, buffer: &mut [u8]) -> io::Result<()>;
     fn read_plain(&self, at: u64, buffer: &mut [u8]) -> io::Result<()>;
     fn write_plain(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
@@ -236,7 +238,7 @@ impl MemberCipher {
             }
         }
         for (range, bytes) in saves {
-            io.keep(range.start, &bytes)?;
+            io.keep_rebuilt(range.start, &bytes)?;
             self.kept.insert(range);
         }
         self.decrypted.remove(touched);

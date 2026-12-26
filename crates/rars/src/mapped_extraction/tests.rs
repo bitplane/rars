@@ -5488,6 +5488,51 @@ fn a_repair_landing_while_a_restart_checks_an_encrypted_volume_is_kept() {
     }
 }
 
+#[cfg(feature = "encryption")]
+#[test]
+fn repairs_of_neighbouring_blocks_held_over_a_restart_are_both_kept() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let member = [("only.bin", contents(60_000, 6))];
+        let case = "mapped-restart-neighbours";
+        let set = set_of(case, version, &member, 40_000, Some(PASSWORD));
+        let expected = set.expected();
+        let [first, second] = set.volumes.as_slice() else {
+            panic!("{} volumes", set.volumes.len());
+        };
+        for start in [9_000, 9_005, 9_010] {
+            // The second covers the whole of the block after the one the first ends in.
+            let repairs = [start..start + 20, start + 23..start + 60];
+            let mut damaged = second.clone();
+            for at in repairs.iter().cloned().flatten() {
+                damaged[at] ^= 0xff;
+            }
+            let _ = fs::remove_dir_all(set.out());
+            let _ = fs::remove_dir_all(set.admin());
+            {
+                let (extraction, mapped) = set.open();
+                mapped[0].write_at(0, first).unwrap();
+                mapped[1].write_at(0, &damaged).unwrap();
+                extraction.finish().unwrap();
+                extraction.close(false).unwrap();
+            }
+
+            let extraction = set.extraction();
+            let mapped = extraction.volume(set.path(1), None, None, None).unwrap();
+            for repair in repairs {
+                let bytes = &second[repair.clone()];
+                mapped.write_at(repair.start as u64, bytes).unwrap();
+            }
+            // Says where the second volume's data goes, which lets the repairs held into the output.
+            extraction.volume(set.path(0), None, None, None).unwrap();
+
+            assert!(read_back(&mapped, second.len()) == *second, "{start}");
+            let status = extraction.finish().unwrap();
+            assert_eq!(status.state, SetState::Complete, "{start}: {status:?}");
+            assert_eq!(tree(&set.out()), expected);
+        }
+    }
+}
+
 fn check_repairs_racing_a_restart(set: &Set, seeds: Range<u64>) {
     let expected = set.expected();
     let mut damaged = set.volumes.clone();
