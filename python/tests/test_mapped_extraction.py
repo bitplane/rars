@@ -228,6 +228,27 @@ def test_held_bytes_spill_past_the_budget_and_a_restart_leaves_them_out_of_recei
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
 
+@pytest.mark.parametrize("hold_budget", [None, 0])
+def test_a_stopped_set_keeps_what_it_holds_when_it_closes(tmp_path, hold_budget):
+    volumes, names = build(tmp_path, LONG[-1:], level=3, volume_size=5000)
+    extraction = rars.MappedExtraction(tmp_path / "out", tmp_path / "admin", hold_budget=hold_budget)
+    mapped = [extraction.volume(tmp_path / name) for name in names]
+    # Its first header comes first, so nothing is spilled before it has stopped.
+    order = sorted(pieces(volumes, 700, 3), key=lambda piece: piece[:2] != (0, 0))
+    items = until_it_stops(extraction, mapped, order)
+    write_all(mapped, items[: len(items) // 2])
+    extraction.close()
+
+    extraction, mapped = open_set(tmp_path, names)
+    received = sum(length for volume in mapped for _, length in volume.received())
+    assert received == sum(map(len, volumes)) - sum(len(data) for _, _, data in items[len(items) // 2 :])
+    write_all(mapped, items[len(items) // 2 :])
+    extraction.extract_rest()
+    assert extraction.status().state == "complete"
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+    extraction.close()
+
+
 def test_a_corrupt_member_fails_and_verifies_once_rewritten(tmp_path):
     volumes, names = build(tmp_path)
     with rars.RarFile(volumes[0]) as archive:

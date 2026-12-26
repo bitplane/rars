@@ -17,7 +17,7 @@ use hold::{Data, Hold};
 use journal::{Journal, Payloads, Record};
 use ranges::{RangeSet, Runs};
 use rest::Rest;
-use set_state::{completes, is_over};
+use set_state::{completes, is_for_extract_rest, is_over};
 use set_walk::{Missing, SetHeaders, SetWalk, VolumeReader, STARVED};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -593,7 +593,8 @@ impl MappedExtraction {
         Ok((id, records))
     }
 
-    /// Holds at most `bytes` of parked bytes in memory, spilling the rest to a scratch
+    /// Holds at most `bytes` of parked bytes in memory, spilling the rest to the journals once the set
+    /// has stopped for [`extract_rest`](Self::extract_rest), and before that to a scratch
     /// file beside the journals; 256 MiB unless set.
     pub fn set_hold_budget(&self, bytes: u64) {
         self.shared
@@ -789,7 +790,7 @@ impl MappedExtraction {
         Ok(extracted)
     }
 
-    /// Lets go of held bytes, which a restart reports as not received, and of a complete
+    /// Keeps the bytes held in memory in the journals, for a restart, and lets go of a complete
     /// set's journals. With `remove`, deletes temporary outputs and journals, for a
     /// download that is deleted; an unfinished set then refuses any later write or volume,
     /// and keeps nothing of one under way. What an earlier run left of a volume not added since
@@ -818,6 +819,9 @@ impl MappedExtraction {
         let mut state = self.shared.lock();
         if state.phase == Phase::Complete || (state.phase == Phase::Released && !remove) {
             return Ok(state.release(&self.shared)?);
+        }
+        if !remove {
+            state.keep_held();
         }
         state.let_go();
         if !remove {
@@ -936,8 +940,8 @@ impl MappedVolume {
         self.shared.read_volume(self.id, offset, buffer)
     }
 
-    /// Returns once every byte is in an output, the journal or held. Held bytes are lost
-    /// on a crash, and a restart leaves them out of [`received`](Self::received). An error,
+    /// Returns once every byte is in an output, the journal or held. Held bytes can be lost
+    /// on a crash, and a restart then leaves them out of [`received`](Self::received). An error,
     /// with nothing kept, once [`close`](MappedExtraction::close) has deleted an unfinished set.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), MappedWriteError> {
         match self.write(offset, data) {
@@ -1681,13 +1685,24 @@ impl Shared {
     // Only while the set is over its budget; a spill that fails stays in memory.
     fn spill(&self, id: VolumeId, serials: &[u64]) {
         let budget = self.budget.load(std::sync::atomic::Ordering::Relaxed);
+        let stopped = self.lock().stopped_for_rest();
+        if stopped {
+            self.empty_scratch_files();
+        }
         for &serial in serials {
             let spilling = {
                 let mut state = self.lock();
                 if state.memory() <= budget {
                     return;
                 }
-                match state.volumes[id.index()].hold.reserve_spill(serial) {
+                let hold = &mut state.volumes[id.index()].hold;
+                if stopped {
+                    let held = hold.runs(|run| run.serial == serial);
+                    drop(state);
+                    self.keep(id, held);
+                    continue;
+                }
+                match hold.reserve_spill(serial) {
                     Ok(Some(spilling)) => spilling,
                     _ => continue,
                 }
@@ -1698,6 +1713,33 @@ impl Shared {
             self.lock().volumes[id.index()]
                 .hold
                 .commit_spill(&spilling, wrote);
+        }
+    }
+
+    // Once a set has stopped no header will place what it holds, so its place is the journals, which a
+    // restart reads. A volume's scratch file from before that would be one more file open, too.
+    fn empty_scratch_files(&self) {
+        let mut claimed = Vec::new();
+        for (index, volume) in self.lock().volumes.iter_mut().enumerate() {
+            if volume.hold.claim_spill() {
+                claimed.push((
+                    VolumeId::from_index(index),
+                    volume.hold.runs(hold::Run::is_spilled),
+                ));
+            }
+        }
+        for (id, held) in claimed {
+            self.keep(id, held);
+            self.lock().volumes[id.index()].hold.unclaim_spill();
+        }
+    }
+
+    // Moves held runs to the journal; one that fails to stays as it was.
+    fn keep(&self, id: VolumeId, held: Vec<(Range<u64>, hold::Run)>) {
+        for (range, run) in held {
+            if let Ok(bytes) = run.bytes(&range) {
+                let _ = self.journal_bytes(id, range.start, &bytes, Some(run.serial));
+            }
         }
     }
 
@@ -3116,6 +3158,22 @@ impl State {
         self.known.iter().all(|member| member.ends)
     }
 
+    fn stopped_for_rest(&self) -> bool {
+        self.stop.as_ref().is_some_and(is_for_extract_rest)
+    }
+
+    // Moves what is held in memory to the journals, for a restart; what fails to is fetched again.
+    fn keep_held(&mut self) {
+        if !self.phase.has_journals() {
+            return;
+        }
+        for volume in &mut self.volumes {
+            for (range, run) in volume.hold.runs(|run| !run.is_spilled()) {
+                let _ = volume.keep(range, &run);
+            }
+        }
+    }
+
     fn let_go(&mut self) {
         self.unfinished.clear();
         for volume in &mut self.volumes {
@@ -3350,6 +3408,28 @@ impl VolumeState {
         self.landed(range, order, at, from);
         self.journal.flush_full()?;
         Ok(None)
+    }
+
+    // Journals the held `run` of bytes at `range`.
+    fn keep(&mut self, range: Range<u64>, run: &hold::Run) -> io::Result<()> {
+        let bytes = run.bytes(&range)?;
+        if let Some(slot) = self.journal_or_reserve(range.start, &bytes, Some(run.serial))? {
+            let at = slot.write_bytes(range.start, &bytes)?;
+            self.landed(range, slot.order(), at, Some(run.serial));
+        }
+        Ok(())
+    }
+
+    // Bytes from `start` on that wait in the journal for the rest to be extracted.
+    fn journaled_from(&self, start: u64) -> u64 {
+        let parked = self.parked.overlapping(&(start..u64::MAX)).into_iter();
+        parked
+            .flat_map(|range| self.journaled.overlapping(&range))
+            .map(|run| {
+                let held = self.hold.covered(&run);
+                run.end - run.start - held.iter().map(|part| part.end - part.start).sum::<u64>()
+            })
+            .sum()
     }
 
     // Fresh bytes replace what is held there; ones copied `from` a hold insert replace only that.

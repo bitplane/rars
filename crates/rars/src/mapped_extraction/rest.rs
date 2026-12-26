@@ -108,7 +108,12 @@ impl State {
         self.of_set()
             .map(|id| {
                 let from = read.get(&id).copied().unwrap_or(0);
-                self.volumes[id.index()].hold.len_from(from)
+                let volume = &self.volumes[id.index()];
+                let mut held = volume.hold.len_from(from);
+                if self.stopped_for_rest() {
+                    held += volume.journaled_from(from);
+                }
+                held
             })
             .sum()
     }

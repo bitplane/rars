@@ -2529,6 +2529,100 @@ fn a_restart_after_a_drop_reports_held_ranges_as_not_received() {
 }
 
 #[test]
+fn what_a_stopped_set_holds_is_kept_over_a_restart() {
+    // Hex, so every member is compressed and the set stops at its first header.
+    let hex = |seed| -> Vec<u8> {
+        let digits = contents(6000, seed).into_iter();
+        digits
+            .flat_map(|byte| format!("{byte:02x}").into_bytes())
+            .collect()
+    };
+    let members = [("a.txt", hex(1)), ("b.txt", hex(2)), ("c.txt", hex(3))];
+    let solid = |builder: crate::Builder| builder.store(false).solid(true);
+    let compressed = |builder: crate::Builder| builder.store(false);
+    for (kind, volumes) in [
+        (
+            "rar5",
+            build(ArchiveVersion::Rar50, &members, 3000, compressed),
+        ),
+        (
+            "rar5 solid",
+            build(ArchiveVersion::Rar50, &members, 3000, solid),
+        ),
+        (
+            "rar4",
+            build(ArchiveVersion::Rar29, &members, 3000, compressed),
+        ),
+    ] {
+        for (budget, closed) in [
+            (DEFAULT_HOLD_BUDGET, true),
+            (2000, true),
+            (2000, false),
+            (0, false),
+        ] {
+            let case = format!("{kind}, budget {budget}, closed {closed}");
+            let set = Set::new("mapped-rest-restart", volumes.clone(), names(&volumes));
+            // Its first header comes after some of every volume.
+            let mut order = shuffled(pieces(&volumes, 400), 9);
+            let header = order
+                .iter()
+                .position(|&(volume, start, _)| (volume, start) == (0, 0));
+            order.swap(header.unwrap(), volumes.len() * 2);
+            let (first, second) = order.split_at(order.len() * 2 / 3);
+            {
+                let (extraction, mapped) = set.open();
+                extraction.set_hold_budget(budget);
+                set.write(&mapped, first);
+                assert!(extraction.shared.lock().memory() <= budget, "{case}");
+                assert_eq!(
+                    (0..volumes.len()).find_map(|index| spill_len(&set, index)),
+                    None,
+                    "{case}"
+                );
+                std::thread::scope(|scope| {
+                    let rest = scope.spawn(|| extraction.extract_rest());
+                    if closed {
+                        extraction.close(false).unwrap();
+                    } else {
+                        extraction.finish().unwrap();
+                    }
+                    assert!(rest.join().unwrap().is_err(), "{case}");
+                });
+            }
+
+            let (extraction, mapped) = set.open();
+            let received = received_sets(&mapped);
+            let lost: u64 = first
+                .iter()
+                .flat_map(|&(volume, start, len)| received[volume].split(start..start + len as u64))
+                .filter(|(_, kept)| !kept)
+                .map(|(part, _)| part.end - part.start)
+                .sum();
+            let bound = if closed { 0 } else { budget };
+            assert!(lost <= bound, "{case}: {lost} bytes lost");
+            set.write_unreceived(&mapped, first);
+            assert!(extraction.status().held > 0, "{case}");
+            set.write(&mapped, second);
+            for (index, bytes) in volumes.iter().enumerate() {
+                assert!(
+                    read_back(&mapped[index], bytes.len()) == *bytes,
+                    "{case}: volume {index}"
+                );
+            }
+            extraction.extract_rest().unwrap();
+            let status = extraction.status();
+            assert_eq!(
+                (status.state, status.held),
+                (SetState::Complete, 0),
+                "{case}"
+            );
+            assert_eq!(tree(&set.out()), set.expected(), "{case}");
+            assert_eq!(set.volume_files_left(), 0, "{case}");
+        }
+    }
+}
+
+#[test]
 fn held_and_spilled_bytes_read_back_and_are_extracted_past_a_stop() {
     for budget in [DEFAULT_HOLD_BUDGET, 0] {
         let volumes = build(ArchiveVersion::Rar50, &mixed_members(), 3000, |builder| {

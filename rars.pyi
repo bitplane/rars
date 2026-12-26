@@ -183,8 +183,7 @@ class MappedEventKind(str, Enum):
     """Its output keeps its temporary name, for a repair to write into; `failure` says why.
     Once repaired it is verified by the next `events()`, `status()` or `finish()`."""
     STOPPED = "stopped"
-    """The set stopped being mapped; bytes past `stop` are held for `extract_rest()`, so a
-    restart has to fetch them again."""
+    """The set stopped being mapped; bytes past `stop` are held for `extract_rest()`."""
     RESUMED = "resumed"
     """A damaged header was written again and passes, so mapping carries on."""
 
@@ -878,13 +877,14 @@ class MappedExtraction:
     for the download's state, or `directory/.rars-mapped` without one; nothing is written
     at a volume's path. Bytes that arrive before the headers that place them are held in
     memory, up to `hold_budget` bytes (256 MiB by default), and spilled past it to a
-    scratch file per volume in `admin`. Outputs keep temporary names
-    under `directory/.rars-mapped` until their checksum passes. Creating one again with
-    the same directories and volume paths replays the journals and carries on after a
-    restart; held bytes are lost then, and each volume's `received()` says what to fetch
-    again. The journals are deleted once the set is complete, or after `finish()` not
-    until `close()`, so a repair can read the volumes back. Every method may be
-    called from any thread; none relies on the GIL.
+    scratch file per volume in `admin`, or to the journals once the set has stopped.
+    Outputs keep temporary names under `directory/.rars-mapped` until their checksum
+    passes. Creating one again with the same directories and volume paths replays the
+    journals and carries on after a restart. `close()` keeps the bytes held in memory for
+    it too, which a crash loses, as either does what is in a scratch file; each volume's
+    `received()` says what to fetch again. The journals are deleted once the set is
+    complete, or after `finish()` not until `close()`, so a repair can read the volumes
+    back. Every method may be called from any thread; none relies on the GIL.
 
     `password` decrypts AES-encrypted members and headers. Without it, or with one a RAR 5
     check value refuses, a header-encrypted set stops with `MappedStopKind.HEADER_ENCRYPTION`
@@ -968,8 +968,8 @@ class MappedVolume:
         raises `ValueError`. Headers that disagree stop the set with `VOLUME_SIZE`."""
     def write(self, data: Buffer, offset: int) -> int:
         """Writes all of `data` at `offset` in the volume and returns its length once every
-        byte is in an output, the journal or held. Held bytes are lost on a crash and
-        left out of `received()` after a restart. A failed write raises `MappedWriteError`,
+        byte is in an output, the journal or held. Held bytes can be lost on a crash, and are
+        then left out of `received()` after a restart. A failed write raises `MappedWriteError`,
         which names what did not land."""
     def read(self, offset: int, length: int) -> bytes:
         """The volume's bytes as received, for PAR2: member data from the outputs and the
