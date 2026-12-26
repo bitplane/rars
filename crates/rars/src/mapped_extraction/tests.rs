@@ -6090,6 +6090,44 @@ fn an_encrypted_header_damaged_anywhere_past_the_stop_is_read_again_once_repaire
 }
 
 #[test]
+fn a_damaged_signature_is_read_again_once_repaired() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        let volumes = build(version, &arriving_members(), 1500, |builder| {
+            builder.store(false)
+        });
+        let names = volume_names(version, &volumes);
+        let set = Set::new("mapped-signature", volumes.clone(), names);
+        let expected = set.expected();
+        // The low bit of byte 6 is all that tells one family's signature from the other's.
+        let flips = (0..7).flat_map(|at| [(at, 1), (at, 0x80)]);
+        for (at, flip) in flips {
+            for index in [0, volumes.len() - 1] {
+                let (extraction, mapped) = set.open();
+                let mut damaged = volumes.clone();
+                damaged[index][at] ^= flip;
+                for (volume, bytes) in mapped.iter().zip(&damaged) {
+                    volume.write_at(0, bytes).unwrap();
+                }
+                extraction.finish().unwrap();
+                let ended = extraction.extract_rest();
+                assert!(ended.is_err(), "{version:?}, byte {at}, {flip}");
+
+                mapped[index]
+                    .write_at(at as u64, &volumes[index][at..=at])
+                    .unwrap();
+                let ended = extraction.extract_rest();
+
+                assert!(ended.is_ok(), "{version:?}, byte {at}, {flip}: {ended:?}");
+                assert_eq!(extraction.status().state, SetState::Complete);
+                assert_eq!(tree(&set.out()), expected);
+                extraction.close(false).unwrap();
+                fs::remove_dir_all(set.out()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn a_damaged_header_repaired_before_the_decode_comes_to_it_is_no_error() {
     let volumes = build(ArchiveVersion::Rar50, &arriving_members(), 800, |builder| {
         builder.store(false)
