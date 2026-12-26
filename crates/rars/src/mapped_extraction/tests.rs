@@ -5786,6 +5786,46 @@ fn a_file_put_in_place_of_one_a_crash_left_is_never_removed() {
 }
 
 #[test]
+fn an_output_begun_before_a_restart_that_the_map_now_stops_before_is_removed() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        for finish in [false, true] {
+            let volumes = build(version, &arriving_members(), 1500, |builder| {
+                builder.store(false)
+            });
+            let names = volume_names(version, &volumes);
+            let set = Set::new("mapped-rest-begun", volumes.clone(), names);
+            {
+                let (extraction, mapped) = set.open();
+                mapped[0].write_at(0, &volumes[0]).unwrap();
+                extraction.close(false).unwrap();
+            }
+            assert_eq!(temporaries(&set), 1);
+            // As another set's in the same directory is named.
+            let theirs = set.out().join(TEMPORARY_DIR).join("0123456789abcdef-14");
+            fs::write(&theirs, b"another set's").unwrap();
+
+            let extraction = set.extraction();
+            // Last first, so the map stops before it knows the member begun.
+            for (index, bytes) in volumes.iter().enumerate().rev() {
+                let volume = extraction.volume(set.path(index), None, None, None);
+                volume.unwrap().write_at(0, bytes).unwrap();
+            }
+            if finish {
+                extraction.finish().unwrap();
+            }
+            let paths = extraction.extract_rest().unwrap().paths;
+            assert!(paths.contains(&set.out().join("first.bin")));
+            assert_eq!(extraction.status().state, SetState::Complete);
+            extraction.close(false).unwrap();
+
+            assert_eq!(temporaries(&set), 1, "{version:?}, {finish}");
+            assert!(theirs.exists());
+            assert_eq!(tree(&set.out()), set.expected());
+        }
+    }
+}
+
+#[test]
 fn what_a_decode_cut_off_by_a_crash_staged_is_removed() {
     let volumes = build(
         ArchiveVersion::Rar50,

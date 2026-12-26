@@ -834,7 +834,7 @@ impl MappedExtraction {
         for output in state.outputs.values_mut() {
             output.file = None;
         }
-        state.remove_temporaries(&self.shared)?;
+        state.remove_temporaries(&self.shared, |_| true)?;
         for volume in &mut state.volumes {
             volume.hold.remove()?;
             volume.journal.remove()?;
@@ -3231,9 +3231,12 @@ impl State {
     }
 
     // By name, as an earlier run may have left some for members this one has not learned of.
-    fn remove_temporaries(&self, shared: &Shared) -> io::Result<()> {
-        let volumes = self.volumes.iter();
-        let journals: HashSet<String> = volumes.map(|volume| volume.journal.identity()).collect();
+    fn remove_temporaries(&self, shared: &Shared, of: impl Fn(VolumeId) -> bool) -> io::Result<()> {
+        let journals: HashSet<String> = (0..self.volumes.len())
+            .map(VolumeId::from_index)
+            .filter(|&id| of(id))
+            .map(|id| self.volumes[id.index()].journal.identity())
+            .collect();
         let entries = match once_gone(|| fs::read_dir(&shared.temporary)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             entries => entries?,
@@ -3269,6 +3272,8 @@ impl State {
     fn release(&mut self, shared: &Shared) -> io::Result<()> {
         self.remove_link_data()?;
         self.remove_rest(shared)?;
+        // Not a stray volume's, which may be another set's.
+        self.remove_temporaries(shared, |id| self.is_taken(id))?;
         self.unfinished.clear();
         for index in 0..self.volumes.len() {
             // Another extraction may have made a journal of the same name since the set's own went.
