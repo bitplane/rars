@@ -5830,6 +5830,77 @@ fn a_file_put_in_place_of_one_a_crash_left_is_never_removed() {
     assert_eq!(tree(&set.out()), set.expected());
 }
 
+fn check_volumes_read_back_after_extract_rest(version: ArchiveVersion, password: Option<&[u8]>) {
+    let mut members = vec![("a.bin", contents(300, 9))];
+    members.extend(arriving_members());
+    let volumes = build(version, &members, 1500, |builder| {
+        builder.store(false).password(password.map(<[u8]>::to_vec))
+    });
+    let names = volume_names(version, &volumes);
+    let mut set = Set::new("mapped-rest-read-back", volumes, names);
+    set.password = password.map(<[u8]>::to_vec);
+    let (expected, volumes) = (set.expected(), &set.volumes);
+    let last = volumes.len() - 1;
+    let first = set.out().join("first.bin");
+    // Of `a.bin`, which keeps the set open.
+    let hole = 200..264;
+    for completes in [true, false] {
+        let (extraction, mapped) = set.open();
+        mapped[0].write_at(0, &volumes[0][..hole.start]).unwrap();
+        mapped[0]
+            .write_at(hole.end as u64, &volumes[0][hole.end..])
+            .unwrap();
+        // The last comes early, so the map stops before it knows where `first.bin` ends.
+        for index in [1, last].into_iter().chain(2..last) {
+            mapped[index].write_at(0, &volumes[index]).unwrap();
+        }
+        let status = extraction.status();
+        let known = status
+            .members
+            .iter()
+            .find(|m| m.member.name == b"first.bin");
+        assert!(!known.unwrap().member.ends);
+
+        extraction.extract_rest().unwrap();
+
+        assert_eq!(extraction.status().state, SetState::Waiting);
+        assert_eq!(temporaries(&set), 1, "only that of `a.bin`");
+        for (index, bytes) in volumes.iter().enumerate() {
+            let mut read = read_back(&mapped[index], bytes.len());
+            if index == 0 {
+                read[hole.clone()].copy_from_slice(&bytes[hole.clone()]);
+            }
+            assert!(read == *bytes, "{version:?}, volume {index}");
+        }
+        if completes {
+            mapped[0]
+                .write_at(hole.start as u64, &volumes[0][hole.clone()])
+                .unwrap();
+            assert_eq!(extraction.status().state, SetState::Complete);
+            assert_eq!(tree(&set.out()), expected);
+        }
+        extraction.close(true).unwrap();
+        assert_eq!(fs::read(&first).unwrap(), contents(5000, 30));
+        assert_eq!(temporaries(&set), 0);
+        fs::remove_dir_all(set.out()).unwrap();
+    }
+}
+
+#[test]
+fn volumes_read_back_after_extract_rest_took_over_a_member_mapped_in_part() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        check_volumes_read_back_after_extract_rest(version, None);
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn volumes_read_back_after_extract_rest_took_over_an_encrypted_member_mapped_in_part() {
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        check_volumes_read_back_after_extract_rest(version, Some(PASSWORD));
+    }
+}
+
 #[test]
 fn what_a_decode_cut_off_by_a_crash_staged_is_removed() {
     let volumes = build(
