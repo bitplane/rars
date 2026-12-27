@@ -308,6 +308,8 @@ struct VolumeState {
 struct Claim {
     range: Range<u64>,
     crc: u32,
+    // Its place in the journal.
+    order: u64,
     // Bytes the journal held here before the claim, kept in case the output lost it.
     fallback: Vec<Range<u64>>,
 }
@@ -1028,7 +1030,7 @@ impl MappedVolume {
         };
         let landing = Arc::clone(&shared.lock().volumes[id.index()].landing);
         let _landing = landing.read().expect("mapped extraction lock poisoned");
-        let (segments, generations, large, held_before) = {
+        let (segments, generations, large, held_before, kept_before) = {
             let mut state = shared.lock();
             if state.is_released(id) {
                 return self.after_release(&state, offset..offset + len);
@@ -1061,7 +1063,9 @@ impl MappedVolume {
                     large.push((run, slot));
                 }
             }
-            (segments, generations, large, volume.hold.last_serial())
+            let held_before = volume.hold.last_serial();
+            let kept_before = volume.journal.next_order();
+            (segments, generations, large, held_before, kept_before)
         };
         let mut landed = Vec::new();
         for (run, slot) in large {
@@ -1103,6 +1107,7 @@ impl MappedVolume {
         }
         for range in placed {
             volume.hold.release_until(&range, held_before);
+            volume.outdate(&range, kept_before);
         }
         for range in unplaced {
             let volume = &mut state.volumes[id.index()];
@@ -1548,6 +1553,7 @@ impl Shared {
                 volume.claims.push(Claim {
                     range: range.clone(),
                     crc: *crc,
+                    order: *order,
                     fallback: fallback.ranges(),
                 });
             }
@@ -1949,7 +1955,7 @@ impl Shared {
             let end = range.end.min(pos + COPY_CHUNK);
             let landing = Arc::clone(&self.lock().volumes[volume.index()].landing);
             let _landing = landing.write().expect("mapped extraction lock poisoned");
-            let (sources, held, segments, generations) = {
+            let (sources, held, segments, generations, kept_before) = {
                 let mut state = self.lock();
                 let state = &mut *state;
                 let volume_state = &mut state.volumes[volume.index()];
@@ -1976,7 +1982,8 @@ impl Shared {
                     .iter()
                     .map(|segment| state.generation(segment))
                     .collect();
-                (sources, held, segments, generations)
+                let kept_before = state.volumes[volume.index()].journal.next_order();
+                (sources, held, segments, generations, kept_before)
             };
             let mut bytes = vec![0; (end - pos) as usize];
             self.read_all(&sources, pos, &mut bytes)
@@ -2033,10 +2040,11 @@ impl Shared {
                 }
             }
             let mut state = self.lock();
-            let hold = &mut state.volumes[volume.index()].hold;
+            let volume_state = &mut state.volumes[volume.index()];
             for part in &written {
                 for (overlap, serial) in from_hold(part) {
-                    hold.release(&overlap, serial);
+                    volume_state.hold.release(&overlap, serial);
+                    volume_state.outdate(&overlap, kept_before);
                 }
             }
             for part in unplaced {
@@ -2121,6 +2129,9 @@ impl Shared {
             {
                 let volume = &mut state.volumes[id.index()];
                 volume.placed.insert(claim.range.clone(), ());
+                if encrypted.is_none() {
+                    volume.outdate(&claim.range, claim.order);
+                }
                 return true;
             }
             let file = state.output_file(self, member, false);
@@ -2157,6 +2168,10 @@ impl Shared {
             if intact {
                 let volume = &mut state.volumes[id.index()];
                 volume.placed.insert(claim.range.clone(), ());
+                // An encrypted member's ciphertext is rebuilt from what is kept of it.
+                if encrypted.is_none() {
+                    volume.outdate(&claim.range, claim.order);
+                }
             }
             if !intact {
                 state.writer_done(target);
@@ -3483,6 +3498,13 @@ impl VolumeState {
         }
         self.kept.insert(range.clone(), order, at);
         self.journaled.insert(range);
+    }
+
+    // An output has newer bytes for `range` than records placed before `order`, which nothing is to copy over them.
+    fn outdate(&mut self, range: &Range<u64>, order: u64) {
+        for older in self.kept.let_go_older(range, order) {
+            self.journaled.remove(older);
+        }
     }
 
     // The run of held or journaled bytes from `start`, cut at `end`.
