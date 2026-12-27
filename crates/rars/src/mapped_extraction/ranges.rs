@@ -5,6 +5,26 @@ use std::ops::Range;
 #[derive(Debug, Default, Clone)]
 pub(super) struct RangeSet(BTreeMap<u64, u64>);
 
+/// `ranges` in order, those that overlap or touch as one. Inserting them in a [`RangeSet`] one at a time looks through all those before each.
+pub(super) fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    ranges.sort_by_key(|range| range.start);
+    ranges.dedup_by(|next, last| {
+        let touches = next.start <= last.end;
+        if touches {
+            last.end = last.end.max(next.end);
+        }
+        touches
+    });
+    ranges
+}
+
+impl From<Vec<Range<u64>>> for RangeSet {
+    fn from(ranges: Vec<Range<u64>>) -> Self {
+        let ranges = merged(ranges).into_iter();
+        Self(ranges.map(|range| (range.start, range.end)).collect())
+    }
+}
+
 impl RangeSet {
     pub(super) fn insert(&mut self, range: Range<u64>) {
         if range.start >= range.end {
@@ -189,6 +209,33 @@ impl<T: Advance> Runs<T> {
         self.0
             .iter()
             .map(|(&start, (end, held))| (start..*end, held))
+    }
+
+    /// Where what is held from `pos` on, without a gap, ends, cut at `end`; `pos` when nothing is held there.
+    pub(super) fn run_to(&self, pos: u64, end: u64) -> u64 {
+        let mut to = pos;
+        let from = self.first_from(pos).unwrap_or(pos);
+        for (&start, &(stop, _)) in self.0.range(from..end) {
+            if start > to {
+                break;
+            }
+            to = stop.min(end);
+        }
+        to
+    }
+
+    /// The held parts of `range`, those that touch as one.
+    pub(super) fn covered(&self, range: &Range<u64>) -> Vec<Range<u64>> {
+        let from = self.first_from(range.start).unwrap_or(range.start);
+        let mut covered: Vec<Range<u64>> = Vec::new();
+        for (&start, &(stop, _)) in self.0.range(from..range.end) {
+            let run = start.max(range.start)..stop.min(range.end);
+            match covered.last_mut() {
+                Some(last) if last.end == run.start => last.end = run.end,
+                _ => covered.push(run),
+            }
+        }
+        covered
     }
 
     // Where a run over `pos` that starts before it starts.

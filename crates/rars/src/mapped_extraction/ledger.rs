@@ -1,4 +1,4 @@
-use super::ranges::{RangeSet, Runs};
+use super::ranges::{merged, RangeSet, Runs};
 use super::{read_sources, Source};
 use hold::{Data, Hold};
 use journal::{Journal, Payloads};
@@ -19,7 +19,6 @@ pub(super) use journal::{Record, Recorded, Slot};
 pub(super) struct Ledger {
     journal: Journal,
     // Bytes kept in the journal, and where.
-    journaled: RangeSet,
     kept: Payloads,
     // Bytes no header placed when they arrived.
     hold: Hold,
@@ -70,7 +69,6 @@ impl Ledger {
         let (journal, records) = Journal::open(journal)?;
         let ledger = Self {
             journal,
-            journaled: RangeSet::default(),
             kept: Payloads::default(),
             hold: Hold::new(spill)?,
             placed: Runs::default(),
@@ -97,7 +95,7 @@ impl Ledger {
                 Record::Placed { range, crc } => placed.push((order, range, crc)),
             }
         }
-        for range in self.journaled.ranges() {
+        for range in self.journaled(&(0..u64::MAX)) {
             self.parked.insert(range);
         }
         for (index, (order, range, crc)) in placed.iter().enumerate() {
@@ -233,7 +231,8 @@ impl Ledger {
         source: impl Fn(u64) -> Option<Source>,
     ) {
         for run in written {
-            for (piece, journaled) in self.journaled.split(run) {
+            let kept = RangeSet::from(self.kept.covered(&run));
+            for (piece, journaled) in kept.split(run) {
                 if journaled {
                     continue;
                 }
@@ -345,15 +344,12 @@ impl Ledger {
             #[cfg(feature = "encryption")]
             Origin::Rebuilt => {}
         }
-        self.kept.insert(range.clone(), order, at);
-        self.journaled.insert(range);
+        self.kept.insert(range, order, at);
     }
 
     // An output has newer bytes for `range` than records placed before `order`, which nothing is to copy over them.
     fn outdate(&mut self, range: &Range<u64>, order: u64) {
-        for older in self.kept.let_go_older(range, order) {
-            self.journaled.remove(older);
-        }
+        self.kept.let_go_older(range, order);
     }
 
     pub(super) fn memory(&self) -> u64 {
@@ -425,14 +421,14 @@ impl Ledger {
 
     /// The parts of `range` the journal has.
     pub(super) fn journaled(&self, range: &Range<u64>) -> Vec<Range<u64>> {
-        self.journaled.overlapping(range)
+        self.kept.covered(range)
     }
 
     /// Bytes from `start` on that wait in the journal for the rest to be extracted.
     pub(super) fn journaled_from(&self, start: u64) -> u64 {
         let parked = self.parked.overlapping(&(start..u64::MAX)).into_iter();
         parked
-            .flat_map(|range| self.journaled.overlapping(&range))
+            .flat_map(|range| self.journaled(&range))
             .map(|run| {
                 let held = self.hold.covered(&run);
                 run.end - run.start - held.iter().map(|part| part.end - part.start).sum::<u64>()
@@ -441,19 +437,16 @@ impl Ledger {
     }
 
     /// What the journal and outputs have.
-    pub(super) fn received(&self) -> RangeSet {
-        let mut received = self.journaled.clone();
-        for (range, ()) in self.placed.iter() {
-            received.insert(range);
-        }
-        received
+    pub(super) fn received(&self) -> Vec<Range<u64>> {
+        let mut received = self.kept.covered(&(0..u64::MAX));
+        received.extend(self.placed.covered(&(0..u64::MAX)));
+        merged(received)
     }
 
     /// Where the held or the journaled run from `pos` ends, whichever is longer, cut at `end`; `pos` when neither is there.
     pub(super) fn run_to(&self, pos: u64, end: u64) -> u64 {
         let held = self.hold.held_to(pos, end);
-        let journaled = self.journaled.run_from(pos, end);
-        journaled.map_or(held, |run| held.max(run.end))
+        held.max(self.kept.held_to(pos, end))
     }
 
     /// The run of held or journaled bytes from `start`, cut at `end`.

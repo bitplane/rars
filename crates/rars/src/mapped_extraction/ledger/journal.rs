@@ -406,13 +406,21 @@ impl Payloads {
             .collect()
     }
 
-    /// Lets go of the parts of `range` held by records placed before `order`, which it returns.
-    pub(super) fn let_go_older(&mut self, range: &Range<u64>, order: u64) -> Vec<Range<u64>> {
-        let older = self.older_than(range, order);
-        for part in &older {
-            self.0.cut(part);
+    /// Lets go of the parts of `range` held by records placed before `order`.
+    pub(super) fn let_go_older(&mut self, range: &Range<u64>, order: u64) {
+        for part in self.older_than(range, order) {
+            self.0.cut(&part);
         }
-        older
+    }
+
+    /// The parts of `range` the journal holds.
+    pub(super) fn covered(&self, range: &Range<u64>) -> Vec<Range<u64>> {
+        self.0.covered(range)
+    }
+
+    /// Where the run the journal holds from `pos` ends, cut at `end`; `pos` when it holds none.
+    pub(super) fn held_to(&self, pos: u64, end: u64) -> u64 {
+        self.0.run_to(pos, end)
     }
 
     /// `range` cut into the journal runs that hold it, `None` where nothing does.

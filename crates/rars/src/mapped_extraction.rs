@@ -14,7 +14,7 @@ use files::{
     remove_if_present, reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
 };
 use ledger::{Claim, Ledger, Origin, Record, Run};
-use ranges::RangeSet;
+use ranges::{merged, RangeSet};
 use rest::Rest;
 use set_state::{completes, is_for_extract_rest, is_over};
 use set_walk::{Missing, SetHeaders, SetWalk, VolumeReader, STARVED};
@@ -951,7 +951,7 @@ impl MappedVolume {
     /// The volume ranges whose bytes are kept, in the journal or an output: what a
     /// downloader need not fetch again after a restart. Held bytes are not among them.
     pub fn received(&self) -> Vec<Range<u64>> {
-        self.shared.lock().received(self.id).ranges()
+        self.shared.lock().received(self.id)
     }
 
     /// The volume as received, for PAR2 to verify; zeros where nothing landed, and an error off member data once the journals are gone.
@@ -3195,10 +3195,8 @@ impl State {
     // Every byte of a volume that is kept or held.
     fn arrived(&self, id: VolumeId) -> RangeSet {
         let mut arrived = self.received(id);
-        for held in self.volumes[id.index()].ledger.held().ranges() {
-            arrived.insert(held);
-        }
-        arrived
+        arrived.extend(self.volumes[id.index()].ledger.held().ranges());
+        arrived.into()
     }
 
     fn is(&self, member: MemberId, state: &OutputState) -> bool {
@@ -3389,7 +3387,7 @@ impl State {
     }
 
     // What the journal and outputs keep of a volume, members put in place included.
-    fn received(&self, id: VolumeId) -> RangeSet {
+    fn received(&self, id: VolumeId) -> Vec<Range<u64>> {
         let mut received = self.volumes[id.index()].ledger.received();
         for member in &self.known {
             if !self
@@ -3400,10 +3398,10 @@ impl State {
                 continue;
             }
             for part in member.parts.iter().filter(|part| part.volume == id) {
-                received.insert(part.volume_offset..part.volume_offset + part.len);
+                received.push(part.volume_offset..part.volume_offset + part.len);
             }
         }
-        received
+        merged(received)
     }
 }
 

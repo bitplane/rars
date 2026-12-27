@@ -184,19 +184,11 @@ impl Hold {
 
     /// Where the held run from `pos` ends, cut at `end`; `pos` when nothing is held there.
     pub(super) fn held_to(&self, pos: u64, end: u64) -> u64 {
-        let held = self.runs.overlapping(&(pos..end)).into_iter();
-        held.fold(
-            pos,
-            |to, (run, _)| if run.start == to { run.end } else { to },
-        )
+        self.runs.run_to(pos, end)
     }
 
     pub(super) fn ranges(&self) -> RangeSet {
-        let mut ranges = RangeSet::default();
-        for (run, _) in self.runs.iter() {
-            ranges.insert(run);
-        }
-        ranges
+        self.runs.covered(&(0..u64::MAX)).into()
     }
 
     /// Lets go of `range` where the insert `serial` still holds it.
