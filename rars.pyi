@@ -886,6 +886,10 @@ class MappedExtraction:
     complete, or after `finish()` not until `close()`, so a repair can read the volumes
     back. Every method may be called from any thread; none relies on the GIL.
 
+    With `keep_journals`, a complete set keeps its journals until `close(remove=True)`, so its
+    volumes still read back whole, after a restart too, which is to be given the same. Those
+    of a compressed set are as large as its volumes.
+
     `password` decrypts AES-encrypted members and headers. Without it, or with one a RAR 5
     check value refuses, a header-encrypted set stops with `MappedStopKind.HEADER_ENCRYPTION`
     and an encrypted member fails with `MemberFailureKind.PASSWORD`. RAR 2.9-4 records no
@@ -902,6 +906,7 @@ class MappedExtraction:
         hold_budget: int | None = None,
         restore_times: bool = True,
         restore_modes: bool = True,
+        keep_journals: bool = False,
     ) -> Self: ...
     def volume(
         self,
@@ -941,10 +946,10 @@ class MappedExtraction:
         equal to the same member's from this extraction. Its `host_os` is None; use
         `file_attr_kind`."""
     def close(self, remove: bool = False) -> None:
-        """Lets go of held bytes, and of the journals of a complete set. With `remove`,
-        deletes the temporary outputs and every journal, for a download that is deleted;
-        outputs already verified stay, as does what an earlier run left of a volume not
-        added since. Otherwise leaves the rest for a restart, or for a later
+        """Lets go of held bytes, and of the journals of a complete set not told to keep
+        them. With `remove`, deletes the temporary outputs and every journal, for a download
+        that is deleted; outputs already verified stay, as does what an earlier run left of a
+        volume not added since. Otherwise leaves the rest for a restart, or for a later
         `close(remove=True)` to delete. Closing again carries on with a close that failed.
         Any other call on it or its volumes then raises `ValueError`."""
     def __enter__(self) -> Self: ...
