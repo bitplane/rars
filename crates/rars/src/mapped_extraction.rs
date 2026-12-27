@@ -13,9 +13,8 @@ use files::{
     create_at, make_dir, make_private, once_gone, read_at, remove_dir_if_present,
     remove_if_present, reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
 };
-use hold::{Data, Hold};
-use journal::{Journal, Payloads, Record};
-use ranges::{RangeSet, Runs};
+use ledger::{Claim, Ledger, Origin, Record, Run};
+use ranges::RangeSet;
 use rest::Rest;
 use set_state::{completes, is_for_extract_rest, is_over};
 use set_walk::{Missing, SetHeaders, SetWalk, VolumeReader, STARVED};
@@ -24,7 +23,7 @@ use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 pub use rest::RestStatus;
 pub use set_state::SetState;
@@ -165,18 +164,6 @@ enum Kept {
     Yes,
 }
 
-// Where bytes kept in a journal come from, which says what is held there that they replace.
-#[derive(Clone, Copy)]
-enum Origin {
-    // A write: all of it.
-    Written,
-    // The hold insert of this serial: only that.
-    Held(u64),
-    // Rebuilt from an output: nothing, as what is held is yet to be copied over that.
-    #[cfg(feature = "encryption")]
-    Rebuilt,
-}
-
 struct Shared {
     out_dir: PathBuf,
     admin: PathBuf,
@@ -284,38 +271,13 @@ impl Phase {
 
 struct VolumeState {
     path: PathBuf,
-    journal: Journal,
+    ledger: Ledger,
     size: Option<u64>,
     furthest: u64,
-    // Bytes kept in the journal, and where.
-    journaled: RangeSet,
-    kept: Payloads,
-    // Bytes no header placed when they arrived.
-    hold: Hold,
-    // Member data whose output holds it, a run for each record that vouches for it.
-    placed: Runs<()>,
-    // Received bytes not placeable when registered, and not copied out since.
-    parked: RangeSet,
-    // Member data a run before a restart placed, waiting for the map to place it again.
-    claims: Vec<Claim>,
-    // The ranges of claims not checked yet. A write there is held until they are, as it would spoil what they are checked against.
-    unchecked: Vec<Range<u64>>,
-    // Held for reading by a write, and for writing by what copies older bytes or moves them to the journal, where they would pass for newer than a write under way. Taken before `state`.
-    landing: Arc<RwLock<()>>,
     // `volume` failed to take it in, so asking for it again is no second volume of its name.
     untaken: bool,
     // Why the rest was extracted without it, as far as its headers have said.
     left_out: Option<LeftOutReason>,
-}
-
-// A placed record replayed from a journal.
-struct Claim {
-    range: Range<u64>,
-    crc: u32,
-    // Its place in the journal.
-    order: u64,
-    // Bytes the journal held here before the claim, kept in case the output lost it.
-    fallback: Vec<Range<u64>>,
 }
 
 #[derive(Default)]
@@ -592,13 +554,13 @@ impl MappedExtraction {
             }
             state.journal_free(journal_path)?;
         }
-        let (mut journal, records) = self
+        let spill = self.shared.admin_path(path, SPILL_SUFFIX)?;
+        let (mut ledger, records) = self
             .shared
-            .create_at(journal_path, || Journal::open(journal_path))?;
-        let hold = Hold::new(self.shared.admin_path(path, SPILL_SUFFIX)?)?;
+            .create_at(journal_path, || Ledger::open(journal_path, spill.clone()))?;
         let mut state = self.shared.lock();
         if state.is_removed() {
-            journal.remove()?;
+            ledger.remove()?;
             let _ = fs::remove_dir(&self.shared.temporary);
             return Err(removed().into());
         }
@@ -608,17 +570,9 @@ impl MappedExtraction {
         }
         state.volumes.push(VolumeState {
             path: path.to_path_buf(),
-            journal,
+            ledger,
             size,
             furthest: 0,
-            journaled: RangeSet::default(),
-            kept: Payloads::default(),
-            hold,
-            placed: Runs::default(),
-            parked: RangeSet::default(),
-            claims: Vec::new(),
-            unchecked: Vec::new(),
-            landing: Arc::default(),
             untaken: false,
             left_out: None,
         });
@@ -879,7 +833,7 @@ impl MappedExtraction {
             false => {
                 let state = self.shared.lock();
                 let volumes = state.volumes.iter();
-                volumes.map(|volume| Arc::clone(&volume.landing)).collect()
+                volumes.map(|volume| volume.ledger.landing()).collect()
             }
         };
         let _landings: Vec<_> = volumes
@@ -908,8 +862,7 @@ impl MappedExtraction {
         }
         state.remove_temporaries(&self.shared, |_| true)?;
         for volume in &mut state.volumes {
-            volume.hold.remove()?;
-            volume.journal.remove()?;
+            volume.ledger.remove()?;
         }
         let _ = fs::remove_dir(&self.shared.temporary);
         Ok(())
@@ -978,19 +931,13 @@ impl MappedVolume {
         let path = path.as_ref().to_path_buf();
         let journal = self.shared.journal_path(&path)?;
         let mut state = self.shared.lock();
-        if state.volumes[self.id.index()].journal.path() != journal {
+        if state.volumes[self.id.index()].ledger.journal_path() != journal {
             state.journal_free(&journal)?;
         }
         let released = state.is_released(self.id);
         let volume = &mut state.volumes[self.id.index()];
-        if !released {
-            volume.journal.flush()?;
-            fs::rename(volume.journal.path(), &journal)?;
-        }
-        volume.journal.set_path(journal);
-        volume
-            .hold
-            .rename(self.shared.admin_path(&path, SPILL_SUFFIX)?)?;
+        let spill = self.shared.admin_path(&path, SPILL_SUFFIX)?;
+        volume.ledger.rename(journal, spill, !released)?;
         volume.path = path;
         Ok(())
     }
@@ -998,7 +945,7 @@ impl MappedVolume {
     /// Closes the volume's journal; a later write opens it again.
     pub fn close(&self) {
         // A record lost here only means its range is fetched again.
-        let _ = self.shared.lock().volumes[self.id.index()].journal.close();
+        let _ = self.shared.lock().volumes[self.id.index()].ledger.close();
     }
 
     /// The volume ranges whose bytes are kept, in the journal or an output: what a
@@ -1075,9 +1022,9 @@ impl MappedVolume {
             volume: id,
             failed: None,
         };
-        let landing = Arc::clone(&shared.lock().volumes[id.index()].landing);
+        let landing = shared.lock().volumes[id.index()].ledger.landing();
         let _landing = landing.read().expect("mapped extraction lock poisoned");
-        let (segments, generations, large, held_before, kept_before) = {
+        let (segments, generations, large, before) = {
             let mut state = shared.lock();
             if state.is_released(id) {
                 return self.after_release(&state, offset..offset + len);
@@ -1085,7 +1032,7 @@ impl MappedVolume {
             let volume = &mut state.volumes[id.index()];
             volume.furthest = volume.furthest.max(offset + len);
             if !state.phase.has_journals() {
-                serials.push(state.volumes[id.index()].hold.insert(offset, data.into()));
+                serials.push(state.volumes[id.index()].ledger.hold(offset, data));
                 return Ok(());
             }
             let mut segments = state.map.place(id, offset, len);
@@ -1102,24 +1049,21 @@ impl MappedVolume {
                 .iter()
                 .map(|segment| state.generation(segment))
                 .collect();
-            let volume = &mut state.volumes[id.index()];
+            let ledger = &mut state.volumes[id.index()].ledger;
             let mut large = Vec::new();
             for run in journal_runs(&segments) {
-                let slot = volume.journal_or_reserve(run.start, bytes_of(&run), Origin::Written);
+                let slot = ledger.journal_or_reserve(run.start, bytes_of(&run), Origin::Written);
                 if let Some(Some(slot)) = failures.note(&run, slot) {
                     large.push((run, slot));
                 }
             }
-            let held_before = volume.hold.last_serial();
-            let kept_before = volume.journal.next_order();
-            (segments, generations, large, held_before, kept_before)
+            let before = ledger.before();
+            (segments, generations, large, before)
         };
         let mut landed = Vec::new();
         for (run, slot) in large {
-            let wrote = slot.write_bytes(run.start, bytes_of(&run));
-            if let Some(at) = failures.note(&run, wrote) {
-                landed.push((run, slot.order(), at));
-            }
+            let wrote = slot.write_bytes(bytes_of(&run));
+            landed.extend(failures.note(&run, wrote));
         }
         let mut placed = Vec::new();
         let mut unplaced = Vec::new();
@@ -1150,18 +1094,17 @@ impl MappedVolume {
         if state.is_released(id) {
             return self.after_release(&state, offset..offset + len);
         }
-        let volume = &mut state.volumes[id.index()];
-        for (range, order, at) in landed {
-            volume.landed(range, order, at, Origin::Written);
+        let ledger = &mut state.volumes[id.index()].ledger;
+        for recorded in landed {
+            ledger.landed(recorded, Origin::Written);
         }
         for range in placed {
-            volume.hold.release_until(&range, held_before);
-            volume.outdate(&range, kept_before);
+            ledger.replaced(&range, &before);
         }
         for range in unplaced {
-            let volume = &mut state.volumes[id.index()];
-            serials.push(volume.hold.insert(range.start, bytes_of(&range).into()));
-            volume.parked.insert(range.clone());
+            let ledger = &mut state.volumes[id.index()].ledger;
+            serials.push(ledger.hold(range.start, bytes_of(&range)));
+            ledger.park(range.clone());
             // An offer may have made it placeable since this write placed it.
             state.claim_placeable(id, range, todo);
         }
@@ -1458,7 +1401,7 @@ impl Shared {
         };
         let archive = crate::ArchiveReader::read_reader_with_options(reader, options);
         // A set can have more volumes than there may be files open, and its data may not be read for long.
-        let _ = shared.lock().volumes[id.index()].journal.close();
+        let _ = shared.lock().volumes[id.index()].ledger.close();
         archive
     }
 
@@ -1578,41 +1521,9 @@ impl Shared {
         {
             let mut state = self.lock();
             let volume = &mut state.volumes[id.index()];
-            let mut placed = Vec::new();
-            for (order, record) in records {
-                volume.furthest = volume.furthest.max(match &record {
-                    Record::Bytes { range, .. } | Record::Placed { range, .. } => range.end,
-                });
-                match record {
-                    Record::Bytes { range, at } => {
-                        volume.landed(range, order, at, Origin::Written);
-                    }
-                    Record::Placed { range, crc } => placed.push((order, range, crc)),
-                }
-            }
-            for range in volume.journaled.ranges() {
-                volume.parked.insert(range);
-            }
-            for (index, (order, range, crc)) in placed.iter().enumerate() {
-                let mut fallback = RangeSet::default();
-                for older in volume.kept.older_than(range, *order) {
-                    volume.parked.remove(older.clone());
-                    fallback.insert(older);
-                }
-                // What a later claim covers is that claim's to fall back on.
-                for (_, later, _) in &placed[index + 1..] {
-                    fallback.remove(later.clone());
-                }
-                volume.unchecked.push(range.clone());
-                volume.claims.push(Claim {
-                    range: range.clone(),
-                    crc: *crc,
-                    order: *order,
-                    fallback: fallback.ranges(),
-                });
-            }
+            volume.furthest = volume.furthest.max(volume.ledger.replay(records));
             state.settle(self, &mut todo);
-            let parked = state.volumes[id.index()].parked.ranges();
+            let parked = state.volumes[id.index()].ledger.parked(&(0..u64::MAX));
             for range in parked {
                 state.claim_placeable(id, range, &mut todo);
             }
@@ -1746,22 +1657,14 @@ impl Shared {
             return Ok(state);
         }
         for ((volume, offset, within), crc) in pieces.into_iter().zip(crcs) {
-            let volume = &mut state.volumes[volume.index()];
+            let ledger = &mut state.volumes[volume.index()].ledger;
             let range = offset..offset + within.len() as u64;
-            volume
-                .journal
-                .queue_placed(range.clone(), crc ^ to.key_mark);
-            // A record written over in part no longer matches, so what is left of it gets its own, read under the lock so no write there is recorded in between.
-            for left in volume.placed.left_by(&range) {
+            ledger.placed(range, crc ^ to.key_mark, |left| {
                 let from = at + within.start as u64 + left.start - offset;
                 let mut kept = vec![0; (left.end - left.start) as usize];
-                if read_at(file, &mut kept, from).is_ok() {
-                    let crc = crc32(&kept) ^ to.key_mark;
-                    volume.journal.queue_placed(left, crc);
-                }
-            }
-            volume.placed.insert(range, ());
-            volume.journal.flush_full()?;
+                let read = read_at(file, &mut kept, from);
+                read.is_ok().then(|| crc32(&kept) ^ to.key_mark)
+            })?;
         }
         Ok(state)
     }
@@ -1774,19 +1677,21 @@ impl Shared {
         bytes: &[u8],
         origin: Origin,
     ) -> io::Result<()> {
-        let range = start..start + bytes.len() as u64;
         let slot = {
             let mut state = self.lock();
             if state.is_released(id) {
                 return Err(journals_removed());
             }
-            match state.volumes[id.index()].journal_or_reserve(start, bytes, origin)? {
+            let ledger = &mut state.volumes[id.index()].ledger;
+            match ledger.journal_or_reserve(start, bytes, origin)? {
                 Some(slot) => slot,
                 None => return Ok(()),
             }
         };
-        let at = slot.write_bytes(start, bytes)?;
-        self.lock().volumes[id.index()].landed(range, slot.order(), at, origin);
+        let recorded = slot.write_bytes(bytes)?;
+        self.lock().volumes[id.index()]
+            .ledger
+            .landed(recorded, origin);
         Ok(())
     }
 
@@ -1803,23 +1708,21 @@ impl Shared {
                 if state.memory() <= budget {
                     return;
                 }
-                let hold = &mut state.volumes[id.index()].hold;
+                let ledger = &mut state.volumes[id.index()].ledger;
                 if stopped {
-                    let held = hold.runs(|run| run.serial == serial);
+                    let held = ledger.held_by(serial);
                     drop(state);
                     self.keep(id, held);
                     continue;
                 }
-                match hold.reserve_spill(serial) {
+                match ledger.reserve_spill(serial) {
                     Ok(Some(spilling)) => spilling,
                     _ => continue,
                 }
             };
-            let len = (spilling.range.end - spilling.range.start) as usize;
-            let bytes = &spilling.bytes[spilling.from..spilling.from + len];
-            let wrote = write_all_at(&spilling.file, bytes, spilling.at).is_ok();
+            let wrote = spilling.write().is_ok();
             self.lock().volumes[id.index()]
-                .hold
+                .ledger
                 .commit_spill(&spilling, wrote);
         }
     }
@@ -1829,26 +1732,23 @@ impl Shared {
     fn empty_scratch_files(&self) {
         let mut claimed = Vec::new();
         for (index, volume) in self.lock().volumes.iter_mut().enumerate() {
-            if volume.hold.claim_spill() {
-                claimed.push((
-                    VolumeId::from_index(index),
-                    volume.hold.runs(hold::Run::is_spilled),
-                ));
+            if let Some(held) = volume.ledger.claim_spill() {
+                claimed.push((VolumeId::from_index(index), held));
             }
         }
         for (id, held) in claimed {
             self.keep(id, held);
-            self.lock().volumes[id.index()].hold.unclaim_spill();
+            self.lock().volumes[id.index()].ledger.unclaim_spill();
         }
     }
 
     // Moves held runs to the journal; one that fails to stays as it was.
-    fn keep(&self, id: VolumeId, held: Vec<(Range<u64>, hold::Run)>) {
-        let landing = Arc::clone(&self.lock().volumes[id.index()].landing);
+    fn keep(&self, id: VolumeId, held: Vec<(Range<u64>, Run)>) {
+        let landing = self.lock().volumes[id.index()].ledger.landing();
         let _landing = landing.write().expect("mapped extraction lock poisoned");
         for (range, run) in held {
             if let Ok(bytes) = run.bytes(&range) {
-                let _ = self.journal_bytes(id, range.start, &bytes, Origin::Held(run.serial));
+                let _ = self.journal_bytes(id, range.start, &bytes, run.origin());
             }
         }
     }
@@ -2016,19 +1916,18 @@ impl Shared {
         let mut pos = range.start;
         while pos < range.end {
             let end = range.end.min(pos + COPY_CHUNK);
-            let landing = Arc::clone(&self.lock().volumes[volume.index()].landing);
+            let landing = self.lock().volumes[volume.index()].ledger.landing();
             let _landing = landing.write().expect("mapped extraction lock poisoned");
-            let (sources, held, segments, generations, kept_before) = {
+            let (sources, held, segments, generations, before) = {
                 let mut state = self.lock();
                 let state = &mut *state;
-                let volume_state = &mut state.volumes[volume.index()];
-                let held: Vec<(Range<u64>, u64)> = volume_state
-                    .hold
-                    .pieces(pos..end)
+                let ledger = &mut state.volumes[volume.index()].ledger;
+                let held: Vec<(Range<u64>, u64)> = ledger
+                    .held_pieces(pos..end)
                     .into_iter()
-                    .filter_map(|(piece, run)| run.map(|run| (piece, run.serial)))
+                    .filter_map(|(piece, serial)| serial.map(|serial| (piece, serial)))
                     .collect();
-                let sources = volume_state.sources(pos..end).map_err(failed(pos..end))?;
+                let sources = ledger.sources(pos..end).map_err(failed(pos..end))?;
                 // What a later write placed itself is no longer kept here to copy.
                 let segments: Vec<Segment> = sources
                     .iter()
@@ -2045,8 +1944,8 @@ impl Shared {
                     .iter()
                     .map(|segment| state.generation(segment))
                     .collect();
-                let kept_before = state.volumes[volume.index()].journal.next_order();
-                (sources, held, segments, generations, kept_before)
+                let before = state.volumes[volume.index()].ledger.before();
+                (sources, held, segments, generations, before)
             };
             let mut bytes = vec![0; (end - pos) as usize];
             self.read_all(&sources, pos, &mut bytes)
@@ -2103,15 +2002,14 @@ impl Shared {
                 }
             }
             let mut state = self.lock();
-            let volume_state = &mut state.volumes[volume.index()];
+            let ledger = &mut state.volumes[volume.index()].ledger;
             for part in &written {
                 for (overlap, serial) in from_hold(part) {
-                    volume_state.hold.release(&overlap, serial);
-                    volume_state.outdate(&overlap, kept_before);
+                    ledger.copied(&overlap, serial, &before);
                 }
             }
             for part in unplaced {
-                state.volumes[volume.index()].parked.insert(part.clone());
+                state.volumes[volume.index()].ledger.park(part.clone());
                 state.claim_placeable(volume, part, todo);
             }
             drop(state);
@@ -2144,10 +2042,7 @@ impl Shared {
         state.looked.insert(member);
         for part in &mapped.parts {
             let range = part.volume_offset..part.volume_offset + part.len;
-            for parked in state.volumes[part.volume.index()]
-                .parked
-                .overlapping(&range)
-            {
+            for parked in state.volumes[part.volume.index()].ledger.parked(&range) {
                 state.claim_placeable(part.volume, parked, todo);
             }
             state.place_claims(part.volume, Some(&range), todo);
@@ -2190,17 +2085,14 @@ impl Shared {
                 .get(&member)
                 .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
             {
-                let volume = &mut state.volumes[id.index()];
-                volume.placed.insert(claim.range.clone(), ());
-                if encrypted.is_none() {
-                    volume.outdate(&claim.range, claim.order);
-                }
+                let ledger = &mut state.volumes[id.index()].ledger;
+                ledger.vouch(&claim, encrypted.is_none());
                 return true;
             }
             let file = state.output_file(self, member, false);
             if matches!(file, Ok(None)) && !state.looked.contains(&member) {
                 // Whether it was finalised before the restart is known only once its last part is.
-                state.volumes[id.index()].claims.push(claim);
+                state.volumes[id.index()].ledger.put_back(claim);
                 return false;
             }
             (file, encrypted)
@@ -2229,12 +2121,9 @@ impl Shared {
                 return true;
             }
             if intact {
-                let volume = &mut state.volumes[id.index()];
-                volume.placed.insert(claim.range.clone(), ());
+                let ledger = &mut state.volumes[id.index()].ledger;
                 // An encrypted member's ciphertext is rebuilt from what is kept of it.
-                if encrypted.is_none() {
-                    volume.outdate(&claim.range, claim.order);
-                }
+                ledger.vouch(&claim, encrypted.is_none());
             }
             if !intact {
                 state.writer_done(target);
@@ -2268,7 +2157,7 @@ impl Shared {
     fn fall_back(&self, id: VolumeId, claim: &Claim, todo: &mut Todo) {
         let mut state = self.lock();
         for range in &claim.fallback {
-            state.volumes[id.index()].parked.insert(range.clone());
+            state.volumes[id.index()].ledger.park(range.clone());
             state.claim_placeable(id, range.clone(), todo);
         }
     }
@@ -2470,7 +2359,7 @@ impl State {
         if self.is_released(id) {
             return Err(journals_removed());
         }
-        self.volumes[id.index()].sources(range)
+        self.volumes[id.index()].ledger.sources(range)
     }
 
     // Whether its journal and held bytes are gone. Those of a volume that was left out are its caller's to read until the extraction closes.
@@ -2522,7 +2411,7 @@ impl State {
         if self
             .volumes
             .iter()
-            .any(|volume| volume.journal.path() == journal)
+            .any(|volume| volume.ledger.journal_path() == journal)
         {
             return Err(Error::InvalidArgument(
                 "another volume of the set has the same file name",
@@ -2536,14 +2425,14 @@ impl State {
         let index = self
             .volumes
             .iter()
-            .position(|volume| volume.untaken && volume.journal.path() == journal)?;
+            .position(|volume| volume.untaken && volume.ledger.journal_path() == journal)?;
         self.volumes[index].untaken = false;
         Some(VolumeId::from_index(index))
     }
 
     fn leave_untaken(&mut self, journal: &Path) {
         for volume in &mut self.volumes {
-            volume.untaken |= volume.journal.path() == journal;
+            volume.untaken |= volume.ledger.journal_path() == journal;
         }
     }
 
@@ -2562,10 +2451,7 @@ impl State {
         for segment in self.map.place(id, pos, end - pos) {
             let stop = segment.start + segment.len;
             while to < stop {
-                let mut next = volume.hold.held_to(to, stop);
-                if let Some(run) = volume.journaled.run_from(to, stop) {
-                    next = next.max(run.end);
-                }
+                let mut next = volume.ledger.run_to(to, stop);
                 if let Place::Member { member, offset } = segment.place {
                     if let Some(output) = self.outputs.get(&member) {
                         let at = |pos: u64| offset + (pos - segment.start);
@@ -2639,12 +2525,12 @@ impl State {
         while self.phase.has_journals() {
             let mut offered = false;
             for (id, range) in self.map.needed() {
-                let volume = &mut self.volumes[id.index()];
-                let Some(held) = volume.readable_run(range.start, range.end) else {
+                let ledger = &mut self.volumes[id.index()].ledger;
+                let Some(held) = ledger.readable_run(range.start, range.end) else {
                     continue;
                 };
                 let mut bytes = vec![0; (held.end - held.start) as usize];
-                if volume.read(held.clone(), &mut bytes).is_err() {
+                if ledger.read(held.clone(), &mut bytes).is_err() {
                     continue;
                 }
                 let changed = self.map.offer(id, held.start, &bytes);
@@ -2695,30 +2581,25 @@ impl State {
                     continue;
                 }
                 let span = part.volume_offset..part.volume_offset + part.len;
-                let volume = &mut self.volumes[part.volume.index()];
+                let ledger = &mut self.volumes[part.volume.index()].ledger;
                 if !done {
-                    volume.placed.cut(&span);
+                    ledger.forget_placed(&span);
                 }
-                for run in written.overlapping(&(part.offset..part.offset + part.len)) {
-                    let at = |pos: u64| part.volume_offset + (pos - part.offset);
-                    for (piece, journaled) in volume.journaled.split(at(run.start)..at(run.end)) {
-                        if journaled {
-                            continue;
+                let at = |pos: u64| part.volume_offset + (pos - part.offset);
+                let runs = written.overlapping(&(part.offset..part.offset + part.len));
+                let runs = runs.into_iter().map(|run| at(run.start)..at(run.end));
+                ledger.take_back(runs, |pos| {
+                    let from = part.offset + (pos - part.volume_offset);
+                    match (&view, &file) {
+                        (Some(view), Some(_)) => Some(Source::Cipher(Arc::clone(view), from)),
+                        (None, Some(file)) if old.encryption.is_none() => {
+                            Some(Source::File(Arc::clone(file), from))
                         }
-                        let from = part.offset + (piece.start - part.volume_offset);
-                        let data = match (&view, &file) {
-                            (Some(view), Some(_)) => Data::Cipher(Arc::clone(view), from),
-                            (None, Some(file)) if old.encryption.is_none() => {
-                                Data::Spilled(Arc::clone(file), from)
-                            }
-                            _ => continue,
-                        };
-                        volume.hold.insert_data(piece.clone(), data);
-                        volume.parked.insert(piece);
+                        _ => None,
                     }
-                }
-                for run in volume.journaled.overlapping(&span) {
-                    volume.parked.insert(run);
+                });
+                for run in ledger.journaled(&span) {
+                    ledger.park(run);
                 }
                 ranges.push((part.volume, span));
             }
@@ -2740,7 +2621,7 @@ impl State {
         let known = self.map.members();
         changed.extend(self.give_up_misplaced(&known));
         for (id, range) in changed {
-            for parked in self.volumes[id.index()].parked.overlapping(&range) {
+            for parked in self.volumes[id.index()].ledger.parked(&range) {
                 self.claim_placeable(id, parked, todo);
             }
             self.place_claims(id, Some(&range), todo);
@@ -2961,77 +2842,49 @@ impl State {
         };
         for segment in self.map.place(id, range.start, range.end - range.start) {
             let part = segment.start..segment.start + segment.len;
-            let volume = &mut self.volumes[id.index()];
-            match segment.place {
-                Place::Unknown => {}
-                Place::Member { member, .. } if looking(member) => {}
-                Place::Member { .. } => {
-                    for (part, unchecked) in volume.unchecked_in(&part).split(part) {
-                        if !unchecked {
-                            volume.parked.remove(part.clone());
-                            todo.work.push_back(Work::Copy {
-                                volume: id,
-                                range: part,
-                            });
-                        }
-                    }
-                }
-                _ => {
-                    volume.parked.remove(part.clone());
-                    for held in volume.hold.covered(&part) {
-                        todo.work.push_back(Work::Copy {
-                            volume: id,
-                            range: held,
-                        });
-                    }
-                }
-            }
+            let ledger = &mut self.volumes[id.index()].ledger;
+            let due = match segment.place {
+                Place::Unknown => continue,
+                Place::Member { member, .. } if looking(member) => continue,
+                Place::Member { .. } => ledger.unpark_for_output(part),
+                _ => ledger.unpark_for_journal(part),
+            };
+            let copies = due.into_iter();
+            todo.work
+                .extend(copies.map(|range| Work::Copy { volume: id, range }));
         }
     }
 
     // Lets what was held back from a claim's range into its output.
     fn claim_checked(&mut self, id: VolumeId, range: &Range<u64>, todo: &mut Todo) {
-        let volume = &mut self.volumes[id.index()];
-        if let Some(index) = volume.unchecked.iter().position(|other| other == range) {
-            volume.unchecked.swap_remove(index);
-        }
-        for parked in volume.parked.overlapping(range) {
+        for parked in self.volumes[id.index()].ledger.checked(range) {
             self.claim_placeable(id, parked, todo);
         }
     }
 
     // Queues the replayed claims of a volume, those overlapping `within` if given, that the map now places.
     fn place_claims(&mut self, id: VolumeId, within: Option<&Range<u64>>, todo: &mut Todo) {
-        let volume = &mut self.volumes[id.index()];
-        if volume.claims.is_empty() {
-            return;
-        }
-        let claims = std::mem::take(&mut volume.claims);
-        let mut waiting = Vec::new();
-        for claim in claims {
-            let wanted = within
-                .is_none_or(|range| claim.range.start < range.end && range.start < claim.range.end);
-            let unknown = wanted
-                && self
-                    .map
-                    .place(id, claim.range.start, claim.range.end - claim.range.start)
+        let map = &self.map;
+        let claims = self.volumes[id.index()].ledger.take_claims(|claimed| {
+            let wanted =
+                within.is_none_or(|range| claimed.start < range.end && range.start < claimed.end);
+            wanted
+                && !map
+                    .place(id, claimed.start, claimed.end - claimed.start)
                     .iter()
-                    .any(|segment| segment.place == Place::Unknown);
-            if !wanted || unknown {
-                waiting.push(claim);
-            } else {
-                todo.work.push_back(Work::Claim { volume: id, claim });
-            }
-        }
-        self.volumes[id.index()].claims = waiting;
+                    .any(|segment| segment.place == Place::Unknown)
+        });
+        let checks = claims.into_iter();
+        todo.work
+            .extend(checks.map(|claim| Work::Claim { volume: id, claim }));
     }
 
     // Named by its first volume's journal, which a rename or a restart keeps, so no two members share one.
     fn temporary_path(&self, shared: &Shared, member: &MappedMember) -> PathBuf {
-        let journal = &self.volumes[member.id.volume().index()].journal;
+        let ledger = &self.volumes[member.id.volume().index()].ledger;
         shared.temporary.join(format!(
             "{}-{:x}",
-            journal.identity(),
+            ledger.identity(),
             member.id.header_offset()
         ))
     }
@@ -3122,11 +2975,11 @@ impl State {
         output.checked_parts = 0;
         output.bad_parts.clear();
         for part in self.parts(member) {
-            let volume = &mut self.volumes[part.volume.index()];
+            let ledger = &mut self.volumes[part.volume.index()].ledger;
             let span = part.volume_offset..part.volume_offset + part.len;
-            volume.placed.cut(&span);
+            ledger.forget_placed(&span);
             if had_any {
-                let copies = volume.journaled.overlapping(&span).into_iter();
+                let copies = ledger.journaled(&span).into_iter();
                 self.unfinished.extend(copies.map(|range| Work::Copy {
                     volume: part.volume,
                     range,
@@ -3342,7 +3195,7 @@ impl State {
     // Every byte of a volume that is kept or held.
     fn arrived(&self, id: VolumeId) -> RangeSet {
         let mut arrived = self.received(id);
-        for held in self.volumes[id.index()].hold.ranges().ranges() {
+        for held in self.volumes[id.index()].ledger.held().ranges() {
             arrived.insert(held);
         }
         arrived
@@ -3374,23 +3227,21 @@ impl State {
             return;
         }
         for volume in &mut self.volumes {
-            for (range, run) in volume.hold.runs(|run| !run.is_spilled()) {
-                let _ = volume.keep(range, &run);
-            }
+            volume.ledger.keep_held();
         }
     }
 
     fn let_go(&mut self) {
         self.unfinished.clear();
         for volume in &mut self.volumes {
-            volume.hold.clear();
+            volume.ledger.let_go_held();
         }
     }
 
     // Where an `extract_rest` lists what it puts in place, and where it stages that. Named by
     // the set's first volume, as sets can share a directory.
     fn rest_paths(&self, shared: &Shared, first: VolumeId) -> (PathBuf, PathBuf) {
-        let set = self.volumes[first.index()].journal.identity();
+        let set = self.volumes[first.index()].ledger.identity();
         (
             shared.admin.join(format!("{set}{EXTRACTED_SUFFIX}")),
             shared.temporary.join(format!("{set}{STAGED_SUFFIX}")),
@@ -3399,10 +3250,10 @@ impl State {
 
     // Where the links of `volume` are made to compare with those found in place.
     fn link_scratch(&self, shared: &Shared, volume: VolumeId) -> PathBuf {
-        let journal = &self.volumes[volume.index()].journal;
+        let ledger = &self.volumes[volume.index()].ledger;
         shared
             .temporary
-            .join(format!("{}{LINKS_SUFFIX}", journal.identity()))
+            .join(format!("{}{LINKS_SUFFIX}", ledger.identity()))
     }
 
     fn remove_rest(&self, shared: &Shared) -> io::Result<()> {
@@ -3421,7 +3272,7 @@ impl State {
         let journals: HashSet<String> = (0..self.volumes.len())
             .map(VolumeId::from_index)
             .filter(|&id| of(id))
-            .map(|id| self.volumes[id.index()].journal.identity())
+            .map(|id| self.volumes[id.index()].ledger.identity())
             .collect();
         let entries = match once_gone(|| fs::read_dir(&shared.temporary)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -3469,9 +3320,7 @@ impl State {
                 self.closed
             };
             if due {
-                let volume = &mut self.volumes[index];
-                volume.hold.clear();
-                volume.journal.remove()?;
+                self.volumes[index].ledger.release()?;
             }
         }
         self.phase = Phase::Released;
@@ -3523,7 +3372,10 @@ impl State {
     }
 
     fn memory(&self) -> u64 {
-        self.volumes.iter().map(|volume| volume.hold.memory()).sum()
+        self.volumes
+            .iter()
+            .map(|volume| volume.ledger.memory())
+            .sum()
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -3531,18 +3383,14 @@ impl State {
             return Ok(());
         }
         for volume in &mut self.volumes {
-            volume.journal.flush()?;
+            volume.ledger.flush()?;
         }
         Ok(())
     }
 
     // What the journal and outputs keep of a volume, members put in place included.
     fn received(&self, id: VolumeId) -> RangeSet {
-        let volume = &self.volumes[id.index()];
-        let mut received = volume.journaled.clone();
-        for (range, ()) in volume.placed.iter() {
-            received.insert(range);
-        }
+        let mut received = self.volumes[id.index()].ledger.received();
         for member in &self.known {
             if !self
                 .outputs
@@ -3560,20 +3408,9 @@ impl State {
 }
 
 impl VolumeState {
-    fn unchecked_in(&self, range: &Range<u64>) -> RangeSet {
-        let mut unchecked = RangeSet::default();
-        for other in &self.unchecked {
-            let both = other.start.max(range.start)..other.end.min(range.end);
-            if both.start < both.end {
-                unchecked.insert(both);
-            }
-        }
-        unchecked
-    }
-
     // Takes a write's member data for unplaceable where a claim is yet to be checked.
     fn hold_back(&self, segments: Vec<Segment>) -> Vec<Segment> {
-        if self.unchecked.is_empty() {
+        if self.ledger.is_checked() {
             return segments;
         }
         let mut held_back = Vec::new();
@@ -3583,7 +3420,7 @@ impl VolumeState {
                 continue;
             };
             let whole = segment.start..segment.start + segment.len;
-            for (part, unchecked) in self.unchecked_in(&whole).split(whole) {
+            for (part, unchecked) in self.ledger.unchecked_in(&whole).split(whole) {
                 let place = match unchecked {
                     true => Place::Unknown,
                     false => Place::Member {
@@ -3599,138 +3436,6 @@ impl VolumeState {
             }
         }
         held_back
-    }
-
-    // Returns room reserved for a record too big to queue; bytes the hold insert they come from let go of are left out.
-    fn journal_or_reserve(
-        &mut self,
-        start: u64,
-        bytes: &[u8],
-        origin: Origin,
-    ) -> io::Result<Option<journal::Slot>> {
-        let range = start..start + bytes.len() as u64;
-        if matches!(origin, Origin::Held(serial) if !self.hold.holds(&range, serial)) {
-            return Ok(None);
-        }
-        if !Journal::queues(range.end - range.start) {
-            return self.journal.reserve(range.end - range.start).map(Some);
-        }
-        let (order, at) = self.journal.queue_bytes(start, bytes);
-        self.landed(range, order, at, origin);
-        self.journal.flush_full()?;
-        Ok(None)
-    }
-
-    // Journals the held `run` of bytes at `range`.
-    fn keep(&mut self, range: Range<u64>, run: &hold::Run) -> io::Result<()> {
-        let bytes = run.bytes(&range)?;
-        if let Some(slot) =
-            self.journal_or_reserve(range.start, &bytes, Origin::Held(run.serial))?
-        {
-            let at = slot.write_bytes(range.start, &bytes)?;
-            self.landed(range, slot.order(), at, Origin::Held(run.serial));
-        }
-        Ok(())
-    }
-
-    // Bytes from `start` on that wait in the journal for the rest to be extracted.
-    fn journaled_from(&self, start: u64) -> u64 {
-        let parked = self.parked.overlapping(&(start..u64::MAX)).into_iter();
-        parked
-            .flat_map(|range| self.journaled.overlapping(&range))
-            .map(|run| {
-                let held = self.hold.covered(&run);
-                run.end - run.start - held.iter().map(|part| part.end - part.start).sum::<u64>()
-            })
-            .sum()
-    }
-
-    fn landed(&mut self, range: Range<u64>, order: u64, at: u64, origin: Origin) {
-        match origin {
-            Origin::Written => self.hold.release_all(&range),
-            Origin::Held(serial) => self.hold.release(&range, serial),
-            #[cfg(feature = "encryption")]
-            Origin::Rebuilt => {}
-        }
-        self.kept.insert(range.clone(), order, at);
-        self.journaled.insert(range);
-    }
-
-    // An output has newer bytes for `range` than records placed before `order`, which nothing is to copy over them.
-    fn outdate(&mut self, range: &Range<u64>, order: u64) {
-        for older in self.kept.let_go_older(range, order) {
-            self.journaled.remove(older);
-        }
-    }
-
-    // The run of held or journaled bytes from `start`, cut at `end`.
-    fn readable_run(&self, start: u64, end: u64) -> Option<Range<u64>> {
-        let held = self.hold.ranges();
-        let mut pos = start;
-        loop {
-            let next = [self.journaled.run_from(pos, end), held.run_from(pos, end)]
-                .into_iter()
-                .flatten()
-                .map(|run| run.end)
-                .max();
-            match next {
-                Some(next) if next > pos => pos = next,
-                _ => break,
-            }
-        }
-        (pos > start).then_some(start..pos)
-    }
-
-    // Held bytes first, as they are newer than the journal's, then the journal's.
-    fn sources(&mut self, range: Range<u64>) -> io::Result<Vec<(Range<u64>, Source)>> {
-        let mut sources = Vec::new();
-        for (piece, held) in self.hold.pieces(range) {
-            match held {
-                Some(hold::Run {
-                    data: Data::Memory(bytes, from),
-                    ..
-                }) => {
-                    sources.push((piece, Source::Memory(bytes, from)));
-                }
-                Some(hold::Run {
-                    data: Data::Spilled(file, at),
-                    ..
-                }) => sources.push((piece, Source::File(file, at))),
-                Some(hold::Run {
-                    data: Data::Cipher(view, at),
-                    ..
-                }) => sources.push((piece, Source::Cipher(view, at))),
-                None => sources.extend(self.journaled_sources(piece)?),
-            }
-        }
-        Ok(sources)
-    }
-
-    fn journaled_sources(&mut self, range: Range<u64>) -> io::Result<Vec<(Range<u64>, Source)>> {
-        let pieces = self.kept.pieces(range);
-        let end = pieces
-            .iter()
-            .filter_map(|(piece, at)| at.map(|at| at + (piece.end - piece.start)))
-            .max();
-        let file = match end {
-            Some(end) => {
-                if !self.journal.written_to(end) {
-                    self.journal.flush()?;
-                }
-                Some(self.journal.file()?)
-            }
-            None => None,
-        };
-        let sources = pieces.into_iter().map(|(piece, at)| match (at, &file) {
-            (Some(at), Some(file)) => (piece, Source::File(Arc::clone(file), at)),
-            _ => (piece, Source::Zeros),
-        });
-        Ok(sources.collect())
-    }
-
-    fn read(&mut self, range: Range<u64>, buffer: &mut [u8]) -> io::Result<()> {
-        let sources = self.sources(range.clone())?;
-        read_sources(&sources, range.start, buffer)
     }
 }
 
@@ -3934,8 +3639,7 @@ mod encrypted;
 mod encrypted;
 
 mod files;
-mod hold;
-mod journal;
+mod ledger;
 mod links;
 mod ranges;
 mod rest;

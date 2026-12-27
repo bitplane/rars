@@ -1,5 +1,7 @@
-use super::files::{read_at, remove_if_present, PRIVATE};
-use super::ranges::{Advance, RangeSet, Runs};
+use super::Origin;
+use crate::mapped_extraction::files::{read_at, remove_if_present, write_all_at, PRIVATE};
+use crate::mapped_extraction::ranges::{Advance, RangeSet, Runs};
+use crate::mapped_extraction::CipherView;
 use crate::output_staging::with_create_mode;
 use std::borrow::Cow;
 use std::fs::File;
@@ -29,12 +31,12 @@ pub(super) enum Data {
     /// The bytes from `.1` on in the spill file, or in an output given up for being misplaced.
     Spilled(Arc<File>, u64),
     /// The ciphertext from `.1` on of an encrypted member's output, likewise given up.
-    Cipher(Arc<super::CipherView>, u64),
+    Cipher(Arc<CipherView>, u64),
 }
 
 /// Held bytes, and the insert they came from, so releasing what a copy read leaves a later insert alone.
 #[derive(Clone)]
-pub(super) struct Run {
+pub(in crate::mapped_extraction) struct Run {
     pub(super) data: Data,
     pub(super) serial: u64,
 }
@@ -54,12 +56,19 @@ impl Advance for Run {
 }
 
 impl Run {
+    pub(in crate::mapped_extraction) fn origin(&self) -> Origin {
+        Origin::Held(self.serial)
+    }
+
     pub(super) fn is_spilled(&self) -> bool {
         matches!(self.data, Data::Spilled(..))
     }
 
     /// The bytes held for `range`, all of the run.
-    pub(super) fn bytes(&self, range: &Range<u64>) -> io::Result<Cow<'_, [u8]>> {
+    pub(in crate::mapped_extraction) fn bytes(
+        &self,
+        range: &Range<u64>,
+    ) -> io::Result<Cow<'_, [u8]>> {
         let len = (range.end - range.start) as usize;
         match &self.data {
             Data::Memory(bytes, from) => Ok(Cow::Borrowed(&bytes[*from..][..len])),
@@ -74,13 +83,20 @@ impl Run {
 }
 
 /// Held bytes a spill writes out, and where.
-pub(super) struct Spilling {
-    pub(super) serial: u64,
-    pub(super) range: Range<u64>,
-    pub(super) bytes: Arc<[u8]>,
-    pub(super) from: usize,
-    pub(super) file: Arc<File>,
-    pub(super) at: u64,
+pub(in crate::mapped_extraction) struct Spilling {
+    serial: u64,
+    range: Range<u64>,
+    bytes: Arc<[u8]>,
+    from: usize,
+    file: Arc<File>,
+    at: u64,
+}
+
+impl Spilling {
+    pub(in crate::mapped_extraction) fn write(&self) -> io::Result<()> {
+        let len = (self.range.end - self.range.start) as usize;
+        write_all_at(&self.file, &self.bytes[self.from..][..len], self.at)
+    }
 }
 
 impl Hold {
