@@ -142,7 +142,8 @@ fn closed_error() -> PyErr {
 #[pymethods]
 impl MappedExtraction {
     #[new]
-    #[pyo3(signature = (directory, admin = None, *, password = None, hold_budget = None, restore_times = true, restore_modes = true))]
+    #[pyo3(signature = (directory, admin = None, *, password = None, hold_budget = None, restore_times = true, restore_modes = true, keep_journals = false))]
+    #[allow(clippy::too_many_arguments)] // Python keyword arguments.
     fn new(
         py: Python<'_>,
         directory: PathBuf,
@@ -151,6 +152,7 @@ impl MappedExtraction {
         hold_budget: Option<u64>,
         restore_times: bool,
         restore_modes: bool,
+        keep_journals: bool,
     ) -> PyResult<Self> {
         let password = crate::py_optional_bytes(password)?;
         let extraction = py
@@ -166,6 +168,7 @@ impl MappedExtraction {
         }
         extraction.set_restore_times(restore_times);
         extraction.set_restore_modes(restore_modes);
+        extraction.set_keep_journals(keep_journals);
         Ok(Self {
             extraction,
             stage: RwLock::new(Stage::Open),

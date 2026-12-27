@@ -475,6 +475,30 @@ def test_reading_back_after_a_restart_gives_the_same_bytes(tmp_path):
         assert read_back_reverse(volume, len(data)) == data
 
 
+@pytest.mark.parametrize("level", [0, 3])
+def test_a_complete_set_told_to_keep_its_journals_reads_back_until_closed_with_remove(tmp_path, level):
+    volumes, names = build(tmp_path, MIXED, level=level, volume_size=3000)
+
+    def opened():
+        extraction = rars.MappedExtraction(tmp_path / "out", tmp_path / "admin", keep_journals=True)
+        return extraction, [extraction.volume(tmp_path / name) for name in names]
+
+    extraction, mapped = opened()
+    write_all(mapped, pieces(volumes, 400, 5))
+    if level:
+        extraction.extract_rest()
+    assert extraction.status().state == "complete"
+    for restarted in (False, True):
+        for volume, data in zip(mapped, volumes):
+            assert read_back_reverse(volume, len(data)) == data
+        extraction.close()
+        extraction, mapped = opened()
+
+    extraction.close(remove=True)
+    assert list((tmp_path / "admin").iterdir()) == []
+    assert tree(tmp_path / "out") == expected(tmp_path, names)
+
+
 def test_a_wholly_missing_volume_is_created_and_written_later(tmp_path):
     volumes, names = build(tmp_path)
     missing = 1
