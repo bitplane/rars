@@ -1,9 +1,10 @@
 use super::cipher::{CipherIo, Keys, MemberCipher};
 use super::files::{read_at, write_all_at};
+use super::ledger::Origin;
 use super::ranges::RangeSet;
 use super::{
     journals_removed, member_pieces, read_sources, Kept, MappedMember, MemberFailure, MemberId,
-    Origin, OutputState, Placing, Segment, Shared, Source, State, Target, VolumeId,
+    OutputState, Placing, Segment, Shared, Source, State, Target, VolumeId,
 };
 use crate::crc32::crc32;
 use crate::volume_map::{MemberEncryption, MemberPart};
@@ -220,7 +221,9 @@ impl Shared {
 
     // Reads volume bytes `range` from the journal, which has every byte of it. What is held is newer than the output the rest is rebuilt from.
     fn read_journal(&self, id: VolumeId, range: Range<u64>, buffer: &mut [u8]) -> io::Result<()> {
-        let sources = self.lock().volumes[id.index()].journaled_sources(range.clone())?;
+        let sources = self.lock().volumes[id.index()]
+            .ledger
+            .journaled_sources(range.clone())?;
         read_sources(&sources, range.start, buffer)
     }
 }
@@ -237,7 +240,7 @@ impl State {
         let range = segment.start..segment.start + segment.len;
         let mut reads = Vec::new();
         let mut view = None;
-        for (piece, held) in self.volumes[id.index()].hold.pieces(range.clone()) {
+        for (piece, held) in self.volumes[id.index()].ledger.held_pieces(range.clone()) {
             if held.is_some() {
                 reads.extend(self.journal_sources(id, piece)?);
                 continue;
@@ -265,10 +268,10 @@ impl State {
                 continue;
             }
             let at = |pos: u64| part.volume_offset + (pos - part.offset);
-            let journaled = &self.volumes[part.volume.index()].journaled;
+            let ledger = &self.volumes[part.volume.index()].ledger;
             runs.extend(
-                journaled
-                    .overlapping(&(at(from)..at(to)))
+                ledger
+                    .journaled(&(at(from)..at(to)))
                     .into_iter()
                     .map(|run| {
                         let back = |pos: u64| part.offset + (pos - part.volume_offset);

@@ -1,6 +1,8 @@
-use super::files::{make_private, read_at, remove_if_present, write_all_at, PRIVATE};
-use super::ranges::{Advance, Runs};
 use crate::crc32::Crc32;
+use crate::mapped_extraction::files::{
+    make_private, read_at, remove_if_present, write_all_at, PRIVATE,
+};
+use crate::mapped_extraction::ranges::{Advance, Runs};
 use crate::output_staging::with_create_mode;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -31,7 +33,7 @@ pub(super) struct Journal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Record {
+pub(in crate::mapped_extraction) enum Record {
     /// The volume's bytes at `range`, held in the journal from `at`.
     Bytes { range: Range<u64>, at: u64 },
     /// Member data at `range` was written to its output, whose bytes there have CRC32 `crc`.
@@ -39,10 +41,18 @@ pub(super) enum Record {
 }
 
 /// Where a record goes: its file and offset, reserved but not yet written.
-pub(super) struct Slot {
+pub(in crate::mapped_extraction) struct Slot {
+    range: Range<u64>,
     file: Arc<File>,
     at: u64,
     salt: [u8; SALT],
+}
+
+/// A bytes record that is in the journal: its volume range, its place among the records, and where its payload starts.
+pub(in crate::mapped_extraction) struct Recorded {
+    pub(super) range: Range<u64>,
+    pub(super) order: u64,
+    pub(super) at: u64,
 }
 
 impl Journal {
@@ -138,8 +148,7 @@ impl Journal {
         self.end
     }
 
-    /// Queues a bytes record; returns its place among the records and where its payload starts.
-    pub(super) fn queue_bytes(&mut self, start: u64, bytes: &[u8]) -> (u64, u64) {
+    pub(super) fn queue_bytes(&mut self, start: u64, bytes: &[u8]) -> Recorded {
         let order = self.end;
         self.pending.extend_from_slice(&header(
             &self.salt,
@@ -150,7 +159,11 @@ impl Journal {
         ));
         self.pending.extend_from_slice(bytes);
         self.end += (HEADER + bytes.len()) as u64;
-        (order, order + HEADER as u64)
+        Recorded {
+            range: start..start + bytes.len() as u64,
+            order,
+            at: order + HEADER as u64,
+        }
     }
 
     pub(super) fn queue_placed(&mut self, range: Range<u64>, crc: u32) {
@@ -188,13 +201,14 @@ impl Journal {
         end <= self.end - self.pending.len() as u64
     }
 
-    /// Reserves room for a record of `payload` bytes, written with [`Slot::write_bytes`].
-    pub(super) fn reserve(&mut self, payload: u64) -> io::Result<Slot> {
+    /// Reserves room for a record of the bytes at `range`, written with [`Slot::write_bytes`].
+    pub(super) fn reserve(&mut self, range: Range<u64>) -> io::Result<Slot> {
         self.flush()?;
         let file = self.file()?;
         let at = self.end;
-        self.end += HEADER as u64 + payload;
+        self.end += HEADER as u64 + range.end - range.start;
         Ok(Slot {
+            range,
             file,
             at,
             salt: self.salt,
@@ -203,24 +217,23 @@ impl Journal {
 }
 
 impl Slot {
-    /// The record's place in the journal, which orders it among the others.
-    pub(super) fn order(&self) -> u64 {
-        self.at
-    }
-
-    /// Writes a bytes record; returns where its payload starts.
-    pub(super) fn write_bytes(&self, start: u64, bytes: &[u8]) -> io::Result<u64> {
+    /// Writes `bytes`, all of its range.
+    pub(in crate::mapped_extraction) fn write_bytes(self, bytes: &[u8]) -> io::Result<Recorded> {
         let mut record = Vec::with_capacity(HEADER + bytes.len());
         record.extend_from_slice(&header(
             &self.salt,
             BYTES,
-            start,
+            self.range.start,
             bytes.len() as u64,
             crate::crc32::crc32(bytes),
         ));
         record.extend_from_slice(bytes);
         write_all_at(&self.file, &record, self.at)?;
-        Ok(self.at + HEADER as u64)
+        Ok(Recorded {
+            range: self.range,
+            order: self.at,
+            at: self.at + HEADER as u64,
+        })
     }
 }
 
@@ -393,13 +406,21 @@ impl Payloads {
             .collect()
     }
 
-    /// Lets go of the parts of `range` held by records placed before `order`, which it returns.
-    pub(super) fn let_go_older(&mut self, range: &Range<u64>, order: u64) -> Vec<Range<u64>> {
-        let older = self.older_than(range, order);
-        for part in &older {
-            self.0.cut(part);
+    /// Lets go of the parts of `range` held by records placed before `order`.
+    pub(super) fn let_go_older(&mut self, range: &Range<u64>, order: u64) {
+        for part in self.older_than(range, order) {
+            self.0.cut(&part);
         }
-        older
+    }
+
+    /// The parts of `range` the journal holds.
+    pub(super) fn covered(&self, range: &Range<u64>) -> Vec<Range<u64>> {
+        self.0.covered(range)
+    }
+
+    /// Where the run the journal holds from `pos` ends, cut at `end`; `pos` when it holds none.
+    pub(super) fn held_to(&self, pos: u64, end: u64) -> u64 {
+        self.0.run_to(pos, end)
     }
 
     /// `range` cut into the journal runs that hold it, `None` where nothing does.

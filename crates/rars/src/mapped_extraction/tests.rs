@@ -480,7 +480,8 @@ fn a_middle_volume_written_last_parks_the_later_parts_until_it_arrives() {
         let state = extraction.shared.lock();
         state.volumes[2..]
             .iter()
-            .map(|volume| volume.parked.len())
+            .flat_map(|volume| volume.ledger.parked(&(0..u64::MAX)))
+            .map(|parked| parked.end - parked.start)
             .sum()
     };
     assert!(parked > 0);
@@ -2617,7 +2618,7 @@ fn a_restart_after_a_drop_reports_held_ranges_as_not_received() {
         state
             .volumes
             .iter()
-            .map(|volume| volume.hold.ranges())
+            .map(|volume| volume.ledger.held())
             .collect()
     };
 
@@ -2658,7 +2659,7 @@ fn the_rest_keeps_only_the_volumes_it_reads_open() {
     let open = || -> Vec<usize> {
         let state = extraction.shared.lock();
         let volumes = state.volumes.iter().enumerate();
-        let open = volumes.filter(|(_, volume)| volume.journal.is_open());
+        let open = volumes.filter(|(_, volume)| volume.ledger.is_open());
         open.map(|(index, _)| index).collect()
     };
     let (after_headers, while_waiting) = std::thread::scope(|scope| {
@@ -6255,21 +6256,6 @@ fn closing_again_with_remove_deletes_what_the_first_close_left() {
 }
 
 #[test]
-fn a_spill_whose_bytes_are_let_go_of_meanwhile_leaves_no_file() {
-    let root = crate::scratch::case("mapped-spill-overtaken");
-    let path = root.join("volume.rars-spill");
-    let mut hold = Hold::new(path.clone()).unwrap();
-    for wrote in [false, true] {
-        let serial = hold.insert(0, contents(100, 1).into());
-        let spilling = hold.reserve_spill(serial).unwrap().unwrap();
-        hold.release(&(0..100), serial);
-        assert!(path.exists());
-        hold.commit_spill(&spilling, wrote);
-        assert!(!path.exists(), "{wrote}");
-    }
-}
-
-#[test]
 fn extract_rest_never_removes_a_file_that_was_there_before_it() {
     let volumes = build(ArchiveVersion::Rar50, &mixed_members(), 3000, |builder| {
         builder.store(false)
@@ -8742,7 +8728,7 @@ fn once_checked(shared: &Arc<Shared>, act: impl FnOnce() + Send + 'static) {
     let waiting = Arc::clone(shared);
     let hook = move || {
         // Until what an earlier run placed is checked, writes there are held.
-        let is_checked = |volume: &VolumeState| volume.unchecked.is_empty();
+        let is_checked = |volume: &VolumeState| volume.ledger.is_checked();
         if waiting.lock().volumes.iter().all(is_checked) {
             act();
         } else {

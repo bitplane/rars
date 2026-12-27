@@ -66,10 +66,10 @@ impl SetHeaders {
             let Some(at) = self.map.begun(id) else {
                 continue;
             };
-            let volume = &mut state.volumes[id.index()];
-            if let Some(held) = volume.readable_run(at, at + REPAIRED_HEADER) {
+            let ledger = &mut state.volumes[id.index()].ledger;
+            if let Some(held) = ledger.readable_run(at, at + REPAIRED_HEADER) {
                 let mut bytes = vec![0; (held.end - held.start) as usize];
-                volume.read(held.clone(), &mut bytes)?;
+                ledger.read(held.clone(), &mut bytes)?;
                 self.map.offer(id, held.start, &bytes);
             }
         }
@@ -90,16 +90,16 @@ fn offer_headers(
 ) -> crate::Result<bool> {
     let mut offered = false;
     for (id, range) in map.needed() {
-        let volume = &mut volumes[id.index()];
-        let Some(held) = volume.readable_run(range.start, range.end) else {
+        let ledger = &mut volumes[id.index()].ledger;
+        let Some(held) = ledger.readable_run(range.start, range.end) else {
             continue;
         };
         let mut bytes = vec![0; (held.end - held.start) as usize];
-        let was_open = volume.journal.is_open();
-        volume.read(held.clone(), &mut bytes)?;
+        let was_open = ledger.is_open();
+        ledger.read(held.clone(), &mut bytes)?;
         if !was_open {
             // This can go on to every volume there is.
-            volume.journal.close()?;
+            ledger.close()?;
         }
         map.offer(id, held.start, &bytes);
         offered = true;
@@ -404,7 +404,7 @@ impl io::Read for VolumeReader {
             let to = state.received_to(self.id, self.pos, end);
             if let (Missing::Wait, Some(rest)) = (&self.missing, &mut state.rest) {
                 for passed in rest.read_to(self.id, to) {
-                    let _ = state.volumes[passed.index()].journal.close();
+                    let _ = state.volumes[passed.index()].ledger.close();
                 }
             }
             if to > self.pos {
