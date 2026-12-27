@@ -63,6 +63,13 @@ impl Volume {
         self.ledger.placed(range, 0, |_| Some(0)).unwrap();
     }
 
+    fn write_out(&mut self, range: Range<u64>) {
+        let landing = self.ledger.start(range.clone());
+        self.place(range.clone());
+        self.ledger.landed_in_output(&landing, &range);
+        self.ledger.finish(landing);
+    }
+
     // Every byte of `range`, as the length of each run of one value and that value.
     fn read(&mut self, range: Range<u64>) -> Vec<(usize, u8)> {
         let mut bytes = vec![0xaa; (range.end - range.start) as usize];
@@ -147,6 +154,12 @@ fn of_two_writes_of_the_same_bytes_the_later_started_wins_whichever_lands_first(
     volume.ledger.keep_held();
     volume.restart();
     assert_eq!(volume.read(0..101), [(20, 3), (40, 4), (40, 3), (1, 2)]);
+
+    let earlier = volume.start(0, 100);
+    volume.journal(30, &[6; 40]);
+    volume.ledger.hold(&earlier, 0, &[5; 100]);
+    volume.ledger.finish(earlier);
+    assert_eq!(volume.read(0..101), [(30, 5), (40, 6), (30, 5), (1, 2)]);
 }
 
 #[test]
@@ -281,6 +294,90 @@ fn a_move_that_a_write_overtakes_leaves_what_that_brought() {
 }
 
 #[test]
+fn what_is_left_of_a_record_gets_no_newer_one_than_the_journal_has() {
+    let mut volume = Volume::new("ledger-left-over");
+    volume.write_out(0..100);
+    let held = volume.hold(0, &[2; 40]);
+    volume.move_out(&held);
+
+    volume.write_out(60..100);
+    volume.restart();
+
+    let mut claims = volume.ledger.take_claims(|_| true);
+    let last = claims.pop().unwrap();
+    assert_eq!(last.range, 40..60, "not the newer bytes the journal has");
+    for claim in claims {
+        assert!(!claim.fallback.contains(&(0..40)));
+    }
+    assert_eq!(volume.parked(), [(0, 40)]);
+    assert_eq!(volume.read(0..41), [(40, 2), (1, 0)]);
+}
+
+#[test]
+fn what_is_left_of_a_record_gets_no_newer_one_than_a_move_under_way() {
+    let mut volume = Volume::new("ledger-left-moving");
+    let len = LARGE as u64;
+    volume.write_out(0..len + 100);
+    let (_, age) = volume.hold(0, &[2; LARGE]);
+    let slot = volume.ledger.move_to_journal(0, &[2; LARGE], age).unwrap();
+
+    volume.write_out(len..len + 100);
+    let recorded = slot.unwrap().write_bytes(&[2; LARGE]).unwrap();
+    volume.ledger.recorded(recorded);
+    volume.restart();
+
+    let claims = volume.ledger.take_claims(|_| true);
+    let last = claims.last().unwrap();
+    assert_eq!(last.range, len..len + 100, "not the newer bytes that moved");
+    assert_eq!(volume.read(0..len), [(LARGE, 2)]);
+}
+
+#[test]
+fn a_move_that_is_overtaken_lets_go_of_nothing_taken_back_since() {
+    let mut volume = Volume::new("ledger-moved-taken-back");
+    let output = volume.root.join("output");
+    std::fs::write(&output, [9; LARGE]).unwrap();
+    let output = Arc::new(std::fs::File::open(&output).unwrap());
+    let len = LARGE as u64;
+    let (_, age) = volume.hold(0, &[1; LARGE]);
+    let slot = volume.ledger.move_to_journal(0, &[1; LARGE], age).unwrap();
+    volume.write_out(0..len);
+    volume.ledger.take_back(&(0..len), |pos| {
+        Some(Source::File(Arc::clone(&output), pos))
+    });
+
+    let recorded = slot.unwrap().write_bytes(&[1; LARGE]).unwrap();
+    volume.ledger.recorded(recorded);
+
+    assert!(volume.received().is_empty());
+    assert_eq!(volume.read(0..len), [(LARGE, 9)]);
+}
+
+#[test]
+fn records_that_overlap_are_checked_in_any_order() {
+    for last in [0..50, 0..100] {
+        let mut volume = Volume::new("ledger-checked-order");
+        volume.place(0..50);
+        volume.place(0..100);
+        volume.restart();
+        let mut claims = volume.ledger.take_claims(|_| true);
+        claims.sort_by_key(|claim| claim.range == last);
+        for claim in claims {
+            volume.ledger.vouch(&claim, true);
+            volume.ledger.checked(&claim.range);
+        }
+
+        volume.write_out(0..50);
+        volume.restart();
+
+        let claims = volume.ledger.take_claims(|_| true);
+        let ranges = claims.into_iter().map(|claim| claim.range);
+        let since = pairs(ranges.collect()).split_off(2);
+        assert_eq!(since, [(0, 50), (50, 100)], "{last:?} checked last");
+    }
+}
+
+#[test]
 fn what_is_rebuilt_from_an_output_replaces_nothing_held() {
     let mut volume = Volume::new("ledger-rebuilt");
     volume.hold(0, &[1; 100]);
@@ -330,8 +427,8 @@ fn what_is_parked_goes_to_an_output_once_checked_and_to_the_journal_once() {
 fn a_claim_falls_back_on_what_was_journaled_before_it_and_no_later_claim_covers() {
     let mut volume = Volume::new("ledger-claims");
     volume.journal(0, &[1; 100]);
-    volume.place(0..80);
-    volume.place(20..40);
+    volume.write_out(0..80);
+    volume.write_out(20..40);
     volume.journal(60, &[2; 10]);
     volume.restart();
 

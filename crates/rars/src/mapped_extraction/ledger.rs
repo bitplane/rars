@@ -34,7 +34,7 @@ pub(super) struct Ledger {
     last: Age,
     // The writes under way, each with its range.
     writing: Vec<(Range<u64>, Age)>,
-    // Bytes in memory that were not moved to the journal for a write under way there.
+    // Held bytes that were not moved to the journal for a write under way there.
     skipped: Vec<(Range<u64>, Age)>,
     // Held for reading by a write, and for writing by a copy, whose older bytes would otherwise go over the write's in the output. Taken before the set's lock.
     landing: Arc<RwLock<()>>,
@@ -309,8 +309,11 @@ impl Ledger {
         self.journal.queue_placed(range.clone(), crc);
         // A record written over in part no longer matches, so what is left of it gets its own, read under the lock so no write there is recorded in between.
         for left in self.placed.left_by(&range) {
-            if let Some(crc) = crc_of(&left) {
-                self.journal.queue_placed(left, crc);
+            // What is held or journaled as well is no older there, and a restart takes the later record for newer.
+            for (left, only) in self.only_in_output(left) {
+                if let Some(crc) = only.then(|| crc_of(&left)).flatten() {
+                    self.journal.queue_placed(left, crc);
+                }
             }
         }
         self.placed.insert(range, ());
@@ -389,7 +392,12 @@ impl Ledger {
 
     /// Notes that an output still has what `claim` says, which then replaces older journal bytes if `outdates`.
     pub(super) fn vouch(&mut self, claim: &Claim, outdates: bool) {
-        self.placed.insert(claim.range.clone(), ());
+        // Records can overlap, and a write over some of one has to leave the rest of each with a record.
+        let mut run = claim.range.clone();
+        for left in self.placed.left_by(&claim.range) {
+            run = run.start.min(left.start)..run.end.max(left.end);
+        }
+        self.placed.insert(run, ());
         if outdates {
             self.kept.let_go_older(&claim.range, claim.age);
         }
@@ -480,21 +488,17 @@ impl Ledger {
             extent: Extent { range, age, moved },
             at,
         } = recorded;
-        let parts = match moved {
-            // A write may have landed over some of it since.
-            true => self
-                .hold
-                .of_age(&range, age)
-                .into_iter()
-                .map(|(part, _)| part)
-                .collect(),
-            false => vec![range.clone()],
-        };
-        for part in parts {
-            let at = at + (part.start - range.start);
-            self.kept.insert(part, age, at);
+        if !moved {
+            self.kept.insert(range.clone(), age, at);
+            self.hold.release(&range, age);
+            return;
         }
-        self.hold.release(&range, age);
+        // A write may have landed over some of it since, and that been taken back.
+        for (part, _) in self.hold.of_age(&range, age) {
+            self.kept
+                .insert(part.clone(), age, at + (part.start - range.start));
+            self.hold.release(&part, age);
+        }
     }
 
     pub(super) fn memory(&self) -> u64 {
