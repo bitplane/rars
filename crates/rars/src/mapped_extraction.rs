@@ -185,6 +185,7 @@ struct Shared {
     budget: crate::atomic64::AtomicU64,
     restore_times: std::sync::atomic::AtomicBool,
     restore_modes: std::sync::atomic::AtomicBool,
+    keep_journals: std::sync::atomic::AtomicBool,
     password: Option<Password>,
     #[cfg(feature = "encryption")]
     keys: crate::key_cache::KeyCache,
@@ -260,7 +261,7 @@ struct State {
 enum Phase {
     #[default]
     Open,
-    // Every member is in place. The journals stay until `close`, as `finish` was called and a repair may still read them.
+    // Every member is in place. The journals stay until `close`, as `finish` was called and a repair may still read them, or they are to be kept.
     Complete,
     // Every member is in place and the set's journals are deleted. Those of a volume left out stay until `close`.
     Released,
@@ -472,6 +473,7 @@ impl MappedExtraction {
                 budget: crate::atomic64::AtomicU64::new(DEFAULT_HOLD_BUDGET),
                 restore_times: true.into(),
                 restore_modes: true.into(),
+                keep_journals: false.into(),
                 password: password.map(Password::new),
                 #[cfg(feature = "encryption")]
                 keys: crate::key_cache::KeyCache::default(),
@@ -625,6 +627,15 @@ impl MappedExtraction {
         self.shared
             .budget
             .store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Keeps the journals of a complete set until [`close`](Self::close) with `remove`, so its
+    /// volumes still read back whole, after a restart too. Set it before adding a volume. A
+    /// compressed set's journals are as large as its volumes.
+    pub fn set_keep_journals(&self, keep_journals: bool) {
+        self.shared
+            .keep_journals
+            .store(keep_journals, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// As [`ExtractDirOptions::restore_times`](crate::ExtractDirOptions::restore_times), for
@@ -832,7 +843,8 @@ impl MappedExtraction {
     }
 
     /// Keeps the bytes held in memory in the journals, for a restart, and lets go of a complete
-    /// set's journals. With `remove`, deletes temporary outputs and journals, for a
+    /// set's journals unless [told to keep them](Self::set_keep_journals). With `remove`, deletes
+    /// temporary outputs and journals, for a
     /// download that is deleted; an unfinished set then refuses any later write or volume,
     /// and keeps nothing of one under way. What an earlier run left of a volume not added since
     /// stays. An [`extract_rest`](Self::extract_rest) under way ends first, with an error.
@@ -858,7 +870,9 @@ impl MappedExtraction {
             linking.expect("mapped extraction lock poisoned")
         });
         let mut state = self.shared.lock();
-        if state.phase == Phase::Complete || (state.phase == Phase::Released && !remove) {
+        let keep = !remove && self.shared.keeps_journals();
+        if (state.phase == Phase::Complete && !keep) || (state.phase == Phase::Released && !remove)
+        {
             return Ok(state.release(&self.shared)?);
         }
         if !remove {
@@ -1436,6 +1450,11 @@ impl Shared {
 
     fn restores_modes(&self) -> bool {
         self.restore_modes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn keeps_journals(&self) -> bool {
+        self.keep_journals
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -3262,7 +3281,7 @@ impl State {
         (!self.has_made(&there)).then_some(found)
     }
 
-    // The journals go now unless `finish` was called, when a repair may still read them.
+    // The journals go now unless `finish` was called, when a repair may still read them, or they are to be kept.
     fn complete_if_done(&mut self, shared: &Shared) -> crate::Result<()> {
         if !completes(self) {
             return Ok(());
@@ -3273,7 +3292,7 @@ impl State {
             Phase::Removed => Phase::Released,
             _ => Phase::Complete,
         };
-        if !self.finished {
+        if !self.finished && !shared.keeps_journals() {
             self.release(shared)?;
         }
         let _ = fs::remove_dir(&shared.temporary);

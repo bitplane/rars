@@ -1600,6 +1600,123 @@ fn a_set_completed_after_finish_reads_back_until_it_is_closed() {
     assert_eq!(set.volume_files_left(), 0);
 }
 
+fn open_keeping_journals(set: &Set) -> (MappedExtraction, Vec<MappedVolume>) {
+    let extraction = set.extraction();
+    extraction.set_keep_journals(true);
+    let volume = |index| extraction.volume(set.path(index), None, None, None);
+    let volumes = (0..set.volumes.len())
+        .map(|index| volume(index).unwrap())
+        .collect();
+    (extraction, volumes)
+}
+
+fn assert_reads_back_whole(volumes: &[Vec<u8>], mapped: &[MappedVolume], case: &str) {
+    for (index, bytes) in volumes.iter().enumerate() {
+        assert!(
+            read_back(&mapped[index], bytes.len()) == *bytes,
+            "{case}: volume {index}"
+        );
+    }
+}
+
+#[test]
+fn a_complete_set_told_to_keep_its_journals_reads_back_until_closed_with_remove() {
+    for (version, store) in [
+        (ArchiveVersion::Rar50, true),
+        (ArchiveVersion::Rar50, false),
+        (ArchiveVersion::Rar29, true),
+        (ArchiveVersion::Rar29, false),
+    ] {
+        let case = format!("{version:?}, stored {store}");
+        let volumes = build(version, &mixed_members(), 3000, |builder| {
+            builder.store(store)
+        });
+        let names = if version == ArchiveVersion::Rar50 {
+            names(&volumes)
+        } else {
+            old_names(&volumes)
+        };
+        let set = Set::new("mapped-keep-journals", volumes.clone(), names);
+        {
+            let (extraction, mapped) = open_keeping_journals(&set);
+            set.write(&mapped, &shuffled(pieces(&volumes, 400), 5));
+            if !store {
+                extraction.extract_rest().unwrap();
+            }
+            assert_eq!(extraction.status().state, SetState::Complete, "{case}");
+            assert_reads_back_whole(&volumes, &mapped, &case);
+            extraction.close(false).unwrap();
+        }
+
+        let (extraction, mapped) = open_keeping_journals(&set);
+        assert_reads_back_whole(&volumes, &mapped, &format!("{case}, restarted"));
+        if !store {
+            extraction.extract_rest().unwrap();
+        }
+        assert_eq!(
+            extraction.finish().unwrap().state,
+            SetState::Complete,
+            "{case}"
+        );
+
+        extraction.close(true).unwrap();
+        assert_eq!(set.volume_files_left(), 0, "{case}");
+        assert_eq!(tree(&set.out()), set.expected(), "{case}");
+    }
+}
+
+#[cfg(feature = "recovery")]
+#[test]
+fn a_recovery_record_missing_from_a_complete_set_is_repaired_after_a_restart() {
+    let volumes = build(ArchiveVersion::Rar50, &members(), 6000, |builder| {
+        builder.recovery_percent(Some(10))
+    });
+    let set = Set::new("mapped-keep-recovery", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = open_keeping_journals(&set);
+    let (first, second) = (mapped[0].id(), &mapped[1]);
+    set.write(&mapped[..1], &pieces(&volumes[..1], 400));
+    let segments = {
+        let state = &mut extraction.shared.lock();
+        state.map.place(first, 0, volumes[0].len() as u64)
+    };
+    let record = segments
+        .iter()
+        .find(|segment| matches!(segment.place, Place::Service { .. }) && segment.len > 200)
+        .unwrap();
+    // The volumes are laid out alike.
+    let hole = record.start + 50..record.start + 150;
+    second
+        .write_at(0, &volumes[1][..hole.start as usize])
+        .unwrap();
+    second
+        .write_at(hole.end, &volumes[1][hole.end as usize..])
+        .unwrap();
+    let rest: Vec<_> = pieces(&volumes, 400)
+        .into_iter()
+        .filter(|&(volume, ..)| volume > 1)
+        .collect();
+    set.write(&mapped, &rest);
+    assert_eq!(extraction.status().state, SetState::Complete);
+    let mut holed = volumes.clone();
+    holed[1][hole.start as usize..hole.end as usize].fill(0);
+    assert_reads_back_whole(&holed, &mapped, "missing");
+    extraction.close(false).unwrap();
+    drop((extraction, mapped));
+
+    let (extraction, mapped) = open_keeping_journals(&set);
+    assert_reads_back_whole(&holed, &mapped, "restarted");
+    mapped[1]
+        .write_at(
+            hole.start,
+            &volumes[1][hole.start as usize..hole.end as usize],
+        )
+        .unwrap();
+
+    assert_reads_back_whole(&volumes, &mapped, "repaired");
+    assert_eq!(extraction.status().state, SetState::Complete);
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
 #[test]
 fn a_wholly_missing_volume_is_created_and_written_by_a_repair() {
     let volumes = rar5_set();
