@@ -932,7 +932,10 @@ class MappedExtraction:
         Raises `ValueError` if the extraction is finished with bytes
         missing, and `MissingVolume` if none of a volume came. After an error no file or link it
         extracted is left, though directories are, and it may be called again once what was
-        missing or damaged is written. `close()` ends it with `ValueError`, for good."""
+        missing or damaged is written. `close()` ends it with `ValueError`, for good.
+
+        Where a file or link goes may hold it already, from before a restart. One that is the
+        same is kept, its path returned with the others, and any other is an error."""
     def infolist(self) -> list[RarInfo]:
         """Every member its headers have shown so far, in set order. A `RarInfo` compares
         equal to the same member's from this extraction. Its `host_os` is None; use

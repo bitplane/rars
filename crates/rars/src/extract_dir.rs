@@ -251,6 +251,8 @@ pub(crate) struct RestOfSet<'a> {
     /// Given each output and where it is, first staged and then in place. An error leaves
     /// what was put in place, for the caller to remove by this.
     pub placing: Option<Box<crate::extract_engine::PlacingReport>>,
+    /// Asked whether what is where an output goes is that output, which is then left as it is.
+    pub already_there: Option<Box<crate::extract_engine::AlreadyThere>>,
 }
 
 #[cfg(any(unix, windows))]
@@ -275,6 +277,9 @@ impl RestOfSet<'_> {
             }
             if let Some(placing) = self.placing {
                 engine.report_placing_to(placing);
+            }
+            if let Some(already_there) = self.already_there {
+                engine.keep_what_is(already_there);
             }
         };
         extract_into(dir, first, options, |read, outputs| {

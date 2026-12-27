@@ -3,6 +3,8 @@ use super::{
     Failure, MappedEvent, MappedMember, MemberFailure, OutputState, Shared, State, VolumeId,
     COPY_CHUNK,
 };
+use crate::extract_engine::ExtractedOutput;
+use crate::output_staging::FileIdentity;
 use crate::Error;
 use std::fs::{self, File};
 use std::io;
@@ -115,6 +117,7 @@ impl Shared {
                 link_target: None,
                 stage_in: None,
                 placing: None,
+                already_there: None,
             }
             .extract_to_dir(dir, &self.extract_options())
             .map(|extracted| extracted.paths.into_iter().next())
@@ -147,9 +150,30 @@ impl Shared {
         };
         Ok(parent.join(stored.file_name().unwrap_or_default()))
     }
+
+    // Whether what is where `output` goes is what is `staged` for it, as a run before a restart leaves one the map now stops before.
+    pub(super) fn is_from_before(&self, output: &ExtractedOutput, staged: &Path) -> bool {
+        let identity = |path: &Path| FileIdentity::of_entry(path).ok();
+        let Some(there) = identity(&output.path) else {
+            return false;
+        };
+        // A hard link shares its target's, which may be a mapped member's.
+        identity(staged).as_ref() == Some(&there)
+            || (!self.lock().has_made(&there) && same_link(staged, &output.path))
+    }
 }
 
 impl State {
+    // Whether a member's output is the file `there`.
+    pub(super) fn has_made(&self, there: &FileIdentity) -> bool {
+        self.outputs.values().any(|output| match &output.state {
+            OutputState::Done(Some(path)) => {
+                FileIdentity::of_entry(path).is_ok_and(|made| made == *there)
+            }
+            _ => false,
+        })
+    }
+
     // Whether links wait to be made, and on no other member known whole.
     pub(super) fn links_ready(&self) -> bool {
         let linking = |member: &MappedMember| self.is(member.id, &OutputState::Linking);
