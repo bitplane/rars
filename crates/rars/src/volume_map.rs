@@ -484,12 +484,17 @@ impl VolumeMap {
         (volume.damaged.is_some() || volume.unsigned).then_some(volume.cursor)
     }
 
-    // Where the header that keeps the volume from being read on starts, once any of it has come.
+    // Where the header that keeps the volume from being read on starts, once any of it has come, or
+    // the signature before it that may be at fault.
     #[cfg(any(unix, windows))]
     pub(crate) fn begun(&self, volume: VolumeId) -> Option<u64> {
         let volume = &self.volumes[volume.0];
         let begun = !volume.ended && contiguous(&volume.pending, volume.cursor, 1).is_some();
-        begun.then_some(volume.cursor)
+        begun.then_some(if volume.is_unproven() {
+            0
+        } else {
+            volume.cursor
+        })
     }
 
     // Whether `next`, going by its first member, can't be the volume after `before`, whose headers are all read.
@@ -731,6 +736,9 @@ impl VolumeMap {
         let before = self.placements();
         {
             let target = &mut self.volumes[volume.0];
+            if offset < target.cursor && target.is_unproven() {
+                target.unread_signature();
+            }
             let skip = target.cursor.saturating_sub(offset);
             if skip < bytes.len() as u64 {
                 insert(&mut target.pending, offset + skip, &bytes[skip as usize..]);
@@ -1437,6 +1445,23 @@ impl Volume {
         self.unsigned = false;
         self.family = Some(family);
         self.cursor = cursor as u64;
+    }
+
+    // Whether no header has passed yet, as none does after a signature damaged into the other family's.
+    fn is_unproven(&self) -> bool {
+        self.family.is_some() && self.headers.is_none() && self.header_crypt.is_none()
+    }
+
+    // Has the signature read again, with what is offered of it next.
+    fn unread_signature(&mut self) {
+        let signature: &[u8] = match self.family.take() {
+            Some(Family::Rar50) => RAR50_SIGNATURE,
+            Some(Family::Rar15) => RAR15_SIGNATURE,
+            None => return,
+        };
+        insert(&mut self.pending, 0, signature);
+        self.cursor = 0;
+        self.damaged = None;
     }
 
     // None until its headers say.
