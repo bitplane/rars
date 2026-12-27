@@ -401,7 +401,8 @@ impl io::Read for VolumeReader {
             if state.closed {
                 return Err(self.shared.starve());
             }
-            let to = state.received_to(self.id, self.pos, end);
+            let ledger = &state.volumes[self.id.index()].ledger;
+            let to = ledger.received_to(self.pos, end);
             if let (Missing::Wait, Some(rest)) = (&self.missing, &mut state.rest) {
                 for passed in rest.read_to(self.id, to) {
                     let _ = state.volumes[passed.index()].ledger.close();

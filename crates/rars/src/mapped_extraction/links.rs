@@ -47,23 +47,23 @@ impl Shared {
         for link in links {
             let made = shared.make_link(&link, &ids, &archives);
             let mut state = shared.lock();
-            let (now, event) = match made {
-                Ok(path) => (
-                    OutputState::Done(path.clone()),
+            let event = match made {
+                Ok(path) => {
+                    state.done(link.id, path.clone());
                     path.map(|path| MappedEvent::MemberVerified {
                         member: link.id,
                         path,
-                    }),
-                ),
-                Err(error) => (
-                    OutputState::Failed(Failure::Unplaced),
+                    })
+                }
+                Err(error) => {
+                    state.outputs.entry(link.id).or_default().state =
+                        OutputState::Failed(Failure::Unplaced);
                     Some(MappedEvent::MemberFailed {
                         member: link.id,
                         reason: MemberFailure::Output(error),
-                    }),
-                ),
+                    })
+                }
             };
-            state.outputs.entry(link.id).or_default().state = now;
             state.events.extend(event);
         }
         Ok(())

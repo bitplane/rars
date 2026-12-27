@@ -13,8 +13,8 @@ use files::{
     create_at, make_dir, make_private, once_gone, read_at, remove_dir_if_present,
     remove_if_present, reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
 };
-use ledger::{Claim, Ledger, Origin, Record, Run};
-use ranges::{merged, RangeSet};
+use ledger::{Age, Claim, Landing, Ledger, Record, Run, Slot};
+use ranges::RangeSet;
 use rest::Rest;
 use set_state::{completes, is_for_extract_rest, is_over};
 use set_walk::{Missing, SetHeaders, SetWalk, VolumeReader, STARVED};
@@ -156,6 +156,17 @@ impl std::error::Error for MappedWriteError {
 
 // A member's output, by its generation.
 type Target = (MemberId, u64);
+
+// Member data on its way to its output: what `landing` brings of `range` in `volume`.
+struct Arriving<'a> {
+    target: Target,
+    at: u64,
+    bytes: &'a [u8],
+    kept: Kept,
+    volume: VolumeId,
+    range: Range<u64>,
+    landing: &'a Landing,
+}
 
 // Whether an encrypted member's ciphertext is in the journals already.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -359,6 +370,8 @@ enum OutputState {
     Done(Option<PathBuf>),
 }
 
+type Sources = Vec<(Range<u64>, Source)>;
+
 // Where a run of volume bytes is read back from: an output, journal or spill at an offset, held bytes, an encrypted member's ciphertext, or nowhere yet.
 enum Source {
     File(Arc<File>, u64),
@@ -546,7 +559,7 @@ impl MappedExtraction {
         journal_path: &Path,
         hint: Option<String>,
         size: Option<u64>,
-    ) -> crate::Result<(VolumeId, Vec<(u64, Record)>)> {
+    ) -> crate::Result<(VolumeId, Vec<Record>)> {
         {
             let state = self.shared.lock();
             if state.is_removed() {
@@ -782,8 +795,8 @@ impl MappedExtraction {
                 Some(path)
             });
             // Done, so a late write into its range no longer opens an output.
+            state.done(member, None);
             let output = state.outputs.entry(member).or_default();
-            output.state = OutputState::Done(None);
             output.file = None;
             output.extracted = extracted;
             if let Some(path) = output.path.take() {
@@ -828,6 +841,7 @@ impl MappedExtraction {
             let linking = self.shared.linking.lock();
             linking.expect("mapped extraction lock poisoned")
         });
+        // What a write under way brings is kept as well.
         let volumes: Vec<_> = match remove {
             true => Vec::new(),
             false => {
@@ -951,7 +965,9 @@ impl MappedVolume {
     /// The volume ranges whose bytes are kept, in the journal or an output: what a
     /// downloader need not fetch again after a restart. Held bytes are not among them.
     pub fn received(&self) -> Vec<Range<u64>> {
-        self.shared.lock().received(self.id)
+        self.shared.lock().volumes[self.id.index()]
+            .ledger
+            .received()
     }
 
     /// The volume as received, for PAR2 to verify; zeros where nothing landed, and an error off member data once the journals are gone.
@@ -994,23 +1010,23 @@ impl MappedVolume {
         let _landed = Landed(shared);
         let retried = shared.retry();
         let mut todo = Todo::default();
-        let mut serials = Vec::new();
-        let placed = self.place(offset, data, &mut todo, &mut serials);
+        let mut held = Vec::new();
+        let placed = self.place(offset, data, &mut todo, &mut held);
         let copied = shared.run(&mut todo);
-        shared.spill(self.id, &serials);
+        shared.spill(self.id, held);
         shared.verify_all(todo.verify);
         // An end block may come after every member is in place; a journal left behind is tried again next write.
         let _ = Shared::complete(shared);
         placed.and(copied).and(retried)
     }
 
-    // Puts each byte in an output, the journal or the hold, whose inserts go in `serials`.
+    // Puts each byte in an output, the journal or the hold; what it holds goes in `held`.
     fn place(
         &self,
         offset: u64,
         data: &[u8],
         todo: &mut Todo,
-        serials: &mut Vec<u64>,
+        held: &mut Vec<(Range<u64>, Age)>,
     ) -> Result<(), MappedWriteError> {
         let shared = &self.shared;
         let id = self.id;
@@ -1022,9 +1038,9 @@ impl MappedVolume {
             volume: id,
             failed: None,
         };
-        let landing = shared.lock().volumes[id.index()].ledger.landing();
-        let _landing = landing.read().expect("mapped extraction lock poisoned");
-        let (segments, generations, large, before) = {
+        let copies = shared.lock().volumes[id.index()].ledger.landing();
+        let _no_copy = copies.read().expect("mapped extraction lock poisoned");
+        let (segments, generations, large, landing) = {
             let mut state = shared.lock();
             if state.is_released(id) {
                 return self.after_release(&state, offset..offset + len);
@@ -1032,7 +1048,10 @@ impl MappedVolume {
             let volume = &mut state.volumes[id.index()];
             volume.furthest = volume.furthest.max(offset + len);
             if !state.phase.has_journals() {
-                serials.push(state.volumes[id.index()].ledger.hold(offset, data));
+                let ledger = &mut state.volumes[id.index()].ledger;
+                let landing = ledger.start(offset..offset + len);
+                held.extend(ledger.hold(&landing, offset, data));
+                ledger.finish(landing);
                 return Ok(());
             }
             let mut segments = state.map.place(id, offset, len);
@@ -1050,38 +1069,40 @@ impl MappedVolume {
                 .map(|segment| state.generation(segment))
                 .collect();
             let ledger = &mut state.volumes[id.index()].ledger;
+            let landing = ledger.start(offset..offset + len);
             let mut large = Vec::new();
             for run in journal_runs(&segments) {
-                let slot = ledger.journal_or_reserve(run.start, bytes_of(&run), Origin::Written);
-                if let Some(Some(slot)) = failures.note(&run, slot) {
-                    large.push((run, slot));
+                for (run, age) in landing.within(&run) {
+                    let slot = ledger.journal(run.start, bytes_of(&run), age);
+                    if let Some(Some(slot)) = failures.note(&run, slot) {
+                        large.push((run, slot));
+                    }
                 }
             }
-            let before = ledger.before();
-            (segments, generations, large, before)
+            (segments, generations, large, landing)
         };
-        let mut landed = Vec::new();
+        let mut recorded = Vec::new();
         for (run, slot) in large {
             let wrote = slot.write_bytes(bytes_of(&run));
-            landed.extend(failures.note(&run, wrote));
+            recorded.extend(failures.note(&run, wrote));
         }
-        let mut placed = Vec::new();
         let mut unplaced = Vec::new();
         for (segment, generation) in segments.iter().zip(generations) {
             let range = segment.start..segment.start + segment.len;
             match segment.place {
                 Place::Member { member, offset: at } => {
-                    let wrote = shared.write_member(
-                        (member, generation),
+                    let data = Arriving {
+                        target: (member, generation),
                         at,
-                        bytes_of(&range),
-                        Kept::No,
-                        &mut todo.verify,
-                    );
-                    match failures.note(&range, wrote) {
-                        Some(true) => placed.push(range),
-                        Some(false) => unplaced.push(range),
-                        None => {}
+                        bytes: bytes_of(&range),
+                        kept: Kept::No,
+                        volume: id,
+                        range: range.clone(),
+                        landing: &landing,
+                    };
+                    let wrote = shared.write_member(&data, &mut todo.verify);
+                    if failures.note(&range, wrote) == Some(false) {
+                        unplaced.push(range);
                     }
                 }
                 Place::Unknown => unplaced.push(range),
@@ -1092,19 +1113,19 @@ impl MappedVolume {
         run_once(&shared.during_write);
         let mut state = shared.lock();
         if state.is_released(id) {
+            state.volumes[id.index()].ledger.finish(landing);
             return self.after_release(&state, offset..offset + len);
         }
         let ledger = &mut state.volumes[id.index()].ledger;
-        for recorded in landed {
-            ledger.landed(recorded, Origin::Written);
+        for recorded in recorded {
+            ledger.recorded(recorded);
         }
-        for range in placed {
-            ledger.replaced(&range, &before);
-        }
-        for range in unplaced {
-            let ledger = &mut state.volumes[id.index()].ledger;
-            serials.push(ledger.hold(range.start, bytes_of(&range)));
+        for range in &unplaced {
+            held.extend(ledger.hold(&landing, range.start, bytes_of(range)));
             ledger.park(range.clone());
+        }
+        ledger.finish(landing);
+        for range in unplaced {
             // An offer may have made it placeable since this write placed it.
             state.claim_placeable(id, range, todo);
         }
@@ -1516,7 +1537,7 @@ impl Shared {
     }
 
     // Member data an earlier run placed is trusted only once its output is seen to hold it.
-    fn replay(&self, id: VolumeId, records: Vec<(u64, Record)>) -> crate::Result<()> {
+    fn replay(&self, id: VolumeId, records: Vec<Record>) -> crate::Result<()> {
         let mut todo = Todo::default();
         {
             let mut state = self.lock();
@@ -1533,38 +1554,32 @@ impl Shared {
             .map_err(|error| Error::from(error.error))
     }
 
-    // False when `output` was given up since `bytes` were placed, so they are to be placed again.
-    fn write_member(
-        &self,
-        output: Target,
-        at: u64,
-        bytes: &[u8],
-        kept: Kept,
-        verify: &mut Vec<MemberId>,
-    ) -> io::Result<bool> {
-        let member = output.0;
+    // False when its output was given up since `data` was placed, so it is to be placed again.
+    fn write_member(&self, data: &Arriving, verify: &mut Vec<MemberId>) -> io::Result<bool> {
+        let member = data.target.0;
         let (file, to) = {
             let mut state = self.lock();
-            if !state.is_current(output) || state.is(member, &OutputState::Looking) {
+            if !state.is_current(data.target) || state.is(member, &OutputState::Looking) {
                 return Ok(false);
             }
             if state.is_encrypted(member) {
                 drop(state);
-                return self.write_encrypted(output, at, bytes, kept, verify);
+                return self.write_encrypted(data, verify);
             }
             let to = Placing {
-                target: output,
+                target: data.target,
                 parts: state.parts(member),
                 key_mark: 0,
             };
-            (state.output_file(self, member, true)?, to)
+            let Some(file) = state.output_file(self, member, true)? else {
+                state.landed(data);
+                return Ok(true);
+            };
+            (file, to)
         };
-        let Some(file) = file else {
-            return Ok(true);
-        };
-        let wrote = self.write_member_file(&to, &file, at, bytes, verify);
+        let wrote = self.write_member_file(&to, &file, data, verify);
         if wrote.is_err() {
-            self.lock().writer_done(output);
+            self.lock().writer_done(data.target);
         }
         wrote
     }
@@ -1573,136 +1588,110 @@ impl Shared {
         &self,
         to: &Placing,
         file: &File,
-        at: u64,
-        bytes: &[u8],
+        data: &Arriving,
         verify: &mut Vec<MemberId>,
     ) -> io::Result<bool> {
-        write_all_at(file, bytes, at)?;
-        let crc = crc32(bytes);
-        // Not let go of in between, as what is claimed counts as received and so has to read back.
-        let mut state = self.claim(to, file, at, bytes, crc)?;
+        write_all_at(file, data.bytes, data.at)?;
+        let placed = to.pieces(data.at, data.bytes)?;
+        let crc = match placed.as_slice() {
+            [whole] => whole.crc,
+            _ => crc32(data.bytes),
+        };
+        // Not let go of until all of it is noted, as what is placed counts as received and so has to read back.
+        let mut state = self.lock();
         if !state.is_current(to.target) {
             return Ok(false);
         }
-        let range = at..at + bytes.len() as u64;
+        state.claim(to, file, &placed)?;
+        let range = data.at..data.at + data.bytes.len() as u64;
         state.record(to.target.0, range, Some(crc), verify);
+        state.landed(data);
         Ok(true)
     }
 
     // Keeps ciphertext there is no key for in the journals, for a restart that has one.
-    fn keep_ciphertext(
-        &self,
-        target: Target,
-        at: u64,
-        bytes: &[u8],
-        kept: Kept,
-        verify: &mut Vec<MemberId>,
-    ) -> io::Result<bool> {
+    fn keep_ciphertext(&self, data: &Arriving, verify: &mut Vec<MemberId>) -> io::Result<bool> {
+        let (member, at) = (data.target.0, data.at);
         let parts = {
             let state = self.lock();
-            if !state.is_current(target) {
+            if !state.is_current(data.target) {
                 return Ok(false);
             }
-            state.parts(target.0)
+            state.parts(member)
         };
-        if kept == Kept::No {
-            self.journal_ciphertext(&parts, at, bytes, Origin::Written)?;
+        if data.kept == Kept::No {
+            self.journal_ciphertext(&parts, at, data.bytes, Some(data.landing))?;
         }
         let mut state = self.lock();
-        if !state.is_current(target) {
+        if !state.is_current(data.target) {
             return Ok(false);
         }
-        let range = at..at + bytes.len() as u64;
-        state.record_encrypted(target.0, range, Some(crc32(bytes)), &[], verify);
+        let range = at..at + data.bytes.len() as u64;
+        state.record_encrypted(member, range, Some(crc32(data.bytes)), &[], verify);
+        state.landed(data);
         Ok(true)
     }
 
+    // Of what `landing` brings, or rebuilt from an output without one.
     fn journal_ciphertext(
         &self,
         parts: &[crate::volume_map::MemberPart],
         at: u64,
         bytes: &[u8],
-        origin: Origin,
+        landing: Option<&Landing>,
     ) -> io::Result<()> {
         for (volume, offset, within) in member_pieces(parts, at, bytes.len() as u64)? {
-            self.journal_bytes(volume, offset, &bytes[within], origin)?;
+            let bytes = &bytes[within];
+            let range = offset..offset + bytes.len() as u64;
+            let ages = match landing {
+                Some(landing) => landing.within(&range),
+                None => vec![(range, Age::OLDEST)],
+            };
+            for (piece, age) in ages {
+                let bytes = &bytes[(piece.start - offset) as usize..(piece.end - offset) as usize];
+                self.journal(volume, bytes, |ledger| {
+                    ledger.journal(piece.start, bytes, age)
+                })?;
+            }
         }
         Ok(())
     }
 
-    // Queues a placed record for each volume run `bytes`, now in `file` at `at`, came from.
-    fn claim(
-        &self,
-        to: &Placing,
-        file: &File,
-        at: u64,
-        bytes: &[u8],
-        crc: u32,
-    ) -> io::Result<MutexGuard<'_, State>> {
-        let pieces = member_pieces(&to.parts, at, bytes.len() as u64)?;
-        let whole = pieces.len() == 1;
-        let crcs: Vec<u32> = pieces
-            .iter()
-            .map(|(_, _, within)| {
-                if whole {
-                    crc
-                } else {
-                    crc32(&bytes[within.clone()])
-                }
-            })
-            .collect();
-        let mut state = self.lock();
-        // Its path may name another extraction's journal by now.
-        if !state.phase.has_journals() || !state.is_current(to.target) {
-            return Ok(state);
-        }
-        for ((volume, offset, within), crc) in pieces.into_iter().zip(crcs) {
-            let ledger = &mut state.volumes[volume.index()].ledger;
-            let range = offset..offset + within.len() as u64;
-            ledger.placed(range, crc ^ to.key_mark, |left| {
-                let from = at + within.start as u64 + left.start - offset;
-                let mut kept = vec![0; (left.end - left.start) as usize];
-                let read = read_at(file, &mut kept, from);
-                read.is_ok().then(|| crc32(&kept) ^ to.key_mark)
-            })?;
-        }
-        Ok(state)
-    }
-
-    // Bytes from a hold insert go in only while it holds them, so a newer write is never overwritten.
-    fn journal_bytes(
+    // Writes `bytes` in the room that `reserve` finds for them in the journal, if they need any.
+    fn journal(
         &self,
         id: VolumeId,
-        start: u64,
         bytes: &[u8],
-        origin: Origin,
+        reserve: impl FnOnce(&mut Ledger) -> io::Result<Option<Slot>>,
     ) -> io::Result<()> {
         let slot = {
             let mut state = self.lock();
             if state.is_released(id) {
                 return Err(journals_removed());
             }
-            let ledger = &mut state.volumes[id.index()].ledger;
-            match ledger.journal_or_reserve(start, bytes, origin)? {
+            match reserve(&mut state.volumes[id.index()].ledger)? {
                 Some(slot) => slot,
                 None => return Ok(()),
             }
         };
         let recorded = slot.write_bytes(bytes)?;
-        self.lock().volumes[id.index()]
-            .ledger
-            .landed(recorded, origin);
+        self.lock().volumes[id.index()].ledger.recorded(recorded);
         Ok(())
     }
 
     // Only while the set is over its budget; a spill that fails stays in memory.
-    fn spill(&self, id: VolumeId, serials: &[u64]) {
+    fn spill(&self, id: VolumeId, held: Vec<(Range<u64>, Age)>) {
         let budget = self.budget.load(std::sync::atomic::Ordering::Relaxed);
-        let stopped = self.lock().stopped_for_rest();
+        let (stopped, mut due) = {
+            let mut state = self.lock();
+            let skipped = state.volumes[id.index()].ledger.take_skipped();
+            (state.stopped_for_rest(), skipped)
+        };
+        due.extend(held);
         if stopped {
             self.empty_scratch_files();
         }
-        for &serial in serials {
+        for (range, age) in due {
             let spilling = {
                 let mut state = self.lock();
                 if state.memory() <= budget {
@@ -1710,12 +1699,12 @@ impl Shared {
                 }
                 let ledger = &mut state.volumes[id.index()].ledger;
                 if stopped {
-                    let held = ledger.held_by(serial);
+                    let held = ledger.held_of_age(&range, age);
                     drop(state);
                     self.keep(id, held);
                     continue;
                 }
-                match ledger.reserve_spill(serial) {
+                match ledger.reserve_spill(&range, age) {
                     Ok(Some(spilling)) => spilling,
                     _ => continue,
                 }
@@ -1744,11 +1733,11 @@ impl Shared {
 
     // Moves held runs to the journal; one that fails to stays as it was.
     fn keep(&self, id: VolumeId, held: Vec<(Range<u64>, Run)>) {
-        let landing = self.lock().volumes[id.index()].ledger.landing();
-        let _landing = landing.write().expect("mapped extraction lock poisoned");
         for (range, run) in held {
             if let Ok(bytes) = run.bytes(&range) {
-                let _ = self.journal_bytes(id, range.start, &bytes, run.origin());
+                let _ = self.journal(id, &bytes, |ledger| {
+                    ledger.move_to_journal(range.start, &bytes, run.age())
+                });
             }
         }
     }
@@ -1916,26 +1905,14 @@ impl Shared {
         let mut pos = range.start;
         while pos < range.end {
             let end = range.end.min(pos + COPY_CHUNK);
-            let landing = self.lock().volumes[volume.index()].ledger.landing();
-            let _landing = landing.write().expect("mapped extraction lock poisoned");
-            let (sources, held, segments, generations, before) = {
+            let writes = self.lock().volumes[volume.index()].ledger.landing();
+            let _no_write = writes.write().expect("mapped extraction lock poisoned");
+            let (landing, sources, segments, generations) = {
                 let mut state = self.lock();
-                let state = &mut *state;
                 let ledger = &mut state.volumes[volume.index()].ledger;
-                let held: Vec<(Range<u64>, u64)> = ledger
-                    .held_pieces(pos..end)
-                    .into_iter()
-                    .filter_map(|(piece, serial)| serial.map(|serial| (piece, serial)))
-                    .collect();
-                let sources = ledger.sources(pos..end).map_err(failed(pos..end))?;
+                let (landing, sources) = ledger.start_copy(pos..end).map_err(failed(pos..end))?;
                 // What a later write placed itself is no longer kept here to copy.
-                let segments: Vec<Segment> = sources
-                    .iter()
-                    .filter(|(_, source)| !matches!(source, Source::Zeros))
-                    .fold(RangeSet::default(), |mut kept, (piece, _)| {
-                        kept.insert(piece.clone());
-                        kept
-                    })
+                let segments: Vec<Segment> = landing
                     .ranges()
                     .into_iter()
                     .flat_map(|run| state.map.place(volume, run.start, run.end - run.start))
@@ -1944,56 +1921,48 @@ impl Shared {
                     .iter()
                     .map(|segment| state.generation(segment))
                     .collect();
-                let before = state.volumes[volume.index()].ledger.before();
-                (sources, held, segments, generations, before)
+                (landing, sources, segments, generations)
             };
             let mut bytes = vec![0; (end - pos) as usize];
             self.read_all(&sources, pos, &mut bytes)
                 .map_err(failed(pos..end))?;
             #[cfg(test)]
             run_once(&self.during_copy);
-            let from_hold = |part: &Range<u64>| -> Vec<(Range<u64>, u64)> {
-                held.iter()
-                    .map(|(piece, serial)| {
-                        (
-                            piece.start.max(part.start)..piece.end.min(part.end),
-                            *serial,
-                        )
-                    })
-                    .filter(|(overlap, _)| overlap.start < overlap.end)
-                    .collect()
-            };
-            let mut written = Vec::new();
             let mut unplaced = Vec::new();
             let mut copied = Ok(());
             for (segment, generation) in segments.iter().zip(generations) {
                 let part = segment.start..segment.start + segment.len;
+                let held = landing.held_within(&part);
                 let wrote = match segment.place {
                     Place::Unknown => Ok(false),
                     Place::Member { member, offset } => {
-                        // Bytes from the journal are kept there already; held ones are not.
-                        let kept = if from_hold(&part).is_empty() {
-                            Kept::Yes
-                        } else {
-                            Kept::No
+                        let data = Arriving {
+                            target: (member, generation),
+                            at: offset,
+                            bytes: slice_of(&bytes, pos, segment),
+                            // Bytes from the journal are kept there already; held ones are not.
+                            kept: if held.is_empty() { Kept::Yes } else { Kept::No },
+                            volume,
+                            range: part.clone(),
+                            landing: &landing,
                         };
-                        let bytes = slice_of(&bytes, pos, segment);
-                        let target = (member, generation);
-                        self.write_member(target, offset, bytes, kept, &mut todo.verify)
+                        self.write_member(&data, &mut todo.verify)
                             .map_err(failed(part.clone()))
                     }
-                    _ => from_hold(&part)
+                    _ => held
                         .into_iter()
-                        .try_for_each(|(run, serial)| {
+                        .try_for_each(|(run, age)| {
                             let bytes =
                                 &bytes[(run.start - pos) as usize..(run.end - pos) as usize];
-                            self.journal_bytes(volume, run.start, bytes, Origin::Held(serial))
-                                .map_err(failed(run))
+                            self.journal(volume, bytes, |ledger| {
+                                ledger.move_to_journal(run.start, bytes, age)
+                            })
+                            .map_err(failed(run))
                         })
                         .map(|()| true),
                 };
                 match wrote {
-                    Ok(true) => written.push(part),
+                    Ok(true) => {}
                     Ok(false) => unplaced.push(part),
                     Err(error) => {
                         copied = Err(error);
@@ -2002,12 +1971,7 @@ impl Shared {
                 }
             }
             let mut state = self.lock();
-            let ledger = &mut state.volumes[volume.index()].ledger;
-            for part in &written {
-                for (overlap, serial) in from_hold(part) {
-                    ledger.copied(&overlap, serial, &before);
-                }
-            }
+            state.volumes[volume.index()].ledger.finish(landing);
             for part in unplaced {
                 state.volumes[volume.index()].ledger.park(part.clone());
                 state.claim_placeable(volume, part, todo);
@@ -2037,7 +2001,7 @@ impl Shared {
         *output = output.successor();
         if is_it {
             output.written.insert(0..mapped.size);
-            output.state = OutputState::Done(Some(path));
+            state.done(member, Some(path));
         }
         state.looked.insert(member);
         for part in &mapped.parts {
@@ -2271,8 +2235,7 @@ impl Shared {
                 }
                 match finalised {
                     Ok(path) => {
-                        state.outputs.entry(member).or_default().state =
-                            OutputState::Done(path.clone());
+                        state.done(member, path.clone());
                         if let Some(path) = path {
                             state
                                 .events
@@ -2314,13 +2277,7 @@ impl Drop for Shared {
 }
 
 impl State {
-    // Output bytes win over the journal, which may hold parked bytes copied out since.
-    fn sources(
-        &mut self,
-        id: VolumeId,
-        offset: u64,
-        len: u64,
-    ) -> io::Result<Vec<(Range<u64>, Source)>> {
+    fn sources(&mut self, id: VolumeId, offset: u64, len: u64) -> io::Result<Sources> {
         let mut reads = Vec::new();
         for segment in self.map.place(id, offset, len) {
             let range = segment.start..segment.start + segment.len;
@@ -2332,30 +2289,24 @@ impl State {
                 reads.extend(self.cipher_sources(id, &segment, member, at)?);
                 continue;
             }
-            let written = self
-                .outputs
-                .get(&member)
-                .map(|output| output.written.split(at..at + segment.len))
-                .unwrap_or_else(|| vec![(at..at + segment.len, false)]);
-            for (part, in_output) in written {
-                let volume_range = range.start + (part.start - at)..range.start + (part.end - at);
+            let pieces = self.volumes[id.index()]
+                .ledger
+                .only_in_output(range.clone());
+            for (piece, in_output) in pieces {
                 if in_output {
                     if let Some(file) = self.output_reader(member)? {
-                        reads.push((volume_range, Source::File(file, part.start)));
+                        let at = at + (piece.start - range.start);
+                        reads.push((piece, Source::File(file, at)));
                         continue;
                     }
                 }
-                reads.extend(self.journal_sources(id, volume_range)?);
+                reads.extend(self.journal_sources(id, piece)?);
             }
         }
         Ok(reads)
     }
 
-    fn journal_sources(
-        &mut self,
-        id: VolumeId,
-        range: Range<u64>,
-    ) -> io::Result<Vec<(Range<u64>, Source)>> {
+    fn journal_sources(&mut self, id: VolumeId, range: Range<u64>) -> io::Result<Sources> {
         if self.is_released(id) {
             return Err(journals_removed());
         }
@@ -2444,31 +2395,39 @@ impl State {
             .unwrap_or(volume.furthest)
     }
 
-    // Where the received run of a volume from `pos` ends, cut at `end`; `pos` when nothing arrived there.
-    fn received_to(&self, id: VolumeId, pos: u64, end: u64) -> u64 {
-        let volume = &self.volumes[id.index()];
-        let mut to = pos;
-        for segment in self.map.place(id, pos, end - pos) {
-            let stop = segment.start + segment.len;
-            while to < stop {
-                let mut next = volume.ledger.run_to(to, stop);
-                if let Place::Member { member, offset } = segment.place {
-                    if let Some(output) = self.outputs.get(&member) {
-                        let at = |pos: u64| offset + (pos - segment.start);
-                        if matches!(output.state, OutputState::Done(_)) {
-                            next = stop;
-                        } else if let Some(run) = output.written.run_from(at(to), at(stop)) {
-                            next = next.max(segment.start + (run.end - offset));
-                        }
-                    }
-                }
-                if next <= to {
-                    return to;
-                }
-                to = next;
-            }
+    // A member put in place, at `path`, or left out. Its volumes then have all of it.
+    fn done(&mut self, member: MemberId, path: Option<PathBuf>) {
+        // An encrypted one is read back from its ciphertext in the journals as well.
+        let whole = path.is_some() && !self.is_encrypted(member);
+        for part in self.parts(member) {
+            let ledger = &mut self.volumes[part.volume.index()].ledger;
+            ledger.done(part.volume_offset..part.volume_offset + part.len, whole);
         }
-        to
+        self.outputs.entry(member).or_default().state = OutputState::Done(path);
+    }
+
+    // Queues a placed record for each volume run of what the output of `to` has in `file` now.
+    fn claim(&mut self, to: &Placing, file: &File, placed: &[Placed]) -> io::Result<()> {
+        // Its path may name another extraction's journal by now.
+        if !self.phase.has_journals() {
+            return Ok(());
+        }
+        for piece in placed {
+            let ledger = &mut self.volumes[piece.volume.index()].ledger;
+            ledger.placed(piece.range.clone(), piece.crc ^ to.key_mark, |left| {
+                let from = piece.at + left.start - piece.range.start;
+                let mut kept = vec![0; (left.end - left.start) as usize];
+                let read = read_at(file, &mut kept, from);
+                read.is_ok().then(|| crc32(&kept) ^ to.key_mark)
+            })?;
+        }
+        Ok(())
+    }
+
+    // Of `data` that its output has now.
+    fn landed(&mut self, data: &Arriving) {
+        let ledger = &mut self.volumes[data.volume.index()].ledger;
+        ledger.landed_in_output(data.landing, &data.range);
     }
 
     // The generation of the output a member segment is placed in.
@@ -2582,13 +2541,7 @@ impl State {
                 }
                 let span = part.volume_offset..part.volume_offset + part.len;
                 let ledger = &mut self.volumes[part.volume.index()].ledger;
-                if !done {
-                    ledger.forget_placed(&span);
-                }
-                let at = |pos: u64| part.volume_offset + (pos - part.offset);
-                let runs = written.overlapping(&(part.offset..part.offset + part.len));
-                let runs = runs.into_iter().map(|run| at(run.start)..at(run.end));
-                ledger.take_back(runs, |pos| {
+                ledger.take_back(&span, |pos| {
                     let from = part.offset + (pos - part.volume_offset);
                     match (&view, &file) {
                         (Some(view), Some(_)) => Some(Source::Cipher(Arc::clone(view), from)),
@@ -3194,8 +3147,9 @@ impl State {
 
     // Every byte of a volume that is kept or held.
     fn arrived(&self, id: VolumeId) -> RangeSet {
-        let mut arrived = self.received(id);
-        arrived.extend(self.volumes[id.index()].ledger.held().ranges());
+        let ledger = &self.volumes[id.index()].ledger;
+        let mut arrived = ledger.received();
+        arrived.extend(ledger.held().ranges());
         arrived.into()
     }
 
@@ -3384,24 +3338,6 @@ impl State {
             volume.ledger.flush()?;
         }
         Ok(())
-    }
-
-    // What the journal and outputs keep of a volume, members put in place included.
-    fn received(&self, id: VolumeId) -> Vec<Range<u64>> {
-        let mut received = self.volumes[id.index()].ledger.received();
-        for member in &self.known {
-            if !self
-                .outputs
-                .get(&member.id)
-                .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
-            {
-                continue;
-            }
-            for part in member.parts.iter().filter(|part| part.volume == id) {
-                received.push(part.volume_offset..part.volume_offset + part.len);
-            }
-        }
-        merged(received)
     }
 }
 
@@ -3624,6 +3560,29 @@ struct Placing {
     parts: Vec<crate::volume_map::MemberPart>,
     // Goes into the CRC32 of each record; 0 for a member that isn't encrypted.
     key_mark: u32,
+}
+
+// A volume run of a member's data, where it is in the output and its CRC32.
+struct Placed {
+    volume: VolumeId,
+    range: Range<u64>,
+    at: u64,
+    crc: u32,
+}
+
+impl Placing {
+    // The volume runs that `bytes`, which go in the output at `at`, came from.
+    fn pieces(&self, at: u64, bytes: &[u8]) -> io::Result<Vec<Placed>> {
+        let pieces = member_pieces(&self.parts, at, bytes.len() as u64)?.into_iter();
+        Ok(pieces
+            .map(|(volume, offset, within)| Placed {
+                volume,
+                range: offset..offset + within.len() as u64,
+                at: at + within.start as u64,
+                crc: crc32(&bytes[within]),
+            })
+            .collect())
+    }
 }
 
 #[cfg(feature = "encryption")]

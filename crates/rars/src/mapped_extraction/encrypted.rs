@@ -1,14 +1,15 @@
 use super::cipher::{CipherIo, Keys, MemberCipher};
 use super::files::{read_at, write_all_at};
-use super::ledger::Origin;
+use super::ledger::Landing;
 use super::ranges::RangeSet;
 use super::{
-    journals_removed, member_pieces, read_sources, Kept, MappedMember, MemberFailure, MemberId,
-    OutputState, Placing, Segment, Shared, Source, State, Target, VolumeId,
+    journals_removed, member_pieces, read_sources, Arriving, MappedMember, MemberFailure, MemberId,
+    OutputState, Placed, Placing, Segment, Shared, Source, Sources, State, Target, VolumeId,
 };
 use crate::crc32::crc32;
 use crate::volume_map::{MemberEncryption, MemberPart};
 use crate::Error;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -133,14 +134,12 @@ impl Shared {
 
     pub(super) fn write_encrypted(
         &self,
-        target: Target,
-        at: u64,
-        bytes: &[u8],
-        kept: Kept,
+        data: &Arriving,
         verify: &mut Vec<MemberId>,
     ) -> io::Result<bool> {
+        let (target, at, bytes) = (data.target, data.at, data.bytes);
         let Some(cipher) = self.cipher(target) else {
-            return self.keep_ciphertext(target, at, bytes, kept, verify);
+            return self.keep_ciphertext(data, verify);
         };
         let member = target.0;
         let mut cipher = cipher.lock().expect("mapped extraction lock poisoned");
@@ -163,8 +162,10 @@ impl Shared {
                 key_mark: cipher.key_mark(),
             },
             output,
+            landing: Some(data.landing),
+            placed: RefCell::default(),
         };
-        let wrote = cipher.write(&io, at, bytes, kept);
+        let wrote = cipher.write(&io, at, bytes, data.kept);
         let mut state = self.lock();
         if !state.is_current(target) {
             return Ok(false);
@@ -172,9 +173,18 @@ impl Shared {
         if decrypting {
             state.writer_done(target);
         }
+        if wrote.is_err() && decrypting {
+            // The cipher has let go of what this went over.
+            let ledger = &mut state.volumes[data.volume.index()].ledger;
+            ledger.forget_placed(&data.range);
+        }
         let decrypted = wrote?;
+        if let Some(file) = &io.output {
+            state.claim(&io.to, file, &io.placed.take())?;
+        }
         let crc = Some(crc32(bytes));
         state.record_encrypted(member, at..at + bytes.len() as u64, crc, &decrypted, verify);
+        state.landed(data);
         Ok(true)
     }
 
@@ -193,6 +203,8 @@ impl Shared {
                 key_mark: 0,
             },
             output,
+            landing: None,
+            placed: RefCell::default(),
         };
         if let Some(given_up) = &view.given_up {
             let cipher = given_up.cipher.get_or_init(|| {
@@ -236,12 +248,12 @@ impl State {
         segment: &Segment,
         member: MemberId,
         at: u64,
-    ) -> io::Result<Vec<(Range<u64>, Source)>> {
+    ) -> io::Result<Sources> {
         let range = segment.start..segment.start + segment.len;
         let mut reads = Vec::new();
         let mut view = None;
         for (piece, held) in self.volumes[id.index()].ledger.held_pieces(range.clone()) {
-            if held.is_some() {
+            if held {
                 reads.extend(self.journal_sources(id, piece)?);
                 continue;
             }
@@ -327,17 +339,20 @@ struct MemberIo<'s> {
     shared: &'s Shared,
     to: Placing,
     output: Option<Arc<File>>,
+    // What the ciphertext written comes with; nothing is when only reading.
+    landing: Option<&'s Landing>,
+    placed: RefCell<Vec<Placed>>,
 }
 
 impl CipherIo for MemberIo<'_> {
     fn keep(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
         self.shared
-            .journal_ciphertext(&self.to.parts, at, bytes, Origin::Written)
+            .journal_ciphertext(&self.to.parts, at, bytes, self.landing)
     }
 
     fn keep_rebuilt(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
         self.shared
-            .journal_ciphertext(&self.to.parts, at, bytes, Origin::Rebuilt)
+            .journal_ciphertext(&self.to.parts, at, bytes, None)
     }
 
     fn read_kept(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
@@ -375,8 +390,9 @@ impl CipherIo for MemberIo<'_> {
         match &self.output {
             Some(file) => {
                 write_all_at(file, bytes, at)?;
-                let claimed = self.shared.claim(&self.to, file, at, bytes, crc32(bytes));
-                claimed.map(drop)
+                let placed = self.to.pieces(at, bytes)?;
+                self.placed.borrow_mut().extend(placed);
+                Ok(())
             }
             None => Ok(()),
         }

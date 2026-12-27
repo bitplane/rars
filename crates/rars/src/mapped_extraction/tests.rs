@@ -5391,63 +5391,43 @@ fn check_a_write_landing_during_a_copy(set: &Set) {
 }
 
 #[test]
-fn held_bytes_moved_to_the_journal_during_a_write_do_not_replace_it() {
-    let text = b"the same words again and again ".repeat(300);
-    let members = [("one.bin", contents(3000, 1)), ("text.txt", text)];
-    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
-        for closing in [false, true] {
-            let volumes = build(version, &members, 1 << 20, |builder| builder.store(false));
-            let set = Set::new("mapped-moved-under", volumes, vec!["set.rar".into()]);
-            let volume = set.volumes[0].clone();
-            let data = data_start(&volume);
-            let held = data..data + 1000;
-            let older: Vec<u8> = volume[held.clone()].iter().map(|byte| !byte).collect();
-            let last = volume.len() - 1;
-            let reads_newer = |mapped: &MappedVolume, when: &str| {
-                let mut read = vec![0; held.len()];
-                mapped.read_at(data as u64, &mut read).unwrap();
-                assert!(
-                    read == volume[held.clone()],
-                    "{version:?}, closing {closing}, {when}"
-                );
-            };
-            {
-                let (extraction, mapped) = set.open();
-                extraction.set_hold_budget(if closing { DEFAULT_HOLD_BUDGET } else { 0 });
-                mapped[0].write_at(data as u64, &older).unwrap();
-                mapped[0]
-                    .write_at((data + 3000) as u64, &volume[data + 3000..])
-                    .unwrap();
-                let (repairing, other) = (mapped[0].clone(), mapped[0].clone());
-                let (repair, byte) = (volume[held.clone()].to_vec(), volume[last]);
-                let extraction = Arc::new(extraction);
-                let during = Arc::clone(&extraction);
-                let (started, moving) = std::sync::mpsc::channel();
-                // What is held is due to be copied, and is repaired before that.
-                *extraction.shared.before_work.lock().unwrap() = Some(Box::new(move || {
-                    let shared = Arc::clone(&during.shared);
-                    *shared.during_write.lock().unwrap() = Some(Box::new(move || {
-                        let moves = std::thread::spawn(move || match closing {
-                            true => during.close(false).unwrap(),
-                            false => other.write_at(last as u64, &[byte]).unwrap(),
-                        });
-                        // Long enough for it to move what is held now, if it does not wait.
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                        started.send(moves).unwrap();
-                    }));
-                    repairing.write_at(data as u64, &repair).unwrap();
-                }));
+fn closing_keeps_what_a_write_under_way_brings() {
+    let volumes = build(
+        ArchiveVersion::Rar50,
+        &[("one.bin", contents(3000, 1))],
+        1 << 20,
+        |builder| builder,
+    );
+    let set = Set::new("mapped-closed-under", volumes, vec!["set.rar".into()]);
+    let volume = &set.volumes[0];
+    let held = data_start(volume)..data_start(volume) + 1000;
+    let older: Vec<u8> = volume[held.clone()].iter().map(|byte| !byte).collect();
+    {
+        let (extraction, mapped) = set.open();
+        mapped[0].write_at(held.start as u64, &older).unwrap();
+        let extraction = Arc::new(extraction);
+        let during = Arc::clone(&extraction);
+        let (started, closing) = std::sync::mpsc::channel();
+        *extraction.shared.during_write.lock().unwrap() = Some(Box::new(move || {
+            let closes = std::thread::spawn(move || during.close(false).unwrap());
+            // Long enough for it to close now, if it does not wait.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            started.send(closes).unwrap();
+        }));
 
-                mapped[0].write_at(0, &volume[..data]).unwrap();
+        // No header has come to say where these go, so they are held.
+        mapped[0]
+            .write_at(held.start as u64, &volume[held.clone()])
+            .unwrap();
 
-                moving.recv().unwrap().join().unwrap();
-                reads_newer(&mapped[0], "at once");
-                extraction.close(false).unwrap();
-            }
-            let (_extraction, mapped) = set.open();
-            reads_newer(&mapped[0], "after a restart");
-        }
+        closing.recv().unwrap().join().unwrap();
     }
+    let (_extraction, mapped) = set.open();
+    let range = held.start as u64..held.end as u64;
+    assert!(mapped[0].received().contains(&range));
+    let mut read = vec![0; held.len()];
+    mapped[0].read_at(range.start, &mut read).unwrap();
+    assert!(read == volume[held]);
 }
 
 #[test]
@@ -7475,6 +7455,48 @@ fn what_an_output_that_is_gone_held_is_not_received() {
             volumes,
             vec![format!("{version:?}.rar")],
         ));
+    }
+}
+
+#[cfg(all(unix, feature = "encryption"))]
+#[test]
+fn what_a_failed_write_to_an_encrypted_member_went_over_is_not_received() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let volumes = build(
+            version,
+            &[("a.bin", contents(5000, 2))],
+            1 << 20,
+            |builder| builder.password(Some(PASSWORD.to_vec())),
+        );
+        let set = Set::new("mapped-failed-locked", volumes, vec!["set.rar".into()])
+            .with_password(PASSWORD);
+        let volume = &set.volumes[0];
+        let data = data_start(volume);
+        let (extraction, mapped) = set.open();
+        mapped[0].write_at(0, &volume[..data + 3200]).unwrap();
+        // Still readable, but no longer written to.
+        for output in extraction.shared.lock().outputs.values_mut() {
+            let path = output.path.as_ref().unwrap();
+            output.file = Some(Arc::new(File::open(path).unwrap()));
+        }
+
+        let over = data + 805..data + 1902;
+        let error = mapped[0].write_at(over.start as u64, &volume[over.clone()]);
+        assert!(error.is_err(), "{version:?}");
+
+        for range in mapped[0].received() {
+            let mut read = vec![0; (range.end - range.start) as usize];
+            mapped[0].read_at(range.start, &mut read).unwrap();
+            let sent = &volume[range.start as usize..range.end as usize];
+            assert!(read == sent, "{version:?}, {range:?}");
+        }
+        for output in extraction.shared.lock().outputs.values_mut() {
+            output.file = None;
+        }
+        set.write_unreceived(&mapped, &pieces(&set.volumes, 700));
+        let status = extraction.finish().unwrap();
+        assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
+        assert_eq!(tree(&set.out()), set.expected());
     }
 }
 

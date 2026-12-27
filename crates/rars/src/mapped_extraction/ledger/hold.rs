@@ -1,4 +1,4 @@
-use super::Origin;
+use super::Age;
 use crate::mapped_extraction::files::{read_at, remove_if_present, write_all_at, PRIVATE};
 use crate::mapped_extraction::ranges::{Advance, RangeSet, Runs};
 use crate::mapped_extraction::CipherView;
@@ -17,7 +17,6 @@ pub(super) struct Hold {
     spilled: u64,
     // Spills reserved and not yet committed, during which the spill file stays.
     spilling: usize,
-    last_serial: u64,
     spill_path: PathBuf,
     spill: Option<Arc<File>>,
     spill_end: u64,
@@ -34,30 +33,36 @@ pub(super) enum Data {
     Cipher(Arc<CipherView>, u64),
 }
 
-/// Held bytes, and the insert they came from, so releasing what a copy read leaves a later insert alone.
+impl Data {
+    /// The bytes from `by` further on.
+    pub(super) fn from(&self, by: u64) -> Self {
+        match self {
+            Self::Memory(bytes, from) => Self::Memory(Arc::clone(bytes), from + by as usize),
+            Self::Spilled(file, at) => Self::Spilled(Arc::clone(file), at + by),
+            Self::Cipher(view, at) => Self::Cipher(Arc::clone(view), at + by),
+        }
+    }
+}
+
+/// Held bytes, and how new they are.
 #[derive(Clone)]
 pub(in crate::mapped_extraction) struct Run {
     pub(super) data: Data,
-    pub(super) serial: u64,
+    pub(super) age: Age,
 }
 
 impl Advance for Run {
     fn advance(&self, by: u64) -> Self {
-        let data = match &self.data {
-            Data::Memory(bytes, from) => Data::Memory(Arc::clone(bytes), from + by as usize),
-            Data::Spilled(file, at) => Data::Spilled(Arc::clone(file), at + by),
-            Data::Cipher(view, at) => Data::Cipher(Arc::clone(view), at + by),
-        };
         Self {
-            data,
-            serial: self.serial,
+            data: self.data.from(by),
+            age: self.age,
         }
     }
 }
 
 impl Run {
-    pub(in crate::mapped_extraction) fn origin(&self) -> Origin {
-        Origin::Held(self.serial)
+    pub(in crate::mapped_extraction) fn age(&self) -> Age {
+        self.age
     }
 
     pub(super) fn is_spilled(&self) -> bool {
@@ -84,7 +89,7 @@ impl Run {
 
 /// Held bytes a spill writes out, and where.
 pub(in crate::mapped_extraction) struct Spilling {
-    serial: u64,
+    age: Age,
     range: Range<u64>,
     bytes: Arc<[u8]>,
     from: usize,
@@ -108,7 +113,6 @@ impl Hold {
             memory: 0,
             spilled: 0,
             spilling: 0,
-            last_serial: 0,
             spill_path,
             spill: None,
             spill_end: 0,
@@ -129,24 +133,19 @@ impl Hold {
         held.map(|(run, _)| run.end - run.start).sum()
     }
 
-    /// Holds `bytes` at `start`, over anything held there before; returns its serial.
-    pub(super) fn insert(&mut self, start: u64, bytes: Arc<[u8]>) -> u64 {
-        let end = start + bytes.len() as u64;
-        self.insert_data(start..end, Data::Memory(bytes, 0))
-    }
-
-    /// Holds `range`, whose first byte is where `data` starts, over anything held there before.
-    pub(super) fn insert_data(&mut self, range: Range<u64>, data: Data) -> u64 {
-        self.cut(&range);
-        self.last_serial += 1;
-        let len = range.end - range.start;
-        match data {
-            Data::Memory(..) => self.memory += len,
-            Data::Spilled(..) | Data::Cipher(..) => self.spilled += len,
+    /// Holds `range`, whose first byte is where `data` starts, over anything there that is no newer.
+    pub(super) fn insert(&mut self, range: Range<u64>, data: Data, age: Age) {
+        let run = Run { data, age };
+        for part in self.runs.without(&range, |held| held.age > age) {
+            self.cut(&part);
+            let len = part.end - part.start;
+            match run.data {
+                Data::Memory(..) => self.memory += len,
+                Data::Spilled(..) | Data::Cipher(..) => self.spilled += len,
+            }
+            let run = run.advance(part.start - range.start);
+            self.runs.insert(part, run);
         }
-        let serial = self.last_serial;
-        self.runs.insert(range, Run { data, serial });
-        serial
     }
 
     /// Whether there is a spill file, and nothing has claimed it to empty it yet.
@@ -167,9 +166,11 @@ impl Hold {
             .collect()
     }
 
-    /// The serial of the latest insert.
-    pub(super) fn last_serial(&self) -> u64 {
-        self.last_serial
+    /// What is held in `range` that is of `age`.
+    pub(super) fn of_age(&self, range: &Range<u64>, age: Age) -> Vec<(Range<u64>, Run)> {
+        let mut runs = self.runs.overlapping(range);
+        runs.retain(|(_, run)| run.age == age);
+        runs
     }
 
     /// `range` cut into held runs, and gaps as `None`.
@@ -191,34 +192,20 @@ impl Hold {
         self.runs.covered(&(0..u64::MAX)).into()
     }
 
-    /// Lets go of `range` where the insert `serial` still holds it.
-    pub(super) fn release(&mut self, range: &Range<u64>, serial: u64) {
-        self.release_where(range, |held| held == serial);
-    }
-
-    /// Lets go of `range` where the insert `serial` or one before it holds it.
-    pub(super) fn release_until(&mut self, range: &Range<u64>, serial: u64) {
-        self.release_where(range, |held| held <= serial);
-    }
-
-    fn release_where(&mut self, range: &Range<u64>, serial: impl Fn(u64) -> bool) {
+    /// Lets go of what is held in `range` and no newer than `age`.
+    pub(super) fn release(&mut self, range: &Range<u64>, age: Age) {
         for (run, held) in self.runs.overlapping(range) {
-            if serial(held.serial) {
+            if held.age <= age {
                 self.cut(&run);
             }
         }
     }
 
-    /// Lets go of everything held in `range`.
-    pub(super) fn release_all(&mut self, range: &Range<u64>) {
-        self.cut(range);
-    }
-
-    /// Whether the insert `serial` still holds every byte of `range`.
-    pub(super) fn holds(&self, range: &Range<u64>, serial: u64) -> bool {
+    /// Whether every byte of `range` is held and of `age`.
+    pub(super) fn holds(&self, range: &Range<u64>, age: Age) -> bool {
         self.pieces(range.clone())
             .iter()
-            .all(|(_, held)| held.as_ref().is_some_and(|run| run.serial == serial))
+            .all(|(_, held)| held.as_ref().is_some_and(|run| run.age == age))
     }
 
     pub(super) fn clear(&mut self) {
@@ -232,15 +219,19 @@ impl Hold {
         remove_if_present(&self.spill_path)
     }
 
-    /// Reserves spill room for what the insert `serial` still holds in memory.
-    pub(super) fn reserve_spill(&mut self, serial: u64) -> io::Result<Option<Spilling>> {
+    /// Reserves spill room for what is still held in memory of the bytes of `age` held together at `range`.
+    pub(super) fn reserve_spill(
+        &mut self,
+        range: &Range<u64>,
+        age: Age,
+    ) -> io::Result<Option<Spilling>> {
         let mut found: Option<(Range<u64>, Arc<[u8]>, usize)> = None;
-        for (run, held) in self.runs.iter().filter(|(_, held)| held.serial == serial) {
-            let Data::Memory(bytes, from) = &held.data else {
+        for (run, held) in self.of_age(range, age) {
+            let Data::Memory(bytes, from) = held.data else {
                 continue;
             };
             found = Some(match found {
-                None => (run, Arc::clone(bytes), *from),
+                None => (run, bytes, from),
                 Some((first, bytes, from)) => (first.start..run.end, bytes, from),
             });
         }
@@ -267,7 +258,7 @@ impl Hold {
         self.spill_end += range.end - range.start;
         self.spilling += 1;
         Ok(Some(Spilling {
-            serial,
+            age,
             range,
             bytes,
             from,
@@ -276,12 +267,12 @@ impl Hold {
         }))
     }
 
-    /// Ends a spill: once `wrote`, what its insert still holds in memory is read from the spill file instead.
+    /// Ends a spill: once `wrote`, what is still held in memory of its bytes is read from the spill file instead.
     pub(super) fn commit_spill(&mut self, spilling: &Spilling, wrote: bool) {
         self.spilling -= 1;
         if wrote {
-            for (run, held) in self.runs.overlapping(&spilling.range) {
-                if held.serial != spilling.serial || !matches!(held.data, Data::Memory(..)) {
+            for (run, held) in self.of_age(&spilling.range, spilling.age) {
+                if !matches!(held.data, Data::Memory(..)) {
                     continue;
                 }
                 let len = run.end - run.start;
