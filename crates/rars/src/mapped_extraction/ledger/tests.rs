@@ -1,5 +1,7 @@
 use super::*;
 
+mod model;
+
 // Too big for the journal to queue, so room is reserved for it first.
 const LARGE: usize = 40 << 10;
 
