@@ -1,6 +1,6 @@
 use super::ranges::RangeSet;
 use super::{
-    Kept, MappedMember, MemberFailure, MemberId, OutputState, Segment, Shared, Source, State,
+    Arriving, MappedMember, MemberFailure, MemberId, OutputState, Segment, Shared, Sources, State,
     Target, VolumeId,
 };
 use crate::Error;
@@ -27,19 +27,16 @@ impl Shared {
 
     pub(super) fn write_encrypted(
         &self,
-        target: Target,
-        at: u64,
-        bytes: &[u8],
-        kept: Kept,
+        data: &Arriving,
         verify: &mut Vec<MemberId>,
     ) -> io::Result<bool> {
         {
             let mut state = self.lock();
-            let member = target.0;
+            let member = data.target.0;
             let ended = state.outputs.get(&member).is_some_and(|output| {
                 matches!(output.state, OutputState::Failed(_) | OutputState::Done(_))
             });
-            if state.is_current(target) && !ended {
+            if state.is_current(data.target) && !ended {
                 let reason = match &self.password {
                     None => MemberFailure::Password,
                     Some(_) => MemberFailure::Output(Error::FeatureDisabled {
@@ -49,7 +46,7 @@ impl Shared {
                 state.fail(member, reason);
             }
         }
-        self.keep_ciphertext(target, at, bytes, kept, verify)
+        self.keep_ciphertext(data, verify)
     }
 
     pub(super) fn read_encrypted(
@@ -69,7 +66,7 @@ impl State {
         segment: &Segment,
         _member: MemberId,
         _at: u64,
-    ) -> io::Result<Vec<(Range<u64>, Source)>> {
+    ) -> io::Result<Sources> {
         self.journal_sources(id, segment.start..segment.start + segment.len)
     }
 

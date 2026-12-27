@@ -224,6 +224,25 @@ impl<T: Advance> Runs<T> {
         to
     }
 
+    /// The parts of `range` without the runs there that are `wanted`.
+    pub(super) fn without(
+        &self,
+        range: &Range<u64>,
+        wanted: impl Fn(&T) -> bool,
+    ) -> Vec<Range<u64>> {
+        let mut parts = Vec::new();
+        let mut pos = range.start;
+        for (run, held) in self.overlapping(range) {
+            if wanted(&held) {
+                parts.push(pos..run.start);
+                pos = run.end;
+            }
+        }
+        parts.push(pos..range.end);
+        parts.retain(|part| part.start < part.end);
+        parts
+    }
+
     /// The held parts of `range`, those that touch as one.
     pub(super) fn covered(&self, range: &Range<u64>) -> Vec<Range<u64>> {
         let from = self.first_from(range.start).unwrap_or(range.start);

@@ -1,3 +1,4 @@
+use super::Age;
 use crate::crc32::Crc32;
 use crate::mapped_extraction::files::{
     make_private, read_at, remove_if_present, write_all_at, PRIVATE,
@@ -42,22 +43,29 @@ pub(in crate::mapped_extraction) enum Record {
 
 /// Where a record goes: its file and offset, reserved but not yet written.
 pub(in crate::mapped_extraction) struct Slot {
-    range: Range<u64>,
+    extent: Extent,
     file: Arc<File>,
     at: u64,
     salt: [u8; SALT],
 }
 
-/// A bytes record that is in the journal: its volume range, its place among the records, and where its payload starts.
-pub(in crate::mapped_extraction) struct Recorded {
+/// What a bytes record is of: a volume range, how new its bytes are, and whether they were held until then.
+#[derive(Clone)]
+pub(super) struct Extent {
     pub(super) range: Range<u64>,
-    pub(super) order: u64,
+    pub(super) age: Age,
+    pub(super) moved: bool,
+}
+
+/// A bytes record that is in the journal, and where its payload starts.
+pub(in crate::mapped_extraction) struct Recorded {
+    pub(super) extent: Extent,
     pub(super) at: u64,
 }
 
 impl Journal {
     /// Opens the journal at `path`, or starts one, with its records in the order they were reserved.
-    pub(super) fn open(path: &Path) -> io::Result<(Self, Vec<(u64, Record)>)> {
+    pub(super) fn open(path: &Path) -> io::Result<(Self, Vec<Record>)> {
         let file = with_create_mode(PRIVATE)
             .read(true)
             .write(true)
@@ -143,27 +151,18 @@ impl Journal {
         (HEADER as u64 + len) < BATCH as u64
     }
 
-    /// The place of the next record, past that of every one so far.
-    pub(super) fn next_order(&self) -> u64 {
-        self.end
-    }
-
-    pub(super) fn queue_bytes(&mut self, start: u64, bytes: &[u8]) -> Recorded {
-        let order = self.end;
+    pub(super) fn queue_bytes(&mut self, extent: Extent, bytes: &[u8]) -> Recorded {
+        let at = self.end + HEADER as u64;
         self.pending.extend_from_slice(&header(
             &self.salt,
             BYTES,
-            start,
+            extent.range.start,
             bytes.len() as u64,
             crate::crc32::crc32(bytes),
         ));
         self.pending.extend_from_slice(bytes);
         self.end += (HEADER + bytes.len()) as u64;
-        Recorded {
-            range: start..start + bytes.len() as u64,
-            order,
-            at: order + HEADER as u64,
-        }
+        Recorded { extent, at }
     }
 
     pub(super) fn queue_placed(&mut self, range: Range<u64>, crc: u32) {
@@ -201,14 +200,14 @@ impl Journal {
         end <= self.end - self.pending.len() as u64
     }
 
-    /// Reserves room for a record of the bytes at `range`, written with [`Slot::write_bytes`].
-    pub(super) fn reserve(&mut self, range: Range<u64>) -> io::Result<Slot> {
+    /// Reserves room for a record, written with [`Slot::write_bytes`].
+    pub(super) fn reserve(&mut self, extent: Extent) -> io::Result<Slot> {
         self.flush()?;
         let file = self.file()?;
         let at = self.end;
-        self.end += HEADER as u64 + range.end - range.start;
+        self.end += HEADER as u64 + extent.range.end - extent.range.start;
         Ok(Slot {
-            range,
+            extent,
             file,
             at,
             salt: self.salt,
@@ -223,15 +222,14 @@ impl Slot {
         record.extend_from_slice(&header(
             &self.salt,
             BYTES,
-            self.range.start,
+            self.extent.range.start,
             bytes.len() as u64,
             crate::crc32::crc32(bytes),
         ));
         record.extend_from_slice(bytes);
         write_all_at(&self.file, &record, self.at)?;
         Ok(Recorded {
-            range: self.range,
-            order: self.at,
+            extent: self.extent,
             at: self.at + HEADER as u64,
         })
     }
@@ -269,7 +267,7 @@ fn new_salt(path: &Path) -> [u8; SALT] {
 }
 
 // Steps a byte at a time over a torn header or a range reserved and never written; also returns where the next record goes.
-fn scan(file: &File, len: u64, salt: &[u8; SALT]) -> io::Result<(Vec<(u64, Record)>, u64)> {
+fn scan(file: &File, len: u64, salt: &[u8; SALT]) -> io::Result<(Vec<Record>, u64)> {
     let mut window = Window::new(file, len);
     let mut records = Vec::new();
     let mut pos = START;
@@ -294,21 +292,15 @@ fn scan(file: &File, len: u64, salt: &[u8; SALT]) -> io::Result<(Vec<(u64, Recor
         let next = pos + HEADER as u64 + payload;
         end = end.max(next);
         if kind == PLACED {
-            records.push((
-                pos,
-                Record::Placed {
-                    range: start..range_end,
-                    crc,
-                },
-            ));
+            records.push(Record::Placed {
+                range: start..range_end,
+                crc,
+            });
         } else if next <= len && window.crc(pos + HEADER as u64, size)? == crc {
-            records.push((
-                pos,
-                Record::Bytes {
-                    range: start..range_end,
-                    at: pos + HEADER as u64,
-                },
-            ));
+            records.push(Record::Bytes {
+                range: start..range_end,
+                at: pos + HEADER as u64,
+            });
         }
         pos = next;
     }
@@ -357,14 +349,13 @@ impl<'f> Window<'f> {
     }
 }
 
-/// Which journal bytes hold each volume byte, the later record winning where two overlap.
+/// Which journal bytes hold each volume byte, the newer where two records overlap.
 #[derive(Default)]
 pub(super) struct Payloads(Runs<Payload>);
 
 #[derive(Clone, Copy)]
 struct Payload {
-    // The record's place in the journal.
-    order: u64,
+    age: Age,
     // Where the run's first byte is in the journal.
     at: u64,
 }
@@ -379,36 +370,34 @@ impl Advance for Payload {
 }
 
 impl Payloads {
-    /// Volume bytes `range` held from journal offset `at`, in a record placed at `order`.
-    pub(super) fn insert(&mut self, range: Range<u64>, order: u64, at: u64) {
-        let mut fill = vec![range.clone()];
-        for (run, payload) in self.0.overlapping(&range) {
-            if payload.order > order {
-                fill = fill
-                    .into_iter()
-                    .flat_map(|part| without(part, run.clone()))
-                    .collect();
-            }
-        }
-        for part in fill {
+    /// Volume bytes `range`, held from journal offset `at`, where the journal has none newer than `age`.
+    pub(super) fn insert(&mut self, range: Range<u64>, age: Age, at: u64) {
+        for part in self.none_newer(&range, age) {
             let at = at + (part.start - range.start);
-            self.0.insert(part, Payload { order, at });
+            self.0.insert(part, Payload { age, at });
         }
     }
 
-    /// The parts of `range` held by records placed before `order`.
-    pub(super) fn older_than(&self, range: &Range<u64>, order: u64) -> Vec<Range<u64>> {
-        self.0
-            .overlapping(range)
-            .into_iter()
-            .filter(|(_, payload)| payload.order < order)
-            .map(|(run, _)| run)
-            .collect()
+    /// The parts of `range` the journal has nothing of that is newer than `age`.
+    pub(super) fn none_newer(&self, range: &Range<u64>, age: Age) -> Vec<Range<u64>> {
+        self.0.without(range, |payload| payload.age > age)
     }
 
-    /// Lets go of the parts of `range` held by records placed before `order`.
-    pub(super) fn let_go_older(&mut self, range: &Range<u64>, order: u64) {
-        for part in self.older_than(range, order) {
+    /// The parts of `range` the journal holds, and how new each is.
+    pub(super) fn ages(&self, range: &Range<u64>) -> impl Iterator<Item = (Range<u64>, Age)> {
+        let held = self.0.overlapping(range).into_iter();
+        held.map(|(run, payload)| (run, payload.age))
+    }
+
+    /// The parts of `range` held that are older than `age`.
+    pub(super) fn older_than(&self, range: &Range<u64>, age: Age) -> Vec<Range<u64>> {
+        let older = self.ages(range).filter(|&(_, held)| held < age);
+        older.map(|(run, _)| run).collect()
+    }
+
+    /// Lets go of the parts of `range` that are older than `age`.
+    pub(super) fn let_go_older(&mut self, range: &Range<u64>, age: Age) {
+        for part in self.older_than(range, age) {
             self.0.cut(&part);
         }
     }
@@ -431,15 +420,4 @@ impl Payloads {
             .map(|(piece, payload)| (piece, payload.map(|payload| payload.at)))
             .collect()
     }
-}
-
-fn without(range: Range<u64>, hole: Range<u64>) -> Vec<Range<u64>> {
-    let mut parts = Vec::new();
-    if range.start < hole.start.min(range.end) {
-        parts.push(range.start..hole.start.min(range.end));
-    }
-    if hole.end.max(range.start) < range.end {
-        parts.push(hole.end.max(range.start)..range.end);
-    }
-    parts
 }

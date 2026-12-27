@@ -1,7 +1,7 @@
 use super::ranges::{merged, RangeSet, Runs};
-use super::{read_sources, Source};
+use super::{read_sources, Source, Sources};
 use hold::{Data, Hold};
-use journal::{Journal, Payloads};
+use journal::{Extent, Journal, Payloads};
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -30,42 +30,83 @@ pub(super) struct Ledger {
     claims: Vec<Claim>,
     // The ranges of claims not checked yet. A write there is held until they are, as it would spoil what they are checked against.
     unchecked: Vec<Range<u64>>,
-    // Held for reading by a write, and for writing by what copies older bytes or moves them to the journal, where they would pass for newer than a write under way. Taken before the set's lock.
+    // The age last given.
+    last: Age,
+    // The writes under way, each with its range.
+    writing: Vec<(Range<u64>, Age)>,
+    // Bytes in memory that were not moved to the journal for a write under way there.
+    skipped: Vec<(Range<u64>, Age)>,
+    // Held for reading by a write, and for writing by a copy, whose older bytes would otherwise go over the write's in the output. Taken before the set's lock.
     landing: Arc<RwLock<()>>,
+}
+
+/// How new bytes are, the higher the newer. They keep it wherever they are moved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Age(u64);
+
+impl Age {
+    /// Of what is read back from an output. All else there is of it is newer, as landing in an output lets go of the rest.
+    pub(super) const OLDEST: Self = Self(0);
+}
+
+/// A write, or a copy of what is held and journaled, from when it starts until it is finished.
+#[must_use]
+pub(super) struct Landing {
+    brings: Vec<Brought>,
+    // The age of a write, which is under way until it is finished.
+    writes: Option<Age>,
+}
+
+struct Brought {
+    range: Range<u64>,
+    age: Age,
+    held: bool,
+}
+
+impl Landing {
+    /// The parts of `range` it brings, and how new each is.
+    pub(super) fn within(&self, range: &Range<u64>) -> Vec<(Range<u64>, Age)> {
+        self.parts(range, |_| true)
+    }
+
+    /// As [`within`](Self::within), of what was held when it started.
+    pub(super) fn held_within(&self, range: &Range<u64>) -> Vec<(Range<u64>, Age)> {
+        self.parts(range, |brought| brought.held)
+    }
+
+    /// What it brings, those parts that touch as one.
+    pub(super) fn ranges(&self) -> Vec<Range<u64>> {
+        merged(self.brings.iter().map(|part| part.range.clone()).collect())
+    }
+
+    fn parts(
+        &self,
+        range: &Range<u64>,
+        wanted: impl Fn(&Brought) -> bool,
+    ) -> Vec<(Range<u64>, Age)> {
+        let brings = self.brings.iter().filter(|brought| wanted(brought));
+        brings
+            .map(|part| {
+                let both = part.range.start.max(range.start)..part.range.end.min(range.end);
+                (both, part.age)
+            })
+            .filter(|(both, _)| both.start < both.end)
+            .collect()
+    }
 }
 
 /// A placed record replayed from a journal.
 pub(super) struct Claim {
     pub(super) range: Range<u64>,
     pub(super) crc: u32,
-    // Its place in the journal.
-    order: u64,
+    age: Age,
     /// Bytes the journal held here before the claim, kept in case the output lost it.
     pub(super) fallback: Vec<Range<u64>>,
 }
 
-/// Where bytes kept in a journal come from, which says what is held there that they replace.
-#[derive(Clone, Copy)]
-pub(super) enum Origin {
-    /// A write: all of it.
-    Written,
-    /// The hold insert of this serial: only that.
-    Held(u64),
-    /// Rebuilt from an output: nothing, as what is held is yet to be copied over that.
-    #[cfg(feature = "encryption")]
-    Rebuilt,
-}
-
-/// What was held and journaled when a write or a copy began, all of it older than what that puts in an output.
-#[derive(Clone, Copy)]
-pub(super) struct Before {
-    held: u64,
-    journaled: u64,
-}
-
 impl Ledger {
     /// Opens the ledger with its journal at `journal`, or starts one; returns the records an earlier run left there, for [`replay`](Self::replay).
-    pub(super) fn open(journal: &Path, spill: PathBuf) -> io::Result<(Self, Vec<(u64, Record)>)> {
+    pub(super) fn open(journal: &Path, spill: PathBuf) -> io::Result<(Self, Vec<Record>)> {
         let (journal, records) = Journal::open(journal)?;
         let ledger = Self {
             journal,
@@ -75,32 +116,36 @@ impl Ledger {
             parked: RangeSet::default(),
             claims: Vec::new(),
             unchecked: Vec::new(),
+            last: Age::OLDEST,
+            writing: Vec::new(),
+            skipped: Vec::new(),
             landing: Arc::default(),
         };
         Ok((ledger, records))
     }
 
     /// Takes in what an earlier run recorded; returns the furthest byte of it.
-    pub(super) fn replay(&mut self, records: Vec<(u64, Record)>) -> u64 {
+    pub(super) fn replay(&mut self, records: Vec<Record>) -> u64 {
         let mut furthest = 0;
         let mut placed = Vec::new();
-        for (order, record) in records {
+        for record in records {
+            let age = self.next_age();
             furthest = furthest.max(match &record {
                 Record::Bytes { range, .. } | Record::Placed { range, .. } => range.end,
             });
             match record {
                 Record::Bytes { range, at } => {
-                    self.landed(Recorded { range, order, at }, Origin::Written);
+                    self.kept.insert(range, age, at);
                 }
-                Record::Placed { range, crc } => placed.push((order, range, crc)),
+                Record::Placed { range, crc } => placed.push((age, range, crc)),
             }
         }
         for range in self.journaled(&(0..u64::MAX)) {
             self.parked.insert(range);
         }
-        for (index, (order, range, crc)) in placed.iter().enumerate() {
+        for (index, (age, range, crc)) in placed.iter().enumerate() {
             let mut fallback = RangeSet::default();
-            for older in self.kept.older_than(range, *order) {
+            for older in self.kept.older_than(range, *age) {
                 self.parked.remove(older.clone());
                 fallback.insert(older);
             }
@@ -112,7 +157,7 @@ impl Ledger {
             self.claims.push(Claim {
                 range: range.clone(),
                 crc: *crc,
-                order: *order,
+                age: *age,
                 fallback: fallback.ranges(),
             });
         }
@@ -172,16 +217,81 @@ impl Ledger {
         Arc::clone(&self.landing)
     }
 
-    pub(super) fn before(&self) -> Before {
-        Before {
-            held: self.hold.last_serial(),
-            journaled: self.journal.next_order(),
+    fn next_age(&mut self) -> Age {
+        self.last.0 += 1;
+        self.last
+    }
+
+    /// Starts a write of `range`, newer than all there is.
+    pub(super) fn start(&mut self, range: Range<u64>) -> Landing {
+        let age = self.next_age();
+        self.writing.push((range.clone(), age));
+        Landing {
+            brings: vec![Brought {
+                range,
+                age,
+                held: false,
+            }],
+            writes: Some(age),
         }
     }
 
-    /// Holds `bytes` at `start`, over anything held there before; returns its serial.
-    pub(super) fn hold(&mut self, start: u64, bytes: &[u8]) -> u64 {
-        self.hold.insert(start, bytes.into())
+    /// Starts a copy of the newest there is of `range`, held or journaled; returns where to read it.
+    pub(super) fn start_copy(&mut self, range: Range<u64>) -> io::Result<(Landing, Sources)> {
+        let mut brings = Vec::new();
+        for (range, held) in self.hold.pieces(range.clone()) {
+            match held {
+                Some(run) => brings.push(Brought {
+                    range,
+                    age: run.age,
+                    held: true,
+                }),
+                None => brings.extend(self.kept.ages(&range).map(|(range, age)| Brought {
+                    range,
+                    age,
+                    held: false,
+                })),
+            }
+        }
+        let landing = Landing {
+            brings,
+            writes: None,
+        };
+        Ok((landing, self.sources(range)?))
+    }
+
+    /// Ends a write or a copy, however much of it landed. What did not is older bytes still, wherever they were.
+    pub(super) fn finish(&mut self, landing: Landing) {
+        if let Some(age) = landing.writes {
+            self.writing.retain(|&(_, writing)| writing != age);
+        }
+    }
+
+    /// Holds `bytes` at `start`, which `landing` brings, where there is nothing newer; returns what to spill them by.
+    pub(super) fn hold(
+        &mut self,
+        landing: &Landing,
+        start: u64,
+        bytes: &[u8],
+    ) -> Vec<(Range<u64>, Age)> {
+        let data = Data::Memory(bytes.into(), 0);
+        let range = start..start + bytes.len() as u64;
+        let held = landing.within(&range);
+        for (part, age) in &held {
+            for part in self.kept.none_newer(part, *age) {
+                let data = data.from(part.start - start);
+                self.hold.insert(part, data, *age);
+            }
+        }
+        held
+    }
+
+    /// Notes that an output has the `part` of what `landing` brings, and lets go of what else there is of it, but for newer bytes.
+    pub(super) fn landed_in_output(&mut self, landing: &Landing, part: &Range<u64>) {
+        for (part, age) in landing.within(part) {
+            self.hold.release(&part, age);
+            self.kept.let_go_older(&part, age);
+        }
     }
 
     /// Notes that `range`, held or journaled, is to be copied once it can be placed.
@@ -207,18 +317,6 @@ impl Ledger {
         self.journal.flush_full()
     }
 
-    /// Lets go of what was in `range` when a write to its output began.
-    pub(super) fn replaced(&mut self, range: &Range<u64>, before: &Before) {
-        self.hold.release_until(range, before.held);
-        self.outdate(range, before.journaled);
-    }
-
-    /// Lets go of `range` once a copy that began at `before` took it from the hold insert `serial`.
-    pub(super) fn copied(&mut self, range: &Range<u64>, serial: u64, before: &Before) {
-        self.hold.release(range, serial);
-        self.outdate(range, before.journaled);
-    }
-
     /// Notes that `span` is in no output any more.
     pub(super) fn forget_placed(&mut self, span: &Range<u64>) {
         self.placed.cut(span);
@@ -241,7 +339,7 @@ impl Ledger {
                     Some(Source::Cipher(view, at)) => Data::Cipher(view, at),
                     _ => continue,
                 };
-                self.hold.insert_data(piece.clone(), data);
+                self.hold.insert(piece.clone(), data, Age::OLDEST);
                 self.parked.insert(piece);
             }
         }
@@ -288,7 +386,7 @@ impl Ledger {
     pub(super) fn vouch(&mut self, claim: &Claim, outdates: bool) {
         self.placed.insert(claim.range.clone(), ());
         if outdates {
-            self.outdate(&claim.range, claim.order);
+            self.kept.let_go_older(&claim.range, claim.age);
         }
     }
 
@@ -316,40 +414,82 @@ impl Ledger {
         unchecked
     }
 
-    /// Returns room reserved for a record too big to queue; bytes the hold insert they come from let go of are left out.
-    pub(super) fn journal_or_reserve(
+    /// Records `bytes` of `age` at `start` in the journal; returns room reserved for those too big to queue.
+    pub(super) fn journal(
         &mut self,
         start: u64,
         bytes: &[u8],
-        origin: Origin,
+        age: Age,
     ) -> io::Result<Option<Slot>> {
         let range = start..start + bytes.len() as u64;
-        if matches!(origin, Origin::Held(serial) if !self.hold.holds(&range, serial)) {
+        self.queue_or_reserve(
+            Extent {
+                range,
+                age,
+                moved: false,
+            },
+            bytes,
+        )
+    }
+
+    /// As [`journal`](Self::journal), for `bytes` held until now. It leaves them where they are if not all of them still are held, or while a write to some of them is under way.
+    pub(super) fn move_to_journal(
+        &mut self,
+        start: u64,
+        bytes: &[u8],
+        age: Age,
+    ) -> io::Result<Option<Slot>> {
+        let range = start..start + bytes.len() as u64;
+        if !self.hold.holds(&range, age) {
             return Ok(None);
         }
-        if !Journal::queues(range.end - range.start) {
-            return self.journal.reserve(range).map(Some);
+        let mut writing = self.writing.iter();
+        if writing.any(|(other, _)| other.start < range.end && range.start < other.end) {
+            // What that write has in the journal already comes before this would, so a restart would take this for newer.
+            self.skipped.push((range, age));
+            return Ok(None);
         }
-        let recorded = self.journal.queue_bytes(start, bytes);
-        self.landed(recorded, origin);
+        self.queue_or_reserve(
+            Extent {
+                range,
+                age,
+                moved: true,
+            },
+            bytes,
+        )
+    }
+
+    fn queue_or_reserve(&mut self, extent: Extent, bytes: &[u8]) -> io::Result<Option<Slot>> {
+        if !Journal::queues(bytes.len() as u64) {
+            return self.journal.reserve(extent).map(Some);
+        }
+        let recorded = self.journal.queue_bytes(extent, bytes);
+        self.recorded(recorded);
         self.journal.flush_full()?;
         Ok(None)
     }
 
-    pub(super) fn landed(&mut self, recorded: Recorded, origin: Origin) {
-        let Recorded { range, order, at } = recorded;
-        match origin {
-            Origin::Written => self.hold.release_all(&range),
-            Origin::Held(serial) => self.hold.release(&range, serial),
-            #[cfg(feature = "encryption")]
-            Origin::Rebuilt => {}
+    /// Notes that the journal has what it reserved room for.
+    pub(super) fn recorded(&mut self, recorded: Recorded) {
+        let Recorded {
+            extent: Extent { range, age, moved },
+            at,
+        } = recorded;
+        let parts = match moved {
+            // A write may have landed over some of it since.
+            true => self
+                .hold
+                .of_age(&range, age)
+                .into_iter()
+                .map(|(part, _)| part)
+                .collect(),
+            false => vec![range.clone()],
+        };
+        for part in parts {
+            let at = at + (part.start - range.start);
+            self.kept.insert(part, age, at);
         }
-        self.kept.insert(range, order, at);
-    }
-
-    // An output has newer bytes for `range` than records placed before `order`, which nothing is to copy over them.
-    fn outdate(&mut self, range: &Range<u64>, order: u64) {
-        self.kept.let_go_older(range, order);
+        self.hold.release(&range, age);
     }
 
     pub(super) fn memory(&self) -> u64 {
@@ -370,16 +510,21 @@ impl Ledger {
     // Journals the held `run` of bytes at `range`.
     fn keep(&mut self, range: Range<u64>, run: &Run) -> io::Result<()> {
         let bytes = run.bytes(&range)?;
-        if let Some(slot) = self.journal_or_reserve(range.start, &bytes, run.origin())? {
+        if let Some(slot) = self.move_to_journal(range.start, &bytes, run.age)? {
             let recorded = slot.write_bytes(&bytes)?;
-            self.landed(recorded, run.origin());
+            self.recorded(recorded);
         }
         Ok(())
     }
 
-    /// What the hold insert `serial` still holds.
-    pub(super) fn held_by(&self, serial: u64) -> Vec<(Range<u64>, Run)> {
-        self.hold.runs(|run| run.serial == serial)
+    /// What of `range` is still held and of `age`.
+    pub(super) fn held_of_age(&self, range: &Range<u64>, age: Age) -> Vec<(Range<u64>, Run)> {
+        self.hold.of_age(range, age)
+    }
+
+    /// Takes what [`move_to_journal`](Self::move_to_journal) left for a write under way, to try again.
+    pub(super) fn take_skipped(&mut self) -> Vec<(Range<u64>, Age)> {
+        std::mem::take(&mut self.skipped)
     }
 
     /// What is held in the spill file, for its caller to move out and then [`unclaim_spill`](Self::unclaim_spill); `None` without one, or while another does.
@@ -393,20 +538,25 @@ impl Ledger {
         self.hold.unclaim_spill();
     }
 
-    /// Reserves spill room for what the hold insert `serial` still holds in memory.
-    pub(super) fn reserve_spill(&mut self, serial: u64) -> io::Result<Option<Spilling>> {
-        self.hold.reserve_spill(serial)
+    /// Reserves spill room for what is still held in memory of the bytes of `age` held together at `range`.
+    pub(super) fn reserve_spill(
+        &mut self,
+        range: &Range<u64>,
+        age: Age,
+    ) -> io::Result<Option<Spilling>> {
+        self.hold.reserve_spill(range, age)
     }
 
     pub(super) fn commit_spill(&mut self, spilling: &Spilling, wrote: bool) {
         self.hold.commit_spill(spilling, wrote);
     }
 
-    /// `range` cut into the runs held, each with the serial of its insert, and gaps as `None`.
-    pub(super) fn held_pieces(&self, range: Range<u64>) -> Vec<(Range<u64>, Option<u64>)> {
+    /// `range` cut where what is held starts or stops, and whether each piece is.
+    #[cfg(feature = "encryption")]
+    pub(super) fn held_pieces(&self, range: Range<u64>) -> Vec<(Range<u64>, bool)> {
         let pieces = self.hold.pieces(range).into_iter();
         pieces
-            .map(|(piece, run)| (piece, run.map(|run| run.serial)))
+            .map(|(piece, held)| (piece, held.is_some()))
             .collect()
     }
 
@@ -463,7 +613,7 @@ impl Ledger {
     }
 
     /// Held bytes first, as they are newer than the journal's, then the journal's.
-    pub(super) fn sources(&mut self, range: Range<u64>) -> io::Result<Vec<(Range<u64>, Source)>> {
+    pub(super) fn sources(&mut self, range: Range<u64>) -> io::Result<Sources> {
         let mut sources = Vec::new();
         for (piece, held) in self.hold.pieces(range) {
             match held.map(|run| run.data) {
@@ -478,10 +628,7 @@ impl Ledger {
         Ok(sources)
     }
 
-    pub(super) fn journaled_sources(
-        &mut self,
-        range: Range<u64>,
-    ) -> io::Result<Vec<(Range<u64>, Source)>> {
+    pub(super) fn journaled_sources(&mut self, range: Range<u64>) -> io::Result<Sources> {
         let pieces = self.kept.pieces(range);
         let end = pieces
             .iter()
