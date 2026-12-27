@@ -3029,6 +3029,54 @@ fn end_blocks_last(volumes: &[Vec<u8>], piece: usize, seed: u64) -> [Vec<(usize,
     ]
 }
 
+fn check_received_reads_back(password: Option<&[u8]>, rounds: usize) {
+    let member = [("only.bin", contents(60_000, 1))];
+    let set = set_of(
+        "mapped-received",
+        ArchiveVersion::Rar50,
+        &member,
+        1 << 20,
+        password,
+    );
+    let volume = &set.volumes[0];
+    let data = 400..50_000;
+    for _ in 0..rounds {
+        let (extraction, mapped) = set.open();
+        let mapped = &mapped[0];
+        mapped.write_at(0, &volume[..data.start]).unwrap();
+        std::thread::scope(|scope| {
+            let writers = [0, 1, 2].map(|writer| {
+                let starts = data.clone().step_by(100).skip(writer).step_by(3);
+                scope.spawn(move || {
+                    for at in starts {
+                        mapped.write_at(at as u64, &volume[at..at + 100]).unwrap();
+                    }
+                })
+            });
+            while !writers.iter().all(|writer| writer.is_finished()) {
+                for range in mapped.received() {
+                    let mut bytes = vec![0; (range.end - range.start) as usize];
+                    mapped.read_at(range.start, &mut bytes).unwrap();
+                    let right = &volume[range.start as usize..range.end as usize];
+                    assert!(bytes == right, "{range:?}");
+                }
+            }
+        });
+        extraction.close(true).unwrap();
+    }
+}
+
+#[test]
+fn bytes_are_received_only_once_they_read_back() {
+    check_received_reads_back(None, 20);
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_bytes_are_received_only_once_they_read_back() {
+    check_received_reads_back(Some(PASSWORD), 5);
+}
+
 fn assert_reads_back(set: &Set, mapped: &[MappedVolume], upto: &[usize], when: &str) {
     for (index, volume) in set.volumes.iter().enumerate() {
         let len = upto[index];
