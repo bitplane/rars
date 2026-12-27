@@ -143,24 +143,29 @@ impl Ledger {
         for range in self.journaled(&(0..u64::MAX)) {
             self.parked.insert(range);
         }
-        for (index, (age, range, crc)) in placed.iter().enumerate() {
+        let mut later = RangeSet::default();
+        for (age, range, crc) in placed.into_iter().rev() {
             let mut fallback = RangeSet::default();
-            for older in self.kept.older_than(range, *age) {
+            for older in self.kept.older_than(&range, age) {
                 self.parked.remove(older.clone());
-                fallback.insert(older);
+                // What a later claim covers is that claim's to fall back on.
+                for (part, is_later) in later.split(older) {
+                    if !is_later {
+                        fallback.insert(part);
+                    }
+                }
             }
-            // What a later claim covers is that claim's to fall back on.
-            for (_, later, _) in &placed[index + 1..] {
-                fallback.remove(later.clone());
-            }
+            later.insert(range.clone());
             self.unchecked.push(range.clone());
             self.claims.push(Claim {
-                range: range.clone(),
-                crc: *crc,
-                age: *age,
+                range,
+                crc,
+                age,
                 fallback: fallback.ranges(),
             });
         }
+        self.unchecked.reverse();
+        self.claims.reverse();
         furthest
     }
 
