@@ -4,11 +4,12 @@ use super::ledger::Landing;
 use super::ranges::RangeSet;
 use super::{
     journals_removed, member_pieces, read_sources, Arriving, MappedMember, MemberFailure, MemberId,
-    OutputState, Placing, Segment, Shared, Source, Sources, State, Target, VolumeId,
+    OutputState, Placed, Placing, Segment, Shared, Source, Sources, State, Target, VolumeId,
 };
 use crate::crc32::crc32;
 use crate::volume_map::{MemberEncryption, MemberPart};
 use crate::Error;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -162,6 +163,7 @@ impl Shared {
             },
             output,
             landing: Some(data.landing),
+            placed: RefCell::default(),
         };
         let wrote = cipher.write(&io, at, bytes, data.kept);
         let mut state = self.lock();
@@ -172,6 +174,9 @@ impl Shared {
             state.writer_done(target);
         }
         let decrypted = wrote?;
+        if let Some(file) = &io.output {
+            state.claim(&io.to, file, &io.placed.take())?;
+        }
         let crc = Some(crc32(bytes));
         state.record_encrypted(member, at..at + bytes.len() as u64, crc, &decrypted, verify);
         state.landed(data);
@@ -194,6 +199,7 @@ impl Shared {
             },
             output,
             landing: None,
+            placed: RefCell::default(),
         };
         if let Some(given_up) = &view.given_up {
             let cipher = given_up.cipher.get_or_init(|| {
@@ -330,6 +336,7 @@ struct MemberIo<'s> {
     output: Option<Arc<File>>,
     // What the ciphertext written comes with; nothing is when only reading.
     landing: Option<&'s Landing>,
+    placed: RefCell<Vec<Placed>>,
 }
 
 impl CipherIo for MemberIo<'_> {
@@ -378,8 +385,9 @@ impl CipherIo for MemberIo<'_> {
         match &self.output {
             Some(file) => {
                 write_all_at(file, bytes, at)?;
-                let claimed = self.shared.claim(&self.to, file, at, bytes, crc32(bytes));
-                claimed.map(drop)
+                let placed = self.to.pieces(at, bytes)?;
+                self.placed.borrow_mut().extend(placed);
+                Ok(())
             }
             None => Ok(()),
         }

@@ -1590,12 +1590,17 @@ impl Shared {
         verify: &mut Vec<MemberId>,
     ) -> io::Result<bool> {
         write_all_at(file, data.bytes, data.at)?;
-        let crc = crc32(data.bytes);
-        // Not let go of in between, as what is claimed counts as received and so has to read back.
-        let mut state = self.claim(to, file, data.at, data.bytes, crc)?;
+        let placed = to.pieces(data.at, data.bytes)?;
+        let crc = match placed.as_slice() {
+            [whole] => whole.crc,
+            _ => crc32(data.bytes),
+        };
+        // Not let go of until all of it is noted, as what is placed counts as received and so has to read back.
+        let mut state = self.lock();
         if !state.is_current(to.target) {
             return Ok(false);
         }
+        state.claim(to, file, &placed)?;
         let range = data.at..data.at + data.bytes.len() as u64;
         state.record(to.target.0, range, Some(crc), verify);
         state.landed(data);
@@ -1648,45 +1653,6 @@ impl Shared {
             }
         }
         Ok(())
-    }
-
-    // Queues a placed record for each volume run `bytes`, now in `file` at `at`, came from.
-    fn claim(
-        &self,
-        to: &Placing,
-        file: &File,
-        at: u64,
-        bytes: &[u8],
-        crc: u32,
-    ) -> io::Result<MutexGuard<'_, State>> {
-        let pieces = member_pieces(&to.parts, at, bytes.len() as u64)?;
-        let whole = pieces.len() == 1;
-        let crcs: Vec<u32> = pieces
-            .iter()
-            .map(|(_, _, within)| {
-                if whole {
-                    crc
-                } else {
-                    crc32(&bytes[within.clone()])
-                }
-            })
-            .collect();
-        let mut state = self.lock();
-        // Its path may name another extraction's journal by now.
-        if !state.phase.has_journals() || !state.is_current(to.target) {
-            return Ok(state);
-        }
-        for ((volume, offset, within), crc) in pieces.into_iter().zip(crcs) {
-            let ledger = &mut state.volumes[volume.index()].ledger;
-            let range = offset..offset + within.len() as u64;
-            ledger.placed(range, crc ^ to.key_mark, |left| {
-                let from = at + within.start as u64 + left.start - offset;
-                let mut kept = vec![0; (left.end - left.start) as usize];
-                let read = read_at(file, &mut kept, from);
-                read.is_ok().then(|| crc32(&kept) ^ to.key_mark)
-            })?;
-        }
-        Ok(state)
     }
 
     // Writes `bytes` in the room that `reserve` finds for them in the journal, if they need any.
@@ -2456,6 +2422,24 @@ impl State {
             }
         }
         to
+    }
+
+    // Queues a placed record for each volume run of what the output of `to` has in `file` now.
+    fn claim(&mut self, to: &Placing, file: &File, placed: &[Placed]) -> io::Result<()> {
+        // Its path may name another extraction's journal by now.
+        if !self.phase.has_journals() {
+            return Ok(());
+        }
+        for piece in placed {
+            let ledger = &mut self.volumes[piece.volume.index()].ledger;
+            ledger.placed(piece.range.clone(), piece.crc ^ to.key_mark, |left| {
+                let from = piece.at + left.start - piece.range.start;
+                let mut kept = vec![0; (left.end - left.start) as usize];
+                let read = read_at(file, &mut kept, from);
+                read.is_ok().then(|| crc32(&kept) ^ to.key_mark)
+            })?;
+        }
+        Ok(())
     }
 
     // Of `data` that its output has now.
@@ -3617,6 +3601,29 @@ struct Placing {
     parts: Vec<crate::volume_map::MemberPart>,
     // Goes into the CRC32 of each record; 0 for a member that isn't encrypted.
     key_mark: u32,
+}
+
+// A volume run of a member's data, where it is in the output and its CRC32.
+struct Placed {
+    volume: VolumeId,
+    range: Range<u64>,
+    at: u64,
+    crc: u32,
+}
+
+impl Placing {
+    // The volume runs that `bytes`, which go in the output at `at`, came from.
+    fn pieces(&self, at: u64, bytes: &[u8]) -> io::Result<Vec<Placed>> {
+        let pieces = member_pieces(&self.parts, at, bytes.len() as u64)?.into_iter();
+        Ok(pieces
+            .map(|(volume, offset, within)| Placed {
+                volume,
+                range: offset..offset + within.len() as u64,
+                at: at + within.start as u64,
+                crc: crc32(&bytes[within]),
+            })
+            .collect())
+    }
 }
 
 #[cfg(feature = "encryption")]
