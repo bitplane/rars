@@ -1,4 +1,4 @@
-use super::ranges::{merged, RangeSet, Runs};
+use super::ranges::{merged, split_by, RangeSet, Runs};
 use super::{read_sources, Source, Sources};
 use hold::{Data, Hold};
 use journal::{Extent, Journal, Payloads};
@@ -638,12 +638,11 @@ impl Ledger {
     pub(super) fn only_in_output(&self, range: Range<u64>) -> Vec<(Range<u64>, bool)> {
         let mut elsewhere = self.hold.covered(&range);
         elsewhere.extend(self.kept.covered(&range));
-        let placed = RangeSet::from(self.placed.covered(&range));
         let mut pieces = Vec::new();
-        for (piece, elsewhere) in RangeSet::from(elsewhere).split(range) {
+        for (piece, elsewhere) in split_by(merged(elsewhere), range) {
             match elsewhere {
                 true => pieces.push((piece, false)),
-                false => pieces.extend(placed.split(piece)),
+                false => pieces.extend(split_by(self.placed.covered(&piece), piece)),
             }
         }
         pieces

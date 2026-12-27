@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
+use std::iter::once;
 use std::ops::Range;
 
 // Disjoint, non-touching ranges.
 #[derive(Debug, Default, Clone)]
 pub(super) struct RangeSet(BTreeMap<u64, u64>);
 
-/// `ranges` in order, those that overlap or touch as one. Inserting them in a [`RangeSet`] one at a time looks through all those before each.
+/// `ranges` in order, those that overlap or touch as one.
 pub(super) fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
     ranges.sort_by_key(|range| range.start);
     ranges.dedup_by(|next, last| {
@@ -16,6 +17,22 @@ pub(super) fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
         touches
     });
     ranges
+}
+
+/// `range` cut where the `held` parts of it, in order and none touching, start or stop, each piece with whether it is one.
+pub(super) fn split_by(
+    held: Vec<Range<u64>>,
+    range: Range<u64>,
+) -> impl Iterator<Item = (Range<u64>, bool)> {
+    let mut pos = range.start;
+    let pieces = held.into_iter().chain(once(range.end..range.end));
+    pieces
+        .flat_map(move |held| {
+            let gap = pos..held.start;
+            pos = held.end;
+            [(gap, false), (held, true)]
+        })
+        .filter(|(piece, _)| piece.start < piece.end)
 }
 
 impl From<Vec<Range<u64>>> for RangeSet {
@@ -35,7 +52,8 @@ impl RangeSet {
         let touching: Vec<u64> = self
             .0
             .range(..=end)
-            .filter(|(_, &stop)| stop >= start)
+            .rev()
+            .take_while(|(_, &stop)| stop >= start)
             .map(|(&from, _)| from)
             .collect();
         for from in touching {
@@ -50,7 +68,8 @@ impl RangeSet {
         let cut: Vec<(u64, u64)> = self
             .0
             .range(..range.end)
-            .filter(|(_, &stop)| stop > range.start)
+            .rev()
+            .take_while(|(_, &stop)| stop > range.start)
             .map(|(&from, &stop)| (from, stop))
             .collect();
         for (from, stop) in cut {
@@ -72,11 +91,13 @@ impl RangeSet {
     }
 
     pub(super) fn overlapping(&self, range: &Range<u64>) -> Vec<Range<u64>> {
-        self.0
-            .range(..range.end)
-            .filter(|(_, &stop)| stop > range.start)
+        let last_first = self.0.range(..range.end).rev();
+        let mut held: Vec<_> = last_first
+            .take_while(|(_, &stop)| stop > range.start)
             .map(|(&from, &stop)| from.max(range.start)..stop.min(range.end))
-            .collect()
+            .collect();
+        held.reverse();
+        held
     }
 
     pub(super) fn covers(&self, range: Range<u64>) -> bool {
@@ -90,19 +111,7 @@ impl RangeSet {
 
     // `range` cut where the set starts or stops covering it, each piece with whether it is covered.
     pub(super) fn split(&self, range: Range<u64>) -> Vec<(Range<u64>, bool)> {
-        let mut pieces = Vec::new();
-        let mut pos = range.start;
-        for held in self.overlapping(&range) {
-            if pos < held.start {
-                pieces.push((pos..held.start, false));
-            }
-            pos = held.end;
-            pieces.push((held, true));
-        }
-        if pos < range.end {
-            pieces.push((pos..range.end, false));
-        }
-        pieces
+        split_by(self.overlapping(&range), range).collect()
     }
 
     pub(super) fn ranges(&self) -> Vec<Range<u64>> {
@@ -146,6 +155,9 @@ impl<T: Advance> Runs<T> {
 
     pub(super) fn cut(&mut self, range: &Range<u64>) -> Vec<(Range<u64>, T)> {
         let removed = self.overlapping(range);
+        if removed.is_empty() {
+            return removed;
+        }
         let starts = removed.iter().map(|(run, _)| run.start);
         for start in self.first_from(range.start).into_iter().chain(starts) {
             let Some((end, held)) = self.0.remove(&start) else {
@@ -239,15 +251,18 @@ impl<T: Advance> Runs<T> {
 
     /// The held parts of `range`, those that touch as one.
     pub(super) fn covered(&self, range: &Range<u64>) -> Vec<Range<u64>> {
-        let from = self.first_from(range.start).unwrap_or(range.start);
         let mut covered: Vec<Range<u64>> = Vec::new();
-        for (&start, &(stop, _)) in self.0.range(from..range.end) {
+        for (&start, &(stop, _)) in self.0.range(..range.end).rev() {
+            if stop <= range.start {
+                break;
+            }
             let run = start.max(range.start)..stop.min(range.end);
             match covered.last_mut() {
-                Some(last) if last.end == run.start => last.end = run.end,
+                Some(next) if next.start == run.end => next.start = run.start,
                 _ => covered.push(run),
             }
         }
+        covered.reverse();
         covered
     }
 
@@ -257,3 +272,6 @@ impl<T: Advance> Runs<T> {
         (*end > pos).then_some(start)
     }
 }
+
+#[cfg(test)]
+mod tests;
