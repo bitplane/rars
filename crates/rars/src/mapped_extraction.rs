@@ -2393,6 +2393,7 @@ impl Shared {
                     Err(error) => {
                         state.fail(member, MemberFailure::Output(error));
                         if is_gone {
+                            state.forget_written(member);
                             state.outputs.entry(member).or_default().state =
                                 OutputState::Failed(Failure::Damaged);
                         }
@@ -3093,13 +3094,11 @@ impl State {
         if created {
             let _ = shared.mark_sparse(&file);
         }
-        let output = self.outputs.entry(member).or_default();
         if created {
             // What was written went with the one before it, if that is gone.
-            output.written = RangeSet::default();
-            output.checked_parts = 0;
-            output.bad_parts.clear();
+            self.forget_written(member);
         }
+        let output = self.outputs.entry(member).or_default();
         if output.written.is_empty() {
             output.crcs = Some(BTreeMap::new());
         }
@@ -3114,6 +3113,26 @@ impl State {
         output.path = Some(path);
         output.writers += 1;
         Ok(Some(file))
+    }
+
+    // Of a member whose output is gone, so no volume lists as received what only it held. What the journals have as well is copied again.
+    fn forget_written(&mut self, member: MemberId) {
+        let output = self.outputs.entry(member).or_default();
+        let had_any = !std::mem::take(&mut output.written).is_empty();
+        output.checked_parts = 0;
+        output.bad_parts.clear();
+        for part in self.parts(member) {
+            let volume = &mut self.volumes[part.volume.index()];
+            let span = part.volume_offset..part.volume_offset + part.len;
+            volume.placed.cut(&span);
+            if had_any {
+                let copies = volume.journaled.overlapping(&span).into_iter();
+                self.unfinished.extend(copies.map(|range| Work::Copy {
+                    volume: part.volume,
+                    range,
+                }));
+            }
+        }
     }
 
     fn record(

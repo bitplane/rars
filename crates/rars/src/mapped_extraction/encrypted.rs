@@ -149,8 +149,9 @@ impl Shared {
                 return Ok(false);
             }
             let parts = state.parts(member);
-            state.mark_journaled(&mut cipher, &parts, at..at + bytes.len() as u64);
-            (parts, state.output_file(self, member, true)?)
+            let output = state.output_file(self, member, true)?;
+            state.catch_up(&mut cipher, member, &parts, at..at + bytes.len() as u64);
+            (parts, output)
         };
         let decrypting = output.is_some();
         let io = MemberIo {
@@ -213,7 +214,7 @@ impl Shared {
         let mut cipher = cipher.lock().expect("mapped extraction lock poisoned");
         let range = at..at + buffer.len() as u64;
         self.lock()
-            .mark_journaled(&mut cipher, &view.member.parts, range);
+            .catch_up(&mut cipher, target.0, &view.member.parts, range);
         cipher.read(&io(None), at, buffer)
     }
 
@@ -278,8 +279,18 @@ impl State {
         runs
     }
 
-    // After a restart the journals hold ciphertext a cipher has not been given yet, which work around `range` relies on.
-    fn mark_journaled(&self, cipher: &mut MemberCipher, parts: &[MemberPart], range: Range<u64>) {
+    // After a restart the journals hold ciphertext a cipher has not been given yet, which work around `range` relies on. An output that was gone has nothing it decrypted before.
+    fn catch_up(
+        &self,
+        cipher: &mut MemberCipher,
+        member: MemberId,
+        parts: &[MemberPart],
+        range: Range<u64>,
+    ) {
+        let output = self.outputs.get(&member);
+        if output.is_none_or(|output| output.written.is_empty()) {
+            cipher.forget_decrypted();
+        }
         for run in self.journaled_in(parts, MemberCipher::reach(range)) {
             cipher.mark_kept(run);
         }
