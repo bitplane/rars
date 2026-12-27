@@ -5390,6 +5390,66 @@ fn check_a_write_landing_during_a_copy(set: &Set) {
 }
 
 #[test]
+fn held_bytes_moved_to_the_journal_during_a_write_do_not_replace_it() {
+    let text = b"the same words again and again ".repeat(300);
+    let members = [("one.bin", contents(3000, 1)), ("text.txt", text)];
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        for closing in [false, true] {
+            let volumes = build(version, &members, 1 << 20, |builder| builder.store(false));
+            let set = Set::new("mapped-moved-under", volumes, vec!["set.rar".into()]);
+            let volume = set.volumes[0].clone();
+            let data = data_start(&volume);
+            let held = data..data + 1000;
+            let older: Vec<u8> = volume[held.clone()].iter().map(|byte| !byte).collect();
+            let last = volume.len() - 1;
+            let reads_newer = |mapped: &MappedVolume, when: &str| {
+                let mut read = vec![0; held.len()];
+                mapped.read_at(data as u64, &mut read).unwrap();
+                assert!(
+                    read == volume[held.clone()],
+                    "{version:?}, closing {closing}, {when}"
+                );
+            };
+            {
+                let (extraction, mapped) = set.open();
+                extraction.set_hold_budget(if closing { DEFAULT_HOLD_BUDGET } else { 0 });
+                mapped[0].write_at(data as u64, &older).unwrap();
+                mapped[0]
+                    .write_at((data + 3000) as u64, &volume[data + 3000..])
+                    .unwrap();
+                let (repairing, other) = (mapped[0].clone(), mapped[0].clone());
+                let (repair, byte) = (volume[held.clone()].to_vec(), volume[last]);
+                let extraction = Arc::new(extraction);
+                let during = Arc::clone(&extraction);
+                let (started, moving) = std::sync::mpsc::channel();
+                // What is held is due to be copied, and is repaired before that.
+                *extraction.shared.before_work.lock().unwrap() = Some(Box::new(move || {
+                    let shared = Arc::clone(&during.shared);
+                    *shared.during_write.lock().unwrap() = Some(Box::new(move || {
+                        let moves = std::thread::spawn(move || match closing {
+                            true => during.close(false).unwrap(),
+                            false => other.write_at(last as u64, &[byte]).unwrap(),
+                        });
+                        // Long enough for it to move what is held now, if it does not wait.
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        started.send(moves).unwrap();
+                    }));
+                    repairing.write_at(data as u64, &repair).unwrap();
+                }));
+
+                mapped[0].write_at(0, &volume[..data]).unwrap();
+
+                moving.recv().unwrap().join().unwrap();
+                reads_newer(&mapped[0], "at once");
+                extraction.close(false).unwrap();
+            }
+            let (_extraction, mapped) = set.open();
+            reads_newer(&mapped[0], "after a restart");
+        }
+    }
+}
+
+#[test]
 fn a_write_landing_while_older_bytes_are_copied_is_not_undone() {
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
         let member = [("only.bin", contents(3000, 6))];
@@ -7365,6 +7425,88 @@ fn a_member_whose_output_is_gone_is_verified_only_once_all_of_it_is_written_agai
     set.write(&mapped, &order[..1]);
     assert_eq!(extraction.finish().unwrap().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
+}
+
+fn check_what_an_output_that_is_gone_held_is_not_received(set: &Set) {
+    let volume = &set.volumes[0];
+    let data = data_start(volume);
+    let cut = data + 1600;
+    let expected = set.expected();
+    // Whether some of it was copied from the journal, and whether only what is not received is sent again.
+    for (journaled, only_unreceived) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let case = format!("{}, {journaled}, {only_unreceived}", set.names[0]);
+        let _ = fs::remove_dir_all(set.out());
+        let _ = fs::remove_dir_all(set.admin());
+        if journaled {
+            let (extraction, mapped) = set.open();
+            mapped[0]
+                .write_at(data as u64 + 300, &volume[data + 300..data + 900])
+                .unwrap();
+            extraction.close(false).unwrap();
+        }
+        let (extraction, mapped) = set.open();
+        let reads_back = |when: &str| {
+            for range in mapped[0].received() {
+                let mut read = vec![0; (range.end - range.start) as usize];
+                mapped[0].read_at(range.start, &mut read).unwrap();
+                let sent = &volume[range.start as usize..range.end as usize];
+                assert!(read == sent, "{case}, {when}, {range:?}");
+            }
+        };
+
+        set.write_unreceived(&mapped, &[(0, 0, cut)]);
+        fs::remove_dir_all(set.out().join(TEMPORARY_DIR)).unwrap();
+        mapped[0].write_at(cut as u64, &volume[cut..]).unwrap();
+        assert_eq!(extraction.status().state, SetState::NeedsRepair, "{case}");
+        reads_back("once it is found gone");
+
+        if only_unreceived {
+            set.write_unreceived(&mapped, &pieces(&set.volumes, 1));
+        } else {
+            mapped[0].write_at(cut as u64, &volume[cut..]).unwrap();
+            reads_back("once it is made again");
+            let middle = data + 505..data + 902;
+            mapped[0]
+                .write_at(middle.start as u64, &volume[middle])
+                .unwrap();
+            reads_back("once some of it is written again");
+            mapped[0].write_at(data as u64, &volume[data..cut]).unwrap();
+        }
+        let status = extraction.finish().unwrap();
+        assert_eq!(status.state, SetState::Complete, "{case}: {status:?}");
+        assert_eq!(tree(&set.out()), expected, "{case}");
+    }
+}
+
+#[test]
+fn what_an_output_that_is_gone_held_is_not_received() {
+    let member = [("a.bin", contents(5000, 2))];
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let volumes = build(version, &member, 1 << 20, |builder| builder);
+        check_what_an_output_that_is_gone_held_is_not_received(&Set::new(
+            "mapped-gone",
+            volumes,
+            vec![format!("{version:?}.rar")],
+        ));
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn what_an_encrypted_output_that_is_gone_held_is_not_received() {
+    let member = [("a.bin", contents(5000, 2))];
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let volumes = build(version, &member, 1 << 20, |builder| {
+            builder.password(Some(PASSWORD.to_vec()))
+        });
+        let set = Set::new(
+            "mapped-gone-locked",
+            volumes,
+            vec![format!("{version:?}.rar")],
+        );
+        check_what_an_output_that_is_gone_held_is_not_received(&set.with_password(PASSWORD));
+    }
 }
 
 #[cfg(unix)]

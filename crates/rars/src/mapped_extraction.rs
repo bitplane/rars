@@ -209,6 +209,9 @@ struct Shared {
     // Before the next piece of queued work is done.
     #[cfg(test)]
     before_work: Interruption,
+    // Between a write putting its bytes where they go and noting that it did.
+    #[cfg(test)]
+    during_write: Interruption,
     // Between a read finding where its bytes are and reading them.
     #[cfg(test)]
     during_read: Interruption,
@@ -297,7 +300,7 @@ struct VolumeState {
     claims: Vec<Claim>,
     // The ranges of claims not checked yet. A write there is held until they are, as it would spoil what they are checked against.
     unchecked: Vec<Range<u64>>,
-    // Held for reading by a write, and for writing by a copy of older bytes. Taken before `state`.
+    // Held for reading by a write, and for writing by what copies older bytes or moves them to the journal, where they would pass for newer than a write under way. Taken before `state`.
     landing: Arc<RwLock<()>>,
     // `volume` failed to take it in, so asking for it again is no second volume of its name.
     untaken: bool,
@@ -490,6 +493,8 @@ impl MappedExtraction {
                 during_copy: Mutex::default(),
                 #[cfg(test)]
                 before_work: Mutex::default(),
+                #[cfg(test)]
+                during_write: Mutex::default(),
                 #[cfg(test)]
                 during_read: Mutex::default(),
                 #[cfg(test)]
@@ -869,6 +874,18 @@ impl MappedExtraction {
             let linking = self.shared.linking.lock();
             linking.expect("mapped extraction lock poisoned")
         });
+        let volumes: Vec<_> = match remove {
+            true => Vec::new(),
+            false => {
+                let state = self.shared.lock();
+                let volumes = state.volumes.iter();
+                volumes.map(|volume| Arc::clone(&volume.landing)).collect()
+            }
+        };
+        let _landings: Vec<_> = volumes
+            .iter()
+            .map(|landing| landing.write().expect("mapped extraction lock poisoned"))
+            .collect();
         let mut state = self.shared.lock();
         let keep = !remove && self.shared.keeps_journals();
         if (state.phase == Phase::Complete && !keep) || (state.phase == Phase::Released && !remove)
@@ -1127,6 +1144,8 @@ impl MappedVolume {
                 _ => {}
             }
         }
+        #[cfg(test)]
+        run_once(&shared.during_write);
         let mut state = shared.lock();
         if state.is_released(id) {
             return self.after_release(&state, offset..offset + len);
@@ -1825,6 +1844,8 @@ impl Shared {
 
     // Moves held runs to the journal; one that fails to stays as it was.
     fn keep(&self, id: VolumeId, held: Vec<(Range<u64>, hold::Run)>) {
+        let landing = Arc::clone(&self.lock().volumes[id.index()].landing);
+        let _landing = landing.write().expect("mapped extraction lock poisoned");
         for (range, run) in held {
             if let Ok(bytes) = run.bytes(&range) {
                 let _ = self.journal_bytes(id, range.start, &bytes, Origin::Held(run.serial));
@@ -2372,6 +2393,7 @@ impl Shared {
                     Err(error) => {
                         state.fail(member, MemberFailure::Output(error));
                         if is_gone {
+                            state.forget_written(member);
                             state.outputs.entry(member).or_default().state =
                                 OutputState::Failed(Failure::Damaged);
                         }
@@ -3072,13 +3094,11 @@ impl State {
         if created {
             let _ = shared.mark_sparse(&file);
         }
-        let output = self.outputs.entry(member).or_default();
         if created {
             // What was written went with the one before it, if that is gone.
-            output.written = RangeSet::default();
-            output.checked_parts = 0;
-            output.bad_parts.clear();
+            self.forget_written(member);
         }
+        let output = self.outputs.entry(member).or_default();
         if output.written.is_empty() {
             output.crcs = Some(BTreeMap::new());
         }
@@ -3093,6 +3113,26 @@ impl State {
         output.path = Some(path);
         output.writers += 1;
         Ok(Some(file))
+    }
+
+    // Of a member whose output is gone, so no volume lists as received what only it held. What the journals have as well is copied again.
+    fn forget_written(&mut self, member: MemberId) {
+        let output = self.outputs.entry(member).or_default();
+        let had_any = !std::mem::take(&mut output.written).is_empty();
+        output.checked_parts = 0;
+        output.bad_parts.clear();
+        for part in self.parts(member) {
+            let volume = &mut self.volumes[part.volume.index()];
+            let span = part.volume_offset..part.volume_offset + part.len;
+            volume.placed.cut(&span);
+            if had_any {
+                let copies = volume.journaled.overlapping(&span).into_iter();
+                self.unfinished.extend(copies.map(|range| Work::Copy {
+                    volume: part.volume,
+                    range,
+                }));
+            }
+        }
     }
 
     fn record(

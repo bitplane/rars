@@ -81,6 +81,11 @@ impl MemberCipher {
             .insert(range.start.next_multiple_of(BLOCK)..end);
     }
 
+    /// Notes that the output holds nothing, as another was made in its place.
+    pub(super) fn forget_decrypted(&mut self) {
+        self.decrypted = RangeSet::default();
+    }
+
     /// How far around `range` reading or writing it may need kept ciphertext.
     pub(super) fn reach(range: Range<u64>) -> Range<u64> {
         range.start.saturating_sub(CHECKPOINT + 2 * BLOCK)..range.end + 2 * BLOCK
