@@ -7478,6 +7478,48 @@ fn what_an_output_that_is_gone_held_is_not_received() {
     }
 }
 
+#[cfg(all(unix, feature = "encryption"))]
+#[test]
+fn what_a_failed_write_to_an_encrypted_member_went_over_is_not_received() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let volumes = build(
+            version,
+            &[("a.bin", contents(5000, 2))],
+            1 << 20,
+            |builder| builder.password(Some(PASSWORD.to_vec())),
+        );
+        let set = Set::new("mapped-failed-locked", volumes, vec!["set.rar".into()])
+            .with_password(PASSWORD);
+        let volume = &set.volumes[0];
+        let data = data_start(volume);
+        let (extraction, mapped) = set.open();
+        mapped[0].write_at(0, &volume[..data + 3200]).unwrap();
+        // Still readable, but no longer written to.
+        for output in extraction.shared.lock().outputs.values_mut() {
+            let path = output.path.as_ref().unwrap();
+            output.file = Some(Arc::new(File::open(path).unwrap()));
+        }
+
+        let over = data + 805..data + 1902;
+        let error = mapped[0].write_at(over.start as u64, &volume[over.clone()]);
+        assert!(error.is_err(), "{version:?}");
+
+        for range in mapped[0].received() {
+            let mut read = vec![0; (range.end - range.start) as usize];
+            mapped[0].read_at(range.start, &mut read).unwrap();
+            let sent = &volume[range.start as usize..range.end as usize];
+            assert!(read == sent, "{version:?}, {range:?}");
+        }
+        for output in extraction.shared.lock().outputs.values_mut() {
+            output.file = None;
+        }
+        set.write_unreceived(&mapped, &pieces(&set.volumes, 700));
+        let status = extraction.finish().unwrap();
+        assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
+        assert_eq!(tree(&set.out()), set.expected());
+    }
+}
+
 #[cfg(feature = "encryption")]
 #[test]
 fn what_an_encrypted_output_that_is_gone_held_is_not_received() {

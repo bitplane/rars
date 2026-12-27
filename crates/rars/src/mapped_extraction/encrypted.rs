@@ -173,6 +173,11 @@ impl Shared {
         if decrypting {
             state.writer_done(target);
         }
+        if wrote.is_err() && decrypting {
+            // The cipher has let go of what this went over.
+            let ledger = &mut state.volumes[data.volume.index()].ledger;
+            ledger.forget_placed(&data.range);
+        }
         let decrypted = wrote?;
         if let Some(file) = &io.output {
             state.claim(&io.to, file, &io.placed.take())?;
