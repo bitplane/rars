@@ -402,6 +402,10 @@ impl Payloads {
         }
     }
 
+    pub(super) fn let_go(&mut self, range: &Range<u64>) {
+        self.0.cut(range);
+    }
+
     /// The parts of `range` the journal holds.
     pub(super) fn covered(&self, range: &Range<u64>) -> Vec<Range<u64>> {
         self.0.covered(range)

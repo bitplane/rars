@@ -399,12 +399,11 @@ fn what_an_output_given_up_had_is_held_from_it_but_where_the_journal_has_it() {
     std::fs::write(&output, [9; 100]).unwrap();
     let output = Arc::new(std::fs::File::open(&output).unwrap());
     volume.journal(120, &[1; 10]);
-    volume.place(100..200);
+    volume.place(100..150);
+    volume.place(160..200);
     volume.hold(140, &[2; 10]);
 
-    volume.ledger.forget_placed(&(100..200));
-    let written = [100..150, 160..200].into_iter();
-    volume.ledger.take_back(written, |pos| {
+    volume.ledger.take_back(&(90..200), |pos| {
         Some(Source::File(Arc::clone(&output), pos - 100))
     });
 
@@ -415,6 +414,51 @@ fn what_an_output_given_up_had_is_held_from_it_but_where_the_journal_has_it() {
     assert_eq!(volume.parked(), [(100, 120), (130, 150), (160, 200)]);
     assert_eq!(volume.received(), [(120, 130)]);
     assert_eq!(volume.ledger.memory(), 10);
+}
+
+#[test]
+fn an_output_is_read_only_for_what_is_nowhere_else() {
+    let mut volume = Volume::new("ledger-outputs");
+    volume.journal(0, &[1; 20]);
+    volume.place(10..100);
+    volume.hold(50, &[2; 10]);
+    volume.hold(100, &[2; 10]);
+
+    assert_eq!(
+        volume.ledger.only_in_output(0..120),
+        [
+            (0..20, false),
+            (20..50, true),
+            (50..60, false),
+            (60..100, true),
+            (100..110, false),
+            (110..120, false)
+        ]
+    );
+    assert_eq!(volume.ledger.received_to(5, 200), 110);
+    assert_eq!(volume.ledger.received_to(5, 55), 55);
+    assert_eq!(volume.ledger.received_to(110, 200), 110);
+    assert_eq!(volume.ledger.readable_run(0, 200), Some(0..20));
+}
+
+#[test]
+fn a_member_that_is_done_has_all_its_bytes_in_its_output() {
+    for whole in [false, true] {
+        let mut volume = Volume::new("ledger-done");
+        volume.journal(0, &[1; 30]);
+        volume.hold(25, &[2; 25]);
+
+        volume.ledger.done(10..100, whole);
+
+        assert_eq!(volume.received(), [(0, 100)]);
+        let (journaled, held) = match whole {
+            true => (vec![(0, 10)], vec![]),
+            // Its ciphertext may be needed to read it back.
+            false => (vec![(0, 30)], vec![(25, 50)]),
+        };
+        assert_eq!(volume.journaled(), journaled);
+        assert_eq!(volume.held(), held);
+    }
 }
 
 #[test]

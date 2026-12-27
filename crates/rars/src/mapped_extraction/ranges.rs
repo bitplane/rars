@@ -105,12 +105,6 @@ impl RangeSet {
         pieces
     }
 
-    // The run held from `start`, cut at `end`.
-    pub(super) fn run_from(&self, start: u64, end: u64) -> Option<Range<u64>> {
-        let (_, &stop) = self.0.range(..=start).next_back()?;
-        (stop > start).then(|| start..stop.min(end))
-    }
-
     pub(super) fn ranges(&self) -> Vec<Range<u64>> {
         self.0.iter().map(|(&from, &stop)| from..stop).collect()
     }

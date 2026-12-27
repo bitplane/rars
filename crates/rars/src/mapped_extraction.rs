@@ -14,7 +14,7 @@ use files::{
     remove_if_present, reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
 };
 use ledger::{Age, Claim, Landing, Ledger, Record, Run, Slot};
-use ranges::{merged, RangeSet};
+use ranges::RangeSet;
 use rest::Rest;
 use set_state::{completes, is_for_extract_rest, is_over};
 use set_walk::{Missing, SetHeaders, SetWalk, VolumeReader, STARVED};
@@ -795,8 +795,8 @@ impl MappedExtraction {
                 Some(path)
             });
             // Done, so a late write into its range no longer opens an output.
+            state.done(member, None);
             let output = state.outputs.entry(member).or_default();
-            output.state = OutputState::Done(None);
             output.file = None;
             output.extracted = extracted;
             if let Some(path) = output.path.take() {
@@ -965,7 +965,9 @@ impl MappedVolume {
     /// The volume ranges whose bytes are kept, in the journal or an output: what a
     /// downloader need not fetch again after a restart. Held bytes are not among them.
     pub fn received(&self) -> Vec<Range<u64>> {
-        self.shared.lock().received(self.id)
+        self.shared.lock().volumes[self.id.index()]
+            .ledger
+            .received()
     }
 
     /// The volume as received, for PAR2 to verify; zeros where nothing landed, and an error off member data once the journals are gone.
@@ -1999,7 +2001,7 @@ impl Shared {
         *output = output.successor();
         if is_it {
             output.written.insert(0..mapped.size);
-            output.state = OutputState::Done(Some(path));
+            state.done(member, Some(path));
         }
         state.looked.insert(member);
         for part in &mapped.parts {
@@ -2233,8 +2235,7 @@ impl Shared {
                 }
                 match finalised {
                     Ok(path) => {
-                        state.outputs.entry(member).or_default().state =
-                            OutputState::Done(path.clone());
+                        state.done(member, path.clone());
                         if let Some(path) = path {
                             state
                                 .events
@@ -2276,7 +2277,6 @@ impl Drop for Shared {
 }
 
 impl State {
-    // Output bytes win over the journal, which may hold parked bytes copied out since.
     fn sources(&mut self, id: VolumeId, offset: u64, len: u64) -> io::Result<Sources> {
         let mut reads = Vec::new();
         for segment in self.map.place(id, offset, len) {
@@ -2289,20 +2289,18 @@ impl State {
                 reads.extend(self.cipher_sources(id, &segment, member, at)?);
                 continue;
             }
-            let written = self
-                .outputs
-                .get(&member)
-                .map(|output| output.written.split(at..at + segment.len))
-                .unwrap_or_else(|| vec![(at..at + segment.len, false)]);
-            for (part, in_output) in written {
-                let volume_range = range.start + (part.start - at)..range.start + (part.end - at);
+            let pieces = self.volumes[id.index()]
+                .ledger
+                .only_in_output(range.clone());
+            for (piece, in_output) in pieces {
                 if in_output {
                     if let Some(file) = self.output_reader(member)? {
-                        reads.push((volume_range, Source::File(file, part.start)));
+                        let at = at + (piece.start - range.start);
+                        reads.push((piece, Source::File(file, at)));
                         continue;
                     }
                 }
-                reads.extend(self.journal_sources(id, volume_range)?);
+                reads.extend(self.journal_sources(id, piece)?);
             }
         }
         Ok(reads)
@@ -2397,31 +2395,15 @@ impl State {
             .unwrap_or(volume.furthest)
     }
 
-    // Where the received run of a volume from `pos` ends, cut at `end`; `pos` when nothing arrived there.
-    fn received_to(&self, id: VolumeId, pos: u64, end: u64) -> u64 {
-        let volume = &self.volumes[id.index()];
-        let mut to = pos;
-        for segment in self.map.place(id, pos, end - pos) {
-            let stop = segment.start + segment.len;
-            while to < stop {
-                let mut next = volume.ledger.run_to(to, stop);
-                if let Place::Member { member, offset } = segment.place {
-                    if let Some(output) = self.outputs.get(&member) {
-                        let at = |pos: u64| offset + (pos - segment.start);
-                        if matches!(output.state, OutputState::Done(_)) {
-                            next = stop;
-                        } else if let Some(run) = output.written.run_from(at(to), at(stop)) {
-                            next = next.max(segment.start + (run.end - offset));
-                        }
-                    }
-                }
-                if next <= to {
-                    return to;
-                }
-                to = next;
-            }
+    // A member put in place, at `path`, or left out. Its volumes then have all of it.
+    fn done(&mut self, member: MemberId, path: Option<PathBuf>) {
+        // An encrypted one is read back from its ciphertext in the journals as well.
+        let whole = path.is_some() && !self.is_encrypted(member);
+        for part in self.parts(member) {
+            let ledger = &mut self.volumes[part.volume.index()].ledger;
+            ledger.done(part.volume_offset..part.volume_offset + part.len, whole);
         }
-        to
+        self.outputs.entry(member).or_default().state = OutputState::Done(path);
     }
 
     // Queues a placed record for each volume run of what the output of `to` has in `file` now.
@@ -2559,13 +2541,7 @@ impl State {
                 }
                 let span = part.volume_offset..part.volume_offset + part.len;
                 let ledger = &mut self.volumes[part.volume.index()].ledger;
-                if !done {
-                    ledger.forget_placed(&span);
-                }
-                let at = |pos: u64| part.volume_offset + (pos - part.offset);
-                let runs = written.overlapping(&(part.offset..part.offset + part.len));
-                let runs = runs.into_iter().map(|run| at(run.start)..at(run.end));
-                ledger.take_back(runs, |pos| {
+                ledger.take_back(&span, |pos| {
                     let from = part.offset + (pos - part.volume_offset);
                     match (&view, &file) {
                         (Some(view), Some(_)) => Some(Source::Cipher(Arc::clone(view), from)),
@@ -3171,8 +3147,9 @@ impl State {
 
     // Every byte of a volume that is kept or held.
     fn arrived(&self, id: VolumeId) -> RangeSet {
-        let mut arrived = self.received(id);
-        arrived.extend(self.volumes[id.index()].ledger.held().ranges());
+        let ledger = &self.volumes[id.index()].ledger;
+        let mut arrived = ledger.received();
+        arrived.extend(ledger.held().ranges());
         arrived.into()
     }
 
@@ -3361,24 +3338,6 @@ impl State {
             volume.ledger.flush()?;
         }
         Ok(())
-    }
-
-    // What the journal and outputs keep of a volume, members put in place included.
-    fn received(&self, id: VolumeId) -> Vec<Range<u64>> {
-        let mut received = self.volumes[id.index()].ledger.received();
-        for member in &self.known {
-            if !self
-                .outputs
-                .get(&member.id)
-                .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
-            {
-                continue;
-            }
-            for part in member.parts.iter().filter(|part| part.volume == id) {
-                received.push(part.volume_offset..part.volume_offset + part.len);
-            }
-        }
-        merged(received)
     }
 }
 

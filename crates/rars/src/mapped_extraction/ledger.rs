@@ -317,18 +317,23 @@ impl Ledger {
         self.journal.flush_full()
     }
 
+    /// Notes that the output of a member that is done has all of `span`. With `whole` nothing else there is of it is needed, not even to read it back.
+    pub(super) fn done(&mut self, span: Range<u64>, whole: bool) {
+        if whole {
+            self.hold.release(&span, self.last);
+            self.kept.let_go(&span);
+        }
+        self.placed.insert(span, ());
+    }
+
     /// Notes that `span` is in no output any more.
     pub(super) fn forget_placed(&mut self, span: &Range<u64>) {
         self.placed.cut(span);
     }
 
-    /// Holds again and parks what an output given up had `written`, read from where `source` says each offset is. What is journaled as well is left there.
-    pub(super) fn take_back(
-        &mut self,
-        written: impl Iterator<Item = Range<u64>>,
-        source: impl Fn(u64) -> Option<Source>,
-    ) {
-        for run in written {
+    /// Holds again and parks what an output given up has of `span`, read from where `source` says each offset is. What is journaled as well is left there.
+    pub(super) fn take_back(&mut self, span: &Range<u64>, source: impl Fn(u64) -> Option<Source>) {
+        for (run, ()) in self.placed.cut(span) {
             let kept = RangeSet::from(self.kept.covered(&run));
             for (piece, journaled) in kept.split(run) {
                 if journaled {
@@ -593,8 +598,21 @@ impl Ledger {
         merged(received)
     }
 
-    /// Where the held or the journaled run from `pos` ends, whichever is longer, cut at `end`; `pos` when neither is there.
-    pub(super) fn run_to(&self, pos: u64, end: u64) -> u64 {
+    /// Where the run from `pos` that is held, journaled or in an output ends, cut at `end`; `pos` when it is nowhere.
+    pub(super) fn received_to(&self, pos: u64, end: u64) -> u64 {
+        let mut to = pos;
+        while to < end {
+            let next = self.run_to(to, end).max(self.placed.run_to(to, end));
+            if next <= to {
+                break;
+            }
+            to = next;
+        }
+        to
+    }
+
+    // Where the held or the journaled run from `pos` ends, whichever is longer, cut at `end`; `pos` when neither is there.
+    fn run_to(&self, pos: u64, end: u64) -> u64 {
         let held = self.hold.held_to(pos, end);
         held.max(self.kept.held_to(pos, end))
     }
@@ -610,6 +628,21 @@ impl Ledger {
             pos = next;
         }
         (pos > start).then_some(start..pos)
+    }
+
+    /// `range` cut where what is only in an output starts or stops, and whether each piece is. What is held or journaled as well is no older there.
+    pub(super) fn only_in_output(&self, range: Range<u64>) -> Vec<(Range<u64>, bool)> {
+        let mut elsewhere = self.hold.covered(&range);
+        elsewhere.extend(self.kept.covered(&range));
+        let placed = RangeSet::from(self.placed.covered(&range));
+        let mut pieces = Vec::new();
+        for (piece, elsewhere) in RangeSet::from(elsewhere).split(range) {
+            match elsewhere {
+                true => pieces.push((piece, false)),
+                false => pieces.extend(placed.split(piece)),
+            }
+        }
+        pieces
     }
 
     /// Held bytes first, as they are newer than the journal's, then the journal's.
