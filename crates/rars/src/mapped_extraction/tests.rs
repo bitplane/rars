@@ -6511,6 +6511,44 @@ fn an_output_begun_before_a_restart_that_the_map_now_stops_before_is_removed() {
 }
 
 #[test]
+fn the_temporary_directory_goes_once_no_set_uses_it_though_finder_showed_it() {
+    for (stored, end) in [(true, "complete"), (false, "complete"), (true, "removed")] {
+        for shared in [false, true] {
+            let case = format!("stored: {stored}, {end}, shared: {shared}");
+            let version = ArchiveVersion::Rar50;
+            let volumes = build(version, &arriving_members(), 1500, |builder| {
+                builder.store(stored)
+            });
+            let names = volume_names(version, &volumes);
+            let set = Set::new("mapped-finder", volumes.clone(), names);
+            let (extraction, mapped) = set.open();
+            mapped[0].write_at(0, &volumes[0]).unwrap();
+            let temporary = set.out().join(TEMPORARY_DIR);
+            fs::write(temporary.join(".DS_Store"), b"Finder's").unwrap();
+            let theirs = temporary.join("0123456789abcdef-14");
+            if shared {
+                fs::write(&theirs, b"another set's").unwrap();
+            }
+
+            if end == "removed" {
+                extraction.close(true).unwrap();
+            } else {
+                for (volume, bytes) in mapped.iter().zip(&volumes).skip(1) {
+                    volume.write_at(0, bytes).unwrap();
+                }
+                if !stored {
+                    extraction.extract_rest().unwrap();
+                }
+                assert_eq!(extraction.status().state, SetState::Complete, "{case}");
+            }
+
+            assert_eq!(theirs.exists(), shared, "{case}");
+            assert_eq!(temporary.exists(), shared, "{case}");
+        }
+    }
+}
+
+#[test]
 fn what_a_decode_cut_off_by_a_crash_staged_is_removed() {
     let volumes = build(
         ArchiveVersion::Rar50,

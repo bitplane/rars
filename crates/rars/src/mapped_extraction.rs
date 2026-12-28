@@ -11,7 +11,7 @@ use crate::Error;
 use encrypted::CipherView;
 use files::{
     create_at, make_dir, make_private, once_gone, read_at, remove_dir_if_present,
-    remove_if_present, reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
+    remove_if_present, remove_unused_dir, reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
 };
 use ledger::{Age, Claim, Landing, Ledger, Record, Run, Slot};
 use ranges::RangeSet;
@@ -574,7 +574,7 @@ impl MappedExtraction {
         let mut state = self.shared.lock();
         if state.is_removed() {
             ledger.remove()?;
-            let _ = fs::remove_dir(&self.shared.temporary);
+            remove_unused_dir(&self.shared.temporary);
             return Err(removed().into());
         }
         let id = state.map.add_volume(hint.as_deref());
@@ -878,7 +878,7 @@ impl MappedExtraction {
         for volume in &mut state.volumes {
             volume.ledger.remove()?;
         }
-        let _ = fs::remove_dir(&self.shared.temporary);
+        remove_unused_dir(&self.shared.temporary);
         Ok(())
     }
 }
@@ -3141,7 +3141,7 @@ impl State {
         if !self.finished && !shared.keeps_journals() {
             self.release(shared)?;
         }
-        let _ = fs::remove_dir(&shared.temporary);
+        remove_unused_dir(&shared.temporary);
         Ok(())
     }
 
@@ -3276,7 +3276,7 @@ impl State {
             }
         }
         self.phase = Phase::Released;
-        let _ = fs::remove_dir(&shared.temporary);
+        remove_unused_dir(&shared.temporary);
         Ok(())
     }
 
