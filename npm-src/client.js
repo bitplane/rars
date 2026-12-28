@@ -39,7 +39,10 @@ export function createClient(spawnWorker) {
       if (worker !== current) return;
       const failed = active;
       stopWorker();
-      if (failed) finish(failed, () => failed.reject(errorFactory({ code: "WORKER_FAILED", message: error.message })));
+      // A worker script that can't be loaded is an event without a message.
+      if (failed) finish(failed, () => failed.reject(errorFactory({
+        code: "WORKER_FAILED", message: error.message ?? "the worker could not be loaded",
+      })));
     });
     return worker;
   }

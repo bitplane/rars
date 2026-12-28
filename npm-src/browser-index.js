@@ -4,7 +4,9 @@ import { createClient } from "./client.js";
 const workerModule = new URL("./worker.js", import.meta.url);
 
 function spawnWorker() {
-  if (typeof location !== "undefined" && workerModule.origin !== location.origin) {
+  // A bundler can inline `workerModule` as a data: URL; the worker it builds is the one below.
+  if (typeof location !== "undefined" && workerModule.protocol !== "data:"
+      && workerModule.origin !== location.origin) {
     const bootstrap = new Blob([`import ${JSON.stringify(workerModule.href)};`], {
       type: "text/javascript",
     });
