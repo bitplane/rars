@@ -100,6 +100,14 @@ for (const failure of ["worker", "progress", "abort-in-progress"]) {
   assert.equal(await second, "recovered");
 }
 
+{
+  const { client, workers } = harness();
+  const rejection = assert.rejects(client.request("test", {}),
+    { code: "WORKER_FAILED", message: "the worker could not be loaded" });
+  workers[0].error(new Event("error"));
+  await rejection;
+}
+
 for (const failure of ["spawn", "post"]) {
   const replacement = fakeWorker();
   let first = true;

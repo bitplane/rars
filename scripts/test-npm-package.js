@@ -3,6 +3,7 @@ import "./test-wasm-bindings.cjs";
 import "./test-npm-api.mjs";
 import "./test-npm-errors.mjs";
 import "./test-npm-client.mjs";
+import "./test-npm-browser.mjs";
 import "./test-npm-node.mjs";
 import "./test-npm-local-times.mjs";
 import "./test-npm-salvage.mjs";
