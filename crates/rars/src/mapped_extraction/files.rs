@@ -146,6 +146,12 @@ pub(super) fn remove_dir_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+// Finder leaves a file in each folder it shows. Anything of another set's keeps the directory.
+pub(super) fn remove_unused_dir(path: &Path) {
+    let _ = fs::remove_file(path.join(".DS_Store"));
+    let _ = fs::remove_dir(path);
+}
+
 #[cfg(unix)]
 pub(super) fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
