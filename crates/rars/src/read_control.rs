@@ -81,6 +81,9 @@ pub(crate) struct ReadControl {
     /// What custom RAR 3 filter programs may still run in this operation,
     /// across all its members; set when they may run at all.
     vm_work: Option<Arc<Mutex<crate::codec::rarvm::VmWork>>>,
+    /// Takes the block records of streamed RAR 5 members, for a mapped extraction.
+    #[cfg(any(unix, windows))]
+    pub(crate) block_log: Option<Arc<crate::rar50::BlockLog>>,
 }
 
 /// Whether RAR 3 decoding may run filter programs other than the six
@@ -129,6 +132,10 @@ impl ReadControl {
             .rar50_decode_workers
             .map_or(DecodeWorkers::Auto, DecodeWorkers::AtMost);
         control.strict_member_sizes = options.strict_member_sizes;
+        #[cfg(any(unix, windows))]
+        {
+            control.block_log = options.block_log.cloned();
+        }
         if options.salvage {
             // A failed member's bytes must not depend on how far ahead
             // workers had decoded.

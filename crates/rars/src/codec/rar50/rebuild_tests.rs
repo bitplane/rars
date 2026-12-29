@@ -89,15 +89,24 @@ fn assert_rebuilds(stream: &[u8], version: u8, data: &[u8]) -> Vec<BlockRecord> 
     serial.records
 }
 
+fn rebuild(
+    record: &[u8],
+    version: u8,
+    mut last_length: usize,
+    output: &[u8],
+) -> crate::codec::Result<Vec<u8>> {
+    rebuild_block(record, version, &mut last_length, output)
+}
+
 fn assert_records(records: &[BlockRecord], stream: &[u8], version: u8, data: &[u8]) {
     for record in records {
         let packed = &stream[record.packed.start as usize..record.packed.end as usize];
         let output = &data[record.output.start as usize..];
-        let rebuilt = rebuild_block(&record.bytes, version, record.last_length, output).unwrap();
+        let rebuilt = rebuild(&record.bytes, version, record.last_length, output).unwrap();
         assert!(rebuilt == packed, "{:?}", record.packed);
         assert!(record.bytes.len() * 2 <= packed.len());
         let exact = &output[..(record.output.end - record.output.start) as usize];
-        assert!(rebuild_block(&record.bytes, version, record.last_length, exact) == Ok(rebuilt));
+        assert!(rebuild(&record.bytes, version, record.last_length, exact) == Ok(rebuilt));
     }
 }
 
@@ -332,7 +341,7 @@ fn a_record_of_other_output_or_a_damaged_one_never_panics_or_passes_for_the_bloc
     let [record] = &assert_rebuilds(&stream, 0, &data)[..] else {
         panic!("one block");
     };
-    let rebuild = |bytes: &[u8], output: &[u8]| rebuild_block(bytes, 0, 0, output);
+    let rebuild = |bytes: &[u8], output: &[u8]| rebuild(bytes, 0, 0, output);
     for len in 0..data.len() {
         assert!(rebuild(&record.bytes, &data[..len]).is_err(), "len={len}");
     }

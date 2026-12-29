@@ -502,7 +502,7 @@ impl Unpack50Decoder {
         mut self,
         sink: impl FnMut(rebuild::BlockRecord) + Send + 'static,
     ) -> Self {
-        self.state.recorder = Some(rebuild::Recorder::new(sink));
+        self.state.record_blocks(sink);
         self
     }
     #[cfg(all(test, feature = "write"))]
@@ -701,6 +701,12 @@ pub(crate) struct ReaderState {
 }
 
 impl ReaderState {
+    pub(crate) fn record_blocks(
+        &mut self,
+        sink: impl FnMut(rebuild::BlockRecord) + Send + 'static,
+    ) {
+        self.recorder = Some(rebuild::Recorder::new(sink));
+    }
     pub(crate) fn allowance(&self) -> Allowance {
         self.history.allowance()
     }

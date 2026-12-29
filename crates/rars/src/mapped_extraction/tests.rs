@@ -3,6 +3,8 @@ use crate::builder::Builder;
 use crate::version::ArchiveVersion;
 use std::collections::BTreeMap;
 
+mod rebuilt;
+
 type Tree = BTreeMap<PathBuf, (Option<Vec<u8>>, std::time::SystemTime, u32)>;
 
 fn contents(len: usize, seed: u32) -> Vec<u8> {

@@ -710,6 +710,14 @@ impl FileHeader {
         })?;
         let output_size = usize::try_from(self.unpacked_size)
             .map_err(|_| Error::InvalidHeader("RAR 5 unpacked size overflows host address size"))?;
+        #[cfg(any(unix, windows))]
+        if let Some(log) = decoder.read_control.block_log.clone() {
+            let member = super::LoggedMember {
+                name: self.name.clone(),
+                data_start: self.block.data_range.start as u64,
+            };
+            decoder.record_blocks(log.begin(member, info.coding_version()));
+        }
         let mut crc = Crc32::new();
         let check_crc = !OPTIONAL_CRC || self.needs_crc32();
         let mut hash = streaming_hash_verifier(self)?;

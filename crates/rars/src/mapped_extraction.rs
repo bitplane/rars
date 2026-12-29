@@ -15,6 +15,7 @@ use files::{
 };
 use ledger::{Age, Claim, Landing, Ledger, Record, Run, Slot};
 use ranges::RangeSet;
+use rebuilt::Group;
 use rest::Rest;
 use set_state::{completes, is_for_extract_rest, is_over};
 use set_walk::{Missing, SetHeaders, SetWalk, VolumeReader, STARVED};
@@ -33,6 +34,11 @@ const TEMPORARY_DIR: &str = ".rars-mapped";
 const COPY_CHUNK: u64 = 1 << 20;
 const JOURNAL_SUFFIX: &str = ".rars-journal";
 const SPILL_SUFFIX: &str = ".rars-spill";
+// Only members that are streamed can be let go of, and a test's are small.
+#[cfg(not(test))]
+const STREAMED_ABOVE: Option<u64> = None;
+#[cfg(test)]
+const STREAMED_ABOVE: Option<u64> = Some(0);
 const EXTRACTED_SUFFIX: &str = ".rars-extracted";
 const STAGED_SUFFIX: &str = "-rest";
 const LINKS_SUFFIX: &str = "-links";
@@ -184,6 +190,8 @@ struct Shared {
     restore_times: std::sync::atomic::AtomicBool,
     restore_modes: std::sync::atomic::AtomicBool,
     keep_journals: std::sync::atomic::AtomicBool,
+    rebuild_packed: std::sync::atomic::AtomicBool,
+    rebuilt: rebuilt::Cache,
     password: Option<Password>,
     #[cfg(feature = "encryption")]
     keys: crate::key_cache::KeyCache,
@@ -219,6 +227,12 @@ struct Shared {
     // Between making something in a directory sets share and looking for it there.
     #[cfg(test)]
     during_create: Interruption,
+    // Between a set being extracted and its journals letting go.
+    #[cfg(test)]
+    before_let_go: Interruption,
+    // Between making a volume's packed data again and its journal letting go of it.
+    #[cfg(test)]
+    during_let_go: Interruption,
 }
 
 #[cfg(test)]
@@ -231,6 +245,9 @@ fn run_once(interruption: &Interruption) {
         interrupt();
     }
 }
+
+// The files extracted past a stop, each with its member's name.
+type Outputs = Arc<Mutex<Vec<(Vec<u8>, PathBuf)>>>;
 
 #[derive(Default)]
 struct State {
@@ -377,6 +394,8 @@ enum Source {
     File(Arc<File>, u64),
     Memory(Arc<[u8]>, usize),
     Cipher(Arc<CipherView>, u64),
+    // With the journal its records are in.
+    Rebuilt(Arc<File>, Arc<Group>),
     Zeros,
 }
 
@@ -452,6 +471,8 @@ impl MappedExtraction {
                 restore_times: true.into(),
                 restore_modes: true.into(),
                 keep_journals: false.into(),
+                rebuild_packed: false.into(),
+                rebuilt: Mutex::default(),
                 password: password.map(Password::new),
                 #[cfg(feature = "encryption")]
                 keys: crate::key_cache::KeyCache::default(),
@@ -476,6 +497,10 @@ impl MappedExtraction {
                 during_look: Mutex::default(),
                 #[cfg(test)]
                 during_create: Mutex::default(),
+                #[cfg(test)]
+                before_let_go: Mutex::default(),
+                #[cfg(test)]
+                during_let_go: Mutex::default(),
             }),
         })
     }
@@ -603,11 +628,23 @@ impl MappedExtraction {
 
     /// Keeps the journals of a complete set until [`close`](Self::close) with `remove`, so its
     /// volumes still read back whole, after a restart too. Set it before adding a volume. A
-    /// compressed set's journals are as large as its volumes.
+    /// compressed set's journals are as large as its volumes, unless
+    /// [let go of](Self::set_rebuild_packed).
     pub fn set_keep_journals(&self, keep_journals: bool) {
         self.shared
             .keep_journals
             .store(keep_journals, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Has a journal let go of packed data that [`extract_rest`](Self::extract_rest) extracted,
+    /// where the extracted file and a small record give it again. For data that barely
+    /// compresses, as video, the journals [kept](Self::set_keep_journals) are then small too.
+    /// Its volumes read back only while the file stays as it is, where it is. Only larger RAR 5
+    /// members have it, and it costs their decoding a little.
+    pub fn set_rebuild_packed(&self, rebuild_packed: bool) {
+        self.shared
+            .rebuild_packed
+            .store(rebuild_packed, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// As [`ExtractDirOptions::restore_times`](crate::ExtractDirOptions::restore_times), for
@@ -686,13 +723,17 @@ impl MappedExtraction {
         }
         shared.retry().map_err(|error| Error::from(error.error))?;
         Shared::recheck(shared);
+        let mut log: Option<Arc<crate::rar50::BlockLog>>;
+        let outputs = Outputs::default();
         let extracted = loop {
             shared
                 .starved
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             shared.lock().rest = Some(Rest::default());
             let mut walk = SetWalk::new(shared);
-            let extracted = self.extract_unmapped(&mut walk);
+            log = shared.rebuilds_packed().then(Arc::default);
+            outputs.lock().expect("outputs poisoned").clear();
+            let extracted = self.extract_unmapped(&mut walk, log.as_ref(), &outputs);
             if extracted.is_err() {
                 shared.lock().rest = None;
             }
@@ -707,10 +748,18 @@ impl MappedExtraction {
         let extracted = extracted?;
         // It is extracted whether or not a journal can be removed now, which closing tries again.
         let _ = Shared::complete(shared);
+        if let Some(log) = log {
+            shared.let_go_decoded(&log, &outputs.lock().expect("outputs poisoned"));
+        }
         Ok(extracted)
     }
 
-    fn extract_unmapped(&self, walk: &mut SetWalk) -> crate::Result<crate::ExtractedDir> {
+    fn extract_unmapped(
+        &self,
+        walk: &mut SetWalk,
+        log: Option<&Arc<crate::rar50::BlockLog>>,
+        outputs: &Outputs,
+    ) -> crate::Result<crate::ExtractedDir> {
         let shared = &self.shared;
         let rest = Shared::unmapped(shared, walk)?;
         Shared::link_if(shared, State::links_ready, |_| Ok(rest.first.clone()))?;
@@ -719,7 +768,8 @@ impl MappedExtraction {
             let (listed, staged) = state.rest_paths(shared, rest.first[0].0);
             (state.made(), listed, staged)
         };
-        // What a run cut off by a crash left.
+        // What a run cut off by a crash left, which volumes may still be read back from.
+        shared.take_back_let_go()?;
         shared.remove_listed(&listed)?;
         remove_dir_if_present(&staged)?;
         shared.create_at(&staged, || fs::create_dir(&staged))?;
@@ -735,7 +785,13 @@ impl MappedExtraction {
         let made_directories = Arc::clone(&directories);
         let asked = Arc::clone(shared);
         let kept_by = Arc::clone(shared);
+        let extracted_to = Arc::clone(outputs);
         let volumes: Vec<_> = rest.first.into_iter().map(|(_, archive)| archive).collect();
+        let mut options = shared.extract_options();
+        if log.is_some() {
+            options.read.block_log = log;
+            options.read.rar50_buffered_decode_limit = STREAMED_ABOVE;
+        }
         let extracted = crate::extract_dir::RestOfSet {
             volumes: &volumes,
             arriving: &mut *walk,
@@ -747,6 +803,8 @@ impl MappedExtraction {
                 let placed = at == output.path;
                 if placed {
                     placed_by.with_rest(|rest| rest.extracted += 1);
+                    let mut outputs = extracted_to.lock().expect("outputs poisoned");
+                    outputs.push((output.name.clone(), output.path.clone()));
                 }
                 if output.meta.is_directory {
                     if placed {
@@ -774,7 +832,7 @@ impl MappedExtraction {
                 is_there
             })),
         }
-        .extract_to_dir(&shared.out_dir, &shared.extract_options());
+        .extract_to_dir(&shared.out_dir, &options);
         let _ = remove_dir_if_present(&staged);
         let extracted = match extracted {
             Ok(extracted) => extracted,
@@ -1441,6 +1499,11 @@ impl Shared {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn rebuilds_packed(&self) -> bool {
+        self.rebuild_packed
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn extract_options(&self) -> crate::ExtractDirOptions<'_> {
         let mut options = crate::ExtractDirOptions::default()
             .with_restore_times(self.restores_times())
@@ -1538,10 +1601,17 @@ impl Shared {
 
     // Member data an earlier run placed is trusted only once its output is seen to hold it.
     fn replay(&self, id: VolumeId, records: Vec<Record>) -> crate::Result<()> {
+        let let_go = records.iter().filter_map(|record| match record {
+            Record::Rebuilt(at) => Some(at.clone()),
+            _ => None,
+        });
+        let let_go = self.groups_left(id, &let_go.collect::<Vec<_>>());
         let mut todo = Todo::default();
         {
             let mut state = self.lock();
             let volume = &mut state.volumes[id.index()];
+            let furthest = volume.ledger.has_let_go(let_go);
+            volume.furthest = volume.furthest.max(furthest);
             volume.furthest = volume.furthest.max(volume.ledger.replay(records));
             state.settle(self, &mut todo);
             let parked = state.volumes[id.index()].ledger.parked(&(0..u64::MAX));
@@ -1753,6 +1823,9 @@ impl Shared {
             let out = &mut buffer[(piece.start - start) as usize..(piece.end - start) as usize];
             match from {
                 Source::Cipher(view, at) => self.read_encrypted(view, *at, out)?,
+                Source::Rebuilt(journal, group) => {
+                    self.read_rebuilt(journal, group, piece.start, out)?;
+                }
                 _ => read_sources(std::slice::from_ref(source), piece.start, out)?,
             }
         }
@@ -3386,6 +3459,11 @@ fn read_sources(sources: &[(Range<u64>, Source)], start: u64, buffer: &mut [u8])
                     "an encrypted member's data is read as what the journals keep",
                 ))
             }
+            Source::Rebuilt(..) => {
+                return Err(io::Error::other(
+                    "packed data that was let go of has no header",
+                ))
+            }
         }
     }
     Ok(())
@@ -3599,6 +3677,7 @@ mod files;
 mod ledger;
 mod links;
 mod ranges;
+mod rebuilt;
 mod rest;
 mod set_state;
 mod set_walk;

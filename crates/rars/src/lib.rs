@@ -281,6 +281,9 @@ pub struct ArchiveReadOptions<'a> {
     /// dictionaries or aggregate process RAM. Scratch-backed members publish only
     /// after integrity verification and parallel entry points run sequentially.
     pub rar50_scratch: Option<&'a Rar50Scratch>,
+    /// Takes what each streamed RAR 5 member's packed data can be made again from.
+    #[cfg(any(unix, windows))]
+    pub(crate) block_log: Option<&'a std::sync::Arc<rar50::BlockLog>>,
     /// Inclusive ceiling on a compressed RAR5/7 member's declared dictionary size.
     /// `None` leaves dictionary sizes unrestricted; zero rejects compressed members.
     /// Stored entries, directories and redirections are exempt. This is not a

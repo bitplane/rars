@@ -403,6 +403,8 @@ mod native {
                     rar50_scratch: None,
                     member_errors: None,
                     member_verified: None,
+                    #[cfg(any(unix, windows))]
+                    block_log: None,
                     ..options
                 },
                 password: options.password.map(<[u8]>::to_vec),

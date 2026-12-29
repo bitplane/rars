@@ -25,13 +25,14 @@ pub struct BlockRecord {
     pub bytes: Vec<u8>,
 }
 
-/// The packed bytes of the block `record` was made of. `output` starts where the block's does.
+/// The packed bytes of the block `record` was made of. `output` starts where the block's does,
+/// and `last_length` is what the block before left to repeat, then what this one does.
 ///
 /// Other output gives an error or other bytes, so the caller has to know that it is the same.
 pub fn rebuild_block(
     record: &[u8],
     algorithm_version: u8,
-    last_length: usize,
+    last_length: &mut usize,
     output: &[u8],
 ) -> Result<Vec<u8>> {
     let mut rest = record;
@@ -75,7 +76,6 @@ pub fn rebuild_block(
     };
     copy_bits(&mut writer, BitReader::new(rest), table_bits)?;
     let mut bits = BitReader::at(rest, table_bits);
-    let mut last_length = last_length;
     let mut at = 0usize;
     for _ in 0..symbols {
         let run = take_number(&mut runs)?;
@@ -87,9 +87,9 @@ pub fn rebuild_block(
         let length = match Symbol::read(&tables, &mut bits)? {
             Symbol::Literal => return Err(MALFORMED),
             Symbol::Filter => 0,
-            Symbol::RepeatLast => last_length,
+            Symbol::RepeatLast => *last_length,
             Symbol::Match(length) => {
-                last_length = length;
+                *last_length = length;
                 length
             }
         };

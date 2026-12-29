@@ -25,6 +25,8 @@ use std::sync::Arc;
 pub use crate::filter::{FilterKind, FilterPolicy, FilterSpec};
 
 pub(super) mod blake2sp;
+#[cfg(any(unix, windows))]
+mod block_log;
 mod extract;
 #[cfg(any(feature = "write", feature = "recovery"))]
 mod framing;
@@ -33,6 +35,8 @@ pub(crate) mod producer;
 #[cfg(feature = "write")]
 pub(crate) mod write;
 
+#[cfg(any(unix, windows))]
+pub(crate) use block_log::{BlockLog, LoggedMember};
 pub use extract::{extract_volumes_to, extract_volumes_to_with_redirections};
 pub(crate) use extract::{packed_bytes, CommentChecksum};
 #[cfg(feature = "write")]

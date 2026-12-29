@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // Apple's call allocates all of `0..to` again on each call, so it reserves only new outputs.
 pub(super) const RESERVATION_GROWS: bool = cfg!(any(target_os = "linux", target_os = "android"));
@@ -50,6 +50,13 @@ pub(super) fn mark(path: &Path) -> io::Result<String> {
         std::os::windows::fs::MetadataExt::creation_time(&metadata),
     );
     Ok(format!("{:x}-{:x}-{:x}", made.0, made.1, metadata.len()))
+}
+
+/// `path` if it stays in the directory it is given relative to.
+pub(super) fn relative_path(path: &Path) -> Option<PathBuf> {
+    let mut parts = path.components();
+    let inside = parts.all(|part| matches!(part, std::path::Component::Normal(_)));
+    inside.then(|| path.to_path_buf())
 }
 
 pub(super) fn remove_if_present(path: &Path) -> io::Result<()> {
