@@ -264,18 +264,25 @@ fn a_block_repaired_where_the_data_was_let_go_of_reads_back_as_written() {
 #[test]
 fn the_same_is_let_go_of_at_any_thread_count() {
     let set = video_set("mapped-rebuilt-threads", 700_000, |builder| builder);
-    let journals = [1, 2, 8].map(|threads| {
+    let let_go = [1, 2, 8].map(|threads| {
         let _cap = crate::parallel::ThreadCap::set(Some(threads));
         let (extraction, mapped) = extracted(&set);
         assert_reads_back_whole(&set.volumes, &mapped, &format!("{threads} threads"));
-        let journals: Vec<_> = (0..set.volumes.len())
-            .map(|index| set.journal_len(index))
+        let state = extraction.shared.lock();
+        let ledgers = state.volumes.iter().map(|volume| &volume.ledger);
+        let let_go: Vec<Vec<_>> = ledgers
+            .map(|ledger| {
+                let (_, groups) = ledger.groups_from(0, usize::MAX);
+                groups.iter().map(|group| group.range.clone()).collect()
+            })
             .collect();
+        drop(state);
         extraction.close(true).unwrap();
         fs::remove_dir_all(set.out()).unwrap();
-        journals
+        let_go
     });
-    assert!(journals[0] == journals[1] && journals[1] == journals[2]);
+    assert!(let_go[0].iter().all(|groups| groups.len() > 1));
+    assert!(let_go[0] == let_go[1] && let_go[1] == let_go[2]);
 }
 
 #[test]
@@ -417,8 +424,8 @@ fn what_a_late_write_changed_is_not_let_go_of() {
     let (extraction, mapped) = open_rebuilding(&set);
     set.write(&mapped, &pieces(&set.volumes, 70_000));
     let mut volumes = set.volumes.clone();
-    volumes[1][300_000..300_100].fill(0x5a);
-    let late = extraction.handle(mapped[1].id());
+    volumes[0][300_000..300_100].fill(0x5a);
+    let late = extraction.handle(mapped[0].id());
     *extraction.shared.before_let_go.lock().unwrap() = Some(Box::new(move || {
         late.write_at(300_000, &[0x5a; 100]).unwrap()
     }));
@@ -443,4 +450,233 @@ fn a_volume_that_would_save_less_than_half_keeps_its_journal() {
 
     assert_reads_back_whole(&volumes, &mapped, "half");
     assert!(set.journal_len(0) > volumes[0].len() as u64);
+}
+
+// Writes `set` with a wrong byte at 300,000 in the volume before last; returns what it is then
+// and the index of that volume.
+fn write_damaged(set: &Set, mapped: &[MappedVolume]) -> (Vec<Vec<u8>>, usize) {
+    set.write(mapped, &pieces(&set.volumes, 70_000));
+    let mut volumes = set.volumes.clone();
+    let index = volumes.len() - 2;
+    volumes[index][300_000] ^= 1;
+    let wrong = &volumes[index][300_000..300_001];
+    mapped[index].write_at(300_000, wrong).unwrap();
+    (volumes, index)
+}
+
+// Ends a decode that would wait for ever for what a failed test no longer writes.
+struct ClosesOnPanic<'e>(&'e MappedExtraction);
+
+impl Drop for ClosesOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.close(false);
+        }
+    }
+}
+
+fn decoded_links(set: &Set) -> usize {
+    let entries = fs::read_dir(set.out().join(".rars-mapped"));
+    let names = entries.into_iter().flatten().map(|entry| entry.unwrap());
+    names
+        .filter(|entry| entry.file_name().to_string_lossy().contains("-decoded"))
+        .count()
+}
+
+#[test]
+fn a_volume_is_let_go_of_while_the_ones_after_it_are_decoded() {
+    let set = video_set("mapped-rebuilt-during", 700_000, |builder| builder);
+    let (extraction, mapped) = open_rebuilding(&set);
+    let last = set.volumes.len() - 1;
+    set.write(&mapped[..last], &pieces(&set.volumes[..last], 70_000));
+    std::thread::scope(|scope| {
+        let _closes = ClosesOnPanic(&extraction);
+        let extracting = scope.spawn(|| extraction.extract_rest());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        // It can't end, as the last volume is not there.
+        while set.journal_len(0) * 3 > set.volumes[0].len() as u64 {
+            assert!(!extracting.is_finished() && std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!set.out().join("sub/extra.mkv").exists());
+        assert_eq!(decoded_links(&set), 1);
+        assert_reads_back_whole(&set.volumes[..1], &mapped[..1], "decoding");
+        for (offset, piece) in set.volumes[last].chunks(70_000).enumerate() {
+            mapped[last]
+                .write_at(offset as u64 * 70_000, piece)
+                .unwrap();
+        }
+        extracting.join().unwrap().unwrap();
+    });
+    assert_extracted(&set, "extracted");
+    assert_eq!(decoded_links(&set), 0);
+    assert_reads_back_whole(&set.volumes, &mapped, "extracted");
+}
+
+#[test]
+fn a_failed_decode_leaves_volumes_that_read_back_whole_and_extract_once_repaired() {
+    for restarts in [false, true] {
+        let set = video_set("mapped-rebuilt-failed", 700_000, |builder| builder);
+        let (mut extraction, mut mapped) = open_rebuilding(&set);
+        let (volumes, index) = write_damaged(&set, &mapped);
+        let error = extraction.extract_rest().unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::ChecksumMismatch);
+
+        assert!(!set.out().join("clip.mkv").exists());
+        assert!(set.journal_len(0) * 3 < volumes[0].len() as u64);
+        assert_reads_back_whole(&volumes, &mapped, "failed");
+        if restarts {
+            extraction.close(false).unwrap();
+            drop((extraction, mapped));
+            (extraction, mapped) = open_rebuilding(&set);
+            assert_reads_back_whole(&volumes, &mapped, "restarted");
+        }
+        mapped[index]
+            .write_at(300_000, &set.volumes[index][300_000..300_001])
+            .unwrap();
+        extraction.extract_rest().unwrap();
+        assert_extracted(&set, "repaired");
+        assert_eq!(decoded_links(&set), 0);
+        assert!(journals_len(&set) * 3 < volumes_len(&set));
+        assert_reads_back_whole(&set.volumes, &mapped, "repaired");
+    }
+}
+
+#[test]
+fn closing_after_a_failed_decode_leaves_nothing_of_it() {
+    let set = video_set("mapped-rebuilt-failed-closed", 700_000, |builder| builder);
+    let (extraction, mapped) = open_rebuilding(&set);
+    write_damaged(&set, &mapped);
+    extraction.extract_rest().unwrap_err();
+    assert!(decoded_links(&set) > 0);
+    extraction.close(true).unwrap();
+    assert_eq!((decoded_links(&set), set.volume_files_left()), (0, 0));
+}
+
+#[test]
+fn told_not_to_while_it_decodes_it_lets_go_of_no_more() {
+    let set = video_set("mapped-rebuilt-told", 700_000, |builder| builder);
+    let (extraction, mapped) = open_rebuilding(&set);
+    set.write(&mapped, &pieces(&set.volumes, 70_000));
+    let shared = Arc::clone(&extraction.shared);
+    *extraction.shared.during_let_go.lock().unwrap() = Some(Box::new(move || {
+        shared
+            .rebuild_packed
+            .store(false, std::sync::atomic::Ordering::Relaxed)
+    }));
+    extraction.extract_rest().unwrap();
+
+    assert_extracted(&set, "extracted");
+    assert!(set.journal_len(0) * 3 < set.volumes[0].len() as u64);
+    for (index, volume) in set.volumes.iter().enumerate().skip(1) {
+        assert!(set.journal_len(index) > volume.len() as u64, "{index}");
+    }
+    assert_reads_back_whole(&set.volumes, &mapped, "told");
+}
+
+#[test]
+fn where_files_can_have_no_second_name_volumes_are_let_go_of_at_the_end() {
+    let set = video_set("mapped-rebuilt-unlinkable", 700_000, |builder| builder);
+    let (extraction, mapped) = open_rebuilding(&set);
+    set.write(&mapped, &pieces(&set.volumes, 70_000));
+    let volume = extraction.shared.lock().volumes[0].ledger.identity();
+    let taken = set.out().join(format!(".rars-mapped/{volume}-decoded0"));
+    let takes = taken.clone();
+    *extraction.shared.during_create.lock().unwrap() =
+        Some(Box::new(move || fs::create_dir_all(takes).unwrap()));
+    extraction.extract_rest().unwrap();
+
+    assert!(taken.is_dir());
+    assert!(journals_len(&set) * 3 < volumes_len(&set));
+    assert_reads_back_whole(&set.volumes, &mapped, "unlinkable");
+}
+
+#[test]
+fn reading_on_makes_what_follows_again_and_reading_elsewhere_does_not() {
+    let set = video_set("mapped-rebuilt-ahead", 1_400_000, |builder| builder);
+    let (extraction, mapped) = extracted(&set);
+    extraction.close(false).unwrap();
+    drop((extraction, mapped));
+
+    let (extraction, mapped) = open_rebuilding(&set);
+    let (_, groups) = extraction.shared.lock().volumes[1]
+        .ledger
+        .groups_from(0, usize::MAX);
+    let ranges: Vec<_> = groups.iter().map(|group| group.range.clone()).collect();
+    assert!(ranges.len() > 6);
+    let read = |range: Range<u64>| {
+        let mut bytes = vec![0; (range.end - range.start) as usize];
+        mapped[1].read_at(range.start, &mut bytes).unwrap();
+        assert!(bytes == set.volumes[1][range.start as usize..range.end as usize]);
+        extraction.shared.rebuilt.ranges()
+    };
+    assert_eq!(read(ranges[0].start..ranges[0].start + 100), ranges[..1]);
+    // Starts in the one that is there and ends in the next.
+    let across = ranges[1].start - 50..ranges[1].start + 50;
+    assert_eq!(read(across), ranges[..3]);
+    assert_eq!(read(ranges[2].clone()), ranges[..3]);
+    let elsewhere = [&ranges[..3], &ranges[5..6]].concat();
+    assert_eq!(read(ranges[5].clone()), elsewhere);
+}
+
+#[test]
+fn closing_ends_a_decode_and_a_restart_goes_on_from_what_it_let_go_of() {
+    let set = video_set("mapped-rebuilt-closed", 700_000, |builder| builder);
+    let (extraction, mapped) = open_rebuilding(&set);
+    let last = set.volumes.len() - 1;
+    set.write(&mapped[..last], &pieces(&set.volumes[..last], 70_000));
+    std::thread::scope(|scope| {
+        let _closes = ClosesOnPanic(&extraction);
+        let extracting = scope.spawn(|| extraction.extract_rest());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while set.journal_len(0) * 3 > set.volumes[0].len() as u64 {
+            assert!(!extracting.is_finished() && std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        extraction.close(false).unwrap();
+        extracting.join().unwrap().unwrap_err();
+    });
+    drop((extraction, mapped));
+
+    let (extraction, mapped) = open_rebuilding(&set);
+    assert!(set.journal_len(0) * 3 < set.volumes[0].len() as u64);
+    assert_reads_back_whole(&set.volumes[..last], &mapped[..last], "restarted");
+    set.write(&mapped, &pieces(&set.volumes, 70_000)[last * 10..]);
+    extraction.extract_rest().unwrap();
+    assert_extracted(&set, "restarted");
+    assert_eq!(decoded_links(&set), 0);
+    assert_reads_back_whole(&set.volumes, &mapped, "extracted");
+}
+
+#[test]
+fn a_decode_after_a_failed_one_lets_go_as_it_goes_too() {
+    let set = video_set("mapped-rebuilt-again", 700_000, |builder| builder);
+    let (extraction, mapped) = open_rebuilding(&set);
+    let last = set.volumes.len() - 1;
+    set.write(&mapped[..last], &pieces(&set.volumes[..last], 70_000));
+    let right = &set.volumes[1][300_000..300_001];
+    mapped[1].write_at(300_000, &[right[0] ^ 1]).unwrap();
+    extraction.extract_rest().unwrap_err();
+    assert_eq!(decoded_links(&set), 1);
+    mapped[1].write_at(300_000, right).unwrap();
+
+    let let_go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lets_go = Arc::clone(&let_go);
+    *extraction.shared.during_let_go.lock().unwrap() = Some(Box::new(move || {
+        lets_go.store(true, std::sync::atomic::Ordering::Relaxed)
+    }));
+    std::thread::scope(|scope| {
+        let _closes = ClosesOnPanic(&extraction);
+        let extracting = scope.spawn(|| extraction.extract_rest());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // It can't end, as the last volume is not there.
+        while !let_go.load(std::sync::atomic::Ordering::Relaxed) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        set.write(&mapped, &pieces(&set.volumes, 70_000)[last * 10..]);
+        extracting.join().unwrap().unwrap();
+    });
+    assert_extracted(&set, "extracted again");
+    assert_reads_back_whole(&set.volumes, &mapped, "extracted again");
 }

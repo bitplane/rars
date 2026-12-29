@@ -44,8 +44,90 @@ pub(in crate::mapped_extraction) enum Record {
     Rebuilt(Range<u64>),
 }
 
-/// A volume range and where in the journal its bytes are.
-pub(super) type Located = (Range<u64>, u64);
+/// A volume range, how new its bytes are and where in the journal they are.
+pub(super) type Located = (Range<u64>, Age, u64);
+
+/// A journal to be written in another's place.
+pub(in crate::mapped_extraction) struct Replacement {
+    old: Arc<File>,
+    path: PathBuf,
+    salt: [u8; SALT],
+    kept: Vec<Located>,
+    // Payloads, each with an offset into it.
+    rebuilt: Vec<(Vec<u8>, u64)>,
+}
+
+/// One that is written, with where its runs are, cut as they were recorded, and the offsets.
+pub(in crate::mapped_extraction) struct Written {
+    path: PathBuf,
+    file: File,
+    kept: Vec<Located>,
+    rebuilt: Vec<u64>,
+    end: u64,
+}
+
+impl Replacement {
+    pub(in crate::mapped_extraction) fn write(self) -> io::Result<Written> {
+        let file = with_create_mode(PRIVATE)
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&self.path)?;
+        let written = self.write_to(&file);
+        if written.is_err() {
+            let _ = remove_if_present(&self.path);
+        }
+        let (kept, rebuilt, end) = written?;
+        Ok(Written {
+            path: self.path,
+            file,
+            kept,
+            rebuilt,
+            end,
+        })
+    }
+
+    fn write_to(&self, file: &File) -> io::Result<(Vec<Located>, Vec<u64>, u64)> {
+        let mut head = [0; START as usize];
+        head[..MAGIC.len()].copy_from_slice(MAGIC);
+        head[MAGIC.len()..].copy_from_slice(&self.salt);
+        write_all_at(file, &head, 0)?;
+        let mut end = START;
+        let mut append = |kind, start, bytes: &[u8]| {
+            let mut record = Vec::with_capacity(HEADER + bytes.len());
+            let crc = crate::crc32::crc32(bytes);
+            record.extend_from_slice(&header(&self.salt, kind, start, bytes.len() as u64, crc));
+            record.extend_from_slice(bytes);
+            write_all_at(file, &record, end)?;
+            let at = end + HEADER as u64;
+            end += record.len() as u64;
+            Ok::<_, io::Error>(at)
+        };
+        let mut kept = Vec::new();
+        for (range, age, at) in &self.kept {
+            for start in range.clone().step_by(SCAN_CHUNK) {
+                let part = start..range.end.min(start + SCAN_CHUNK as u64);
+                let mut bytes = vec![0; (part.end - part.start) as usize];
+                read_at(&self.old, &mut bytes, at + (start - range.start))?;
+                kept.push((part, *age, append(BYTES, start, &bytes)?));
+            }
+        }
+        let mut rebuilt = Vec::new();
+        for (payload, offset) in &self.rebuilt {
+            rebuilt.push(append(REBUILT, 0, payload)? + offset);
+        }
+        Ok((kept, rebuilt, end))
+    }
+}
+
+impl Written {
+    /// Deletes it, as it is not to be used.
+    pub(in crate::mapped_extraction) fn discard(self) -> io::Result<()> {
+        drop(self.file);
+        remove_if_present(&self.path)
+    }
+}
 
 /// Where a record goes: its file and offset, reserved but not yet written.
 pub(in crate::mapped_extraction) struct Slot {
@@ -144,74 +226,28 @@ impl Journal {
         self.end
     }
 
-    /// Replaces the journal with one that has only `kept`, runs of it and where each is now, and
-    /// `rebuilt`, payloads and an offset into each; returns where the runs are then, cut as they
-    /// are recorded, and where the offsets are.
-    pub(super) fn start_over(
+    /// What a journal to take this one's place, with only `kept` of it, is to be written from.
+    pub(super) fn replacement(
         &mut self,
-        kept: &[Located],
-        rebuilt: &[(Vec<u8>, u64)],
-    ) -> io::Result<(Vec<Located>, Vec<u64>)> {
+        kept: Vec<Located>,
+        rebuilt: Vec<(Vec<u8>, u64)>,
+    ) -> io::Result<Replacement> {
         self.flush()?;
-        let old = self.file()?;
-        let path = successor(&self.path);
-        let file = with_create_mode(PRIVATE)
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        let written = self.write_over(&old, &file, kept, rebuilt);
-        let replaced = written.and_then(|written| {
-            std::fs::rename(&path, &self.path)?;
-            Ok(written)
-        });
-        if replaced.is_err() {
-            let _ = remove_if_present(&path);
-        }
-        let (kept, starts, end) = replaced?;
-        self.file = Some(Arc::new(file));
-        self.end = end;
-        Ok((kept, starts))
+        Ok(Replacement {
+            old: self.file()?,
+            path: successor(&self.path),
+            salt: self.salt,
+            kept,
+            rebuilt,
+        })
     }
 
-    fn write_over(
-        &self,
-        old: &File,
-        file: &File,
-        kept: &[Located],
-        rebuilt: &[(Vec<u8>, u64)],
-    ) -> io::Result<(Vec<Located>, Vec<u64>, u64)> {
-        let mut head = [0; START as usize];
-        head[..MAGIC.len()].copy_from_slice(MAGIC);
-        head[MAGIC.len()..].copy_from_slice(&self.salt);
-        write_all_at(file, &head, 0)?;
-        let mut end = START;
-        let mut append = |kind, start, bytes: &[u8]| {
-            let mut record = Vec::with_capacity(HEADER + bytes.len());
-            let crc = crate::crc32::crc32(bytes);
-            record.extend_from_slice(&header(&self.salt, kind, start, bytes.len() as u64, crc));
-            record.extend_from_slice(bytes);
-            write_all_at(file, &record, end)?;
-            let at = end + HEADER as u64;
-            end += record.len() as u64;
-            Ok::<_, io::Error>(at)
-        };
-        let mut now = Vec::new();
-        for (range, at) in kept {
-            for start in range.clone().step_by(SCAN_CHUNK) {
-                let part = start..range.end.min(start + SCAN_CHUNK as u64);
-                let mut bytes = vec![0; (part.end - part.start) as usize];
-                read_at(old, &mut bytes, at + (start - range.start))?;
-                let at = append(BYTES, start, &bytes)?;
-                now.push((part, at));
-            }
-        }
-        let mut starts = Vec::new();
-        for (payload, offset) in rebuilt {
-            starts.push(append(REBUILT, 0, payload)? + offset);
-        }
-        Ok((now, starts, end))
+    /// Goes on as `written`, which has to have all that this one has and is still needed.
+    pub(super) fn replace(&mut self, written: Written) -> io::Result<(Vec<Located>, Vec<u64>)> {
+        std::fs::rename(&written.path, &self.path)?;
+        self.file = Some(Arc::new(written.file));
+        self.end = written.end;
+        Ok((written.kept, written.rebuilt))
     }
 
     pub(super) fn remove(&mut self) -> io::Result<()> {
@@ -472,7 +508,7 @@ impl Payloads {
     }
 
     /// Each run the journal holds, how new it is and where it is.
-    pub(super) fn runs(&self) -> Vec<(Range<u64>, Age, u64)> {
+    pub(super) fn runs(&self) -> Vec<Located> {
         let runs = self.0.iter();
         runs.map(|(range, payload)| (range, payload.age, payload.at))
             .collect()

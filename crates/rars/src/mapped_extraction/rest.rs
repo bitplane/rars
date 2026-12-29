@@ -41,6 +41,12 @@ impl Rest {
         self.volumes.push((id, len));
     }
 
+    /// The volumes it is past, in set order.
+    pub(super) fn passed(&self) -> impl Iterator<Item = VolumeId> + '_ {
+        let past = self.at.map_or(0, |(past, _)| past);
+        self.volumes[..past].iter().map(|&(id, _)| id)
+    }
+
     /// The volumes this takes it past.
     pub(super) fn read_to(&mut self, id: VolumeId, pos: u64) -> Vec<VolumeId> {
         // One not added yet is having its headers read.

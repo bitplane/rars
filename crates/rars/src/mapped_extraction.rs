@@ -246,9 +246,6 @@ fn run_once(interruption: &Interruption) {
     }
 }
 
-// The files extracted past a stop, each with its member's name.
-type Outputs = Arc<Mutex<Vec<(Vec<u8>, PathBuf)>>>;
-
 #[derive(Default)]
 struct State {
     map: VolumeMap,
@@ -472,7 +469,7 @@ impl MappedExtraction {
                 restore_modes: true.into(),
                 keep_journals: false.into(),
                 rebuild_packed: false.into(),
-                rebuilt: Mutex::default(),
+                rebuilt: rebuilt::Cache::default(),
                 password: password.map(Password::new),
                 #[cfg(feature = "encryption")]
                 keys: crate::key_cache::KeyCache::default(),
@@ -640,7 +637,12 @@ impl MappedExtraction {
     /// where the extracted file and a small record give it again. For data that barely
     /// compresses, as video, the journals [kept](Self::set_keep_journals) are then small too.
     /// Its volumes read back only while the file stays as it is, where it is. Only larger RAR 5
-    /// members have it, and it costs their decoding a little.
+    /// members have it, and it takes several times the CPU time their decoding does.
+    ///
+    /// It lets go of each volume as the decode is past it, so the journals shrink as the file
+    /// grows. Turned off while that goes on, as when a repair will need the volumes, it stops
+    /// there. A decode that fails leaves what it had of a file with the temporary outputs, for
+    /// the volumes to read back from, and the next one first puts all it let go of back.
     pub fn set_rebuild_packed(&self, rebuild_packed: bool) {
         self.shared
             .rebuild_packed
@@ -723,17 +725,13 @@ impl MappedExtraction {
         }
         shared.retry().map_err(|error| Error::from(error.error))?;
         Shared::recheck(shared);
-        let mut log: Option<Arc<crate::rar50::BlockLog>>;
-        let outputs = Outputs::default();
         let extracted = loop {
             shared
                 .starved
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             shared.lock().rest = Some(Rest::default());
             let mut walk = SetWalk::new(shared);
-            log = shared.rebuilds_packed().then(Arc::default);
-            outputs.lock().expect("outputs poisoned").clear();
-            let extracted = self.extract_unmapped(&mut walk, log.as_ref(), &outputs);
+            let extracted = self.extract_and_let_go(&mut walk);
             if extracted.is_err() {
                 shared.lock().rest = None;
             }
@@ -747,18 +745,33 @@ impl MappedExtraction {
         }
         let extracted = extracted?;
         // It is extracted whether or not a journal can be removed now, which closing tries again.
+        let _ = shared.remove_decoded_links();
         let _ = Shared::complete(shared);
-        if let Some(log) = log {
-            shared.let_go_decoded(&log, &outputs.lock().expect("outputs poisoned"));
-        }
         Ok(extracted)
+    }
+
+    fn extract_and_let_go(&self, walk: &mut SetWalk) -> crate::Result<crate::ExtractedDir> {
+        if !self.shared.rebuilds_packed() {
+            return self.extract_unmapped(walk, None);
+        }
+        let log = Arc::new(crate::rar50::BlockLog::default());
+        let cap = crate::parallel::ThreadCap::current();
+        std::thread::scope(|scope| {
+            let mut ending = log.ending();
+            scope.spawn(|| {
+                let _cap = crate::parallel::ThreadCap::set(cap);
+                self.shared.let_go_as_decoded(&log);
+            });
+            let extracted = self.extract_unmapped(walk, Some(&log));
+            ending.succeeded = extracted.is_ok();
+            extracted
+        })
     }
 
     fn extract_unmapped(
         &self,
         walk: &mut SetWalk,
         log: Option<&Arc<crate::rar50::BlockLog>>,
-        outputs: &Outputs,
     ) -> crate::Result<crate::ExtractedDir> {
         let shared = &self.shared;
         let rest = Shared::unmapped(shared, walk)?;
@@ -770,6 +783,7 @@ impl MappedExtraction {
         };
         // What a run cut off by a crash left, which volumes may still be read back from.
         shared.take_back_let_go()?;
+        shared.remove_decoded_links()?;
         shared.remove_listed(&listed)?;
         remove_dir_if_present(&staged)?;
         shared.create_at(&staged, || fs::create_dir(&staged))?;
@@ -785,7 +799,9 @@ impl MappedExtraction {
         let made_directories = Arc::clone(&directories);
         let asked = Arc::clone(shared);
         let kept_by = Arc::clone(shared);
-        let extracted_to = Arc::clone(outputs);
+        let opened_by = log.cloned();
+        let placed_in = log.cloned();
+        let found_in = log.cloned();
         let volumes: Vec<_> = rest.first.into_iter().map(|(_, archive)| archive).collect();
         let mut options = shared.extract_options();
         if log.is_some() {
@@ -799,12 +815,16 @@ impl MappedExtraction {
             made,
             link_target: Some(Box::new(move |name| asked.made_with(name))),
             stage_in: Some(staged.clone()),
+            opening: opened_by.map(|log| -> Box<crate::extract_engine::OpeningReport> {
+                Box::new(move |name, path, staged| log.opened(name, path, staged))
+            }),
             placing: Some(Box::new(move |output, at| {
                 let placed = at == output.path;
                 if placed {
                     placed_by.with_rest(|rest| rest.extracted += 1);
-                    let mut outputs = extracted_to.lock().expect("outputs poisoned");
-                    outputs.push((output.name.clone(), output.path.clone()));
+                    if let Some(log) = &placed_in {
+                        log.placed(&output.name);
+                    }
                 }
                 if output.meta.is_directory {
                     if placed {
@@ -828,6 +848,9 @@ impl MappedExtraction {
                 let is_there = kept_by.is_from_before(output, staged);
                 if is_there {
                     kept_by.with_rest(|rest| rest.extracted += 1);
+                    if let Some(log) = &found_in {
+                        log.placed(&output.name);
+                    }
                 }
                 is_there
             })),
@@ -1030,6 +1053,8 @@ impl MappedVolume {
 
     /// The volume as received, for PAR2 to verify; zeros where nothing landed, and an error off member data once the journals are gone.
     pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        self.shared
+            .rebuild_ahead(self.id, offset..offset + buffer.len() as u64);
         self.shared.read_volume(self.id, offset, buffer)
     }
 

@@ -116,6 +116,7 @@ impl Shared {
                 made: made.clone(),
                 link_target: None,
                 stage_in: None,
+                opening: None,
                 placing: None,
                 already_there: None,
             }

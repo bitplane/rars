@@ -1,8 +1,8 @@
-use super::ranges::{merged, split_by, Advance, RangeSet, Runs};
+use super::ranges::{merged, split_by, RangeSet, Runs};
 use super::rebuilt::{Group, Groups};
 use super::{read_sources, Source, Sources};
 use hold::{Data, Hold};
-use journal::{Extent, Journal, Payloads};
+use journal::{Extent, Journal, Payloads, Replacement, Written};
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -48,12 +48,6 @@ pub(super) struct Ledger {
 /// How new bytes are, the higher the newer. They keep it wherever they are moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Age(u64);
-
-impl Advance for Age {
-    fn advance(&self, _: u64) -> Self {
-        *self
-    }
-}
 
 impl Age {
     /// Of what is read back from an output. All else there is of it is newer, as landing in an output lets go of the rest.
@@ -632,37 +626,54 @@ impl Ledger {
         }
     }
 
-    /// Starts the journal over without what `groups` give again, which was made from what it had
-    /// at `seen`. It keeps all of it where anything came since, or where it says what an output has.
-    pub(super) fn let_go(&mut self, seen: Version, groups: Vec<Groups>) -> io::Result<()> {
-        let is_quiet = self.writing.is_empty() && self.reserved == 0 && self.is_checked();
+    // Whether nothing came since `seen`, or is on its way.
+    fn is_as_at(&self, seen: Version) -> bool {
+        self.version() == seen && self.writing.is_empty() && self.reserved == 0
+    }
+
+    /// A journal without what `groups` give again, which were made from what this had at `seen`.
+    /// `None` where something came since, or where the journal says what an output has.
+    pub(super) fn without(
+        &mut self,
+        seen: Version,
+        groups: &[Groups],
+    ) -> io::Result<Option<Replacement>> {
         let is_placed = !self.placed.covered(&(0..u64::MAX)).is_empty();
         let has_let_go = self.rebuilt.iter().next().is_some();
-        if self.version() != seen || !is_quiet || is_placed || has_let_go {
-            return Ok(());
+        if !self.is_as_at(seen) || !self.is_checked() || is_placed || has_let_go {
+            return Ok(None);
         }
         let payloads = groups.iter().map(Groups::to_payload);
-        let payloads: Vec<_> = payloads.collect::<io::Result<_>>()?;
+        let payloads = payloads.collect::<io::Result<_>>()?;
         let gone = groups.iter().flat_map(|groups| &groups.groups);
         let gone = gone.map(|group| group.range.clone());
         let gone = RangeSet::from(gone.collect::<Vec<_>>());
         let mut left = Vec::new();
-        let mut ages = Runs::default();
         for (run, age, at) in self.kept.runs() {
             for (part, gone) in gone.split(run.clone()) {
                 if !gone {
-                    left.push((part.clone(), at + (part.start - run.start)));
-                    ages.insert(part, age);
+                    left.push((part.clone(), age, at + (part.start - run.start)));
                 }
             }
         }
-        let (kept, starts) = self.journal.start_over(&left, &payloads)?;
+        self.journal.replacement(left, payloads).map(Some)
+    }
+
+    /// Goes on with `journal`, which has `groups` for some of what this one has, unless
+    /// something came since `seen`.
+    pub(super) fn let_go(
+        &mut self,
+        seen: Version,
+        groups: Vec<Groups>,
+        journal: Written,
+    ) -> io::Result<()> {
+        if !self.is_as_at(seen) {
+            return journal.discard();
+        }
+        let (kept, starts) = self.journal.replace(journal)?;
         self.kept = Payloads::default();
-        for (part, at) in kept {
-            for (piece, age) in ages.overlapping(&part) {
-                self.kept
-                    .insert(piece.clone(), age, at + (piece.start - part.start));
-            }
+        for (part, age, at) in kept {
+            self.kept.insert(part, age, at);
         }
         let groups = groups.into_iter().zip(starts);
         for (mut group, at) in
@@ -685,6 +696,30 @@ impl Ledger {
             self.rebuilt.insert(group.range.clone(), Arc::new(group));
         }
         furthest
+    }
+
+    /// Up to `most` groups from the one at `offset` or the first after it, and the one before.
+    pub(super) fn groups_from(
+        &self,
+        offset: u64,
+        most: usize,
+    ) -> (Option<Arc<Group>>, Vec<Arc<Group>>) {
+        let mut before = None;
+        let mut groups = Vec::new();
+        for (range, group) in self.rebuilt.iter() {
+            if range.end <= offset {
+                before = Some(Arc::clone(group));
+            } else if groups.len() < most {
+                groups.push(Arc::clone(group));
+            } else {
+                break;
+            }
+        }
+        (before, groups)
+    }
+
+    pub(super) fn journal_file(&mut self) -> io::Result<Arc<std::fs::File>> {
+        self.journal.file()
     }
 
     /// Up to `most` bytes that nothing but what was let go of has.
