@@ -499,6 +499,69 @@ def test_a_complete_set_told_to_keep_its_journals_reads_back_until_closed_with_r
     assert tree(tmp_path / "out") == expected(tmp_path, names)
 
 
+def barely_compressible():
+    clip = bytearray(random.Random(6).randbytes(17 << 20))
+    for at in range(0, len(clip), 5000):
+        clip[at : at + 40] = b"a phrase that comes again now and again."
+    return bytes(clip)
+
+
+@pytest.mark.parametrize("password", [None, "secret"])
+def test_a_set_told_to_rebuild_packed_data_keeps_small_journals_that_read_back_whole(tmp_path, password):
+    clip = barely_compressible()
+    volumes, names = build(
+        tmp_path, [("clip.mkv", clip)], level=1, volume_size=4 << 20, password=password
+    )
+
+    def opened():
+        extraction = rars.MappedExtraction(
+            tmp_path / "out",
+            tmp_path / "admin",
+            password=password,
+            hold_budget=0,
+            keep_journals=True,
+            rebuild_packed=True,
+        )
+        return extraction, [extraction.volume(tmp_path / name) for name in names]
+
+    extraction, mapped = opened()
+    write_all(mapped, pieces(volumes, 700_000, 5))
+    extraction.extract_rest()
+    assert (tmp_path / "out" / "clip.mkv").read_bytes() == clip
+    kept = sum(path.stat().st_size for path in (tmp_path / "admin").iterdir())
+    assert kept * 5 < sum(map(len, volumes))
+    for restarted in (False, True):
+        for volume, data in zip(mapped, volumes):
+            assert volume.received() == [(0, len(data))]
+            assert read_back_reverse(volume, len(data)) == data
+        extraction.close()
+        extraction, mapped = opened()
+
+    extraction.close(remove=True)
+    assert list((tmp_path / "admin").iterdir()) == []
+
+
+def test_a_set_told_not_to_rebuild_packed_data_any_more_keeps_its_journals(tmp_path):
+    clip = barely_compressible()
+    volumes, names = build(tmp_path, [("clip.mkv", clip)], level=1, volume_size=4 << 20)
+    extraction = rars.MappedExtraction(
+        tmp_path / "out",
+        tmp_path / "admin",
+        hold_budget=0,
+        keep_journals=True,
+        rebuild_packed=True,
+    )
+    mapped = [extraction.volume(tmp_path / name) for name in names]
+    write_all(mapped, pieces(volumes, 700_000, 5))
+    extraction.set_rebuild_packed(False)
+    extraction.extract_rest()
+    assert (tmp_path / "out" / "clip.mkv").read_bytes() == clip
+    assert sum(path.stat().st_size for path in (tmp_path / "admin").iterdir()) > sum(map(len, volumes))
+    extraction.close(remove=True)
+    with pytest.raises(ValueError):
+        extraction.set_rebuild_packed(True)
+
+
 def test_a_wholly_missing_volume_is_created_and_written_later(tmp_path):
     volumes, names = build(tmp_path)
     missing = 1

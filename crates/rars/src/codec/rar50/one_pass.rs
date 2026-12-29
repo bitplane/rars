@@ -1,4 +1,5 @@
 use super::super::lz_copy::{self, ring_copy, stride_copy, COPY_WIDTH};
+use super::rebuild::Marks;
 use super::{
     distance_from_slot_parts, distance_slot_width, length_bonus, length_from_slot_parts,
     length_slot_extra_bits, BitReader, ByteLiterals, HuffmanState, ReaderTables, LITERAL_BURST,
@@ -42,6 +43,7 @@ pub(super) fn fast_end(bits: &BitReader<'_>, payload_bits: usize) -> usize {
 // symbol handed back (a filter, a code the table lacks, an unset repeat, a
 // distance out of reach, a far slot, one that would pass `stop`) leaves the
 // reader at its first bit, and the checked loop raises its errors there.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decode(
     tables: &ReaderTables,
     bits: &mut BitReader<'_>,
@@ -50,33 +52,31 @@ pub(super) fn decode(
     reps: &mut [usize; 4],
     last_length: &mut usize,
     lane: &mut Lane<'_>,
+    marks: Option<&mut Marks>,
 ) {
-    // Separate loops, so a table that never batches carries no burst code.
-    if tables.main.literals == ByteLiterals::Scalar {
-        decode_loop::<false>(
-            tables,
-            bits,
-            fast_end,
-            payload_bits,
-            reps,
-            last_length,
-            lane,
-        );
-    } else {
-        decode_loop::<true>(
-            tables,
-            bits,
-            fast_end,
-            payload_bits,
-            reps,
-            last_length,
-            lane,
-        );
-    }
+    // Separate loops, so a table that never batches carries no burst code, nor a decode that
+    // is not recorded any marks.
+    let decode = match (tables.main.literals, &marks) {
+        (ByteLiterals::Scalar, None) => decode_loop::<false, false>,
+        (ByteLiterals::Scalar, Some(_)) => decode_loop::<false, true>,
+        (_, None) => decode_loop::<true, false>,
+        (_, Some(_)) => decode_loop::<true, true>,
+    };
+    decode(
+        tables,
+        bits,
+        fast_end,
+        payload_bits,
+        reps,
+        last_length,
+        lane,
+        marks,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn decode_loop<const BATCH: bool>(
+fn decode_loop<const BATCH: bool, const MARK: bool>(
     tables: &ReaderTables,
     bits: &mut BitReader<'_>,
     fast_end: usize,
@@ -84,6 +84,7 @@ fn decode_loop<const BATCH: bool>(
     reps: &mut [usize; 4],
     last_length: &mut usize,
     lane: &mut Lane<'_>,
+    mut marks: Option<&mut Marks>,
 ) {
     let bytes = &mut *lane.bytes;
     let before = lane.before;
@@ -165,6 +166,9 @@ fn decode_loop<const BATCH: bool>(
         if distance.wrapping_sub(1) >= reach || length > stop - at {
             b = first;
             break;
+        }
+        if let Some(marks) = marks.as_mut().filter(|_| MARK) {
+            marks.push(first.position(), at);
         }
         // Whole arrays rather than `rotate_right`, which is a `memmove` call.
         let [r0, r1, r2, r3] = *reps;

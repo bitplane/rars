@@ -18,6 +18,7 @@ const START: u64 = (MAGIC.len() + SALT) as u64;
 const HEADER: usize = 1 + 8 + 8 + 4 + 4;
 const BYTES: u8 = 1;
 const PLACED: u8 = 2;
+const REBUILT: u8 = 3;
 const SCAN_CHUNK: usize = 1 << 20;
 // Records wait in memory until this many bytes of them are queued; one lost only means its range is fetched again.
 const BATCH: usize = 32 << 10;
@@ -39,6 +40,93 @@ pub(in crate::mapped_extraction) enum Record {
     Bytes { range: Range<u64>, at: u64 },
     /// Member data at `range` was written to its output, whose bytes there have CRC32 `crc`.
     Placed { range: Range<u64>, crc: u32 },
+    /// What some of the volume's bytes are made again from, held in the journal at this range.
+    Rebuilt(Range<u64>),
+}
+
+/// A volume range, how new its bytes are and where in the journal they are.
+pub(super) type Located = (Range<u64>, Age, u64);
+
+/// A journal to be written in another's place.
+pub(in crate::mapped_extraction) struct Replacement {
+    old: Arc<File>,
+    path: PathBuf,
+    salt: [u8; SALT],
+    kept: Vec<Located>,
+    // Payloads, each with an offset into it.
+    rebuilt: Vec<(Vec<u8>, u64)>,
+}
+
+/// One that is written, with where its runs are, cut as they were recorded, and the offsets.
+pub(in crate::mapped_extraction) struct Written {
+    path: PathBuf,
+    file: File,
+    kept: Vec<Located>,
+    rebuilt: Vec<u64>,
+    end: u64,
+}
+
+impl Replacement {
+    pub(in crate::mapped_extraction) fn write(self) -> io::Result<Written> {
+        let file = with_create_mode(PRIVATE)
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&self.path)?;
+        let written = self.write_to(&file);
+        if written.is_err() {
+            let _ = remove_if_present(&self.path);
+        }
+        let (kept, rebuilt, end) = written?;
+        Ok(Written {
+            path: self.path,
+            file,
+            kept,
+            rebuilt,
+            end,
+        })
+    }
+
+    fn write_to(&self, file: &File) -> io::Result<(Vec<Located>, Vec<u64>, u64)> {
+        let mut head = [0; START as usize];
+        head[..MAGIC.len()].copy_from_slice(MAGIC);
+        head[MAGIC.len()..].copy_from_slice(&self.salt);
+        write_all_at(file, &head, 0)?;
+        let mut end = START;
+        let mut append = |kind, start, bytes: &[u8]| {
+            let mut record = Vec::with_capacity(HEADER + bytes.len());
+            let crc = crate::crc32::crc32(bytes);
+            record.extend_from_slice(&header(&self.salt, kind, start, bytes.len() as u64, crc));
+            record.extend_from_slice(bytes);
+            write_all_at(file, &record, end)?;
+            let at = end + HEADER as u64;
+            end += record.len() as u64;
+            Ok::<_, io::Error>(at)
+        };
+        let mut kept = Vec::new();
+        for (range, age, at) in &self.kept {
+            for start in range.clone().step_by(SCAN_CHUNK) {
+                let part = start..range.end.min(start + SCAN_CHUNK as u64);
+                let mut bytes = vec![0; (part.end - part.start) as usize];
+                read_at(&self.old, &mut bytes, at + (start - range.start))?;
+                kept.push((part, *age, append(BYTES, start, &bytes)?));
+            }
+        }
+        let mut rebuilt = Vec::new();
+        for (payload, offset) in &self.rebuilt {
+            rebuilt.push(append(REBUILT, 0, payload)? + offset);
+        }
+        Ok((kept, rebuilt, end))
+    }
+}
+
+impl Written {
+    /// Deletes it, as it is not to be used.
+    pub(in crate::mapped_extraction) fn discard(self) -> io::Result<()> {
+        drop(self.file);
+        remove_if_present(&self.path)
+    }
 }
 
 /// Where a record goes: its file and offset, reserved but not yet written.
@@ -72,6 +160,8 @@ impl Journal {
             .create(true)
             .truncate(false)
             .open(path)?;
+        // One that starting over left half written.
+        remove_if_present(&successor(path))?;
         let len = file.metadata()?.len();
         let mut head = [0; START as usize];
         if len >= START {
@@ -129,6 +219,35 @@ impl Journal {
 
     pub(super) fn is_open(&self) -> bool {
         self.file.is_some()
+    }
+
+    /// Where the next record goes, which every one of them moves.
+    pub(super) fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// What a journal to take this one's place, with only `kept` of it, is to be written from.
+    pub(super) fn replacement(
+        &mut self,
+        kept: Vec<Located>,
+        rebuilt: Vec<(Vec<u8>, u64)>,
+    ) -> io::Result<Replacement> {
+        self.flush()?;
+        Ok(Replacement {
+            old: self.file()?,
+            path: successor(&self.path),
+            salt: self.salt,
+            kept,
+            rebuilt,
+        })
+    }
+
+    /// Goes on as `written`, which has to have all that this one has and is still needed.
+    pub(super) fn replace(&mut self, written: Written) -> io::Result<(Vec<Located>, Vec<u64>)> {
+        std::fs::rename(&written.path, &self.path)?;
+        self.file = Some(Arc::new(written.file));
+        self.end = written.end;
+        Ok((written.kept, written.rebuilt))
     }
 
     pub(super) fn remove(&mut self) -> io::Result<()> {
@@ -253,6 +372,12 @@ fn check(salt: &[u8; SALT], fields: &[u8]) -> u32 {
     crc.finish()
 }
 
+fn successor(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push("-new");
+    name.into()
+}
+
 fn new_salt(path: &Path) -> [u8; SALT] {
     let time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -275,7 +400,7 @@ fn scan(file: &File, len: u64, salt: &[u8; SALT]) -> io::Result<(Vec<Record>, u6
     while pos + HEADER as u64 <= len {
         let header = window.get(pos, HEADER)?;
         let kind = header[0];
-        if !matches!(kind, BYTES | PLACED)
+        if !matches!(kind, BYTES | PLACED | REBUILT)
             || check(salt, &header[..21]) != u32::from_le_bytes(header[21..].try_into().unwrap())
         {
             pos += 1;
@@ -288,7 +413,7 @@ fn scan(file: &File, len: u64, salt: &[u8; SALT]) -> io::Result<(Vec<Record>, u6
             pos += 1;
             continue;
         };
-        let payload = if kind == BYTES { size } else { 0 };
+        let payload = if kind == PLACED { 0 } else { size };
         let next = pos + HEADER as u64 + payload;
         end = end.max(next);
         if kind == PLACED {
@@ -297,9 +422,13 @@ fn scan(file: &File, len: u64, salt: &[u8; SALT]) -> io::Result<(Vec<Record>, u6
                 crc,
             });
         } else if next <= len && window.crc(pos + HEADER as u64, size)? == crc {
-            records.push(Record::Bytes {
-                range: start..range_end,
-                at: pos + HEADER as u64,
+            let at = pos + HEADER as u64;
+            records.push(match kind {
+                REBUILT => Record::Rebuilt(at..next),
+                _ => Record::Bytes {
+                    range: start..range_end,
+                    at,
+                },
             });
         }
         pos = next;
@@ -376,6 +505,13 @@ impl Payloads {
             let at = at + (part.start - range.start);
             self.0.insert(part, Payload { age, at });
         }
+    }
+
+    /// Each run the journal holds, how new it is and where it is.
+    pub(super) fn runs(&self) -> Vec<Located> {
+        let runs = self.0.iter();
+        runs.map(|(range, payload)| (range, payload.age, payload.at))
+            .collect()
     }
 
     /// The parts of `range` the journal has nothing of that is newer than `age`.

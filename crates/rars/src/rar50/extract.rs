@@ -676,6 +676,22 @@ impl FileHeader {
         mut outer_check: Option<OuterCheck<'_>>,
         writer: &mut dyn Write,
     ) -> Result<()> {
+        #[cfg(any(unix, windows))]
+        let mut logged;
+        #[cfg(any(unix, windows))]
+        let writer: &mut dyn Write = match decoder.read_control.block_log.clone() {
+            Some(log) => {
+                let member = super::LoggedMember {
+                    name: self.name.clone(),
+                    data_start: self.block.data_range.start as u64,
+                };
+                let coding_version = self.decoded_compression_info()?.coding_version();
+                logged = log.begin(member, coding_version, writer);
+                decoder.record_blocks(logged.records());
+                &mut logged
+            }
+            None => writer,
+        };
         // The pipeline's buffers and the filter thread's are charged together.
         let allowance = decoder.allowance();
         // Salvage decodes on this thread, so a failure is followed at once by

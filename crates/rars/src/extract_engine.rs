@@ -49,6 +49,10 @@ pub enum Warning<'w> {
 
 pub type Warn<'a> = dyn FnMut(Warning<'_>) + Send + 'a;
 
+/// Given a member's name, where its output goes and where it is staged.
+#[cfg(any(unix, windows))]
+pub(crate) type OpeningReport = dyn FnMut(&[u8], &Path, &Path) + Send;
+
 /// Where files stage in the staging storage, each under a name of its own.
 const STAGED_FILES: &str = "files";
 /// Where links stage in the staging storage, each under its own path.
@@ -115,6 +119,9 @@ pub struct ExtractEngine<'a> {
     planned_paths: HashSet<PathBuf>,
     /// The stored name behind each planned path, kept only for [`Self::refuse_decoded_repeats`].
     decoded_names: HashMap<PathBuf, Vec<u8>>,
+    /// Told where each output goes and is staged, as it opens.
+    #[cfg(any(unix, windows))]
+    on_opening: Option<Box<OpeningReport>>,
     /// Where the staging storage is made, if not in the output directory.
     stage_in: Option<PathBuf>,
     /// Where the staging storage is, once made: publishing never moves it.
@@ -210,6 +217,8 @@ impl<'a> ExtractEngine<'a> {
             publisher: Publisher::new(out_dir, overwrite, in_place),
             planned_paths: HashSet::new(),
             decoded_names: HashMap::new(),
+            #[cfg(any(unix, windows))]
+            on_opening: None,
             stage_in: None,
             staging_at: None,
             staging_tree: None,
@@ -713,6 +722,10 @@ impl<'a> ExtractEngine<'a> {
             _ => destination,
         };
         self.publisher.note_created(&stored, &staged);
+        #[cfg(any(unix, windows))]
+        if let Some(report) = &mut self.on_opening {
+            report(&name, &path, &staged);
+        }
         self.unpublished.push_back(Unpublished {
             output: ExtractedOutput {
                 name,
@@ -737,6 +750,12 @@ impl<'a> ExtractEngine<'a> {
                 .cloned(),
         });
         Ok(writer)
+    }
+
+    /// `report` is given each output's member, where it goes and where it is staged, as it opens.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn report_opening_to(&mut self, report: Box<OpeningReport>) {
+        self.on_opening = Some(report);
     }
 
     /// Stages in `dir`, on the output directory's filesystem, instead of in that directory.

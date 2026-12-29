@@ -142,7 +142,7 @@ fn closed_error() -> PyErr {
 #[pymethods]
 impl MappedExtraction {
     #[new]
-    #[pyo3(signature = (directory, admin = None, *, password = None, hold_budget = None, restore_times = true, restore_modes = true, keep_journals = false))]
+    #[pyo3(signature = (directory, admin = None, *, password = None, hold_budget = None, restore_times = true, restore_modes = true, keep_journals = false, rebuild_packed = false))]
     #[allow(clippy::too_many_arguments)] // Python keyword arguments.
     fn new(
         py: Python<'_>,
@@ -153,6 +153,7 @@ impl MappedExtraction {
         restore_times: bool,
         restore_modes: bool,
         keep_journals: bool,
+        rebuild_packed: bool,
     ) -> PyResult<Self> {
         let password = crate::py_optional_bytes(password)?;
         let extraction = py
@@ -169,6 +170,7 @@ impl MappedExtraction {
         extraction.set_restore_times(restore_times);
         extraction.set_restore_modes(restore_modes);
         extraction.set_keep_journals(keep_journals);
+        extraction.set_rebuild_packed(rebuild_packed);
         Ok(Self {
             extraction,
             stage: RwLock::new(Stage::Open),
@@ -233,6 +235,13 @@ impl MappedExtraction {
         self.with(py, |_| Ok(()))?;
         let extracted = py.detach(|| self.extraction.extract_rest());
         Ok(extracted.map_err(map_error)?.paths)
+    }
+
+    fn set_rebuild_packed(&self, py: Python<'_>, rebuild_packed: bool) -> PyResult<()> {
+        self.with(py, |extraction| {
+            extraction.set_rebuild_packed(rebuild_packed);
+            Ok(())
+        })
     }
 
     fn infolist(&self, py: Python<'_>) -> PyResult<Vec<RarInfo>> {
@@ -644,7 +653,7 @@ impl MappedVolume {
             .map_err(map_error)
     }
 
-    /// The object stays open, as libpar2 may write through it later.
+    /// The object stays open, as native code may write through its capsule later.
     fn close(&self, py: Python<'_>) {
         py.detach(|| self.target.open(core::MappedVolume::close));
     }

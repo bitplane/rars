@@ -422,6 +422,7 @@ impl io::Read for VolumeReader {
         };
         drop(state);
         let take = (to - self.pos) as usize;
+        self.shared.rebuild_ahead(self.id, self.pos..to);
         self.shared
             .read_volume(self.id, self.pos, &mut buffer[..take])?;
         self.pos += take as u64;

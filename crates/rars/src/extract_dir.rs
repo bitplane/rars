@@ -248,6 +248,8 @@ pub(crate) struct RestOfSet<'a> {
     pub link_target: Option<Box<crate::extract_engine::LinkTarget>>,
     /// Where outputs stage, if not in the directory itself.
     pub stage_in: Option<PathBuf>,
+    /// Given each output's member, where it goes and where it is staged, as it opens.
+    pub opening: Option<Box<crate::extract_engine::OpeningReport>>,
     /// Given each output and where it is, first staged and then in place. An error leaves
     /// what was put in place, for the caller to remove by this.
     pub placing: Option<Box<crate::extract_engine::PlacingReport>>,
@@ -274,6 +276,9 @@ impl RestOfSet<'_> {
             engine.made_before(&self.made);
             if let Some(stage_in) = self.stage_in {
                 engine.stage_in(stage_in);
+            }
+            if let Some(opening) = self.opening {
+                engine.report_opening_to(opening);
             }
             if let Some(placing) = self.placing {
                 engine.report_placing_to(placing);

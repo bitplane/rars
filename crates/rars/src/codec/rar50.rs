@@ -24,6 +24,7 @@ mod members_ahead;
 pub(crate) use members_ahead::{Claimed, MembersAhead, Offered};
 mod filter_thread;
 mod one_pass;
+pub mod rebuild;
 #[cfg(all(test, feature = "write", feature = "parallel"))]
 pub(crate) use encoder::adopted_trees;
 #[cfg(feature = "write")]
@@ -494,6 +495,16 @@ impl Unpack50Decoder {
             .set_decode_workers(crate::read_control::DecodeWorkers::AtMost(workers));
         self
     }
+    /// Gives `sink` a record of each streamed block that can be made again from its output, which
+    /// may be delivered later. What no record covers has to be kept as it is.
+    #[doc(hidden)]
+    pub fn with_block_records(
+        mut self,
+        sink: impl FnMut(rebuild::BlockRecord) + Send + 'static,
+    ) -> Self {
+        self.state.record_blocks(sink);
+        self
+    }
     #[cfg(all(test, feature = "write"))]
     fn copy_match(
         &self,
@@ -673,6 +684,8 @@ pub(crate) struct ReaderState {
     // Under salvage: what a buffered member that failed decoded before the
     // failure, up to the first filter it couldn't apply.
     salvaged: Option<Buffer<u8>>,
+    // Takes what a streamed member's blocks can be made again from.
+    recorder: Option<rebuild::Recorder>,
     // The next buffered member's blocks, decoded ahead on the pool.
     #[cfg(all(
         feature = "parallel",
@@ -688,6 +701,12 @@ pub(crate) struct ReaderState {
 }
 
 impl ReaderState {
+    pub(crate) fn record_blocks(
+        &mut self,
+        sink: impl FnMut(rebuild::BlockRecord) + Send + 'static,
+    ) {
+        self.recorder = Some(rebuild::Recorder::new(sink));
+    }
     pub(crate) fn allowance(&self) -> Allowance {
         self.history.allowance()
     }
@@ -707,6 +726,7 @@ impl ReaderState {
             ended_early: None,
             ran_past: false,
             salvaged: None,
+            recorder: None,
             #[cfg(all(
                 feature = "parallel",
                 not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -858,6 +878,7 @@ impl ReaderState {
             ended_early: self.ended_early,
             ran_past: self.ran_past,
             salvaged: None,
+            recorder: None,
             #[cfg(all(
                 feature = "parallel",
                 not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -1412,6 +1433,10 @@ impl ReaderState {
             self.reset();
         }
 
+        if let Some(recorder) = &mut self.recorder {
+            recorder.begin_member();
+        }
+
         // The ring grows as decoded bytes arrive, so using the declared
         // dictionary here does not allocate a potentially huge RAR 7 window
         // up front. It does, however, retain every byte that a legal match may
@@ -1437,6 +1462,8 @@ impl ReaderState {
         let mut output = StreamingOutput::new(history, output_size, dictionary_size)?;
         output.stage.control = self.read_control.clone();
         output.stage.pass_through = checked && filters.is_some();
+        // Under salvage a block can be cut short, and is then not what its flags say.
+        output.recording = (self.recorder.is_some() && !control.salvage()).then(Default::default);
         #[cfg(all(
             feature = "parallel",
             not(all(target_arch = "wasm32", target_os = "unknown"))
@@ -1560,6 +1587,7 @@ impl ReaderState {
     ) -> std::result::Result<Option<Resume>, StreamDecodeError<E>> {
         let output_size = output.output_limit;
         let mut literals = [0; LITERAL_BURST];
+        let mut marks = output.recording.is_some().then(rebuild::Marks::default);
 
         loop {
             let (block, resumed_at) = match resume.take() {
@@ -1590,6 +1618,10 @@ impl ReaderState {
                 .ok_or(Error::InvalidData("RAR 5 block reuses missing tables"))?;
             let mut bits = BitReader::at(payload, payload_bit_pos);
             let payload_bits = block.header.payload_bits;
+            if let (Some(marks), Some(recording)) = (&mut marks, &mut output.recording) {
+                recording.begin_block(output.written, self.last_length);
+                marks.begin_block_at(payload_bit_pos, output.written, self.last_length);
+            }
 
             let mut poller = self.read_control.poller();
             let fast_end = one_pass::fast_end(&bits, payload_bits);
@@ -1602,13 +1634,18 @@ impl ReaderState {
                         payload_bits,
                         &mut self.reps,
                         &mut self.last_length,
+                        marks.as_mut(),
                     );
                     if bits.position() >= payload_bits || output.written() >= output_size {
                         break;
                     }
                 }
                 poller.check_codec(output.written())?;
+                let at = bits.position();
                 let symbol = tables.main.decode(&mut bits)?;
+                if let Some(marks) = marks.as_mut().filter(|_| symbol > 255) {
+                    marks.push(at, output.written);
+                }
                 match symbol {
                     0..=255 => {
                         output.push(symbol as u8, sink)?;
@@ -1654,6 +1691,14 @@ impl ReaderState {
                 }
             }
 
+            if let (Some(recorder), Some(marks), Some(recording)) =
+                (&mut self.recorder, &marks, &mut output.recording)
+            {
+                if output.failed.is_none() && bits.position() >= payload_bits {
+                    let record = marks.record(&block, &tables);
+                    recorder.add([(&block, record)].into_iter(), recording, output.written);
+                }
+            }
             if output.written() >= output_size {
                 let bit_pos = bits.position();
                 let past = refuse_stream_past_declared(&tables, bits, payload_bits);
@@ -1690,6 +1735,7 @@ impl ReaderState {
         debug_assert_eq!(output.written, declared);
         debug_assert_eq!(output.pending, 0);
         output.output_limit = self.read_control.run_on_limit().max(declared);
+        output.recording = None;
         let discarding = std::mem::replace(&mut output.stage.discarding, true);
         let mut sink = |_: DecodedChunk<'_>| Ok::<(), std::convert::Infallible>(());
         let _ = self.decode_blocks(
@@ -1832,6 +1878,7 @@ impl ReaderState {
             &mut self.reps,
             &mut self.last_length,
             &mut lane,
+            None,
         );
         let end = lane.at;
         output.truncate(end);
@@ -2142,6 +2189,8 @@ struct StreamingOutput {
     failed: Option<Error>,
     // What the last match wrote to the window past the declared size.
     overrun: usize,
+    // Kept while the blocks are recorded.
+    recording: Option<rebuild::Recording>,
 }
 
 impl StreamingOutput {
@@ -2174,6 +2223,7 @@ impl StreamingOutput {
             dictionary_size,
             failed: None,
             overrun: 0,
+            recording: None,
         })
     }
 
@@ -2194,6 +2244,9 @@ impl StreamingOutput {
             Ok(filter) => filter,
             Err(error) => return self.fail(error, sink),
         };
+        if let Some(recording) = &mut self.recording {
+            recording.filter(filter.start, filter.length);
+        }
         match filters.as_mut() {
             Some(filters) => {
                 if self.stage.pass_through {
@@ -2363,6 +2416,7 @@ impl StreamingOutput {
     }
 
     /// Bounded so no symbol the region takes could flush, grow or wrap the ring, or pass the limit.
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn one_pass(
         &mut self,
@@ -2372,6 +2426,7 @@ impl StreamingOutput {
         payload_bits: usize,
         reps: &mut [usize; 4],
         last_length: &mut usize,
+        mut marks: Option<&mut rebuild::Marks>,
     ) {
         // Zeroes are implied rather than stored while every byte is zero.
         if self.all_zero {
@@ -2398,6 +2453,10 @@ impl StreamingOutput {
             window: self.ring.len,
             dictionary: self.dictionary_size,
         };
+        let ahead = self.written.wrapping_sub(end);
+        if let Some(marks) = &mut marks {
+            marks.lower_count(ahead);
+        }
         one_pass::decode(
             tables,
             bits,
@@ -2406,7 +2465,11 @@ impl StreamingOutput {
             reps,
             last_length,
             &mut lane,
+            marks.as_deref_mut(),
         );
+        if let Some(marks) = marks {
+            marks.lower_count(ahead.wrapping_neg());
+        }
         let count = lane.at - end;
         self.ring.advance(count);
         self.pending += count;
@@ -3681,12 +3744,7 @@ fn huffman_counts(lengths: &[u8]) -> Result<[u16; 16]> {
     Ok(count)
 }
 
-#[cfg(all(
-    test,
-    feature = "write",
-    feature = "parallel",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
+#[cfg(all(test, feature = "write"))]
 mod ahead_test_data;
 
 #[cfg(test)]
@@ -3708,6 +3766,10 @@ mod checkpoint_tests;
 #[cfg(all(test, feature = "write"))]
 #[path = "rar50/history_retention_tests.rs"]
 mod history_retention_tests;
+
+#[cfg(all(test, feature = "write"))]
+#[path = "rar50/rebuild_tests.rs"]
+mod rebuild_tests;
 
 #[cfg(all(test, feature = "write"))]
 #[path = "rar50/past_declared_tests.rs"]
