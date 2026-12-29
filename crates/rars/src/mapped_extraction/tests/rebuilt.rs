@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // Random bytes with now and then a phrase that came before, as video compresses.
 fn video(len: usize, seed: u32) -> Vec<u8> {
@@ -628,6 +629,65 @@ fn a_failed_decode_leaves_volumes_that_read_back_whole_and_extract_once_repaired
         assert!(journals_len(&set) * 3 < volumes_len(&set));
         assert_reads_back_whole(&set.volumes, &mapped, "repaired");
     }
+}
+
+#[test]
+fn a_failed_decode_of_volumes_padded_past_their_end_is_not_done_again() {
+    let mut set = video_set("mapped-rebuilt-padded", 700_000, |builder| builder);
+    let last = set.volumes.len() - 1;
+    for volume in &mut set.volumes[..last] {
+        volume.extend([0; 18]);
+    }
+    let extraction = set.extraction();
+    extraction.set_keep_journals(true);
+    extraction.set_rebuild_packed(true);
+    extraction.set_hold_budget(0);
+    let mapped: Vec<_> = (0..=last)
+        .map(|index| {
+            let size = set.volumes[index].len() as u64;
+            let volume = extraction.volume(set.path(index), None, Some(size), None);
+            volume.unwrap()
+        })
+        .collect();
+    let replaced = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&replaced);
+    before_each_is_replaced(
+        &extraction.shared,
+        Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let mut volumes = set.volumes.clone();
+    let wrong = last - 1;
+    volumes[wrong][300_000] ^= 1;
+    // Where a volume ends is known only once it is being decoded.
+    let end = |index: usize| volumes[index].len() - 30;
+    for index in 0..last {
+        mapped[index]
+            .write_at(0, &volumes[index][..end(index)])
+            .unwrap();
+    }
+    let failed = while_it_waits(&extraction, || {
+        for index in 0..last {
+            let rest = &volumes[index][end(index)..];
+            mapped[index].write_at(end(index) as u64, rest).unwrap();
+        }
+        mapped[last].write_at(0, &volumes[last]).unwrap();
+    });
+    assert_eq!(
+        failed.unwrap_err().kind(),
+        crate::ErrorKind::ChecksumMismatch
+    );
+    // Each volume's journal once.
+    let replaced = replaced.load(Ordering::Relaxed);
+    assert!((1..=last + 1).contains(&replaced), "{replaced}");
+    assert_reads_back_whole(&volumes, &mapped, "failed");
+
+    let right = &set.volumes[wrong][300_000..300_001];
+    mapped[wrong].write_at(300_000, right).unwrap();
+    extraction.extract_rest().unwrap();
+    assert_extracted(&set, "repaired");
+    assert_reads_back_whole(&set.volumes, &mapped, "repaired");
 }
 
 #[test]
