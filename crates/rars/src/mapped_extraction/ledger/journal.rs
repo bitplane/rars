@@ -104,6 +104,11 @@ impl Replacement {
             end += record.len() as u64;
             Ok::<_, io::Error>(at)
         };
+        // First, as a restart takes a later record for newer, and what is kept of these is.
+        let mut rebuilt = Vec::new();
+        for (payload, offset) in &self.rebuilt {
+            rebuilt.push(append(REBUILT, 0, payload)? + offset);
+        }
         let mut kept = Vec::new();
         for (range, age, at) in &self.kept {
             for start in range.clone().step_by(SCAN_CHUNK) {
@@ -112,10 +117,6 @@ impl Replacement {
                 read_at(&self.old, &mut bytes, at + (start - range.start))?;
                 kept.push((part, *age, append(BYTES, start, &bytes)?));
             }
-        }
-        let mut rebuilt = Vec::new();
-        for (payload, offset) in &self.rebuilt {
-            rebuilt.push(append(REBUILT, 0, payload)? + offset);
         }
         Ok((kept, rebuilt, end))
     }
@@ -282,6 +283,18 @@ impl Journal {
         self.pending.extend_from_slice(bytes);
         self.end += (HEADER + bytes.len()) as u64;
         Recorded { extent, at }
+    }
+
+    /// Writes a record of what some of the volume is made again from; returns where `payload` is.
+    pub(super) fn write_rebuilt(&mut self, payload: &[u8]) -> io::Result<u64> {
+        let at = self.end + HEADER as u64;
+        let crc = crate::crc32::crc32(payload);
+        let header = header(&self.salt, REBUILT, 0, payload.len() as u64, crc);
+        self.pending.extend_from_slice(&header);
+        self.pending.extend_from_slice(payload);
+        self.end = at + payload.len() as u64;
+        self.flush()?;
+        Ok(at)
     }
 
     pub(super) fn queue_placed(&mut self, range: Range<u64>, crc: u32) {

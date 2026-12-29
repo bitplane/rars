@@ -235,6 +235,9 @@ struct Shared {
     // Between making a volume's packed data again and its journal letting go of it.
     #[cfg(test)]
     during_let_go: Interruption,
+    // Between making held data again and letting go of it.
+    #[cfg(test)]
+    during_let_go_held: Interruption,
 }
 
 #[cfg(test)]
@@ -500,6 +503,8 @@ impl MappedExtraction {
                 before_let_go: Mutex::default(),
                 #[cfg(test)]
                 during_let_go: Mutex::default(),
+                #[cfg(test)]
+                during_let_go_held: Mutex::default(),
             }),
         })
     }
@@ -643,9 +648,13 @@ impl MappedExtraction {
     /// members have it, and it takes several times the CPU time their decoding does.
     ///
     /// It lets go of each volume as the decode is past it, so the journals shrink as the file
-    /// grows. Turned off while that goes on, as when a repair will need the volumes, it stops
-    /// there. A decode that fails leaves what it had of a file with the temporary outputs, for
-    /// the volumes to read back from, and the next one first puts all it let go of back.
+    /// grows, and of what is still in memory about 1 MiB at a time, which is then never written.
+    /// So a small [hold budget](Self::set_hold_budget) saves most of the writes, if the decode
+    /// keeps up with what arrives.
+    ///
+    /// Turned off while that goes on, as when a repair will need the volumes, it stops there. A
+    /// decode that fails leaves what it had of a file with the temporary outputs, for the
+    /// volumes to read back from, and the next one first puts all it let go of back.
     pub fn set_rebuild_packed(&self, rebuild_packed: bool) {
         self.shared
             .rebuild_packed
@@ -1636,14 +1645,12 @@ impl Shared {
             Record::Rebuilt(at) => Some(at.clone()),
             _ => None,
         });
-        let let_go = self.groups_left(id, &let_go.collect::<Vec<_>>());
+        let let_go = self.groups_left(id, let_go.collect());
         let mut todo = Todo::default();
         {
             let mut state = self.lock();
             let volume = &mut state.volumes[id.index()];
-            let furthest = volume.ledger.has_let_go(let_go);
-            volume.furthest = volume.furthest.max(furthest);
-            volume.furthest = volume.furthest.max(volume.ledger.replay(records));
+            volume.furthest = volume.furthest.max(volume.ledger.replay(records, let_go));
             state.settle(self, &mut todo);
             let parked = state.volumes[id.index()].ledger.parked(&(0..u64::MAX));
             for range in parked {

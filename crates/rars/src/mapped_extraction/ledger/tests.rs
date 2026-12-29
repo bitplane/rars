@@ -22,7 +22,7 @@ impl Volume {
         self.ledger.close().unwrap();
         let (ledger, records) = open(&self.root);
         self.ledger = ledger;
-        self.ledger.replay(records);
+        self.ledger.replay(records, HashMap::new());
     }
 
     fn start(&mut self, start: u64, len: usize) -> Landing {
