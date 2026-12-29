@@ -129,6 +129,8 @@ pub struct MappedStatus {
     /// again. That can't name a volume not added yet, so it adds them all first, and those of a
     /// RAR 1.3 to 2.x set with their size, as without it they are only read once finished.
     pub held: u64,
+    /// Bytes in memory, which [`set_hold_budget`](MappedExtraction::set_hold_budget) limits.
+    pub memory: u64,
     /// `None` until [`extract_rest`](MappedExtraction::extract_rest) is called, and once it fails, as it then starts over.
     pub rest: Option<RestStatus>,
 }
@@ -616,7 +618,8 @@ impl MappedExtraction {
 
     /// Holds at most `bytes` of parked bytes in memory, spilling the rest to the journals once the set
     /// has stopped for [`extract_rest`](Self::extract_rest), and before that to a scratch
-    /// file beside the journals; 256 MiB unless set.
+    /// file beside the journals; 256 MiB unless set. Lowering it spills nothing until more is
+    /// written.
     pub fn set_hold_budget(&self, bytes: u64) {
         self.shared
             .budget
@@ -3420,6 +3423,7 @@ impl State {
             stop: self.map.stop(),
             left_out: self.left_out(),
             held: self.held(),
+            memory: self.memory(),
             rest: self.rest.as_ref().map(Rest::status),
         }
     }
