@@ -1329,15 +1329,18 @@ mod tests {
             Err(Error::InvalidHeader(_))
         ));
 
-        let incomplete = vec![archive_with(vec![Block::File(file(
-            b"a.txt",
-            FHD_SPLIT_AFTER,
-        ))])];
-        let error = extract_volumes_to(&incomplete, crate::ArchiveReadOptions::default(), |_| {
-            Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-        })
-        .unwrap_err();
-        assert_eq!(error.root_cause(), &Error::MissingVolume);
+        for crc in [0, 1] {
+            let mut first = file(b"a.txt", FHD_SPLIT_AFTER);
+            // The second is wrong.
+            first.file_crc = crc;
+            let incomplete = vec![archive_with(vec![Block::File(first)])];
+            let error =
+                extract_volumes_to(&incomplete, crate::ArchiveReadOptions::default(), |_| {
+                    Ok(Box::new(std::io::sink()) as Box<dyn Write>)
+                })
+                .unwrap_err();
+            assert_eq!(error.root_cause(), &Error::MissingVolume);
+        }
     }
 
     #[test]

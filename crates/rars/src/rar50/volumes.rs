@@ -604,7 +604,7 @@ impl SplitWalk<'_, '_, '_> {
     /// is not. A volume the caller has since removed is skipped.
     pub(super) fn checksum_error(&self) -> Option<Error> {
         let last = self.fragments.len().saturating_sub(1);
-        for (index, fragment) in self.fragments.iter().enumerate() {
+        for (index, fragment) in self.suspects().iter().enumerate() {
             if index == last && !self.split_after {
                 break;
             }

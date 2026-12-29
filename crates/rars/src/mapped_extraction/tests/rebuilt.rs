@@ -691,6 +691,24 @@ fn a_failed_decode_of_volumes_padded_past_their_end_is_not_done_again() {
 }
 
 #[test]
+fn nothing_is_made_again_to_explain_a_volume_that_is_missing() {
+    let set = video_set("mapped-rebuilt-missing", 700_000, |builder| builder);
+    let (extraction, mapped) = open_rebuilding(&set);
+    // The clip ends in the volume before last.
+    let there = set.volumes.len() - 2;
+    write_volumes(&set, &mapped, 0..there);
+    let failed = extract_past(&set, &extraction, 1, || {
+        extraction.finish().unwrap();
+    });
+    assert_eq!(
+        failed.unwrap_err().root_cause(),
+        &crate::Error::MissingVolume
+    );
+    assert_eq!(extraction.shared.rebuilt.ranges(), []);
+    assert_reads_back_whole(&set.volumes[..there], &mapped[..there], "missing");
+}
+
+#[test]
 fn closing_after_a_failed_decode_leaves_nothing_of_it() {
     let set = video_set("mapped-rebuilt-failed-closed", 700_000, |builder| builder);
     let (extraction, mapped) = open_rebuilding(&set);
