@@ -526,7 +526,9 @@ struct ClosesOnPanic<'e>(&'e MappedExtraction);
 impl Drop for ClosesOnPanic<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let _ = self.0.close(false);
+            // Its lock may be poisoned.
+            let close = std::panic::AssertUnwindSafe(|| self.0.close(false));
+            let _ = std::panic::catch_unwind(close);
         }
     }
 }
@@ -873,7 +875,8 @@ fn copy_dir(from: &Path, to: &Path) {
 
 // What a crash would leave of `set` now.
 fn crashed(set: &Set, case: &str) -> Set {
-    let left = Set::new(case, set.volumes.clone(), set.names.clone());
+    let mut left = Set::new(case, set.volumes.clone(), set.names.clone());
+    left.password = set.password.clone();
     copy_dir(&set.admin(), &left.admin());
     copy_dir(&set.out(), &left.out());
     left
@@ -961,4 +964,360 @@ fn a_crash_at_any_step_of_replacing_a_journal_has_nothing_fetched_again() {
         }
         assert_extracts(left, &format!("{index} not replaced"));
     }
+}
+
+const BUDGET: u64 = 100_000_000;
+
+fn memory(extraction: &MappedExtraction) -> u64 {
+    extraction.status().memory
+}
+
+fn let_go_ranges(extraction: &MappedExtraction, index: usize) -> Vec<Range<u64>> {
+    let state = extraction.shared.lock();
+    let (_, groups) = state.volumes[index].ledger.groups_from(0, usize::MAX);
+    groups.iter().map(|group| group.range.clone()).collect()
+}
+
+// What a decode that waits for a set's last volume can have in memory: what it has read and not
+// written yet, and the last blocks written, which more could be added to.
+const LAG: u64 = 700_000;
+
+// Extracts a set that waits for something, and does `then` once it has at most `most` in memory.
+fn extract_until_held(
+    extraction: &MappedExtraction,
+    most: u64,
+    then: impl FnOnce(),
+) -> crate::Result<crate::ExtractedDir> {
+    std::thread::scope(|scope| {
+        let _closes = ClosesOnPanic(extraction);
+        let extracting = scope.spawn(|| extraction.extract_rest());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while memory(extraction) > most {
+            assert!(!extracting.is_finished() && std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        then();
+        extracting.join().unwrap()
+    })
+}
+
+// Writes the volumes of `indexes` with every other piece in a journal and the rest in memory.
+fn write_mixed(
+    set: &Set,
+    extraction: &MappedExtraction,
+    mapped: &[MappedVolume],
+    indexes: Range<usize>,
+) {
+    let mut pieces = pieces(&set.volumes, 70_000);
+    pieces.retain(|(index, ..)| indexes.contains(index));
+    for (number, piece) in pieces.into_iter().enumerate() {
+        let budget = if number % 2 == 0 { 0 } else { BUDGET };
+        extraction.set_hold_budget(budget);
+        set.write(mapped, &[piece]);
+    }
+}
+
+// What a crash now would leave: all that is received then is right. Returns that, by volume.
+fn received_after_crash(set: &Set, volumes: &[Vec<u8>], case: &str) -> Vec<RangeSet> {
+    let left = crashed(set, case);
+    let (_extraction, mapped) = open_rebuilding(&left);
+    let received = received_sets(&mapped);
+    for ((volume, received), bytes) in mapped.iter().zip(&received).zip(volumes) {
+        for range in received.ranges() {
+            let mut read = vec![0; (range.end - range.start) as usize];
+            volume.read_at(range.start, &mut read).unwrap();
+            assert!(
+                read == bytes[range.start as usize..range.end as usize],
+                "{case}: {range:?}"
+            );
+        }
+    }
+    received
+}
+
+fn assert_never_journals(case: &str, set: Set) {
+    let last = set.volumes.len() - 1;
+    let (extraction, mapped) = open_rebuilding(&set);
+    extraction.set_hold_budget(BUDGET);
+    write_volumes(&set, &mapped, 0..last);
+    let held = memory(&extraction);
+    assert!(held > 2_000_000);
+    let extracted = extract_until_held(&extraction, LAG, || {
+        assert_reads_back_whole(&set.volumes[..last], &mapped[..last], case);
+        assert!(
+            journals_len(&set) * 3 < held,
+            "{case}: {}",
+            journals_len(&set)
+        );
+        // A few bytes left between two groups would keep all they were written with in memory.
+        let has_gaps = |index| {
+            let let_go = let_go_ranges(&extraction, index);
+            let held = extraction.shared.lock().volumes[index].ledger.held();
+            let ends = let_go.first().zip(let_go.last());
+            ends.is_some_and(|(first, last)| held.overlaps(&(first.start..last.end)))
+        };
+        // The last of these has the headers of other members between them.
+        until("kept what is between them", || !(0..last - 1).any(has_gaps));
+        let let_go: Vec<_> = (0..last)
+            .map(|index| let_go_ranges(&extraction, index))
+            .collect();
+        let received = received_after_crash(&set, &set.volumes, &format!("{case}-crashed"));
+        for (received, let_go) in received.iter().zip(let_go) {
+            for range in let_go {
+                assert!(received.covers(range), "{case}");
+            }
+        }
+        let received: u64 = received.iter().map(RangeSet::len).sum();
+        assert!(received < held, "{case}");
+        write_volumes(&set, &mapped, last..last + 1);
+    });
+    extracted.unwrap();
+    assert_extracted(&set, case);
+    assert_eq!(memory(&extraction), 0, "{case}");
+    assert!(journals_len(&set) * 3 < volumes_len(&set), "{case}");
+    assert_reads_back_whole(&set.volumes, &mapped, case);
+    // With nothing in memory a crash loses nothing.
+    let received = received_after_crash(&set, &set.volumes, &format!("{case}-ended"));
+    for (received, volume) in received.iter().zip(&set.volumes) {
+        assert!(received.covers(0..volume.len() as u64), "{case}");
+    }
+}
+
+#[test]
+fn held_data_is_let_go_of_as_it_is_decoded_and_never_journaled() {
+    for threads in [1, 2, 8] {
+        let _cap = crate::parallel::ThreadCap::set(Some(threads));
+        let case = format!("mapped-rebuilt-held-{threads}");
+        assert_never_journals(&case, video_set(&case, 700_000, |builder| builder));
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn held_ciphertext_is_let_go_of_as_it_is_decoded_and_never_journaled() {
+    for volume_size in 700_000..700_004 {
+        let case = format!("mapped-rebuilt-held-encrypted-{volume_size}");
+        let set = video_set(&case, volume_size, |builder| {
+            builder.password(Some(PASSWORD.to_vec()))
+        });
+        assert_never_journals(&case, set.with_password(PASSWORD));
+    }
+}
+
+#[test]
+fn a_volume_partly_held_and_partly_journaled_ends_as_small_as_one_all_journaled() {
+    let journaled = {
+        let set = video_set("mapped-rebuilt-unmixed", 700_000, |builder| builder);
+        let _extracted = extracted(&set);
+        journals_len(&set)
+    };
+    let set = Arc::new(video_set(
+        "mapped-rebuilt-mixed-volume",
+        700_000,
+        |builder| builder,
+    ));
+    let last = set.volumes.len() - 1;
+    let (extraction, mapped) = open_rebuilding(&set);
+    write_mixed(&set, &extraction, &mapped, 0..last);
+    let held = memory(&extraction);
+    assert!((1_000_000..2_000_000).contains(&held), "{held}");
+    let steps = Arc::new(Mutex::new(0));
+    let (of, counted) = (Arc::clone(&set), Arc::clone(&steps));
+    let shared = Arc::clone(&extraction.shared);
+    before_each_is_replaced(
+        &extraction.shared,
+        Arc::new(move || {
+            shared.lock().flush().unwrap();
+            let mut step = counted.lock().unwrap();
+            let case = format!("mapped-rebuilt-mixed-step-{step}");
+            let received = received_after_crash(&of, &of.volumes, &case);
+            let volume = &of.volumes[*step];
+            assert!(received[*step].covers(0..volume.len() as u64), "{case}");
+            *step += 1;
+        }),
+    );
+    let extracted = extract_until_held(&extraction, LAG / 2, || {
+        assert_reads_back_whole(&set.volumes[..last], &mapped[..last], "decoding");
+        write_mixed(&set, &extraction, &mapped, last..last + 1);
+    });
+    extracted.unwrap();
+    *extraction.shared.during_let_go.lock().unwrap() = None;
+
+    assert_eq!(*steps.lock().unwrap(), set.volumes.len());
+    assert_extracted(&set, "mixed");
+    assert_eq!(memory(&extraction), 0);
+    let mixed = journals_len(&set);
+    assert!(
+        mixed * 10 < journaled * 11,
+        "{mixed}, and {journaled} all journaled"
+    );
+    assert_reads_back_whole(&set.volumes, &mapped, "mixed");
+    drop((extraction, mapped));
+    let (_extraction, mapped) = open_rebuilding(&set);
+    assert_reads_back_whole(&set.volumes, &mapped, "restarted");
+}
+
+#[test]
+fn a_repair_held_over_a_wrong_piece_in_the_journal_outlasts_what_is_let_go_of() {
+    let set = Arc::new(video_set(
+        "mapped-rebuilt-repaired-held",
+        700_000,
+        |builder| builder,
+    ));
+    let last = set.volumes.len() - 1;
+    let (extraction, mapped) = open_rebuilding(&set);
+    write_volumes(&set, &mapped, 0..last);
+    mapped[1].write_at(280_000, &[0x5a; 70_000]).unwrap();
+    // The right bytes are newer, and in memory.
+    extraction.set_hold_budget(BUDGET);
+    set.write(&mapped, &[(1, 280_000, 70_000)]);
+    assert_eq!(memory(&extraction), 70_000);
+    let of = Arc::clone(&set);
+    let volume = Mutex::new(0);
+    before_each_is_replaced(
+        &extraction.shared,
+        Arc::new(move || {
+            let mut volume = volume.lock().unwrap();
+            // Until it is let go of, a crash loses the repair with all that is held.
+            if *volume > 0 {
+                let case = format!("mapped-rebuilt-repaired-held-crashed-{volume}");
+                received_after_crash(&of, &of.volumes, &case);
+            }
+            *volume += 1;
+        }),
+    );
+    let extracted = extract_until_held(&extraction, 0, || {
+        assert_reads_back_whole(&set.volumes[..last], &mapped[..last], "decoding");
+        write_volumes(&set, &mapped, last..last + 1);
+    });
+    extracted.unwrap();
+    *extraction.shared.during_let_go.lock().unwrap() = None;
+    assert_reads_back_whole(&set.volumes, &mapped, "extracted");
+    received_after_crash(&set, &set.volumes, "mapped-rebuilt-repaired-held-ended");
+}
+
+#[test]
+fn a_write_over_held_data_that_was_let_go_of_outlasts_its_journals_replacement() {
+    for budget in [0, BUDGET] {
+        let case = format!("mapped-rebuilt-over-{budget}");
+        let set = video_set(&case, 700_000, |builder| builder);
+        let mut volumes = set.volumes.clone();
+        let (extraction, mapped) = open_rebuilding(&set);
+        write_mixed(&set, &extraction, &mapped, 0..set.volumes.len());
+        extraction.set_hold_budget(budget);
+        let shared = Arc::clone(&extraction.shared);
+        let late = extraction.handle(mapped[0].id());
+        let over = 300_000..300_100;
+        *extraction.shared.before_let_go.lock().unwrap() = Some(Box::new(move || {
+            let ledger = &shared.lock().volumes[0].ledger;
+            assert!(ledger.has_let_go(&(300_000..300_100)));
+        }));
+        let before = extraction
+            .shared
+            .before_let_go
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap();
+        *extraction.shared.before_let_go.lock().unwrap() = Some(Box::new(move || {
+            before();
+            late.write_at(300_000, &[0x5a; 100]).unwrap();
+        }));
+        volumes[0][over].fill(0x5a);
+        extraction.extract_rest().unwrap();
+
+        assert!(set.journal_len(0) * 3 < volumes[0].len() as u64, "{case}");
+        assert_reads_back_whole(&volumes, &mapped, &case);
+        extraction.close(false).unwrap();
+        drop((extraction, mapped));
+        let (_extraction, mapped) = open_rebuilding(&set);
+        assert_reads_back_whole(&volumes, &mapped, &format!("{case}, restarted"));
+    }
+}
+
+#[test]
+fn a_write_as_held_data_is_let_go_of_keeps_only_what_it_is_over() {
+    for budget in [0, BUDGET] {
+        let case = format!("mapped-rebuilt-as-{budget}");
+        let set = video_set(&case, 700_000, |builder| builder);
+        let last = set.volumes.len() - 1;
+        let mut volumes = set.volumes.clone();
+        let (extraction, mapped) = open_rebuilding(&set);
+        extraction.set_hold_budget(BUDGET);
+        write_volumes(&set, &mapped, 0..last);
+        let shared = Arc::clone(&extraction.shared);
+        let late = extraction.handle(mapped[0].id());
+        let end = volumes[0][600_000..].to_vec();
+        *extraction.shared.during_let_go_held.lock().unwrap() = Some(Box::new(move || {
+            shared
+                .budget
+                .store(budget, std::sync::atomic::Ordering::Relaxed);
+            late.write_at(100_000, &[0x5a; 100]).unwrap();
+            // The same again, elsewhere in the volume.
+            late.write_at(600_000, &end).unwrap();
+            shared
+                .budget
+                .store(BUDGET, std::sync::atomic::Ordering::Relaxed);
+        }));
+        volumes[0][100_000..100_100].fill(0x5a);
+        let extracted = extract_until_held(&extraction, LAG, || {
+            write_volumes(&set, &mapped, last..last + 1)
+        });
+        extracted.unwrap();
+
+        let let_go = let_go_ranges(&extraction, 0);
+        let is_let_go = |at| let_go.iter().any(|range| range.contains(&at));
+        assert!(!is_let_go(100_000), "{case}: {let_go:?}");
+        assert!(
+            is_let_go(200_000) && is_let_go(500_000),
+            "{case}: {let_go:?}"
+        );
+        assert_reads_back_whole(&volumes, &mapped, &case);
+        extraction.close(false).unwrap();
+        drop((extraction, mapped));
+        let (_extraction, mapped) = open_rebuilding(&set);
+        assert_reads_back_whole(&volumes, &mapped, &format!("{case}, restarted"));
+    }
+}
+
+#[test]
+fn a_failed_decode_of_held_data_leaves_volumes_that_read_back_and_extract_once_repaired() {
+    let set = video_set("mapped-rebuilt-held-failed", 700_000, |builder| builder);
+    let (extraction, mapped) = open_rebuilding(&set);
+    extraction.set_hold_budget(BUDGET);
+    let (volumes, index) = write_damaged(&set, &mapped);
+    let failed = extract_until_held(&extraction, LAG, || {
+        write_volumes(&set, &mapped, index + 1..index + 2)
+    });
+    assert_eq!(
+        failed.unwrap_err().kind(),
+        crate::ErrorKind::ChecksumMismatch
+    );
+    assert_reads_back_whole(&volumes, &mapped, "failed");
+    repair(&set, &mapped);
+    extraction.extract_rest().unwrap();
+    assert_extracted(&set, "repaired");
+    assert_reads_back_whole(&set.volumes, &mapped, "repaired");
+}
+
+#[test]
+fn held_data_that_compresses_well_stays_held() {
+    let words = contents(1_200_000, 5);
+    let text = words
+        .iter()
+        .map(|byte| b"etaoin shrdlu.,\n"[usize::from(byte & 15)])
+        .collect();
+    let members = [("text.txt", text)];
+    let volumes = build(ArchiveVersion::Rar50, &members, 200_000, |builder| {
+        builder.store(false)
+    });
+    let set = Set::new("mapped-rebuilt-held-text", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = open_rebuilding(&set);
+    extraction.set_hold_budget(BUDGET);
+    write_volumes(&set, &mapped, 0..volumes.len());
+    let held = memory(&extraction);
+    extraction.extract_rest().unwrap();
+    assert_eq!(memory(&extraction), held);
+    assert!(journals_len(&set) < 2000);
+    assert_reads_back_whole(&volumes, &mapped, "text");
 }

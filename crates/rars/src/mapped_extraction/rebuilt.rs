@@ -36,12 +36,14 @@ struct Origin {
 }
 
 /// A run of volume bytes that the blocks in it give again.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Group {
     origin: Arc<Origin>,
     pub(super) range: Range<u64>,
+    /// Newer than the volume bytes it was compared with.
+    pub(super) age: Age,
     // What its blocks decoded to, and the CRC32 of that.
-    output: Range<u64>,
+    pub(super) output: Range<u64>,
     crc: u32,
     last_length: usize,
     // How much of the first block comes before `range`.
@@ -59,12 +61,29 @@ impl Advance for Arc<Group> {
 }
 
 /// The groups a volume has of one file, with where in `records` each one's are.
+#[derive(Default)]
 pub(super) struct Groups {
     pub(super) groups: Vec<Group>,
     records: Vec<u8>,
 }
 
 impl Groups {
+    // Adds a group whose blocks' records are `records`.
+    fn add(&mut self, mut group: Group, records: &[u8]) {
+        let start = self.records.len() as u64;
+        group.records = start..start + records.len() as u64;
+        self.records.extend_from_slice(records);
+        self.groups.push(group);
+    }
+
+    /// The groups, their records being in the journal from `at`.
+    pub(super) fn recorded_at(self, at: u64) -> impl Iterator<Item = Group> {
+        self.groups.into_iter().map(move |mut group| {
+            group.records = at + group.records.start..at + group.records.end;
+            group
+        })
+    }
+
     fn saved(&self) -> u64 {
         let given: u64 = self.groups.iter().map(|group| len_of(&group.range)).sum();
         given.saturating_sub(self.records.len() as u64)
@@ -141,6 +160,7 @@ impl Groups {
             groups.push(Group {
                 origin: Arc::clone(&origin),
                 range: start..end,
+                age: Age::OLDEST,
                 output: from..to,
                 crc: crc as u32,
                 last_length: last_length as usize,
@@ -150,11 +170,31 @@ impl Groups {
             });
         }
         let start = at + (payload.len() - rest.len()) as u64;
-        for group in &mut groups {
-            group.records = start + group.records.start..start + group.records.end;
-        }
-        Some(groups)
+        let groups = Groups {
+            groups,
+            records: Vec::new(),
+        };
+        Some(groups.recorded_at(start).collect())
     }
+}
+
+/// `groups` with those let go of `earlier` and their records, one for each file.
+pub(super) fn with_earlier(
+    mut groups: Vec<Groups>,
+    earlier: Vec<(Arc<Group>, Vec<u8>)>,
+) -> Vec<Groups> {
+    for (group, records) in earlier {
+        let same = groups.iter().position(|groups| {
+            let first = groups.groups.first();
+            first.is_some_and(|first| first.origin == group.origin)
+        });
+        let same = same.unwrap_or_else(|| {
+            groups.push(Groups::default());
+            groups.len() - 1
+        });
+        groups[same].add((*group).clone(), &records);
+    }
+    groups
 }
 
 type Rebuilt = (Arc<Group>, Arc<Vec<u8>>);
@@ -202,10 +242,20 @@ struct Candidate<'a> {
     chain_at: Option<u64>,
 }
 
+impl Candidate<'_> {
+    fn packed_end(&self) -> u64 {
+        self.blocks.last().map_or(0, |last| last.packed.end)
+    }
+
+    fn packed_len(&self) -> u64 {
+        let first = self.blocks.first();
+        self.packed_end() - first.map_or(0, |first| first.packed.start)
+    }
+}
+
 // A volume whose journal is to let go, and what of it the decode was not past yet.
 struct Following {
     id: VolumeId,
-    packed: u64,
     parts: Vec<Part>,
     waits: Vec<(LoggedMember, u64)>,
 }
@@ -216,12 +266,42 @@ struct Part {
     part: MemberPart,
 }
 
-// The part of a member a volume has, and the blocks in it.
+// The part of a member a volume has, to be made again and compared.
 struct Decoded {
     member: Arc<MappedMember>,
     part: MemberPart,
-    blocks: Vec<BlockRecord>,
     origin: Arc<Origin>,
+    age: Age,
+    before: Option<LetGoTo>,
+}
+
+// Where in a volume the last group let go of from memory ends, and its last ciphertext, which
+// would take all of it to make again.
+#[derive(Clone, Copy)]
+struct LetGoTo {
+    volume: VolumeId,
+    end: u64,
+    chain: [u8; CIPHER_BLOCK as usize],
+}
+
+// A member that is being decoded.
+#[derive(Default)]
+struct Stream {
+    member: Option<Arc<MappedMember>>,
+    // Those written that nothing was let go of for yet.
+    blocks: Vec<BlockRecord>,
+    // How far in its packed data they were looked at for what is held.
+    looked: u64,
+    let_go: Option<LetGoTo>,
+}
+
+// What a decode is at, and what was let go of for it.
+struct Follower<'l> {
+    log: &'l BlockLog,
+    origins: Origins,
+    streams: HashMap<LoggedMember, Stream>,
+    // The volumes something was let go of from memory for, with how much their journals had of it.
+    from_memory: HashMap<VolumeId, u64>,
 }
 
 // The files that volumes let go for.
@@ -239,7 +319,12 @@ impl Shared {
     /// volume, until the decode ends.
     pub(super) fn let_go_as_decoded(&self, log: &BlockLog) {
         let mut following = Vec::new();
-        let mut origins = Origins::default();
+        let mut follower = Follower {
+            log,
+            origins: Origins::default(),
+            streams: HashMap::new(),
+            from_memory: HashMap::new(),
+        };
         let (mut known, mut seen) = (0, 0);
         loop {
             let (now, ended) = log.wait(seen);
@@ -248,7 +333,11 @@ impl Shared {
             if ended == Some(false) {
                 return;
             }
-            origins.in_place = ended.is_some();
+            follower.origins.in_place = ended.is_some();
+            for member in log.written() {
+                // What can't be let go of stays held.
+                let _ = self.let_go_held(&member, &mut follower);
+            }
             let more = self.passed_from(known);
             known += more.len();
             following.extend(more);
@@ -259,14 +348,13 @@ impl Shared {
                 volume
                     .waits
                     .retain(|(member, packed)| !log.is_past(member, *packed));
-                let is_ready =
-                    volume.waits.is_empty() && self.has_origins(&volume, log, &mut origins);
+                let is_ready = volume.waits.is_empty() && self.has_origins(&volume, &mut follower);
                 if ended.is_none() && !is_ready {
                     following.push(volume);
                     continue;
                 }
                 // A journal that can't let go keeps all it has.
-                let _ = self.let_go_volume(&volume, log, &mut origins);
+                let _ = self.let_go_volume(&volume, &mut follower);
                 // There can be more volumes than there may be files open.
                 let _ = self.lock().volumes[volume.id.index()].ledger.close();
             }
@@ -274,6 +362,149 @@ impl Shared {
                 return;
             }
         }
+    }
+
+    // Lets go of what is held in memory of the blocks of `logged` that are written, but for the
+    // last of them while more are to come.
+    fn let_go_held(&self, logged: &LoggedMember, follower: &mut Follower<'_>) -> io::Result<()> {
+        let stream = follower.streams.entry(logged.clone()).or_default();
+        let written = follower.log.take_written(logged);
+        // Decoded from its start again.
+        if let (Some(first), Some(last)) = (written.first(), stream.blocks.last()) {
+            if first.packed.start < last.packed.end {
+                stream.blocks.clear();
+                stream.looked = 0;
+            }
+        }
+        stream.blocks.extend(written);
+        if !self.rebuilds_packed() {
+            stream.blocks.clear();
+        }
+        let Some(to) = stream.blocks.last().map(|block| block.packed.end) else {
+            return Ok(());
+        };
+        let Some(member) = self.streamed(logged, to, &mut stream.member) else {
+            return Ok(());
+        };
+        for part in &member.parts {
+            let end = part.offset + part.len;
+            let looked = stream.looked.max(part.offset);
+            if looked >= end.min(to) {
+                continue;
+            }
+            let part = Part {
+                member: Arc::clone(&member),
+                logged: logged.clone(),
+                part: *part,
+            };
+            let Some(origin) = self.origin(&part, follower.log, &mut follower.origins) else {
+                return Ok(());
+            };
+            let from = stream
+                .blocks
+                .partition_point(|block| block.packed.start < looked);
+            let encrypted = origin.key.is_some();
+            let mut candidates = candidates(&part.part, &stream.blocks[from..], encrypted);
+            let is_past = to >= end || follower.log.is_past(logged, end);
+            if !is_past
+                && candidates
+                    .last()
+                    .is_some_and(|last| last.packed_len() < GROUP)
+            {
+                candidates.pop();
+            }
+            stream.looked = match candidates.last() {
+                _ if is_past => end,
+                Some(last) => last.packed_end(),
+                None => return Ok(()),
+            };
+            let volume = part.part.volume;
+            let age = {
+                let ledger = &mut self.lock().volumes[volume.index()].ledger;
+                candidates.retain(|candidate| !ledger.in_memory(&candidate.range).is_empty());
+                ledger.compare()
+            };
+            if candidates.is_empty() {
+                continue;
+            }
+            let groups = self.groups(
+                &Decoded {
+                    member: Arc::clone(&member),
+                    part: part.part,
+                    origin,
+                    age,
+                    before: stream.let_go,
+                },
+                candidates,
+            )?;
+            let Some(last) = groups.groups.last().map(|group| group.range.end) else {
+                continue;
+            };
+            let mut chain = [0; CIPHER_BLOCK as usize];
+            if encrypted {
+                self.read_volume(volume, last - CIPHER_BLOCK, &mut chain)?;
+            }
+            #[cfg(test)]
+            super::run_once(&self.during_let_go_held);
+            let (outputs, journaled) = {
+                let mut state = self.lock();
+                if state.closed || state.is_released(volume) {
+                    return Err(journals_removed());
+                }
+                state.volumes[volume.index()].ledger.let_go_groups(groups)?
+            };
+            if outputs.is_empty() {
+                continue;
+            }
+            stream.blocks.retain(|block| {
+                let mut outputs = outputs.iter();
+                !outputs.any(|output| {
+                    output.start <= block.output.start && block.output.end <= output.end
+                })
+            });
+            *follower.from_memory.entry(volume).or_default() += journaled;
+            // What is left between them would keep the whole of the write it came with in memory.
+            let from = match stream.let_go {
+                Some(before) if before.volume == volume => before.end,
+                _ => part.part.volume_offset,
+            };
+            self.keep_in_memory(volume, from..last);
+            stream.let_go = Some(LetGoTo {
+                volume,
+                end: last,
+                chain,
+            });
+        }
+        Ok(())
+    }
+
+    // The member that `logged` is, once the volumes that have it up to `packed` are known.
+    fn streamed(
+        &self,
+        logged: &LoggedMember,
+        packed: u64,
+        known: &mut Option<Arc<MappedMember>>,
+    ) -> Option<Arc<MappedMember>> {
+        let reaches = |member: &MappedMember| {
+            let last = member.parts.last();
+            last.is_some_and(|last| last.offset + last.len >= packed)
+        };
+        if !known.as_ref().is_some_and(|member| reaches(member)) {
+            let members = self.lock().headers().members();
+            let member = members.into_iter().find(|member| {
+                let first = member.parts.first();
+                member.name == logged.name
+                    && first.is_some_and(|first| first.volume_offset == logged.data_start)
+            });
+            *known = Some(Arc::new(member?));
+        }
+        known.clone()
+    }
+
+    // Moves what is held of `range` in memory to the journal.
+    fn keep_in_memory(&self, id: VolumeId, range: Range<u64>) {
+        let held = self.lock().volumes[id.index()].ledger.in_memory(&range);
+        self.keep(id, held);
     }
 
     // The volumes the decode has read but for the first `known`, with the members in each.
@@ -288,7 +519,6 @@ impl Shared {
             .into_iter()
             .map(|id| Following {
                 id,
-                packed: 0,
                 parts: Vec::new(),
                 waits: Vec::new(),
             })
@@ -306,7 +536,6 @@ impl Shared {
             for volume in &mut following {
                 let parts = member.parts.iter();
                 for part in parts.filter(|part| part.volume == volume.id) {
-                    volume.packed += part.len;
                     if is_mapped {
                         continue;
                     }
@@ -324,10 +553,10 @@ impl Shared {
     }
 
     // Whether each file the volume can be made again from has a name that stays.
-    fn has_origins(&self, volume: &Following, log: &BlockLog, origins: &mut Origins) -> bool {
+    fn has_origins(&self, volume: &Following, follower: &mut Follower<'_>) -> bool {
         volume.parts.iter().all(|part| {
-            self.origin(part, log, origins);
-            !origins.unlinkable
+            self.origin(part, follower.log, &mut follower.origins);
+            !follower.origins.unlinkable
         })
     }
 
@@ -373,40 +602,65 @@ impl Shared {
         Some(origin)
     }
 
-    // Replaces the packed data in a volume's journal, where that saves half of it at least.
-    fn let_go_volume(
-        &self,
-        volume: &Following,
-        log: &BlockLog,
-        origins: &mut Origins,
-    ) -> io::Result<()> {
+    // Replaces a volume's journal without the packed data that is made again, where that saves
+    // half of what it has of it at least.
+    fn let_go_volume(&self, volume: &Following, follower: &mut Follower<'_>) -> io::Result<()> {
         let id = volume.id;
+        for part in &volume.parts {
+            self.let_go_held(&part.logged, follower)?;
+        }
+        let mut saved = 0;
+        if let Some(journaled) = follower.from_memory.remove(&id) {
+            saved = journaled;
+            // Its headers and the blocks that its ends cut.
+            self.keep_in_memory(id, 0..u64::MAX);
+        }
         #[cfg(test)]
         super::run_once(&self.before_let_go);
-        let seen = self.lock().volumes[id.index()].ledger.version();
-        let mut saved = 0;
+        let (age, seen) = {
+            let ledger = &mut self.lock().volumes[id.index()].ledger;
+            (ledger.compare(), ledger.version())
+        };
+        let mut journaled = saved;
         let mut let_go = Vec::new();
         for part in &volume.parts {
-            let end = part.part.offset + part.part.len;
-            let blocks = log.take(&part.logged, part.part.offset..end);
-            if !self.rebuilds_packed() {
-                continue;
-            }
-            let Some(origin) = self.origin(part, log, origins) else {
+            let MemberPart { offset, len, .. } = part.part;
+            let Some(stream) = follower.streams.get_mut(&part.logged) else {
                 continue;
             };
-            let groups = self.groups(&Decoded {
-                member: Arc::clone(&part.member),
-                part: part.part,
-                blocks,
-                origin,
-            })?;
+            let starts_before = |to| move |block: &BlockRecord| block.packed.start < to;
+            let from = stream.blocks.partition_point(starts_before(offset));
+            let to = stream.blocks.partition_point(starts_before(offset + len));
+            let blocks: Vec<_> = stream.blocks.drain(from..to).collect();
+            if !self.rebuilds_packed() {
+                return Ok(());
+            }
+            let Some(origin) = self.origin(part, follower.log, &mut follower.origins) else {
+                continue;
+            };
+            let mut candidates = candidates(&part.part, &blocks, origin.key.is_some());
+            {
+                let ledger = &self.lock().volumes[id.index()].ledger;
+                let start = part.part.volume_offset;
+                journaled += ledger.kept_len(&(start..start + len));
+                candidates.retain(|candidate| !ledger.has_let_go(&candidate.range));
+            }
+            let groups = self.groups(
+                &Decoded {
+                    member: Arc::clone(&part.member),
+                    part: part.part,
+                    origin,
+                    age,
+                    before: None,
+                },
+                candidates,
+            )?;
             saved += groups.saved();
             if !groups.groups.is_empty() {
                 let_go.push(groups);
             }
         }
-        if saved == 0 || saved < volume.packed.div_ceil(2) {
+        if saved == 0 || saved < journaled.div_ceil(2) {
             return Ok(());
         }
         #[cfg(test)]
@@ -418,10 +672,10 @@ impl Shared {
             if state.is_released(id) {
                 return Err(journals_removed());
             }
-            state.volumes[id.index()].ledger.without(seen, &let_go)?
+            state.volumes[id.index()].ledger.without(seen, let_go)?
         };
         // Written with the set's lock free, as the other volumes go on.
-        let Some(journal) = journal else {
+        let Some((let_go, journal)) = journal else {
             return Ok(());
         };
         let journal = journal.write()?;
@@ -469,24 +723,16 @@ impl Shared {
         File::open(self.out_dir.join(&origin.output))
     }
 
-    fn groups(&self, decoded: &Decoded) -> io::Result<Groups> {
-        let encrypted = decoded.origin.key.is_some();
-        let candidates = candidates(&decoded.part, &decoded.blocks, encrypted);
+    fn groups(&self, decoded: &Decoded, candidates: Vec<Candidate<'_>>) -> io::Result<Groups> {
         let output = self.open_origin(&decoded.origin)?;
         let (made, _) = crate::parallel::map_prefix(candidates, |candidate| {
             let made = self.group(decoded, &candidate, &output);
             // One that can't be made again stays, and the others go on.
             Ok::<_, std::convert::Infallible>(made.ok().flatten())
         });
-        let mut groups = Groups {
-            groups: Vec::new(),
-            records: Vec::new(),
-        };
-        for (mut group, records) in made.into_iter().flatten() {
-            let start = groups.records.len() as u64;
-            group.records = start..start + records.len() as u64;
-            groups.records.extend_from_slice(&records);
-            groups.groups.push(group);
+        let mut groups = Groups::default();
+        for (group, records) in made.into_iter().flatten() {
+            groups.add(group, &records);
         }
         Ok(groups)
     }
@@ -502,8 +748,16 @@ impl Shared {
             return Ok(None);
         };
         let mut chain = [0; CIPHER_BLOCK as usize];
+        let volume = decoded.part.volume;
+        let is_before = |before: &LetGoTo| {
+            let end = candidate.chain_at.map(|at| at + CIPHER_BLOCK);
+            before.volume == volume && Some(before.end) == end
+        };
         match (candidate.chain_at, decoded.member.encryption) {
-            (Some(at), Some(_)) => self.read_volume(decoded.part.volume, at, &mut chain)?,
+            (Some(at), Some(_)) => match decoded.before.filter(is_before) {
+                Some(before) => chain = before.chain,
+                None => self.read_volume(volume, at, &mut chain)?,
+            },
             (None, Some(MemberEncryption::Rar50 { iv, .. })) => chain = iv,
             _ => {}
         }
@@ -519,6 +773,7 @@ impl Shared {
         let group = Group {
             origin: Arc::clone(&decoded.origin),
             range: candidate.range.clone(),
+            age: decoded.age,
             output: from,
             crc: crc32(&contents),
             last_length: first.last_length,
@@ -527,7 +782,7 @@ impl Shared {
             records: 0..0,
         };
         let mut received = vec![0; len_of(&group.range) as usize];
-        self.read_volume(decoded.part.volume, group.range.start, &mut received)?;
+        self.read_volume(volume, group.range.start, &mut received)?;
         let same = self.make_again(&group, &records, &contents)? == received;
         Ok(same.then_some((group, records)))
     }
@@ -587,20 +842,22 @@ impl Shared {
         crate::parallel::map_prefix(groups, |group| self.rebuild(&journal, &group).map(drop));
     }
 
-    /// The groups an earlier run left in the journal of `id` at `payloads`, but for those whose
-    /// file no longer has what they were decoded to.
-    pub(super) fn groups_left(&self, id: VolumeId, payloads: &[Range<u64>]) -> Vec<Group> {
-        let mut left = Vec::new();
-        for at in payloads {
-            let payload = self.lock().volumes[id.index()].ledger.payload(at);
-            let groups = payload.ok().and_then(|payload| {
-                let groups = Groups::from_payload(&payload, at.start)?;
-                Some(groups)
-            });
-            left.extend(groups.into_iter().flatten());
-        }
-        left.retain(|group| self.contents_of(group).is_ok());
-        left
+    /// The groups an earlier run left in the journal of `id`, by where each of `payloads` starts,
+    /// but for those whose file no longer has what they were decoded to.
+    pub(super) fn groups_left(
+        &self,
+        id: VolumeId,
+        payloads: Vec<Range<u64>>,
+    ) -> HashMap<u64, Vec<Group>> {
+        let left = payloads.into_iter().map(|at| {
+            let payload = self.lock().volumes[id.index()].ledger.payload(&at);
+            let groups = payload.ok();
+            let groups = groups.and_then(|payload| Groups::from_payload(&payload, at.start));
+            let mut groups = groups.unwrap_or_default();
+            groups.retain(|group| self.contents_of(group).is_ok());
+            (at.start, groups)
+        });
+        left.collect()
     }
 
     // What the blocks of `group` decoded to, if its file still has that.

@@ -173,6 +173,19 @@ impl Hold {
         runs
     }
 
+    /// What is held of `range` in memory.
+    pub(super) fn in_memory(&self, range: &Range<u64>) -> Vec<(Range<u64>, Run)> {
+        let mut runs = self.runs.overlapping(range);
+        runs.retain(|(_, run)| matches!(run.data, Data::Memory(..)));
+        runs
+    }
+
+    /// Whether anything held of `range` is newer than `age`.
+    pub(super) fn has_newer(&self, range: &Range<u64>, age: Age) -> bool {
+        let runs = self.runs.overlapping(range);
+        runs.iter().any(|(_, run)| run.age > age)
+    }
+
     /// `range` cut into held runs, and gaps as `None`.
     pub(super) fn pieces(&self, range: Range<u64>) -> Vec<(Range<u64>, Option<Run>)> {
         self.runs.pieces(range)

@@ -129,6 +129,8 @@ pub struct MappedStatus {
     /// again. That can't name a volume not added yet, so it adds them all first, and those of a
     /// RAR 1.3 to 2.x set with their size, as without it they are only read once finished.
     pub held: u64,
+    /// Bytes in memory, which [`set_hold_budget`](MappedExtraction::set_hold_budget) limits.
+    pub memory: u64,
     /// `None` until [`extract_rest`](MappedExtraction::extract_rest) is called, and once it fails, as it then starts over.
     pub rest: Option<RestStatus>,
 }
@@ -233,6 +235,9 @@ struct Shared {
     // Between making a volume's packed data again and its journal letting go of it.
     #[cfg(test)]
     during_let_go: Interruption,
+    // Between making held data again and letting go of it.
+    #[cfg(test)]
+    during_let_go_held: Interruption,
 }
 
 #[cfg(test)]
@@ -498,6 +503,8 @@ impl MappedExtraction {
                 before_let_go: Mutex::default(),
                 #[cfg(test)]
                 during_let_go: Mutex::default(),
+                #[cfg(test)]
+                during_let_go_held: Mutex::default(),
             }),
         })
     }
@@ -616,7 +623,8 @@ impl MappedExtraction {
 
     /// Holds at most `bytes` of parked bytes in memory, spilling the rest to the journals once the set
     /// has stopped for [`extract_rest`](Self::extract_rest), and before that to a scratch
-    /// file beside the journals; 256 MiB unless set.
+    /// file beside the journals; 256 MiB unless set. Lowering it spills nothing until more is
+    /// written.
     pub fn set_hold_budget(&self, bytes: u64) {
         self.shared
             .budget
@@ -640,9 +648,13 @@ impl MappedExtraction {
     /// members have it, and it takes several times the CPU time their decoding does.
     ///
     /// It lets go of each volume as the decode is past it, so the journals shrink as the file
-    /// grows. Turned off while that goes on, as when a repair will need the volumes, it stops
-    /// there. A decode that fails leaves what it had of a file with the temporary outputs, for
-    /// the volumes to read back from, and the next one first puts all it let go of back.
+    /// grows, and of what is still in memory about 1 MiB at a time, which is then never written.
+    /// So a small [hold budget](Self::set_hold_budget) saves most of the writes, if the decode
+    /// keeps up with what arrives.
+    ///
+    /// Turned off while that goes on, as when a repair will need the volumes, it stops there. A
+    /// decode that fails leaves what it had of a file with the temporary outputs, for the
+    /// volumes to read back from, and the next one first puts all it let go of back.
     pub fn set_rebuild_packed(&self, rebuild_packed: bool) {
         self.shared
             .rebuild_packed
@@ -1001,7 +1013,8 @@ impl MappedVolume {
         self.shared.lock().volume_len(self.id)
     }
 
-    /// Sets the volume's size, once.
+    /// Sets the volume's size, once. A RAR 5 volume whose size is known is decoded as its data
+    /// comes, without waiting for its last headers.
     pub fn set_size(&self, size: u64) -> crate::Result<()> {
         let _landed = Landed(&self.shared);
         let mut todo = Todo::default();
@@ -1472,7 +1485,7 @@ impl Shared {
         for id in volumes {
             let len = shared.lock().volume_len(id);
             let missing = Missing::Fail(Arc::clone(gap));
-            let archive = Self::read_volume_archive(shared, id, len, missing)?;
+            let archive = Self::read_volume_archive(shared, id, len, missing, false)?;
             let position = shared.lock().map.position(id).or(archive.volume_index());
             let position = position.ok_or(Error::InvalidArgument(
                 "a volume's place in the set is unknown",
@@ -1491,9 +1504,11 @@ impl Shared {
         id: VolumeId,
         len: u64,
         missing: Missing,
+        to_split_member: bool,
     ) -> crate::Result<crate::Archive> {
         let options = crate::ArchiveReadOptions {
             password: shared.password.as_ref().map(Password::bytes),
+            to_split_member,
             ..Default::default()
         };
         let reader = VolumeReader {
@@ -1630,14 +1645,12 @@ impl Shared {
             Record::Rebuilt(at) => Some(at.clone()),
             _ => None,
         });
-        let let_go = self.groups_left(id, &let_go.collect::<Vec<_>>());
+        let let_go = self.groups_left(id, let_go.collect());
         let mut todo = Todo::default();
         {
             let mut state = self.lock();
             let volume = &mut state.volumes[id.index()];
-            let furthest = volume.ledger.has_let_go(let_go);
-            volume.furthest = volume.furthest.max(furthest);
-            volume.furthest = volume.furthest.max(volume.ledger.replay(records));
+            volume.furthest = volume.furthest.max(volume.ledger.replay(records, let_go));
             state.settle(self, &mut todo);
             let parked = state.volumes[id.index()].ledger.parked(&(0..u64::MAX));
             for range in parked {
@@ -3417,6 +3430,7 @@ impl State {
             stop: self.map.stop(),
             left_out: self.left_out(),
             held: self.held(),
+            memory: self.memory(),
             rest: self.rest.as_ref().map(Rest::status),
         }
     }

@@ -3032,6 +3032,7 @@ fn parse_archive_blocks(
 
     let mut blocks = Vec::new();
     let mut truncation = None;
+    let mut is_all_wanted = false;
     // Keys attach after the walk so distinct salts can derive side by side; a
     // header error found later still loses to an earlier member's key error.
     let mut crypto_headers = Vec::new();
@@ -3199,8 +3200,13 @@ fn parse_archive_blocks(
             match parsed.block.header_type {
                 HEAD_FILE => {
                     if let Some(file) = file_header(&parsed)? {
+                        let goes_on = options.to_split_member && file.is_split_after();
                         crypto_headers.push((blocks.len(), pos));
                         blocks.push(Block::File(file));
+                        if goes_on {
+                            is_all_wanted = true;
+                            break;
+                        }
                     } else {
                         salvage.lost = true;
                     }
@@ -3237,7 +3243,8 @@ fn parse_archive_blocks(
     attach_crypto(&mut blocks, &crypto_headers, options, key_cache)?;
     walked?;
 
-    if truncation.is_none() && !matches!(blocks.last(), Some(Block::End(_))) {
+    let has_end = matches!(blocks.last(), Some(Block::End(_)));
+    if truncation.is_none() && !has_end && !is_all_wanted {
         // Every RAR 5 archive ends in an end block, so the file stops at a
         // block boundary before it. When the locator puts a quick-open or
         // recovery block exactly there, that block is what is missing. When it

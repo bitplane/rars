@@ -132,6 +132,8 @@ pub(crate) struct MappedStatus {
     #[pyo3(get)]
     held: u64,
     #[pyo3(get)]
+    memory: u64,
+    #[pyo3(get)]
     rest: Option<Py<MappedRestStatus>>,
 }
 
@@ -235,6 +237,13 @@ impl MappedExtraction {
         self.with(py, |_| Ok(()))?;
         let extracted = py.detach(|| self.extraction.extract_rest());
         Ok(extracted.map_err(map_error)?.paths)
+    }
+
+    fn set_hold_budget(&self, py: Python<'_>, hold_budget: u64) -> PyResult<()> {
+        self.with(py, |extraction| {
+            extraction.set_hold_budget(hold_budget);
+            Ok(())
+        })
     }
 
     fn set_rebuild_packed(&self, py: Python<'_>, rebuild_packed: bool) -> PyResult<()> {
@@ -581,6 +590,7 @@ impl MappedExtraction {
             stop,
             left_out,
             held: status.held,
+            memory: status.memory,
             rest,
         })
     }

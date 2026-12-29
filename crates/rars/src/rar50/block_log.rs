@@ -1,7 +1,6 @@
 use crate::codec::rar50::rebuild::BlockRecord;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -33,6 +32,8 @@ pub(crate) struct LoggedMember {
 struct LoggedBlocks {
     coding_version: u8,
     blocks: VecDeque<BlockRecord>,
+    // How far in its packed data blocks were taken.
+    taken: u64,
     // How much of its output is in its file.
     written: u64,
 }
@@ -113,7 +114,8 @@ impl BlockLog {
                     .blocks
                     .partition_point(|block| block.packed.end <= packed);
                 let after = logged.blocks.get(to);
-                after.is_some_and(|after| after.output.start <= logged.written)
+                logged.taken > packed
+                    || after.is_some_and(|after| after.output.start <= logged.written)
             })
     }
 
@@ -121,16 +123,31 @@ impl BlockLog {
         self.lock().outputs.get(name).cloned()
     }
 
-    /// Takes the records of the blocks that start in `packed` of the packed data of `member`.
-    pub(crate) fn take(&self, member: &LoggedMember, packed: Range<u64>) -> Vec<BlockRecord> {
+    /// The members with blocks to [take](Self::take_written).
+    pub(crate) fn written(&self) -> Vec<LoggedMember> {
+        let logged = self.lock();
+        let written = logged.members.iter().filter(|(_, logged)| {
+            let first = logged.blocks.front();
+            first.is_some_and(|block| block.output.end <= logged.written)
+        });
+        written.map(|(member, _)| member.clone()).collect()
+    }
+
+    /// Takes the records of the blocks of `member` whose output is in its file.
+    pub(crate) fn take_written(&self, member: &LoggedMember) -> Vec<BlockRecord> {
         let mut logged = self.lock();
         let Some(logged) = logged.members.get_mut(member) else {
             return Vec::new();
         };
-        let starts_before = |to| move |block: &BlockRecord| block.packed.start < to;
-        let from = logged.blocks.partition_point(starts_before(packed.start));
-        let to = logged.blocks.partition_point(starts_before(packed.end));
-        logged.blocks.drain(from..to).collect()
+        let written = logged.written;
+        let to = logged
+            .blocks
+            .partition_point(|block| block.output.end <= written);
+        let taken: Vec<_> = logged.blocks.drain(..to).collect();
+        if let Some(last) = taken.last() {
+            logged.taken = last.packed.end;
+        }
+        taken
     }
 
     /// `None` for a member that was not streamed.
@@ -206,15 +223,15 @@ impl Write for LoggedWriter<'_> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_member_is_past_what_its_file_has_and_gives_each_volume_its_own_records() {
-        let log = Arc::new(BlockLog::default());
-        let member = LoggedMember {
+    fn clip() -> LoggedMember {
+        LoggedMember {
             name: b"clip".to_vec(),
             data_start: 50,
-        };
-        let mut file = Vec::new();
-        let mut writer = log.begin(member.clone(), 0, &mut file);
+        }
+    }
+
+    // Four, of 100 packed bytes and 1,000 of output each.
+    fn record_blocks(writer: &LoggedWriter<'_>) {
         let mut record = writer.records();
         for index in 0..4 {
             record(BlockRecord {
@@ -224,6 +241,14 @@ mod tests {
                 bytes: Vec::new(),
             });
         }
+    }
+
+    #[test]
+    fn a_member_is_past_what_its_file_has() {
+        let (log, member) = (Arc::new(BlockLog::default()), clip());
+        let mut file = Vec::new();
+        let mut writer = log.begin(member.clone(), 0, &mut file);
+        record_blocks(&writer);
         // The block that ends past 150 starts at 1,000 in the file.
         writer.write_all(&[0; 999]).unwrap();
         assert!(!log.is_past(&member, 150));
@@ -237,14 +262,30 @@ mod tests {
         assert!(!log.is_past(&member, 400));
         log.placed(b"clip");
         assert!(log.is_past(&member, 400));
+    }
 
-        let starts = |packed| {
-            let taken = log.take(&member, packed).into_iter();
+    #[test]
+    fn blocks_are_taken_once_their_output_is_written_and_stay_past() {
+        let (log, member) = (Arc::new(BlockLog::default()), clip());
+        let mut file = Vec::new();
+        let mut writer = log.begin(member.clone(), 0, &mut file);
+        record_blocks(&writer);
+        let starts = || {
+            let taken = log.take_written(&member).into_iter();
             taken.map(|block| block.packed.start).collect::<Vec<_>>()
         };
-        assert_eq!(starts(150..400), [200, 300]);
-        assert_eq!(starts(0..150), [0, 100]);
-        assert_eq!(starts(0..400), []);
+        writer.write_all(&[0; 999]).unwrap();
+        assert_eq!((log.written(), starts()), (vec![], vec![]));
+        writer.write_all(&[0; 1001]).unwrap();
+        assert_eq!(log.written(), std::slice::from_ref(&member));
+        assert_eq!(starts(), [0, 100]);
+        assert_eq!((log.written(), starts()), (vec![], vec![]));
+        assert!(log.is_past(&member, 150));
+        assert!(log.is_past(&member, 199));
+        assert!(!log.is_past(&member, 300));
+        writer.write_all(&[0; 2000]).unwrap();
+        assert_eq!(starts(), [200, 300]);
+        assert!(!log.is_past(&member, 400));
     }
 
     #[test]
