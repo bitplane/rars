@@ -653,7 +653,7 @@ impl MappedVolume {
             .map_err(map_error)
     }
 
-    /// The object stays open, as libpar2 may write through it later.
+    /// The object stays open, as native code may write through its capsule later.
     fn close(&self, py: Python<'_>) {
         py.detach(|| self.target.open(core::MappedVolume::close));
     }
