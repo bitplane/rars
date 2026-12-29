@@ -1,6 +1,7 @@
-//! The encoders' bit writer: bits most significant first, gathered in a word
-//! and moved to the bytes a word at a time.
+//! The bit writer of the encoders and of rebuilt blocks: bits most significant
+//! first, gathered in a word and moved to the bytes a word at a time.
 
+#[cfg(any(test, feature = "write"))]
 use super::workspace::{Allowance, Buffer};
 use super::Error;
 
@@ -27,6 +28,7 @@ impl ByteSink for Vec<u8> {
     }
 }
 
+#[cfg(any(test, feature = "write"))]
 impl ByteSink for Buffer<u8> {
     fn try_extend(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.extend_from_slice(bytes)
@@ -214,6 +216,7 @@ impl<S: ByteSink> BitWriter<S> {
     }
 }
 
+#[cfg(any(test, feature = "write"))]
 impl BitWriter<Buffer<u8>> {
     pub(crate) fn with_allowance(allowance: &Allowance) -> Self {
         Self::new(Buffer::new(allowance))

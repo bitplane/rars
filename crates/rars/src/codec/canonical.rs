@@ -128,6 +128,17 @@ impl Huffman {
         Ok(())
     }
 
+    /// Each symbol with its code and the code's length.
+    pub(super) fn codes(&self) -> impl Iterator<Item = (usize, u16, usize)> + '_ {
+        (1..=15).flat_map(move |len| {
+            let first = self.first_index[len];
+            let symbols = &self.symbols[first..first + usize::from(self.counts[len])];
+            (self.first_code[len]..)
+                .zip(symbols)
+                .map(move |(code, &symbol)| (symbol, code, len))
+        })
+    }
+
     pub(super) fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             symbols: Buffer::copied(&self.symbols, &self.symbols.allowance())?,

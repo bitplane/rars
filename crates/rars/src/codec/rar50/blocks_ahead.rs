@@ -87,6 +87,8 @@ pub(super) struct Batch {
     pub(super) algorithm_version: u8,
     // The tables in effect before the first block, if it needs them.
     inherited: Option<Tables>,
+    // Each block's record once it is decoded, when they are wanted.
+    records: Option<Mutex<Vec<Option<Vec<u8>>>>>,
     turn: Mutex<Turn>,
     ready: Condvar,
 }
@@ -101,9 +103,15 @@ impl Batch {
             blocks,
             algorithm_version,
             inherited,
+            records: None,
             turn: Mutex::new(Turn::Queued),
             ready: Condvar::new(),
         }
+    }
+
+    fn recording(mut self, recording: bool) -> Self {
+        self.records = recording.then(Mutex::default);
+        self
     }
 
     /// Decodes blocks from `index` on until one does not end cleanly.
@@ -121,8 +129,8 @@ impl Batch {
                 Ok(entered) => entered,
                 Err(error) => return (index, Stop::Failed(error)),
             };
-            ops.begin_block();
-            let stop = ops.decode(&entered, &block.payload, bit_pos, block.header.payload_bits);
+            ops.begin_block(bit_pos);
+            let stop = self.decode_block(index, ops, &entered, bit_pos);
             tables.push(entered);
             if !matches!(stop, Stop::BlockEnd) {
                 return (index, stop);
@@ -131,9 +139,30 @@ impl Batch {
         (self.blocks.len() - 1, Stop::BlockEnd)
     }
 
+    /// Decodes block `index` from `bit_pos` on.
+    fn decode_block(
+        &self,
+        index: usize,
+        ops: &mut BlockOps,
+        tables: &ReaderTables,
+        bit_pos: usize,
+    ) -> Stop {
+        let block = &self.blocks[index];
+        let stop = ops.decode(tables, &block.payload, bit_pos, block.header.payload_bits);
+        if let (Stop::BlockEnd, Some(records), Some(marks)) = (&stop, &self.records, &ops.marks) {
+            lock(records).push(marks.record(block, tables));
+        }
+        stop
+    }
+
     fn decode(&self, spare: &Spare) -> Decoded {
         let mut ops = spare.ops();
         let mut tables = Vec::with_capacity(self.blocks.len());
+        if let Some(records) = &self.records {
+            // A turn that unwound leaves its own.
+            lock(records).clear();
+            ops.marks.get_or_insert_default();
+        }
         let (index, stop) = self.decode_from(spare, 0, &mut ops, &mut tables);
         Decoded {
             ops,
@@ -194,6 +223,7 @@ struct Scan<'a, R> {
     inherited: Option<Tables>,
     // The newest block with tables, which only its batch's decoder has parsed.
     unparsed: Option<(Arc<Batch>, usize)>,
+    recording: bool,
     done: bool,
 }
 
@@ -228,11 +258,9 @@ impl<R: Read> Scan<'_, R> {
             }
         }
         let newest_tables = blocks.iter().rposition(|block| block.header.has_tables);
-        let batch = Arc::new(Batch::new(
-            blocks,
-            self.algorithm_version,
-            self.inherited.clone(),
-        ));
+        let batch = Batch::new(blocks, self.algorithm_version, self.inherited.clone())
+            .recording(self.recording);
+        let batch = Arc::new(batch);
         if let Some(index) = newest_tables {
             self.unparsed = Some((Arc::clone(&batch), index));
         }
@@ -370,13 +398,7 @@ fn replay_lists<E: From<Error>>(
         (index, stop) = match stop {
             Stop::Failed(error) => break Err(error.into()),
             Stop::Full(bit_pos) => {
-                let block = &batch.blocks[index];
-                let stop = ops.decode(
-                    &tables[tables.len() - 1],
-                    &block.payload,
-                    bit_pos,
-                    block.header.payload_bits,
-                );
+                let stop = batch.decode_block(index, &mut ops, &tables[tables.len() - 1], bit_pos);
                 (index, stop)
             }
             Stop::BlockEnd if index + 1 == batch.blocks.len() => break Ok(()),
@@ -428,6 +450,7 @@ impl ReaderState {
             allowance: output.ring.allowance(),
             inherited: reached_tables.clone(),
             unparsed: None,
+            recording: output.recording.is_some(),
             done: false,
         };
         let spare = Spare::default();
@@ -467,6 +490,16 @@ impl ReaderState {
                     },
                 );
                 replayed?;
+                if let (Some(recorder), Some(records), Some(recording), None) = (
+                    &mut self.recorder,
+                    &batch.records,
+                    &mut output.recording,
+                    &output.failed,
+                ) {
+                    let records = std::mem::take(&mut *lock(records));
+                    let blocks = batch.blocks[..reached].iter().zip(records);
+                    recorder.add(blocks, recording, output.written);
+                }
                 if output.written() >= output_size {
                     let mut rest = enter_blocks_past_declared(
                         &batch.blocks[reached..],

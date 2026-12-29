@@ -1,7 +1,7 @@
 //! RAR compression codecs, filters, PPMd, and RARVM components used by `rars`.
 
 mod bit_reader;
-#[cfg(any(test, feature = "write"))]
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
 mod bit_writer;
 #[cfg(feature = "write")]
 pub(crate) mod byte_stats;

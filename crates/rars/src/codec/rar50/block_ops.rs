@@ -4,6 +4,7 @@ use super::super::lz_copy::{ring_copy, stride_copy, COPY_WIDTH};
 use super::one_pass::{
     self, copy_from_before, decode_symbol, Lane, CODE_BITS, FAR_SLOT_BITS, LENGTH_EXTRA_BITS,
 };
+use super::rebuild::Marks;
 use super::{
     distance_from_slot_parts, distance_slot_width, length_bonus, length_from_slot_parts,
     length_slot_extra_bits, new_match, read_filter_record, BitReader, Buffer, DecodedChunk, Error,
@@ -118,18 +119,26 @@ pub(super) struct BlockOps {
     literals: Vec<u8>,
     // Judged at replay, where the output position is known.
     filters: Vec<FilterRecord>,
+    // Kept while the blocks are recorded.
+    pub(super) marks: Option<Marks>,
 }
 
 impl BlockOps {
     pub(super) fn clear(&mut self) {
+        if let Some(marks) = &mut self.marks {
+            marks.lower_count(self.literals.len());
+        }
         self.ops.clear();
         self.literals.clear();
         self.filters.clear();
     }
 
-    /// Marks where the next block's operations start.
-    pub(super) fn begin_block(&mut self) {
+    /// Marks where the next block's operations start. Its symbols start at `bit_pos`.
+    pub(super) fn begin_block(&mut self, bit_pos: usize) {
         self.ops.push(Op::new(BLOCK, 0, 0));
+        if let Some(marks) = &mut self.marks {
+            marks.begin_block(bit_pos, self.literals.len());
+        }
     }
 
     /// Appends a block's operations from `bit_pos` on.
@@ -141,7 +150,11 @@ impl BlockOps {
         payload_bits: usize,
     ) -> Stop {
         let mut run_start = self.literals.len();
-        let decoded = self.decode_symbols(tables, payload, bit_pos, payload_bits, &mut run_start);
+        let decoded = if self.marks.is_some() {
+            self.decode_symbols::<true>(tables, payload, bit_pos, payload_bits, &mut run_start)
+        } else {
+            self.decode_symbols::<false>(tables, payload, bit_pos, payload_bits, &mut run_start)
+        };
         // Literals no operation carried replay on their own, before any failure.
         let run = self.literals.len() - run_start;
         if run != 0 {
@@ -166,7 +179,15 @@ impl BlockOps {
         *run_start = self.literals.len();
     }
 
-    fn decode_symbols(
+    /// Notes the symbol that starts at `bits`.
+    #[inline(always)]
+    fn mark<const MARK: bool>(&mut self, bits: &BitReader<'_>) {
+        if let Some(marks) = self.marks.as_mut().filter(|_| MARK) {
+            marks.push(bits.position(), self.literals.len());
+        }
+    }
+
+    fn decode_symbols<const MARK: bool>(
         &mut self,
         tables: &ReaderTables,
         payload: &[u8],
@@ -180,7 +201,7 @@ impl BlockOps {
             if self.ops.len() >= MAX_OPS || self.literals.len() >= MAX_LITERALS {
                 return Ok(Some(bits.position()));
             }
-            self.decode_fast(tables, &mut bits, fast_end, payload_bits, run_start);
+            self.decode_fast::<MARK>(tables, &mut bits, fast_end, payload_bits, run_start);
             // The region hands back the symbol it could not take, or stops at a limit.
             if bits.position() >= payload_bits
                 || self.ops.len() >= MAX_OPS
@@ -188,7 +209,11 @@ impl BlockOps {
             {
                 continue;
             }
+            let first = bits;
             let symbol = tables.main.decode(&mut bits)?;
+            if symbol > 255 {
+                self.mark::<MARK>(&first);
+            }
             match symbol {
                 0..=255 => {
                     self.literals.push(symbol as u8);
@@ -221,7 +246,7 @@ impl BlockOps {
 
     /// [`one_pass::decode`]'s bounds-free reads, so the workers keep ahead of the replay.
     #[inline(always)]
-    fn decode_fast(
+    fn decode_fast<const MARK: bool>(
         &mut self,
         tables: &ReaderTables,
         bits: &mut BitReader<'_>,
@@ -245,7 +270,10 @@ impl BlockOps {
                     self.literals.push(symbol as u8);
                     self.literal_bursts(tables, &mut b, payload_bits);
                 }
-                257 => self.push(run_start, REPEAT_LAST, 0, 0),
+                257 => {
+                    self.mark::<MARK>(&first);
+                    self.push(run_start, REPEAT_LAST, 0, 0);
+                }
                 258..=261 => {
                     b.ensure(CODE_BITS + LENGTH_EXTRA_BITS);
                     let Some(slot) = decode_symbol(&tables.length, &mut b) else {
@@ -254,6 +282,7 @@ impl BlockOps {
                     };
                     let extra = b.take(u32::from(length_slot_extra_bits(slot)));
                     let length = length_from_slot_parts(slot, extra);
+                    self.mark::<MARK>(&first);
                     self.push(run_start, REPEAT, length, symbol - 258);
                 }
                 262.. => {
@@ -282,6 +311,7 @@ impl BlockOps {
                         u64::from(b.take(count as u32))
                     };
                     let distance = distance_from_slot_parts(slot, count, extra);
+                    self.mark::<MARK>(&first);
                     self.push(run_start, MATCH, length + length_bonus(distance), distance);
                 }
                 // A filter's record is read by the checked loop.
@@ -408,6 +438,9 @@ impl BlockOps {
                     BLOCK => {
                         reached.blocks += 1;
                         reached.symbols = 0;
+                        if let Some(recording) = &mut output.recording {
+                            recording.begin_block(output.written, last_length);
+                        }
                     }
                     tag => unreachable!("operation tag {tag}"),
                 }
