@@ -418,9 +418,7 @@ fn a_write_just_before_a_journal_lets_go_keeps_the_journal() {
     assert!(set.journal_len(1) * 3 < volumes[1].len() as u64);
 }
 
-#[test]
-fn what_a_late_write_changed_is_not_let_go_of() {
-    let set = video_set("mapped-rebuilt-changed-volume", 700_000, |builder| builder);
+fn assert_a_late_change_stays(case: &str, set: Set) {
     let (extraction, mapped) = open_rebuilding(&set);
     set.write(&mapped, &pieces(&set.volumes, 70_000));
     let mut volumes = set.volumes.clone();
@@ -431,7 +429,23 @@ fn what_a_late_write_changed_is_not_let_go_of() {
     }));
     extraction.extract_rest().unwrap();
 
-    assert_reads_back_whole(&volumes, &mapped, "late");
+    assert_reads_back_whole(&volumes, &mapped, case);
+    assert!(journals_len(&set) * 3 < volumes_len(&set), "{case}");
+}
+
+#[test]
+fn what_a_late_write_changed_is_not_let_go_of() {
+    let set = video_set("mapped-rebuilt-changed-volume", 700_000, |builder| builder);
+    assert_a_late_change_stays("late", set);
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn ciphertext_a_late_write_changed_is_not_let_go_of() {
+    let set = video_set("mapped-rebuilt-changed-cipher", 700_000, |builder| {
+        builder.password(Some(PASSWORD.to_vec()))
+    });
+    assert_a_late_change_stays("late ciphertext", set.with_password(PASSWORD));
 }
 
 #[test]

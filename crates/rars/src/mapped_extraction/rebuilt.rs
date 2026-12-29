@@ -197,6 +197,11 @@ pub(super) fn with_earlier(
     groups
 }
 
+enum Crypt {
+    Encrypt,
+    Decrypt,
+}
+
 type Rebuilt = (Arc<Group>, Arc<Vec<u8>>);
 
 /// The groups last made again.
@@ -783,7 +788,9 @@ impl Shared {
         };
         let mut received = vec![0; len_of(&group.range) as usize];
         self.read_volume(volume, group.range.start, &mut received)?;
-        let same = self.make_again(&group, &records, &contents)? == received;
+        // Many blocks can be decrypted at once, and only one encrypted.
+        self.crypt(Crypt::Decrypt, &group, &mut received)?;
+        let same = Self::make_packed(&group, &records, &contents)? == received;
         Ok(same.then_some((group, records)))
     }
 
@@ -874,7 +881,8 @@ impl Shared {
         Ok(contents)
     }
 
-    fn make_again(&self, group: &Group, records: &[u8], contents: &[u8]) -> io::Result<Vec<u8>> {
+    // The packed data of `group`, before any encryption.
+    fn make_packed(group: &Group, records: &[u8], contents: &[u8]) -> io::Result<Vec<u8>> {
         let malformed = || io::Error::new(io::ErrorKind::InvalidData, "a journal is malformed");
         let mut rest = records;
         let mut packed = Vec::new();
@@ -896,31 +904,40 @@ impl Shared {
         }
         packed.truncate(end);
         packed.drain(..group.skip);
-        if let Some((salt, kdf_count)) = group.origin.key {
-            self.encrypt(&mut packed, salt, kdf_count, group.chain)?;
-        }
+        Ok(packed)
+    }
+
+    fn make_again(&self, group: &Group, records: &[u8], contents: &[u8]) -> io::Result<Vec<u8>> {
+        let mut packed = Self::make_packed(group, records, contents)?;
+        self.crypt(Crypt::Encrypt, group, &mut packed)?;
         Ok(packed)
     }
 
     #[cfg(feature = "encryption")]
-    fn encrypt(
-        &self,
-        data: &mut [u8],
-        salt: [u8; 16],
-        kdf_count: u8,
-        chain: [u8; 16],
-    ) -> io::Result<()> {
+    fn crypt(&self, way: Crypt, group: &Group, data: &mut [u8]) -> io::Result<()> {
+        use crate::stored_copy::CbcDecrypt;
+
+        let Some((salt, kdf_count)) = group.origin.key else {
+            return Ok(());
+        };
         let password = self.password.as_ref();
         let password = password.ok_or_else(|| io::Error::other(crate::Error::NeedPassword))?;
         let keys = self.keys.rar50(password.bytes(), salt, kdf_count);
         let key = keys.map_err(io::Error::other)?.key;
-        crate::crypto::rar50::Rar50Cipher::new(key, chain).encrypt_from(chain, data);
+        let cipher = crate::crypto::rar50::Rar50Cipher::new(key, group.chain);
+        match way {
+            Crypt::Encrypt => cipher.encrypt_from(group.chain, data),
+            Crypt::Decrypt => cipher.decrypt_from(group.chain, data),
+        }
         Ok(())
     }
 
     #[cfg(not(feature = "encryption"))]
-    fn encrypt(&self, _: &mut [u8], _: [u8; 16], _: u8, _: [u8; 16]) -> io::Result<()> {
-        Err(io::Error::other(crate::Error::NeedPassword))
+    fn crypt(&self, _: Crypt, group: &Group, _: &mut [u8]) -> io::Result<()> {
+        match group.origin.key {
+            Some(_) => Err(io::Error::other(crate::Error::NeedPassword)),
+            None => Ok(()),
+        }
     }
 
     /// Puts back in the journals all that was let go of, before a file it is made from goes.
