@@ -895,7 +895,9 @@ class MappedExtraction:
     RAR 5 members too large to decode in memory have it, and it takes several times the CPU
     time their decoding does. A decode that fails leaves what it had of a file with the
     temporary outputs, for the volumes to read back from, until the next or
-    `close(remove=True)`. `set_rebuild_packed()` changes the setting.
+    `close(remove=True)`. What is held in memory as it is decoded is let go of too, and never
+    written, so with the decode keeping up a small `hold_budget` saves most of the writes.
+    `set_rebuild_packed()` changes the setting.
 
     `password` decrypts AES-encrypted members and headers. Without it, or with one a RAR 5
     check value refuses, a header-encrypted set stops with `MappedStopKind.HEADER_ENCRYPTION`
@@ -949,6 +951,9 @@ class MappedExtraction:
 
         Where a file or link goes may hold it already, from before a restart. One that is the
         same is kept, its path returned with the others, and any other is an error."""
+    def set_hold_budget(self, hold_budget: int) -> None:
+        """Sets `hold_budget`, as when several sets share one limit. Lowering it spills nothing
+        until more is written."""
     def set_rebuild_packed(self, rebuild_packed: bool) -> None:
         """Sets `rebuild_packed`. Turned off while `extract_rest()` is under way, as when a
         repair will need the volumes, no journal lets go of any more; what one has let go of
@@ -1127,6 +1132,9 @@ class MappedStatus:
         `hold_budget`, but goes on fetching what is `needed`, or neither moves again. That
         can't name a volume not added yet, so add them all first, and those of a RAR 1.3 to
         2.x set with their `size`, as without it they are only read after `finish()`."""
+    @property
+    def memory(self) -> int:
+        """Bytes in memory, which `hold_budget` limits."""
     @property
     def rest(self) -> MappedRestStatus | None:
         """None until `extract_rest()` is called, and once it fails, as it then starts over."""

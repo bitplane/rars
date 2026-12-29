@@ -541,6 +541,46 @@ def test_a_set_told_to_rebuild_packed_data_keeps_small_journals_that_read_back_w
     assert list((tmp_path / "admin").iterdir()) == []
 
 
+def test_held_data_is_let_go_of_as_it_is_decoded_and_never_journaled(tmp_path):
+    clip = barely_compressible()
+    volumes, names = build(tmp_path, [("clip.mkv", clip)], level=1, volume_size=4 << 20)
+    extraction = rars.MappedExtraction(
+        tmp_path / "out",
+        tmp_path / "admin",
+        hold_budget=0,
+        keep_journals=True,
+        rebuild_packed=True,
+    )
+    mapped = [extraction.volume(tmp_path / name, size=len(data)) for name, data in zip(names, volumes)]
+    items = pieces(volumes, 700_000, 5)
+    items.sort(key=lambda item: item[:2])
+    write_all(mapped, items[:1])
+    assert extraction.status().memory == 0
+    extraction.set_hold_budget(100 << 20)
+    write_all(mapped, items[1:-1])
+    held = extraction.status().memory
+    assert held == sum(len(data) for _, _, data in items[1:-1])
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        extracting = pool.submit(extraction.extract_rest)
+        try:
+            deadline = time.monotonic() + 60
+            while extraction.status().memory > held / 2:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+        finally:
+            write_all(mapped, items[-1:])
+        extracting.result()
+    assert (tmp_path / "out" / "clip.mkv").read_bytes() == clip
+    assert extraction.status().memory == 0
+    kept = sum(path.stat().st_size for path in (tmp_path / "admin").iterdir())
+    assert kept * 5 < sum(map(len, volumes))
+    for volume, data in zip(mapped, volumes):
+        assert read_back_reverse(volume, len(data)) == data
+    extraction.close(remove=True)
+    with pytest.raises(ValueError):
+        extraction.set_hold_budget(0)
+
+
 def test_a_set_told_not_to_rebuild_packed_data_any_more_keeps_its_journals(tmp_path):
     clip = barely_compressible()
     volumes, names = build(tmp_path, [("clip.mkv", clip)], level=1, volume_size=4 << 20)
