@@ -532,7 +532,7 @@ impl SplitWalk<'_, '_, '_> {
     /// stop a member that decodes to its own checksum. A volume the caller
     /// has since removed is skipped.
     fn checksum_error(&self) -> Option<Error> {
-        self.fragments.iter().find_map(|fragment| {
+        self.suspects().iter().find_map(|fragment| {
             let expected = fragment.crc?;
             let actual = fragment.actual_crc()?;
             (actual != expected).then(|| Error::InVolume {

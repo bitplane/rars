@@ -697,6 +697,15 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
         })
     }
 
+    /// The fragments whose damage can explain that the member failed. None where a volume did, as
+    /// [`failure`](Self::failure) is reported then whatever they have.
+    pub(crate) fn suspects(&self) -> &[F::Fragment] {
+        match self.failure {
+            Some(_) => &[],
+            None => &self.fragments,
+        }
+    }
+
     /// Reads past any fragments the decoder did not need and returns the member's last header.
     pub(crate) fn finish(&mut self) -> crate::Result<&F::Header> {
         while self.next_fragment()?.is_some() {}

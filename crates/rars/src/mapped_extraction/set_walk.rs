@@ -281,17 +281,15 @@ impl SetWalk {
         before.is_some_and(|&(before, _)| state.headers().breaks_off(before, id))
     }
 
-    // Whether what has arrived since says a volume given goes elsewhere, or ends elsewhere.
+    // Whether what has arrived since says a volume given goes elsewhere.
     pub(super) fn was_misled(&self) -> bool {
         let mut state = self.shared.lock();
         if state.closed || state.read_past_stop(&self.shared).is_err() {
             return false;
         }
+        let mut given = self.given.iter().enumerate();
         self.displaced
-            || self.given.iter().enumerate().any(|(position, &(id, len))| {
-                volume_at(&state, position as u64) != Some(id)
-                    || volume_end(&state, id).is_some_and(|now| now != len)
-            })
+            || given.any(|(position, &(id, _))| volume_at(&state, position as u64) != Some(id))
     }
 
     // Whether a volume given turned out to be a stray, so that what was decoded from it is no use.

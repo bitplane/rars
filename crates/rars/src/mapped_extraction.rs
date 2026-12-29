@@ -747,7 +747,7 @@ impl MappedExtraction {
             if extracted.is_err() {
                 shared.lock().rest = None;
             }
-            // A volume's name or given size may have been wrong, which its end says.
+            // A volume's name may have been wrong, which its end says.
             if extracted.is_ok() || !walk.was_misled() {
                 break extracted;
             }

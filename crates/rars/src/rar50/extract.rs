@@ -3457,15 +3457,17 @@ mod tests {
             Err(Error::InvalidHeader(_))
         ));
 
-        let incomplete = vec![archive_with_blocks(
-            vec![Block::File(split_fragment_file(b"a.txt", HFL_SPLIT_AFTER))],
-            Vec::new(),
-        )];
-        let error = extract_volumes_to(&incomplete, crate::ArchiveReadOptions::default(), |_| {
-            Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-        })
-        .unwrap_err();
-        assert_eq!(error.root_cause(), &Error::MissingVolume);
+        for wrong_crc in [None, Some(1)] {
+            let mut first = split_fragment_file(b"a.txt", HFL_SPLIT_AFTER);
+            first.data_crc32 = wrong_crc;
+            let incomplete = vec![archive_with_blocks(vec![Block::File(first)], Vec::new())];
+            let error =
+                extract_volumes_to(&incomplete, crate::ArchiveReadOptions::default(), |_| {
+                    Ok(Box::new(std::io::sink()) as Box<dyn Write>)
+                })
+                .unwrap_err();
+            assert_eq!(error.root_cause(), &Error::MissingVolume);
+        }
     }
 
     #[test]
