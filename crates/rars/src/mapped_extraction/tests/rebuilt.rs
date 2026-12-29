@@ -435,6 +435,56 @@ fn what_a_late_write_changed_is_not_let_go_of() {
 }
 
 #[test]
+fn blocks_a_filter_changed_stay_and_the_rest_is_let_go_of() {
+    use crate::{FilterKind, FilterPolicy, FilterSpec};
+
+    let mut clip = video(2_300_000, 41);
+    // Calls to near addresses, which the filter changes.
+    for at in (400_000..1_000_000).step_by(97) {
+        clip[at] = 0xe8;
+        clip[at + 3..at + 5].fill(0);
+    }
+    let mapped_with = |case: &str, policy| {
+        let members = [("clip.mkv", clip.clone())];
+        let volumes = build(ArchiveVersion::Rar50, &members, 700_000, |builder| {
+            builder.store(false).filter_policy(Some(policy))
+        });
+        let case = format!("mapped-rebuilt-filter-{case}");
+        let set = Set::new(&case, volumes.clone(), names(&volumes));
+        let (extraction, mapped) = extracted(&set);
+        assert_extracted(&set, &case);
+        assert_reads_back_whole(&volumes, &mapped, &case);
+        extraction.close(false).unwrap();
+        drop((extraction, mapped));
+        let (_extraction, mapped) = open_rebuilding(&set);
+        assert_reads_back_whole(&volumes, &mapped, &case);
+        let lens = (0..volumes.len()).map(|index| set.journal_len(index));
+        lens.collect::<Vec<_>>()
+    };
+
+    let without = mapped_with("none", FilterPolicy::None);
+    // In the middle of the first volume, and over the whole blocks either side of where it ends.
+    for range in [500_000..510_000, 640_000..760_000] {
+        let policy = FilterPolicy::Explicit(FilterSpec::range(FilterKind::E8, range.clone()));
+        let with = mapped_with(&format!("{}", range.start), policy);
+        let kept = with[0] + with[1] - without[0] - without[1];
+        // The blocks it is in, of 64 KiB each, and no more.
+        let blocks = range.start / 65536 * 65536..range.end.next_multiple_of(65536);
+        assert!(
+            kept >= range.len() as u64 && kept <= blocks.len() as u64,
+            "{range:?}: {kept}"
+        );
+        assert!(
+            with[2] < without[2] + 1000,
+            "{range:?}: {with:?} {without:?}"
+        );
+    }
+    let delta = FilterPolicy::explicit(FilterKind::Delta { channels: 2 });
+    let all = mapped_with("all", delta);
+    assert!(all[..3].iter().all(|&len| len > 700_000), "{all:?}");
+}
+
+#[test]
 fn a_volume_that_would_save_less_than_half_keeps_its_journal() {
     let words = contents(1_200_000, 5);
     let text = words
@@ -452,16 +502,22 @@ fn a_volume_that_would_save_less_than_half_keeps_its_journal() {
     assert!(set.journal_len(0) > volumes[0].len() as u64);
 }
 
-// Writes `set` with a wrong byte at 300,000 in the volume before last; returns what it is then
-// and the index of that volume.
+fn write_volumes(set: &Set, mapped: &[MappedVolume], indexes: Range<usize>) {
+    let mut pieces = pieces(&set.volumes, 70_000);
+    pieces.retain(|(index, ..)| indexes.contains(index));
+    set.write(mapped, &pieces);
+}
+
+// Writes all but the last volume of `set`, with a wrong byte at 300,000 in the one before it;
+// returns what the set is once the last is written too, and the index of the wrong one.
 fn write_damaged(set: &Set, mapped: &[MappedVolume]) -> (Vec<Vec<u8>>, usize) {
-    set.write(mapped, &pieces(&set.volumes, 70_000));
+    let last = set.volumes.len() - 1;
+    write_volumes(set, mapped, 0..last);
     let mut volumes = set.volumes.clone();
-    let index = volumes.len() - 2;
-    volumes[index][300_000] ^= 1;
-    let wrong = &volumes[index][300_000..300_001];
-    mapped[index].write_at(300_000, wrong).unwrap();
-    (volumes, index)
+    volumes[last - 1][300_000] ^= 1;
+    let wrong = &volumes[last - 1][300_000..300_001];
+    mapped[last - 1].write_at(300_000, wrong).unwrap();
+    (volumes, last - 1)
 }
 
 // Ends a decode that would wait for ever for what a failed test no longer writes.
@@ -473,6 +529,28 @@ impl Drop for ClosesOnPanic<'_> {
             let _ = self.0.close(false);
         }
     }
+}
+
+// Extracts a set that waits for something, and does `then` once its first `count` volumes are
+// let go of.
+fn extract_past(
+    set: &Set,
+    extraction: &MappedExtraction,
+    count: usize,
+    then: impl FnOnce(),
+) -> crate::Result<crate::ExtractedDir> {
+    std::thread::scope(|scope| {
+        let _closes = ClosesOnPanic(extraction);
+        let extracting = scope.spawn(|| extraction.extract_rest());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let is_full = |index| set.journal_len(index) * 3 > set.volumes[index].len() as u64;
+        while (0..count).any(is_full) {
+            assert!(!extracting.is_finished() && std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        then();
+        extracting.join().unwrap()
+    })
 }
 
 fn decoded_links(set: &Set) -> usize {
@@ -488,26 +566,15 @@ fn a_volume_is_let_go_of_while_the_ones_after_it_are_decoded() {
     let set = video_set("mapped-rebuilt-during", 700_000, |builder| builder);
     let (extraction, mapped) = open_rebuilding(&set);
     let last = set.volumes.len() - 1;
-    set.write(&mapped[..last], &pieces(&set.volumes[..last], 70_000));
-    std::thread::scope(|scope| {
-        let _closes = ClosesOnPanic(&extraction);
-        let extracting = scope.spawn(|| extraction.extract_rest());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        // It can't end, as the last volume is not there.
-        while set.journal_len(0) * 3 > set.volumes[0].len() as u64 {
-            assert!(!extracting.is_finished() && std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+    write_volumes(&set, &mapped, 0..last);
+    // It can't end before the last volume is there.
+    let extracted = extract_past(&set, &extraction, 1, || {
         assert!(!set.out().join("sub/extra.mkv").exists());
-        assert_eq!(decoded_links(&set), 1);
-        assert_reads_back_whole(&set.volumes[..1], &mapped[..1], "decoding");
-        for (offset, piece) in set.volumes[last].chunks(70_000).enumerate() {
-            mapped[last]
-                .write_at(offset as u64 * 70_000, piece)
-                .unwrap();
-        }
-        extracting.join().unwrap().unwrap();
+        assert!(decoded_links(&set) > 0);
+        assert_reads_back_whole(&set.volumes[..last], &mapped[..last], "decoding");
+        write_volumes(&set, &mapped, last..last + 1);
     });
+    extracted.unwrap();
     assert_extracted(&set, "extracted");
     assert_eq!(decoded_links(&set), 0);
     assert_reads_back_whole(&set.volumes, &mapped, "extracted");
@@ -519,11 +586,16 @@ fn a_failed_decode_leaves_volumes_that_read_back_whole_and_extract_once_repaired
         let set = video_set("mapped-rebuilt-failed", 700_000, |builder| builder);
         let (mut extraction, mut mapped) = open_rebuilding(&set);
         let (volumes, index) = write_damaged(&set, &mapped);
-        let error = extraction.extract_rest().unwrap_err();
-        assert_eq!(error.kind(), crate::ErrorKind::ChecksumMismatch);
+        let last = index + 1..index + 2;
+        let failed = extract_past(&set, &extraction, index, || {
+            write_volumes(&set, &mapped, last)
+        });
+        assert_eq!(
+            failed.unwrap_err().kind(),
+            crate::ErrorKind::ChecksumMismatch
+        );
 
         assert!(!set.out().join("clip.mkv").exists());
-        assert!(set.journal_len(0) * 3 < volumes[0].len() as u64);
         assert_reads_back_whole(&volumes, &mapped, "failed");
         if restarts {
             extraction.close(false).unwrap();
@@ -546,8 +618,12 @@ fn a_failed_decode_leaves_volumes_that_read_back_whole_and_extract_once_repaired
 fn closing_after_a_failed_decode_leaves_nothing_of_it() {
     let set = video_set("mapped-rebuilt-failed-closed", 700_000, |builder| builder);
     let (extraction, mapped) = open_rebuilding(&set);
-    write_damaged(&set, &mapped);
-    extraction.extract_rest().unwrap_err();
+    let (_, index) = write_damaged(&set, &mapped);
+    let last = index + 1..index + 2;
+    extract_past(&set, &extraction, index, || {
+        write_volumes(&set, &mapped, last)
+    })
+    .unwrap_err();
     assert!(decoded_links(&set) > 0);
     extraction.close(true).unwrap();
     assert_eq!((decoded_links(&set), set.volume_files_left()), (0, 0));
@@ -624,24 +700,15 @@ fn closing_ends_a_decode_and_a_restart_goes_on_from_what_it_let_go_of() {
     let set = video_set("mapped-rebuilt-closed", 700_000, |builder| builder);
     let (extraction, mapped) = open_rebuilding(&set);
     let last = set.volumes.len() - 1;
-    set.write(&mapped[..last], &pieces(&set.volumes[..last], 70_000));
-    std::thread::scope(|scope| {
-        let _closes = ClosesOnPanic(&extraction);
-        let extracting = scope.spawn(|| extraction.extract_rest());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while set.journal_len(0) * 3 > set.volumes[0].len() as u64 {
-            assert!(!extracting.is_finished() && std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        extraction.close(false).unwrap();
-        extracting.join().unwrap().unwrap_err();
-    });
+    write_volumes(&set, &mapped, 0..last);
+    let closed = extract_past(&set, &extraction, 1, || extraction.close(false).unwrap());
+    closed.unwrap_err();
     drop((extraction, mapped));
 
     let (extraction, mapped) = open_rebuilding(&set);
     assert!(set.journal_len(0) * 3 < set.volumes[0].len() as u64);
     assert_reads_back_whole(&set.volumes[..last], &mapped[..last], "restarted");
-    set.write(&mapped, &pieces(&set.volumes, 70_000)[last * 10..]);
+    write_volumes(&set, &mapped, last..last + 1);
     extraction.extract_rest().unwrap();
     assert_extracted(&set, "restarted");
     assert_eq!(decoded_links(&set), 0);
@@ -653,10 +720,14 @@ fn a_decode_after_a_failed_one_lets_go_as_it_goes_too() {
     let set = video_set("mapped-rebuilt-again", 700_000, |builder| builder);
     let (extraction, mapped) = open_rebuilding(&set);
     let last = set.volumes.len() - 1;
-    set.write(&mapped[..last], &pieces(&set.volumes[..last], 70_000));
+    write_volumes(&set, &mapped, 0..last - 1);
     let right = &set.volumes[1][300_000..300_001];
     mapped[1].write_at(300_000, &[right[0] ^ 1]).unwrap();
-    extraction.extract_rest().unwrap_err();
+    // The clip ends in the volume before last.
+    let failed = extract_past(&set, &extraction, 1, || {
+        write_volumes(&set, &mapped, last - 1..last)
+    });
+    failed.unwrap_err();
     assert_eq!(decoded_links(&set), 1);
     mapped[1].write_at(300_000, right).unwrap();
 
@@ -674,9 +745,220 @@ fn a_decode_after_a_failed_one_lets_go_as_it_goes_too() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        set.write(&mapped, &pieces(&set.volumes, 70_000)[last * 10..]);
+        write_volumes(&set, &mapped, last..last + 1);
         extracting.join().unwrap().unwrap();
     });
     assert_extracted(&set, "extracted again");
     assert_reads_back_whole(&set.volumes, &mapped, "extracted again");
+}
+
+const BLOCK: usize = 50_000;
+
+// PAR2's first recovery block, which adds up all the data blocks as they are.
+fn add_up<'b>(blocks: impl Iterator<Item = &'b [u8]>) -> Vec<u8> {
+    let mut sum = vec![0; BLOCK];
+    for block in blocks {
+        for (sum, byte) in sum.iter_mut().zip(block) {
+            *sum ^= byte;
+        }
+    }
+    sum
+}
+
+// Repairs the one block of `set` that is damaged as PAR2 does, from the others as they read back.
+fn repair(set: &Set, mapped: &[MappedVolume]) {
+    let block = |volumes: &[Vec<u8>], (index, start, len): (usize, u64, usize)| {
+        volumes[index][start as usize..start as usize + len].to_vec()
+    };
+    let blocks = pieces(&set.volumes, BLOCK);
+    let recovery = add_up(
+        blocks
+            .iter()
+            .map(|&(index, start, len)| &set.volumes[index][start as usize..start as usize + len]),
+    );
+    let volumes = mapped.iter().zip(&set.volumes);
+    let read: Vec<_> = volumes
+        .map(|(volume, bytes)| read_back(volume, bytes.len()))
+        .collect();
+    let (good, damaged): (Vec<_>, Vec<_>) = blocks.into_iter().partition(|&at| {
+        crate::crc32::crc32(&block(&read, at)) == crate::crc32::crc32(&block(&set.volumes, at))
+    });
+    let [(index, start, len)] = damaged[..] else {
+        panic!("not one damaged block but {damaged:?}");
+    };
+    let others = good
+        .iter()
+        .map(|&(index, start, len)| &read[index][start as usize..start as usize + len]);
+    let repaired = add_up(others.chain([&recovery[..]]));
+    mapped[index].write_at(start, &repaired[..len]).unwrap();
+}
+
+fn assert_repairs(case: &str, configure: impl Fn(Builder) -> Builder, password: Option<&[u8]>) {
+    let open = |damage: &str| {
+        let mut set = video_set(
+            &format!("mapped-rebuilt-par2-{case}-{damage}"),
+            700_000,
+            &configure,
+        );
+        set.password = password.map(<[u8]>::to_vec);
+        let (extraction, mapped) = open_rebuilding(&set);
+        (set, extraction, mapped)
+    };
+    let assert_repaired = |set: &Set, mapped: &[MappedVolume], damage: &str| {
+        assert_extracted(set, damage);
+        assert_reads_back_whole(&set.volumes, mapped, damage);
+        assert!(journals_len(set) * 3 < volumes_len(set), "{damage}");
+        assert_eq!(decoded_links(set), 0);
+    };
+    let but_one = |set: &Set| {
+        let mut blocks = pieces(&set.volumes, BLOCK);
+        blocks.retain(|&(index, start, _)| (index, start) != (3, 300_000));
+        blocks
+    };
+
+    // The decode waits for a block that never comes, and carries on once it is repaired.
+    let (set, extraction, mapped) = open("missing");
+    set.write(&mapped, &but_one(&set));
+    let extracted = extract_past(&set, &extraction, 3, || repair(&set, &mapped));
+    extracted.unwrap();
+    assert_repaired(&set, &mapped, "missing");
+
+    // It ends without that block, and is done again.
+    let (set, extraction, mapped) = open("finished");
+    set.write(&mapped, &but_one(&set));
+    let ended = extract_past(&set, &extraction, 3, || {
+        extraction.finish().unwrap();
+    });
+    ended.unwrap_err();
+    repair(&set, &mapped);
+    extraction.extract_rest().unwrap();
+    assert_repaired(&set, &mapped, "finished");
+
+    // Only the checksum of a file shows that a block is wrong.
+    let (set, extraction, mapped) = open("wrong");
+    let (_, index) = write_damaged(&set, &mapped);
+    let failed = extract_past(&set, &extraction, index, || {
+        write_volumes(&set, &mapped, index + 1..index + 2)
+    });
+    failed.unwrap_err();
+    repair(&set, &mapped);
+    extraction.extract_rest().unwrap();
+    assert_repaired(&set, &mapped, "wrong");
+}
+
+#[test]
+fn a_block_is_repaired_from_the_others_of_volumes_that_were_let_go_of() {
+    assert_repairs("plain", |builder| builder, None);
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_block_of_ciphertext_is_repaired_from_the_others_of_volumes_that_were_let_go_of() {
+    let configure = |builder: Builder| builder.password(Some(PASSWORD.to_vec()));
+    assert_repairs("encrypted", configure, Some(PASSWORD));
+}
+
+// Copies what is in `from`, but for what goes meanwhile.
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).into_iter().flatten().flatten() {
+        let (from, to) = (entry.path(), to.join(entry.file_name()));
+        if from.is_dir() {
+            copy_dir(&from, &to);
+        } else if let Err(error) = fs::copy(&from, &to) {
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        }
+    }
+}
+
+// What a crash would leave of `set` now.
+fn crashed(set: &Set, case: &str) -> Set {
+    let left = Set::new(case, set.volumes.clone(), set.names.clone());
+    copy_dir(&set.admin(), &left.admin());
+    copy_dir(&set.out(), &left.out());
+    left
+}
+
+// Calls `each` whenever a journal is about to be replaced.
+fn before_each_is_replaced(shared: &Arc<Shared>, each: Arc<dyn Fn() + Send + Sync>) {
+    let next = Arc::clone(shared);
+    *shared.during_let_go.lock().unwrap() = Some(Box::new(move || {
+        each();
+        before_each_is_replaced(&next, each);
+    }));
+}
+
+#[test]
+fn a_crash_at_any_step_of_replacing_a_journal_has_nothing_fetched_again() {
+    let set = Arc::new(video_set("mapped-rebuilt-steps", 700_000, |builder| {
+        builder
+    }));
+    let journal = |set: &Set, index: usize| {
+        let name = format!("{}{JOURNAL_SUFFIX}", set.names[index]);
+        set.admin().join(name)
+    };
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let (extraction, mapped) = open_rebuilding(&set);
+    set.write(&mapped, &pieces(&set.volumes, 70_000));
+    let (taken, of) = (Arc::clone(&steps), Arc::clone(&set));
+    before_each_is_replaced(
+        &extraction.shared,
+        Arc::new(move || {
+            let mut steps = taken.lock().unwrap();
+            let case = format!("mapped-rebuilt-step-{}", steps.len());
+            steps.push(crashed(&of, &case));
+        }),
+    );
+    extraction.extract_rest().unwrap();
+    *extraction.shared.during_let_go.lock().unwrap() = None;
+    extraction.close(false).unwrap();
+    drop((extraction, mapped));
+
+    let assert_whole = |set: &Set, case: &str| {
+        let (extraction, mapped) = open_rebuilding(set);
+        for (volume, bytes) in mapped.iter().zip(&set.volumes) {
+            let whole = std::slice::from_ref(&(0..bytes.len() as u64)).to_vec();
+            assert_eq!(volume.received(), whole, "{case}");
+        }
+        assert_reads_back_whole(&set.volumes, &mapped, case);
+        (extraction, mapped)
+    };
+    let assert_extracts = |set: &Set, case: &str| {
+        let (extraction, mapped) = assert_whole(set, case);
+        extraction.extract_rest().unwrap();
+        let out = tree(&set.out());
+        for (name, contents) in video_members() {
+            if !name.ends_with('/') {
+                assert!(
+                    out[Path::new(name)].0.as_deref() == Some(&contents),
+                    "{case}: {name}"
+                );
+            }
+        }
+        assert_eq!(decoded_links(set), 0, "{case}");
+        assert!(journals_len(set) * 3 < volumes_len(set), "{case}");
+        assert_reads_back_whole(&set.volumes, &mapped, case);
+    };
+    let steps = std::mem::take(&mut *steps.lock().unwrap());
+    assert_eq!(steps.len(), set.volumes.len());
+    for (index, left) in steps.iter().enumerate() {
+        for (other, volume) in set.volumes.iter().enumerate() {
+            let is_full = left.journal_len(other) > volume.len() as u64;
+            assert_eq!(is_full, other >= index, "{other} at {index}");
+        }
+        let new = fs::read(journal(&set, index)).unwrap();
+        let replaced = crashed(left, &format!("mapped-rebuilt-step-{index}-replaced"));
+        fs::write(journal(&replaced, index), &new).unwrap();
+        assert_extracts(&replaced, &format!("{index} replaced"));
+
+        // While the new one was written, up to where only its name was still to change.
+        let successor = journal(left, index).with_extension("rars-journal-new");
+        for len in [0, 10, 100, new.len() / 2, new.len() - 1, new.len()] {
+            fs::write(&successor, &new[..len]).unwrap();
+            let case = format!("{index} with {len} of {}", new.len());
+            drop(assert_whole(left, &case));
+            assert!(!successor.exists(), "{case}");
+        }
+        assert_extracts(left, &format!("{index} not replaced"));
+    }
 }
