@@ -888,7 +888,14 @@ class MappedExtraction:
 
     With `keep_journals`, a complete set keeps its journals until `close(remove=True)`, so its
     volumes still read back whole, after a restart too, which is to be given the same. Those
-    of a compressed set are as large as its volumes.
+    of a compressed set are as large as its volumes, unless `rebuild_packed` is given too. A
+    journal then lets go of packed data as `extract_rest()` is past it, where the extracted
+    file and a small record give it again, as they do for video and other data that barely
+    compresses. Its volumes read back only while that file stays as it is, where it is. Only
+    RAR 5 members too large to decode in memory have it, and it takes several times the CPU
+    time their decoding does. A decode that fails leaves what it had of a file with the
+    temporary outputs, for the volumes to read back from, until the next or
+    `close(remove=True)`. `set_rebuild_packed()` changes the setting.
 
     `password` decrypts AES-encrypted members and headers. Without it, or with one a RAR 5
     check value refuses, a header-encrypted set stops with `MappedStopKind.HEADER_ENCRYPTION`
@@ -907,6 +914,7 @@ class MappedExtraction:
         restore_times: bool = True,
         restore_modes: bool = True,
         keep_journals: bool = False,
+        rebuild_packed: bool = False,
     ) -> Self: ...
     def volume(
         self,
@@ -941,6 +949,10 @@ class MappedExtraction:
 
         Where a file or link goes may hold it already, from before a restart. One that is the
         same is kept, its path returned with the others, and any other is an error."""
+    def set_rebuild_packed(self, rebuild_packed: bool) -> None:
+        """Sets `rebuild_packed`. Turned off while `extract_rest()` is under way, as when a
+        repair will need the volumes, no journal lets go of any more; what one has let go of
+        still reads back."""
     def infolist(self) -> list[RarInfo]:
         """Every member its headers have shown so far, in set order. A `RarInfo` compares
         equal to the same member's from this extraction. Its `host_os` is None; use
