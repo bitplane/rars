@@ -1,6 +1,6 @@
 //! Makes a decoded block's packed bytes again from its output, which holds its literals. The
 //! tables and every other symbol are recorded as the bits they were.
-use super::super::bit_writer::BitWriter;
+use super::super::bit_writer::{BitWriter, LiteralCodes};
 use super::{
     length_from_slot_parts, length_slot_extra_bits, new_match, read_filter_record,
     read_table_lengths_with_allowance, Allowance, BitReader, Error, OwnedCompressedBlock,
@@ -50,7 +50,8 @@ pub fn rebuild_block(
     }
     let sizes = &(payload_len as u32).to_le_bytes()[..size_len];
     let checksum = sizes.iter().fold(0x5a ^ flags, |sum, &byte| sum ^ byte);
-    let mut packed = Vec::with_capacity(2 + size_len + payload_len);
+    // Room for the word that literals are written by, too.
+    let mut packed = Vec::with_capacity(2 + size_len + payload_len + 8);
     packed.extend_from_slice(&[flags, checksum]);
     packed.extend_from_slice(sizes);
     let header_bits = packed.len() * 8;
@@ -61,18 +62,10 @@ pub fn rebuild_block(
     let (lengths, table_bits) =
         read_table_lengths_with_allowance(rest, algorithm_version, &allowance)?;
     let tables = ReaderTables::from_lengths(&lengths, &allowance)?;
-    let mut codes = [(0, 0); 256];
-    for (symbol, code, len) in tables.main.state.codes() {
-        if let Some(literal) = codes.get_mut(symbol) {
-            *literal = (code, len);
-        }
-    }
-    let put_literal = |writer: &mut BitWriter, literal: u8| match codes[usize::from(literal)] {
-        (_, 0) => Err(OTHER_OUTPUT),
-        (code, len) => {
-            writer.write_bits(code, len);
-            Ok(())
-        }
+    let codes = LiteralCodes::new(tables.main.state.codes());
+    let put_literals = |writer: &mut BitWriter, literals: &[u8]| {
+        let all_have_codes = writer.write_literals(&codes, literals);
+        all_have_codes.then_some(()).ok_or(OTHER_OUTPUT)
     };
     copy_bits(&mut writer, BitReader::new(rest), table_bits)?;
     let mut bits = BitReader::at(rest, table_bits);
@@ -80,9 +73,8 @@ pub fn rebuild_block(
     for _ in 0..symbols {
         let run = take_number(&mut runs)?;
         let literals = at..at.checked_add(run).ok_or(MALFORMED)?;
-        for &literal in output.get(literals.clone()).ok_or(OTHER_OUTPUT)? {
-            put_literal(&mut writer, literal)?;
-        }
+        let literal = output.get(literals.clone()).ok_or(OTHER_OUTPUT)?;
+        put_literals(&mut writer, literal)?;
         let symbol = bits;
         let length = match Symbol::read(&tables, &mut bits)? {
             Symbol::Literal => return Err(MALFORMED),
@@ -97,8 +89,11 @@ pub fn rebuild_block(
         at = literals.end.checked_add(length).ok_or(MALFORMED)?;
     }
     while writer.bit_len() < end {
-        put_literal(&mut writer, *output.get(at).ok_or(OTHER_OUTPUT)?)?;
-        at += 1;
+        // As many as there are left at least, by the longest code there can be.
+        let count = ((end - writer.bit_len()) / 15).max(1);
+        let literals = at..at + count;
+        put_literals(&mut writer, output.get(literals).ok_or(OTHER_OUTPUT)?)?;
+        at += count;
     }
     // The last symbol can run on into the padding.
     let over = writer.bit_len() - end;

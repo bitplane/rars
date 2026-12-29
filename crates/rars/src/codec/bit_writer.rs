@@ -229,7 +229,70 @@ impl BitWriter<Buffer<u8>> {
     }
 }
 
+/// The code of each byte that has one, of up to 15 bits.
+pub(crate) struct LiteralCodes {
+    // Each above its length.
+    codes: [u32; 256],
+    longest: usize,
+}
+
+impl LiteralCodes {
+    const NONE: u32 = 1 << 31;
+
+    /// `codes` are of symbols, with their lengths; those past the bytes are passed over.
+    pub(crate) fn new(codes: impl Iterator<Item = (usize, u16, usize)>) -> Self {
+        let mut literals = Self {
+            codes: [Self::NONE; 256],
+            longest: 0,
+        };
+        for (symbol, code, len) in codes {
+            debug_assert!((1..=15).contains(&len));
+            if let Some(literal) = literals.codes.get_mut(symbol) {
+                *literal = u32::from(code) << 8 | len as u32;
+                literals.longest = literals.longest.max(len);
+            }
+        }
+        literals
+    }
+}
+
 impl BitWriter<Vec<u8>> {
+    /// Writes the code of each of `literals`. `false` if one has none, which is left out.
+    #[must_use]
+    pub(crate) fn write_literals(&mut self, codes: &LiteralCodes, literals: &[u8]) -> bool {
+        match codes.longest {
+            0..=9 => self.write_literals_by::<6>(codes, literals),
+            10..=14 => self.write_literals_by::<4>(codes, literals),
+            _ => self.write_literals_by::<3>(codes, literals),
+        }
+    }
+
+    // `N` of the longest code have to fit in a word that has a part byte in it.
+    #[inline(always)]
+    fn write_literals_by<const N: usize>(&mut self, codes: &LiteralCodes, literals: &[u8]) -> bool {
+        self.flush_admitted();
+        let (mut word, mut pending) = (self.word, self.pending);
+        let mut all = 0;
+        for group in literals.chunks(N) {
+            for &literal in group {
+                let code = codes.codes[usize::from(literal)];
+                all |= code;
+                let len = code & 0xff;
+                word = word << len | u64::from(code >> 8 & 0x7fff);
+                pending += len;
+            }
+            // A whole word each time, as that takes no call to copy it.
+            let len = self.bytes.len() + pending as usize / 8;
+            let out = word << (63 - pending) << 1;
+            self.bytes.extend_from_slice(&out.to_be_bytes());
+            self.bytes.truncate(len);
+            pending %= 8;
+        }
+        self.word = word & ((1 << pending) - 1);
+        self.pending = pending;
+        all & LiteralCodes::NONE == 0
+    }
+
     /// Hands over the bytes no later bit can change, keeping a part-filled
     /// last one.
     pub(crate) fn take_whole_bytes(&mut self) -> Vec<u8> {
@@ -303,6 +366,69 @@ mod tests {
                     assert_eq!(writer.finish(), expected, "offset={offset} width={width}");
                     assert_eq!(buffered.try_finish().unwrap().into_vec(), expected);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn literals_are_written_as_their_codes_at_every_alignment_and_length() {
+        for longest in 1..=15usize {
+            // Every length up to the longest, and all ones in the longest of all.
+            let code = |symbol: usize| {
+                let len = symbol % longest + 1;
+                let ones = (1u32 << len) - 1;
+                let code = if symbol % 3 == 0 {
+                    ones
+                } else {
+                    (symbol as u32 * 37) & ones
+                };
+                (symbol, code as u16, len)
+            };
+            let codes = LiteralCodes::new((0..256).map(code));
+            for offset in 0..8 {
+                // Of every length, or all of the longest.
+                let counts = [0usize, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 600];
+                for (count, step) in counts
+                    .into_iter()
+                    .flat_map(|count| [(count, 7), (count, 0)])
+                {
+                    let literal = |at| (at * step + longest - 1) as u8;
+                    let literals: Vec<u8> = (0..count).map(literal).collect();
+                    let mut fields = vec![(0x55, offset as u32)];
+                    fields.extend(literals.iter().map(|&literal| {
+                        let (_, code, len) = code(literal.into());
+                        (u64::from(code), len as u32)
+                    }));
+                    fields.push((0x1234, 13));
+                    let mut writer = BitWriter::default();
+                    writer.write_bits(0x55u32, offset);
+                    assert!(writer.write_literals(&codes, &literals));
+                    writer.write_bits(0x1234u32, 13);
+                    let (expected, bits) = reference(&fields);
+                    assert_eq!(writer.bit_len(), bits);
+                    let case = format!("longest={longest} offset={offset} {literals:?}");
+                    assert_eq!(writer.finish(), expected, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_literal_without_a_code_is_told_wherever_it_is() {
+        for len in [9, 14, 15] {
+            let codes = LiteralCodes::new(
+                (0..300)
+                    .filter(|&symbol| symbol != 7)
+                    .map(|symbol| (symbol, 1, len)),
+            );
+            for at in 0..13 {
+                let mut literals = [1; 13];
+                assert!(BitWriter::default().write_literals(&codes, &literals));
+                literals[at] = 7;
+                assert!(
+                    !BitWriter::default().write_literals(&codes, &literals),
+                    "len={len} at={at}"
+                );
             }
         }
     }
