@@ -284,6 +284,8 @@ pub struct ArchiveReadOptions<'a> {
     /// Takes what each streamed RAR 5 member's packed data can be made again from.
     #[cfg(any(unix, windows))]
     pub(crate) block_log: Option<&'a std::sync::Arc<rar50::BlockLog>>,
+    /// Reads no header of a RAR 5 volume past a member that goes on in the next.
+    pub(crate) to_split_member: bool,
     /// Inclusive ceiling on a compressed RAR5/7 member's declared dictionary size.
     /// `None` leaves dictionary sizes unrestricted; zero rejects compressed members.
     /// Stored entries, directories and redirections are exempt. This is not a

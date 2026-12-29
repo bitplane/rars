@@ -4600,6 +4600,91 @@ fn what_an_extract_rest_waits_for_is_needed_and_only_what_it_has_yet_to_read_is_
     }
 }
 
+#[test]
+fn a_rar_5_volume_of_known_size_is_decoded_before_its_last_headers_arrive() {
+    let members = [("text.txt", text(40_000, 4)), ("more.txt", text(9000, 5))];
+    let recovery = cfg!(feature = "recovery").then_some(10);
+    for (recovery, comes) in [(None, true), (recovery, true), (recovery, false)] {
+        let volumes = build(ArchiveVersion::Rar50, &members, 3000, |builder| {
+            builder.store(false).recovery_percent(recovery)
+        });
+        let set = Set::new("mapped-rest-no-ends", volumes.clone(), names(&volumes));
+        let extraction = set.extraction();
+        let mapped: Vec<_> = volumes
+            .iter()
+            .enumerate()
+            .map(|(index, volume)| {
+                let size = Some(volume.len() as u64);
+                let path = set.path(index);
+                extraction.volume(path, None, size, None).unwrap()
+            })
+            .collect();
+        let last = volumes.len() - 1;
+        let end = |index: usize| volumes[index].len() - 5;
+        for index in 0..last {
+            mapped[index]
+                .write_at(0, &volumes[index][..end(index)])
+                .unwrap();
+        }
+        mapped[last].write_at(0, &volumes[last]).unwrap();
+        let ended = while_it_waits(&extraction, || {
+            until("decoded", || set.out().join("text.txt").exists());
+            let needed = extraction.status().needed;
+            assert_eq!(needed[0].0, mapped[0].id());
+            assert_eq!(needed[0].1.start, end(0) as u64);
+            if !comes {
+                extraction.finish().unwrap();
+                return;
+            }
+            for index in 0..last {
+                let end = end(index);
+                mapped[index]
+                    .write_at(end as u64, &volumes[index][end..])
+                    .unwrap();
+            }
+        });
+        if comes {
+            ended.unwrap();
+            assert_eq!(extraction.status().state, SetState::Complete);
+            assert_eq!(tree(&set.out()), set.expected());
+        } else {
+            assert_eq!(ended.unwrap_err().kind(), crate::ErrorKind::InvalidArgument);
+            assert!(!set.out().join("text.txt").exists());
+        }
+    }
+}
+
+#[test]
+fn rar_5_volumes_without_end_blocks_are_not_waited_for() {
+    let members = [("text.txt", text(20_000, 4))];
+    let whole = build(ArchiveVersion::Rar50, &members, 3000, |builder| {
+        builder.store(false)
+    });
+    let last = whole.len() - 1;
+    let cut: Vec<_> = whole
+        .iter()
+        .enumerate()
+        .map(|(index, volume)| match index == last {
+            true => volume.clone(),
+            false => {
+                let (rest, end) = volume.split_at(volume.len() - 8);
+                // Its CRC32, its size and its type.
+                assert_eq!(end[4..6], [3, 5]);
+                rest.to_vec()
+            }
+        })
+        .collect();
+    let set = Set::new("mapped-rest-no-end-blocks", cut.clone(), names(&cut));
+    let extraction = set.extraction();
+    for (index, volume) in cut.iter().enumerate() {
+        let size = Some(volume.len() as u64);
+        let mapped = extraction.volume(set.path(index), None, size, None);
+        mapped.unwrap().write_at(0, volume).unwrap();
+    }
+    extraction.extract_rest().unwrap();
+    assert_eq!(fs::read(set.out().join("text.txt")).unwrap(), members[0].1);
+}
+
 // The writer filters RAR 2.9 members only outside volume sets.
 #[test]
 fn a_filtered_rar_2_9_archive_is_extracted_while_it_arrives() {

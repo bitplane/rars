@@ -1001,7 +1001,8 @@ impl MappedVolume {
         self.shared.lock().volume_len(self.id)
     }
 
-    /// Sets the volume's size, once.
+    /// Sets the volume's size, once. A RAR 5 volume whose size is known is decoded as its data
+    /// comes, without waiting for its last headers.
     pub fn set_size(&self, size: u64) -> crate::Result<()> {
         let _landed = Landed(&self.shared);
         let mut todo = Todo::default();
@@ -1472,7 +1473,7 @@ impl Shared {
         for id in volumes {
             let len = shared.lock().volume_len(id);
             let missing = Missing::Fail(Arc::clone(gap));
-            let archive = Self::read_volume_archive(shared, id, len, missing)?;
+            let archive = Self::read_volume_archive(shared, id, len, missing, false)?;
             let position = shared.lock().map.position(id).or(archive.volume_index());
             let position = position.ok_or(Error::InvalidArgument(
                 "a volume's place in the set is unknown",
@@ -1491,9 +1492,11 @@ impl Shared {
         id: VolumeId,
         len: u64,
         missing: Missing,
+        to_split_member: bool,
     ) -> crate::Result<crate::Archive> {
         let options = crate::ArchiveReadOptions {
             password: shared.password.as_ref().map(Password::bytes),
+            to_split_member,
             ..Default::default()
         };
         let reader = VolumeReader {

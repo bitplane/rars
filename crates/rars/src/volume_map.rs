@@ -574,6 +574,20 @@ impl VolumeMap {
         volume.ended.then_some(volume.cursor)
     }
 
+    /// Where the data of a member that goes on in the next volume ends in `volume`, if nothing
+    /// after it there is needed to decode it. `None` before RAR 5, whose volumes say which of
+    /// the set they are at their end.
+    pub(crate) fn data_goes_on_from(&self, volume: VolumeId) -> Option<u64> {
+        let volume = &self.volumes[volume.0];
+        if !matches!(volume.headers, Some(Headers::Rar50(..))) {
+            return None;
+        }
+        let entries = volume.entries.iter().rev();
+        let mut files = entries.filter_map(|entry| Some((entry, entry.file_part()?)));
+        let (last, part) = files.next()?;
+        part.split_after.then_some(last.data.end)
+    }
+
     pub fn name_hint(&self, volume: VolumeId) -> Option<&str> {
         self.volumes[volume.0].name_hint.as_deref()
     }

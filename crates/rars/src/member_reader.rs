@@ -405,6 +405,7 @@ mod native {
                     member_verified: None,
                     #[cfg(any(unix, windows))]
                     block_log: None,
+                    to_split_member: false,
                     ..options
                 },
                 password: options.password.map(<[u8]>::to_vec),

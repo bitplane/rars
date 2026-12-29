@@ -16,7 +16,8 @@ pub(super) struct SetHeaders {
     is_read: bool,
 }
 
-// A stopped set's volumes in set order, each waited for until its place and its end are known.
+// A stopped set's volumes in set order, each waited for until its place is known and where it
+// ends. The set ends once all of each volume's headers have come too.
 pub(super) struct SetWalk {
     shared: Arc<Shared>,
     // The volumes given so far, in order, and how long each was taken to be.
@@ -182,6 +183,14 @@ impl SetWalk {
                 return Err(Error::InvalidHeader("a volume given is not of the set"));
             }
             if ends_before(state.headers(), position) {
+                if let Some(id) = self.lacks_headers(&state) {
+                    if state.finished {
+                        return Err(shared.starve().into());
+                    }
+                    let needed = headers_sought(&state, Some(id));
+                    state = shared.wait_for(state, needed);
+                    continue;
+                }
                 // No other volume vouches for one on its own, so any not placed yet may show it is a stray.
                 if position > 1 || state.finished || !is_any_unplaced(&state) {
                     return Ok(None);
@@ -200,7 +209,7 @@ impl SetWalk {
                 let furthest = state.volumes[damaged.index()].furthest;
                 drop(state);
                 let missing = Missing::Fail(Arc::default());
-                let read = Shared::read_volume_archive(&shared, damaged, furthest, missing);
+                let read = Shared::read_volume_archive(&shared, damaged, furthest, missing, false);
                 let error = read.err();
                 let error = error.unwrap_or(Error::InvalidHeader("a volume's header is damaged"));
                 return Err(match id {
@@ -214,9 +223,13 @@ impl SetWalk {
             let needed = headers_sought(&state, id);
             state = shared.wait_for(state, needed);
         };
+        // Its last headers can be the last of it to come, long after the data before them.
+        let headers = state.headers();
+        let to_split_member = headers.len(id).is_none() && headers.data_goes_on_from(id).is_some();
         drop(state);
         self.given.push((id, len));
-        let archive = Shared::read_volume_archive(&shared, id, len, Missing::Wait)?;
+        let archive =
+            Shared::read_volume_archive(&shared, id, len, Missing::Wait, to_split_member)?;
         shared.with_rest(|rest| rest.add(id, len));
         // Volumes before RAR 2.9 don't say another follows, but a member that goes on does.
         self.goes_on = archive.has_next_volume() == Some(true)
@@ -225,6 +238,18 @@ impl SetWalk {
                 .last()
                 .is_some_and(|member| member.meta.is_split_after);
         Ok(Some((id, archive)))
+    }
+
+    // The first volume given that some headers of have not come. One can have no end block.
+    fn lacks_headers(&self, state: &State) -> Option<VolumeId> {
+        let headers = state.headers();
+        let mut given = self.given.iter();
+        let lacking = given.find(|&&(id, len)| {
+            let data_end = headers.data_goes_on_from(id);
+            headers.len(id).is_none()
+                && data_end.is_some_and(|end| !state.arrived(id).covers(end..len))
+        });
+        lacking.map(|&(id, _)| id)
     }
 
     // Nothing more is coming, so the set ends with the volumes given, unless one is missing.
