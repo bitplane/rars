@@ -318,13 +318,15 @@ class LimitExceeded(Error):
     dictionary_size: int | None
 
 class MappedWriteError(OSError):
-    """The `length` bytes at `offset` in `volume` did not land. Those of the write itself are
-    to be written again. Any others, in this volume or another, were held from an earlier
-    write and still are: the write itself landed, and the next one or `finish()` tries them
-    again. `volume` is None once the extraction object is gone and it was another volume."""
+    """The `length` bytes at `offset` in `volume` did not land. `volume` is None once the
+    extraction object is gone and it was another volume than the one written."""
     volume: MappedVolume | None
     offset: int | None
     length: int | None
+    is_held: bool | None
+    """Whether the bytes, in this volume or another, are held: the write itself landed, and the
+    next one or `finish()` tries these again. Otherwise they are the write's own, and are to
+    be written again."""
 
 class UnsafeLinkWarning(UserWarning): ...
 
@@ -1037,8 +1039,8 @@ class MappedVolume:
 
         `kind` is 1 for a system error, with its number in `code` (`errno`, or the
         Windows error code), 2 once the extraction is closed, and 3 for anything else. It is
-        4 when all of a `write_at` landed but bytes held from an earlier one did not, with
-        any error number in `code`; the next write or `finish()` tries those again.
+        4 when all of a `write_at` landed but bytes that are held did not, with any error
+        number in `code`; the next write or `finish()` tries those again.
         `message` is NUL-terminated UTF-8, cut to fit, and empty for kind 2.
 
         The table lives as long as the capsule. It may be copied, and its `self` stays

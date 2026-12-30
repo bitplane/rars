@@ -697,7 +697,8 @@ impl MappedVolume {
         let set = value
             .setattr("volume", volume)
             .and_then(|()| value.setattr("offset", range.start))
-            .and_then(|()| value.setattr("length", range.end - range.start));
+            .and_then(|()| value.setattr("length", range.end - range.start))
+            .and_then(|()| value.setattr("is_held", error.is_held));
         set.err().unwrap_or(raised)
     }
 }
@@ -721,13 +722,10 @@ impl PositionalIo for Target {
             return Ok(());
         };
         let message = self.write_message(&error);
-        let end = offset.saturating_add(data.len() as u64);
-        let own =
-            error.volume == self.volume.id() && error.range.start < end && offset < error.range.end;
-        Err(if own {
-            Fault::io(&error.error, message)
-        } else {
+        Err(if error.is_held {
             Fault::Held(error.error.raw_os_error().unwrap_or(0), message)
+        } else {
+            Fault::io(&error.error, message)
         })
     }
 }

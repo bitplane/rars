@@ -4210,6 +4210,7 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     mapped_write.setattr("volume", py.None())?;
     mapped_write.setattr("offset", py.None())?;
     mapped_write.setattr("length", py.None())?;
+    mapped_write.setattr("is_held", py.None())?;
     m.add("MappedWriteError", mapped_write)?;
     m.add("UnsafeLinkWarning", py.get_type::<UnsafeLinkWarning>())?;
     let cancelled = py.get_type::<Cancelled>();

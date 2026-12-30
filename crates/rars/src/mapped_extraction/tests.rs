@@ -1190,6 +1190,21 @@ fn a_member_path_through_a_symbolic_link_is_refused_as_extractall_refuses_it() {
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
 
+// Puts a directory where the output of the first member in `volume` goes, so it can't be opened.
+fn block_first_output(extraction: &MappedExtraction, volume: &[u8]) -> PathBuf {
+    let mut map = VolumeMap::default();
+    let id = map.add_volume(None);
+    map.offer(id, 0, volume);
+    let first = map.members().remove(0);
+    let blocker = staged_path(
+        &extraction.shared.lock().volumes,
+        &extraction.shared,
+        &first,
+    );
+    fs::create_dir_all(&blocker).unwrap();
+    blocker
+}
+
 #[test]
 fn a_write_that_fails_in_an_output_reports_its_range_and_can_be_written_again() {
     let volumes = build(
@@ -1200,18 +1215,7 @@ fn a_write_that_fails_in_an_output_reports_its_range_and_can_be_written_again() 
     );
     let set = Set::new("mapped-write-fails", volumes.clone(), names(&volumes));
     let (extraction, mapped) = set.open();
-    let member = {
-        let mut map = VolumeMap::default();
-        let id = map.add_volume(None);
-        map.offer(id, 0, &volumes[0]);
-        map.members().remove(0)
-    };
-    let blocker = staged_path(
-        &extraction.shared.lock().volumes,
-        &extraction.shared,
-        &member,
-    );
-    fs::create_dir_all(&blocker).unwrap();
+    let blocker = block_first_output(&extraction, &volumes[0]);
 
     let error = mapped[0].write_at(0, &volumes[0]).unwrap_err();
     assert_eq!(error.range.end - error.range.start, 5000);
@@ -3869,14 +3873,7 @@ fn held_bytes_that_fail_to_reach_an_output_are_tried_again_by_finish() {
     for index in 1..volumes.len() {
         mapped[index].write_at(0, &volumes[index]).unwrap();
     }
-    let only = {
-        let mut map = VolumeMap::default();
-        let id = map.add_volume(None);
-        map.offer(id, 0, &volumes[0]);
-        map.members().remove(0)
-    };
-    let blocker = staged_path(&extraction.shared.lock().volumes, &extraction.shared, &only);
-    fs::create_dir_all(&blocker).unwrap();
+    let blocker = block_first_output(&extraction, &volumes[0]);
     assert!(mapped[0].write_at(0, &volumes[0][..data]).is_err());
     assert!(extraction.finish().is_err());
     fs::remove_dir(&blocker).unwrap();
@@ -3884,6 +3881,45 @@ fn held_bytes_that_fail_to_reach_an_output_are_tried_again_by_finish() {
     let status = extraction.finish().unwrap();
 
     assert_eq!(status.state, SetState::Complete, "{status:?}");
+    assert_eq!(tree(&set.out()), set.expected());
+}
+
+#[test]
+fn a_failed_write_says_whether_its_bytes_are_held() {
+    let member = [("only.bin", contents(9000, 14))];
+    let volumes = build(ArchiveVersion::Rar50, &member, 4000, |builder| builder);
+    let set = Set::new("mapped-write-held", volumes.clone(), names(&volumes));
+    let (extraction, mapped) = set.open();
+    let (header, own_data) = volumes[0].split_at(data_start(&volumes[0]));
+    let (second_header, held_data) =
+        volumes[1].split_at(header_ranges(&volumes)[1][0].end as usize);
+    let blocker = block_first_output(&extraction, &volumes[0]);
+    mapped[1].write_at(0, second_header).unwrap();
+    // The header that places its bytes lands during the write, which so holds them and then fails to copy them.
+    let (first, placing) = (mapped[0].clone(), header.to_vec());
+    *extraction.shared.during_write.lock().unwrap() =
+        Some(Box::new(move || first.write_at(0, &placing).unwrap()));
+
+    let held = mapped[1]
+        .write_at(second_header.len() as u64, held_data)
+        .unwrap_err();
+    // What is held fails again too, before this does.
+    let own = mapped[0]
+        .write_at(header.len() as u64, own_data)
+        .unwrap_err();
+
+    assert!(held.is_held);
+    assert_eq!(
+        (held.volume, held.range.start),
+        (mapped[1].id(), second_header.len() as u64)
+    );
+    assert!(!own.is_held);
+    assert_eq!(own.volume, mapped[0].id());
+    fs::remove_dir(&blocker).unwrap();
+    for index in (0..volumes.len()).filter(|&index| index != 1) {
+        mapped[index].write_at(0, &volumes[index]).unwrap();
+    }
+    assert_eq!(extraction.finish().unwrap().state, SetState::Complete);
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -3900,14 +3936,7 @@ fn bytes_written_over_ones_a_failed_copy_still_holds_are_kept() {
     for index in 1..volumes.len() {
         mapped[index].write_at(0, &volumes[index]).unwrap();
     }
-    let only = {
-        let mut map = VolumeMap::default();
-        let id = map.add_volume(None);
-        map.offer(id, 0, &volumes[0]);
-        map.members().remove(0)
-    };
-    let blocker = staged_path(&extraction.shared.lock().volumes, &extraction.shared, &only);
-    fs::create_dir_all(&blocker).unwrap();
+    let blocker = block_first_output(&extraction, &volumes[0]);
     assert!(mapped[0].write_at(0, &volumes[0][..data]).is_err());
     fs::remove_dir(&blocker).unwrap();
 
@@ -7931,8 +7960,11 @@ fn closing_with_remove_during_a_write_leaves_nothing_of_it() {
             &shared.before_work
         };
         *hook.lock().unwrap() = Some(Box::new(move || closing.close(true).unwrap()));
-        let _ = mapped[0].write_at(0, &volumes[0][..second]);
+        let wrote = mapped[0].write_at(0, &volumes[0][..second]);
 
+        let still_held = wrote.map_err(|error| error.is_held);
+        let expected = if copying { Err(false) } else { Ok(()) };
+        assert_eq!(still_held, expected, "{case}");
         assert!(hook.lock().unwrap().is_none());
         assert_nothing_left(&set, case);
         assert_eq!(tree(&set.out()), Tree::new(), "{case}");

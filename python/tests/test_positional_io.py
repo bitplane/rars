@@ -1,7 +1,9 @@
 import concurrent.futures
 import ctypes
+import os
 import random
 
+import pytest
 import rars
 
 from test_mapped_extraction import (
@@ -148,3 +150,33 @@ def test_a_write_that_landed_tells_held_bytes_that_did_not_from_its_own(tmp_path
     unblock()
     assert write_at(entries[0], start, volumes[0][start:])[0] == 0
     assert extraction.finish().state == "complete"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="resource module")
+def test_a_write_over_held_bytes_that_fail_again_is_not_taken_for_the_one_that_failed(tmp_path):
+    import resource
+
+    member = contents(30_000, 1)
+    volumes, names = build(tmp_path, members=[("big.bin", member)], volume_size=12_000)
+    start = volumes[0].index(member[:32])
+    extraction, mapped = open_set(tmp_path, names)
+    # Held, as no header has come to place it.
+    mapped[0].write(volumes[0][start:], start)
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    # The output takes the start of what is held and no more.
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4000, hard))
+    try:
+        with pytest.raises(rars.MappedWriteError) as raised:
+            mapped[0].write(volumes[0][:start], 0)
+        entry = table_of(mapped[0].__rars_positional_io__())
+        result, error = write_at(entry, start, volumes[0][start : start + 1000])
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+
+    assert (raised.value.is_held, raised.value.offset) == (True, start)
+    assert (result, error.kind) == (-1, 4)
+    for volume, data in zip(mapped[1:], volumes[1:]):
+        volume.write(data, 0)
+    assert extraction.finish().state == "complete"
+    assert tree(tmp_path / "out") == expected(tmp_path, names)

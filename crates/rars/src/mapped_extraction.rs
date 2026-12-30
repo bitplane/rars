@@ -196,15 +196,17 @@ pub struct MappedStatus {
     pub rest: Option<RestStatus>,
 }
 
-/// Bytes that did not land, and why. Those of the write itself, in its own volume, are to be
-/// written again. Any others were held from an earlier write and still are: the next write or
-/// [`MappedExtraction::finish`] tries them again.
+/// Bytes that did not land, and why.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct MappedWriteError {
     pub volume: VolumeId,
     pub range: Range<u64>,
     pub error: io::Error,
+    /// Whether the bytes are held: the write itself landed, and the next one or
+    /// [`MappedExtraction::finish`] tries these again. Otherwise they are the write's own, and
+    /// are to be written again.
+    pub is_held: bool,
 }
 
 impl std::fmt::Display for MappedWriteError {
@@ -987,11 +989,17 @@ impl MappedVolume {
     /// on a crash, and a restart then leaves them out of [`received`](Self::received). An error,
     /// with nothing kept, once [`close`](MappedExtraction::close) has deleted an unfinished set.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), MappedWriteError> {
-        match self.write(offset, data) {
-            // Another write completed the set and removed the journals this one was using.
-            Err(error) if self.shared.lock().needs_nothing(error.volume) => Ok(()),
-            wrote => wrote,
+        let Err(mut error) = self.write(offset, data) else {
+            return Ok(());
+        };
+        let state = self.shared.lock();
+        // Another write completed the set and removed the journals this one was using.
+        if state.needs_nothing(error.volume) {
+            return Ok(());
         }
+        // Closing the set may have let go of them since.
+        error.is_held &= !state.is_removed();
+        Err(error)
     }
 
     // What a write gets once the journals are deleted.
@@ -1003,6 +1011,7 @@ impl MappedVolume {
             volume: self.id,
             range,
             error: removed(),
+            is_held: false,
         })
     }
 
@@ -1013,6 +1022,7 @@ impl MappedVolume {
                 volume: self.id,
                 range: offset..u64::MAX,
                 error: io::Error::new(io::ErrorKind::InvalidInput, "no volume is that long"),
+                is_held: false,
             });
         }
         let _landed = Landed(shared);
@@ -1164,6 +1174,7 @@ impl Failures {
                     volume: self.volume,
                     range: range.clone(),
                     error,
+                    is_held: false,
                 });
             }
         }
@@ -1908,6 +1919,7 @@ impl Shared {
                 volume,
                 range,
                 error,
+                is_held: true,
             }
         };
         let mut pos = range.start;
