@@ -252,7 +252,8 @@ impl Ledger {
     }
 
     fn next_age(&mut self) -> Age {
-        self.last.0 += 1;
+        // Leaves one between any two, for `compare`.
+        self.last.0 += 2;
         self.last
     }
 
@@ -711,9 +712,13 @@ impl Ledger {
         Ok(())
     }
 
-    /// An age for what is made again and compared with what there is now: newer than all of that.
+    /// An age for what is made again and compared with what there is now: newer than all of that,
+    /// or just older than the first write under way, whose bytes are yet to be seen.
     pub(super) fn compare(&mut self) -> Age {
-        self.next_age()
+        match self.writing.iter().map(|&(_, age)| age).min() {
+            Some(Age(first)) => Age(first - 1),
+            None => self.next_age(),
+        }
     }
 
     /// Records `groups`, and lets go of what is held and journaled of them. One stays where
