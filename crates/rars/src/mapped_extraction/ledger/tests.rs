@@ -647,3 +647,18 @@ fn a_journal_can_be_replaced_after_a_write_to_it_that_failed() {
     fs::rename(&away, &journal).unwrap();
     assert!(is_replaceable(&mut volume));
 }
+
+#[test]
+fn what_a_write_under_way_brings_is_newer_than_what_is_compared_meanwhile() {
+    let mut volume = Volume::new("ledger-under-way");
+    let [first, second, third] = [0, 100, 200].map(|start| volume.start(start, 100));
+    let ages = [&first, &second, &third].map(|landing| landing.brings[0].age);
+
+    volume.ledger.finish(first);
+    let compared = volume.ledger.compare();
+    assert!(ages[0] < compared && compared < ages[1]);
+    volume.ledger.finish(third);
+    assert_eq!(volume.ledger.compare(), compared);
+    volume.ledger.finish(second);
+    assert!(ages[2] < volume.ledger.compare());
+}

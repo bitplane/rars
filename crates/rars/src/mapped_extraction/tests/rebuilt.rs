@@ -419,6 +419,53 @@ fn a_write_just_before_a_journal_lets_go_keeps_the_journal() {
     assert!(set.journal_len(1) * 3 < volumes[1].len() as u64);
 }
 
+// Returns what starts a write and holds it up before its bytes are noted, and what lets it finish.
+fn write_held_up(
+    volume: MappedVolume,
+    offset: u64,
+    bytes: Vec<u8>,
+) -> (impl FnOnce() + Send, impl FnOnce() + Send) {
+    let (is_held_up, held_up) = std::sync::mpsc::channel();
+    let (go_on, told_to) = std::sync::mpsc::channel();
+    let (writing, writer) = std::sync::mpsc::channel();
+    let start = move || {
+        *volume.shared.during_write.lock().unwrap() = Some(Box::new(move || {
+            is_held_up.send(()).unwrap();
+            // Not for ever, so that a test that fails ends.
+            let _ = told_to.recv_timeout(std::time::Duration::from_secs(30));
+        }));
+        let write = move || volume.write_at(offset, &bytes).unwrap();
+        writing.send(std::thread::spawn(write)).unwrap();
+        held_up.recv().unwrap();
+    };
+    let end = move || {
+        let _ = go_on.send(());
+        writer.recv().unwrap().join().unwrap();
+    };
+    (start, end)
+}
+
+#[test]
+fn a_write_under_way_as_a_journal_lets_go_is_not_lost() {
+    let set = video_set("mapped-rebuilt-under-way", 700_000, |builder| builder);
+    let mut volumes = set.volumes.clone();
+    volumes[0][300_000..300_100].fill(0x5a);
+    let (extraction, mapped) = open_rebuilding(&set);
+    set.write(&mapped, &pieces(&set.volumes, 70_000));
+    extraction.set_hold_budget(BUDGET);
+    let (start, end) = write_held_up(mapped[0].clone(), 300_000, vec![0x5a; 100]);
+    *extraction.shared.before_let_go.lock().unwrap() = Some(Box::new(start));
+    *extraction.shared.during_let_go.lock().unwrap() = Some(Box::new(end));
+    extraction.extract_rest().unwrap();
+
+    assert_reads_back_whole(&volumes, &mapped, "under way");
+    assert!(journals_len(&set) * 3 < volumes_len(&set));
+    extraction.close(false).unwrap();
+    drop((extraction, mapped));
+    let (_extraction, mapped) = open_rebuilding(&set);
+    assert_reads_back_whole(&volumes, &mapped, "restarted");
+}
+
 fn assert_a_late_change_stays(case: &str, set: Set) {
     let (extraction, mapped) = open_rebuilding(&set);
     set.write(&mapped, &pieces(&set.volumes, 70_000));
@@ -1394,6 +1441,34 @@ fn a_write_as_held_data_is_let_go_of_keeps_only_what_it_is_over() {
         let (_extraction, mapped) = open_rebuilding(&set);
         assert_reads_back_whole(&volumes, &mapped, &format!("{case}, restarted"));
     }
+}
+
+#[test]
+fn a_write_under_way_as_held_data_is_let_go_of_is_not_lost() {
+    let set = video_set("mapped-rebuilt-under-way-held", 700_000, |builder| builder);
+    let last = set.volumes.len() - 1;
+    let mut volumes = set.volumes.clone();
+    volumes[0][100_000..100_100].fill(0x5a);
+    let (extraction, mapped) = open_rebuilding(&set);
+    extraction.set_hold_budget(BUDGET);
+    write_volumes(&set, &mapped, 0..last);
+    let (start, end) = write_held_up(mapped[0].clone(), 100_000, vec![0x5a; 100]);
+    // Once extraction makes its folder, so before anything is compared.
+    *extraction.shared.during_create.lock().unwrap() = Some(Box::new(start));
+    *extraction.shared.during_let_go_held.lock().unwrap() = Some(Box::new(end));
+    let extracted = extract_until_held(&extraction, LAG, || {
+        write_volumes(&set, &mapped, last..last + 1)
+    });
+    extracted.unwrap();
+
+    let let_go = let_go_ranges(&extraction, 0);
+    let is_let_go = |at| let_go.iter().any(|range| range.contains(&at));
+    assert_reads_back_whole(&volumes, &mapped, "under way");
+    assert!(!is_let_go(100_000) && is_let_go(300_000), "{let_go:?}");
+    extraction.close(false).unwrap();
+    drop((extraction, mapped));
+    let (_extraction, mapped) = open_rebuilding(&set);
+    assert_reads_back_whole(&volumes, &mapped, "restarted");
 }
 
 #[test]
