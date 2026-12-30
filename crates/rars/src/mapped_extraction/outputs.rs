@@ -10,13 +10,13 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{fence, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// A member's output, by its generation.
 pub(super) type Target = (MemberId, u64);
 
-/// The members a mapped set knows, and the output of each. Its caller reads the volumes, and puts
-/// a verified output in its place.
+/// The members a mapped set knows, and the output of each. Its caller reads the volumes, and puts a verified output in its place.
 #[derive(Default)]
 pub(super) struct Outputs {
     known: Vec<MappedMember>,
@@ -37,10 +37,10 @@ struct Output {
     crcs: Option<BTreeMap<u64, (u64, u32)>>,
     checked_parts: usize,
     state: OutputState,
-    // How many writes have added to its contents, so a check can tell whether any did since it began.
-    writes: u64,
-    // Shared with each write under way.
-    writing: Arc<()>,
+    // How many writes have added to its contents.
+    landed: usize,
+    // How many writes failed. Shared with each write under way, as one ends without the set's lock.
+    failed: Arc<AtomicUsize>,
     // Reserved up to here, or left by an earlier run; `u64::MAX` stops retrying a failure.
     reserved: u64,
     // How many before it were given up as misplaced, or looked for in place, so a write that began into one of those holds its bytes again.
@@ -48,7 +48,6 @@ struct Output {
 }
 
 impl Output {
-    // Where it is, once it is in place.
     fn place(&self) -> Option<&Path> {
         match &self.state {
             OutputState::Done(path) => path.as_deref(),
@@ -57,31 +56,31 @@ impl Output {
     }
 
     fn is_being_written(&self) -> bool {
-        Arc::strong_count(&self.writing) > 1
+        let is_shared = Arc::strong_count(&self.failed) > 1;
+        // Pairs with the release as a write ends, so a failure it counted is seen.
+        fence(Ordering::Acquire);
+        is_shared
     }
 
-    fn has_failed(&self) -> bool {
-        matches!(
-            self.state,
-            OutputState::BadParts(_) | OutputState::Refused(..)
-        )
+    // How often its file changed, so a check can tell whether it did since that began.
+    fn changes(&self) -> usize {
+        self.landed + self.failed.load(Ordering::Relaxed)
     }
 
-    // Begins a write to `member`, whose output this is, if its file is open.
-    fn write(&self, member: MemberId) -> Option<Write> {
-        let file = self.file.as_ref()?;
-        Some(Write {
+    // Begins a write to `member`, whose output this is, or only a read if not `to_write`.
+    fn begin_write(&self, member: MemberId, file: &Arc<File>, to_write: bool) -> Write {
+        Write {
             file: Arc::clone(file),
             output: (member, self.generation),
-            _under_way: Arc::clone(&self.writing),
-        })
+            may_have_changed: to_write,
+            failed: Arc::clone(&self.failed),
+        }
     }
 
-    // Begins a check of `member`, whose output this is.
-    fn check(&self, member: MemberId) -> Check {
+    fn begin_check(&self, member: MemberId) -> Check {
         Check {
             output: (member, self.generation),
-            writes: self.writes,
+            changes: self.changes(),
         }
     }
 
@@ -122,15 +121,23 @@ pub(super) enum OutputState {
     Writing,
     // A file is where it goes, which is being read to tell whether an earlier run put it there. Its data is held until then.
     Looking,
-    // Has all its bytes. If it was refused before, for what.
+    // Has all its bytes. Holds what it was refused for, if it was.
     Verifying(Option<Failure>),
-    // Parts of it that failed their CRC32, each with whether it was written to since.
-    BadParts(Vec<(MemberPart, bool)>),
-    // Not what it should be as a whole, or without a place, after so many writes. A repair takes many, so none of them verifies it again.
-    Refused(Failure, u64),
+    // Parts of it failed their CRC32.
+    BadParts(Vec<BadPart>),
+    // Failed as a whole, after so many changes to its file, or `None` if it was written to during its last check.
+    Refused(Failure, Option<usize>),
     // A link that has all it needs, made once every other member is in place.
     Linking,
     Done(Option<PathBuf>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct BadPart {
+    pub(super) part: MemberPart,
+    // Writes over it since it failed, and how many of those its latest check saw.
+    writes: usize,
+    checked: usize,
 }
 
 /// Where a member's output is staged, and what it is made with.
@@ -145,7 +152,17 @@ pub(super) struct Staging {
 pub(super) struct Write {
     pub(super) file: Arc<File>,
     output: Target,
-    _under_way: Arc<()>,
+    // Until it is recorded, so dropping it counts as a change to the file.
+    may_have_changed: bool,
+    failed: Arc<AtomicUsize>,
+}
+
+impl Drop for Write {
+    fn drop(&mut self) {
+        if self.may_have_changed {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// A write that may have had to make the output's file.
@@ -165,7 +182,7 @@ pub(super) struct Former {
     pub(super) is_in_place: bool,
 }
 
-/// What came of noting a write.
+/// What recording a write led to.
 #[derive(Default)]
 pub(super) struct Noted {
     /// The volumes of the parts it completed that fail their CRC32.
@@ -177,18 +194,12 @@ pub(super) struct Noted {
 /// A check of an output that has begun. What it finds counts only if the output is still as it was.
 #[derive(Clone, Copy)]
 pub(super) struct Check {
-    output: Target,
-    writes: u64,
+    pub(super) output: Target,
+    changes: usize,
 }
 
-impl Check {
-    pub(super) fn member(&self) -> MemberId {
-        self.output.0
-    }
-}
-
-/// A member that has all its bytes, and what tells whether they are right.
-pub(super) struct Whole {
+/// A check of a member that has all its bytes, and what tells whether they are right.
+pub(super) struct WholeCheck {
     pub(super) check: Check,
     pub(super) member: MappedMember,
     pub(super) file: Option<Arc<File>>,
@@ -262,30 +273,26 @@ impl Outputs {
         self.generation(member) == generation
     }
 
-    fn is(&self, member: MemberId, state: &OutputState) -> bool {
-        self.by_member
-            .get(&member)
-            .is_some_and(|output| output.state == *state)
+    fn state(&self, member: MemberId) -> Option<&OutputState> {
+        self.by_member.get(&member).map(|output| &output.state)
     }
 
     pub(super) fn is_looking(&self, member: MemberId) -> bool {
-        self.is(member, &OutputState::Looking)
+        self.state(member) == Some(&OutputState::Looking)
     }
 
     pub(super) fn is_linking(&self, member: MemberId) -> bool {
-        self.is(member, &OutputState::Linking)
+        self.state(member) == Some(&OutputState::Linking)
     }
 
     #[cfg(not(feature = "encryption"))]
     pub(super) fn is_failed(&self, member: MemberId) -> bool {
-        let output = self.by_member.get(&member);
-        output.is_some_and(|output| output.has_failed())
+        use OutputState::{BadParts, Refused};
+        matches!(self.state(member), Some(BadParts(_) | Refused(..)))
     }
 
     pub(super) fn is_done(&self, member: MemberId) -> bool {
-        self.by_member
-            .get(&member)
-            .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
+        matches!(self.state(member), Some(OutputState::Done(_)))
     }
 
     // The member's output to read, wherever it is now.
@@ -318,9 +325,8 @@ impl Outputs {
                 OutputState::Writing if output.is_being_written() => Standing::Pending,
                 OutputState::Writing => Standing::Lacking,
                 OutputState::Linking => Standing::Link,
-                OutputState::BadParts(_) | OutputState::Refused(Failure::Damaged, _) => {
-                    Standing::Damaged
-                }
+                OutputState::BadParts(_) => Standing::Damaged,
+                OutputState::Refused(Failure::Damaged, _) => Standing::Damaged,
                 OutputState::Refused(Failure::Locked, _) => Standing::Locked,
                 OutputState::Refused(Failure::Unplaced, _) => Standing::Unplaced,
             }
@@ -332,13 +338,12 @@ impl Outputs {
             .iter()
             .map(|member| {
                 let output = self.by_member.get(&member.id);
-                let state = match output {
-                    Some(output) if output.has_failed() => MemberState::Failed,
-                    Some(output) => match &output.state {
-                        OutputState::Done(path) => MemberState::Verified(path.clone()),
-                        _ => MemberState::Writing,
-                    },
-                    None => MemberState::Writing,
+                let state = match output.map(|output| &output.state) {
+                    Some(OutputState::Done(path)) => MemberState::Verified(path.clone()),
+                    Some(OutputState::BadParts(_) | OutputState::Refused(..)) => {
+                        MemberState::Failed
+                    }
+                    _ => MemberState::Writing,
                 };
                 MemberStatus {
                     member: member.clone(),
@@ -382,7 +387,7 @@ impl Outputs {
     /// Has `member` wait to be written to, and then for [`take_rechecks`](Self::take_rechecks).
     pub(super) fn refuse(&mut self, member: MemberId, failure: Failure) {
         let output = self.by_member.entry(member).or_default();
-        output.state = OutputState::Refused(failure, output.writes);
+        output.state = OutputState::Refused(failure, Some(output.changes()));
     }
 
     /// Has `member`, which has all it needs, wait for the members its link may name.
@@ -430,8 +435,7 @@ impl Outputs {
         Ok(())
     }
 
-    /// Opens `member`'s output for a write; `None` once it is in place, or when it is missing and
-    /// not to `create`. Only one that is not open yet asks for its `staging`.
+    /// Opens `member`'s output for a write, or only to read it if not to `create`; `None` if it is in place, or missing and not to `create`.
     pub(super) fn open(
         &mut self,
         shared: &Shared,
@@ -443,9 +447,9 @@ impl Outputs {
             if matches!(output.state, OutputState::Done(_)) {
                 return Ok(None);
             }
-            if let Some(write) = output.write(member) {
+            if let Some(file) = &output.file {
                 return Ok(Some(Opened {
-                    write,
+                    write: output.begin_write(member, file, create),
                     is_new: false,
                     had_any: false,
                 }));
@@ -496,7 +500,8 @@ impl Outputs {
         if output.written.is_empty() {
             output.crcs = Some(BTreeMap::new());
         }
-        output.file = Some(Arc::new(file));
+        let file = Arc::new(file);
+        output.file = Some(Arc::clone(&file));
         if created {
             output.reserved = 0;
             output.reserve_to(shared, covered);
@@ -504,8 +509,8 @@ impl Outputs {
             output.reserved = output.reserved.max(covered);
         }
         output.path = Some(path);
-        Ok(output.write(member).map(|write| Opened {
-            write,
+        Ok(Some(Opened {
+            write: output.begin_write(member, &file, create),
             is_new: created,
             had_any,
         }))
@@ -516,7 +521,10 @@ impl Outputs {
         let output = self.by_member.entry(member).or_default();
         let had_any = !std::mem::take(&mut output.written).is_empty();
         output.checked_parts = 0;
-        if matches!(output.state, OutputState::BadParts(_)) {
+        if matches!(
+            output.state,
+            OutputState::BadParts(_) | OutputState::Verifying(_)
+        ) {
             output.state = OutputState::Writing;
         }
         had_any
@@ -577,11 +585,6 @@ impl Outputs {
             .collect()
     }
 
-    /// How many members have had an earlier run's output looked for.
-    pub(super) fn looked_for_count(&self) -> usize {
-        self.looked.len()
-    }
-
     pub(super) fn is_looked_for(&self, member: MemberId) -> bool {
         self.looked.contains(&member)
     }
@@ -610,7 +613,7 @@ impl Outputs {
         }
     }
 
-    /// Notes that there is no file where `member` goes that could be it.
+    /// Notes that no file where `member` goes can be from an earlier run.
     pub(super) fn none_there(&mut self, member: MemberId) {
         self.looked.insert(member);
     }
@@ -620,16 +623,15 @@ impl Outputs {
         let output = self.by_member.entry(member).or_default();
         *output = output.successor();
         output.state = OutputState::Looking;
-        output.check(member)
+        output.begin_check(member)
     }
 
-    /// Ends a look at the file where a member goes, which may be that member's. False if the output
-    /// was given up meanwhile, and its successor is looked for instead.
+    /// Ends a look at the file where a member goes. False if its output was given up meanwhile, and its successor is looked for.
     pub(super) fn end_look(&mut self, check: Check, is_it: bool) -> bool {
         if !self.is_current(check.output) {
             return false;
         }
-        let member = check.member();
+        let member = check.output.0;
         let size = self.member(member).map(|mapped| mapped.size);
         let output = self.by_member.entry(member).or_default();
         *output = output.successor();
@@ -642,18 +644,8 @@ impl Outputs {
 
     /// Notes that `write` brought `range` of its member. Its output is still the current one.
     pub(super) fn record(&mut self, write: Write, range: Range<u64>, crc: Option<u32>) -> Noted {
-        debug_assert!(self.is_current(write.output));
-        let member = write.output.0;
-        let output = self.by_member.entry(member).or_default();
-        let overlaps = output.written.overlaps(&range);
-        output.written.insert(range.clone());
-        match (&mut output.crcs, crc) {
-            (Some(crcs), Some(crc)) if !overlaps => {
-                crcs.insert(range.start, (range.end - range.start, crc));
-            }
-            _ => output.crcs = None,
-        }
-        self.recorded(member, &range, true)
+        let (member, contents) = (write.output.0, range.clone());
+        self.record_encrypted(member, Some(write), range, crc, &[contents])
     }
 
     // `range` is of ciphertext, whose CRC32 part headers record, and `decrypted` of the contents.
@@ -661,7 +653,7 @@ impl Outputs {
     pub(super) fn record_encrypted(
         &mut self,
         member: MemberId,
-        write: Option<Write>,
+        mut write: Option<Write>,
         range: Range<u64>,
         crc: Option<u32>,
         decrypted: &[Range<u64>],
@@ -681,13 +673,15 @@ impl Outputs {
         for blocks in decrypted {
             output.written.insert(blocks.clone());
         }
-        drop(write);
-        self.recorded(member, &range, !decrypted.is_empty())
+        if let Some(write) = &mut write {
+            debug_assert!(self.is_current(write.output));
+            write.may_have_changed = false;
+        }
+        self.after_write(member, &range, !decrypted.is_empty())
     }
 
-    // Fails a member with a bad part, and has one verified that what was `added` to its contents completes.
-    // `range` is what was written of its packed data.
-    fn recorded(&mut self, member: MemberId, range: &Range<u64>, added: bool) -> Noted {
+    // Fails a member with a bad part, and has a whole one verified. `range` is of its packed data, and `added` whether its contents grew.
+    fn after_write(&mut self, member: MemberId, range: &Range<u64>, added: bool) -> Noted {
         let mut noted = Noted::default();
         let (Some(&index), Some(output)) =
             (self.by_id.get(&member), self.by_member.get_mut(&member))
@@ -696,28 +690,34 @@ impl Outputs {
         };
         let mapped = &self.known[index];
         if let OutputState::BadParts(bad) = &mut output.state {
-            for (part, written) in bad {
-                *written |= part.offset < range.end && range.start < part.offset + part.len;
+            for BadPart { part, writes, .. } in bad {
+                let is_over = part.offset < range.end && range.start < part.offset + part.len;
+                *writes += usize::from(is_over);
             }
         }
         while let Some(part) = failed_part(mapped, output) {
-            match &mut output.state {
-                OutputState::Writing => output.state = OutputState::BadParts(vec![(part, false)]),
-                OutputState::BadParts(bad) => bad.push((part, false)),
-                _ => continue,
+            if output.state == OutputState::Writing {
+                output.state = OutputState::BadParts(Vec::new());
             }
+            let OutputState::BadParts(bad) = &mut output.state else {
+                continue;
+            };
+            bad.push(BadPart {
+                part,
+                writes: 0,
+                checked: 0,
+            });
             noted.bad.push(part.volume);
         }
-        if added {
-            output.writes += 1;
-            if matches!(
-                output.state,
-                OutputState::Writing | OutputState::BadParts(_)
-            ) && is_complete(mapped, Some(output))
-            {
-                output.state = OutputState::Verifying(None);
-                noted.is_to_verify = true;
-            }
+        output.landed += usize::from(added);
+        // Even if it added nothing, as a check that ended during it may have been left to it.
+        if matches!(
+            output.state,
+            OutputState::Writing | OutputState::BadParts(_)
+        ) && is_complete(mapped, Some(output))
+        {
+            output.state = OutputState::Verifying(None);
+            noted.is_to_verify = true;
         }
         noted
     }
@@ -741,31 +741,29 @@ impl Outputs {
     }
 
     /// Takes the parts that failed and were written to since.
-    pub(super) fn take_rewritten_parts(&mut self) -> Vec<(Check, MemberPart)> {
+    pub(super) fn take_rewritten_parts(&mut self) -> Vec<(Target, BadPart)> {
         let mut rewritten = Vec::new();
         for (&member, output) in &mut self.by_member {
-            let check = output.check(member);
             let OutputState::BadParts(bad) = &mut output.state else {
                 continue;
             };
-            for (part, written) in bad {
-                if std::mem::take(written) {
-                    rewritten.push((check, *part));
-                }
+            for bad in bad.iter_mut().filter(|bad| bad.writes > bad.checked) {
+                bad.checked = bad.writes;
+                rewritten.push(((member, output.generation), *bad));
             }
         }
         rewritten
     }
 
-    /// Ends the check of a part that was written to since it failed.
-    pub(super) fn end_part(&mut self, check: Check, part: &MemberPart, is_right: bool) {
-        if !is_right || !self.is_current(check.output) {
+    /// Ends the check of a part of `output` that was written to since it failed.
+    pub(super) fn end_part(&mut self, output: Target, checked: BadPart, is_right: bool) {
+        if !is_right || !self.is_current(output) {
             return;
         }
-        let output = self.by_member.entry(check.member()).or_default();
+        let output = self.by_member.entry(output.0).or_default();
         if let OutputState::BadParts(bad) = &mut output.state {
             // One written to again meanwhile is read again.
-            bad.retain(|(bad, written)| bad != part || *written);
+            bad.retain(|bad| *bad != checked);
             // With none left that failed, the member is as one still arriving.
             if bad.is_empty() {
                 output.state = OutputState::Writing;
@@ -773,67 +771,77 @@ impl Outputs {
         }
     }
 
-    /// Takes the members that were refused and written to since, once they have all their bytes.
+    /// Takes the members to check again: those refused and changed since, and whole ones whose last check ended during a write.
     pub(super) fn take_rechecks(&mut self) -> Vec<MemberId> {
         let mut again = Vec::new();
         for (&member, output) in &mut self.by_member {
-            let OutputState::Refused(failure, writes) = output.state else {
-                continue;
+            let refused = match output.state {
+                _ if output.is_being_written() => continue,
+                OutputState::Refused(failure, at) if at != Some(output.changes()) => Some(failure),
+                OutputState::Writing => None,
+                _ => continue,
             };
             let known = self.by_id.get(&member).map(|&index| &self.known[index]);
-            if output.writes != writes
-                && known.is_some_and(|known| is_complete(known, Some(output)))
-            {
-                output.state = OutputState::Verifying(Some(failure));
+            if known.is_some_and(|known| is_complete(known, Some(output))) {
+                output.state = OutputState::Verifying(refused);
                 again.push(member);
             }
         }
         again
     }
 
-    /// Begins to verify `member`. What is written to it from here on has it verified again.
-    pub(super) fn start_verify(&mut self, member: MemberId) -> Option<Whole> {
-        let mapped = self.member(member)?.clone();
-        let output = self.by_member.entry(member).or_default();
-        Some(Whole {
-            check: output.check(member),
-            member: mapped,
+    /// Begins to verify `member`; `None` if it no longer waits for that. A write from here on has it verified again.
+    pub(super) fn start_verify(&self, member: MemberId) -> Option<WholeCheck> {
+        let output = self.by_member.get(&member)?;
+        if !matches!(output.state, OutputState::Verifying(_)) {
+            return None;
+        }
+        // Begun first, as a write can fail at any moment, and one that does from here on is a change.
+        let check = output.begin_check(member);
+        // One that failed before may have changed the file since these were taken.
+        let are_right = output.failed.load(Ordering::Relaxed) == 0;
+        Some(WholeCheck {
+            check,
+            member: self.member(member)?.clone(),
             file: output.file.clone(),
-            crcs: output.crcs.clone(),
+            crcs: output.crcs.clone().filter(|_| are_right),
         })
     }
 
-    /// Whether what `check` found still holds, or else the member to verify again now.
+    /// `Ok` if what `check` found still holds, or else the member, if it is to be verified again now.
     pub(super) fn still_verifying(&mut self, check: Check) -> Result<(), Option<MemberId>> {
-        let output = self.by_member.entry(check.member()).or_default();
-        if output.generation != check.output.1 {
-            // Given up meanwhile; the writes that fill its successor verify that.
-            return Err(None);
-        }
-        let is_written = output.writes != check.writes;
-        if !is_written && !output.is_being_written() {
+        let is_current = self.is_current(check.output);
+        let output = self.by_member.entry(check.output.0).or_default();
+        let refused = match output.state {
+            OutputState::Verifying(refused) if is_current => refused,
+            // Given up or made again meanwhile; the writes that fill it verify that.
+            _ => return Err(None),
+        };
+        // Read before the count, as a write that fails adds to that before it ends.
+        let is_being_written = output.is_being_written();
+        let has_changed = output.changes() != check.changes;
+        if !has_changed && !is_being_written {
             return Ok(());
         }
-        if let OutputState::Verifying(Some(failure)) = output.state {
+        if let Some(failure) = refused {
             // Still being repaired, so it waits for the next recheck.
-            output.state = OutputState::Refused(failure, check.writes);
-            return Err(None);
+            output.state = OutputState::Refused(failure, None);
+        } else if has_changed {
+            return Err(Some(check.output.0));
+        } else {
+            // A write is landing in it now, which has it verified again, or the next call does.
+            output.state = OutputState::Writing;
         }
-        if is_written {
-            return Err(Some(check.member()));
-        }
-        // A write is landing in it now; recording that write verifies it again.
-        output.state = OutputState::Writing;
         Err(None)
     }
 }
 
 #[cfg(all(test, feature = "write"))]
 impl Outputs {
-    pub(super) fn stand_as(&mut self, member: MemberId, state: OutputState) -> Arc<()> {
+    pub(super) fn stand_as(&mut self, member: MemberId, state: OutputState) -> Write {
         let output = self.by_member.get_mut(&member).unwrap();
         output.state = state;
-        Arc::clone(&output.writing)
+        output.begin_write(member, output.file.as_ref().unwrap(), false)
     }
 
     #[cfg(all(unix, feature = "encryption"))]
@@ -920,3 +928,6 @@ pub(super) fn combined(crcs: &BTreeMap<u64, (u64, u32)>, len: u64) -> Option<u32
     }
     (pos == len).then_some(crc)
 }
+
+#[cfg(test)]
+mod tests;

@@ -16,7 +16,7 @@ use files::{
 use ledger::{Age, Claim, Landing, Ledger, Record, Run, Slot};
 use outputs::{
     combined, contents_len, is_declared_size, total_len, Check, Failure, Former, Noted, Outputs,
-    Staging, Target, Whole, Write,
+    Staging, Target, WholeCheck, Write,
 };
 use ranges::RangeSet;
 use rebuilt::Group;
@@ -2009,7 +2009,7 @@ impl Shared {
 
     // Outside the lock, as the file may be long.
     fn look(&self, check: Check, file: &File, path: PathBuf, todo: &mut Todo) {
-        let member = check.member();
+        let member = check.output.0;
         let Some(mapped) = self.lock().outputs.member(member).cloned() else {
             return;
         };
@@ -2137,12 +2137,12 @@ impl Shared {
         }
     }
 
-    // Verifies what was written into parts that failed and members refused before.
+    // Checks again what was written to since it failed, and members no write had verified.
     fn recheck(shared: &Arc<Self>) {
         let rewritten = shared.lock().outputs.take_rewritten_parts();
-        for (check, part) in rewritten {
-            let is_right = shared.part_matches(&part).unwrap_or(false);
-            shared.lock().outputs.end_part(check, &part, is_right);
+        for (output, bad) in rewritten {
+            let is_right = shared.part_matches(&bad.part).unwrap_or(false);
+            shared.lock().outputs.end_part(output, bad, is_right);
         }
         let again = shared.lock().outputs.take_rechecks();
         if again.is_empty() {
@@ -2175,8 +2175,8 @@ impl Shared {
         }
     }
 
-    // Whether all of a member is what its headers record.
-    fn whole_matches(&self, whole: &Whole) -> Result<(), MemberFailure> {
+    // Fails with why a member that has all its bytes is not what its headers record.
+    fn check_whole(&self, whole: &WholeCheck) -> Result<(), MemberFailure> {
         let mapped = &whole.member;
         let matches = match (mapped.checksum, &whole.crcs) {
             _ if mapped.is_directory => Ok(true),
@@ -2205,13 +2205,13 @@ impl Shared {
     fn verify(&self, member: MemberId) -> Option<MemberId> {
         let _landed = Landed(self);
         let whole = self.lock().outputs.start_verify(member)?;
-        let matches = self.whole_matches(&whole);
+        let checked = self.check_whole(&whole);
         let (check, mapped) = (whole.check, &whole.member);
         let mut state = self.lock();
         if let Err(again) = state.still_verifying(check) {
             return again;
         }
-        if let Err(reason) = matches {
+        if let Err(reason) = checked {
             state.fail(member, reason);
             return None;
         }
@@ -2554,28 +2554,26 @@ impl State {
 
     // Finds the outputs an earlier run left; whether any member was looked for the last time.
     fn look_for_outputs(&mut self, shared: &Shared, todo: &mut Todo) -> bool {
-        let looked = self.outputs.looked_for_count();
+        let mut is_settled = false;
         for member in self.outputs.not_looked_for() {
             if !self.outputs.has_output(member) {
                 // A failure here shows again when a write opens it.
                 let _ = self.start_write(shared, member, false);
             }
-            if !self.outputs.is_to_look_for(member) {
-                continue;
+            if self.outputs.is_to_look_for(member) {
+                let mapped = self.outputs.member(member);
+                match mapped.and_then(|mapped| self.found_in_place(shared, mapped)) {
+                    Some((file, path)) => todo.work.push_back(Work::Look {
+                        check: self.outputs.start_look(member),
+                        file,
+                        path,
+                    }),
+                    None => self.outputs.none_there(member),
+                }
             }
-            let mapped = self.outputs.member(member);
-            let found = mapped.and_then(|mapped| self.found_in_place(shared, mapped));
-            let Some((file, path)) = found else {
-                self.outputs.none_there(member);
-                continue;
-            };
-            todo.work.push_back(Work::Look {
-                check: self.outputs.start_look(member),
-                file,
-                path,
-            });
+            is_settled |= self.outputs.is_looked_for(member);
         }
-        self.outputs.looked_for_count() > looked
+        is_settled
     }
 
     // Whether nothing came in the way while the lock was let go, or else whether it is to be verified again now.
