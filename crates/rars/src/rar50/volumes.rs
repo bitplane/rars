@@ -86,6 +86,13 @@ fn extract_split_walk(
     budget: &mut OutputBudget,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 ) -> Result<Box<dyn Write>> {
+    // Keys take long to derive, for a member already known to be too large.
+    if first.known_unpacked_size().is_some() {
+        first.check_output_limit(budget)?;
+    }
+    budget.control.check()?;
+    // A wrong password isn't worth waiting for the volumes with the size.
+    let decryptor = split_decryptor(volume, first, session)?;
     let lazily = decodes_unsized(first, budget, session.scratch.is_some());
     let mut sized = first.clone();
     if let Some(header) = walk.sized_header(lazily, budget.is_limited())? {
@@ -97,8 +104,6 @@ fn extract_split_walk(
     }
     let first = &sized;
     first.check_output_limit(budget)?;
-    budget.control.check()?;
-    let decryptor = split_decryptor(volume, first, session)?;
     budget.control.check()?;
     let first_reader = volume
         .source

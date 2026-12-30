@@ -114,11 +114,15 @@ impl Kind {
     }
 
     fn volumes(self, set: Set) -> (Vec<Archive>, usize) {
+        self.volumes_of(self.members(), set)
+    }
+
+    fn volumes_of(self, members: &[(&str, usize)], set: Set) -> (Vec<Archive>, usize) {
         let mut builder = Builder::new(self.version)
             .store(self.stored)
             .password(self.encrypted.then(|| b"secret".to_vec()))
             .volume_size(Some(8192));
-        for &(name, len) in self.members() {
+        for &(name, len) in members {
             let data = half_noise(len, 0x9e37_79b9, b"text ");
             builder.add_bytes(name.into(), data, None, None).unwrap();
         }
@@ -553,5 +557,46 @@ fn no_failure_is_hidden_on_the_way_past_a_refused_volume() {
                 }
             }
         }
+    }
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn a_wrong_rar50_password_is_told_before_any_volume_is_waited_for() {
+    for stored in [false, true] {
+        let kind = Kind {
+            version: ArchiveVersion::Rar50,
+            encrypted: true,
+            stored,
+        };
+        for set in [Set::Whole, Set::EndMissing, Set::MiddleRefused] {
+            let (volumes, _) = kind.volumes(set);
+            for options in modes(ArchiveReadOptions::with_password(b"wrong")) {
+                let outcome = extract(&volumes, options, Fails::Nothing);
+                let error = outcome.of_split();
+                assert_eq!(
+                    error.kind(),
+                    ErrorKind::BadPassword,
+                    "{stored} {set:?}: {error}"
+                );
+            }
+        }
+        let (volumes, end) = kind.volumes(Set::Whole);
+        let wrong = ArchiveReadOptions::with_password(b"wrong");
+        let outcome = extract(&volumes, wrong, Fails::Volume(end));
+        assert_eq!(outcome.of_split().kind(), ErrorKind::BadPassword);
+
+        let (volumes, _) = kind.volumes_of(&[("split", 200_001)], Set::Whole);
+        let mut asked = 0;
+        let result = volumes[0].extract_with_volumes(
+            std::iter::from_fn(|| {
+                asked += 1;
+                volumes.get(asked).cloned().map(Ok)
+            }),
+            ArchiveReadOptions::with_password(b"wrong"),
+            |_| Ok(Box::new(io::sink())),
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::BadPassword);
+        assert_eq!(asked, 0, "{stored}");
     }
 }
