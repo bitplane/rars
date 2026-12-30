@@ -1,6 +1,8 @@
+use super::files::{once_gone, remove_if_present};
 use super::ranges::RangeSet;
 use super::{MappedMember, MemberId, Shared, VolumeId};
 use crate::crc32::crc32_combine;
+use crate::output_staging::with_create_mode;
 use crate::volume_map::MemberPart;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -59,7 +61,7 @@ impl Output {
     }
 
     // The one after this, which has nothing yet.
-    pub(super) fn successor(&self) -> Self {
+    fn successor(&self) -> Self {
         Self {
             generation: self.generation + 1,
             ..Self::default()
@@ -67,7 +69,7 @@ impl Output {
     }
 
     // Extraction carries on without a reservation where one fails.
-    pub(super) fn reserve_to(&mut self, shared: &Shared, covered: u64) {
+    fn reserve_to(&mut self, shared: &Shared, covered: u64) {
         if let Some(file) = &self.file {
             if covered > self.reserved {
                 self.reserved = match shared.reserve(file, self.reserved, covered) {
@@ -100,6 +102,29 @@ pub(super) enum OutputState {
     // A link that has all it needs, made once every other member is in place.
     Linking,
     Done(Option<PathBuf>),
+}
+
+/// Where a member's output is staged, and what it is made with.
+pub(super) struct Staging {
+    pub(super) path: PathBuf,
+    pub(super) create_mode: u32,
+    /// How many bytes of it there is to be room for.
+    pub(super) covered: u64,
+}
+
+/// An output's file, with a write to it counted.
+pub(super) struct Opened {
+    pub(super) file: Arc<File>,
+    /// Whether anything had been written of the member, where the file is a new one without it.
+    pub(super) lost: Option<bool>,
+}
+
+/// What an output was when it was given up, or is if it is in place and stays.
+pub(super) struct Former {
+    pub(super) file: Option<Arc<File>>,
+    pub(super) generation: u64,
+    pub(super) written: RangeSet,
+    pub(super) is_in_place: bool,
 }
 
 /// What came of noting a write.
@@ -187,6 +212,199 @@ impl Outputs {
             _ => output.path.as_ref(),
         };
         path.map(|path| File::open(path).map(Arc::new)).transpose()
+    }
+
+    /// Opens `member`'s output for a write; `None` once it is in place, or when it is missing and
+    /// not to `create`. Only one that is not open yet asks for its `staging`.
+    pub(super) fn open(
+        &mut self,
+        shared: &Shared,
+        member: MemberId,
+        create: bool,
+        staging: impl FnOnce(&MappedMember) -> io::Result<Staging>,
+    ) -> io::Result<Option<Opened>> {
+        if let Some(output) = self.by_member.get_mut(&member) {
+            if matches!(output.state, OutputState::Done(_)) {
+                return Ok(None);
+            }
+            if let Some(file) = &output.file {
+                output.writers += 1;
+                return Ok(Some(Opened {
+                    file: Arc::clone(file),
+                    lost: None,
+                }));
+            }
+        }
+        let Some(index) = self.by_id.get(&member) else {
+            return Err(io::Error::other(
+                "member data placed before its member is known",
+            ));
+        };
+        let Staging {
+            path,
+            create_mode,
+            covered,
+        } = staging(&self.known[*index])?;
+        // One given up may still be there, and is never written into again.
+        let replaces = self
+            .by_member
+            .get(&member)
+            .is_some_and(|output| output.generation > 0 && output.path.is_none());
+        let mut options = with_create_mode(create_mode);
+        options.read(true).write(true);
+        let open = || options.clone().create_new(create).open(&path);
+        let opened = if create {
+            shared.create_at(&path, open)
+        } else {
+            once_gone(open)
+        };
+        let opened = match opened {
+            Err(error) if create && !replaces && error.kind() == io::ErrorKind::AlreadyExists => {
+                options.open(&path).map(|file| (file, false))
+            }
+            opened => opened.map(|file| (file, create)),
+        };
+        let (file, created) = match opened {
+            Ok(opened) => opened,
+            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // Extraction carries on unmarked where a filesystem has no sparse files.
+        #[cfg(windows)]
+        if created {
+            let _ = shared.mark_sparse(&file);
+        }
+        // What was written went with the one before it, if that is gone.
+        let lost = created.then(|| self.forget_written(member));
+        let output = self.by_member.entry(member).or_default();
+        if output.written.is_empty() {
+            output.crcs = Some(BTreeMap::new());
+        }
+        let file = Arc::new(file);
+        output.file = Some(Arc::clone(&file));
+        if created {
+            output.reserved = 0;
+            output.reserve_to(shared, covered);
+        } else {
+            output.reserved = output.reserved.max(covered);
+        }
+        output.path = Some(path);
+        output.writers += 1;
+        Ok(Some(Opened { file, lost }))
+    }
+
+    /// Forgets what was written of a member whose output is gone; whether there was any.
+    pub(super) fn forget_written(&mut self, member: MemberId) -> bool {
+        let output = self.by_member.entry(member).or_default();
+        let had_any = !std::mem::take(&mut output.written).is_empty();
+        output.checked_parts = 0;
+        output.bad_parts.clear();
+        had_any
+    }
+
+    /// Reserves space for what more there is room for of the members still being written.
+    pub(super) fn grow_reservations(
+        &mut self,
+        shared: &Shared,
+        covered: impl Fn(&MappedMember) -> u64,
+    ) {
+        for (member, output) in &mut self.by_member {
+            if let Some(&index) = self.by_id.get(member) {
+                if output.state == OutputState::Writing {
+                    output.reserve_to(shared, covered(&self.known[index]));
+                }
+            }
+        }
+    }
+
+    /// The members that are not in `now`, or have other parts there.
+    pub(super) fn misplaced(&self, now: &HashMap<MemberId, &MappedMember>) -> Vec<MappedMember> {
+        self.known
+            .iter()
+            .filter(|old| {
+                now.get(&old.id)
+                    .is_none_or(|new| !new.parts.starts_with(&old.parts))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Deletes `member`'s output and goes on with one that has nothing yet, unless it is in place.
+    pub(super) fn give_up(&mut self, member: MemberId) -> Former {
+        let file = self.reader(member).ok().flatten();
+        let output = self.by_member.entry(member).or_default();
+        let former = Former {
+            file,
+            generation: output.generation,
+            written: output.written.clone(),
+            is_in_place: matches!(output.state, OutputState::Done(_)),
+        };
+        if !former.is_in_place {
+            if let Some(path) = &output.path {
+                let _ = remove_if_present(path);
+            }
+            *output = output.successor();
+        }
+        former
+    }
+
+    /// The members no output of an earlier run has been looked for yet.
+    pub(super) fn unseen(&self) -> Vec<MemberId> {
+        self.known
+            .iter()
+            .map(|member| member.id)
+            .filter(|member| !self.looked.contains(member))
+            .collect()
+    }
+
+    /// How many members an output of an earlier run has been looked for of.
+    pub(super) fn looked_for(&self) -> usize {
+        self.looked.len()
+    }
+
+    pub(super) fn has(&self, member: MemberId) -> bool {
+        self.by_member.contains_key(&member)
+    }
+
+    /// Whether a file where `member` goes could be it, so that it is worth reading.
+    pub(super) fn is_to_look_for(&mut self, member: MemberId) -> bool {
+        // Looked at again once its last part, and so its checksum, is known.
+        let mapped = &self.known[self.by_id[&member]];
+        if !mapped.ends {
+            return false;
+        }
+        match self.by_member.get(&member) {
+            Some(output) if output.writers > 0 || output.state == OutputState::Looking => false,
+            // One given up has nothing until it is written again.
+            Some(output) if output.path.is_some() || output.state != OutputState::Writing => {
+                self.looked.insert(member);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Notes that there is no file where `member` goes that could be it.
+    pub(super) fn none_there(&mut self, member: MemberId) {
+        self.looked.insert(member);
+    }
+
+    /// Holds writes to `member` off until [`end_look`](Self::end_look), as a file is where it goes.
+    pub(super) fn start_look(&mut self, member: MemberId) -> Target {
+        let output = self.by_member.entry(member).or_default();
+        *output = output.successor();
+        output.state = OutputState::Looking;
+        (member, output.generation)
+    }
+
+    /// Ends a look at the file where `member` goes, which is all `whole` bytes of it if it is it.
+    pub(super) fn end_look(&mut self, member: MemberId, whole: Option<u64>) {
+        let output = self.by_member.entry(member).or_default();
+        *output = output.successor();
+        if let Some(size) = whole {
+            output.written.insert(0..size);
+        }
+        self.looked.insert(member);
     }
 
     pub(super) fn writer_done(&mut self, target: Target) {

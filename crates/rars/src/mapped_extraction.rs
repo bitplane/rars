@@ -15,15 +15,15 @@ use files::{
 };
 use ledger::{Age, Claim, Landing, Ledger, Record, Run, Slot};
 use outputs::{
-    combined, contents_len, is_declared_size, total_len, Failure, Noted, OutputState, Outputs,
-    Target,
+    combined, contents_len, is_declared_size, total_len, Failure, Former, Noted, OutputState,
+    Outputs, Staging, Target,
 };
 use ranges::RangeSet;
 use rebuilt::Group;
 use rest::Rest;
 use set_state::{completes, is_for_extract_rest, is_over};
 use set_walk::{Missing, SetHeaders, SetWalk, VolumeReader, STARVED};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
@@ -2029,13 +2029,10 @@ impl Shared {
         if !state.outputs.is_current(target) {
             return;
         }
-        let output = state.outputs.by_member.entry(member).or_default();
-        *output = output.successor();
+        state.outputs.end_look(member, is_it.then_some(mapped.size));
         if is_it {
-            output.written.insert(0..mapped.size);
             state.done(member, Some(path));
         }
-        state.outputs.looked.insert(member);
         for part in &mapped.parts {
             let range = part.volume_offset..part.volume_offset + part.len;
             for parked in state.volumes[part.volume.index()].ledger.parked(&range) {
@@ -2247,8 +2244,8 @@ impl Shared {
                 output.file = None;
                 drop(file);
                 // Its contents went with it, so writing them again is what helps.
-                let is_gone =
-                    contents_len(&mapped) > 0 && !state.temporary_path(self, &mapped).exists();
+                let is_gone = contents_len(&mapped) > 0
+                    && !temporary_path(&state.volumes, self, &mapped).exists();
                 let mut finalised = state.finalise(self, &mapped);
                 if finalised.as_ref().is_err_and(is_taken) {
                     // A crash can lose the records that tell of an output put in place.
@@ -2262,7 +2259,8 @@ impl Shared {
                             return again;
                         }
                         if is_it.unwrap_or(false) {
-                            let _ = remove_if_present(&state.temporary_path(self, &mapped));
+                            let _ =
+                                remove_if_present(&temporary_path(&state.volumes, self, &mapped));
                             finalised = Ok(Some(path));
                         }
                     }
@@ -2279,7 +2277,8 @@ impl Shared {
                     Err(error) => {
                         state.fail(member, MemberFailure::Output(error));
                         if is_gone {
-                            state.forget_written(member);
+                            let had_any = state.outputs.forget_written(member);
+                            state.forget_placed(member, had_any);
                             state.outputs.by_member.entry(member).or_default().state =
                                 OutputState::Failed(Failure::Damaged);
                         }
@@ -2505,34 +2504,18 @@ impl State {
     fn give_up_misplaced(&mut self, now: &[MappedMember]) -> Vec<(VolumeId, Range<u64>)> {
         let placed: HashMap<MemberId, &MappedMember> =
             now.iter().map(|member| (member.id, member)).collect();
-        let misplaced: Vec<MappedMember> = self
-            .outputs
-            .known
-            .iter()
-            .filter(|old| {
-                placed
-                    .get(&old.id)
-                    .is_none_or(|new| !new.parts.starts_with(&old.parts))
-            })
-            .cloned()
-            .collect();
         let mut ranges = Vec::new();
-        for old in misplaced {
-            let file = self.outputs.reader(old.id).ok().flatten();
-            let output = self.outputs.by_member.entry(old.id).or_default();
-            let generation = output.generation;
-            let written = output.written.clone();
-            let done = matches!(output.state, OutputState::Done(_));
-            if !done {
-                if let Some(path) = &output.path {
-                    let _ = remove_if_present(path);
-                }
-                *output = output.successor();
-            }
+        for old in self.outputs.misplaced(&placed) {
+            let Former {
+                file,
+                generation,
+                written,
+                is_in_place,
+            } = self.outputs.give_up(old.id);
             let view = self.given_up_cipher(&old, generation, file.clone(), &written);
             for part in &old.parts {
                 // A finished member keeps its file, which the parts still placed read from.
-                if done
+                if is_in_place
                     && placed
                         .get(&old.id)
                         .is_some_and(|new| new.parts.contains(part))
@@ -2589,7 +2572,9 @@ impl State {
             .map(|(index, member)| (member.id, index))
             .collect();
         if RESERVATION_GROWS {
-            self.grow_reservations(shared);
+            let volumes = &self.volumes;
+            let covered = |member: &MappedMember| covered_len(member, volumes);
+            self.outputs.grow_reservations(shared, covered);
         }
         if self.look_for_outputs(shared, todo) {
             for index in 0..self.volumes.len() {
@@ -2612,64 +2597,31 @@ impl State {
 
     // Finds the outputs an earlier run left; whether any member was looked for the last time.
     fn look_for_outputs(&mut self, shared: &Shared, todo: &mut Todo) -> bool {
-        let unseen: Vec<MemberId> = self
-            .outputs
-            .known
-            .iter()
-            .map(|member| member.id)
-            .filter(|member| !self.outputs.looked.contains(member))
-            .collect();
-        let looked = self.outputs.looked.len();
-        for member in unseen {
-            if !self.outputs.by_member.contains_key(&member) {
+        let looked = self.outputs.looked_for();
+        for member in self.outputs.unseen() {
+            if !self.outputs.has(member) {
                 // A failure here shows again when a write opens it.
                 if let Ok(Some(_)) = self.output_file(shared, member, false) {
-                    if let Some(output) = self.outputs.by_member.get_mut(&member) {
-                        output.writers -= 1;
-                    }
+                    let target = (member, self.outputs.generation(member));
+                    self.outputs.writer_done(target);
                 }
             }
-            // Looked at again once its last part, and so its checksum, is known.
-            let mapped = &self.outputs.known[self.outputs.by_id[&member]];
-            if !mapped.ends {
+            if !self.outputs.is_to_look_for(member) {
                 continue;
             }
-            match self.outputs.by_member.get(&member) {
-                Some(output) if output.writers > 0 || output.state == OutputState::Looking => {
-                    continue;
-                }
-                // One given up has nothing until it is written again.
-                Some(output) if output.path.is_some() || output.state != OutputState::Writing => {
-                    self.outputs.looked.insert(member);
-                    continue;
-                }
-                _ => {}
-            }
-            let Some((file, path)) = self.found_in_place(shared, mapped) else {
-                self.outputs.looked.insert(member);
+            let mapped = self.outputs.member(member);
+            let found = mapped.and_then(|mapped| self.found_in_place(shared, mapped));
+            let Some((file, path)) = found else {
+                self.outputs.none_there(member);
                 continue;
             };
-            let output = self.outputs.by_member.entry(member).or_default();
-            *output = output.successor();
-            output.state = OutputState::Looking;
             todo.work.push_back(Work::Look {
-                output: (member, output.generation),
+                output: self.outputs.start_look(member),
                 file,
                 path,
             });
         }
-        self.outputs.looked.len() > looked
-    }
-
-    fn grow_reservations(&mut self, shared: &Shared) {
-        for (member, output) in &mut self.outputs.by_member {
-            if let Some(&index) = self.outputs.by_id.get(member) {
-                if output.state == OutputState::Writing {
-                    let covered = covered_len(&self.outputs.known[index], &self.volumes);
-                    output.reserve_to(shared, covered);
-                }
-            }
-        }
+        self.outputs.looked_for() > looked
     }
 
     // Whether nothing came in the way while the lock was let go, or else whether it is to be verified again now.
@@ -2739,16 +2691,6 @@ impl State {
             .extend(checks.map(|claim| Work::Claim { volume: id, claim }));
     }
 
-    // Named by its first volume's journal, which a rename or a restart keeps, so no two members share one.
-    fn temporary_path(&self, shared: &Shared, member: &MappedMember) -> PathBuf {
-        let ledger = &self.volumes[member.id.volume().index()].ledger;
-        shared.temporary.join(format!(
-            "{}-{:x}",
-            ledger.identity(),
-            member.id.header_offset()
-        ))
-    }
-
     // `None` once it is in place, or when it is missing and not to `create`.
     fn output_file(
         &mut self,
@@ -2756,85 +2698,31 @@ impl State {
         member: MemberId,
         create: bool,
     ) -> io::Result<Option<Arc<File>>> {
-        if let Some(output) = self.outputs.by_member.get_mut(&member) {
-            if matches!(output.state, OutputState::Done(_)) {
-                return Ok(None);
+        let (is_removed, volumes) = (self.is_removed(), &self.volumes);
+        let opened = self.outputs.open(shared, member, create, |member| {
+            if is_removed {
+                return Err(removed());
             }
-            if let Some(file) = &output.file {
-                output.writers += 1;
-                return Ok(Some(Arc::clone(file)));
-            }
-        }
-        let Some(index) = self.outputs.by_id.get(&member) else {
-            return Err(io::Error::other(
-                "member data placed before its member is known",
-            ));
+            // A mode finalising won't set is left as created; a restart writes to it, whatever its own.
+            let mode =
+                crate::output_modes::applied_mode(&member.meta).filter(|_| shared.restores_modes());
+            Ok(Staging {
+                path: temporary_path(volumes, shared, member),
+                create_mode: mode.map_or(0o666, |mode| mode | 0o600),
+                covered: covered_len(member, volumes),
+            })
+        })?;
+        let Some(opened) = opened else {
+            return Ok(None);
         };
-        if self.is_removed() {
-            return Err(removed());
+        if let Some(had_any) = opened.lost {
+            self.forget_placed(member, had_any);
         }
-        let path = self.temporary_path(shared, &self.outputs.known[*index]);
-        let covered = covered_len(&self.outputs.known[*index], &self.volumes);
-        // One given up may still be there, and is never written into again.
-        let replaces = self
-            .outputs
-            .by_member
-            .get(&member)
-            .is_some_and(|output| output.generation > 0 && output.path.is_none());
-        // A mode finalising won't set is left as created; a restart writes to it, whatever its own.
-        let mode = crate::output_modes::applied_mode(&self.outputs.known[*index].meta)
-            .filter(|_| shared.restores_modes());
-        let mut options = with_create_mode(mode.map_or(0o666, |mode| mode | 0o600));
-        options.read(true).write(true);
-        let open = || options.clone().create_new(create).open(&path);
-        let opened = if create {
-            shared.create_at(&path, open)
-        } else {
-            once_gone(open)
-        };
-        let opened = match opened {
-            Err(error) if create && !replaces && error.kind() == io::ErrorKind::AlreadyExists => {
-                options.open(&path).map(|file| (file, false))
-            }
-            opened => opened.map(|file| (file, create)),
-        };
-        let (file, created) = match opened {
-            Ok(opened) => opened,
-            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        // Extraction carries on unmarked where a filesystem has no sparse files.
-        #[cfg(windows)]
-        if created {
-            let _ = shared.mark_sparse(&file);
-        }
-        if created {
-            // What was written went with the one before it, if that is gone.
-            self.forget_written(member);
-        }
-        let output = self.outputs.by_member.entry(member).or_default();
-        if output.written.is_empty() {
-            output.crcs = Some(BTreeMap::new());
-        }
-        let file = Arc::new(file);
-        output.file = Some(Arc::clone(&file));
-        if created {
-            output.reserved = 0;
-            output.reserve_to(shared, covered);
-        } else {
-            output.reserved = output.reserved.max(covered);
-        }
-        output.path = Some(path);
-        output.writers += 1;
-        Ok(Some(file))
+        Ok(Some(opened.file))
     }
 
     // Of a member whose output is gone, so no volume lists as received what only it held. What the journals have as well is copied again.
-    fn forget_written(&mut self, member: MemberId) {
-        let output = self.outputs.by_member.entry(member).or_default();
-        let had_any = !std::mem::take(&mut output.written).is_empty();
-        output.checked_parts = 0;
-        output.bad_parts.clear();
+    fn forget_placed(&mut self, member: MemberId, had_any: bool) {
         for part in self.outputs.parts(member) {
             let ledger = &mut self.volumes[part.volume.index()].ledger;
             let span = part.volume_offset..part.volume_offset + part.len;
@@ -2890,7 +2778,7 @@ impl State {
         shared: &Shared,
         member: &MappedMember,
     ) -> crate::Result<Option<PathBuf>> {
-        let temporary = self.temporary_path(shared, member);
+        let temporary = temporary_path(&self.volumes, shared, member);
         let Some((name, relative, destination)) = self.destination(shared, member)? else {
             remove_if_present(&temporary)?;
             return Ok(None);
@@ -3247,6 +3135,16 @@ fn stored_path(
 
 fn is_taken(error: &Error) -> bool {
     matches!(error, Error::Io(error) if error.kind == io::ErrorKind::AlreadyExists)
+}
+
+// Named by its first volume's journal, which a rename or a restart keeps, so no two members share one.
+fn temporary_path(volumes: &[VolumeState], shared: &Shared, member: &MappedMember) -> PathBuf {
+    let ledger = &volumes[member.id.volume().index()].ledger;
+    shared.temporary.join(format!(
+        "{}-{:x}",
+        ledger.identity(),
+        member.id.header_offset()
+    ))
 }
 
 // The bytes of it its volumes have room for, since a poster can forge its own size and its parts'.

@@ -1191,10 +1191,11 @@ fn a_write_that_fails_in_an_output_reports_its_range_and_can_be_written_again() 
         map.offer(id, 0, &volumes[0]);
         map.members().remove(0)
     };
-    let blocker = extraction
-        .shared
-        .lock()
-        .temporary_path(&extraction.shared, &member);
+    let blocker = temporary_path(
+        &extraction.shared.lock().volumes,
+        &extraction.shared,
+        &member,
+    );
     fs::create_dir_all(&blocker).unwrap();
 
     let error = mapped[0].write_at(0, &volumes[0]).unwrap_err();
@@ -3786,10 +3787,11 @@ fn a_failed_write_strands_nothing_it_made_placeable() {
                     .find(|member| member.name == b"three.bin")
                     .unwrap()
             };
-            let blocker = extraction
-                .shared
-                .lock()
-                .temporary_path(&extraction.shared, &member);
+            let blocker = temporary_path(
+                &extraction.shared.lock().volumes,
+                &extraction.shared,
+                &member,
+            );
             fs::create_dir_all(&blocker).unwrap();
             let error = mapped[0].write_at(0, &volumes[0]).unwrap_err();
             assert_eq!(error.volume, mapped[0].id());
@@ -3834,10 +3836,7 @@ fn held_bytes_that_fail_to_reach_an_output_are_tried_again_by_finish() {
         map.offer(id, 0, &volumes[0]);
         map.members().remove(0)
     };
-    let blocker = extraction
-        .shared
-        .lock()
-        .temporary_path(&extraction.shared, &only);
+    let blocker = temporary_path(&extraction.shared.lock().volumes, &extraction.shared, &only);
     fs::create_dir_all(&blocker).unwrap();
     assert!(mapped[0].write_at(0, &volumes[0][..data]).is_err());
     assert!(extraction.finish().is_err());
@@ -3868,10 +3867,7 @@ fn bytes_written_over_ones_a_failed_copy_still_holds_are_kept() {
         map.offer(id, 0, &volumes[0]);
         map.members().remove(0)
     };
-    let blocker = extraction
-        .shared
-        .lock()
-        .temporary_path(&extraction.shared, &only);
+    let blocker = temporary_path(&extraction.shared.lock().volumes, &extraction.shared, &only);
     fs::create_dir_all(&blocker).unwrap();
     assert!(mapped[0].write_at(0, &volumes[0][..data]).is_err());
     fs::remove_dir(&blocker).unwrap();
