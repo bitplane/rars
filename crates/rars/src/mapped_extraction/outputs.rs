@@ -39,8 +39,8 @@ struct Output {
     state: OutputState,
     // How many writes have added to its contents, so a check can tell whether any did since it began.
     writes: u64,
-    // Writes holding its file between opening it and recording what they wrote.
-    writers: usize,
+    // Shared with each write under way.
+    writing: Arc<()>,
     // Reserved up to here, or left by an earlier run; `u64::MAX` stops retrying a failure.
     reserved: u64,
     // How many before it were given up as misplaced, or looked for in place, so a write that began into one of those holds its bytes again.
@@ -56,11 +56,25 @@ impl Output {
         }
     }
 
+    fn is_being_written(&self) -> bool {
+        Arc::strong_count(&self.writing) > 1
+    }
+
     fn has_failed(&self) -> bool {
         matches!(
             self.state,
             OutputState::BadParts(_) | OutputState::Refused(..)
         )
+    }
+
+    // Begins a write to `member`, whose output this is, if its file is open.
+    fn write(&self, member: MemberId) -> Option<Write> {
+        let file = self.file.as_ref()?;
+        Some(Write {
+            file: Arc::clone(file),
+            output: (member, self.generation),
+            _under_way: Arc::clone(&self.writing),
+        })
     }
 
     // The one after this, which has nothing yet.
@@ -119,9 +133,16 @@ pub(super) struct Staging {
     pub(super) covered: u64,
 }
 
-/// An output's file, with a write to it counted.
-pub(super) struct Opened {
+/// A write to a member's output, which is under way until it is recorded or, if it fails, dropped.
+pub(super) struct Write {
     pub(super) file: Arc<File>,
+    output: Target,
+    _under_way: Arc<()>,
+}
+
+/// A write that may have had to make the output's file.
+pub(super) struct Opened {
+    pub(super) write: Write,
     /// Whether the file had to be made, so that nothing is written of the member.
     pub(super) is_new: bool,
     /// Whether anything had been, before that.
@@ -274,7 +295,7 @@ impl Outputs {
                 OutputState::Done(_) => Standing::InPlace,
                 OutputState::Looking | OutputState::Verifying(_) => Standing::Pending,
                 // A write may be bringing the last of it.
-                OutputState::Writing if output.writers > 0 => Standing::Pending,
+                OutputState::Writing if output.is_being_written() => Standing::Pending,
                 OutputState::Writing => Standing::Lacking,
                 OutputState::Linking => Standing::Link,
                 OutputState::BadParts(_) | OutputState::Refused(Failure::Damaged, _) => {
@@ -398,14 +419,13 @@ impl Outputs {
         create: bool,
         staging: impl FnOnce(&MappedMember) -> io::Result<Staging>,
     ) -> io::Result<Option<Opened>> {
-        if let Some(output) = self.by_member.get_mut(&member) {
+        if let Some(output) = self.by_member.get(&member) {
             if matches!(output.state, OutputState::Done(_)) {
                 return Ok(None);
             }
-            if let Some(file) = &output.file {
-                output.writers += 1;
+            if let Some(write) = output.write(member) {
                 return Ok(Some(Opened {
-                    file: Arc::clone(file),
+                    write,
                     is_new: false,
                     had_any: false,
                 }));
@@ -456,8 +476,7 @@ impl Outputs {
         if output.written.is_empty() {
             output.crcs = Some(BTreeMap::new());
         }
-        let file = Arc::new(file);
-        output.file = Some(Arc::clone(&file));
+        output.file = Some(Arc::new(file));
         if created {
             output.reserved = 0;
             output.reserve_to(shared, covered);
@@ -465,9 +484,8 @@ impl Outputs {
             output.reserved = output.reserved.max(covered);
         }
         output.path = Some(path);
-        output.writers += 1;
-        Ok(Some(Opened {
-            file,
+        Ok(output.write(member).map(|write| Opened {
+            write,
             is_new: created,
             had_any,
         }))
@@ -560,7 +578,9 @@ impl Outputs {
             return false;
         }
         match self.by_member.get(&member) {
-            Some(output) if output.writers > 0 || output.state == OutputState::Looking => false,
+            Some(output) if output.is_being_written() || output.state == OutputState::Looking => {
+                false
+            }
             // One given up has nothing until it is written again.
             Some(output) if output.path.is_some() || output.state != OutputState::Writing => {
                 self.looked.insert(member);
@@ -593,22 +613,11 @@ impl Outputs {
         self.looked.insert(member);
     }
 
-    pub(super) fn writer_done(&mut self, target: Target) {
-        if self.is_current(target) {
-            if let Some(output) = self.by_member.get_mut(&target.0) {
-                output.writers -= 1;
-            }
-        }
-    }
-
-    pub(super) fn record(
-        &mut self,
-        member: MemberId,
-        range: Range<u64>,
-        crc: Option<u32>,
-    ) -> Noted {
+    /// Notes that `write` brought `range` of its member. Its output is still the current one.
+    pub(super) fn record(&mut self, write: Write, range: Range<u64>, crc: Option<u32>) -> Noted {
+        debug_assert!(self.is_current(write.output));
+        let member = write.output.0;
         let output = self.by_member.entry(member).or_default();
-        output.writers = output.writers.saturating_sub(1);
         let overlaps = output.written.overlaps(&range);
         output.written.insert(range.clone());
         match (&mut output.crcs, crc) {
@@ -621,9 +630,11 @@ impl Outputs {
     }
 
     // `range` is of ciphertext, whose CRC32 part headers record, and `decrypted` of the contents.
+    // Without a key, or once the member is in place, there is no `write` to its output.
     pub(super) fn record_encrypted(
         &mut self,
         member: MemberId,
+        write: Option<Write>,
         range: Range<u64>,
         crc: Option<u32>,
         decrypted: &[Range<u64>],
@@ -643,6 +654,7 @@ impl Outputs {
         for blocks in decrypted {
             output.written.insert(blocks.clone());
         }
+        drop(write);
         self.recorded(member, &range, !decrypted.is_empty())
     }
 
@@ -770,7 +782,7 @@ impl Outputs {
             return Err(None);
         }
         let is_written = output.writes != check.writes;
-        if !is_written && output.writers == 0 {
+        if !is_written && !output.is_being_written() {
             return Ok(());
         }
         if let OutputState::Verifying(Some(failure)) = output.state {
@@ -789,9 +801,10 @@ impl Outputs {
 
 #[cfg(all(test, feature = "write"))]
 impl Outputs {
-    pub(super) fn stand_as(&mut self, member: MemberId, state: OutputState, writers: usize) {
+    pub(super) fn stand_as(&mut self, member: MemberId, state: OutputState) -> Arc<()> {
         let output = self.by_member.get_mut(&member).unwrap();
-        (output.state, output.writers) = (state, writers);
+        output.state = state;
+        Arc::clone(&output.writing)
     }
 
     #[cfg(all(unix, feature = "encryption"))]

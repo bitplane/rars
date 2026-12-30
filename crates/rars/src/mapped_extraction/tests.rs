@@ -764,20 +764,23 @@ fn a_member_still_being_verified_once_a_set_is_finished_lacks_nothing() {
     assert_eq!(status.state, SetState::NeedsRepair);
     let only = status.members[0].member.id;
 
-    let state_as = |state: OutputState, writers: usize| {
-        let mut set = extraction.shared.lock();
-        set.outputs.stand_as(only, state, writers);
-        drop(set);
+    let state_as = |state: OutputState, is_written: bool| {
+        let write = extraction.shared.lock().outputs.stand_as(only, state);
+        let _write = is_written.then_some(write);
         extraction.status().state
     };
-    for (state, writers) in [
-        (OutputState::Verifying(None), 0),
-        (OutputState::Linking, 0),
-        (OutputState::Writing, 1),
+    for (state, is_written) in [
+        (OutputState::Verifying(None), false),
+        (OutputState::Linking, false),
+        (OutputState::Writing, true),
     ] {
-        assert_eq!(state_as(state, writers), SetState::Waiting, "{writers}");
+        assert_eq!(
+            state_as(state, is_written),
+            SetState::Waiting,
+            "{is_written}"
+        );
     }
-    assert_eq!(state_as(OutputState::Writing, 0), SetState::NeedsRepair);
+    assert_eq!(state_as(OutputState::Writing, false), SetState::NeedsRepair);
 }
 
 #[cfg(unix)]

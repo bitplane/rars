@@ -16,7 +16,7 @@ use files::{
 use ledger::{Age, Claim, Landing, Ledger, Record, Run, Slot};
 use outputs::{
     combined, contents_len, is_declared_size, total_len, Check, Failure, Former, Noted, Outputs,
-    Staging, Target,
+    Staging, Target, Write,
 };
 use ranges::RangeSet;
 use rebuilt::Group;
@@ -1577,7 +1577,7 @@ impl Shared {
     // False when its output was given up since `data` was placed, so it is to be placed again.
     fn write_member(&self, data: &Arriving, verify: &mut Vec<MemberId>) -> io::Result<bool> {
         let member = data.target.0;
-        let (file, to) = {
+        let (write, to) = {
             let mut state = self.lock();
             if !state.outputs.is_current(data.target) || state.outputs.is_looking(member) {
                 return Ok(false);
@@ -1591,27 +1591,23 @@ impl Shared {
                 parts: state.outputs.parts(member),
                 key_mark: 0,
             };
-            let Some(file) = state.output_file(self, member, true)? else {
+            let Some(write) = state.start_write(self, member, true)? else {
                 state.landed(data);
                 return Ok(true);
             };
-            (file, to)
+            (write, to)
         };
-        let wrote = self.write_member_file(&to, &file, data, verify);
-        if wrote.is_err() {
-            self.lock().outputs.writer_done(data.target);
-        }
-        wrote
+        self.write_member_file(&to, write, data, verify)
     }
 
     fn write_member_file(
         &self,
         to: &Placing,
-        file: &File,
+        write: Write,
         data: &Arriving,
         verify: &mut Vec<MemberId>,
     ) -> io::Result<bool> {
-        write_all_at(file, data.bytes, data.at)?;
+        write_all_at(&write.file, data.bytes, data.at)?;
         let placed = to.pieces(data.at, data.bytes)?;
         let crc = match placed.as_slice() {
             [whole] => whole.crc,
@@ -1622,9 +1618,10 @@ impl Shared {
         if !state.outputs.is_current(to.target) {
             return Ok(false);
         }
-        state.claim(to, file, &placed)?;
+        state.claim(to, &write.file, &placed)?;
         let range = data.at..data.at + data.bytes.len() as u64;
-        state.record(to.target.0, range, Some(crc), verify);
+        let noted = state.outputs.record(write, range, Some(crc));
+        state.note(to.target.0, noted, verify);
         state.landed(data);
         Ok(true)
     }
@@ -1647,7 +1644,11 @@ impl Shared {
             return Ok(false);
         }
         let range = at..at + data.bytes.len() as u64;
-        state.record_encrypted(member, range, Some(crc32(data.bytes)), &[], verify);
+        let crc = Some(crc32(data.bytes));
+        let noted = state
+            .outputs
+            .record_encrypted(member, None, range, crc, &[]);
+        state.note(member, noted, verify);
         state.landed(data);
         Ok(true)
     }
@@ -2051,7 +2052,7 @@ impl Shared {
             }
         };
         let target = (member, guard.generation(&segments[0]));
-        let (file, encrypted) = {
+        let (write, encrypted) = {
             let state = &mut *guard;
             // Plaintext reaching the contents' end carries the padding block past it.
             let encrypted = state
@@ -2070,16 +2071,16 @@ impl Shared {
                 ledger.vouch(&claim, encrypted.is_none());
                 return true;
             }
-            let file = state.output_file(self, member, false);
-            if matches!(file, Ok(None)) && !state.outputs.is_looked_for(member) {
+            let write = state.start_write(self, member, false);
+            if matches!(write, Ok(None)) && !state.outputs.is_looked_for(member) {
                 // Whether it was finalised before the restart is known only once its last part is.
                 state.volumes[id.index()].ledger.put_back(claim);
                 return false;
             }
-            (file, encrypted)
+            (write, encrypted)
         };
         drop(guard);
-        let Ok(Some(file)) = file else {
+        let Ok(Some(write)) = write else {
             self.fall_back(id, &claim, todo);
             return true;
         };
@@ -2090,7 +2091,7 @@ impl Shared {
         };
         let mut bytes = vec![0; len as usize];
         let intact = key_mark.is_some_and(|key_mark| {
-            read_at(&file, &mut bytes, at).is_ok() && crc32(&bytes) ^ key_mark == claim.crc
+            read_at(&write.file, &mut bytes, at).is_ok() && crc32(&bytes) ^ key_mark == claim.crc
         });
         let range = at..at + len;
         {
@@ -2105,21 +2106,16 @@ impl Shared {
                 let ledger = &mut state.volumes[id.index()].ledger;
                 // An encrypted member's ciphertext is rebuilt from what is kept of it.
                 ledger.vouch(&claim, encrypted.is_none());
-            }
-            if !intact {
-                state.outputs.writer_done(target);
-            } else if let Some(end) = encrypted {
-                state.outputs.writer_done(target);
-                let decrypted = at..end;
-                state.record_encrypted(
-                    member,
-                    range.clone(),
-                    None,
-                    std::slice::from_ref(&decrypted),
-                    &mut todo.verify,
-                );
-            } else {
-                state.record(member, range.clone(), Some(claim.crc), &mut todo.verify);
+                let (outputs, range) = (&mut state.outputs, range.clone());
+                let noted = match encrypted {
+                    Some(end) => {
+                        let decrypted = at..end;
+                        let decrypted = std::slice::from_ref(&decrypted);
+                        outputs.record_encrypted(member, Some(write), range, None, decrypted)
+                    }
+                    None => outputs.record(write, range, Some(claim.crc)),
+                };
+                state.note(member, noted, &mut todo.verify);
             }
         }
         if !intact {
@@ -2561,10 +2557,7 @@ impl State {
         for member in self.outputs.not_looked_for() {
             if !self.outputs.has_output(member) {
                 // A failure here shows again when a write opens it.
-                if let Ok(Some(_)) = self.output_file(shared, member, false) {
-                    let target = (member, self.outputs.generation(member));
-                    self.outputs.writer_done(target);
-                }
+                let _ = self.start_write(shared, member, false);
             }
             if !self.outputs.is_to_look_for(member) {
                 continue;
@@ -2647,12 +2640,12 @@ impl State {
     }
 
     // `None` once it is in place, or when it is missing and not to `create`.
-    fn output_file(
+    fn start_write(
         &mut self,
         shared: &Shared,
         member: MemberId,
         create: bool,
-    ) -> io::Result<Option<Arc<File>>> {
+    ) -> io::Result<Option<Write>> {
         let (is_removed, volumes) = (self.is_removed(), &self.volumes);
         let opened = self.outputs.open(shared, member, create, |member| {
             if is_removed {
@@ -2673,7 +2666,7 @@ impl State {
         if opened.is_new {
             self.forget_placed(member, opened.had_any);
         }
-        Ok(Some(opened.file))
+        Ok(Some(opened.write))
     }
 
     // Of a member whose output is gone, so no volume lists as received what only it held. What the journals have as well is copied again.
@@ -2690,29 +2683,6 @@ impl State {
                 }));
             }
         }
-    }
-
-    fn record(
-        &mut self,
-        member: MemberId,
-        range: Range<u64>,
-        crc: Option<u32>,
-        verify: &mut Vec<MemberId>,
-    ) {
-        let noted = self.outputs.record(member, range, crc);
-        self.note(member, noted, verify);
-    }
-
-    fn record_encrypted(
-        &mut self,
-        member: MemberId,
-        range: Range<u64>,
-        crc: Option<u32>,
-        decrypted: &[Range<u64>],
-        verify: &mut Vec<MemberId>,
-    ) {
-        let noted = self.outputs.record_encrypted(member, range, crc, decrypted);
-        self.note(member, noted, verify);
     }
 
     fn note(&mut self, member: MemberId, noted: Noted, verify: &mut Vec<MemberId>) {

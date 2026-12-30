@@ -139,17 +139,16 @@ impl Shared {
         };
         let member = target.0;
         let mut cipher = cipher.lock().expect("mapped extraction lock poisoned");
-        let (parts, output) = {
+        let (parts, write) = {
             let mut state = self.lock();
             if !state.outputs.is_current(target) {
                 return Ok(false);
             }
             let parts = state.outputs.parts(member);
-            let output = state.output_file(self, member, true)?;
+            let write = state.start_write(self, member, true)?;
             state.catch_up(&mut cipher, member, &parts, at..at + bytes.len() as u64);
-            (parts, output)
+            (parts, write)
         };
-        let decrypting = output.is_some();
         let io = MemberIo {
             shared: self,
             to: Placing {
@@ -157,7 +156,7 @@ impl Shared {
                 parts,
                 key_mark: cipher.key_mark(),
             },
-            output,
+            output: write.as_ref().map(|write| Arc::clone(&write.file)),
             landing: Some(data.landing),
             placed: RefCell::default(),
         };
@@ -166,10 +165,7 @@ impl Shared {
         if !state.outputs.is_current(target) {
             return Ok(false);
         }
-        if decrypting {
-            state.outputs.writer_done(target);
-        }
-        if wrote.is_err() && decrypting {
+        if wrote.is_err() && write.is_some() {
             // The cipher has let go of what this went over.
             let ledger = &mut state.volumes[data.volume.index()].ledger;
             ledger.forget_placed(&data.range);
@@ -178,8 +174,11 @@ impl Shared {
         if let Some(file) = &io.output {
             state.claim(&io.to, file, &io.placed.take())?;
         }
-        let crc = Some(crc32(bytes));
-        state.record_encrypted(member, at..at + bytes.len() as u64, crc, &decrypted, verify);
+        let (range, crc) = (at..at + bytes.len() as u64, Some(crc32(bytes)));
+        let noted = state
+            .outputs
+            .record_encrypted(member, write, range, crc, &decrypted);
+        state.note(member, noted, verify);
         state.landed(data);
         Ok(true)
     }
