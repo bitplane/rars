@@ -245,6 +245,26 @@ fn cancelling_a_split_member_reads_nothing_again_to_explain_it() {
 }
 
 #[test]
+fn cancelling_stops_the_search_for_a_damaged_volume() {
+    for format in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        for store in [false, true] {
+            let case = format!("{format:?} stored={store}");
+            let volumes = split_volumes(format, store, true);
+            let whole = (volumes.len() - 1) * (SPLIT_VOLUME - 1024);
+            let token = ReadCancellation::new();
+            let sink = |_: &rars::ExtractedEntryMeta| Ok(Box::new(io::sink()) as Box<dyn Write>);
+            let (error, again) = rereads(volumes.clone(), &token, false, sink);
+            assert_ne!(error.kind(), ErrorKind::Cancelled, "{case}");
+            assert!(again > whole as u64, "{case}: {again}");
+
+            let (error, again) = rereads(volumes, &token, true, sink);
+            assert_eq!(error.kind(), ErrorKind::Cancelled, "{case}");
+            assert!(again < SPLIT_VOLUME as u64, "{case}: {again}");
+        }
+    }
+}
+
+#[test]
 fn precancelled_parsing_precedes_signature_checks_and_path_opens() {
     let token = ReadCancellation::new();
     token.clone().cancel();

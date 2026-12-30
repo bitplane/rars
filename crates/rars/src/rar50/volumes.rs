@@ -3,8 +3,8 @@ use crate::output_limit::OutputBudget;
 use crate::rar50::FHFL_UNP_SIZE_UNKNOWN;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::volume_extract::{
-    explanation, settle_split, weigh_unsized, LazyChain, SplitFailure, SplitFormat, VolumeEnd,
-    VolumeFeed,
+    explanation, reread, settle_split, weigh_unsized, LazyChain, SplitFailure, SplitFormat,
+    VolumeEnd, VolumeFeed,
 };
 use std::ops::Range;
 
@@ -458,14 +458,6 @@ pub(crate) struct Fragment {
     check: Option<FragmentCheck>,
 }
 
-impl Fragment {
-    fn feed(&self, update: impl FnMut(&[u8])) -> bool {
-        self.source
-            .copy_range_to(self.range.clone(), &mut UpdateSink(update))
-            .is_ok()
-    }
-}
-
 /// WinRAR's `-htb` volumes drop the CRC32 and keep only a hash record.
 enum FragmentCheck {
     Crc32(u32),
@@ -566,7 +558,7 @@ impl SplitWalk<'_, '_, '_> {
     /// 7.12 both extract those. Reading the set a second time to explain a
     /// failure is worth it; refusing a member that would have come out intact
     /// is not. A volume the caller has since removed is skipped.
-    pub(super) fn checksum_error(&self) -> Option<Error> {
+    pub(super) fn checksum_error(&self) -> Result<Option<Error>> {
         let last = self.fragments.len().saturating_sub(1);
         for (index, fragment) in self.suspects().iter().enumerate() {
             if index == last && !self.split_after {
@@ -575,10 +567,11 @@ impl SplitWalk<'_, '_, '_> {
             let Some(check) = &fragment.check else {
                 continue;
             };
+            let (data, range) = (&fragment.source, fragment.range.clone());
             let source = match check {
                 FragmentCheck::Crc32(expected) => {
                     let mut crc = Crc32::new();
-                    if !fragment.feed(|buf| crc.update(buf)) {
+                    if !reread(data, range, &self.options, |buf| crc.update(buf))? {
                         continue;
                     }
                     let actual = crc.finish();
@@ -592,18 +585,19 @@ impl SplitWalk<'_, '_, '_> {
                 }
                 FragmentCheck::Blake2sp(expected) => {
                     let mut hash = blake2sp::Hasher::new();
-                    if !fragment.feed(|buf| hash.update(buf)) || hash.finalize() == *expected {
+                    let read = reread(data, range, &self.options, |buf| hash.update(buf))?;
+                    if !read || hash.finalize() == *expected {
                         continue;
                     }
                     Error::HashMismatch { hash_type: 0 }
                 }
             };
-            return Some(Error::InVolume {
+            return Ok(Some(Error::InVolume {
                 index: fragment.volume,
                 source: Box::new(source),
-            });
+            }));
         }
-        None
+        Ok(None)
     }
 }
 

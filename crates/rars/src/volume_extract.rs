@@ -2,8 +2,9 @@ use crate::extraction_control::{finish_member, finish_split_member, PasswordProo
 use crate::extraction_links::Links;
 use crate::member_batches::{extract_member, Family, OpenOn, Sequential};
 use crate::output_limit::OutputBudget;
-use crate::source::RangeReader;
+use crate::source::{ArchiveSource, RangeReader};
 use std::io::{Read, Result, Write};
+use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Guesses one encoding for the legacy member names across all the volumes.
@@ -97,12 +98,13 @@ pub(crate) fn weigh_unsized(
 /// What explains a split member that failed with `error` better than that does.
 pub(crate) fn explanation(
     error: &crate::Error,
-    damaged_fragment: impl FnOnce() -> Option<crate::Error>,
+    damaged_fragment: impl FnOnce() -> crate::Result<Option<crate::Error>>,
 ) -> Option<crate::Error> {
     if !damage_explains(error) {
         return None;
     }
-    damaged_fragment()
+    // A search that was cancelled is what the member ends with.
+    damaged_fragment().unwrap_or_else(Some)
 }
 
 fn damage_explains(error: &crate::Error) -> bool {
@@ -120,6 +122,41 @@ fn damage_explains(error: &crate::Error) -> bool {
         error.root_cause(),
         Error::InvalidHeader(_) | Error::MemberEndedEarly { .. }
     )
+}
+
+/// False if the fragment's volume can no longer be read.
+pub(crate) fn reread(
+    source: &ArchiveSource,
+    range: Range<usize>,
+    options: &crate::ArchiveReadOptions<'_>,
+    update: impl FnMut(&[u8]),
+) -> crate::Result<bool> {
+    match source.copy_range_to(range, &mut Reread { options, update }) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == crate::ErrorKind::Cancelled => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
+struct Reread<'a, 'o, F> {
+    options: &'a crate::ArchiveReadOptions<'o>,
+    update: F,
+}
+
+impl<F: FnMut(&[u8])> Write for Reread<'_, '_, F> {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        self.options
+            .check_cancelled()
+            .map_err(std::io::Error::other)?;
+        // A volume in memory comes in one piece.
+        let bytes = &bytes[..bytes.len().min(1 << 20)];
+        (self.update)(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Settles a split member once its walk is over, flushing its output.
@@ -862,7 +899,6 @@ impl<W: FragmentWalk> FragmentWalk for &SharedWalk<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::ArchiveSource;
     use std::collections::VecDeque;
     use std::sync::Arc;
 
@@ -914,6 +950,28 @@ mod tests {
             let error = error.at_entry(b"m".to_vec(), "extracting");
             assert_eq!(damage_explains(&error), explained, "{error:?}");
         }
+    }
+
+    #[test]
+    fn rereading_a_volume_in_memory_stops_once_cancelled() {
+        let source = ArchiveSource::Memory(Arc::from(vec![7; 3 << 20]));
+        let token = crate::ReadCancellation::new();
+        let options = crate::ArchiveReadOptions::new().with_cancellation(&token);
+        let mut read = 0;
+        assert_eq!(
+            reread(&source, 0..3 << 20, &options, |bytes| read += bytes.len()),
+            Ok(true)
+        );
+        assert_eq!(read, 3 << 20);
+        assert_eq!(reread(&source, 1..4 << 20, &options, |_| ()), Ok(false));
+
+        let mut read = 0;
+        let cancelled = reread(&source, 0..3 << 20, &options, |bytes| {
+            read += bytes.len();
+            token.cancel();
+        });
+        assert_eq!(cancelled, Err(crate::Error::Cancelled));
+        assert_eq!(read, 1 << 20);
     }
 
     #[test]
