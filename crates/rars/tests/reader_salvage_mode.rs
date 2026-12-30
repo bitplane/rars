@@ -1478,6 +1478,37 @@ fn a_split_legacy_member_under_a_wrong_password_is_reported_as_that() {
     }
 }
 
+#[test]
+#[cfg(feature = "encryption")]
+fn a_wrong_password_for_a_split_rar50_member_is_not_put_down_to_a_damaged_volume() {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .password(Some(b"secret".to_vec()))
+        .volume_size(Some(1000));
+    let (name, data) = &members(3000)[0];
+    builder
+        .add_bytes(name.clone(), data.clone(), None, None)
+        .unwrap();
+    let mut volumes = builder.build_volumes(None).unwrap();
+    let Archive::Rar50Plus(first) = ArchiveReader::read(&volumes[0]).unwrap() else {
+        unreachable!();
+    };
+    let packed = first.files().next().unwrap().block.data_range.clone();
+    volumes[0][packed.start + 20] ^= 1;
+    for salvage in [false, true] {
+        for (password, reported) in [
+            ("secret", "Crc32Mismatch"),
+            ("wrong", "WrongPasswordOrCorruptData"),
+        ] {
+            let (_, failed) = extract_set(&volumes, Some(password.as_bytes()), salvage);
+            assert_eq!(failed.len(), 1, "{password}");
+            assert!(
+                failed[0].1.contains(reported),
+                "{password} salvage={salvage}: {failed:?}"
+            );
+        }
+    }
+}
+
 /// Declares `size` in every header of `name`, and returns how many there are.
 fn declare_size_in_set(volumes: &mut [Vec<u8>], name: &[u8], size: u32) -> usize {
     let mut found = 0;

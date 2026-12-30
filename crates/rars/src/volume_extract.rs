@@ -2,7 +2,7 @@ use crate::crc32::Crc32;
 use crate::extraction_control::{finish_member, finish_split_member, PasswordProof, Resume};
 use crate::extraction_links::Links;
 use crate::member_batches::{extract_member, Family, OpenOn, Sequential};
-use crate::output_limit::OutputBudget;
+use crate::output_limit::{LimitedWriter, OutputBudget};
 use crate::rar50::blake2sp;
 use crate::source::{ArchiveSource, RangeReader};
 use std::io::{Read, Result, Write};
@@ -97,33 +97,17 @@ pub(crate) fn weigh_unsized(
     }
 }
 
-/// What explains a split member that failed with `error` better than that does.
-pub(crate) fn explanation(
-    error: &crate::Error,
-    damaged_fragment: impl FnOnce() -> crate::Result<Option<crate::Error>>,
-) -> Option<crate::Error> {
-    if !damage_explains(error) {
-        return None;
-    }
-    // A search that was cancelled is what the member ends with.
-    damaged_fragment().unwrap_or_else(Some)
-}
-
 fn damage_explains(error: &crate::Error) -> bool {
     use crate::{Error, ErrorKind};
-    // Sink and reader I/O, limits and cancellation must keep their own meaning.
-    // Headers that contradict each other, and a member that matches its
-    // checksum but not its size, fail whatever the data.
-    !matches!(
-        error.kind(),
-        ErrorKind::Io
-            | ErrorKind::ResourceLimit
-            | ErrorKind::Cancelled
-            | ErrorKind::UnsupportedFeature
-    ) && !matches!(
-        error.root_cause(),
-        Error::InvalidHeader(_) | Error::MemberEndedEarly { .. }
-    )
+    match error.root_cause() {
+        // Headers that contradict each other, and a member that matches its
+        // checksum but not its size, fail whatever the data.
+        Error::InvalidHeader(_) | Error::MemberEndedEarly { .. } => false,
+        _ => matches!(
+            error.kind(),
+            ErrorKind::InvalidArchive | ErrorKind::ChecksumMismatch | ErrorKind::BadPassword
+        ),
+    }
 }
 
 pub(crate) struct Fragment {
@@ -793,13 +777,37 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
         F::record(&mut self.state, file)
     }
 
-    /// The fragments whose damage can explain that the member failed. None where a volume did, as
-    /// [`failure`](Self::failure) is reported then whatever they have.
-    fn suspects(&self) -> &[Option<Fragment>] {
-        match self.failure {
-            Some(_) => &[],
-            None => &self.fragments,
+    /// Decodes around `work`, so that no failure before it, nor of `writer`, is put down to damage.
+    pub(crate) fn decode<W: Write>(
+        &mut self,
+        budget: &mut OutputBudget,
+        name: &[u8],
+        writer: W,
+        work: impl FnOnce(&mut Self, &mut LimitedWriter<'_, W>) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        budget.run(name, writer, |writer| {
+            work(self, writer).map_err(|error| self.explain(name, error))
+        })
+    }
+
+    fn explain(&self, name: &[u8], error: crate::Error) -> crate::Error {
+        // A volume that is missing or refused is reported whatever the others hold.
+        if self.failure.is_some() || !damage_explains(&error) {
+            return error;
         }
+        // A damaged volume usually derails the decoder before the fragment it
+        // sits in is read to its end, so the reader's own check never fires and
+        // the member fails as "truncated" instead. Checking the fragments here
+        // turns that into the checksum mismatch it is.
+        let found = match self.checksum_error() {
+            Ok(None) => return error,
+            // A search that was cancelled is what the member ends with.
+            Ok(Some(found)) | Err(found) => found,
+        };
+        let operation = error
+            .entry_context()
+            .map_or("extracting", |(_, operation)| operation);
+        found.at_entry(name.to_vec(), operation)
     }
 
     /// `None` has the member decoded to its end, for want of a size to stop it at.
@@ -832,8 +840,8 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
     /// 7.12 both extract those. Reading the set a second time to explain a
     /// failure is worth it; refusing a member that would have come out intact
     /// is not. A volume the caller has since removed is skipped.
-    pub(crate) fn checksum_error(&self) -> crate::Result<Option<crate::Error>> {
-        for fragment in self.suspects().iter().flatten() {
+    fn checksum_error(&self) -> crate::Result<Option<crate::Error>> {
+        for fragment in self.fragments.iter().flatten() {
             let (data, range) = (&fragment.source, fragment.range.clone());
             let mismatch = match &fragment.check {
                 &FragmentCheck::Crc32(expected) => {
@@ -1160,6 +1168,90 @@ mod tests {
             });
             assert_eq!(fragments, (3, kept));
             assert_eq!(Arc::strong_count(&bytes), held);
+        }
+    }
+
+    fn decode_parts(
+        parts: &[Part],
+        options: crate::ArchiveReadOptions<'_>,
+        writer: impl Write,
+        work: impl FnOnce(&mut dyn Write) -> crate::Result<()>,
+    ) -> crate::Error {
+        walk_parts(parts, options, |walk| {
+            let mut budget = OutputBudget::new(options);
+            let result = walk.decode(&mut budget, b"m", writer, |walk, writer| {
+                while walk.next_fragment()?.is_some() {}
+                work(writer)
+            });
+            result.unwrap_err()
+        })
+    }
+
+    #[test]
+    fn a_member_that_damage_can_have_failed_is_put_down_to_its_damaged_volume() {
+        let sound = parts(&[Says::Crc32(true), Says::Crc32(true), Says::Nothing]);
+        let damaged = parts(&[Says::Crc32(true), Says::Blake2sp(false), Says::Nothing]);
+        let found = crate::Error::InVolume {
+            index: 1,
+            source: Box::new(crate::Error::HashMismatch { hash_type: 0 }),
+        };
+        let truncated = crate::Error::Codec(crate::codec::Error::NeedMoreInput);
+        let sizes = crate::Error::InvalidHeader("sizes disagree");
+        let password = crate::Error::Rar30Crypto(crate::crypto::rar30::Error::NonUtf8Password);
+        let options = crate::ArchiveReadOptions::new();
+        for (parts, error, cause) in [
+            (&damaged, &truncated, &found),
+            (&damaged, &crate::Error::WrongPasswordOrCorruptData, &found),
+            (&damaged, &sizes, &sizes),
+            (&damaged, &password, &password),
+            (&sound, &truncated, &truncated),
+        ] {
+            let decode = |error| decode_parts(parts, options, std::io::sink(), |_| Err(error));
+            let decoding = |error: &crate::Error| error.clone().at_entry(b"m".to_vec(), "decoding");
+            assert_eq!(decode(decoding(error)), decoding(cause));
+            let bare = decode(error.clone());
+            assert_eq!(bare.root_cause(), cause.root_cause());
+            assert_eq!(bare.entry_context().is_some(), cause == &found);
+        }
+    }
+
+    #[test]
+    fn a_failure_of_the_output_is_not_put_down_to_a_damaged_volume() {
+        struct Refuses;
+        impl Write for Refuses {
+            fn write(&mut self, _: &[u8]) -> Result<usize> {
+                Err(std::io::Error::other(crate::Error::HashMismatch {
+                    hash_type: 9,
+                }))
+            }
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let damaged = parts(&[Says::Crc32(false), Says::Nothing]);
+        let options = crate::ArchiveReadOptions::new();
+        let error = decode_parts(&damaged, options, Refuses, |writer| {
+            writer.write_all(b"decoded").map_err(crate::Error::from)
+        });
+        let refused = crate::Error::HashMismatch { hash_type: 9 };
+        assert_eq!(error, refused.at_entry(b"m".to_vec(), "extracting"));
+    }
+
+    #[test]
+    fn no_volume_is_searched_for_damage_when_one_is_missing() {
+        let mut damaged = parts(&[Says::Crc32(false), Says::Crc32(true)]);
+        damaged[1].last = false;
+        for salvage in [false, true] {
+            let options = crate::ArchiveReadOptions::new().with_salvage(salvage);
+            let truncated = crate::Error::Codec(crate::codec::Error::NeedMoreInput);
+            let error = decode_parts(&damaged, options, std::io::sink(), |_| {
+                Err(truncated.clone())
+            });
+            let missing = crate::Error::InVolume {
+                index: 2,
+                source: Box::new(crate::Error::MissingVolume),
+            };
+            assert_eq!(error, if salvage { truncated } else { missing });
         }
     }
 

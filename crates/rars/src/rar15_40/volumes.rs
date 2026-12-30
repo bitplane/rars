@@ -4,8 +4,8 @@ use crate::output_limit::OutputBudget;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::stored_copy::CopyError;
 use crate::volume_extract::{
-    explanation, settle_split, weigh_unsized, FragmentCheck, LazyChain, SharedWalk, SplitFailure,
-    SplitFormat, VolumeEnd, VolumeFeed,
+    settle_split, weigh_unsized, FragmentCheck, LazyChain, SharedWalk, SplitFailure, SplitFormat,
+    VolumeEnd, VolumeFeed,
 };
 use std::ops::Range;
 
@@ -108,7 +108,7 @@ fn extract_split_walk(
         links,
         || open(&meta),
         |writer| {
-            budget.run(&first.name, writer, |mut writer| {
+            walk.decode(budget, &first.name, writer, |walk, mut writer| {
                 if first.is_stored() {
                     return write_stored(
                         first,
@@ -118,26 +118,20 @@ fn extract_split_walk(
                         &volume.key_cache,
                         &mut writer,
                         &allowance,
-                    )
-                    .map_err(|error| {
-                        match explanation(&error, || walk.checksum_error()) {
-                            Some(explained) => first.entry_error("extracting", explained),
-                            None => error,
-                        }
-                    });
+                    );
                 }
-                let result = {
-                    let shared = SharedWalk::new(walk);
-                    let mut fragments = &shared;
-                    let mut reader = packed_reader(
-                        LazyChain::new(&mut fragments, first_reader),
-                        first,
-                        password,
-                        &volume.key_cache,
-                        &allowance,
-                        salvage,
-                    )?;
-                    session.write_split_to(&mut reader, first, &mut writer, |decoded| {
+                let shared = SharedWalk::new(walk);
+                let mut fragments = &shared;
+                let mut reader = packed_reader(
+                    LazyChain::new(&mut fragments, first_reader),
+                    first,
+                    password,
+                    &volume.key_cache,
+                    &allowance,
+                    salvage,
+                )?;
+                session
+                    .write_split_to(&mut reader, first, &mut writer, |decoded| {
                         let last = shared.last_header()?;
                         if size.is_none() {
                             // Decoded to its stream's end-of-file marker.
@@ -150,11 +144,7 @@ fn extract_split_walk(
                         }
                         last.decoded_result(decoded, password)
                     })
-                };
-                result.map_err(|error| {
-                    let error = explanation(&error, || walk.checksum_error()).unwrap_or(error);
-                    first.entry_error("extracting", error)
-                })
+                    .map_err(|error| first.entry_error("extracting", error))
             })
         },
     )

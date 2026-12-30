@@ -3,8 +3,8 @@ use crate::output_limit::OutputBudget;
 use crate::rar50::FHFL_UNP_SIZE_UNKNOWN;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::volume_extract::{
-    explanation, settle_split, weigh_unsized, FragmentCheck, LazyChain, SplitFailure, SplitFormat,
-    VolumeEnd, VolumeFeed,
+    settle_split, weigh_unsized, FragmentCheck, LazyChain, SplitFailure, SplitFormat, VolumeEnd,
+    VolumeFeed,
 };
 use std::ops::Range;
 
@@ -113,23 +113,22 @@ fn extract_split_walk(
         is_directory: false,
     };
     let mut writer = open(&meta)?;
-    budget
-        .run(&first.name, &mut writer, |mut writer| {
-            if first.is_stored() {
-                let allowance = session.allowance.clone();
-                return write_stored(
-                    first,
-                    walk,
-                    first_reader,
-                    decryptor.as_ref(),
-                    &mut writer,
-                    &allowance,
-                )
-                .map_err(|error| first.entry_error("extracting", walk.explain(error)));
-            }
-            session.write_lazy_split_to(first, walk, first_reader, decryptor.as_ref(), writer)
-        })
-        .map_err(|error| walk.failure.take().unwrap_or(error))?;
+    walk.decode(budget, &first.name, &mut writer, |walk, mut writer| {
+        if first.is_stored() {
+            let allowance = session.allowance.clone();
+            return write_stored(
+                first,
+                walk,
+                first_reader,
+                decryptor.as_ref(),
+                &mut writer,
+                &allowance,
+            )
+            .map_err(|error| first.entry_error("extracting", error));
+        }
+        session.write_lazy_split_to(first, walk, first_reader, decryptor.as_ref(), writer)
+    })
+    .map_err(|error| walk.failure.take().unwrap_or(error))?;
     Ok(writer)
 }
 
@@ -323,7 +322,7 @@ impl DecoderSession<'_> {
                 write(writer, &data)?;
                 return Err(first.entry_error("verifying", error));
             }
-            Ok(Err(error)) => Err(first.entry_error("verifying", walk.explain(error))),
+            Ok(Err(error)) => Err(first.entry_error("verifying", error)),
             Err(error) => Err(first.entry_error("decoding", error)),
         };
         // Salvage writes the member even when it fails, then its error.
@@ -369,19 +368,16 @@ impl DecoderSession<'_> {
             (decoder, decoded)
         };
         let size_unknown = first.known_unpacked_size().is_none();
-        let result = decoded
-            .and_then(|()| walk.finish())
-            .and_then(|last| {
-                let verified = sums.verify(last, decryptor);
-                if size_unknown {
-                    let decoded = decoder.ended_early().map(|decoded| decoded as u64);
-                    return weigh_unsized(last.unpacked_size, decoded, verified, |verified| {
-                        last.ended_early_result(&decoder, verified)
-                    });
-                }
-                last.decoded_result(&decoder, verified)
-            })
-            .map_err(|error| walk.explain(error));
+        let result = decoded.and_then(|()| walk.finish()).and_then(|last| {
+            let verified = sums.verify(last, decryptor);
+            if size_unknown {
+                let decoded = decoder.ended_early().map(|decoded| decoded as u64);
+                return weigh_unsized(last.unpacked_size, decoded, verified, |verified| {
+                    last.ended_early_result(&decoder, verified)
+                });
+            }
+            last.decoded_result(&decoder, verified)
+        });
         // A failed member's history is kept for a caller that goes past it.
         self.decoder = decoder;
         result
@@ -400,30 +396,23 @@ impl DecoderSession<'_> {
         })?;
         let output_size = checked_unpacked_size(first.unpacked_size)?;
         let allowance = self.decoder.allowance();
-        let decoded = {
-            let salvage = walk.options.salvage;
-            let mut reader = packed_reader(
-                LazyChain::new(&mut *walk, first_reader),
-                decryptor,
-                &allowance,
-                salvage,
-            )?;
-            self.decoder
-                .decode_member_from_reader_with_dictionary(
-                    &mut reader,
-                    info.coding_version(),
-                    output_size,
-                    dictionary_size,
-                    info.solid,
-                    DecodeMode::Lz,
-                )
-                .map_err(Error::from)
-        };
-        // A damaged volume usually derails the decoder before the fragment it
-        // sits in is read to its end, so the reader's own check never fires and
-        // the member fails as "truncated" instead. Checking the fragments here
-        // turns that into the checksum mismatch it is.
-        decoded.map_err(|error| walk.explain(error))
+        let salvage = walk.options.salvage;
+        let mut reader = packed_reader(
+            LazyChain::new(&mut *walk, first_reader),
+            decryptor,
+            &allowance,
+            salvage,
+        )?;
+        self.decoder
+            .decode_member_from_reader_with_dictionary(
+                &mut reader,
+                info.coding_version(),
+                output_size,
+                dictionary_size,
+                info.solid,
+                DecodeMode::Lz,
+            )
+            .map_err(Error::from)
     }
 }
 
@@ -492,12 +481,6 @@ impl SplitFormat for Archive {
             ));
         }
         Ok(())
-    }
-}
-
-impl SplitWalk<'_, '_, '_> {
-    fn explain(&self, error: Error) -> Error {
-        explanation(&error, || self.checksum_error()).unwrap_or(error)
     }
 }
 
