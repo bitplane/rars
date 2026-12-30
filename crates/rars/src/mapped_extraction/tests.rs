@@ -771,7 +771,7 @@ fn a_member_still_being_verified_once_a_set_is_finished_lacks_nothing() {
         extraction.status().state
     };
     for (state, writers) in [
-        (OutputState::Verifying, 0),
+        (OutputState::Verifying(None), 0),
         (OutputState::Linking, 0),
         (OutputState::Writing, 1),
     ] {

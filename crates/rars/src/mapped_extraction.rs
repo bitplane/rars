@@ -2185,31 +2185,27 @@ impl Shared {
     // Returns the member again when it was written to meanwhile.
     fn verify(&self, member: MemberId) -> Option<MemberId> {
         let _landed = Landed(self);
-        let Check {
-            member: mapped,
-            file,
-            crcs,
-            output,
-        } = self.lock().outputs.start_check(member)?;
-        let passed = match (mapped.checksum, crcs, &file) {
+        let mut check = self.lock().outputs.start_check(member)?;
+        let mapped = &check.member;
+        let passed = match (mapped.checksum, &check.crcs, &check.file) {
             (_, _, _) if mapped.is_directory => Ok(true),
             // What a RAR 5 link's header records is its target's, not data of its own.
-            (_, _, _) if mapped.is_link && total_len(&mapped) == 0 => Ok(true),
+            (_, _, _) if mapped.is_link && total_len(mapped) == 0 => Ok(true),
             (None, _, _) => Ok(true),
             // An encrypted member's CRCs are of its ciphertext.
             (Some(MemberChecksum::Crc32(expected)), Some(crcs), _)
                 if mapped.encryption.is_none() =>
             {
-                Ok(combined(&crcs, total_len(&mapped)) == Some(expected))
+                Ok(combined(crcs, total_len(mapped)) == Some(expected))
             }
-            (Some(_), _, file) => self.checksum_matches(file.as_deref(), &mapped),
+            (Some(_), _, file) => self.checksum_matches(file.as_deref(), mapped),
         };
         let mut state = self.lock();
-        if let Err(again) = state.still_verifying(output) {
+        if let Err(again) = state.still_verifying(&check) {
             return again;
         }
         match passed {
-            Ok(true) if !is_declared_size(&mapped) => state.fail(
+            Ok(true) if !is_declared_size(mapped) => state.fail(
                 member,
                 MemberFailure::Output(Error::InvalidHeader(
                     "stored member has mismatched packed and unpacked sizes",
@@ -2220,24 +2216,24 @@ impl Shared {
             }
             Ok(true) => {
                 state.outputs.close_file(member);
-                drop(file);
+                check.file = None;
                 // Its contents went with it, so writing them again is what helps.
-                let is_gone = contents_len(&mapped) > 0
-                    && !staged_path(&state.volumes, self, &mapped).exists();
-                let mut finalised = state.finalise(self, &mapped);
+                let is_gone =
+                    contents_len(mapped) > 0 && !staged_path(&state.volumes, self, mapped).exists();
+                let mut finalised = state.finalise(self, mapped);
                 if finalised.as_ref().is_err_and(is_taken) {
                     // A crash can lose the records that tell of an output put in place.
-                    if let Some((file, path)) = state.may_be_in_place(self, &mapped) {
+                    if let Some((file, path)) = state.may_be_in_place(self, mapped) {
                         drop(state);
-                        let is_it = self.checksum_matches(Some(&file), &mapped);
+                        let is_it = self.checksum_matches(Some(&file), mapped);
                         #[cfg(test)]
                         run_once(&self.during_look);
                         state = self.lock();
-                        if let Err(again) = state.still_verifying(output) {
+                        if let Err(again) = state.still_verifying(&check) {
                             return again;
                         }
                         if is_it.unwrap_or(false) {
-                            let _ = remove_if_present(&staged_path(&state.volumes, self, &mapped));
+                            let _ = remove_if_present(&staged_path(&state.volumes, self, mapped));
                             finalised = Ok(Some(path));
                         }
                     }
@@ -2256,7 +2252,7 @@ impl Shared {
                         if is_gone {
                             let had_any = state.outputs.forget_written(member);
                             state.forget_placed(member, had_any);
-                            state.outputs.set_failed(member, Failure::Damaged);
+                            state.outputs.refuse(member, Failure::Damaged);
                         }
                     }
                 }
@@ -2267,7 +2263,6 @@ impl Shared {
             }
             Err(error) => state.fail(member, MemberFailure::Output(error.into())),
         }
-        state.outputs.end_check(member);
         None
     }
 }
@@ -2590,12 +2585,12 @@ impl State {
     }
 
     // Whether nothing came in the way while the lock was let go, or else whether it is to be verified again now.
-    fn still_verifying(&mut self, target: Target) -> Result<(), Option<MemberId>> {
+    fn still_verifying(&mut self, check: &Check) -> Result<(), Option<MemberId>> {
         if self.is_removed() {
             // Its output is deleted, and an empty one would be put in place.
             return Err(None);
         }
-        self.outputs.still_verifying(target)
+        self.outputs.still_verifying(check)
     }
 
     // Leaves the member's output staged, for a repair to write into.
@@ -2605,7 +2600,7 @@ impl State {
             MemberFailure::Password => Failure::Locked,
             MemberFailure::Output(_) => Failure::Unplaced,
         };
-        self.outputs.set_failed(member, failure);
+        self.outputs.refuse(member, failure);
         self.events
             .push(MappedEvent::MemberFailed { member, reason });
     }

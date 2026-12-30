@@ -36,15 +36,9 @@ struct Output {
     // The CRC32 of each write by member offset, while no two overlap.
     crcs: Option<BTreeMap<u64, (u64, u32)>>,
     checked_parts: usize,
-    // The parts that failed their CRC32, and whether each was written to since.
-    bad_parts: Vec<(MemberPart, bool)>,
     state: OutputState,
-    // Written to while it was being verified.
-    dirty: bool,
-    // Whole, and failed to verify. A repair takes many writes, so none of them verifies it again.
-    refused: Option<Failure>,
-    // Written to since it was refused.
-    recheck: bool,
+    // How many writes have added to its contents, so a check can tell whether any did since it began.
+    writes: u64,
     // Writes holding its file between opening it and recording what they wrote.
     writers: usize,
     // Reserved up to here, or left by an earlier run; `u64::MAX` stops retrying a failure.
@@ -62,11 +56,11 @@ impl Output {
         }
     }
 
-    // Whether it failed by its parts alone, not having been verified whole.
-    fn is_waiting_for_parts(&self) -> bool {
-        self.state == OutputState::Failed(Failure::Damaged)
-            && self.refused.is_none()
-            && !self.bad_parts.is_empty()
+    fn has_failed(&self) -> bool {
+        matches!(
+            self.state,
+            OutputState::BadParts(_) | OutputState::Refused(..)
+        )
     }
 
     // The one after this, which has nothing yet.
@@ -106,8 +100,12 @@ pub(super) enum OutputState {
     Writing,
     // A file is where it goes, which is being read to tell whether an earlier run put it there. Its data is held until then.
     Looking,
-    Verifying,
-    Failed(Failure),
+    // Has all its bytes. If it was refused before, for what.
+    Verifying(Option<Failure>),
+    // Parts of it that failed their CRC32, each with whether it was written to since.
+    BadParts(Vec<(MemberPart, bool)>),
+    // Not what it should be as a whole, or without a place, after so many writes. A repair takes many, so none of them verifies it again.
+    Refused(Failure, u64),
     // A link that has all it needs, made once every other member is in place.
     Linking,
     Done(Option<PathBuf>),
@@ -153,6 +151,7 @@ pub(super) struct Check {
     pub(super) file: Option<Arc<File>>,
     pub(super) crcs: Option<BTreeMap<u64, (u64, u32)>>,
     pub(super) output: Target,
+    writes: u64,
 }
 
 impl Outputs {
@@ -204,8 +203,11 @@ impl Outputs {
             None => Some((member, false)),
             Some(output) => match output.state {
                 OutputState::Writing => Some((member, false)),
-                OutputState::Looking | OutputState::Verifying => Some((member, true)),
-                OutputState::Failed(_) | OutputState::Linking | OutputState::Done(_) => None,
+                OutputState::Looking | OutputState::Verifying(_) => Some((member, true)),
+                OutputState::BadParts(_)
+                | OutputState::Refused(..)
+                | OutputState::Linking
+                | OutputState::Done(_) => None,
             },
         })
     }
@@ -236,7 +238,7 @@ impl Outputs {
     #[cfg(not(feature = "encryption"))]
     pub(super) fn is_failed(&self, member: MemberId) -> bool {
         let output = self.by_member.get(&member);
-        output.is_some_and(|output| matches!(output.state, OutputState::Failed(_)))
+        output.is_some_and(|output| output.has_failed())
     }
 
     pub(super) fn is_done(&self, member: MemberId) -> bool {
@@ -270,14 +272,16 @@ impl Outputs {
             };
             match output.state {
                 OutputState::Done(_) => Standing::InPlace,
-                OutputState::Looking | OutputState::Verifying => Standing::Pending,
+                OutputState::Looking | OutputState::Verifying(_) => Standing::Pending,
                 // A write may be bringing the last of it.
                 OutputState::Writing if output.writers > 0 => Standing::Pending,
                 OutputState::Writing => Standing::Lacking,
                 OutputState::Linking => Standing::Link,
-                OutputState::Failed(Failure::Damaged) => Standing::Damaged,
-                OutputState::Failed(Failure::Locked) => Standing::Locked,
-                OutputState::Failed(Failure::Unplaced) => Standing::Unplaced,
+                OutputState::BadParts(_) | OutputState::Refused(Failure::Damaged, _) => {
+                    Standing::Damaged
+                }
+                OutputState::Refused(Failure::Locked, _) => Standing::Locked,
+                OutputState::Refused(Failure::Unplaced, _) => Standing::Unplaced,
             }
         })
     }
@@ -287,10 +291,13 @@ impl Outputs {
             .iter()
             .map(|member| {
                 let output = self.by_member.get(&member.id);
-                let state = match output.map(|output| &output.state) {
-                    Some(OutputState::Done(path)) => MemberState::Verified(path.clone()),
-                    Some(OutputState::Failed(_)) => MemberState::Failed,
-                    _ => MemberState::Writing,
+                let state = match output {
+                    Some(output) if output.has_failed() => MemberState::Failed,
+                    Some(output) => match &output.state {
+                        OutputState::Done(path) => MemberState::Verified(path.clone()),
+                        _ => MemberState::Writing,
+                    },
+                    None => MemberState::Writing,
                 };
                 MemberStatus {
                     member: member.clone(),
@@ -331,8 +338,10 @@ impl Outputs {
         self.by_member.entry(member).or_default().state = OutputState::Done(path);
     }
 
-    pub(super) fn set_failed(&mut self, member: MemberId, failure: Failure) {
-        self.by_member.entry(member).or_default().state = OutputState::Failed(failure);
+    /// Has `member` wait to be written to, and then for [`take_rechecks`](Self::take_rechecks).
+    pub(super) fn refuse(&mut self, member: MemberId, failure: Failure) {
+        let output = self.by_member.entry(member).or_default();
+        output.state = OutputState::Refused(failure, output.writes);
     }
 
     /// Has `member`, which has all it needs, wait for the members its link may name.
@@ -469,7 +478,9 @@ impl Outputs {
         let output = self.by_member.entry(member).or_default();
         let had_any = !std::mem::take(&mut output.written).is_empty();
         output.checked_parts = 0;
-        output.bad_parts.clear();
+        if matches!(output.state, OutputState::BadParts(_)) {
+            output.state = OutputState::Writing;
+        }
         had_any
     }
 
@@ -645,26 +656,27 @@ impl Outputs {
             return noted;
         };
         let mapped = &self.known[index];
-        for (part, written) in &mut output.bad_parts {
-            *written |= part.offset < range.end && range.start < part.offset + part.len;
-        }
-        while let Some(part) = failed_part(mapped, output) {
-            if output.state == OutputState::Writing || output.is_waiting_for_parts() {
-                output.state = OutputState::Failed(Failure::Damaged);
-                output.bad_parts.push((part, false));
-                noted.bad.push(part.volume);
+        if let OutputState::BadParts(bad) = &mut output.state {
+            for (part, written) in bad {
+                *written |= part.offset < range.end && range.start < part.offset + part.len;
             }
         }
-        if added && output.state == OutputState::Verifying {
-            output.dirty = true;
-        } else if added
-            && matches!(output.state, OutputState::Writing | OutputState::Failed(_))
-            && is_complete(mapped, Some(output))
-        {
-            if output.refused.is_some() {
-                output.recheck = true;
-            } else {
-                output.state = OutputState::Verifying;
+        while let Some(part) = failed_part(mapped, output) {
+            match &mut output.state {
+                OutputState::Writing => output.state = OutputState::BadParts(vec![(part, false)]),
+                OutputState::BadParts(bad) => bad.push((part, false)),
+                _ => continue,
+            }
+            noted.bad.push(part.volume);
+        }
+        if added {
+            output.writes += 1;
+            if matches!(
+                output.state,
+                OutputState::Writing | OutputState::BadParts(_)
+            ) && is_complete(mapped, Some(output))
+            {
+                output.state = OutputState::Verifying(None);
                 noted.is_to_verify = true;
             }
         }
@@ -684,7 +696,7 @@ impl Outputs {
             .map(|member| member.id)
             .collect();
         for &member in &complete {
-            self.by_member.entry(member).or_default().state = OutputState::Verifying;
+            self.by_member.entry(member).or_default().state = OutputState::Verifying(None);
         }
         complete
     }
@@ -692,10 +704,10 @@ impl Outputs {
     pub(super) fn take_rewritten_parts(&mut self) -> Vec<(Target, MemberPart)> {
         let mut rewritten = Vec::new();
         for (&member, output) in &mut self.by_member {
-            if !output.is_waiting_for_parts() {
+            let OutputState::BadParts(bad) = &mut output.state else {
                 continue;
-            }
-            for (part, written) in &mut output.bad_parts {
+            };
+            for (part, written) in bad {
                 if std::mem::take(written) {
                     rewritten.push(((member, output.generation), *part));
                 }
@@ -710,24 +722,27 @@ impl Outputs {
             return;
         }
         let output = self.by_member.entry(target.0).or_default();
-        if !output.is_waiting_for_parts() {
-            return;
-        }
-        // One written to again meanwhile is read again.
-        output
-            .bad_parts
-            .retain(|(bad, written)| bad != part || *written);
-        if output.bad_parts.is_empty() {
-            output.state = OutputState::Writing;
+        if let OutputState::BadParts(bad) = &mut output.state {
+            // One written to again meanwhile is read again.
+            bad.retain(|(bad, written)| bad != part || *written);
+            if bad.is_empty() {
+                output.state = OutputState::Writing;
+            }
         }
     }
 
+    /// Takes the members that were refused and written to since, once they have all their bytes.
     pub(super) fn take_rechecks(&mut self) -> Vec<MemberId> {
         let mut again = Vec::new();
         for (&member, output) in &mut self.by_member {
-            if std::mem::take(&mut output.recheck) && matches!(output.state, OutputState::Failed(_))
+            let OutputState::Refused(failure, writes) = output.state else {
+                continue;
+            };
+            let known = self.by_id.get(&member).map(|&index| &self.known[index]);
+            if output.writes != writes
+                && known.is_some_and(|known| is_complete(known, Some(output)))
             {
-                output.state = OutputState::Verifying;
+                output.state = OutputState::Verifying(Some(failure));
                 again.push(member);
             }
         }
@@ -738,46 +753,37 @@ impl Outputs {
     pub(super) fn start_check(&mut self, member: MemberId) -> Option<Check> {
         let mapped = self.member(member)?.clone();
         let output = self.by_member.entry(member).or_default();
-        output.dirty = false;
         Some(Check {
             member: mapped,
             file: output.file.clone(),
             crcs: output.crcs.clone(),
             output: (member, output.generation),
+            writes: output.writes,
         })
     }
 
-    /// Ends a check whose outcome is noted, so that a member it failed waits for a repair.
-    pub(super) fn end_check(&mut self, member: MemberId) {
-        let output = self.by_member.entry(member).or_default();
-        output.refused = match output.state {
-            OutputState::Failed(failure) => Some(failure),
-            _ => None,
-        };
-    }
-
-    /// Whether the check of `target` still holds, or else the member to verify again now.
-    pub(super) fn still_verifying(&mut self, target: Target) -> Result<(), Option<MemberId>> {
-        let output = self.by_member.entry(target.0).or_default();
-        if output.generation != target.1 {
+    /// Whether what `check` found still holds, or else the member to verify again now.
+    pub(super) fn still_verifying(&mut self, check: &Check) -> Result<(), Option<MemberId>> {
+        let output = self.by_member.entry(check.output.0).or_default();
+        if output.generation != check.output.1 {
             // Given up meanwhile; the writes that fill its successor verify that.
             return Err(None);
         }
-        if let (Some(failure), true) = (output.refused, output.dirty || output.writers > 0) {
+        let is_written = output.writes != check.writes;
+        if !is_written && output.writers == 0 {
+            return Ok(());
+        }
+        if let OutputState::Verifying(Some(failure)) = output.state {
             // Still being repaired, so it waits for the next recheck.
-            output.recheck |= output.dirty;
-            output.state = OutputState::Failed(failure);
+            output.state = OutputState::Refused(failure, check.writes);
             return Err(None);
         }
-        if output.dirty {
-            return Err(Some(target.0));
+        if is_written {
+            return Err(Some(check.output.0));
         }
-        if output.writers > 0 {
-            // A write is landing in it now; recording that write verifies it again.
-            output.state = OutputState::Writing;
-            return Err(None);
-        }
-        Ok(())
+        // A write is landing in it now; recording that write verifies it again.
+        output.state = OutputState::Writing;
+        Err(None)
     }
 }
 
