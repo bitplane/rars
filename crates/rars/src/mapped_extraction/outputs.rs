@@ -77,6 +77,14 @@ impl Output {
         })
     }
 
+    // Begins a check of `member`, whose output this is.
+    fn check(&self, member: MemberId) -> Check {
+        Check {
+            output: (member, self.generation),
+            writes: self.writes,
+        }
+    }
+
     // The one after this, which has nothing yet.
     fn successor(&self) -> Self {
         Self {
@@ -166,13 +174,25 @@ pub(super) struct Noted {
     pub(super) is_to_verify: bool,
 }
 
-/// A member that is to be verified, with its output as it was then.
+/// A check of an output that has begun. What it finds counts only if the output is still as it was.
+#[derive(Clone, Copy)]
 pub(super) struct Check {
+    output: Target,
+    writes: u64,
+}
+
+impl Check {
+    pub(super) fn member(&self) -> MemberId {
+        self.output.0
+    }
+}
+
+/// A member that has all its bytes, and what tells whether they are right.
+pub(super) struct Whole {
+    pub(super) check: Check,
     pub(super) member: MappedMember,
     pub(super) file: Option<Arc<File>>,
     pub(super) crcs: Option<BTreeMap<u64, (u64, u32)>>,
-    pub(super) output: Target,
-    writes: u64,
 }
 
 impl Outputs {
@@ -596,21 +616,28 @@ impl Outputs {
     }
 
     /// Holds writes to `member` off until [`end_look`](Self::end_look), as a file is where it goes.
-    pub(super) fn start_look(&mut self, member: MemberId) -> Target {
+    pub(super) fn start_look(&mut self, member: MemberId) -> Check {
         let output = self.by_member.entry(member).or_default();
         *output = output.successor();
         output.state = OutputState::Looking;
-        (member, output.generation)
+        output.check(member)
     }
 
-    /// Ends a look at the file where `member` goes; `found` is its size if it is that member's.
-    pub(super) fn end_look(&mut self, member: MemberId, found: Option<u64>) {
+    /// Ends a look at the file where a member goes, which may be that member's. False if the output
+    /// was given up meanwhile, and its successor is looked for instead.
+    pub(super) fn end_look(&mut self, check: Check, is_it: bool) -> bool {
+        if !self.is_current(check.output) {
+            return false;
+        }
+        let member = check.member();
+        let size = self.member(member).map(|mapped| mapped.size);
         let output = self.by_member.entry(member).or_default();
         *output = output.successor();
-        if let Some(size) = found {
+        if let (Some(size), true) = (size, is_it) {
             output.written.insert(0..size);
         }
         self.looked.insert(member);
+        true
     }
 
     /// Notes that `write` brought `range` of its member. Its output is still the current one.
@@ -713,30 +740,33 @@ impl Outputs {
         complete
     }
 
-    pub(super) fn take_rewritten_parts(&mut self) -> Vec<(Target, MemberPart)> {
+    /// Takes the parts that failed and were written to since.
+    pub(super) fn take_rewritten_parts(&mut self) -> Vec<(Check, MemberPart)> {
         let mut rewritten = Vec::new();
         for (&member, output) in &mut self.by_member {
+            let check = output.check(member);
             let OutputState::BadParts(bad) = &mut output.state else {
                 continue;
             };
             for (part, written) in bad {
                 if std::mem::take(written) {
-                    rewritten.push(((member, output.generation), *part));
+                    rewritten.push((check, *part));
                 }
             }
         }
         rewritten
     }
 
-    // With none left that failed, the member is as one still arriving.
-    pub(super) fn part_passed(&mut self, target: Target, part: &MemberPart) {
-        if !self.is_current(target) {
+    /// Ends the check of a part that was written to since it failed.
+    pub(super) fn end_part(&mut self, check: Check, part: &MemberPart, is_right: bool) {
+        if !is_right || !self.is_current(check.output) {
             return;
         }
-        let output = self.by_member.entry(target.0).or_default();
+        let output = self.by_member.entry(check.member()).or_default();
         if let OutputState::BadParts(bad) = &mut output.state {
             // One written to again meanwhile is read again.
             bad.retain(|(bad, written)| bad != part || *written);
+            // With none left that failed, the member is as one still arriving.
             if bad.is_empty() {
                 output.state = OutputState::Writing;
             }
@@ -761,22 +791,21 @@ impl Outputs {
         again
     }
 
-    /// `member` as it is to be verified now. What is written to it from here on has it verified again.
-    pub(super) fn start_check(&mut self, member: MemberId) -> Option<Check> {
+    /// Begins to verify `member`. What is written to it from here on has it verified again.
+    pub(super) fn start_verify(&mut self, member: MemberId) -> Option<Whole> {
         let mapped = self.member(member)?.clone();
         let output = self.by_member.entry(member).or_default();
-        Some(Check {
+        Some(Whole {
+            check: output.check(member),
             member: mapped,
             file: output.file.clone(),
             crcs: output.crcs.clone(),
-            output: (member, output.generation),
-            writes: output.writes,
         })
     }
 
     /// Whether what `check` found still holds, or else the member to verify again now.
-    pub(super) fn still_verifying(&mut self, check: &Check) -> Result<(), Option<MemberId>> {
-        let output = self.by_member.entry(check.output.0).or_default();
+    pub(super) fn still_verifying(&mut self, check: Check) -> Result<(), Option<MemberId>> {
+        let output = self.by_member.entry(check.member()).or_default();
         if output.generation != check.output.1 {
             // Given up meanwhile; the writes that fill its successor verify that.
             return Err(None);
@@ -791,7 +820,7 @@ impl Outputs {
             return Err(None);
         }
         if is_written {
-            return Err(Some(check.output.0));
+            return Err(Some(check.member()));
         }
         // A write is landing in it now; recording that write verifies it again.
         output.state = OutputState::Writing;
