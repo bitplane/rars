@@ -536,7 +536,10 @@ impl Shared {
                 name: member.name.clone(),
                 data_start: first.volume_offset,
             };
-            let is_mapped = state.member(member.id).is_some_and(|member| member.ends);
+            let is_mapped = state
+                .outputs
+                .member(member.id)
+                .is_some_and(|member| member.ends);
             let member = Arc::new(member);
             for volume in &mut following {
                 let parts = member.parts.iter();

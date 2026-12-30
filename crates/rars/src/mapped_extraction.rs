@@ -1,4 +1,4 @@
-use crate::crc32::{crc32, crc32_combine};
+use crate::crc32::crc32;
 use crate::extract_engine::{restore_output_metadata, ExtractedOutput};
 use crate::output_staging::{
     publish_verified_output, with_create_mode, OverwritePolicy, RenameCounters,
@@ -14,6 +14,10 @@ use files::{
     remove_if_present, remove_unused_dir, reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
 };
 use ledger::{Age, Claim, Landing, Ledger, Record, Run, Slot};
+use outputs::{
+    combined, contents_len, is_declared_size, total_len, Failure, Noted, OutputState, Outputs,
+    Target,
+};
 use ranges::RangeSet;
 use rebuilt::Group;
 use rest::Rest;
@@ -162,9 +166,6 @@ impl std::error::Error for MappedWriteError {
     }
 }
 
-// A member's output, by its generation.
-type Target = (MemberId, u64);
-
 // Member data on its way to its output: what `landing` brings of `range` in `volume`.
 struct Arriving<'a> {
     target: Target,
@@ -255,11 +256,7 @@ fn run_once(interruption: &Interruption) {
 struct State {
     map: VolumeMap,
     volumes: Vec<VolumeState>,
-    outputs: BTreeMap<MemberId, Output>,
-    known: Vec<MappedMember>,
-    by_id: HashMap<MemberId, usize>,
-    // Members whose temporary name has been looked for, so a restart finds their outputs.
-    looked: HashSet<MemberId>,
+    outputs: Outputs,
     events: Vec<MappedEvent>,
     // Work that failed, done again before the next write lands so older bytes never replace its.
     unfinished: VecDeque<Work>,
@@ -308,85 +305,6 @@ struct VolumeState {
     untaken: bool,
     // Why the rest was extracted without it, as far as its headers have said.
     left_out: Option<LeftOutReason>,
-}
-
-#[derive(Default)]
-struct Output {
-    path: Option<PathBuf>,
-    file: Option<Arc<File>>,
-    // Where `extract_rest` put the member, which its volumes read back from and nothing here removes.
-    extracted: Option<PathBuf>,
-    written: RangeSet,
-    // The CRC32 of each write by member offset, while no two overlap.
-    crcs: Option<BTreeMap<u64, (u64, u32)>>,
-    checked_parts: usize,
-    // The parts that failed their CRC32, and whether each was written to since.
-    bad_parts: Vec<(MemberPart, bool)>,
-    state: OutputState,
-    // Written to while it was being verified.
-    dirty: bool,
-    // Whole, and failed to verify. A repair takes many writes, so none of them verifies it again.
-    refused: Option<Failure>,
-    // Written to since it was refused.
-    recheck: bool,
-    // Writes holding its file between opening it and recording what they wrote.
-    writers: usize,
-    // Reserved up to here, or left by an earlier run; `u64::MAX` stops retrying a failure.
-    reserved: u64,
-    // How many before it were given up as misplaced, or looked for in place, so a write that began into one of those holds its bytes again.
-    generation: u64,
-}
-
-impl Output {
-    // Whether it failed by its parts alone, not having been verified whole.
-    fn is_waiting_for_parts(&self) -> bool {
-        self.state == OutputState::Failed(Failure::Damaged)
-            && self.refused.is_none()
-            && !self.bad_parts.is_empty()
-    }
-
-    // The one after this, which has nothing yet.
-    fn successor(&self) -> Self {
-        Self {
-            generation: self.generation + 1,
-            ..Self::default()
-        }
-    }
-
-    // Extraction carries on without a reservation where one fails.
-    fn reserve_to(&mut self, shared: &Shared, covered: u64) {
-        if let Some(file) = &self.file {
-            if covered > self.reserved {
-                self.reserved = match shared.reserve(file, self.reserved, covered) {
-                    Ok(()) => covered,
-                    Err(_) => u64::MAX,
-                };
-            }
-        }
-    }
-}
-
-// What a member that failed needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Failure {
-    Damaged,
-    // The password is missing, or is not its own.
-    Locked,
-    // It has its contents, but no place to go.
-    Unplaced,
-}
-
-#[derive(Default, Clone, PartialEq, Eq)]
-enum OutputState {
-    #[default]
-    Writing,
-    // A file is where it goes, which is being read to tell whether an earlier run put it there. Its data is held until then.
-    Looking,
-    Verifying,
-    Failed(Failure),
-    // A link that has all it needs, made once every other member is in place.
-    Linking,
-    Done(Option<PathBuf>),
 }
 
 type Sources = Vec<(Range<u64>, Source)>;
@@ -883,13 +801,13 @@ impl MappedExtraction {
             .directories
             .append(&mut directories.lock().expect("directories poisoned"));
         for member in rest.partial {
-            let extracted = state.member(member).and_then(|mapped| {
+            let extracted = state.outputs.member(member).and_then(|mapped| {
                 let (.., path) = state.destination(shared, mapped).ok()??;
                 Some(path)
             });
             // Done, so a late write into its range no longer opens an output.
             state.done(member, None);
-            let output = state.outputs.entry(member).or_default();
+            let output = state.outputs.by_member.entry(member).or_default();
             output.file = None;
             output.extracted = extracted;
             if let Some(path) = output.path.take() {
@@ -964,7 +882,7 @@ impl MappedExtraction {
             state.phase = Phase::Removed;
         }
         state.remove_rest(&self.shared)?;
-        for output in state.outputs.values_mut() {
+        for output in state.outputs.by_member.values_mut() {
             output.file = None;
         }
         state.remove_temporaries(&self.shared, |_| true)?;
@@ -1330,7 +1248,7 @@ impl Shared {
         match source {
             Source::Cipher(view, _) => view
                 .reads_from()
-                .is_some_and(|target| !self.lock().is_current(target)),
+                .is_some_and(|target| !self.lock().outputs.is_current(target)),
             _ => false,
         }
     }
@@ -1399,7 +1317,7 @@ impl Shared {
                     "the volume map has not stopped for good",
                 ));
             }
-            for member in &state.known {
+            for member in &state.outputs.known {
                 by_volume
                     .entry(member.id.volume())
                     .or_default()
@@ -1555,7 +1473,8 @@ impl Shared {
     // A header is known before the write that brought it has stored it, and that write may be waiting for `linking`.
     fn complete(shared: &Arc<Self>) -> crate::Result<()> {
         let gap = Arc::default();
-        let due = |state: &State| state.links_ready() && state.all_known() && is_over(state);
+        let due =
+            |state: &State| state.links_ready() && state.outputs.all_known() && is_over(state);
         let linked = Self::link_if(shared, due, |volumes| {
             Self::read_volumes(shared, volumes, &gap)
         });
@@ -1609,7 +1528,7 @@ impl Shared {
     // mapped and yet to be.
     fn made_with(&self, name: &[u8]) -> crate::Result<Vec<(PathBuf, PathBuf)>> {
         let mut state = self.lock();
-        while let Some((member, verifying)) = state.coming(name) {
+        while let Some((member, verifying)) = state.outputs.coming(name) {
             if state.closed || (state.finished && !verifying) {
                 return Err(self.starve().into());
             }
@@ -1667,16 +1586,18 @@ impl Shared {
         let member = data.target.0;
         let (file, to) = {
             let mut state = self.lock();
-            if !state.is_current(data.target) || state.is(member, &OutputState::Looking) {
+            if !state.outputs.is_current(data.target)
+                || state.outputs.is(member, &OutputState::Looking)
+            {
                 return Ok(false);
             }
-            if state.is_encrypted(member) {
+            if state.outputs.is_encrypted(member) {
                 drop(state);
                 return self.write_encrypted(data, verify);
             }
             let to = Placing {
                 target: data.target,
-                parts: state.parts(member),
+                parts: state.outputs.parts(member),
                 key_mark: 0,
             };
             let Some(file) = state.output_file(self, member, true)? else {
@@ -1687,7 +1608,7 @@ impl Shared {
         };
         let wrote = self.write_member_file(&to, &file, data, verify);
         if wrote.is_err() {
-            self.lock().writer_done(data.target);
+            self.lock().outputs.writer_done(data.target);
         }
         wrote
     }
@@ -1707,7 +1628,7 @@ impl Shared {
         };
         // Not let go of until all of it is noted, as what is placed counts as received and so has to read back.
         let mut state = self.lock();
-        if !state.is_current(to.target) {
+        if !state.outputs.is_current(to.target) {
             return Ok(false);
         }
         state.claim(to, file, &placed)?;
@@ -1722,16 +1643,16 @@ impl Shared {
         let (member, at) = (data.target.0, data.at);
         let parts = {
             let state = self.lock();
-            if !state.is_current(data.target) {
+            if !state.outputs.is_current(data.target) {
                 return Ok(false);
             }
-            state.parts(member)
+            state.outputs.parts(member)
         };
         if data.kept == Kept::No {
             self.journal_ciphertext(&parts, at, data.bytes, Some(data.landing))?;
         }
         let mut state = self.lock();
-        if !state.is_current(data.target) {
+        if !state.outputs.is_current(data.target) {
             return Ok(false);
         }
         let range = at..at + data.bytes.len() as u64;
@@ -2097,7 +2018,7 @@ impl Shared {
     // Outside the lock, as the file may be long.
     fn look(&self, target: Target, file: &File, path: PathBuf, todo: &mut Todo) {
         let member = target.0;
-        let Some(mapped) = self.lock().member(member).cloned() else {
+        let Some(mapped) = self.lock().outputs.member(member).cloned() else {
             return;
         };
         let is_it = self.checksum_matches(Some(file), &mapped).unwrap_or(false);
@@ -2105,16 +2026,16 @@ impl Shared {
         run_once(&self.during_look);
         let mut state = self.lock();
         // Given up meanwhile, which looks for its successor.
-        if !state.is_current(target) {
+        if !state.outputs.is_current(target) {
             return;
         }
-        let output = state.outputs.entry(member).or_default();
+        let output = state.outputs.by_member.entry(member).or_default();
         *output = output.successor();
         if is_it {
             output.written.insert(0..mapped.size);
             state.done(member, Some(path));
         }
-        state.looked.insert(member);
+        state.outputs.looked.insert(member);
         for part in &mapped.parts {
             let range = part.volume_offset..part.volume_offset + part.len;
             for parked in state.volumes[part.volume.index()].ledger.parked(&range) {
@@ -2122,7 +2043,7 @@ impl Shared {
             }
             state.place_claims(part.volume, Some(&range), todo);
         }
-        state.queue_complete(todo);
+        todo.verify.extend(state.outputs.take_whole());
     }
 
     // An output may have lost bytes its journal claims, as to a power cut. False while the claim still waits.
@@ -2146,6 +2067,7 @@ impl Shared {
             let state = &mut *guard;
             // Plaintext reaching the contents' end carries the padding block past it.
             let encrypted = state
+                .outputs
                 .member(member)
                 .filter(|mapped| mapped.encryption.is_some())
                 .map(|mapped| {
@@ -2157,6 +2079,7 @@ impl Shared {
                 });
             if state
                 .outputs
+                .by_member
                 .get(&member)
                 .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
             {
@@ -2165,7 +2088,7 @@ impl Shared {
                 return true;
             }
             let file = state.output_file(self, member, false);
-            if matches!(file, Ok(None)) && !state.looked.contains(&member) {
+            if matches!(file, Ok(None)) && !state.outputs.looked.contains(&member) {
                 // Whether it was finalised before the restart is known only once its last part is.
                 state.volumes[id.index()].ledger.put_back(claim);
                 return false;
@@ -2189,7 +2112,7 @@ impl Shared {
         let range = at..at + len;
         {
             let mut state = self.lock();
-            if !state.is_current(target) {
+            if !state.outputs.is_current(target) {
                 // What it claims went with the output, wherever the map places it now.
                 drop(state);
                 self.fall_back(id, &claim, todo);
@@ -2201,9 +2124,9 @@ impl Shared {
                 ledger.vouch(&claim, encrypted.is_none());
             }
             if !intact {
-                state.writer_done(target);
+                state.outputs.writer_done(target);
             } else if let Some(end) = encrypted {
-                state.writer_done(target);
+                state.outputs.writer_done(target);
                 let decrypted = at..end;
                 state.record_encrypted(
                     member,
@@ -2239,13 +2162,13 @@ impl Shared {
 
     // Verifies what was written into parts that failed and members refused before.
     fn recheck(shared: &Arc<Self>) {
-        let rewritten = shared.lock().take_rewritten_parts();
+        let rewritten = shared.lock().outputs.take_rewritten_parts();
         for (target, part) in rewritten {
             if shared.part_matches(&part).unwrap_or(false) {
-                shared.lock().part_passed(target, &part);
+                shared.lock().outputs.part_passed(target, &part);
             }
         }
-        let again = shared.lock().take_rechecks();
+        let again = shared.lock().outputs.take_rechecks();
         if again.is_empty() {
             return;
         }
@@ -2281,8 +2204,8 @@ impl Shared {
         let _landed = Landed(self);
         let (mapped, file, crcs, generation) = {
             let mut state = self.lock();
-            let mapped = state.member(member)?.clone();
-            let output = state.outputs.entry(member).or_default();
+            let mapped = state.outputs.member(member)?.clone();
+            let output = state.outputs.by_member.entry(member).or_default();
             output.dirty = false;
             (
                 mapped,
@@ -2308,7 +2231,7 @@ impl Shared {
         if let Err(again) = state.still_verifying((member, generation)) {
             return again;
         }
-        let output = state.outputs.entry(member).or_default();
+        let output = state.outputs.by_member.entry(member).or_default();
         match passed {
             Ok(true) if !is_declared_size(&mapped) => state.fail(
                 member,
@@ -2357,7 +2280,7 @@ impl Shared {
                         state.fail(member, MemberFailure::Output(error));
                         if is_gone {
                             state.forget_written(member);
-                            state.outputs.entry(member).or_default().state =
+                            state.outputs.by_member.entry(member).or_default().state =
                                 OutputState::Failed(Failure::Damaged);
                         }
                     }
@@ -2369,7 +2292,7 @@ impl Shared {
             }
             Err(error) => state.fail(member, MemberFailure::Output(error.into())),
         }
-        let output = state.outputs.entry(member).or_default();
+        let output = state.outputs.by_member.entry(member).or_default();
         output.refused = match output.state {
             OutputState::Failed(failure) => Some(failure),
             _ => None,
@@ -2396,7 +2319,7 @@ impl State {
                 reads.extend(self.journal_sources(id, range)?);
                 continue;
             };
-            if self.is_encrypted(member) {
+            if self.outputs.is_encrypted(member) {
                 reads.extend(self.cipher_sources(id, &segment, member, at)?);
                 continue;
             }
@@ -2405,7 +2328,7 @@ impl State {
                 .only_in_output(range.clone());
             for (piece, in_output) in pieces {
                 if in_output {
-                    if let Some(file) = self.output_reader(member)? {
+                    if let Some(file) = self.outputs.reader(member)? {
                         let at = at + (piece.start - range.start);
                         reads.push((piece, Source::File(file, at)));
                         continue;
@@ -2509,12 +2432,12 @@ impl State {
     // A member put in place, at `path`, or left out. Its volumes then have all of it.
     fn done(&mut self, member: MemberId, path: Option<PathBuf>) {
         // An encrypted one is read back from its ciphertext in the journals as well.
-        let whole = path.is_some() && !self.is_encrypted(member);
-        for part in self.parts(member) {
+        let whole = path.is_some() && !self.outputs.is_encrypted(member);
+        for part in self.outputs.parts(member) {
             let ledger = &mut self.volumes[part.volume.index()].ledger;
             ledger.done(part.volume_offset..part.volume_offset + part.len, whole);
         }
-        self.outputs.entry(member).or_default().state = OutputState::Done(path);
+        self.outputs.by_member.entry(member).or_default().state = OutputState::Done(path);
     }
 
     // Queues a placed record for each volume run of what the output of `to` has in `file` now.
@@ -2544,44 +2467,9 @@ impl State {
     // The generation of the output a member segment is placed in.
     fn generation(&self, segment: &Segment) -> u64 {
         match segment.place {
-            Place::Member { member, .. } => self
-                .outputs
-                .get(&member)
-                .map_or(0, |output| output.generation),
+            Place::Member { member, .. } => self.outputs.generation(member),
             _ => 0,
         }
-    }
-
-    fn is_current(&self, (member, generation): Target) -> bool {
-        self.outputs
-            .get(&member)
-            .map_or(0, |output| output.generation)
-            == generation
-    }
-
-    fn writer_done(&mut self, target: Target) {
-        if self.is_current(target) {
-            if let Some(output) = self.outputs.get_mut(&target.0) {
-                output.writers -= 1;
-            }
-        }
-    }
-
-    // The member's output to read, wherever it is now.
-    fn output_reader(&self, member: MemberId) -> io::Result<Option<Arc<File>>> {
-        let Some(output) = self.outputs.get(&member) else {
-            return Ok(None);
-        };
-        if let Some(file) = &output.file {
-            return Ok(Some(Arc::clone(file)));
-        }
-        let is_link = self.member(member).is_some_and(|member| member.is_link);
-        let path = match &output.state {
-            // A link made keeps its data under its temporary name, for the volume to read back from.
-            OutputState::Done(path) if !is_link => path.as_ref().or(output.extracted.as_ref()),
-            _ => output.path.as_ref(),
-        };
-        path.map(|path| File::open(path).map(Arc::new)).transpose()
     }
 
     fn offer(&mut self, shared: &Shared, id: VolumeId, offset: u64, bytes: &[u8], todo: &mut Todo) {
@@ -2618,6 +2506,7 @@ impl State {
         let placed: HashMap<MemberId, &MappedMember> =
             now.iter().map(|member| (member.id, member)).collect();
         let misplaced: Vec<MappedMember> = self
+            .outputs
             .known
             .iter()
             .filter(|old| {
@@ -2629,8 +2518,8 @@ impl State {
             .collect();
         let mut ranges = Vec::new();
         for old in misplaced {
-            let file = self.output_reader(old.id).ok().flatten();
-            let output = self.outputs.entry(old.id).or_default();
+            let file = self.outputs.reader(old.id).ok().flatten();
+            let output = self.outputs.by_member.entry(old.id).or_default();
             let generation = output.generation;
             let written = output.written.clone();
             let done = matches!(output.state, OutputState::Done(_));
@@ -2691,8 +2580,9 @@ impl State {
             self.place_claims(id, Some(&range), todo);
         }
         self.note_stop();
-        self.known = known;
-        self.by_id = self
+        self.outputs.known = known;
+        self.outputs.by_id = self
+            .outputs
             .known
             .iter()
             .enumerate()
@@ -2706,7 +2596,7 @@ impl State {
                 self.place_claims(VolumeId::from_index(index), None, todo);
             }
         }
-        self.queue_complete(todo);
+        todo.verify.extend(self.outputs.take_whole());
     }
 
     fn note_stop(&mut self) {
@@ -2723,42 +2613,43 @@ impl State {
     // Finds the outputs an earlier run left; whether any member was looked for the last time.
     fn look_for_outputs(&mut self, shared: &Shared, todo: &mut Todo) -> bool {
         let unseen: Vec<MemberId> = self
+            .outputs
             .known
             .iter()
             .map(|member| member.id)
-            .filter(|member| !self.looked.contains(member))
+            .filter(|member| !self.outputs.looked.contains(member))
             .collect();
-        let looked = self.looked.len();
+        let looked = self.outputs.looked.len();
         for member in unseen {
-            if !self.outputs.contains_key(&member) {
+            if !self.outputs.by_member.contains_key(&member) {
                 // A failure here shows again when a write opens it.
                 if let Ok(Some(_)) = self.output_file(shared, member, false) {
-                    if let Some(output) = self.outputs.get_mut(&member) {
+                    if let Some(output) = self.outputs.by_member.get_mut(&member) {
                         output.writers -= 1;
                     }
                 }
             }
             // Looked at again once its last part, and so its checksum, is known.
-            let mapped = &self.known[self.by_id[&member]];
+            let mapped = &self.outputs.known[self.outputs.by_id[&member]];
             if !mapped.ends {
                 continue;
             }
-            match self.outputs.get(&member) {
+            match self.outputs.by_member.get(&member) {
                 Some(output) if output.writers > 0 || output.state == OutputState::Looking => {
                     continue;
                 }
                 // One given up has nothing until it is written again.
                 Some(output) if output.path.is_some() || output.state != OutputState::Writing => {
-                    self.looked.insert(member);
+                    self.outputs.looked.insert(member);
                     continue;
                 }
                 _ => {}
             }
             let Some((file, path)) = self.found_in_place(shared, mapped) else {
-                self.looked.insert(member);
+                self.outputs.looked.insert(member);
                 continue;
             };
-            let output = self.outputs.entry(member).or_default();
+            let output = self.outputs.by_member.entry(member).or_default();
             *output = output.successor();
             output.state = OutputState::Looking;
             todo.work.push_back(Work::Look {
@@ -2767,76 +2658,14 @@ impl State {
                 path,
             });
         }
-        self.looked.len() > looked
-    }
-
-    fn queue_complete(&mut self, todo: &mut Todo) {
-        let complete: Vec<MemberId> = self
-            .known
-            .iter()
-            .filter(|member| {
-                let output = self.outputs.get(&member.id);
-                is_complete(member, output)
-                    && output.is_none_or(|output| output.state == OutputState::Writing)
-            })
-            .map(|member| member.id)
-            .collect();
-        for member in complete {
-            self.outputs.entry(member).or_default().state = OutputState::Verifying;
-            todo.verify.push(member);
-        }
-    }
-
-    fn take_rewritten_parts(&mut self) -> Vec<(Target, MemberPart)> {
-        let mut rewritten = Vec::new();
-        for (&member, output) in &mut self.outputs {
-            if !output.is_waiting_for_parts() {
-                continue;
-            }
-            for (part, written) in &mut output.bad_parts {
-                if std::mem::take(written) {
-                    rewritten.push(((member, output.generation), *part));
-                }
-            }
-        }
-        rewritten
-    }
-
-    // With none left that failed, the member is as one still arriving.
-    fn part_passed(&mut self, target: Target, part: &MemberPart) {
-        if !self.is_current(target) {
-            return;
-        }
-        let output = self.outputs.entry(target.0).or_default();
-        if !output.is_waiting_for_parts() {
-            return;
-        }
-        // One written to again meanwhile is read again.
-        output
-            .bad_parts
-            .retain(|(bad, written)| bad != part || *written);
-        if output.bad_parts.is_empty() {
-            output.state = OutputState::Writing;
-        }
-    }
-
-    fn take_rechecks(&mut self) -> Vec<MemberId> {
-        let mut again = Vec::new();
-        for (&member, output) in &mut self.outputs {
-            if std::mem::take(&mut output.recheck) && matches!(output.state, OutputState::Failed(_))
-            {
-                output.state = OutputState::Verifying;
-                again.push(member);
-            }
-        }
-        again
+        self.outputs.looked.len() > looked
     }
 
     fn grow_reservations(&mut self, shared: &Shared) {
-        for (member, output) in &mut self.outputs {
-            if let Some(&index) = self.by_id.get(member) {
+        for (member, output) in &mut self.outputs.by_member {
+            if let Some(&index) = self.outputs.by_id.get(member) {
                 if output.state == OutputState::Writing {
-                    let covered = covered_len(&self.known[index], &self.volumes);
+                    let covered = covered_len(&self.outputs.known[index], &self.volumes);
                     output.reserve_to(shared, covered);
                 }
             }
@@ -2849,26 +2678,7 @@ impl State {
             // Its output is deleted, and an empty one would be put in place.
             return Err(None);
         }
-        let output = self.outputs.entry(target.0).or_default();
-        if output.generation != target.1 {
-            // Given up meanwhile; the writes that fill its successor verify that.
-            return Err(None);
-        }
-        if let (Some(failure), true) = (output.refused, output.dirty || output.writers > 0) {
-            // Still being repaired, so it waits for the next recheck.
-            output.recheck |= output.dirty;
-            output.state = OutputState::Failed(failure);
-            return Err(None);
-        }
-        if output.dirty {
-            return Err(Some(target.0));
-        }
-        if output.writers > 0 {
-            // A write is landing in it now; recording that write verifies it again.
-            output.state = OutputState::Writing;
-            return Err(None);
-        }
-        Ok(())
+        self.outputs.still_verifying(target)
     }
 
     // Leaves the member's output under its temporary name, for a repair to write into.
@@ -2878,28 +2688,14 @@ impl State {
             MemberFailure::Password => Failure::Locked,
             MemberFailure::Output(_) => Failure::Unplaced,
         };
-        self.outputs.entry(member).or_default().state = OutputState::Failed(failure);
+        self.outputs.by_member.entry(member).or_default().state = OutputState::Failed(failure);
         self.events
             .push(MappedEvent::MemberFailed { member, reason });
     }
 
-    fn member(&self, member: MemberId) -> Option<&MappedMember> {
-        self.by_id.get(&member).map(|&index| &self.known[index])
-    }
-
-    fn is_encrypted(&self, member: MemberId) -> bool {
-        self.member(member)
-            .is_some_and(|mapped| mapped.encryption.is_some())
-    }
-
-    fn parts(&self, member: MemberId) -> Vec<crate::volume_map::MemberPart> {
-        self.member(member)
-            .map_or_else(Vec::new, |mapped| mapped.parts.clone())
-    }
-
     // Headers and service data are copied only from the hold, as the journal has the rest.
     fn claim_placeable(&mut self, id: VolumeId, range: Range<u64>, todo: &mut Todo) {
-        let outputs = &self.outputs;
+        let outputs = &self.outputs.by_member;
         let looking = |member: MemberId| {
             let output = outputs.get(&member);
             output.is_some_and(|output| output.state == OutputState::Looking)
@@ -2960,7 +2756,7 @@ impl State {
         member: MemberId,
         create: bool,
     ) -> io::Result<Option<Arc<File>>> {
-        if let Some(output) = self.outputs.get_mut(&member) {
+        if let Some(output) = self.outputs.by_member.get_mut(&member) {
             if matches!(output.state, OutputState::Done(_)) {
                 return Ok(None);
             }
@@ -2969,7 +2765,7 @@ impl State {
                 return Ok(Some(Arc::clone(file)));
             }
         }
-        let Some(index) = self.by_id.get(&member) else {
+        let Some(index) = self.outputs.by_id.get(&member) else {
             return Err(io::Error::other(
                 "member data placed before its member is known",
             ));
@@ -2977,15 +2773,16 @@ impl State {
         if self.is_removed() {
             return Err(removed());
         }
-        let path = self.temporary_path(shared, &self.known[*index]);
-        let covered = covered_len(&self.known[*index], &self.volumes);
+        let path = self.temporary_path(shared, &self.outputs.known[*index]);
+        let covered = covered_len(&self.outputs.known[*index], &self.volumes);
         // One given up may still be there, and is never written into again.
         let replaces = self
             .outputs
+            .by_member
             .get(&member)
             .is_some_and(|output| output.generation > 0 && output.path.is_none());
         // A mode finalising won't set is left as created; a restart writes to it, whatever its own.
-        let mode = crate::output_modes::applied_mode(&self.known[*index].meta)
+        let mode = crate::output_modes::applied_mode(&self.outputs.known[*index].meta)
             .filter(|_| shared.restores_modes());
         let mut options = with_create_mode(mode.map_or(0o666, |mode| mode | 0o600));
         options.read(true).write(true);
@@ -3015,7 +2812,7 @@ impl State {
             // What was written went with the one before it, if that is gone.
             self.forget_written(member);
         }
-        let output = self.outputs.entry(member).or_default();
+        let output = self.outputs.by_member.entry(member).or_default();
         if output.written.is_empty() {
             output.crcs = Some(BTreeMap::new());
         }
@@ -3034,11 +2831,11 @@ impl State {
 
     // Of a member whose output is gone, so no volume lists as received what only it held. What the journals have as well is copied again.
     fn forget_written(&mut self, member: MemberId) {
-        let output = self.outputs.entry(member).or_default();
+        let output = self.outputs.by_member.entry(member).or_default();
         let had_any = !std::mem::take(&mut output.written).is_empty();
         output.checked_parts = 0;
         output.bad_parts.clear();
-        for part in self.parts(member) {
+        for part in self.outputs.parts(member) {
             let ledger = &mut self.volumes[part.volume.index()].ledger;
             let span = part.volume_offset..part.volume_offset + part.len;
             ledger.forget_placed(&span);
@@ -3059,20 +2856,10 @@ impl State {
         crc: Option<u32>,
         verify: &mut Vec<MemberId>,
     ) {
-        let output = self.outputs.entry(member).or_default();
-        output.writers = output.writers.saturating_sub(1);
-        let overlaps = output.written.overlaps(&range);
-        output.written.insert(range.clone());
-        match (&mut output.crcs, crc) {
-            (Some(crcs), Some(crc)) if !overlaps => {
-                crcs.insert(range.start, (range.end - range.start, crc));
-            }
-            _ => output.crcs = None,
-        }
-        self.recorded(member, &range, true, verify);
+        let noted = self.outputs.record(member, range, crc);
+        self.note(member, noted, verify);
     }
 
-    // `range` is of ciphertext, whose CRC32 part headers record, and `decrypted` of the contents.
     fn record_encrypted(
         &mut self,
         member: MemberId,
@@ -3081,63 +2868,15 @@ impl State {
         decrypted: &[Range<u64>],
         verify: &mut Vec<MemberId>,
     ) {
-        let output = self.outputs.entry(member).or_default();
-        match (&mut output.crcs, crc) {
-            (Some(crcs), Some(crc))
-                if !crcs
-                    .range(..range.end)
-                    .next_back()
-                    .is_some_and(|(&start, &(len, _))| start + len > range.start) =>
-            {
-                crcs.insert(range.start, (range.end - range.start, crc));
-            }
-            _ => output.crcs = None,
-        }
-        for blocks in decrypted {
-            output.written.insert(blocks.clone());
-        }
-        self.recorded(member, &range, !decrypted.is_empty(), verify);
+        let noted = self.outputs.record_encrypted(member, range, crc, decrypted);
+        self.note(member, noted, verify);
     }
 
-    // Fails a member with a bad part, and queues one to verify that what was `added` to its contents completes.
-    // `range` is what was written of its packed data.
-    fn recorded(
-        &mut self,
-        member: MemberId,
-        range: &Range<u64>,
-        added: bool,
-        verify: &mut Vec<MemberId>,
-    ) {
-        let (Some(&index), Some(output)) = (self.by_id.get(&member), self.outputs.get_mut(&member))
-        else {
-            return;
-        };
-        let mapped = &self.known[index];
-        for (part, written) in &mut output.bad_parts {
-            *written |= part.offset < range.end && range.start < part.offset + part.len;
+    fn note(&mut self, member: MemberId, noted: Noted, verify: &mut Vec<MemberId>) {
+        if noted.is_whole {
+            verify.push(member);
         }
-        let mut bad = Vec::new();
-        while let Some(part) = failed_part(mapped, output) {
-            if output.state == OutputState::Writing || output.is_waiting_for_parts() {
-                output.state = OutputState::Failed(Failure::Damaged);
-                output.bad_parts.push((part, false));
-                bad.push(part.volume);
-            }
-        }
-        if added && output.state == OutputState::Verifying {
-            output.dirty = true;
-        } else if added
-            && matches!(output.state, OutputState::Writing | OutputState::Failed(_))
-            && is_complete(mapped, Some(output))
-        {
-            if output.refused.is_some() {
-                output.recheck = true;
-            } else {
-                output.state = OutputState::Verifying;
-                verify.push(member);
-            }
-        }
-        for volume in bad {
+        for volume in noted.bad {
             self.events.push(MappedEvent::MemberFailed {
                 member,
                 reason: MemberFailure::PartChecksum { volume },
@@ -3264,22 +3003,6 @@ impl State {
         arrived.into()
     }
 
-    fn is(&self, member: MemberId, state: &OutputState) -> bool {
-        self.outputs
-            .get(&member)
-            .is_some_and(|output| output.state == *state)
-    }
-
-    fn is_done(&self, member: MemberId) -> bool {
-        self.outputs
-            .get(&member)
-            .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
-    }
-
-    fn all_known(&self) -> bool {
-        self.known.iter().all(|member| member.ends)
-    }
-
     fn stopped_for_rest(&self) -> bool {
         self.stop.as_ref().is_some_and(is_for_extract_rest)
     }
@@ -3352,23 +3075,6 @@ impl State {
         Ok(())
     }
 
-    // Whether the member of this name that is mapped whole and has yet to be put in place, if
-    // there is one, and whether it has all its bytes.
-    fn coming(&self, name: &[u8]) -> Option<(&MappedMember, bool)> {
-        let mut named = self
-            .known
-            .iter()
-            .filter(|member| member.ends && member.name == name);
-        named.find_map(|member| match self.outputs.get(&member.id) {
-            None => Some((member, false)),
-            Some(output) => match output.state {
-                OutputState::Writing => Some((member, false)),
-                OutputState::Looking | OutputState::Verifying => Some((member, true)),
-                OutputState::Failed(_) | OutputState::Linking | OutputState::Done(_) => None,
-            },
-        })
-    }
-
     fn release(&mut self, shared: &Shared) -> io::Result<()> {
         self.remove_link_data()?;
         self.remove_rest(shared)?;
@@ -3400,10 +3106,11 @@ impl State {
 
     fn status(&self) -> MappedStatus {
         let members: Vec<MemberStatus> = self
+            .outputs
             .known
             .iter()
             .map(|member| {
-                let output = self.outputs.get(&member.id);
+                let output = self.outputs.by_member.get(&member.id);
                 let state = match output.map(|output| &output.state) {
                     Some(OutputState::Done(path)) => MemberState::Verified(path.clone()),
                     Some(OutputState::Failed(_)) => MemberState::Failed,
@@ -3538,31 +3245,8 @@ fn stored_path(
     Ok(path.map(|(name, relative)| (name.into_owned(), relative)))
 }
 
-fn total_len(member: &MappedMember) -> u64 {
-    member.parts.iter().map(|part| part.len).sum()
-}
-
 fn is_taken(error: &Error) -> bool {
     matches!(error, Error::Io(error) if error.kind == io::ErrorKind::AlreadyExists)
-}
-
-// Whether its data is the size it declares, as extraction requires; making a link checks that link's own.
-fn is_declared_size(member: &MappedMember) -> bool {
-    member.is_directory
-        || member.is_link
-        || match member.encryption {
-            Some(_) => total_len(member) >= member.size,
-            None => total_len(member) == member.size,
-        }
-}
-
-// Its output's length: ciphertext is padded to a whole block past it.
-fn contents_len(member: &MappedMember) -> u64 {
-    if member.encryption.is_some() {
-        member.size
-    } else {
-        total_len(member)
-    }
 }
 
 // The bytes of it its volumes have room for, since a poster can forge its own size and its parts'.
@@ -3573,54 +3257,6 @@ fn covered_len(member: &MappedMember, volumes: &[VolumeState]) -> u64 {
         covered.saturating_add(part.len.min(end.saturating_sub(part.volume_offset)))
     });
     covered.min(member.size)
-}
-
-fn is_complete(member: &MappedMember, output: Option<&Output>) -> bool {
-    if !member.ends {
-        return false;
-    }
-    let total = total_len(member);
-    if member.is_directory || total == 0 {
-        return true;
-    }
-    output.is_some_and(|output| output.written.covers(0..total))
-}
-
-// The next fully written part whose CRC32 fails, checking each part once.
-fn failed_part(member: &MappedMember, output: &mut Output) -> Option<MemberPart> {
-    let crcs = output.crcs.as_ref()?;
-    while let Some(part) = member.parts.get(output.checked_parts) {
-        let range = part.offset..part.offset + part.len;
-        if !output.written.covers(range.clone()) {
-            return None;
-        }
-        output.checked_parts += 1;
-        let Some(expected) = part.crc32 else {
-            continue;
-        };
-        let within: BTreeMap<u64, (u64, u32)> = crcs
-            .range(range.clone())
-            .map(|(&start, &run)| (start - range.start, run))
-            .collect();
-        if combined(&within, part.len).is_some_and(|crc| crc != expected) {
-            return Some(*part);
-        }
-    }
-    None
-}
-
-// The CRC32 of `len` bytes from the CRC32s of runs that tile them exactly.
-fn combined(crcs: &BTreeMap<u64, (u64, u32)>, len: u64) -> Option<u32> {
-    let mut pos = 0;
-    let mut crc = 0;
-    for (&start, &(run, run_crc)) in crcs {
-        if start != pos {
-            return None;
-        }
-        crc = crc32_combine(crc, run_crc, run);
-        pos += run;
-    }
-    (pos == len).then_some(crc)
 }
 
 struct Password(Vec<u8>);
@@ -3715,6 +3351,7 @@ mod encrypted;
 mod files;
 mod ledger;
 mod links;
+mod outputs;
 mod ranges;
 mod rebuilt;
 mod rest;

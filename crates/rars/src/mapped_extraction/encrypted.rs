@@ -56,12 +56,13 @@ impl Shared {
         }
         let (mapped, decrypted) = {
             let state = self.lock();
-            let mapped = state.member(member)?.clone();
-            if !state.is_current(output) {
+            let mapped = state.outputs.member(member)?.clone();
+            if !state.outputs.is_current(output) {
                 return None;
             }
             let decrypted = state
                 .outputs
+                .by_member
                 .get(&member)
                 .map(|output| output.written.ranges())
                 .unwrap_or_default();
@@ -74,7 +75,9 @@ impl Shared {
             }
             Err(reason) => {
                 let mut state = self.lock();
-                if !state.is_done(member) && !state.is(member, &OutputState::Looking) {
+                if !state.outputs.is_done(member)
+                    && !state.outputs.is(member, &OutputState::Looking)
+                {
                     state.fail(member, reason);
                 }
                 None
@@ -145,10 +148,10 @@ impl Shared {
         let mut cipher = cipher.lock().expect("mapped extraction lock poisoned");
         let (parts, output) = {
             let mut state = self.lock();
-            if !state.is_current(target) {
+            if !state.outputs.is_current(target) {
                 return Ok(false);
             }
-            let parts = state.parts(member);
+            let parts = state.outputs.parts(member);
             let output = state.output_file(self, member, true)?;
             state.catch_up(&mut cipher, member, &parts, at..at + bytes.len() as u64);
             (parts, output)
@@ -167,11 +170,11 @@ impl Shared {
         };
         let wrote = cipher.write(&io, at, bytes, data.kept);
         let mut state = self.lock();
-        if !state.is_current(target) {
+        if !state.outputs.is_current(target) {
             return Ok(false);
         }
         if decrypting {
-            state.writer_done(target);
+            state.outputs.writer_done(target);
         }
         if wrote.is_err() && decrypting {
             // The cipher has let go of what this went over.
@@ -259,7 +262,7 @@ impl State {
             }
             let view = view.get_or_insert_with(|| {
                 Arc::new(CipherView {
-                    member: self.known[self.by_id[&member]].clone(),
+                    member: self.outputs.known[self.outputs.by_id[&member]].clone(),
                     generation: self.generation(segment),
                     given_up: None,
                 })
@@ -302,7 +305,7 @@ impl State {
         parts: &[MemberPart],
         range: Range<u64>,
     ) {
-        let output = self.outputs.get(&member);
+        let output = self.outputs.by_member.get(&member);
         if output.is_none_or(|output| output.written.is_empty()) {
             cipher.forget_decrypted();
         }
@@ -375,7 +378,7 @@ impl CipherIo for MemberIo<'_> {
     fn read_plain(&self, at: u64, buffer: &mut [u8]) -> io::Result<()> {
         let file = match &self.output {
             Some(file) => Some(Arc::clone(file)),
-            None => self.shared.lock().output_reader(self.to.target.0)?,
+            None => self.shared.lock().outputs.reader(self.to.target.0)?,
         };
         match file {
             Some(file) => read_at(&file, buffer, at),

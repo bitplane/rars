@@ -33,10 +33,10 @@ impl Shared {
         {
             let mut state = self.lock();
             let member = data.target.0;
-            let ended = state.outputs.get(&member).is_some_and(|output| {
+            let ended = state.outputs.by_member.get(&member).is_some_and(|output| {
                 matches!(output.state, OutputState::Failed(_) | OutputState::Done(_))
             });
-            if state.is_current(data.target) && !ended {
+            if state.outputs.is_current(data.target) && !ended {
                 let reason = match &self.password {
                     None => MemberFailure::Password,
                     Some(_) => MemberFailure::Output(Error::FeatureDisabled {

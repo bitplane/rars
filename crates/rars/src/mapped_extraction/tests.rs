@@ -765,7 +765,7 @@ fn a_member_still_being_verified_once_a_set_is_finished_lacks_nothing() {
 
     let state_as = |state: OutputState, writers: usize| {
         let mut set = extraction.shared.lock();
-        let output = set.outputs.get_mut(&only).unwrap();
+        let output = set.outputs.by_member.get_mut(&only).unwrap();
         (output.state, output.writers) = (state, writers);
         drop(set);
         extraction.status().state
@@ -7612,7 +7612,7 @@ fn what_a_failed_write_to_an_encrypted_member_went_over_is_not_received() {
         let (extraction, mapped) = set.open();
         mapped[0].write_at(0, &volume[..data + 3200]).unwrap();
         // Still readable, but no longer written to.
-        for output in extraction.shared.lock().outputs.values_mut() {
+        for output in extraction.shared.lock().outputs.by_member.values_mut() {
             let path = output.path.as_ref().unwrap();
             output.file = Some(Arc::new(File::open(path).unwrap()));
         }
@@ -7627,7 +7627,7 @@ fn what_a_failed_write_to_an_encrypted_member_went_over_is_not_received() {
             let sent = &volume[range.start as usize..range.end as usize];
             assert!(read == sent, "{version:?}, {range:?}");
         }
-        for output in extraction.shared.lock().outputs.values_mut() {
+        for output in extraction.shared.lock().outputs.by_member.values_mut() {
             output.file = None;
         }
         set.write_unreceived(&mapped, &pieces(&set.volumes, 700));
@@ -9453,7 +9453,7 @@ fn a_restarted_member_with_a_blake2sp_checksum_is_verified_by_reading_it_back() 
             // Past what the restart checked piece by piece, so only the whole checksum tells.
             let output = {
                 let state = extraction.shared.lock();
-                let output = state.outputs.values().next().unwrap();
+                let output = state.outputs.by_member.values().next().unwrap();
                 (
                     output.path.clone().unwrap(),
                     output.written.ranges()[0].start,

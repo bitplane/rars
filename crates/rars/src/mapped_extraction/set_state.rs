@@ -140,8 +140,8 @@ impl Facts for State {
     }
 
     fn members(&self) -> impl Iterator<Item = Member> {
-        self.known.iter().map(|member| {
-            let Some(output) = self.outputs.get(&member.id) else {
+        self.outputs.known.iter().map(|member| {
+            let Some(output) = self.outputs.by_member.get(&member.id) else {
                 return Member::Lacking;
             };
             match output.state {
