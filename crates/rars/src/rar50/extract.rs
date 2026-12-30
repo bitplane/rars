@@ -293,13 +293,13 @@ impl FileHeader {
 
     /// Under salvage, a member whose stream went on past its declared size
     /// delivered only those bytes, whatever its checksum says.
-    fn salvaged_result(&self, decoder: &ReaderState, result: Result<()>) -> Result<()> {
+    fn decoded_result(&self, decoder: &ReaderState, verified: Result<()>) -> Result<()> {
         if decoder.ran_past() {
             return Err(Error::MemberRanPastDeclaredSize {
                 declared: self.unpacked_size,
             });
         }
-        result
+        self.ended_early_result(decoder, verified)
     }
 
     pub(super) fn verify_integrity_with_keys(
@@ -1633,12 +1633,9 @@ impl<'a> DecoderSession<'a> {
                 return Err(file.entry_error("decoding", error));
             }
         };
-        let verified = file.salvaged_result(
+        let verified = file.decoded_result(
             &self.decoder,
-            file.ended_early_result(
-                &self.decoder,
-                file.verify_integrity_with_keys(&decoded.data, decoded.keys.as_ref()),
-            ),
+            file.verify_integrity_with_keys(&decoded.data, decoded.keys.as_ref()),
         );
         // A whole member that strict sizes fail is still written, and
         // salvage writes every member.
@@ -1681,10 +1678,7 @@ impl<'a> DecoderSession<'a> {
             None,
             writer,
         );
-        let result = file.salvaged_result(
-            &streaming_decoder,
-            file.ended_early_result(&streaming_decoder, result),
-        );
+        let result = file.decoded_result(&streaming_decoder, result);
         // A failed member's history is kept for a caller that goes past it.
         self.decoder = streaming_decoder;
         result.map_err(|error| file.entry_error("decoding", error))

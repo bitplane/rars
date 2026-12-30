@@ -1379,6 +1379,73 @@ fn a_split_legacy_member_that_runs_past_its_declared_size_leaves_the_next_in_ste
     }
 }
 
+#[test]
+fn a_split_rar50_member_that_runs_past_its_declared_size_is_reported_as_a_whole_one_is() {
+    let members = members(6000);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let dir = scratch::case("reader-salvage-split-past");
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let policy = Rar50Scratch::new(&*dir, 64 * 1024 * 1024);
+    let volume_of = |volumes: &[Vec<u8>], goes_on: bool| {
+        let holds = |bytes: &Vec<u8>| match ArchiveReader::read(bytes).unwrap() {
+            Archive::Rar50Plus(archive) => archive.files().any(|file| {
+                file.name == b"m2.txt" && file.is_split_before() && file.is_split_after() == goes_on
+            }),
+            _ => unreachable!("a RAR 5 archive"),
+        };
+        volumes.iter().position(holds).unwrap()
+    };
+    for solid in [false, true] {
+        let mut builder = Builder::new(ArchiveVersion::Rar50)
+            .solid(solid)
+            .volume_size(Some(900));
+        for (name, data) in &members {
+            builder
+                .add_bytes(name.clone(), data.clone(), None, None)
+                .unwrap();
+        }
+        let whole = builder.build_volumes(None).unwrap();
+        for &path in RAR50_PATHS {
+            let case = format!("{path:?} solid={solid}");
+            let mut options = ArchiveReadOptions::new().with_salvage(true);
+            if path != Rar50Path::Buffered {
+                options = options.with_max_rar50_buffered_member_bytes(100);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            if path == Rar50Path::Scratch {
+                options = options.with_rar50_scratch(&policy);
+            }
+            let mut volumes = whole.clone();
+            assert!(declare_size_in_set(&mut volumes, b"m2.txt", 1000) > 2);
+            let mut matching = volumes.clone();
+            let last = volume_of(&matching, false);
+            let last = &mut matching[last];
+            let start = member_ranges(last, 0).0.start;
+            let at = data_crc_at(last, ArchiveVersion::Rar50, 0);
+            let crc = rars::crc32::crc32(&members[2].1[..1000]);
+            last[at..at + 4].copy_from_slice(&crc.to_le_bytes());
+            reseal(last, start, true);
+            for volumes in [&volumes, &matching] {
+                let (outputs, failed) = extract_set_with(volumes, options);
+                let ran_past = "MemberRanPastDeclaredSize { declared: 1000 }".to_string();
+                assert_eq!(failed, [(b"m2.txt".to_vec(), ran_past)], "{case}");
+                assert_eq!(output(&outputs, b"m2.txt"), &members[2].1[..1000], "{case}");
+                for (name, data) in members.iter().filter(|(name, _)| name != b"m2.txt") {
+                    assert_eq!(output(&outputs, name), data, "{case}: {name:?}");
+                }
+            }
+
+            // Damage says more about why than the size does.
+            let middle = volume_of(&volumes, true);
+            let end = member_ranges(&volumes[middle], 0).1.end;
+            volumes[middle][end - 1] ^= 1;
+            let (_, failed) = extract_set_with(&volumes, options);
+            assert_eq!(failed[0].0, b"m2.txt", "{case}");
+            assert!(failed[0].1.contains("Crc32Mismatch"), "{case}: {failed:?}");
+        }
+    }
+}
+
 /// What a wrong password decrypts to is noise, and some of it ends as cleanly
 /// as a member that ran past its declared size does.
 #[test]
@@ -1415,13 +1482,20 @@ fn a_split_legacy_member_under_a_wrong_password_is_reported_as_that() {
 fn declare_size_in_set(volumes: &mut [Vec<u8>], name: &[u8], size: u32) -> usize {
     let mut found = 0;
     for bytes in volumes {
-        let names: Vec<_> = match ArchiveReader::read(bytes).unwrap() {
+        let archive = ArchiveReader::read(bytes).unwrap();
+        let rar50 = matches!(archive, Archive::Rar50Plus(_));
+        let names: Vec<_> = match archive {
             Archive::Rar13(archive) => archive.entries.iter().map(|e| e.name.clone()).collect(),
             Archive::Rar15To40(archive) => archive.files().map(|f| f.name.clone()).collect(),
-            _ => unreachable!("a RAR 1.3-4 archive"),
+            Archive::Rar50Plus(archive) => archive.files().map(|f| f.name.clone()).collect(),
+            _ => unreachable!("a RAR 1.3-5 archive"),
         };
         if let Some(index) = names.iter().position(|seen| seen == name) {
-            declare_legacy_size(bytes, index, size);
+            if rar50 {
+                declare_rar50_size(bytes, index, u64::from(size));
+            } else {
+                declare_legacy_size(bytes, index, size);
+            }
             found += 1;
         }
     }
@@ -1434,11 +1508,17 @@ fn extract_set(
     password: Option<&[u8]>,
     salvage: bool,
 ) -> (Outputs, Vec<(Vec<u8>, String)>) {
+    let options = ArchiveReadOptions::with_optional_password(password).with_salvage(salvage);
+    extract_set_with(volumes, options)
+}
+
+fn extract_set_with(
+    volumes: &[Vec<u8>],
+    options: ArchiveReadOptions<'_>,
+) -> (Outputs, Vec<(Vec<u8>, String)>) {
     let failures = Failures::default();
     let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
-    let options = ArchiveReadOptions::with_optional_password(password)
-        .with_salvage(salvage)
-        .with_member_error_handler(&handler);
+    let options = options.with_member_error_handler(&handler);
     let archives: Vec<_> = volumes
         .iter()
         .map(|bytes| ArchiveReader::read_with_options(bytes, options).unwrap())

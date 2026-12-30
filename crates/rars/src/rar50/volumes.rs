@@ -342,10 +342,9 @@ impl DecoderSession<'_> {
             }
         };
         let checked = walk.finish().map(|last| {
-            last.ended_early_result(
-                &self.decoder,
-                last.verify_integrity_with_keys(&data, decryptor.map(|decryptor| &decryptor.keys)),
-            )
+            let verified =
+                last.verify_integrity_with_keys(&data, decryptor.map(|decryptor| &decryptor.keys));
+            last.decoded_result(&self.decoder, verified)
         });
         let verified = match checked {
             Ok(Ok(())) => Ok(()),
@@ -412,7 +411,7 @@ impl DecoderSession<'_> {
                         last.ended_early_result(&decoder, verified)
                     });
                 }
-                last.ended_early_result(&decoder, verified)
+                last.decoded_result(&decoder, verified)
             })
             .map_err(|error| match error {
                 // Sink/reader I/O and the intentional filter limit must retain their
