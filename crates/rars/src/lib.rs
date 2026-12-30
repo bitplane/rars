@@ -556,9 +556,10 @@ impl<'a> ArchiveReadOptions<'a> {
     /// buffered-decode, scratch, filter-memory or reader-workspace limit is
     /// offered to the handler. Cancellation, operation-wide or unknown limits
     /// and every solid-member limit still stop the call. So does a member split
-    /// across volumes, except when the volume holding the member's end can
-    /// still be read: its remaining volumes are read past, and the handler can
-    /// carry on to the members after it.
+    /// across volumes, except when the volume holding the member's end, or
+    /// the start of the next if that is lost, can still be read: its remaining
+    /// volumes are read past, and the handler can carry on to the members
+    /// after it.
     ///
     /// A RAR 5 member encrypted with another password fails with
     /// [`Error::WrongMemberPassword`] if the password given fits any member of

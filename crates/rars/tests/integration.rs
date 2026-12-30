@@ -98,6 +98,7 @@ mod reader_source;
 mod reader_stored_lengths;
 mod reader_verification;
 mod reader_workspace;
+mod refused_volumes;
 mod repair_cancellation;
 mod repair_streaming;
 mod rewrite_header_encrypted_quick_open;
