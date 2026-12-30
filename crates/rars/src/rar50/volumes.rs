@@ -76,13 +76,7 @@ fn extract_split(
     let mut walk = SplitWalk::new(feed, volume, first, &session.allowance)?;
     let salvage = options.salvage;
     let walked = extract_split_walk(volume, first, &mut walk, salvage, session, budget, open);
-    settle_split(
-        walked.map(Some),
-        move || walk.into_last_volume(),
-        &options,
-        &budget.control,
-        &first.name,
-    )
+    settle_split(walked.map(Some), walk, &budget.control, &first.name)
 }
 
 fn extract_split_walk(

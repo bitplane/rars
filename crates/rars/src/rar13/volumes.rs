@@ -68,13 +68,7 @@ fn extract_split(
     }
     let mut walk = SplitWalk::new(feed, volume, first, &unpack15.allowance)?;
     let walked = extract_split_walk(volume, first, &mut walk, budget, unpack15, solid, open);
-    settle_split(
-        walked.map(Some),
-        move || walk.into_last_volume(),
-        &options,
-        &budget.control,
-        &first.name,
-    )
+    settle_split(walked.map(Some), walk, &budget.control, &first.name)
 }
 
 #[allow(clippy::too_many_arguments)]

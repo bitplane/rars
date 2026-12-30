@@ -164,17 +164,16 @@ impl<F: FnMut(&[u8])> Write for Reread<'_, '_, F> {
 /// A flush failure, or a member error the caller collects, keeps the volume
 /// holding the member's end so extraction can resume from it. Cancellation, I/O
 /// errors and resource limits stop the extraction.
-pub(crate) fn settle_split<A>(
+pub(crate) fn settle_split<F: SplitFormat>(
     walked: crate::Result<Option<Box<dyn Write>>>,
-    last: impl FnOnce() -> crate::Result<A>,
-    options: &crate::ArchiveReadOptions<'_>,
+    walk: SplitWalk<'_, '_, '_, F>,
     control: &crate::read_control::ReadControl,
     name: &[u8],
-) -> std::result::Result<A, SplitFailure<A>> {
+) -> std::result::Result<F, SplitFailure<F>> {
     let error = match walked {
-        Ok(None) => return Ok(last()?),
+        Ok(None) => return Ok(walk.into_last_volume()?),
         Ok(Some(mut writer)) => {
-            let last = last()?;
+            let last = walk.into_last_volume()?;
             match crate::extraction_control::flush_verified(control, name, &mut *writer) {
                 Ok(()) => return Ok(last),
                 Err(error) => {
@@ -186,7 +185,7 @@ pub(crate) fn settle_split<A>(
             }
         }
         Err(error)
-            if options.member_errors.is_none()
+            if walk.options.member_errors.is_none()
                 || matches!(
                     error.kind(),
                     crate::ErrorKind::Cancelled
@@ -200,7 +199,7 @@ pub(crate) fn settle_split<A>(
     };
     Err(SplitFailure {
         error,
-        last: last().ok().map(Box::new),
+        last: walk.into_last_volume().ok().map(Box::new),
     })
 }
 

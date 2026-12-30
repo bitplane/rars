@@ -68,13 +68,7 @@ fn extract_split(
     let walked = extract_split_walk(
         volume, first, &mut walk, salvage, session, budget, open, links,
     );
-    settle_split(
-        walked,
-        move || walk.into_last_volume(),
-        &options,
-        &budget.control,
-        &first.name,
-    )
+    settle_split(walked, walk, &budget.control, &first.name)
 }
 
 #[allow(clippy::too_many_arguments)]
