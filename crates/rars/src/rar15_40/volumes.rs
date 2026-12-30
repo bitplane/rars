@@ -4,8 +4,8 @@ use crate::output_limit::OutputBudget;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::stored_copy::CopyError;
 use crate::volume_extract::{
-    settle_split, weigh_unsized, LazyChain, SharedWalk, SplitFailure, SplitFormat, VolumeEnd,
-    VolumeFeed,
+    explanation, settle_split, weigh_unsized, LazyChain, SharedWalk, SplitFailure, SplitFormat,
+    VolumeEnd, VolumeFeed,
 };
 use std::ops::Range;
 
@@ -153,9 +153,11 @@ fn extract_split_walk(
                         &mut writer,
                         &allowance,
                     )
-                    .map_err(|error| match walk.explanation(&error) {
-                        Some(explained) => first.entry_error("extracting", explained),
-                        None => error,
+                    .map_err(|error| {
+                        match explanation(&error, || walk.checksum_error()) {
+                            Some(explained) => first.entry_error("extracting", explained),
+                            None => error,
+                        }
                     });
                 }
                 let result = {
@@ -184,11 +186,7 @@ fn extract_split_walk(
                     })
                 };
                 result.map_err(|error| {
-                    let error = match error {
-                        // The member's own CRC matched, whatever its fragments' say.
-                        Error::MemberEndedEarly { .. } => error,
-                        error => walk.explain(error),
-                    };
+                    let error = explanation(&error, || walk.checksum_error()).unwrap_or(error);
                     first.entry_error("extracting", error)
                 })
             })
@@ -508,29 +506,6 @@ impl SplitFormat for Archive {
 }
 
 impl SplitWalk<'_, '_, '_> {
-    /// Turns a failed member's error into the checksum mismatch of the
-    /// fragment whose packed data disagrees with its header, if one does.
-    /// Sink and reader I/O, limits, cancellation and headers that contradict
-    /// each other keep their own meaning.
-    fn explain(&self, error: Error) -> Error {
-        self.explanation(&error).unwrap_or(error)
-    }
-
-    /// The fragment checksum mismatch [`Self::explain`] gives for `error`.
-    fn explanation(&self, error: &Error) -> Option<Error> {
-        if matches!(
-            error.kind(),
-            crate::ErrorKind::Io
-                | crate::ErrorKind::ResourceLimit
-                | crate::ErrorKind::Cancelled
-                | crate::ErrorKind::UnsupportedFeature
-        ) || matches!(error.root_cause(), Error::InvalidHeader(_))
-        {
-            return None;
-        }
-        self.checksum_error()
-    }
-
     /// Re-reads every fragment that carries a CRC32 of its own packed data
     /// and reports the first that disagrees.
     ///

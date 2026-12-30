@@ -509,11 +509,17 @@ fn a_stored_set_from_stdin_must_be_as_long_as_its_last_part_says() {
                 let last = volumes.len() - 1;
                 set_size(&mut volumes[last], Size::Known(wrong));
                 let options = ArchiveReadOptions::new().with_strict_member_sizes(strict);
-                let error = root(weigh(&volumes, Checksum::Right, options).0);
-                assert!(
-                    matches!(error, Some(rars::Error::InvalidHeader(_))),
-                    "{case}: {error:?}"
-                );
+                // Damage in a volume is no reason for headers to disagree.
+                let mut damaged = volumes.clone();
+                let middle = damaged[1].len() / 2;
+                damaged[1][middle] ^= 1;
+                for volumes in [volumes, damaged] {
+                    let error = root(weigh(&volumes, Checksum::Right, options).0);
+                    assert!(
+                        matches!(error, Some(rars::Error::InvalidHeader(_))),
+                        "{case}: {error:?}"
+                    );
+                }
             }
         }
     }

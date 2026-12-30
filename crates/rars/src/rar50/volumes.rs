@@ -3,7 +3,8 @@ use crate::output_limit::OutputBudget;
 use crate::rar50::FHFL_UNP_SIZE_UNKNOWN;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::volume_extract::{
-    settle_split, weigh_unsized, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
+    explanation, settle_split, weigh_unsized, LazyChain, SplitFailure, SplitFormat, VolumeEnd,
+    VolumeFeed,
 };
 use std::ops::Range;
 
@@ -148,14 +149,7 @@ fn extract_split_walk(
                     &mut writer,
                     &allowance,
                 )
-                .map_err(|error| {
-                    if error.kind() == crate::ErrorKind::Io {
-                        error
-                    } else {
-                        walk.checksum_error().unwrap_or(error)
-                    }
-                })
-                .map_err(|error| first.entry_error("extracting", error));
+                .map_err(|error| first.entry_error("extracting", walk.explain(error)));
             }
             session.write_lazy_split_to(first, walk, first_reader, decryptor.as_ref(), writer)
         })
@@ -353,9 +347,7 @@ impl DecoderSession<'_> {
                 write(writer, &data)?;
                 return Err(first.entry_error("verifying", error));
             }
-            Ok(Err(error)) => {
-                Err(first.entry_error("verifying", walk.checksum_error().unwrap_or(error)))
-            }
+            Ok(Err(error)) => Err(first.entry_error("verifying", walk.explain(error))),
             Err(error) => Err(first.entry_error("decoding", error)),
         };
         // Salvage writes the member even when it fails, then its error.
@@ -413,24 +405,7 @@ impl DecoderSession<'_> {
                 }
                 last.decoded_result(&decoder, verified)
             })
-            .map_err(|error| match error {
-                // Sink/reader I/O and the intentional filter limit must retain their
-                // own meaning. Fragment diagnostics are for decode/integrity failure.
-                error
-                    if matches!(
-                        error.kind(),
-                        crate::ErrorKind::Io
-                            | crate::ErrorKind::ResourceLimit
-                            | crate::ErrorKind::Cancelled
-                            | crate::ErrorKind::UnsupportedFeature
-                    ) =>
-                {
-                    error
-                }
-                // The member's own checksum matched, whatever its fragments' say.
-                Error::MemberEndedEarly { .. } => error,
-                error => walk.checksum_error().unwrap_or(error),
-            });
+            .map_err(|error| walk.explain(error));
         // A failed member's history is kept for a caller that goes past it.
         self.decoder = decoder;
         result
@@ -472,21 +447,7 @@ impl DecoderSession<'_> {
         // sits in is read to its end, so the reader's own check never fires and
         // the member fails as "truncated" instead. Checking the fragments here
         // turns that into the checksum mismatch it is.
-        match decoded {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    crate::ErrorKind::ResourceLimit
-                        | crate::ErrorKind::Cancelled
-                        | crate::ErrorKind::Io
-                        | crate::ErrorKind::UnsupportedFeature
-                ) =>
-            {
-                Err(error)
-            }
-            Err(error) => Err(walk.checksum_error().unwrap_or(error)),
-            decoded => decoded,
-        }
+        decoded.map_err(|error| walk.explain(error))
     }
 }
 
@@ -592,6 +553,10 @@ impl SplitFormat for Archive {
 }
 
 impl SplitWalk<'_, '_, '_> {
+    fn explain(&self, error: Error) -> Error {
+        explanation(&error, || self.checksum_error()).unwrap_or(error)
+    }
+
     /// Re-reads every fragment that carries a checksum over its own stored
     /// bytes and reports the first that disagrees.
     ///

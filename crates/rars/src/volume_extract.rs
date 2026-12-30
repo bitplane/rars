@@ -94,6 +94,34 @@ pub(crate) fn weigh_unsized(
     }
 }
 
+/// What explains a split member that failed with `error` better than that does.
+pub(crate) fn explanation(
+    error: &crate::Error,
+    damaged_fragment: impl FnOnce() -> Option<crate::Error>,
+) -> Option<crate::Error> {
+    if !damage_explains(error) {
+        return None;
+    }
+    damaged_fragment()
+}
+
+fn damage_explains(error: &crate::Error) -> bool {
+    use crate::{Error, ErrorKind};
+    // Sink and reader I/O, limits and cancellation must keep their own meaning.
+    // Headers that contradict each other, and a member that matches its
+    // checksum but not its size, fail whatever the data.
+    !matches!(
+        error.kind(),
+        ErrorKind::Io
+            | ErrorKind::ResourceLimit
+            | ErrorKind::Cancelled
+            | ErrorKind::UnsupportedFeature
+    ) && !matches!(
+        error.root_cause(),
+        Error::InvalidHeader(_) | Error::MemberEndedEarly { .. }
+    )
+}
+
 /// Settles a split member once its walk is over, flushing its output.
 ///
 /// A flush failure, or a member error the caller collects, keeps the volume
@@ -850,6 +878,42 @@ mod tests {
         ArchiveSource::Memory(Arc::from(bytes))
             .owned_range_reader(0..bytes.len())
             .unwrap()
+    }
+
+    #[test]
+    fn damage_explains_a_failed_decode_or_checksum_and_nothing_else() {
+        use crate::Error;
+        let mismatch = Error::Crc32Mismatch {
+            expected: 1,
+            actual: 2,
+        };
+        let truncated = Error::Codec(crate::codec::Error::NeedMoreInput);
+        let ran_past = Error::MemberRanPastDeclaredSize { declared: 1 };
+        let ended_early = Error::MemberEndedEarly {
+            declared: 2,
+            decoded: 1,
+        };
+        let over_limit = Error::MemberOutputLimitExceeded {
+            limit: 1,
+            required: 2,
+        };
+        for (error, explained) in [
+            (mismatch, true),
+            (Error::HashMismatch { hash_type: 0 }, true),
+            (truncated, true),
+            (ran_past, true),
+            (Error::WrongPasswordOrCorruptData, true),
+            (ended_early, false),
+            (Error::InvalidHeader("sizes disagree"), false),
+            (Error::Cancelled, false),
+            (std::io::Error::other("disk full").into(), false),
+            (Error::FeatureDisabled { feature: "x" }, false),
+            (over_limit, false),
+        ] {
+            assert_eq!(damage_explains(&error), explained, "{error:?}");
+            let error = error.at_entry(b"m".to_vec(), "extracting");
+            assert_eq!(damage_explains(&error), explained, "{error:?}");
+        }
     }
 
     #[test]
