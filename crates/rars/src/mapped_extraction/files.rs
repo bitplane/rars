@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -150,6 +151,30 @@ pub(super) fn remove_dir_if_present(path: &Path) -> io::Result<()> {
     match once_gone(|| fs::remove_dir_all(path)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
+    }
+}
+
+/// By name, from a directory that another set may remove meanwhile.
+pub(super) fn remove_named(dir: &Path, ours: impl Fn(&str) -> bool) -> io::Result<()> {
+    let names = names_if_present(|| Ok(fs::read_dir(dir)?.map(|entry| Ok(entry?.file_name()))))?;
+    for name in names {
+        if name.to_str().is_some_and(&ours) {
+            remove_if_present(&dir.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+// Only an empty directory is removed, so one that goes while it is read holds nothing to remove.
+pub(super) fn names_if_present<I>(
+    mut list: impl FnMut() -> io::Result<I>,
+) -> io::Result<Vec<OsString>>
+where
+    I: Iterator<Item = io::Result<OsString>>,
+{
+    match once_gone(|| list()?.collect()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        listed => listed,
     }
 }
 

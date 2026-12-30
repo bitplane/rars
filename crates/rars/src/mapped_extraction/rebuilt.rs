@@ -1,5 +1,5 @@
 //! Packed data a journal has let go of, made again from the file it was decoded to.
-use super::files::{once_gone, read_at, relative_path, remove_if_present, remove_unused_dir};
+use super::files::{read_at, relative_path, remove_named, remove_unused_dir};
 use super::ledger::Age;
 use super::ranges::Advance;
 use super::{journals_removed, Shared, VolumeId};
@@ -704,20 +704,10 @@ impl Shared {
             let volumes = state.volumes.iter();
             volumes.map(|volume| volume.ledger.identity()).collect()
         };
-        let entries = match once_gone(|| std::fs::read_dir(&self.temporary)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            entries => entries?,
-        };
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let split = name
-                .to_str()
-                .and_then(|name| name.split_once(DECODED_SUFFIX));
-            if split.is_some_and(|(volume, _)| ours.contains(volume)) {
-                remove_if_present(&entry.path())?;
-            }
-        }
+        remove_named(&self.temporary, |name| {
+            let split = name.split_once(DECODED_SUFFIX);
+            split.is_some_and(|(volume, _)| ours.contains(volume))
+        })?;
         remove_unused_dir(&self.temporary);
         Ok(())
     }
