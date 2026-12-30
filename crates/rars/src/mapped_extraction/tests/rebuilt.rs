@@ -31,16 +31,14 @@ fn video_set(case: &str, volume_size: usize, configure: impl FnOnce(Builder) -> 
     Set::new(case, volumes, names)
 }
 
+fn rebuilding(options: &mut MappedOptions) {
+    options.keep_journals = true;
+    options.rebuild_packed = true;
+    options.hold_budget = 0;
+}
+
 fn open_rebuilding(set: &Set) -> (MappedExtraction, Vec<MappedVolume>) {
-    let extraction = set.extraction();
-    extraction.set_keep_journals(true);
-    extraction.set_rebuild_packed(true);
-    extraction.set_hold_budget(0);
-    let volume = |index| extraction.volume(set.path(index), None, None, None);
-    let volumes = (0..set.volumes.len())
-        .map(|index| volume(index).unwrap())
-        .collect();
-    (extraction, volumes)
+    set.open_with(rebuilding)
 }
 
 fn journals_len(set: &Set) -> u64 {
@@ -709,10 +707,7 @@ fn a_failed_decode_of_volumes_padded_past_their_end_is_not_done_again() {
     for volume in &mut set.volumes[..last] {
         volume.extend([0; 18]);
     }
-    let extraction = set.extraction();
-    extraction.set_keep_journals(true);
-    extraction.set_rebuild_packed(true);
-    extraction.set_hold_budget(0);
+    let extraction = set.extraction_with(rebuilding);
     let mapped: Vec<_> = (0..=last)
         .map(|index| {
             let size = set.volumes[index].len() as u64;
@@ -799,12 +794,11 @@ fn told_not_to_while_it_decodes_it_lets_go_of_no_more() {
     let set = video_set("mapped-rebuilt-told", 700_000, |builder| builder);
     let (extraction, mapped) = open_rebuilding(&set);
     set.write(&mapped, &pieces(&set.volumes, 70_000));
-    let shared = Arc::clone(&extraction.shared);
-    *extraction.shared.during_let_go.lock().unwrap() = Some(Box::new(move || {
-        shared
-            .rebuild_packed
-            .store(false, std::sync::atomic::Ordering::Relaxed)
-    }));
+    let told = MappedExtraction {
+        shared: Arc::clone(&extraction.shared),
+    };
+    *extraction.shared.during_let_go.lock().unwrap() =
+        Some(Box::new(move || told.set_rebuild_packed(false)));
     extraction.extract_rest().unwrap();
 
     assert_extracted(&set, "extracted");

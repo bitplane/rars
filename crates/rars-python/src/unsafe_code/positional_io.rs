@@ -27,7 +27,7 @@ pub(crate) enum Fault {
     Os(i32, String),
     Closed,
     Other(String),
-    /// All of this write landed, but not bytes held from an earlier one; with its errno, if any.
+    /// All of this write landed, but bytes that are held did not; with its errno, if any.
     Held(i32, String),
 }
 

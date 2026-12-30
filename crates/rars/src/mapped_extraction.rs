@@ -3,10 +3,7 @@ use crate::extract_engine::{restore_output_metadata, ExtractedOutput};
 use crate::output_staging::{
     publish_verified_output, with_create_mode, OverwritePolicy, RenameCounters,
 };
-use crate::volume_map::{
-    LeftOutReason, MappedMember, MemberChecksum, MemberId, MemberPart, Place, Segment, StopReason,
-    VolumeId, VolumeMap,
-};
+use crate::volume_map::{Place, Segment, VolumeMap};
 use crate::Error;
 use encrypted::CipherView;
 use files::{
@@ -30,6 +27,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+pub use crate::volume_map::{
+    LeftOutReason, MappedMember, MemberChecksum, MemberId, MemberPart, StopReason, VolumeId,
+};
 pub use rest::RestStatus;
 pub use set_state::SetState;
 
@@ -47,6 +47,63 @@ const EXTRACTED_SUFFIX: &str = ".rars-extracted";
 const STAGED_SUFFIX: &str = "-rest";
 const LINKS_SUFFIX: &str = "-links";
 const DEFAULT_HOLD_BUDGET: u64 = 256 << 20;
+
+/// Options for [`MappedExtraction::new`].
+// No `Debug`, which would print the password.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct MappedOptions<'a> {
+    /// Where the journals go: the caller's directory for a download's state, created if missing.
+    /// Without one they go beside the staged outputs.
+    pub admin: Option<&'a Path>,
+    /// Decrypts encrypted headers and members.
+    pub password: Option<&'a [u8]>,
+    /// Holds at most this many parked bytes in memory, spilling the rest to the journals once the
+    /// set has stopped for [`extract_rest`](MappedExtraction::extract_rest), and before that to a
+    /// scratch file beside the journals. 256 MiB by default.
+    pub hold_budget: u64,
+    /// As [`ExtractDirOptions::restore_times`](crate::ExtractDirOptions::restore_times). On by
+    /// default.
+    pub restore_times: bool,
+    /// As [`ExtractDirOptions::restore_modes`](crate::ExtractDirOptions::restore_modes). On by
+    /// default. A restart is to be given the same, as an output is created with the mode it is to
+    /// have.
+    pub restore_modes: bool,
+    /// Keeps the journals of a complete set until [`close`](MappedExtraction::close) with
+    /// `remove`, so its volumes still read back whole, after a restart too, which is to be given
+    /// the same. A compressed set's journals are as large as its volumes, unless
+    /// [let go of](Self::rebuild_packed). Off by default.
+    pub keep_journals: bool,
+    /// Has a journal let go of packed data that [`extract_rest`](MappedExtraction::extract_rest)
+    /// extracted, where the extracted file and a small record give it again. For data that barely
+    /// compresses, as video, the journals [kept](Self::keep_journals) are then small too. Its
+    /// volumes read back only while the file stays as it is, where it is. Only larger RAR 5
+    /// members have it, and it takes several times the CPU time their decoding does. Off by
+    /// default.
+    ///
+    /// It lets go of each volume as the decode is past it, so the journals shrink as the file
+    /// grows, and of what is still in memory about 1 MiB at a time, which is then never written.
+    /// So a small [hold budget](Self::hold_budget) saves most of the writes, if the decode
+    /// keeps up with what arrives.
+    ///
+    /// A decode that fails leaves what it had of a file with the staged outputs, for the volumes
+    /// to read back from, and the next one first puts all it let go of back.
+    pub rebuild_packed: bool,
+}
+
+impl Default for MappedOptions<'_> {
+    fn default() -> Self {
+        Self {
+            admin: None,
+            password: None,
+            hold_budget: DEFAULT_HOLD_BUDGET,
+            restore_times: true,
+            restore_modes: true,
+            keep_journals: false,
+            rebuild_packed: false,
+        }
+    }
+}
 
 /// Extracts stored members while their volumes arrive, so no volume is ever written whole.
 pub struct MappedExtraction {
@@ -71,7 +128,7 @@ pub enum MappedEvent {
         member: MemberId,
         reason: MemberFailure,
     },
-    /// The volume map stopped placing; bytes past the stop are held.
+    /// Nothing past the stop is mapped; its bytes are held.
     Stopped(StopReason),
     /// A damaged header was written again and passes, so placing carries on.
     Resumed,
@@ -120,7 +177,7 @@ pub struct MappedStatus {
     pub state: SetState,
     pub members: Vec<MemberStatus>,
     pub family: Option<crate::ArchiveFamily>,
-    /// The volume ranges the map waits on before it can place more, or an
+    /// The volume ranges it waits on before it can place more, or an
     /// [`extract_rest`](MappedExtraction::extract_rest) before it can go on.
     pub needed: Vec<(VolumeId, Range<u64>)>,
     pub stop: Option<StopReason>,
@@ -133,21 +190,23 @@ pub struct MappedStatus {
     /// again. That can't name a volume not added yet, so it adds them all first, and those of a
     /// RAR 1.3 to 2.x set with their size, as without it they are only read once finished.
     pub held: u64,
-    /// Bytes in memory, which [`set_hold_budget`](MappedExtraction::set_hold_budget) limits.
+    /// Bytes in memory, which [`hold_budget`](MappedOptions::hold_budget) limits.
     pub memory: u64,
     /// `None` until [`extract_rest`](MappedExtraction::extract_rest) is called, and once it fails, as it then starts over.
     pub rest: Option<RestStatus>,
 }
 
-/// Bytes that did not land, and why. Those of the write itself, in its own volume, are to be
-/// written again. Any others were held from an earlier write and still are: the next write or
-/// [`MappedExtraction::finish`] tries them again.
+/// Bytes that did not land, and why.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct MappedWriteError {
     pub volume: VolumeId,
     pub range: Range<u64>,
     pub error: io::Error,
+    /// Whether the bytes are held: the write itself landed, and the next one or
+    /// [`MappedExtraction::finish`] tries these again. Otherwise they are the write's own, and
+    /// are to be written again.
+    pub is_held: bool,
 }
 
 impl std::fmt::Display for MappedWriteError {
@@ -190,9 +249,9 @@ struct Shared {
     temporary: PathBuf,
     // Held bytes past this many in memory are spilled.
     budget: crate::atomic64::AtomicU64,
-    restore_times: std::sync::atomic::AtomicBool,
-    restore_modes: std::sync::atomic::AtomicBool,
-    keep_journals: std::sync::atomic::AtomicBool,
+    restore_times: bool,
+    restore_modes: bool,
+    keep_journals: bool,
     rebuild_packed: std::sync::atomic::AtomicBool,
     rebuilt: rebuilt::Cache,
     password: Option<Password>,
@@ -356,44 +415,29 @@ enum Work {
 }
 
 impl MappedExtraction {
-    /// A mapped extraction whose outputs go into `out_dir` and whose journals go into
-    /// `admin`, the caller's directory for a download's state, or else beside the
-    /// staged outputs; both are created if missing.
-    pub fn new(out_dir: impl AsRef<Path>, admin: Option<&Path>) -> crate::Result<Self> {
-        Self::open(out_dir.as_ref(), admin, None)
-    }
-
-    /// As [`new`](Self::new), decrypting encrypted members with `password`.
-    pub fn with_password(
-        out_dir: impl AsRef<Path>,
-        admin: Option<&Path>,
-        password: &[u8],
-    ) -> crate::Result<Self> {
-        Self::open(out_dir.as_ref(), admin, Some(password))
-    }
-
-    fn open(out_dir: &Path, admin: Option<&Path>, password: Option<&[u8]>) -> crate::Result<Self> {
-        let out_dir = out_dir.to_path_buf();
+    /// A mapped extraction whose outputs go into `out_dir`, which is created if missing.
+    pub fn new(out_dir: impl AsRef<Path>, options: MappedOptions<'_>) -> crate::Result<Self> {
+        let out_dir = out_dir.as_ref().to_path_buf();
         fs::create_dir_all(&out_dir)?;
         let temporary = crate::filename::checked_output_path(&out_dir, Path::new(TEMPORARY_DIR))?;
         make_dir(&temporary)?;
         make_private(&temporary);
-        if let Some(admin) = admin {
+        if let Some(admin) = options.admin {
             fs::create_dir_all(admin)?;
         }
-        let admin = admin.unwrap_or(&temporary);
+        let admin = options.admin.unwrap_or(&temporary);
         Ok(Self {
             shared: Arc::new(Shared {
                 out_dir,
                 admin: admin.to_path_buf(),
                 temporary,
-                budget: crate::atomic64::AtomicU64::new(DEFAULT_HOLD_BUDGET),
-                restore_times: true.into(),
-                restore_modes: true.into(),
-                keep_journals: false.into(),
-                rebuild_packed: false.into(),
+                budget: crate::atomic64::AtomicU64::new(options.hold_budget),
+                restore_times: options.restore_times,
+                restore_modes: options.restore_modes,
+                keep_journals: options.keep_journals,
+                rebuild_packed: options.rebuild_packed.into(),
                 rebuilt: rebuilt::Cache::default(),
-                password: password.map(Password::new),
+                password: options.password.map(Password::new),
                 #[cfg(feature = "encryption")]
                 keys: crate::key_cache::KeyCache::default(),
                 #[cfg(feature = "encryption")]
@@ -539,61 +583,20 @@ impl MappedExtraction {
         Ok((id, records))
     }
 
-    /// Holds at most `bytes` of parked bytes in memory, spilling the rest to the journals once the set
-    /// has stopped for [`extract_rest`](Self::extract_rest), and before that to a scratch
-    /// file beside the journals; 256 MiB unless set. Lowering it spills nothing until more is
-    /// written.
+    /// Changes [`MappedOptions::hold_budget`]. Lowering it spills nothing until more is written.
     pub fn set_hold_budget(&self, bytes: u64) {
         self.shared
             .budget
             .store(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Keeps the journals of a complete set until [`close`](Self::close) with `remove`, so its
-    /// volumes still read back whole, after a restart too. Set it before adding a volume. A
-    /// compressed set's journals are as large as its volumes, unless
-    /// [let go of](Self::set_rebuild_packed).
-    pub fn set_keep_journals(&self, keep_journals: bool) {
-        self.shared
-            .keep_journals
-            .store(keep_journals, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Has a journal let go of packed data that [`extract_rest`](Self::extract_rest) extracted,
-    /// where the extracted file and a small record give it again. For data that barely
-    /// compresses, as video, the journals [kept](Self::set_keep_journals) are then small too.
-    /// Its volumes read back only while the file stays as it is, where it is. Only larger RAR 5
-    /// members have it, and it takes several times the CPU time their decoding does.
-    ///
-    /// It lets go of each volume as the decode is past it, so the journals shrink as the file
-    /// grows, and of what is still in memory about 1 MiB at a time, which is then never written.
-    /// So a small [hold budget](Self::set_hold_budget) saves most of the writes, if the decode
-    /// keeps up with what arrives.
-    ///
-    /// Turned off while that goes on, as when a repair will need the volumes, it stops there. A
-    /// decode that fails leaves what it had of a file with the staged outputs, for the
-    /// volumes to read back from, and the next one first puts all it let go of back.
+    /// Changes [`MappedOptions::rebuild_packed`]. Turned off while an
+    /// [`extract_rest`](Self::extract_rest) is letting go of packed data, as when a repair will
+    /// need the volumes, it stops there.
     pub fn set_rebuild_packed(&self, rebuild_packed: bool) {
         self.shared
             .rebuild_packed
             .store(rebuild_packed, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// As [`ExtractDirOptions::restore_times`](crate::ExtractDirOptions::restore_times), for
-    /// members put in place from now on.
-    pub fn set_restore_times(&self, restore_times: bool) {
-        self.shared
-            .restore_times
-            .store(restore_times, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// As [`ExtractDirOptions::restore_modes`](crate::ExtractDirOptions::restore_modes). Set it
-    /// before adding a volume, and the same after a restart, as an output is created with the
-    /// mode it is to have.
-    pub fn set_restore_modes(&self, restore_modes: bool) {
-        self.shared
-            .restore_modes
-            .store(restore_modes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Takes the events writes have queued since the last call.
@@ -821,11 +824,11 @@ impl MappedExtraction {
     }
 
     /// Keeps the bytes held in memory in the journals, for a restart, and lets go of a complete
-    /// set's journals unless [told to keep them](Self::set_keep_journals). With `remove`, deletes
-    /// staged outputs and journals, for a
-    /// download that is deleted; an unfinished set then refuses any later write or volume,
-    /// and keeps nothing of one under way. What an earlier run left of a volume not added since
-    /// stays. An [`extract_rest`](Self::extract_rest) under way ends first, with an error.
+    /// set's journals unless [told to keep them](MappedOptions::keep_journals). With `remove`,
+    /// deletes staged outputs and journals, for a download that is deleted; an unfinished set then
+    /// refuses any later write or volume, and keeps nothing of one under way. What an earlier run
+    /// left of a volume not added since stays. An [`extract_rest`](Self::extract_rest) under way
+    /// ends first, with an error.
     pub fn close(&self, remove: bool) -> crate::Result<()> {
         // While reads still work, as they end once it is closed.
         if !remove {
@@ -861,7 +864,7 @@ impl MappedExtraction {
             .map(|landing| landing.write().expect("mapped extraction lock poisoned"))
             .collect();
         let mut state = self.shared.lock();
-        let keep = !remove && self.shared.keeps_journals();
+        let keep = !remove && self.shared.keep_journals;
         if (state.phase == Phase::Complete && !keep) || (state.phase == Phase::Released && !remove)
         {
             return Ok(state.release(&self.shared)?);
@@ -945,7 +948,7 @@ impl MappedVolume {
         worked.map_err(|error| Error::from(error.error))
     }
 
-    /// Renames the volume and its journal; the volume map knows it by handle, not path.
+    /// Renames the volume and its journal; the set knows it by handle, not path.
     pub fn rename(&self, path: impl AsRef<Path>) -> crate::Result<()> {
         let path = path.as_ref().to_path_buf();
         let journal = self.shared.journal_path(&path)?;
@@ -986,11 +989,17 @@ impl MappedVolume {
     /// on a crash, and a restart then leaves them out of [`received`](Self::received). An error,
     /// with nothing kept, once [`close`](MappedExtraction::close) has deleted an unfinished set.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), MappedWriteError> {
-        match self.write(offset, data) {
-            // Another write completed the set and removed the journals this one was using.
-            Err(error) if self.shared.lock().needs_nothing(error.volume) => Ok(()),
-            wrote => wrote,
+        let Err(mut error) = self.write(offset, data) else {
+            return Ok(());
+        };
+        let state = self.shared.lock();
+        // Another write completed the set and removed the journals this one was using.
+        if state.needs_nothing(error.volume) {
+            return Ok(());
         }
+        // Closing the set may have let go of them since.
+        error.is_held &= !state.is_removed();
+        Err(error)
     }
 
     // What a write gets once the journals are deleted.
@@ -1002,6 +1011,7 @@ impl MappedVolume {
             volume: self.id,
             range,
             error: removed(),
+            is_held: false,
         })
     }
 
@@ -1012,6 +1022,7 @@ impl MappedVolume {
                 volume: self.id,
                 range: offset..u64::MAX,
                 error: io::Error::new(io::ErrorKind::InvalidInput, "no volume is that long"),
+                is_held: false,
             });
         }
         let _landed = Landed(shared);
@@ -1163,6 +1174,7 @@ impl Failures {
                     volume: self.volume,
                     range: range.clone(),
                     error,
+                    is_held: false,
                 });
             }
         }
@@ -1182,7 +1194,7 @@ impl Drop for Landed<'_> {
 fn journal_runs(segments: &[Segment]) -> Vec<Range<u64>> {
     let mut runs = RangeSet::default();
     for segment in segments {
-        if matches!(segment.place, Place::Header | Place::Service { .. }) {
+        if matches!(segment.place, Place::Header | Place::Service) {
             runs.insert(segment.start..segment.start + segment.len);
         }
     }
@@ -1306,9 +1318,7 @@ impl Shared {
                 state.map.stop(),
                 None | Some(StopReason::HeaderChecksum { .. } | StopReason::VolumeSize { .. })
             ) {
-                return Err(Error::InvalidArgument(
-                    "the volume map has not stopped for good",
-                ));
+                return Err(Error::InvalidArgument("the set has not stopped for good"));
             }
             for member in state.outputs.known() {
                 by_volume
@@ -1435,21 +1445,6 @@ impl Shared {
         archive
     }
 
-    fn restores_times(&self) -> bool {
-        self.restore_times
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn restores_modes(&self) -> bool {
-        self.restore_modes
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn keeps_journals(&self) -> bool {
-        self.keep_journals
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     fn rebuilds_packed(&self) -> bool {
         self.rebuild_packed
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1457,8 +1452,8 @@ impl Shared {
 
     fn extract_options(&self) -> crate::ExtractDirOptions<'_> {
         let mut options = crate::ExtractDirOptions::default()
-            .with_restore_times(self.restores_times())
-            .with_restore_modes(self.restores_modes());
+            .with_restore_times(self.restore_times)
+            .with_restore_modes(self.restore_modes);
         options.read.password = self.password.as_ref().map(Password::bytes);
         options
     }
@@ -1833,7 +1828,7 @@ impl Shared {
     ) -> Option<crate::volume_map::HeaderKey> {
         #[cfg(feature = "encryption")]
         {
-            need.derive_with(self.password.as_ref()?.bytes(), &self.keys)
+            need.derive(self.password.as_ref()?.bytes(), &self.keys)
                 .ok()
         }
         #[cfg(not(feature = "encryption"))]
@@ -1924,6 +1919,7 @@ impl Shared {
                 volume,
                 range,
                 error,
+                is_held: true,
             }
         };
         let mut pos = range.start;
@@ -2652,7 +2648,7 @@ impl State {
             }
             // A mode finalising won't set is left as created; a restart writes to it, whatever its own.
             let mode =
-                crate::output_modes::applied_mode(&member.meta).filter(|_| shared.restores_modes());
+                crate::output_modes::applied_mode(&member.meta).filter(|_| shared.restore_modes);
             Ok(Staging {
                 path: staged_path(volumes, shared, member),
                 create_mode: mode.map_or(0o666, |mode| mode | 0o600),
@@ -2713,8 +2709,8 @@ impl State {
             path: destination.clone(),
             meta: member.meta.clone(),
             restore_metadata: true,
-            restore_mode: shared.restores_modes(),
-            restore_time: shared.restores_times(),
+            restore_mode: shared.restore_modes,
+            restore_time: shared.restore_times,
         };
         if member.is_directory {
             fs::create_dir_all(&destination)?;
@@ -2800,7 +2796,7 @@ impl State {
             Phase::Removed => Phase::Released,
             _ => Phase::Complete,
         };
-        if !self.finished && !shared.keeps_journals() {
+        if !self.finished && !shared.keep_journals {
             self.release(shared)?;
         }
         remove_unused_dir(&shared.temporary);

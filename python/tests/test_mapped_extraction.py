@@ -724,6 +724,7 @@ def test_a_failed_write_names_the_volume_and_range_that_did_not_land(tmp_path):
         mapped[0].write(volumes[0][:start], 0)
     error = raised.value
     assert isinstance(error, OSError) and error.errno
+    assert error.is_held is True
     assert error.volume in mapped[1:]
     assert Path(error.volume.path).name in str(error)
     held = volumes[mapped.index(error.volume)]
@@ -732,6 +733,7 @@ def test_a_failed_write_names_the_volume_and_range_that_did_not_land(tmp_path):
 
     with pytest.raises(rars.MappedWriteError) as raised:
         mapped[0].write(volumes[0][start:], start)
+    assert raised.value.is_held is False
     assert raised.value.volume is mapped[0]
     assert raised.value.offset == start
 

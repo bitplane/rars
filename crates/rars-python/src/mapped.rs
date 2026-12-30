@@ -4,8 +4,7 @@ use pyo3::exceptions::{PyOSError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyCapsule, PyType};
-use rars_rs::mapped_extraction as core;
-use rars_rs::volume_map::{LeftOutReason, MemberId, StopReason, VolumeId};
+use rars_rs::mapped_extraction::{self as core, LeftOutReason, MemberId, StopReason, VolumeId};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
@@ -158,21 +157,17 @@ impl MappedExtraction {
         rebuild_packed: bool,
     ) -> PyResult<Self> {
         let password = crate::py_optional_bytes(password)?;
+        let mut options = core::MappedOptions::default();
+        options.admin = admin.as_deref();
+        options.password = password.as_deref();
+        options.hold_budget = hold_budget.unwrap_or(options.hold_budget);
+        options.restore_times = restore_times;
+        options.restore_modes = restore_modes;
+        options.keep_journals = keep_journals;
+        options.rebuild_packed = rebuild_packed;
         let extraction = py
-            .detach(|| match &password {
-                Some(password) => {
-                    core::MappedExtraction::with_password(&directory, admin.as_deref(), password)
-                }
-                None => core::MappedExtraction::new(&directory, admin.as_deref()),
-            })
+            .detach(|| core::MappedExtraction::new(&directory, options))
             .map_err(map_error)?;
-        if let Some(budget) = hold_budget {
-            extraction.set_hold_budget(budget);
-        }
-        extraction.set_restore_times(restore_times);
-        extraction.set_restore_modes(restore_modes);
-        extraction.set_keep_journals(keep_journals);
-        extraction.set_rebuild_packed(rebuild_packed);
         Ok(Self {
             extraction,
             stage: RwLock::new(Stage::Open),
@@ -353,7 +348,7 @@ impl MappedExtraction {
                 .ok()
         });
         let crc = match member.checksum {
-            Some(rars_rs::volume_map::MemberChecksum::Crc32(crc)) => Some(crc),
+            Some(core::MemberChecksum::Crc32(crc)) => Some(crc),
             _ => None,
         };
         RarInfo {
@@ -370,7 +365,7 @@ impl MappedExtraction {
             crc,
             host_os: None,
             attr_source: member.meta.attr_source,
-            is_encrypted: member.encryption.is_some(),
+            is_encrypted: member.is_encrypted(),
             is_stored: true,
             is_solid: false,
             is_split_before: false,
@@ -702,7 +697,8 @@ impl MappedVolume {
         let set = value
             .setattr("volume", volume)
             .and_then(|()| value.setattr("offset", range.start))
-            .and_then(|()| value.setattr("length", range.end - range.start));
+            .and_then(|()| value.setattr("length", range.end - range.start))
+            .and_then(|()| value.setattr("is_held", error.is_held));
         set.err().unwrap_or(raised)
     }
 }
@@ -726,13 +722,10 @@ impl PositionalIo for Target {
             return Ok(());
         };
         let message = self.write_message(&error);
-        let end = offset.saturating_add(data.len() as u64);
-        let own =
-            error.volume == self.volume.id() && error.range.start < end && offset < error.range.end;
-        Err(if own {
-            Fault::io(&error.error, message)
-        } else {
+        Err(if error.is_held {
             Fault::Held(error.error.raw_os_error().unwrap_or(0), message)
+        } else {
+            Fault::io(&error.error, message)
         })
     }
 }

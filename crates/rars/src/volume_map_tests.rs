@@ -117,7 +117,7 @@ fn settle_except(
 
 // Registers every volume, offers each piece whose placement needs it, in the given order, then settles.
 fn map_pieces(volumes: &[Vec<u8>], order: &[(usize, u64, usize)]) -> (VolumeMap, Vec<VolumeId>) {
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
     for &(volume, start, len) in order {
         if needs_offer(&map, ids[volume], start, len) {
@@ -148,7 +148,7 @@ fn rebuild(map: &VolumeMap, ids: &[VolumeId], volumes: &[Vec<u8>]) -> HashMap<Ve
                         .or_insert_with(|| vec![0; member.size as usize]);
                     output[offset as usize..offset as usize + data.len()].copy_from_slice(data);
                 }
-                Place::Header | Place::Service { .. } => {}
+                Place::Header | Place::Service => {}
                 Place::Unknown => panic!("volume {index} has unknown bytes at {}", segment.start),
             }
         }
@@ -184,6 +184,14 @@ fn placements(map: &VolumeMap, ids: &[VolumeId], volumes: &[Vec<u8>]) -> Vec<Vec
         .collect()
 }
 
+fn pending_bytes(map: &VolumeMap) -> usize {
+    let pending = map
+        .volumes
+        .iter()
+        .flat_map(|volume| volume.pending.values());
+    pending.map(Vec::len).sum()
+}
+
 #[cfg(feature = "recovery")]
 #[test]
 fn recovery_record_is_service_data_and_never_held() {
@@ -191,7 +199,7 @@ fn recovery_record_is_service_data_and_never_held() {
     let volumes = build_set(&members, 1500, |builder| {
         builder.store(true).recovery_percent(Some(20))
     });
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
     let mut most_held = 0;
     for (volume, start, len) in shuffled(pieces(&volumes, 64), 3) {
@@ -201,7 +209,7 @@ fn recovery_record_is_service_data_and_never_held() {
                 start,
                 &volumes[volume][start as usize..start as usize + len],
             );
-            most_held = most_held.max(map.held_bytes());
+            most_held = most_held.max(pending_bytes(&map));
         }
     }
     settle(&mut map, &ids, &volumes);
@@ -209,16 +217,14 @@ fn recovery_record_is_service_data_and_never_held() {
     let mut recovery = 0;
     for segments in placements(&map, &ids, &volumes) {
         for segment in segments {
-            if let Place::Service { service, .. } = segment.place {
-                if map.service_name(service) == Some(&b"RR"[..]) {
-                    recovery += segment.len;
-                }
+            if segment.place == Place::Service {
+                recovery += segment.len;
             }
         }
     }
     assert!(recovery > 1000, "only {recovery} recovery bytes");
     assert!(most_held <= volumes.len() * 4096, "held {most_held} bytes");
-    assert_eq!(map.held_bytes(), 0);
+    assert_eq!(pending_bytes(&map), 0);
     let outputs = rebuild(&map, &ids, &volumes);
     for (name, data) in &members {
         assert_eq!(outputs.get(*name), Some(data));
@@ -234,7 +240,7 @@ fn a_map_fed_only_what_it_needs_answers_like_the_original() {
     });
     let (original, ids) = map_pieces(&volumes, &shuffled(pieces(&volumes, 50), 11));
 
-    let mut fresh = VolumeMap::new();
+    let mut fresh = VolumeMap::default();
     let fresh_ids: Vec<_> = volumes.iter().map(|_| fresh.add_volume(None)).collect();
     settle(&mut fresh, &fresh_ids, &volumes);
 
@@ -256,7 +262,7 @@ fn a_withheld_first_piece_holds_back_its_volume_and_the_split_member_after_it() 
     assert!(volumes.len() >= 5);
     let middle = volumes.len() / 2;
     let withheld = 0..40u64;
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
     for (volume, start, len) in shuffled(pieces(&volumes, 40), 5) {
         if !(volume == middle && start == withheld.start)
@@ -298,7 +304,7 @@ fn a_withheld_first_piece_holds_back_its_volume_and_the_split_member_after_it() 
 fn offering_a_withheld_piece_reports_the_ranges_it_frees() {
     let members: Vec<(&[u8], Vec<u8>)> = vec![(b"big.bin", contents(6000, 8))];
     let volumes = stored_set(&members, 2000);
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
     let first = 0..volumes[0].len() as u64;
     settle_except(&mut map, &ids, &volumes, &[(0, first)]);
@@ -325,7 +331,7 @@ fn offering_a_withheld_piece_reports_the_ranges_it_frees() {
 fn volumes_are_ordered_from_their_headers_not_their_names() {
     let volumes = stored_set(&three_members(), 1500);
     let order = shuffled((0..volumes.len()).collect(), 13);
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let mut ids = vec![None; volumes.len()];
     for &index in &order {
         ids[index] = Some(map.add_volume(Some(&format!("{:08x}.bin", index * 7919 + 17))));
@@ -337,7 +343,6 @@ fn volumes_are_ordered_from_their_headers_not_their_names() {
     for (index, &id) in ids.iter().enumerate() {
         assert_eq!(map.position(id), Some(index as u64));
     }
-    assert_eq!(map.first_volume(), Some(ids[0]));
     assert_eq!(map.last_volume(), Some(*ids.last().unwrap()));
 }
 
@@ -525,6 +530,66 @@ fn a_damaged_header_stops_the_map_until_its_bytes_pass() {
     );
 }
 
+fn assert_maps_as_read(map: &VolumeMap, ids: &[VolumeId], volumes: &[Vec<u8>]) {
+    let mut members: Vec<MappedMember> = Vec::new();
+    for (&volume, bytes) in ids.iter().zip(volumes) {
+        let archive = crate::ArchiveReader::read(bytes).unwrap();
+        assert_eq!(map.position(volume), archive.volume_index());
+        assert_eq!(map.len(volume), Some(bytes.len() as u64));
+        let files: Vec<(usize, Range<usize>)> = match &archive {
+            crate::Archive::Rar50Plus(archive) => archive
+                .files()
+                .map(|file| (file.block.offset, file.block.data_range.clone()))
+                .collect(),
+            crate::Archive::Rar15To40(archive) => archive
+                .files()
+                .map(|file| (file.block.offset, file.packed_range.clone()))
+                .collect(),
+            _ => unreachable!(),
+        };
+        for ((header, data), read) in files.into_iter().zip(archive.members()) {
+            let meta = &read.meta;
+            if !meta.is_split_before {
+                let mut recorded = crate::ExtractedEntryMeta::new(
+                    meta.name.clone(),
+                    meta.modification_time(),
+                    meta.file_attr,
+                    meta.is_directory,
+                )
+                .with_attr_source(meta.attr_source());
+                recorded.name_is_unicode = read.name_is_unicode();
+                members.push(MappedMember {
+                    id: MemberId::new(volume, header as u64),
+                    name: meta.name.clone(),
+                    size: meta.unpacked_size,
+                    checksum: None,
+                    checksum_mac: None,
+                    encryption: None,
+                    is_directory: meta.is_directory,
+                    is_link: meta.is_redirection,
+                    meta: recorded,
+                    parts: Vec::new(),
+                    ends: false,
+                });
+            }
+            let member = members.last_mut().unwrap();
+            member.parts.push(MemberPart {
+                volume,
+                volume_offset: data.start as u64,
+                offset: member.parts.iter().map(|part| part.len).sum(),
+                len: data.len() as u64,
+                crc32: read.crc32().filter(|_| meta.is_split_after),
+            });
+            if !meta.is_split_after {
+                member.checksum = read.crc32().map(MemberChecksum::Crc32);
+                member.ends = true;
+            }
+        }
+    }
+    assert_eq!(map.members(), members);
+    assert!(!map.members().iter().any(MappedMember::is_encrypted));
+}
+
 #[test]
 fn a_volume_from_the_map_matches_reading_it_whole() {
     let volumes = build_set(&three_members(), 1500, |builder| {
@@ -533,19 +598,13 @@ fn a_volume_from_the_map_matches_reading_it_whole() {
             .recovery_percent(cfg!(feature = "recovery").then_some(10))
     });
     let (map, ids) = map_pieces(&volumes, &shuffled(pieces(&volumes, 45), 29));
-    for (&id, bytes) in ids.iter().zip(&volumes) {
-        let mapped = map.archive(id).unwrap();
-        let read = crate::ArchiveReader::read(bytes).unwrap();
-        let (mapped, read) = (mapped.as_rar50().unwrap(), read.as_rar50().unwrap());
-        assert_eq!(mapped.main, read.main);
-        assert_eq!(mapped.blocks, read.blocks);
-    }
+    assert_maps_as_read(&map, &ids, &volumes);
 }
 
 #[test]
 fn headers_split_across_pieces_parse_without_being_offered_again() {
     let volumes = stored_set(&three_members(), 1500);
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
     let mut order = pieces(&volumes, 5);
     order.reverse();
@@ -559,7 +618,7 @@ fn headers_split_across_pieces_parse_without_being_offered_again() {
         }
     }
     assert_eq!(map.needed(), Vec::new());
-    assert_eq!(map.held_bytes(), 0);
+    assert_eq!(pending_bytes(&map), 0);
     assert_eq!(rebuild(&map, &ids, &volumes).len(), 3);
 }
 
@@ -596,7 +655,7 @@ fn parts_whose_offsets_overflow_are_left_unplaced() {
         let crc = crate::crc32::crc32(&volume[at + 4..at + 5 + grown]);
         volume[at..at + 4].copy_from_slice(&crc.to_le_bytes());
     }
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let ids: Vec<VolumeId> = volumes.iter().map(|_| map.add_volume(None)).collect();
 
     for (&id, bytes) in ids.iter().zip(&volumes) {
@@ -612,7 +671,7 @@ fn parts_whose_offsets_overflow_are_left_unplaced() {
 fn a_volume_runs_to_its_end_block_and_a_size_that_disagrees_stops_the_map() {
     let volumes = stored_set(&three_members(), 4000);
     let len = volumes[0].len() as u64;
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let first = map.add_volume(None);
     map.offer(first, 0, &volumes[0][..100]);
     assert_eq!(map.len(first), None);
@@ -681,6 +740,7 @@ fn encrypted_members_are_placed_as_ciphertext_with_how_to_decrypt_it() {
     assert_eq!(mapped.len(), members.len());
     for (member, (name, data)) in mapped.iter().zip(&members) {
         assert_eq!(member.size, data.len() as u64);
+        assert!(member.is_encrypted());
         let Some(MemberEncryption::Rar50 {
             salt,
             kdf_count,
@@ -731,7 +791,7 @@ fn a_header_encrypted_set_waits_for_its_keys_then_places_every_member() {
                 .unwrap();
         }
         let volumes = builder.build_volumes(None).unwrap();
-        let mut map = VolumeMap::new();
+        let mut map = VolumeMap::default();
         let ids: Vec<_> = (0..volumes.len())
             .map(|index| {
                 let name =
@@ -756,12 +816,13 @@ fn a_header_encrypted_set_waits_for_its_keys_then_places_every_member() {
         );
         assert!(map.members().is_empty(), "{version:?}");
 
+        let keys = crate::key_cache::KeyCache::default();
         let wrong = map.header_keys_needed()[0];
         if version == ArchiveVersion::Rar50 {
-            assert!(wrong.derive(b"wrong").is_err(), "{version:?}");
+            assert!(wrong.derive(b"wrong", &keys).is_err(), "{version:?}");
         }
         while let Some(need) = map.header_keys_needed().first().copied() {
-            map.add_header_key(need.derive(&password).unwrap());
+            map.add_header_key(need.derive(&password, &keys).unwrap());
             settle(&mut map, &ids, &volumes);
         }
 
@@ -907,7 +968,7 @@ fn a_volume_damaged_at_its_start_is_taken_in_once_its_bytes_are_right() {
 fn part_of_a_signature_offered_again_loses_nothing() {
     let volumes = stored_set(&three_members(), 2000);
     for at in 0..8 {
-        let mut map = VolumeMap::new();
+        let mut map = VolumeMap::default();
         let ids: Vec<_> = volumes.iter().map(|_| map.add_volume(None)).collect();
         // No header is whole yet.
         map.offer(ids[0], 0, &volumes[0][..12]);
@@ -924,7 +985,7 @@ fn part_of_a_signature_offered_again_loses_nothing() {
 #[test]
 fn volumes_without_a_signature_stop_the_map_until_one_has_one() {
     let volumes = stored_set(&three_members(), 1000);
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let stray = map.add_volume(None);
     map.offer(stray, 0, b"not a RAR volume");
     assert_eq!(map.stop(), Some(StopReason::NoSignature { volume: stray }));
@@ -949,7 +1010,7 @@ fn volumes_of_two_formats_by_turns_change_what_the_set_is_only_so_often() {
             .unwrap();
         builder.build_volumes(None).unwrap()
     };
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let mut changes = 0;
     let mut family = None;
     let (mut new, mut old) = (modern.iter(), older.iter());
