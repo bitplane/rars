@@ -17,7 +17,7 @@ pub enum SetState {
     /// A header or a member is damaged, or something never arrived before
     /// [`finish`](super::MappedExtraction::finish). Writing the right bytes again carries the set on.
     NeedsRepair,
-    /// The volume map stopped at a member that can't be mapped. It and those after it are for
+    /// It stopped at a member that can't be mapped. That one and those after it are for
     /// [`extract_rest`](super::MappedExtraction::extract_rest), and this until that returns.
     Stopped,
     /// More is still to arrive or to be done.

@@ -4,8 +4,7 @@ use pyo3::exceptions::{PyOSError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyCapsule, PyType};
-use rars_rs::mapped_extraction as core;
-use rars_rs::volume_map::{LeftOutReason, MemberId, StopReason, VolumeId};
+use rars_rs::mapped_extraction::{self as core, LeftOutReason, MemberId, StopReason, VolumeId};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
@@ -353,7 +352,7 @@ impl MappedExtraction {
                 .ok()
         });
         let crc = match member.checksum {
-            Some(rars_rs::volume_map::MemberChecksum::Crc32(crc)) => Some(crc),
+            Some(core::MemberChecksum::Crc32(crc)) => Some(crc),
             _ => None,
         };
         RarInfo {
@@ -370,7 +369,7 @@ impl MappedExtraction {
             crc,
             host_os: None,
             attr_source: member.meta.attr_source,
-            is_encrypted: member.encryption.is_some(),
+            is_encrypted: member.is_encrypted(),
             is_stored: true,
             is_solid: false,
             is_split_before: false,

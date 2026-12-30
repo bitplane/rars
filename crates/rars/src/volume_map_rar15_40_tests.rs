@@ -31,7 +31,7 @@ fn map_named(
     names: &[String],
     order: &[(usize, u64, usize)],
 ) -> (VolumeMap, Vec<VolumeId>) {
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let mut ids = vec![None; volumes.len()];
     for index in shuffled((0..volumes.len()).collect(), 31) {
         ids[index] = Some(map.add_volume(Some(&names[index])));
@@ -157,7 +157,7 @@ fn obfuscated_names_leave_the_order_unknown_until_the_end_blocks_arrive() {
     let names: Vec<String> = (0..volumes.len())
         .map(|index| format!("{:08x}.bin", index * 7919 + 17))
         .collect();
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let ids: Vec<VolumeId> = names
         .iter()
         .map(|name| map.add_volume(Some(name)))
@@ -204,7 +204,7 @@ fn an_end_block_corrects_a_name_hint_and_reports_what_moved() {
     assert!(volumes.len() >= 4);
     let mut names = old_names(volumes.len());
     names.swap(1, 2);
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let ids: Vec<VolumeId> = names
         .iter()
         .map(|name| map.add_volume(Some(name)))
@@ -288,7 +288,7 @@ fn a_volume_set_without_end_blocks_maps_from_its_names_and_never_ends() {
         assert_eq!(outputs.get(*name), Some(data));
     }
     assert_eq!(map.last_volume(), None);
-    assert!(map.archive(ids[0]).is_none());
+    assert_eq!(map.len(ids[0]), None);
     assert_eq!(map.stop(), None);
 }
 
@@ -307,7 +307,7 @@ fn end_blocks_absent(volumes: &[Vec<u8>]) -> bool {
 fn a_rar_1_3_volume_is_refused() {
     let mut volume = crate::detect::RAR13_SIGNATURE.to_vec();
     volume.extend_from_slice(&[0; 60]);
-    let mut map = VolumeMap::new();
+    let mut map = VolumeMap::default();
     let id = map.add_volume(Some("old.rar"));
     settle(&mut map, &[id], &[volume]);
 
@@ -456,13 +456,41 @@ fn a_legacy_volume_from_the_map_matches_reading_it_whole() {
         &old_names(volumes.len()),
         &shuffled(pieces(&volumes, 45), 43),
     );
-    for (&id, bytes) in ids.iter().zip(&volumes) {
-        let mapped = map.archive(id).unwrap();
-        let read = crate::ArchiveReader::read(bytes).unwrap();
-        let (mapped, read) = (mapped.as_rar15_40().unwrap(), read.as_rar15_40().unwrap());
-        assert_eq!(mapped.main, read.main);
-        assert_eq!(mapped.blocks, read.blocks);
-    }
+    assert_maps_as_read(&map, &ids, &volumes);
+}
+
+#[test]
+fn a_main_header_with_a_damaged_comment_in_it_stops_the_map_until_its_bytes_pass() {
+    let mut builder = Builder::new(ArchiveVersion::Rar20)
+        .store(true)
+        .comment(Some(b"set comment".to_vec()));
+    builder
+        .add_bytes(b"only.bin".to_vec(), contents(300, 2), None, None)
+        .unwrap();
+    let mut whole = builder.to_bytes().unwrap();
+    // The builder writes the comment after the main header, which is made to run over it.
+    let (main, comment) = (7, 7 + 13);
+    let len = 13 + u16::from_le_bytes([whole[comment + 5], whole[comment + 6]]);
+    whole[main + 5..main + 7].copy_from_slice(&len.to_le_bytes());
+    let crc = crate::crc32::crc32(&whole[main + 2..comment]) as u16;
+    whole[main..main + 2].copy_from_slice(&crc.to_le_bytes());
+    let mut damaged = whole.clone();
+    damaged[comment + 7] ^= 0x40;
+    assert!(crate::ArchiveReader::read(&damaged).is_err());
+    let mut map = VolumeMap::default();
+    let id = map.add_volume(None);
+
+    map.offer(id, 0, &damaged);
+    let stop = map.stop();
+    map.offer(id, 0, &whole);
+
+    let damage = StopReason::HeaderChecksum {
+        volume: id,
+        offset: 7,
+    };
+    assert_eq!(stop, Some(damage));
+    assert_eq!(map.stop(), None);
+    assert_eq!(map.members().len(), 1);
 }
 
 #[test]
@@ -538,7 +566,7 @@ fn an_archive_that_is_no_volume_is_the_last_of_its_set() {
         builder
             .add_bytes(b"only.bin".to_vec(), contents(300, 2), None, None)
             .unwrap();
-        let mut map = VolumeMap::new();
+        let mut map = VolumeMap::default();
         let id = map.add_volume(Some("only.rar"));
 
         map.offer(id, 0, &builder.to_bytes().unwrap());

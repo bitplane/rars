@@ -610,19 +610,6 @@ impl FileHeader {
 }
 
 impl Archive {
-    /// Holds no data, so reading a member from it fails.
-    pub(crate) fn from_mapped_headers(main: MainHeader, blocks: Vec<Block>) -> Self {
-        Self {
-            sfx_offset: 0,
-            main,
-            blocks,
-            source: ArchiveSource::Memory(Arc::from(Vec::new())),
-            key_cache: Arc::default(),
-            truncation: None,
-            damage: Vec::new(),
-        }
-    }
-
     /// A copy holding only the member at `index`, which a non-solid archive needs alone to decode.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn with_only_member(&self, index: usize) -> Self {

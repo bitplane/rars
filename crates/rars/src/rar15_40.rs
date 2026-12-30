@@ -831,20 +831,6 @@ impl CommentHeader {
 }
 
 impl Archive {
-    /// Holds no data, so reading a member from it fails.
-    pub(crate) fn from_mapped_headers(main: MainHeader, blocks: Vec<Block>) -> Self {
-        Self {
-            sfx_offset: 0,
-            main,
-            blocks,
-            source: ArchiveSource::Memory(Arc::from(Vec::new())),
-            key_cache: Arc::default(),
-            truncation: None,
-            skipped: Vec::new(),
-            damage: Vec::new(),
-        }
-    }
-
     /// A copy holding only the member at `index`, which a non-solid archive needs alone to decode.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn with_only_member(&self, index: usize) -> Self {
@@ -3859,8 +3845,7 @@ fn checked_file_block_next(
 
 /// A header block whose every byte the volume map holds, read as the archive walk reads it.
 pub(crate) enum MappedBlock {
-    /// With the archive comment RAR 1.5 to 2.9 could nest inside it.
-    Main(MainHeader, Option<CommentHeader>),
+    Main(MainHeader),
     Block(Block),
 }
 
@@ -3908,10 +3893,10 @@ pub(crate) fn parse_mapped_block(
             return Err(Error::InvalidHeader("RAR 1.5 main header is missing"));
         }
         let main = parse_main_header(header, &block)?;
-        block.offset = offset;
-        let comment = nested_main_comment(header, &block, offset)?;
+        // A broken comment in it fails the header, as it does the archive walk.
+        nested_main_comment(header, &block, offset)?;
         let next = at(offset, usize::from(block.head_size))?;
-        return Ok((MappedBlock::Main(main, comment), next));
+        return Ok((MappedBlock::Main(main), next));
     }
     let total = block_total_size(&block)?;
     let relative = block.clone();

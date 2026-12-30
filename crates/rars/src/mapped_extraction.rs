@@ -3,10 +3,7 @@ use crate::extract_engine::{restore_output_metadata, ExtractedOutput};
 use crate::output_staging::{
     publish_verified_output, with_create_mode, OverwritePolicy, RenameCounters,
 };
-use crate::volume_map::{
-    LeftOutReason, MappedMember, MemberChecksum, MemberId, MemberPart, Place, Segment, StopReason,
-    VolumeId, VolumeMap,
-};
+use crate::volume_map::{Place, Segment, VolumeMap};
 use crate::Error;
 use encrypted::CipherView;
 use files::{
@@ -30,6 +27,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+pub use crate::volume_map::{
+    LeftOutReason, MappedMember, MemberChecksum, MemberId, MemberPart, StopReason, VolumeId,
+};
 pub use rest::RestStatus;
 pub use set_state::SetState;
 
@@ -71,7 +71,7 @@ pub enum MappedEvent {
         member: MemberId,
         reason: MemberFailure,
     },
-    /// The volume map stopped placing; bytes past the stop are held.
+    /// Nothing past the stop is mapped; its bytes are held.
     Stopped(StopReason),
     /// A damaged header was written again and passes, so placing carries on.
     Resumed,
@@ -120,7 +120,7 @@ pub struct MappedStatus {
     pub state: SetState,
     pub members: Vec<MemberStatus>,
     pub family: Option<crate::ArchiveFamily>,
-    /// The volume ranges the map waits on before it can place more, or an
+    /// The volume ranges it waits on before it can place more, or an
     /// [`extract_rest`](MappedExtraction::extract_rest) before it can go on.
     pub needed: Vec<(VolumeId, Range<u64>)>,
     pub stop: Option<StopReason>,
@@ -945,7 +945,7 @@ impl MappedVolume {
         worked.map_err(|error| Error::from(error.error))
     }
 
-    /// Renames the volume and its journal; the volume map knows it by handle, not path.
+    /// Renames the volume and its journal; the set knows it by handle, not path.
     pub fn rename(&self, path: impl AsRef<Path>) -> crate::Result<()> {
         let path = path.as_ref().to_path_buf();
         let journal = self.shared.journal_path(&path)?;
@@ -1182,7 +1182,7 @@ impl Drop for Landed<'_> {
 fn journal_runs(segments: &[Segment]) -> Vec<Range<u64>> {
     let mut runs = RangeSet::default();
     for segment in segments {
-        if matches!(segment.place, Place::Header | Place::Service { .. }) {
+        if matches!(segment.place, Place::Header | Place::Service) {
             runs.insert(segment.start..segment.start + segment.len);
         }
     }
@@ -1306,9 +1306,7 @@ impl Shared {
                 state.map.stop(),
                 None | Some(StopReason::HeaderChecksum { .. } | StopReason::VolumeSize { .. })
             ) {
-                return Err(Error::InvalidArgument(
-                    "the volume map has not stopped for good",
-                ));
+                return Err(Error::InvalidArgument("the set has not stopped for good"));
             }
             for member in state.outputs.known() {
                 by_volume
@@ -1833,7 +1831,7 @@ impl Shared {
     ) -> Option<crate::volume_map::HeaderKey> {
         #[cfg(feature = "encryption")]
         {
-            need.derive_with(self.password.as_ref()?.bytes(), &self.keys)
+            need.derive(self.password.as_ref()?.bytes(), &self.keys)
                 .ok()
         }
         #[cfg(not(feature = "encryption"))]

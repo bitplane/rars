@@ -175,7 +175,9 @@ pub mod version;
 mod volume_extract;
 #[cfg(feature = "write")]
 mod volume_files;
-pub mod volume_map;
+// Only mapped extraction uses it, which is not built everywhere.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+mod volume_map;
 pub mod volume_name;
 mod volume_repair;
 #[cfg(feature = "write")]
