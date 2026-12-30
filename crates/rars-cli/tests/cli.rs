@@ -689,6 +689,26 @@ fn edit_rar50_header(path: &Path, index: usize, edit: impl FnOnce(&mut Vec<u8>))
     .unwrap();
 }
 
+fn forget_declared_size(path: &Path) {
+    let offset = match rars::ArchiveReader::read_path(path).unwrap() {
+        rars::Archive::Rar50Plus(_) => {
+            return edit_rar50_header(path, 0, |header| {
+                let file_flags = rar50_file_fields(header).unpacked_size.start - 1;
+                header[file_flags] |= 0x08;
+            });
+        }
+        rars::Archive::Rar15To40(archive) => archive.files().next().unwrap().block.offset,
+        _ => unreachable!("only RAR 2.9 and 5 are written here"),
+    };
+    // Both size words are all ones, and the high ones take eight bytes more.
+    let mut bytes = fs::read(path).unwrap();
+    bytes.splice(offset + 32..offset + 32, [0, 0, 0, 0, 255, 255, 255, 255]);
+    bytes[offset + 4] |= 0x01;
+    bytes[offset + 5] += 8;
+    edit_rar15_40_header(&mut bytes, b"m0.txt", |header, _| header[11..15].fill(255));
+    fs::write(path, bytes).unwrap();
+}
+
 /// Raises member `index`'s declared size by `delta`, in either family.
 fn raise_declared_size(path: &Path, index: usize, delta: u64) {
     match rars::ArchiveReader::read_path(path).unwrap() {
@@ -893,6 +913,63 @@ fn test_warns_about_a_member_whose_data_ends_before_its_declared_size() {
         for (name, data) in &members {
             assert_eq!(&fs::read(out.join(name)).unwrap(), data, "{case}: {name}");
         }
+    }
+}
+
+/// In a set written from stdin only the last volume gives a member's size.
+#[test]
+fn test_fails_a_set_from_stdin_that_matches_neither_its_size_nor_its_checksum() {
+    let dir = scratch("stdin-set-ends-early");
+    let data = salvage_members()
+        .into_iter()
+        .map(|(_, data)| data)
+        .collect::<Vec<_>>()
+        .concat();
+    for version in [rars::ArchiveVersion::Rar29, rars::ArchiveVersion::Rar50] {
+        let mut builder = rars::Builder::new(version).volume_size(Some(2048));
+        builder
+            .add_bytes(b"m0.txt".to_vec(), data.clone(), None, None)
+            .unwrap();
+        let volumes = builder.build_volumes(None).unwrap();
+        let last = volumes.len() - 1;
+        assert!(last > 1, "{version:?}");
+        let paths: Vec<_> = (1..=volumes.len())
+            .map(|number| dir.join(format!("{version:?}.part{number}.rar")))
+            .collect();
+        for (path, volume) in paths.iter().zip(&volumes) {
+            fs::write(path, volume).unwrap();
+        }
+        for path in &paths[..last] {
+            forget_declared_size(path);
+        }
+        let test = || rars().arg("test").arg(&paths[0]).output().unwrap();
+        assert!(test().status.success(), "{version:?}: {}", stderr(&test()));
+
+        raise_declared_size(&paths[last], 0, 10);
+        let output = test();
+        let errors = stderr(&output);
+        assert!(output.status.success(), "{version:?}: {errors}");
+        assert!(
+            errors.contains("though what is there matches its checksum"),
+            "{version:?}: {errors}"
+        );
+
+        let break_crc = |header: &mut [u8]| {
+            let crc = crc32(&data).to_le_bytes();
+            let at = header.windows(4).position(|field| field == crc).unwrap();
+            header[at] ^= 1;
+        };
+        if version == rars::ArchiveVersion::Rar50 {
+            edit_rar50_header(&paths[last], 0, |header| break_crc(header));
+        } else {
+            let mut bytes = fs::read(&paths[last]).unwrap();
+            edit_rar15_40_header(&mut bytes, b"m0.txt", |header, _| break_crc(header));
+            fs::write(&paths[last], bytes).unwrap();
+        }
+        let output = test();
+        let errors = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{version:?}: {errors}");
+        assert_eq!(stdout(&output), "", "{version:?}");
     }
 }
 

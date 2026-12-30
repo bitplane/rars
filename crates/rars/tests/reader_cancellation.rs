@@ -1,17 +1,19 @@
 #![cfg(feature = "write")]
 
 use rars::{
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind, ReadCancellation,
+    atomic64::AtomicU64, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
+    ErrorKind, ReadCancellation,
 };
 use std::{
     cell::RefCell,
     io::{self, Write},
     rc::Rc,
+    sync::{atomic::Ordering, Arc, OnceLock},
 };
 
-#[cfg(feature = "encryption")]
 use crate::data;
 use crate::scratch;
+use data::half_noise;
 #[cfg(feature = "encryption")]
 use data::xorshift;
 
@@ -142,6 +144,123 @@ impl Write for Sink {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+struct Rereads {
+    volume: io::Cursor<Vec<u8>>,
+    furthest: u64,
+    // Not set while the volumes are opened, which reads them through.
+    reread: Arc<OnceLock<AtomicU64>>,
+    cancel_on_reread: Option<ReadCancellation>,
+}
+impl io::Read for Rereads {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let start = self.volume.position();
+        let read = self.volume.read(buffer)?;
+        if let Some(reread) = self.reread.get() {
+            let end = start + read as u64;
+            let again = end.min(self.furthest).saturating_sub(start);
+            reread.fetch_add(again, Ordering::Relaxed);
+            self.furthest = self.furthest.max(end);
+            if let (true, Some(token)) = (again > 0, &self.cancel_on_reread) {
+                token.cancel();
+            }
+        }
+        Ok(read)
+    }
+}
+impl io::Seek for Rereads {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        self.volume.seek(to)
+    }
+}
+
+const SPLIT_VOLUME: usize = 64 * 1024;
+
+fn split_volumes(format: ArchiveVersion, store: bool, damaged: bool) -> Vec<Vec<u8>> {
+    let mut builder = Builder::new(format)
+        .store(store)
+        .volume_size(Some(SPLIT_VOLUME));
+    let data = half_noise(20 * SPLIT_VOLUME, 0x1234_5678, b"text ");
+    builder
+        .add_bytes(b"split".to_vec(), data, None, None)
+        .unwrap();
+    let mut volumes = builder.build_volumes(None).unwrap();
+    assert!(volumes.len() > 8);
+    if damaged {
+        let last = volumes.last_mut().unwrap();
+        let end = match ArchiveReader::read(last).unwrap() {
+            rars::Archive::Rar15To40(a) => a.files().next().unwrap().packed_range.end,
+            rars::Archive::Rar50Plus(a) => a.files().next().unwrap().block.data_range.end,
+            _ => unreachable!(),
+        };
+        last[end - 100] ^= 1;
+    }
+    volumes
+}
+
+fn rereads(
+    volumes: Vec<Vec<u8>>,
+    token: &ReadCancellation,
+    cancel_on_reread: bool,
+    open: impl FnMut(&rars::ExtractedEntryMeta) -> rars::Result<Box<dyn Write>>,
+) -> (Error, u64) {
+    let reread = Arc::new(OnceLock::new());
+    let volumes: Vec<_> = volumes
+        .into_iter()
+        .map(|volume| {
+            ArchiveReader::read_reader(Rereads {
+                volume: io::Cursor::new(volume),
+                furthest: 0,
+                reread: Arc::clone(&reread),
+                cancel_on_reread: cancel_on_reread.then(|| token.clone()),
+            })
+            .unwrap()
+        })
+        .collect();
+    let reread = reread.get_or_init(|| AtomicU64::new(0));
+    let options = ArchiveReadOptions::new().with_cancellation(token);
+    let error = rars::extract_volumes_to_with_options(&volumes, options, open).unwrap_err();
+    (error, reread.load(Ordering::Relaxed))
+}
+
+#[test]
+fn cancelling_a_split_member_reads_nothing_again_to_explain_it() {
+    for format in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        for store in [false, true] {
+            let token = ReadCancellation::new();
+            let (error, again) =
+                rereads(split_volumes(format, store, false), &token, false, |_| {
+                    Ok(Box::new(Sink {
+                        bytes: Rc::default(),
+                        cancel: Some(token.clone()),
+                        fail: false,
+                    }))
+                });
+            assert_eq!(error.kind(), ErrorKind::Cancelled);
+            assert_eq!(again, 0, "{format:?} stored={store}");
+        }
+    }
+}
+
+#[test]
+fn cancelling_stops_the_search_for_a_damaged_volume() {
+    for format in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        for store in [false, true] {
+            let case = format!("{format:?} stored={store}");
+            let volumes = split_volumes(format, store, true);
+            let whole = (volumes.len() - 1) * (SPLIT_VOLUME - 1024);
+            let token = ReadCancellation::new();
+            let sink = |_: &rars::ExtractedEntryMeta| Ok(Box::new(io::sink()) as Box<dyn Write>);
+            let (error, again) = rereads(volumes.clone(), &token, false, sink);
+            assert_ne!(error.kind(), ErrorKind::Cancelled, "{case}");
+            assert!(again > whole as u64, "{case}: {again}");
+
+            let (error, again) = rereads(volumes, &token, true, sink);
+            assert_eq!(error.kind(), ErrorKind::Cancelled, "{case}");
+            assert!(again < SPLIT_VOLUME as u64, "{case}: {again}");
+        }
     }
 }
 

@@ -2,8 +2,9 @@ use crate::extraction_control::{finish_member, finish_split_member, PasswordProo
 use crate::extraction_links::Links;
 use crate::member_batches::{extract_member, Family, OpenOn, Sequential};
 use crate::output_limit::OutputBudget;
-use crate::source::RangeReader;
+use crate::source::{ArchiveSource, RangeReader};
 use std::io::{Read, Result, Write};
+use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Guesses one encoding for the legacy member names across all the volumes.
@@ -76,15 +77,85 @@ impl<A> From<crate::Error> for SplitFailure<A> {
     }
 }
 
-/// Checks what an unsized split member decoded to against the size its last
-/// header declares. `None` is a decode that went past the declared size.
-pub(crate) fn check_decoded_size(declared: u64, decoded: Option<u64>) -> crate::Result<()> {
+/// Weighs a split member against the size its last header declares, as it was
+/// decoded without one. `decoded` is `None` if no end to it was found.
+pub(crate) fn weigh_unsized(
+    declared: u64,
+    decoded: Option<u64>,
+    verified: crate::Result<()>,
+    ended_early: impl FnOnce(crate::Result<()>) -> crate::Result<()>,
+) -> crate::Result<()> {
     match decoded {
-        Some(decoded) if decoded == declared => Ok(()),
-        Some(decoded) if decoded < declared => {
-            Err(crate::Error::MemberEndedEarly { declared, decoded })
-        }
-        _ => Err(crate::Error::MemberRanPastDeclaredSize { declared }),
+        Some(decoded) if decoded == declared => verified,
+        Some(decoded) if decoded < declared => ended_early(verified),
+        // Every byte of it is written by now, unlike one stopped at its size.
+        _ => verified.and(Err(crate::Error::InvalidHeader(
+            "split entry decodes to more than the size its last volume declares",
+        ))),
+    }
+}
+
+/// What explains a split member that failed with `error` better than that does.
+pub(crate) fn explanation(
+    error: &crate::Error,
+    damaged_fragment: impl FnOnce() -> crate::Result<Option<crate::Error>>,
+) -> Option<crate::Error> {
+    if !damage_explains(error) {
+        return None;
+    }
+    // A search that was cancelled is what the member ends with.
+    damaged_fragment().unwrap_or_else(Some)
+}
+
+fn damage_explains(error: &crate::Error) -> bool {
+    use crate::{Error, ErrorKind};
+    // Sink and reader I/O, limits and cancellation must keep their own meaning.
+    // Headers that contradict each other, and a member that matches its
+    // checksum but not its size, fail whatever the data.
+    !matches!(
+        error.kind(),
+        ErrorKind::Io
+            | ErrorKind::ResourceLimit
+            | ErrorKind::Cancelled
+            | ErrorKind::UnsupportedFeature
+    ) && !matches!(
+        error.root_cause(),
+        Error::InvalidHeader(_) | Error::MemberEndedEarly { .. }
+    )
+}
+
+/// False if the fragment's volume can no longer be read.
+pub(crate) fn reread(
+    source: &ArchiveSource,
+    range: Range<usize>,
+    options: &crate::ArchiveReadOptions<'_>,
+    update: impl FnMut(&[u8]),
+) -> crate::Result<bool> {
+    match source.copy_range_to(range, &mut Reread { options, update }) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == crate::ErrorKind::Cancelled => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
+struct Reread<'a, 'o, F> {
+    options: &'a crate::ArchiveReadOptions<'o>,
+    update: F,
+}
+
+impl<F: FnMut(&[u8])> Write for Reread<'_, '_, F> {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        self.options
+            .check_cancelled()
+            .map_err(std::io::Error::other)?;
+        // A volume in memory comes in one piece.
+        let bytes = &bytes[..bytes.len().min(1 << 20)];
+        (self.update)(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -828,7 +899,6 @@ impl<W: FragmentWalk> FragmentWalk for &SharedWalk<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::ArchiveSource;
     use std::collections::VecDeque;
     use std::sync::Arc;
 
@@ -844,6 +914,64 @@ mod tests {
         ArchiveSource::Memory(Arc::from(bytes))
             .owned_range_reader(0..bytes.len())
             .unwrap()
+    }
+
+    #[test]
+    fn damage_explains_a_failed_decode_or_checksum_and_nothing_else() {
+        use crate::Error;
+        let mismatch = Error::Crc32Mismatch {
+            expected: 1,
+            actual: 2,
+        };
+        let truncated = Error::Codec(crate::codec::Error::NeedMoreInput);
+        let ran_past = Error::MemberRanPastDeclaredSize { declared: 1 };
+        let ended_early = Error::MemberEndedEarly {
+            declared: 2,
+            decoded: 1,
+        };
+        let over_limit = Error::MemberOutputLimitExceeded {
+            limit: 1,
+            required: 2,
+        };
+        for (error, explained) in [
+            (mismatch, true),
+            (Error::HashMismatch { hash_type: 0 }, true),
+            (truncated, true),
+            (ran_past, true),
+            (Error::WrongPasswordOrCorruptData, true),
+            (ended_early, false),
+            (Error::InvalidHeader("sizes disagree"), false),
+            (Error::Cancelled, false),
+            (std::io::Error::other("disk full").into(), false),
+            (Error::FeatureDisabled { feature: "x" }, false),
+            (over_limit, false),
+        ] {
+            assert_eq!(damage_explains(&error), explained, "{error:?}");
+            let error = error.at_entry(b"m".to_vec(), "extracting");
+            assert_eq!(damage_explains(&error), explained, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn rereading_a_volume_in_memory_stops_once_cancelled() {
+        let source = ArchiveSource::Memory(Arc::from(vec![7; 3 << 20]));
+        let token = crate::ReadCancellation::new();
+        let options = crate::ArchiveReadOptions::new().with_cancellation(&token);
+        let mut read = 0;
+        assert_eq!(
+            reread(&source, 0..3 << 20, &options, |bytes| read += bytes.len()),
+            Ok(true)
+        );
+        assert_eq!(read, 3 << 20);
+        assert_eq!(reread(&source, 1..4 << 20, &options, |_| ()), Ok(false));
+
+        let mut read = 0;
+        let cancelled = reread(&source, 0..3 << 20, &options, |bytes| {
+            read += bytes.len();
+            token.cancel();
+        });
+        assert_eq!(cancelled, Err(crate::Error::Cancelled));
+        assert_eq!(read, 1 << 20);
     }
 
     #[test]

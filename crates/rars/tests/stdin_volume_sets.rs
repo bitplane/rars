@@ -367,26 +367,202 @@ fn a_set_from_stdin_is_decoded_as_its_volumes_arrive() {
     }
 }
 
+fn compressible(len: usize) -> Vec<u8> {
+    data::half_noise(len, 0x9e37_79b9, b"text ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checksum {
+    Right,
+    Wrong,
+    Missing,
+}
+
+fn weigh(
+    volumes: &[Vec<u8>],
+    checksum: Checksum,
+    options: ArchiveReadOptions<'_>,
+) -> (Option<rars::Error>, Vec<u8>) {
+    let mut archives = parse(volumes);
+    for archive in &mut archives {
+        match archive {
+            Archive::Rar15To40(archive) => {
+                for block in &mut archive.blocks {
+                    match block {
+                        rars::rar15_40::Block::File(file)
+                            if checksum == Checksum::Wrong && !file.is_split_after() =>
+                        {
+                            file.file_crc ^= 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Archive::Rar50Plus(archive) => {
+                for block in &mut archive.blocks {
+                    if let rars::rar50::Block::File(file) = block {
+                        file.data_crc32 = match checksum {
+                            Checksum::Wrong if !file.is_split_after() => {
+                                file.data_crc32.map(|crc| crc ^ 1)
+                            }
+                            Checksum::Missing => None,
+                            _ => file.data_crc32,
+                        };
+                    }
+                }
+            }
+            _ => unreachable!("only RAR 2.9 and RAR 5 are under test"),
+        }
+    }
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&written);
+    let result = extract_volumes_to_with_options(&archives, options, move |_| {
+        Ok(Box::new(sinks::SyncCapture(Arc::clone(&sink))) as Box<dyn Write>)
+    });
+    let written = written.lock().unwrap().clone();
+    (result.err(), written)
+}
+
+fn root(error: Option<rars::Error>) -> Option<rars::Error> {
+    error.map(|error| error.root_cause().clone())
+}
+
 /// Issues #582 and #602: decoded as its volumes arrive, a member from stdin
-/// still has to come to the size its last part gives.
+/// is still weighed as one that every volume gives the size of.
 #[test]
-fn a_set_from_stdin_must_match_the_size_its_last_part_gives() {
+fn a_set_from_stdin_that_ends_before_its_size_is_weighed_as_any_other() {
+    let data = compressible(30_000);
+    let declared = data.len() as u64 + 1;
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let mut sized = build_set(version, false, &data);
+        for volume in &mut sized {
+            set_size(volume, Size::Known(declared));
+        }
+        let unsized_ = from_stdin(sized.clone());
+        for checksum in [Checksum::Right, Checksum::Wrong, Checksum::Missing] {
+            if checksum == Checksum::Missing && version == ArchiveVersion::Rar29 {
+                continue;
+            }
+            for strict in [false, true] {
+                let case = format!("{version:?} {checksum:?} strict={strict}");
+                let options = ArchiveReadOptions::new().with_strict_member_sizes(strict);
+                let (error, written) = weigh(&unsized_, checksum, options);
+                assert_eq!(written, data, "{case}");
+                let error = root(error);
+                assert_eq!(error, root(weigh(&sized, checksum, options).0), "{case}");
+                let ended_early = rars::Error::MemberEndedEarly {
+                    declared,
+                    decoded: data.len() as u64,
+                };
+                match checksum {
+                    Checksum::Right if strict => assert_eq!(error, Some(ended_early), "{case}"),
+                    Checksum::Right => assert_eq!(error, None, "{case}"),
+                    _ => assert!(error.is_some_and(|error| error != ended_early), "{case}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_set_from_stdin_that_goes_on_past_its_size_is_not_said_to_be_cut_to_it() {
+    let data = compressible(30_000);
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let mut volumes = from_stdin(build_set(version, false, &data));
+        let last = volumes.len() - 1;
+        set_size(&mut volumes[last], Size::Known(data.len() as u64 - 1));
+        for salvage in [false, true] {
+            let case = format!("{version:?} salvage={salvage}");
+            let options = ArchiveReadOptions::new().with_salvage(salvage);
+            for checksum in [Checksum::Right, Checksum::Missing] {
+                let (error, written) = weigh(&volumes, checksum, options);
+                assert_eq!(written, data, "{case}");
+                let error = root(error);
+                assert!(
+                    matches!(error, Some(rars::Error::InvalidHeader(_))),
+                    "{case} {checksum:?}: {error:?}"
+                );
+            }
+            let error = root(weigh(&volumes, Checksum::Wrong, options).0);
+            assert!(
+                matches!(error, Some(rars::Error::Crc32Mismatch { .. })),
+                "{case}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stored_set_from_stdin_must_be_as_long_as_its_last_part_says() {
     let data = xorshift(30_000, 0x9e37_79b9);
-    for (version, stored) in [ArchiveVersion::Rar29, ArchiveVersion::Rar50]
-        .into_iter()
-        .flat_map(|version| [(version, true), (version, false)])
-    {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let right = from_stdin(build_set(version, true, &data));
+        let error = root(weigh(&right, Checksum::Wrong, ArchiveReadOptions::new()).0);
+        assert!(
+            matches!(error, Some(rars::Error::Crc32Mismatch { .. })),
+            "{version:?}: {error:?}"
+        );
         for wrong in [data.len() as u64 - 1, data.len() as u64 + 1] {
-            let case = format!("{version:?} stored={stored} size={wrong}");
-            let mut volumes = from_stdin(build_set(version, stored, &data));
-            let last = volumes.len() - 1;
-            set_size(&mut volumes[last], Size::Known(wrong));
-            let error = extract(&parse(&volumes)).expect_err(&case);
-            assert_eq!(
-                error.kind(),
-                rars::ErrorKind::InvalidArchive,
+            for strict in [false, true] {
+                let case = format!("{version:?} size={wrong} strict={strict}");
+                let mut volumes = right.clone();
+                let last = volumes.len() - 1;
+                set_size(&mut volumes[last], Size::Known(wrong));
+                let options = ArchiveReadOptions::new().with_strict_member_sizes(strict);
+                // Damage in a volume is no reason for headers to disagree.
+                let mut damaged = volumes.clone();
+                let middle = damaged[1].len() / 2;
+                damaged[1][middle] ^= 1;
+                for volumes in [volumes, damaged] {
+                    let error = root(weigh(&volumes, Checksum::Right, options).0);
+                    assert!(
+                        matches!(error, Some(rars::Error::InvalidHeader(_))),
+                        "{case}: {error:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Damage can end a stream early, which says nothing about the size.
+#[test]
+fn a_damaged_set_from_stdin_is_never_taken_for_one_of_a_wrong_size() {
+    let data = compressible(20_000);
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let whole = from_stdin(build_set(version, false, &data));
+        let packed: Vec<_> = parse(&whole)
+            .iter()
+            .map(|archive| match archive {
+                Archive::Rar15To40(archive) => archive.files().next().unwrap().packed_range.clone(),
+                Archive::Rar50Plus(archive) => {
+                    archive.files().next().unwrap().block.data_range.clone()
+                }
+                _ => unreachable!("only RAR 2.9 and RAR 5 are under test"),
+            })
+            .collect();
+        let options = ArchiveReadOptions::new().with_strict_member_sizes(true);
+        for (try_, random) in xorshift(4 * 200, 0x51ed_270b).chunks(4).enumerate() {
+            let random = u32::from_le_bytes(random.try_into().unwrap()) as usize;
+            let volume = random % whole.len();
+            let at = packed[volume].start + (random >> 8) % packed[volume].len();
+            let mut volumes = whole.clone();
+            volumes[volume][at] ^= 1 << (try_ % 8);
+            let case = format!("{version:?} volume {volume} byte {at} bit {}", try_ % 8);
+            let (error, written) = weigh(&volumes, Checksum::Right, options);
+            let Some(error) = error else {
+                assert_eq!(written, data, "{case}");
+                continue;
+            };
+            assert!(
+                !matches!(error.root_cause(), rars::Error::MemberEndedEarly { .. }),
                 "{case}: {error}"
             );
+            // The last volume has only the checksum of the whole member.
+            let named = error.contexts().any(
+                |context| matches!(context, rars::Error::InVolume { index, .. } if *index == volume),
+            );
+            assert_eq!(named, volume + 1 < volumes.len(), "{case}: {error}");
         }
     }
 }

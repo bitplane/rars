@@ -4,8 +4,8 @@ use crate::output_limit::OutputBudget;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::stored_copy::CopyError;
 use crate::volume_extract::{
-    check_decoded_size, settle_split, LazyChain, SharedWalk, SplitFailure, SplitFormat, VolumeEnd,
-    VolumeFeed,
+    explanation, reread, settle_split, weigh_unsized, LazyChain, SharedWalk, SplitFailure,
+    SplitFormat, VolumeEnd, VolumeFeed,
 };
 use std::ops::Range;
 
@@ -153,9 +153,11 @@ fn extract_split_walk(
                         &mut writer,
                         &allowance,
                     )
-                    .map_err(|error| match walk.explanation(&error) {
-                        Some(explained) => first.entry_error("extracting", explained),
-                        None => error,
+                    .map_err(|error| {
+                        match explanation(&error, || walk.checksum_error()) {
+                            Some(explained) => first.entry_error("extracting", explained),
+                            None => error,
+                        }
                     });
                 }
                 let result = {
@@ -173,18 +175,18 @@ fn extract_split_walk(
                         let last = shared.last_header()?;
                         if lazy {
                             // Decoded to its stream's end-of-file marker.
-                            return check_decoded_size(last.unp_size, Some(decoded.len))
-                                .and_then(|()| last.crc_result(decoded.crc, password));
+                            return weigh_unsized(
+                                last.unp_size,
+                                Some(decoded.len),
+                                last.crc_result(decoded.crc, password),
+                                |_| last.decoded_result(decoded, password),
+                            );
                         }
                         last.decoded_result(decoded, password)
                     })
                 };
                 result.map_err(|error| {
-                    let error = match error {
-                        // The member's own CRC matched, whatever its fragments' say.
-                        Error::MemberEndedEarly { .. } => error,
-                        error => walk.explain(error),
-                    };
+                    let error = explanation(&error, || walk.checksum_error()).unwrap_or(error);
                     first.entry_error("extracting", error)
                 })
             })
@@ -341,8 +343,11 @@ fn write_unsized_stored(
     );
     let copied = write_error_first(copied)?;
     let last = walk.finish()?.clone();
-    let copied = copied?;
-    check_decoded_size(last.unp_size, Some(copied))?;
+    if copied? != last.unp_size {
+        return Err(Error::InvalidHeader(
+            "RAR 1.5 split stored file has wrong reassembled size",
+        ));
+    }
     last.crc_result(crc.finish(), None)
         .map_err(|error| last.entry_error("extracting", error))
 }
@@ -411,19 +416,6 @@ impl Fragment {
                 .then_some(file.file_crc)
                 .filter(|&crc| crc != u32::MAX),
         }
-    }
-
-    /// The CRC32 of its packed data, when its volume can still be read.
-    fn actual_crc(&self) -> Option<u32> {
-        let mut crc = Crc32::new();
-        let mut sink = CrcWriter {
-            inner: &mut std::io::sink(),
-            crc: &mut crc,
-        };
-        self.source
-            .copy_range_to(self.range.clone(), &mut sink)
-            .ok()
-            .map(|()| crc.finish())
     }
 }
 
@@ -501,29 +493,6 @@ impl SplitFormat for Archive {
 }
 
 impl SplitWalk<'_, '_, '_> {
-    /// Turns a failed member's error into the checksum mismatch of the
-    /// fragment whose packed data disagrees with its header, if one does.
-    /// Sink and reader I/O, limits, cancellation and headers that contradict
-    /// each other keep their own meaning.
-    fn explain(&self, error: Error) -> Error {
-        self.explanation(&error).unwrap_or(error)
-    }
-
-    /// The fragment checksum mismatch [`Self::explain`] gives for `error`.
-    fn explanation(&self, error: &Error) -> Option<Error> {
-        if matches!(
-            error.kind(),
-            crate::ErrorKind::Io
-                | crate::ErrorKind::ResourceLimit
-                | crate::ErrorKind::Cancelled
-                | crate::ErrorKind::UnsupportedFeature
-        ) || matches!(error.root_cause(), Error::InvalidHeader(_))
-        {
-            return None;
-        }
-        self.checksum_error()
-    }
-
     /// Re-reads every fragment that carries a CRC32 of its own packed data
     /// and reports the first that disagrees.
     ///
@@ -531,15 +500,25 @@ impl SplitWalk<'_, '_, '_> {
     /// fragment CRC32 that says something other than what is there does not
     /// stop a member that decodes to its own checksum. A volume the caller
     /// has since removed is skipped.
-    fn checksum_error(&self) -> Option<Error> {
-        self.suspects().iter().find_map(|fragment| {
-            let expected = fragment.crc?;
-            let actual = fragment.actual_crc()?;
-            (actual != expected).then(|| Error::InVolume {
-                index: fragment.volume,
-                source: Box::new(Error::Crc32Mismatch { expected, actual }),
-            })
-        })
+    fn checksum_error(&self) -> Result<Option<Error>> {
+        for fragment in self.suspects() {
+            let Some(expected) = fragment.crc else {
+                continue;
+            };
+            let mut crc = Crc32::new();
+            let range = fragment.range.clone();
+            let read = reread(&fragment.source, range, &self.options, |bytes| {
+                crc.update(bytes)
+            })?;
+            let actual = crc.finish();
+            if read && actual != expected {
+                return Ok(Some(Error::InVolume {
+                    index: fragment.volume,
+                    source: Box::new(Error::Crc32Mismatch { expected, actual }),
+                }));
+            }
+        }
+        Ok(None)
     }
 }
 

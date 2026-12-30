@@ -3,7 +3,8 @@ use crate::output_limit::OutputBudget;
 use crate::rar50::FHFL_UNP_SIZE_UNKNOWN;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::volume_extract::{
-    check_decoded_size, settle_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
+    explanation, reread, settle_split, weigh_unsized, LazyChain, SplitFailure, SplitFormat,
+    VolumeEnd, VolumeFeed,
 };
 use std::ops::Range;
 
@@ -148,14 +149,7 @@ fn extract_split_walk(
                     &mut writer,
                     &allowance,
                 )
-                .map_err(|error| {
-                    if error.kind() == crate::ErrorKind::Io {
-                        error
-                    } else {
-                        walk.checksum_error().unwrap_or(error)
-                    }
-                })
-                .map_err(|error| first.entry_error("extracting", error));
+                .map_err(|error| first.entry_error("extracting", walk.explain(error)));
             }
             session.write_lazy_split_to(first, walk, first_reader, decryptor.as_ref(), writer)
         })
@@ -342,10 +336,9 @@ impl DecoderSession<'_> {
             }
         };
         let checked = walk.finish().map(|last| {
-            last.ended_early_result(
-                &self.decoder,
-                last.verify_integrity_with_keys(&data, decryptor.map(|decryptor| &decryptor.keys)),
-            )
+            let verified =
+                last.verify_integrity_with_keys(&data, decryptor.map(|decryptor| &decryptor.keys));
+            last.decoded_result(&self.decoder, verified)
         });
         let verified = match checked {
             Ok(Ok(())) => Ok(()),
@@ -354,9 +347,7 @@ impl DecoderSession<'_> {
                 write(writer, &data)?;
                 return Err(first.entry_error("verifying", error));
             }
-            Ok(Err(error)) => {
-                Err(first.entry_error("verifying", walk.checksum_error().unwrap_or(error)))
-            }
+            Ok(Err(error)) => Err(first.entry_error("verifying", walk.explain(error))),
             Err(error) => Err(first.entry_error("decoding", error)),
         };
         // Salvage writes the member even when it fails, then its error.
@@ -405,33 +396,16 @@ impl DecoderSession<'_> {
         let result = decoded
             .and_then(|()| walk.finish())
             .and_then(|last| {
+                let verified = sums.verify(last, decryptor);
                 if size_unknown {
-                    check_decoded_size(
-                        last.unpacked_size,
-                        decoder.ended_early().map(|decoded| decoded as u64),
-                    )?;
-                    return sums.verify(last, decryptor);
+                    let decoded = decoder.ended_early().map(|decoded| decoded as u64);
+                    return weigh_unsized(last.unpacked_size, decoded, verified, |verified| {
+                        last.ended_early_result(&decoder, verified)
+                    });
                 }
-                last.ended_early_result(&decoder, sums.verify(last, decryptor))
+                last.decoded_result(&decoder, verified)
             })
-            .map_err(|error| match error {
-                // Sink/reader I/O and the intentional filter limit must retain their
-                // own meaning. Fragment diagnostics are for decode/integrity failure.
-                error
-                    if matches!(
-                        error.kind(),
-                        crate::ErrorKind::Io
-                            | crate::ErrorKind::ResourceLimit
-                            | crate::ErrorKind::Cancelled
-                            | crate::ErrorKind::UnsupportedFeature
-                    ) =>
-                {
-                    error
-                }
-                // The member's own checksum matched, whatever its fragments' say.
-                Error::MemberEndedEarly { .. } if !size_unknown => error,
-                error => walk.checksum_error().unwrap_or(error),
-            });
+            .map_err(|error| walk.explain(error));
         // A failed member's history is kept for a caller that goes past it.
         self.decoder = decoder;
         result
@@ -473,21 +447,7 @@ impl DecoderSession<'_> {
         // sits in is read to its end, so the reader's own check never fires and
         // the member fails as "truncated" instead. Checking the fragments here
         // turns that into the checksum mismatch it is.
-        match decoded {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    crate::ErrorKind::ResourceLimit
-                        | crate::ErrorKind::Cancelled
-                        | crate::ErrorKind::Io
-                        | crate::ErrorKind::UnsupportedFeature
-                ) =>
-            {
-                Err(error)
-            }
-            Err(error) => Err(walk.checksum_error().unwrap_or(error)),
-            decoded => decoded,
-        }
+        decoded.map_err(|error| walk.explain(error))
     }
 }
 
@@ -496,14 +456,6 @@ pub(crate) struct Fragment {
     source: ArchiveSource,
     range: Range<usize>,
     check: Option<FragmentCheck>,
-}
-
-impl Fragment {
-    fn feed(&self, update: impl FnMut(&[u8])) -> bool {
-        self.source
-            .copy_range_to(self.range.clone(), &mut UpdateSink(update))
-            .is_ok()
-    }
 }
 
 /// WinRAR's `-htb` volumes drop the CRC32 and keep only a hash record.
@@ -593,6 +545,10 @@ impl SplitFormat for Archive {
 }
 
 impl SplitWalk<'_, '_, '_> {
+    fn explain(&self, error: Error) -> Error {
+        explanation(&error, || self.checksum_error()).unwrap_or(error)
+    }
+
     /// Re-reads every fragment that carries a checksum over its own stored
     /// bytes and reports the first that disagrees.
     ///
@@ -602,7 +558,7 @@ impl SplitWalk<'_, '_, '_> {
     /// 7.12 both extract those. Reading the set a second time to explain a
     /// failure is worth it; refusing a member that would have come out intact
     /// is not. A volume the caller has since removed is skipped.
-    pub(super) fn checksum_error(&self) -> Option<Error> {
+    pub(super) fn checksum_error(&self) -> Result<Option<Error>> {
         let last = self.fragments.len().saturating_sub(1);
         for (index, fragment) in self.suspects().iter().enumerate() {
             if index == last && !self.split_after {
@@ -611,10 +567,11 @@ impl SplitWalk<'_, '_, '_> {
             let Some(check) = &fragment.check else {
                 continue;
             };
+            let (data, range) = (&fragment.source, fragment.range.clone());
             let source = match check {
                 FragmentCheck::Crc32(expected) => {
                     let mut crc = Crc32::new();
-                    if !fragment.feed(|buf| crc.update(buf)) {
+                    if !reread(data, range, &self.options, |buf| crc.update(buf))? {
                         continue;
                     }
                     let actual = crc.finish();
@@ -628,18 +585,19 @@ impl SplitWalk<'_, '_, '_> {
                 }
                 FragmentCheck::Blake2sp(expected) => {
                     let mut hash = blake2sp::Hasher::new();
-                    if !fragment.feed(|buf| hash.update(buf)) || hash.finalize() == *expected {
+                    let read = reread(data, range, &self.options, |buf| hash.update(buf))?;
+                    if !read || hash.finalize() == *expected {
                         continue;
                     }
                     Error::HashMismatch { hash_type: 0 }
                 }
             };
-            return Some(Error::InVolume {
+            return Ok(Some(Error::InVolume {
                 index: fragment.volume,
                 source: Box::new(source),
-            });
+            }));
         }
-        None
+        Ok(None)
     }
 }
 

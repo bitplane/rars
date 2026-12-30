@@ -293,13 +293,13 @@ impl FileHeader {
 
     /// Under salvage, a member whose stream went on past its declared size
     /// delivered only those bytes, whatever its checksum says.
-    fn salvaged_result(&self, decoder: &ReaderState, result: Result<()>) -> Result<()> {
+    fn decoded_result(&self, decoder: &ReaderState, verified: Result<()>) -> Result<()> {
         if decoder.ran_past() {
             return Err(Error::MemberRanPastDeclaredSize {
                 declared: self.unpacked_size,
             });
         }
-        result
+        self.ended_early_result(decoder, verified)
     }
 
     pub(super) fn verify_integrity_with_keys(
@@ -1633,12 +1633,9 @@ impl<'a> DecoderSession<'a> {
                 return Err(file.entry_error("decoding", error));
             }
         };
-        let verified = file.salvaged_result(
+        let verified = file.decoded_result(
             &self.decoder,
-            file.ended_early_result(
-                &self.decoder,
-                file.verify_integrity_with_keys(&decoded.data, decoded.keys.as_ref()),
-            ),
+            file.verify_integrity_with_keys(&decoded.data, decoded.keys.as_ref()),
         );
         // A whole member that strict sizes fail is still written, and
         // salvage writes every member.
@@ -1681,10 +1678,7 @@ impl<'a> DecoderSession<'a> {
             None,
             writer,
         );
-        let result = file.salvaged_result(
-            &streaming_decoder,
-            file.ended_early_result(&streaming_decoder, result),
-        );
+        let result = file.decoded_result(&streaming_decoder, result);
         // A failed member's history is kept for a caller that goes past it.
         self.decoder = streaming_decoder;
         result.map_err(|error| file.entry_error("decoding", error))
@@ -1853,20 +1847,6 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-/// Feeds what it is given to a running checksum and keeps none of it.
-struct UpdateSink<F: FnMut(&[u8])>(F);
-
-impl<F: FnMut(&[u8])> Write for UpdateSink<F> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        (self.0)(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 pub(crate) fn packed_bytes(bytes: &[u8]) -> impl Read + '_ {
     PackedReader::Plain(LazyChain::bytes(bytes))
 }
@@ -1921,22 +1901,6 @@ impl<R: Read> Rar50DecryptingReader<R> {
 
 #[cfg(all(test, feature = "write"))]
 mod tests {
-    #[test]
-    fn checksum_sink_flush_preserves_accumulated_checksum() {
-        let mut crc = Crc32::new();
-        {
-            let mut sink = UpdateSink(|buf: &[u8]| crc.update(buf));
-            sink.flush().unwrap();
-            assert_eq!(sink.write(b"").unwrap(), 0);
-            assert_eq!(sink.write(b"a").unwrap(), 1);
-            sink.flush().unwrap();
-            sink.write_all(b"bc").unwrap();
-            sink.flush().unwrap();
-            sink.flush().unwrap();
-        }
-        assert_eq!(crc.finish(), 0x3524_41c2);
-    }
-
     #[test]
     fn compressed_split_reader_releases_each_refused_allocation() {
         let volumes = [
@@ -2644,7 +2608,7 @@ mod tests {
                         if first_kind == 2 {
                             let _ = std::fs::remove_file(&missing);
                         }
-                        Ok(walk.checksum_error())
+                        walk.checksum_error()
                     },
                 )
                 .unwrap()
