@@ -1,6 +1,7 @@
 use super::files::{once_gone, remove_if_present};
 use super::ranges::RangeSet;
-use super::{MappedMember, MemberId, Shared, VolumeId};
+use super::set_state::Member as Standing;
+use super::{MappedMember, MemberId, MemberState, MemberStatus, Shared, VolumeId};
 use crate::crc32::crc32_combine;
 use crate::output_staging::with_create_mode;
 use crate::volume_map::MemberPart;
@@ -8,53 +9,61 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A member's output, by its generation.
 pub(super) type Target = (MemberId, u64);
 
-/// The members a mapped set knows, and the output of each. It knows nothing of where their bytes
-/// come from, or of where an output goes once it is verified.
+/// The members a mapped set knows, and the output of each. Its caller reads the volumes, and puts
+/// a verified output in its place.
 #[derive(Default)]
 pub(super) struct Outputs {
-    pub(super) known: Vec<MappedMember>,
-    pub(super) by_id: HashMap<MemberId, usize>,
-    pub(super) by_member: BTreeMap<MemberId, Output>,
+    known: Vec<MappedMember>,
+    by_id: HashMap<MemberId, usize>,
+    by_member: BTreeMap<MemberId, Output>,
     // Members whose temporary name has been looked for, so a restart finds their outputs.
-    pub(super) looked: HashSet<MemberId>,
+    looked: HashSet<MemberId>,
 }
 
 #[derive(Default)]
-pub(super) struct Output {
-    pub(super) path: Option<PathBuf>,
-    pub(super) file: Option<Arc<File>>,
+struct Output {
+    path: Option<PathBuf>,
+    file: Option<Arc<File>>,
     // Where `extract_rest` put the member, which its volumes read back from and nothing here removes.
-    pub(super) extracted: Option<PathBuf>,
-    pub(super) written: RangeSet,
+    extracted: Option<PathBuf>,
+    written: RangeSet,
     // The CRC32 of each write by member offset, while no two overlap.
-    pub(super) crcs: Option<BTreeMap<u64, (u64, u32)>>,
-    pub(super) checked_parts: usize,
+    crcs: Option<BTreeMap<u64, (u64, u32)>>,
+    checked_parts: usize,
     // The parts that failed their CRC32, and whether each was written to since.
-    pub(super) bad_parts: Vec<(MemberPart, bool)>,
-    pub(super) state: OutputState,
+    bad_parts: Vec<(MemberPart, bool)>,
+    state: OutputState,
     // Written to while it was being verified.
-    pub(super) dirty: bool,
+    dirty: bool,
     // Whole, and failed to verify. A repair takes many writes, so none of them verifies it again.
-    pub(super) refused: Option<Failure>,
+    refused: Option<Failure>,
     // Written to since it was refused.
-    pub(super) recheck: bool,
+    recheck: bool,
     // Writes holding its file between opening it and recording what they wrote.
-    pub(super) writers: usize,
+    writers: usize,
     // Reserved up to here, or left by an earlier run; `u64::MAX` stops retrying a failure.
-    pub(super) reserved: u64,
+    reserved: u64,
     // How many before it were given up as misplaced, or looked for in place, so a write that began into one of those holds its bytes again.
-    pub(super) generation: u64,
+    generation: u64,
 }
 
 impl Output {
+    // Where it is, once it is in place.
+    fn place(&self) -> Option<&Path> {
+        match &self.state {
+            OutputState::Done(path) => path.as_deref(),
+            _ => None,
+        }
+    }
+
     // Whether it failed by its parts alone, not having been verified whole.
-    pub(super) fn is_waiting_for_parts(&self) -> bool {
+    fn is_waiting_for_parts(&self) -> bool {
         self.state == OutputState::Failed(Failure::Damaged)
             && self.refused.is_none()
             && !self.bad_parts.is_empty()
@@ -108,15 +117,17 @@ pub(super) enum OutputState {
 pub(super) struct Staging {
     pub(super) path: PathBuf,
     pub(super) create_mode: u32,
-    /// How many bytes of it there is to be room for.
+    /// The bytes of it its volumes have room for, to reserve.
     pub(super) covered: u64,
 }
 
 /// An output's file, with a write to it counted.
 pub(super) struct Opened {
     pub(super) file: Arc<File>,
-    /// Whether anything had been written of the member, where the file is a new one without it.
-    pub(super) lost: Option<bool>,
+    /// Whether the file had to be made, so that nothing is written of the member.
+    pub(super) is_new: bool,
+    /// Whether anything had been, before that.
+    pub(super) had_any: bool,
 }
 
 /// What an output was when it was given up, or is if it is in place and stays.
@@ -132,11 +143,38 @@ pub(super) struct Former {
 pub(super) struct Noted {
     /// The volumes of the parts it completed that fail their CRC32.
     pub(super) bad: Vec<VolumeId>,
-    /// Whether it gave the member all its bytes, which are now to be verified.
-    pub(super) is_whole: bool,
+    /// Whether the member is to be verified now.
+    pub(super) is_to_verify: bool,
+}
+
+/// A member that is to be verified, with its output as it was then.
+pub(super) struct Check {
+    pub(super) member: MappedMember,
+    pub(super) file: Option<Arc<File>>,
+    pub(super) crcs: Option<BTreeMap<u64, (u64, u32)>>,
+    pub(super) output: Target,
 }
 
 impl Outputs {
+    pub(super) fn known(&self) -> &[MappedMember] {
+        &self.known
+    }
+
+    pub(super) fn set_known(&mut self, known: Vec<MappedMember>) {
+        self.known = known;
+        self.by_id = self
+            .known
+            .iter()
+            .enumerate()
+            .map(|(index, member)| (member.id, index))
+            .collect();
+    }
+
+    /// The members after `member`, which has to be known.
+    pub(super) fn after(&self, member: MemberId) -> &[MappedMember] {
+        &self.known[self.by_id[&member] + 1..]
+    }
+
     pub(super) fn member(&self, member: MemberId) -> Option<&MappedMember> {
         self.by_id.get(&member).map(|&index| &self.known[index])
     }
@@ -172,23 +210,33 @@ impl Outputs {
         })
     }
 
-    /// The generation of `member`'s output.
     pub(super) fn generation(&self, member: MemberId) -> u64 {
         let output = self.by_member.get(&member);
         output.map_or(0, |output| output.generation)
     }
 
     pub(super) fn is_current(&self, (member, generation): Target) -> bool {
-        self.by_member
-            .get(&member)
-            .map_or(0, |output| output.generation)
-            == generation
+        self.generation(member) == generation
     }
 
-    pub(super) fn is(&self, member: MemberId, state: &OutputState) -> bool {
+    fn is(&self, member: MemberId, state: &OutputState) -> bool {
         self.by_member
             .get(&member)
             .is_some_and(|output| output.state == *state)
+    }
+
+    pub(super) fn is_looking(&self, member: MemberId) -> bool {
+        self.is(member, &OutputState::Looking)
+    }
+
+    pub(super) fn is_linking(&self, member: MemberId) -> bool {
+        self.is(member, &OutputState::Linking)
+    }
+
+    #[cfg(not(feature = "encryption"))]
+    pub(super) fn is_failed(&self, member: MemberId) -> bool {
+        let output = self.by_member.get(&member);
+        output.is_some_and(|output| matches!(output.state, OutputState::Failed(_)))
     }
 
     pub(super) fn is_done(&self, member: MemberId) -> bool {
@@ -214,6 +262,124 @@ impl Outputs {
         path.map(|path| File::open(path).map(Arc::new)).transpose()
     }
 
+    /// How each member stands, for the state of the set.
+    pub(super) fn standings(&self) -> impl Iterator<Item = Standing> + '_ {
+        self.known.iter().map(|member| {
+            let Some(output) = self.by_member.get(&member.id) else {
+                return Standing::Lacking;
+            };
+            match output.state {
+                OutputState::Done(_) => Standing::InPlace,
+                OutputState::Looking | OutputState::Verifying => Standing::Pending,
+                // A write may be bringing the last of it.
+                OutputState::Writing if output.writers > 0 => Standing::Pending,
+                OutputState::Writing => Standing::Lacking,
+                OutputState::Linking => Standing::Link,
+                OutputState::Failed(Failure::Damaged) => Standing::Damaged,
+                OutputState::Failed(Failure::Locked) => Standing::Locked,
+                OutputState::Failed(Failure::Unplaced) => Standing::Unplaced,
+            }
+        })
+    }
+
+    pub(super) fn statuses(&self, position: impl Fn(VolumeId) -> Option<u64>) -> Vec<MemberStatus> {
+        self.known
+            .iter()
+            .map(|member| {
+                let output = self.by_member.get(&member.id);
+                let state = match output.map(|output| &output.state) {
+                    Some(OutputState::Done(path)) => MemberState::Verified(path.clone()),
+                    Some(OutputState::Failed(_)) => MemberState::Failed,
+                    _ => MemberState::Writing,
+                };
+                MemberStatus {
+                    member: member.clone(),
+                    written: output.map_or(0, |output| output.written.len()),
+                    temporary: output
+                        .filter(|output| !matches!(output.state, OutputState::Done(_)))
+                        .and_then(|output| output.path.clone()),
+                    volume_position: position(member.id.volume()),
+                    state,
+                }
+            })
+            .collect()
+    }
+
+    /// The path of each output in place, even of a member no longer known.
+    pub(super) fn places(&self) -> impl Iterator<Item = &Path> {
+        self.by_member.values().filter_map(Output::place)
+    }
+
+    pub(super) fn place_of(&self, member: MemberId) -> Option<&Path> {
+        self.by_member.get(&member)?.place()
+    }
+
+    #[cfg(feature = "encryption")]
+    pub(super) fn written(&self, member: MemberId) -> Vec<Range<u64>> {
+        let output = self.by_member.get(&member);
+        output.map_or_else(Vec::new, |output| output.written.ranges())
+    }
+
+    #[cfg(feature = "encryption")]
+    pub(super) fn has_written(&self, member: MemberId) -> bool {
+        let output = self.by_member.get(&member);
+        output.is_some_and(|output| !output.written.is_empty())
+    }
+
+    /// Notes that `member` is in place at `path`, or left out.
+    pub(super) fn set_done(&mut self, member: MemberId, path: Option<PathBuf>) {
+        self.by_member.entry(member).or_default().state = OutputState::Done(path);
+    }
+
+    pub(super) fn set_failed(&mut self, member: MemberId, failure: Failure) {
+        self.by_member.entry(member).or_default().state = OutputState::Failed(failure);
+    }
+
+    /// Has `member`, which has all it needs, wait for the members its link may name.
+    pub(super) fn link_later(&mut self, member: MemberId) {
+        let output = self.by_member.entry(member).or_default();
+        output.file = None;
+        output.state = OutputState::Linking;
+    }
+
+    /// Notes that `extract_rest` put `member` at `path`, to be read from there, and deletes its own output.
+    pub(super) fn set_extracted(
+        &mut self,
+        member: MemberId,
+        path: Option<PathBuf>,
+    ) -> io::Result<()> {
+        let output = self.by_member.entry(member).or_default();
+        output.file = None;
+        output.extracted = path;
+        if let Some(path) = output.path.take() {
+            remove_if_present(&path)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn close_file(&mut self, member: MemberId) {
+        self.by_member.entry(member).or_default().file = None;
+    }
+
+    pub(super) fn close_files(&mut self) {
+        for output in self.by_member.values_mut() {
+            output.file = None;
+        }
+    }
+
+    /// Deletes the data of links, which their volumes read back from until the journals go.
+    pub(super) fn remove_link_data(&mut self) -> io::Result<()> {
+        for member in self.known.iter().filter(|member| member.is_link) {
+            if let Some(output) = self.by_member.get_mut(&member.id) {
+                output.file = None;
+                if let Some(path) = &output.path {
+                    remove_if_present(path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Opens `member`'s output for a write; `None` once it is in place, or when it is missing and
     /// not to `create`. Only one that is not open yet asks for its `staging`.
     pub(super) fn open(
@@ -231,7 +397,8 @@ impl Outputs {
                 output.writers += 1;
                 return Ok(Some(Opened {
                     file: Arc::clone(file),
-                    lost: None,
+                    is_new: false,
+                    had_any: false,
                 }));
             }
         }
@@ -275,7 +442,7 @@ impl Outputs {
             let _ = shared.mark_sparse(&file);
         }
         // What was written went with the one before it, if that is gone.
-        let lost = created.then(|| self.forget_written(member));
+        let had_any = created && self.forget_written(member);
         let output = self.by_member.entry(member).or_default();
         if output.written.is_empty() {
             output.crcs = Some(BTreeMap::new());
@@ -290,7 +457,11 @@ impl Outputs {
         }
         output.path = Some(path);
         output.writers += 1;
-        Ok(Some(Opened { file, lost }))
+        Ok(Some(Opened {
+            file,
+            is_new: created,
+            had_any,
+        }))
     }
 
     /// Forgets what was written of a member whose output is gone; whether there was any.
@@ -302,7 +473,7 @@ impl Outputs {
         had_any
     }
 
-    /// Reserves space for what more there is room for of the members still being written.
+    /// Reserves more space for members still being written, up to what `covered` gives for each.
     pub(super) fn grow_reservations(
         &mut self,
         shared: &Shared,
@@ -348,8 +519,8 @@ impl Outputs {
         former
     }
 
-    /// The members no output of an earlier run has been looked for yet.
-    pub(super) fn unseen(&self) -> Vec<MemberId> {
+    /// The members whose output from an earlier run has not been looked for yet.
+    pub(super) fn not_looked_for(&self) -> Vec<MemberId> {
         self.known
             .iter()
             .map(|member| member.id)
@@ -357,16 +528,20 @@ impl Outputs {
             .collect()
     }
 
-    /// How many members an output of an earlier run has been looked for of.
-    pub(super) fn looked_for(&self) -> usize {
+    /// How many members have had an earlier run's output looked for.
+    pub(super) fn looked_for_count(&self) -> usize {
         self.looked.len()
     }
 
-    pub(super) fn has(&self, member: MemberId) -> bool {
+    pub(super) fn is_looked_for(&self, member: MemberId) -> bool {
+        self.looked.contains(&member)
+    }
+
+    pub(super) fn has_output(&self, member: MemberId) -> bool {
         self.by_member.contains_key(&member)
     }
 
-    /// Whether a file where `member` goes could be it, so that it is worth reading.
+    /// Whether to look for a file where `member` goes. One that has an output is noted as looked for.
     pub(super) fn is_to_look_for(&mut self, member: MemberId) -> bool {
         // Looked at again once its last part, and so its checksum, is known.
         let mapped = &self.known[self.by_id[&member]];
@@ -397,11 +572,11 @@ impl Outputs {
         (member, output.generation)
     }
 
-    /// Ends a look at the file where `member` goes, which is all `whole` bytes of it if it is it.
-    pub(super) fn end_look(&mut self, member: MemberId, whole: Option<u64>) {
+    /// Ends a look at the file where `member` goes; `found` is its size if it is that member's.
+    pub(super) fn end_look(&mut self, member: MemberId, found: Option<u64>) {
         let output = self.by_member.entry(member).or_default();
         *output = output.successor();
-        if let Some(size) = whole {
+        if let Some(size) = found {
             output.written.insert(0..size);
         }
         self.looked.insert(member);
@@ -490,13 +665,13 @@ impl Outputs {
                 output.recheck = true;
             } else {
                 output.state = OutputState::Verifying;
-                noted.is_whole = true;
+                noted.is_to_verify = true;
             }
         }
         noted
     }
 
-    // The members that have all their bytes and are to be verified, from now on.
+    /// Takes the members that have all their bytes, which count as being verified from now on.
     pub(super) fn take_whole(&mut self) -> Vec<MemberId> {
         let complete: Vec<MemberId> = self
             .known
@@ -559,7 +734,29 @@ impl Outputs {
         again
     }
 
-    // Whether nothing came in the way while the lock was let go, or else whether it is to be verified again now.
+    /// `member` as it is to be verified now. What is written to it from here on has it verified again.
+    pub(super) fn start_check(&mut self, member: MemberId) -> Option<Check> {
+        let mapped = self.member(member)?.clone();
+        let output = self.by_member.entry(member).or_default();
+        output.dirty = false;
+        Some(Check {
+            member: mapped,
+            file: output.file.clone(),
+            crcs: output.crcs.clone(),
+            output: (member, output.generation),
+        })
+    }
+
+    /// Ends a check whose outcome is noted, so that a member it failed waits for a repair.
+    pub(super) fn end_check(&mut self, member: MemberId) {
+        let output = self.by_member.entry(member).or_default();
+        output.refused = match output.state {
+            OutputState::Failed(failure) => Some(failure),
+            _ => None,
+        };
+    }
+
+    /// Whether the check of `target` still holds, or else the member to verify again now.
     pub(super) fn still_verifying(&mut self, target: Target) -> Result<(), Option<MemberId>> {
         let output = self.by_member.entry(target.0).or_default();
         if output.generation != target.1 {
@@ -581,6 +778,27 @@ impl Outputs {
             return Err(None);
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "write"))]
+impl Outputs {
+    pub(super) fn stand_as(&mut self, member: MemberId, state: OutputState, writers: usize) {
+        let output = self.by_member.get_mut(&member).unwrap();
+        (output.state, output.writers) = (state, writers);
+    }
+
+    #[cfg(all(unix, feature = "encryption"))]
+    pub(super) fn set_files(&mut self, file: impl Fn(&Path) -> Option<File>) {
+        for output in self.by_member.values_mut() {
+            output.file = file(output.path.as_ref().unwrap()).map(Arc::new);
+        }
+    }
+
+    pub(super) fn first_written(&self) -> (PathBuf, u64) {
+        let output = self.by_member.values().next().unwrap();
+        let path = output.path.clone().unwrap();
+        (path, output.written.ranges()[0].start)
     }
 }
 
@@ -607,7 +825,7 @@ pub(super) fn contents_len(member: &MappedMember) -> u64 {
     }
 }
 
-pub(super) fn is_complete(member: &MappedMember, output: Option<&Output>) -> bool {
+fn is_complete(member: &MappedMember, output: Option<&Output>) -> bool {
     if !member.ends {
         return false;
     }
@@ -619,7 +837,7 @@ pub(super) fn is_complete(member: &MappedMember, output: Option<&Output>) -> boo
 }
 
 // The next fully written part whose CRC32 fails, checking each part once.
-pub(super) fn failed_part(member: &MappedMember, output: &mut Output) -> Option<MemberPart> {
+fn failed_part(member: &MappedMember, output: &mut Output) -> Option<MemberPart> {
     let crcs = output.crcs.as_ref()?;
     while let Some(part) = member.parts.get(output.checked_parts) {
         let range = part.offset..part.offset + part.len;

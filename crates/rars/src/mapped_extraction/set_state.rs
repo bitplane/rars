@@ -1,5 +1,5 @@
 use super::set_walk::SetHeaders;
-use super::{Failure, OutputState, State};
+use super::State;
 use crate::volume_map::{StopReason, VolumeId};
 use std::ops::Range;
 
@@ -140,22 +140,7 @@ impl Facts for State {
     }
 
     fn members(&self) -> impl Iterator<Item = Member> {
-        self.outputs.known.iter().map(|member| {
-            let Some(output) = self.outputs.by_member.get(&member.id) else {
-                return Member::Lacking;
-            };
-            match output.state {
-                OutputState::Done(_) => Member::InPlace,
-                OutputState::Looking | OutputState::Verifying => Member::Pending,
-                // A write may be bringing the last of it.
-                OutputState::Writing if output.writers > 0 => Member::Pending,
-                OutputState::Writing => Member::Lacking,
-                OutputState::Linking => Member::Link,
-                OutputState::Failed(Failure::Damaged) => Member::Damaged,
-                OutputState::Failed(Failure::Locked) => Member::Locked,
-                OutputState::Failed(Failure::Unplaced) => Member::Unplaced,
-            }
-        })
+        self.outputs.standings()
     }
 
     fn ends(&self) -> bool {

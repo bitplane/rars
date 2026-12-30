@@ -15,8 +15,8 @@ use files::{
 };
 use ledger::{Age, Claim, Landing, Ledger, Record, Run, Slot};
 use outputs::{
-    combined, contents_len, is_declared_size, total_len, Failure, Former, Noted, OutputState,
-    Outputs, Staging, Target,
+    combined, contents_len, is_declared_size, total_len, Check, Failure, Former, Noted, Outputs,
+    Staging, Target,
 };
 use ranges::RangeSet;
 use rebuilt::Group;
@@ -807,12 +807,7 @@ impl MappedExtraction {
             });
             // Done, so a late write into its range no longer opens an output.
             state.done(member, None);
-            let output = state.outputs.by_member.entry(member).or_default();
-            output.file = None;
-            output.extracted = extracted;
-            if let Some(path) = output.path.take() {
-                remove_if_present(&path)?;
-            }
+            state.outputs.set_extracted(member, extracted)?;
         }
         let given = walk.given.iter().map(|&(id, _)| id).collect();
         let changed = state.map.keep_only(&given);
@@ -882,9 +877,7 @@ impl MappedExtraction {
             state.phase = Phase::Removed;
         }
         state.remove_rest(&self.shared)?;
-        for output in state.outputs.by_member.values_mut() {
-            output.file = None;
-        }
+        state.outputs.close_files();
         state.remove_temporaries(&self.shared, |_| true)?;
         for volume in &mut state.volumes {
             volume.ledger.remove()?;
@@ -1317,7 +1310,7 @@ impl Shared {
                     "the volume map has not stopped for good",
                 ));
             }
-            for member in &state.outputs.known {
+            for member in state.outputs.known() {
                 by_volume
                     .entry(member.id.volume())
                     .or_default()
@@ -1586,9 +1579,7 @@ impl Shared {
         let member = data.target.0;
         let (file, to) = {
             let mut state = self.lock();
-            if !state.outputs.is_current(data.target)
-                || state.outputs.is(member, &OutputState::Looking)
-            {
+            if !state.outputs.is_current(data.target) || state.outputs.is_looking(member) {
                 return Ok(false);
             }
             if state.outputs.is_encrypted(member) {
@@ -2074,18 +2065,13 @@ impl Shared {
                         at + len
                     }
                 });
-            if state
-                .outputs
-                .by_member
-                .get(&member)
-                .is_some_and(|output| matches!(output.state, OutputState::Done(_)))
-            {
+            if state.outputs.is_done(member) {
                 let ledger = &mut state.volumes[id.index()].ledger;
                 ledger.vouch(&claim, encrypted.is_none());
                 return true;
             }
             let file = state.output_file(self, member, false);
-            if matches!(file, Ok(None)) && !state.outputs.looked.contains(&member) {
+            if matches!(file, Ok(None)) && !state.outputs.is_looked_for(member) {
                 // Whether it was finalised before the restart is known only once its last part is.
                 state.volumes[id.index()].ledger.put_back(claim);
                 return false;
@@ -2199,18 +2185,12 @@ impl Shared {
     // Returns the member again when it was written to meanwhile.
     fn verify(&self, member: MemberId) -> Option<MemberId> {
         let _landed = Landed(self);
-        let (mapped, file, crcs, generation) = {
-            let mut state = self.lock();
-            let mapped = state.outputs.member(member)?.clone();
-            let output = state.outputs.by_member.entry(member).or_default();
-            output.dirty = false;
-            (
-                mapped,
-                output.file.clone(),
-                output.crcs.clone(),
-                output.generation,
-            )
-        };
+        let Check {
+            member: mapped,
+            file,
+            crcs,
+            output,
+        } = self.lock().outputs.start_check(member)?;
         let passed = match (mapped.checksum, crcs, &file) {
             (_, _, _) if mapped.is_directory => Ok(true),
             // What a RAR 5 link's header records is its target's, not data of its own.
@@ -2225,10 +2205,9 @@ impl Shared {
             (Some(_), _, file) => self.checksum_matches(file.as_deref(), &mapped),
         };
         let mut state = self.lock();
-        if let Err(again) = state.still_verifying((member, generation)) {
+        if let Err(again) = state.still_verifying(output) {
             return again;
         }
-        let output = state.outputs.by_member.entry(member).or_default();
         match passed {
             Ok(true) if !is_declared_size(&mapped) => state.fail(
                 member,
@@ -2237,11 +2216,10 @@ impl Shared {
                 )),
             ),
             Ok(true) if mapped.is_link => {
-                output.file = None;
-                output.state = OutputState::Linking;
+                state.outputs.link_later(member);
             }
             Ok(true) => {
-                output.file = None;
+                state.outputs.close_file(member);
                 drop(file);
                 // Its contents went with it, so writing them again is what helps.
                 let is_gone = contents_len(&mapped) > 0
@@ -2255,7 +2233,7 @@ impl Shared {
                         #[cfg(test)]
                         run_once(&self.during_look);
                         state = self.lock();
-                        if let Err(again) = state.still_verifying((member, generation)) {
+                        if let Err(again) = state.still_verifying(output) {
                             return again;
                         }
                         if is_it.unwrap_or(false) {
@@ -2279,8 +2257,7 @@ impl Shared {
                         if is_gone {
                             let had_any = state.outputs.forget_written(member);
                             state.forget_placed(member, had_any);
-                            state.outputs.by_member.entry(member).or_default().state =
-                                OutputState::Failed(Failure::Damaged);
+                            state.outputs.set_failed(member, Failure::Damaged);
                         }
                     }
                 }
@@ -2291,11 +2268,7 @@ impl Shared {
             }
             Err(error) => state.fail(member, MemberFailure::Output(error.into())),
         }
-        let output = state.outputs.by_member.entry(member).or_default();
-        output.refused = match output.state {
-            OutputState::Failed(failure) => Some(failure),
-            _ => None,
-        };
+        state.outputs.end_check(member);
         None
     }
 }
@@ -2436,7 +2409,7 @@ impl State {
             let ledger = &mut self.volumes[part.volume.index()].ledger;
             ledger.done(part.volume_offset..part.volume_offset + part.len, whole);
         }
-        self.outputs.by_member.entry(member).or_default().state = OutputState::Done(path);
+        self.outputs.set_done(member, path);
     }
 
     // Queues a placed record for each volume run of what the output of `to` has in `file` now.
@@ -2563,14 +2536,7 @@ impl State {
             self.place_claims(id, Some(&range), todo);
         }
         self.note_stop();
-        self.outputs.known = known;
-        self.outputs.by_id = self
-            .outputs
-            .known
-            .iter()
-            .enumerate()
-            .map(|(index, member)| (member.id, index))
-            .collect();
+        self.outputs.set_known(known);
         if RESERVATION_GROWS {
             let volumes = &self.volumes;
             let covered = |member: &MappedMember| covered_len(member, volumes);
@@ -2597,9 +2563,9 @@ impl State {
 
     // Finds the outputs an earlier run left; whether any member was looked for the last time.
     fn look_for_outputs(&mut self, shared: &Shared, todo: &mut Todo) -> bool {
-        let looked = self.outputs.looked_for();
-        for member in self.outputs.unseen() {
-            if !self.outputs.has(member) {
+        let looked = self.outputs.looked_for_count();
+        for member in self.outputs.not_looked_for() {
+            if !self.outputs.has_output(member) {
                 // A failure here shows again when a write opens it.
                 if let Ok(Some(_)) = self.output_file(shared, member, false) {
                     let target = (member, self.outputs.generation(member));
@@ -2621,7 +2587,7 @@ impl State {
                 path,
             });
         }
-        self.outputs.looked_for() > looked
+        self.outputs.looked_for_count() > looked
     }
 
     // Whether nothing came in the way while the lock was let go, or else whether it is to be verified again now.
@@ -2640,24 +2606,19 @@ impl State {
             MemberFailure::Password => Failure::Locked,
             MemberFailure::Output(_) => Failure::Unplaced,
         };
-        self.outputs.by_member.entry(member).or_default().state = OutputState::Failed(failure);
+        self.outputs.set_failed(member, failure);
         self.events
             .push(MappedEvent::MemberFailed { member, reason });
     }
 
     // Headers and service data are copied only from the hold, as the journal has the rest.
     fn claim_placeable(&mut self, id: VolumeId, range: Range<u64>, todo: &mut Todo) {
-        let outputs = &self.outputs.by_member;
-        let looking = |member: MemberId| {
-            let output = outputs.get(&member);
-            output.is_some_and(|output| output.state == OutputState::Looking)
-        };
         for segment in self.map.place(id, range.start, range.end - range.start) {
             let part = segment.start..segment.start + segment.len;
             let ledger = &mut self.volumes[id.index()].ledger;
             let due = match segment.place {
                 Place::Unknown => continue,
-                Place::Member { member, .. } if looking(member) => continue,
+                Place::Member { member, .. } if self.outputs.is_looking(member) => continue,
                 Place::Member { .. } => ledger.unpark_for_output(part),
                 _ => ledger.unpark_for_journal(part),
             };
@@ -2715,8 +2676,8 @@ impl State {
         let Some(opened) = opened else {
             return Ok(None);
         };
-        if let Some(had_any) = opened.lost {
-            self.forget_placed(member, had_any);
+        if opened.is_new {
+            self.forget_placed(member, opened.had_any);
         }
         Ok(Some(opened.file))
     }
@@ -2761,7 +2722,7 @@ impl State {
     }
 
     fn note(&mut self, member: MemberId, noted: Noted, verify: &mut Vec<MemberId>) {
-        if noted.is_whole {
+        if noted.is_to_verify {
             verify.push(member);
         }
         for volume in noted.bad {
@@ -2964,7 +2925,7 @@ impl State {
     }
 
     fn release(&mut self, shared: &Shared) -> io::Result<()> {
-        self.remove_link_data()?;
+        self.outputs.remove_link_data()?;
         self.remove_rest(shared)?;
         // Not a stray volume's, which may be another set's.
         self.remove_temporaries(shared, |id| self.is_taken(id))?;
@@ -2993,33 +2954,11 @@ impl State {
     }
 
     fn status(&self) -> MappedStatus {
-        let members: Vec<MemberStatus> = self
-            .outputs
-            .known
-            .iter()
-            .map(|member| {
-                let output = self.outputs.by_member.get(&member.id);
-                let state = match output.map(|output| &output.state) {
-                    Some(OutputState::Done(path)) => MemberState::Verified(path.clone()),
-                    Some(OutputState::Failed(_)) => MemberState::Failed,
-                    _ => MemberState::Writing,
-                };
-                MemberStatus {
-                    member: member.clone(),
-                    written: output.map_or(0, |output| output.written.len()),
-                    temporary: output
-                        .filter(|output| !matches!(output.state, OutputState::Done(_)))
-                        .and_then(|output| output.path.clone()),
-                    volume_position: self.map.position(member.id.volume()),
-                    state,
-                }
-            })
-            .collect();
         let mut needed = self.needed();
         needed.extend(self.needed_by_rest());
         MappedStatus {
             state: SetState::of(self),
-            members,
+            members: self.outputs.statuses(|volume| self.map.position(volume)),
             family: self.map.family(),
             needed,
             stop: self.map.stop(),

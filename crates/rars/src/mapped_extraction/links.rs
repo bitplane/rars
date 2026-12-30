@@ -1,7 +1,6 @@
-use super::files::{read_at, remove_dir_if_present, remove_if_present};
+use super::files::{read_at, remove_dir_if_present};
 use super::{
-    Failure, MappedEvent, MappedMember, MemberFailure, OutputState, Shared, State, VolumeId,
-    COPY_CHUNK,
+    Failure, MappedEvent, MappedMember, MemberFailure, Shared, State, VolumeId, COPY_CHUNK,
 };
 use crate::extract_engine::ExtractedOutput;
 use crate::output_staging::FileIdentity;
@@ -33,9 +32,9 @@ impl Shared {
             }
             let links: Vec<MappedMember> = state
                 .outputs
-                .known
+                .known()
                 .iter()
-                .filter(|member| state.outputs.is(member.id, &OutputState::Linking))
+                .filter(|member| state.outputs.is_linking(member.id))
                 .cloned()
                 .collect();
             let volumes = (0..state.volumes.len())
@@ -57,8 +56,7 @@ impl Shared {
                     })
                 }
                 Err(error) => {
-                    state.outputs.by_member.entry(link.id).or_default().state =
-                        OutputState::Failed(Failure::Unplaced);
+                    state.outputs.set_failed(link.id, Failure::Unplaced);
                     Some(MappedEvent::MemberFailed {
                         member: link.id,
                         reason: MemberFailure::Output(error),
@@ -85,7 +83,7 @@ impl Shared {
             // The map parses a volume's headers in order, so its members are the archive's.
             let ordinal = state
                 .outputs
-                .known
+                .known()
                 .iter()
                 .filter(|member| {
                     member.id.volume() == link.id.volume()
@@ -169,24 +167,17 @@ impl Shared {
 impl State {
     // Whether a member's output is the file `there`.
     pub(super) fn has_made(&self, there: &FileIdentity) -> bool {
-        self.outputs
-            .by_member
-            .values()
-            .any(|output| match &output.state {
-                OutputState::Done(Some(path)) => {
-                    FileIdentity::of_entry(path).is_ok_and(|made| made == *there)
-                }
-                _ => false,
-            })
+        let mut places = self.outputs.places();
+        places.any(|path| FileIdentity::of_entry(path).is_ok_and(|made| made == *there))
     }
 
     // Whether links wait to be made, and on no other member known whole.
     pub(super) fn links_ready(&self) -> bool {
-        let linking = |member: &MappedMember| self.outputs.is(member.id, &OutputState::Linking);
-        self.outputs.known.iter().any(linking)
+        let linking = |member: &MappedMember| self.outputs.is_linking(member.id);
+        self.outputs.known().iter().any(linking)
             && self
                 .outputs
-                .known
+                .known()
                 .iter()
                 .all(|member| !member.ends || linking(member) || self.outputs.is_done(member.id))
     }
@@ -194,15 +185,12 @@ impl State {
     // Where each member put in place is, by its stored path.
     pub(super) fn made(&self) -> Vec<(PathBuf, PathBuf)> {
         self.outputs
-            .known
+            .known()
             .iter()
             .filter_map(|member| {
-                let OutputState::Done(Some(path)) = &self.outputs.by_member.get(&member.id)?.state
-                else {
-                    return None;
-                };
+                let path = self.outputs.place_of(member.id)?;
                 let (_, relative) = self.stored_path(member).ok()??;
-                Some((relative, path.clone()))
+                Some((relative, path.to_path_buf()))
             })
             .collect()
     }
@@ -212,28 +200,12 @@ impl State {
         let Some((_, path)) = self.stored_path(link)? else {
             return Ok(false);
         };
-        let later = self
-            .outputs
-            .known
-            .iter()
-            .skip(self.outputs.by_id[&link.id] + 1);
+        let later = self.outputs.after(link.id).iter();
         Ok(later
             .filter_map(|member| Some((member, self.stored_path(member).ok()??.1)))
             .any(|(member, stored)| {
                 stored.starts_with(&path) && (member.is_directory || stored != path)
             }))
-    }
-
-    pub(super) fn remove_link_data(&mut self) -> io::Result<()> {
-        for member in self.outputs.known.iter().filter(|member| member.is_link) {
-            if let Some(output) = self.outputs.by_member.get_mut(&member.id) {
-                output.file = None;
-                if let Some(path) = &output.path {
-                    remove_if_present(path)?;
-                }
-            }
-        }
-        Ok(())
     }
 }
 

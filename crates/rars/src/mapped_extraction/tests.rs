@@ -1,3 +1,4 @@
+use super::outputs::OutputState;
 use super::*;
 use crate::builder::Builder;
 use crate::version::ArchiveVersion;
@@ -765,8 +766,7 @@ fn a_member_still_being_verified_once_a_set_is_finished_lacks_nothing() {
 
     let state_as = |state: OutputState, writers: usize| {
         let mut set = extraction.shared.lock();
-        let output = set.outputs.by_member.get_mut(&only).unwrap();
-        (output.state, output.writers) = (state, writers);
+        set.outputs.stand_as(only, state, writers);
         drop(set);
         extraction.status().state
     };
@@ -7608,10 +7608,8 @@ fn what_a_failed_write_to_an_encrypted_member_went_over_is_not_received() {
         let (extraction, mapped) = set.open();
         mapped[0].write_at(0, &volume[..data + 3200]).unwrap();
         // Still readable, but no longer written to.
-        for output in extraction.shared.lock().outputs.by_member.values_mut() {
-            let path = output.path.as_ref().unwrap();
-            output.file = Some(Arc::new(File::open(path).unwrap()));
-        }
+        let read_only = |path: &Path| Some(File::open(path).unwrap());
+        extraction.shared.lock().outputs.set_files(read_only);
 
         let over = data + 805..data + 1902;
         let error = mapped[0].write_at(over.start as u64, &volume[over.clone()]);
@@ -7623,9 +7621,7 @@ fn what_a_failed_write_to_an_encrypted_member_went_over_is_not_received() {
             let sent = &volume[range.start as usize..range.end as usize];
             assert!(read == sent, "{version:?}, {range:?}");
         }
-        for output in extraction.shared.lock().outputs.by_member.values_mut() {
-            output.file = None;
-        }
+        extraction.shared.lock().outputs.set_files(|_| None);
         set.write_unreceived(&mapped, &pieces(&set.volumes, 700));
         let status = extraction.finish().unwrap();
         assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
@@ -9447,14 +9443,7 @@ fn a_restarted_member_with_a_blake2sp_checksum_is_verified_by_reading_it_back() 
         let (extraction, mapped) = set.open();
         if damage {
             // Past what the restart checked piece by piece, so only the whole checksum tells.
-            let output = {
-                let state = extraction.shared.lock();
-                let output = state.outputs.by_member.values().next().unwrap();
-                (
-                    output.path.clone().unwrap(),
-                    output.written.ranges()[0].start,
-                )
-            };
+            let output = extraction.shared.lock().outputs.first_written();
             let file = File::options().write(true).open(output.0).unwrap();
             write_all_at(&file, &[!member[0].1[output.1 as usize]], output.1).unwrap();
         }

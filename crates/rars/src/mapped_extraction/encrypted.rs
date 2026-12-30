@@ -4,7 +4,7 @@ use super::ledger::Landing;
 use super::ranges::RangeSet;
 use super::{
     journals_removed, member_pieces, read_sources, Arriving, MappedMember, MemberFailure, MemberId,
-    OutputState, Placed, Placing, Segment, Shared, Source, Sources, State, Target, VolumeId,
+    Placed, Placing, Segment, Shared, Source, Sources, State, Target, VolumeId,
 };
 use crate::crc32::crc32;
 use crate::volume_map::{MemberEncryption, MemberPart};
@@ -60,12 +60,7 @@ impl Shared {
             if !state.outputs.is_current(output) {
                 return None;
             }
-            let decrypted = state
-                .outputs
-                .by_member
-                .get(&member)
-                .map(|output| output.written.ranges())
-                .unwrap_or_default();
+            let decrypted = state.outputs.written(member);
             (mapped, decrypted)
         };
         let cipher = match self.member_keys(&mapped) {
@@ -75,9 +70,7 @@ impl Shared {
             }
             Err(reason) => {
                 let mut state = self.lock();
-                if !state.outputs.is_done(member)
-                    && !state.outputs.is(member, &OutputState::Looking)
-                {
+                if !state.outputs.is_done(member) && !state.outputs.is_looking(member) {
                     state.fail(member, reason);
                 }
                 None
@@ -262,7 +255,7 @@ impl State {
             }
             let view = view.get_or_insert_with(|| {
                 Arc::new(CipherView {
-                    member: self.outputs.known[self.outputs.by_id[&member]].clone(),
+                    member: self.outputs.member(member).expect("it is placed").clone(),
                     generation: self.generation(segment),
                     given_up: None,
                 })
@@ -305,8 +298,7 @@ impl State {
         parts: &[MemberPart],
         range: Range<u64>,
     ) {
-        let output = self.outputs.by_member.get(&member);
-        if output.is_none_or(|output| output.written.is_empty()) {
+        if !self.outputs.has_written(member) {
             cipher.forget_decrypted();
         }
         for run in self.journaled_in(parts, MemberCipher::reach(range)) {
