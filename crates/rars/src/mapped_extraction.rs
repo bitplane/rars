@@ -66,7 +66,7 @@ pub struct MappedVolume {
 pub enum MappedEvent {
     /// The member's checksum passed and its output is at `path`.
     MemberVerified { member: MemberId, path: PathBuf },
-    /// Its output keeps its temporary name for a repair to write into, and is verified again by the next call for events or status, or to finish.
+    /// Its output stays staged for a repair to write into, and is verified again by the next call for events or status, or to finish.
     MemberFailed {
         member: MemberId,
         reason: MemberFailure,
@@ -108,8 +108,8 @@ pub struct MemberStatus {
     /// How many bytes of its contents have been written.
     pub written: u64,
     pub state: MemberState,
-    /// Where its output is until it verifies.
-    pub temporary: Option<PathBuf>,
+    /// Where its output is until it is put in place.
+    pub staged: Option<PathBuf>,
     /// Where the volume its first part is in stands in the set, once known.
     pub volume_position: Option<u64>,
 }
@@ -282,7 +282,7 @@ enum Phase {
     Complete,
     // Every member is in place and the set's journals are deleted. Those of a volume left out stay until `close`.
     Released,
-    // Closed with `remove` before it was complete, so its temporary outputs are deleted with the journals, and nothing may be made in their place.
+    // Closed with `remove` before it was complete, so its staged outputs are deleted with the journals, and nothing may be made in their place.
     Removed,
 }
 
@@ -358,7 +358,7 @@ enum Work {
 impl MappedExtraction {
     /// A mapped extraction whose outputs go into `out_dir` and whose journals go into
     /// `admin`, the caller's directory for a download's state, or else beside the
-    /// temporary outputs; both are created if missing.
+    /// staged outputs; both are created if missing.
     pub fn new(out_dir: impl AsRef<Path>, admin: Option<&Path>) -> crate::Result<Self> {
         Self::open(out_dir.as_ref(), admin, None)
     }
@@ -571,7 +571,7 @@ impl MappedExtraction {
     /// keeps up with what arrives.
     ///
     /// Turned off while that goes on, as when a repair will need the volumes, it stops there. A
-    /// decode that fails leaves what it had of a file with the temporary outputs, for the
+    /// decode that fails leaves what it had of a file with the staged outputs, for the
     /// volumes to read back from, and the next one first puts all it let go of back.
     pub fn set_rebuild_packed(&self, rebuild_packed: bool) {
         self.shared
@@ -822,7 +822,7 @@ impl MappedExtraction {
 
     /// Keeps the bytes held in memory in the journals, for a restart, and lets go of a complete
     /// set's journals unless [told to keep them](Self::set_keep_journals). With `remove`, deletes
-    /// temporary outputs and journals, for a
+    /// staged outputs and journals, for a
     /// download that is deleted; an unfinished set then refuses any later write or volume,
     /// and keeps nothing of one under way. What an earlier run left of a volume not added since
     /// stays. An [`extract_rest`](Self::extract_rest) under way ends first, with an error.
@@ -878,7 +878,7 @@ impl MappedExtraction {
         }
         state.remove_rest(&self.shared)?;
         state.outputs.close_files();
-        state.remove_temporaries(&self.shared, |_| true)?;
+        state.remove_staged(&self.shared, |_| true)?;
         for volume in &mut state.volumes {
             volume.ledger.remove()?;
         }
@@ -2223,7 +2223,7 @@ impl Shared {
                 drop(file);
                 // Its contents went with it, so writing them again is what helps.
                 let is_gone = contents_len(&mapped) > 0
-                    && !temporary_path(&state.volumes, self, &mapped).exists();
+                    && !staged_path(&state.volumes, self, &mapped).exists();
                 let mut finalised = state.finalise(self, &mapped);
                 if finalised.as_ref().is_err_and(is_taken) {
                     // A crash can lose the records that tell of an output put in place.
@@ -2237,8 +2237,7 @@ impl Shared {
                             return again;
                         }
                         if is_it.unwrap_or(false) {
-                            let _ =
-                                remove_if_present(&temporary_path(&state.volumes, self, &mapped));
+                            let _ = remove_if_present(&staged_path(&state.volumes, self, &mapped));
                             finalised = Ok(Some(path));
                         }
                     }
@@ -2599,7 +2598,7 @@ impl State {
         self.outputs.still_verifying(target)
     }
 
-    // Leaves the member's output under its temporary name, for a repair to write into.
+    // Leaves the member's output staged, for a repair to write into.
     fn fail(&mut self, member: MemberId, reason: MemberFailure) {
         let failure = match reason {
             MemberFailure::Checksum | MemberFailure::PartChecksum { .. } => Failure::Damaged,
@@ -2668,7 +2667,7 @@ impl State {
             let mode =
                 crate::output_modes::applied_mode(&member.meta).filter(|_| shared.restores_modes());
             Ok(Staging {
-                path: temporary_path(volumes, shared, member),
+                path: staged_path(volumes, shared, member),
                 create_mode: mode.map_or(0o666, |mode| mode | 0o600),
                 covered: covered_len(member, volumes),
             })
@@ -2739,9 +2738,9 @@ impl State {
         shared: &Shared,
         member: &MappedMember,
     ) -> crate::Result<Option<PathBuf>> {
-        let temporary = temporary_path(&self.volumes, shared, member);
+        let staged = staged_path(&self.volumes, shared, member);
         let Some((name, relative, destination)) = self.destination(shared, member)? else {
-            remove_if_present(&temporary)?;
+            remove_if_present(&staged)?;
             return Ok(None);
         };
         let output = ExtractedOutput {
@@ -2765,11 +2764,11 @@ impl State {
         crate::filename::checked_output_path(&shared.out_dir, &relative)
             .map_err(|error| crate::output_staging::refused_output(error, &member.meta.name))?;
         // Any other member without its output has lost its contents.
-        if contents_len(member) == 0 && !temporary.exists() {
-            shared.create_at(&temporary, || File::create(&temporary))?;
+        if contents_len(member) == 0 && !staged.exists() {
+            shared.create_at(&staged, || File::create(&staged))?;
         }
         let path = publish_verified_output(
-            &temporary,
+            &staged,
             &destination,
             OverwritePolicy::Never,
             None,
@@ -2903,7 +2902,7 @@ impl State {
     }
 
     // By name, as an earlier run may have left some for members this one has not learned of.
-    fn remove_temporaries(&self, shared: &Shared, of: impl Fn(VolumeId) -> bool) -> io::Result<()> {
+    fn remove_staged(&self, shared: &Shared, of: impl Fn(VolumeId) -> bool) -> io::Result<()> {
         let journals: HashSet<String> = (0..self.volumes.len())
             .map(VolumeId::from_index)
             .filter(|&id| of(id))
@@ -2928,7 +2927,7 @@ impl State {
         self.outputs.remove_link_data()?;
         self.remove_rest(shared)?;
         // Not a stray volume's, which may be another set's.
-        self.remove_temporaries(shared, |id| self.is_taken(id))?;
+        self.remove_staged(shared, |id| self.is_taken(id))?;
         self.unfinished.clear();
         for index in 0..self.volumes.len() {
             // Another extraction may have made a journal of the same name since the set's own went.
@@ -3077,7 +3076,7 @@ fn is_taken(error: &Error) -> bool {
 }
 
 // Named by its first volume's journal, which a rename or a restart keeps, so no two members share one.
-fn temporary_path(volumes: &[VolumeState], shared: &Shared, member: &MappedMember) -> PathBuf {
+fn staged_path(volumes: &[VolumeState], shared: &Shared, member: &MappedMember) -> PathBuf {
     let ledger = &volumes[member.id.volume().index()].ledger;
     shared.temporary.join(format!(
         "{}-{:x}",

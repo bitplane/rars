@@ -322,7 +322,7 @@ fn shuffled_pieces_of_a_rar5_set_extract_as_extractall_does_and_leave_no_volume_
 }
 
 #[test]
-fn without_an_admin_directory_journals_go_with_the_temporary_outputs() {
+fn without_an_admin_directory_journals_go_with_the_staged_outputs() {
     let volumes = rar5_set();
     let set = Set::new("mapped-default-admin", volumes.clone(), names(&volumes));
     let open = || {
@@ -665,15 +665,15 @@ fn output_bytes_lost_before_a_restart_read_back_as_never_received() {
         extraction.close(false).unwrap();
     }
     // The output no longer holds what its journal says was written there.
-    let temporary = fs::read_dir(set.out().join(TEMPORARY_DIR))
+    let staged = fs::read_dir(set.out().join(TEMPORARY_DIR))
         .unwrap()
         .next()
         .unwrap()
         .unwrap()
         .path();
-    let mut output = fs::read(&temporary).unwrap();
+    let mut output = fs::read(&staged).unwrap();
     output[(lost.start - data.start) as usize..(lost.end - data.start) as usize].fill(0x5a);
-    fs::write(&temporary, output).unwrap();
+    fs::write(&staged, output).unwrap();
 
     let (extraction, mapped) = set.open();
     let mut expected = vec![0; volumes[0].len()];
@@ -848,7 +848,7 @@ fn a_set_none_of_whose_volumes_has_a_signature_asks_for_a_repair_once_finished()
 }
 
 #[test]
-fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten() {
+fn a_corrupt_member_fails_stays_staged_and_verifies_once_rewritten() {
     let volumes = build(
         ArchiveVersion::Rar50,
         &[("only.bin", contents(5000, 6))],
@@ -876,8 +876,8 @@ fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten()
     );
     let status = extraction.status();
     assert_eq!(status.state, SetState::NeedsRepair);
-    let temporary = status.members[0].temporary.clone().unwrap();
-    assert!(temporary.exists());
+    let staged = status.members[0].staged.clone().unwrap();
+    assert!(staged.exists());
     assert!(!set.out().join("only.bin").exists());
 
     mapped[0]
@@ -888,7 +888,7 @@ fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten()
         .events()
         .iter()
         .any(|event| matches!(event, MappedEvent::MemberVerified { .. })));
-    assert!(!temporary.exists());
+    assert!(!staged.exists());
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -1191,7 +1191,7 @@ fn a_write_that_fails_in_an_output_reports_its_range_and_can_be_written_again() 
         map.offer(id, 0, &volumes[0]);
         map.members().remove(0)
     };
-    let blocker = temporary_path(
+    let blocker = staged_path(
         &extraction.shared.lock().volumes,
         &extraction.shared,
         &member,
@@ -2864,7 +2864,7 @@ fn outputs_are_identical_from_any_thread_count_while_spilling() {
     target_os = "linux",
     target_os = "android"
 ))]
-fn temporary_output_metadata(set: &Set) -> fs::Metadata {
+fn staged_output_metadata(set: &Set) -> fs::Metadata {
     let mut outputs = fs::read_dir(set.out().join(TEMPORARY_DIR))
         .unwrap()
         .map(|entry| entry.unwrap().path());
@@ -2913,7 +2913,7 @@ fn a_new_output_reserves_what_its_known_parts_cover_on_its_first_write() {
     }
 
     set.write(&mapped, &[(0, 0, 8192)]);
-    let output = temporary_output_metadata(&set);
+    let output = staged_output_metadata(&set);
     let first_part = (volumes[0].len() as u64).min(1 << 20);
     assert!(
         allocated(&output) >= first_part - (64 << 10),
@@ -2931,7 +2931,7 @@ fn a_new_output_reserves_what_its_known_parts_cover_on_its_first_write() {
     // Another volume's header makes its part known.
     set.write(&mapped, &[(1, 0, 4096)]);
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    assert!(allocated(&temporary_output_metadata(&set)) >= 2 * first_part - (128 << 10));
+    assert!(allocated(&staged_output_metadata(&set)) >= 2 * first_part - (128 << 10));
 }
 
 #[cfg(windows)]
@@ -2949,7 +2949,7 @@ fn a_new_output_is_sparse_from_its_first_write() {
     let (extraction, mapped) = set.open();
 
     set.write(&mapped, &[(0, 0, 8192)]);
-    assert!(is_sparse(&temporary_output_metadata(&set)));
+    assert!(is_sparse(&staged_output_metadata(&set)));
 
     set.write(&mapped, &shuffled(pieces(&volumes, 7000), 11));
     assert_eq!(
@@ -2986,7 +2986,7 @@ fn a_file_system_that_refuses_to_reserve_or_mark_leaves_the_set_extracting_as_ex
     extraction.shared.refuse_space_calls();
 
     set.write(&mapped, &[(0, 0, 8192)]);
-    let output = temporary_output_metadata(&set);
+    let output = staged_output_metadata(&set);
     #[cfg(windows)]
     assert!(!is_sparse(&output));
     #[cfg(not(windows))]
@@ -3787,7 +3787,7 @@ fn a_failed_write_strands_nothing_it_made_placeable() {
                     .find(|member| member.name == b"three.bin")
                     .unwrap()
             };
-            let blocker = temporary_path(
+            let blocker = staged_path(
                 &extraction.shared.lock().volumes,
                 &extraction.shared,
                 &member,
@@ -3836,7 +3836,7 @@ fn held_bytes_that_fail_to_reach_an_output_are_tried_again_by_finish() {
         map.offer(id, 0, &volumes[0]);
         map.members().remove(0)
     };
-    let blocker = temporary_path(&extraction.shared.lock().volumes, &extraction.shared, &only);
+    let blocker = staged_path(&extraction.shared.lock().volumes, &extraction.shared, &only);
     fs::create_dir_all(&blocker).unwrap();
     assert!(mapped[0].write_at(0, &volumes[0][..data]).is_err());
     assert!(extraction.finish().is_err());
@@ -3867,7 +3867,7 @@ fn bytes_written_over_ones_a_failed_copy_still_holds_are_kept() {
         map.offer(id, 0, &volumes[0]);
         map.members().remove(0)
     };
-    let blocker = temporary_path(&extraction.shared.lock().volumes, &extraction.shared, &only);
+    let blocker = staged_path(&extraction.shared.lock().volumes, &extraction.shared, &only);
     fs::create_dir_all(&blocker).unwrap();
     assert!(mapped[0].write_at(0, &volumes[0][..data]).is_err());
     fs::remove_dir(&blocker).unwrap();
@@ -3938,7 +3938,7 @@ fn a_forged_packed_size_reserves_no_more_than_its_volume_holds() {
 
     mapped[0].write_at(0, &volume).unwrap();
 
-    let allocated = allocated(&temporary_output_metadata(&set));
+    let allocated = allocated(&staged_output_metadata(&set));
     assert!(allocated <= 64 << 10, "{allocated} allocated");
 }
 

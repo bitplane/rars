@@ -106,7 +106,7 @@ pub(crate) struct MappedMemberStatus {
     #[pyo3(get)]
     path: Option<PathBuf>,
     #[pyo3(get)]
-    temporary: Option<PathBuf>,
+    staged: Option<PathBuf>,
 }
 
 #[pyclass(frozen, module = "rars")]
@@ -529,7 +529,7 @@ impl MappedExtraction {
                         written: member.written,
                         state: enum_member(py, &MEMBER_STATE, "MappedMemberState", state)?.unbind(),
                         path,
-                        temporary: member.temporary.clone(),
+                        staged: member.staged.clone(),
                     },
                 )
             })

@@ -180,7 +180,7 @@ class MappedEventKind(str, Enum):
     MEMBER_VERIFIED = "member_verified"
     """Its checksum passed and its output is at `path`."""
     MEMBER_FAILED = "member_failed"
-    """Its output keeps its temporary name, for a repair to write into; `failure` says why.
+    """Its output stays staged, for a repair to write into; `failure` says why.
     Once repaired it is verified by the next `events()`, `status()` or `finish()`."""
     STOPPED = "stopped"
     """The set stopped being mapped; bytes past `stop` are held for `extract_rest()`."""
@@ -878,8 +878,8 @@ class MappedExtraction:
     at a volume's path. Bytes that arrive before the headers that place them are held in
     memory, up to `hold_budget` bytes (256 MiB by default), and spilled past it to a
     scratch file per volume in `admin`, or to the journals once the set has stopped.
-    Outputs keep temporary names under `directory/.rars-mapped` until their checksum
-    passes. Creating one again with the same directories and volume paths replays the
+    Outputs are staged under `directory/.rars-mapped` until they are put in
+    place. Creating one again with the same directories and volume paths replays the
     journals and carries on after a restart. `close()` keeps the bytes held in memory for
     it too, which a crash loses, as either does what is in a scratch file; each volume's
     `received()` says what to fetch again. The journals are deleted once the set is
@@ -894,7 +894,7 @@ class MappedExtraction:
     compresses. Its volumes read back only while that file stays as it is, where it is. Only
     RAR 5 members too large to decode in memory have it, and it takes several times the CPU
     time their decoding does. A decode that fails leaves what it had of a file with the
-    temporary outputs, for the volumes to read back from, until the next or
+    staged outputs, for the volumes to read back from, until the next or
     `close(remove=True)`. What is held in memory as it is decoded is let go of too, and never
     written, so with the decode keeping up a small `hold_budget` saves most of the writes.
     `set_rebuild_packed()` changes the setting.
@@ -964,7 +964,7 @@ class MappedExtraction:
         `file_attr_kind`."""
     def close(self, remove: bool = False) -> None:
         """Lets go of held bytes, and of the journals of a complete set not told to keep
-        them. With `remove`, deletes the temporary outputs and every journal, for a download
+        them. With `remove`, deletes the staged outputs and every journal, for a download
         that is deleted; outputs already verified stay, as does what an earlier run left of a
         volume not added since. Otherwise leaves the rest for a restart, or for a later
         `close(remove=True)` to delete. Closing again carries on with a close that failed.
@@ -1094,8 +1094,8 @@ class MappedMemberStatus:
     def path(self) -> Path | None:
         """Where a verified member's output is; None for one with no output of its own."""
     @property
-    def temporary(self) -> Path | None:
-        """Where its output is until it verifies."""
+    def staged(self) -> Path | None:
+        """Where its output is until it is put in place."""
 
 @final
 class MappedRestStatus:

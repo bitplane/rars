@@ -22,7 +22,7 @@ pub(super) struct Outputs {
     known: Vec<MappedMember>,
     by_id: HashMap<MemberId, usize>,
     by_member: BTreeMap<MemberId, Output>,
-    // Members whose temporary name has been looked for, so a restart finds their outputs.
+    // Members whose staged output has been looked for, so a restart finds their outputs.
     looked: HashSet<MemberId>,
 }
 
@@ -255,7 +255,7 @@ impl Outputs {
         }
         let is_link = self.member(member).is_some_and(|member| member.is_link);
         let path = match &output.state {
-            // A link made keeps its data under its temporary name, for the volume to read back from.
+            // A link made keeps its data staged, for the volume to read back from.
             OutputState::Done(path) if !is_link => path.as_ref().or(output.extracted.as_ref()),
             _ => output.path.as_ref(),
         };
@@ -295,7 +295,7 @@ impl Outputs {
                 MemberStatus {
                     member: member.clone(),
                     written: output.map_or(0, |output| output.written.len()),
-                    temporary: output
+                    staged: output
                         .filter(|output| !matches!(output.state, OutputState::Done(_)))
                         .and_then(|output| output.path.clone()),
                     volume_position: position(member.id.volume()),
