@@ -1,8 +1,10 @@
-use super::super::files::write_all_at;
+use super::super::files::{read_at, write_all_at};
 use super::super::MappedExtraction;
 use super::*;
 use crate::crc32::crc32;
 use crate::volume_map::{MemberChecksum, MemberEncryption};
+
+mod model;
 
 const FIRST: &[u8] = b"the first part, ";
 const LAST: &[u8] = b"and the last";

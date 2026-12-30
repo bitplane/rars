@@ -3152,6 +3152,8 @@ mod files;
 mod ledger;
 mod links;
 mod outputs;
+#[cfg(test)]
+mod random;
 mod ranges;
 mod rebuilt;
 mod rest;
