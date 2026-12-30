@@ -752,7 +752,7 @@ pub(crate) struct SplitWalk<'f, 'p, 'o, F: SplitFormat> {
     /// Each fragment read so far, charged to the reader workspace.
     fragments: crate::codec::workspace::Buffer<Option<Fragment>>,
     /// A refused or missing volume, reported as itself rather than as a decode failure.
-    pub(crate) failure: Option<crate::Error>,
+    failure: Option<crate::Error>,
     pub(crate) state: F::State,
 }
 
@@ -794,7 +794,7 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
         F::record(&mut self.state, file)
     }
 
-    /// Decodes around `work`, so that no failure before it, nor of `writer`, is put down to damage.
+    /// Decodes around `work`, so that no failure before it, nor of `writer`, is put down to a volume.
     pub(crate) fn decode<W: Write>(
         &mut self,
         budget: &mut OutputBudget,
@@ -809,7 +809,10 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
 
     fn explain(&self, name: &[u8], error: crate::Error) -> crate::Error {
         // A volume that is missing or refused is reported whatever the others hold.
-        if self.failure.is_some() || !damage_explains(&error) {
+        if let Some(failure) = &self.failure {
+            return failure.clone();
+        }
+        if !damage_explains(&error) {
             return error;
         }
         // A damaged volume usually derails the decoder before the fragment it
@@ -1320,7 +1323,7 @@ mod tests {
                 index: 2,
                 source: Box::new(crate::Error::MissingVolume),
             };
-            assert_eq!(error, if salvage { truncated } else { missing });
+            assert_eq!(error, missing);
         }
     }
 

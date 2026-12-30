@@ -127,8 +127,7 @@ fn extract_split_walk(
             .map_err(|error| first.entry_error("extracting", error));
         }
         session.write_lazy_split_to(first, walk, first_reader, decryptor.as_ref(), writer)
-    })
-    .map_err(|error| walk.failure.take().unwrap_or(error))?;
+    })?;
     Ok(writer)
 }
 

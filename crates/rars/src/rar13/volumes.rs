@@ -94,8 +94,8 @@ fn extract_split_walk(
     options.check_cancelled()?;
     let mut writer = open(&meta)?;
     options.check_cancelled()?;
-    budget
-        .run(&meta.name, &mut writer, |mut writer| {
+    walk.decode(budget, &meta.name, &mut writer, |walk, mut writer| {
+        let decode = || {
             let shared = SharedWalk::new(walk);
             let mut fragments = &shared;
             let mut reader = packed_reader(
@@ -137,9 +137,9 @@ fn extract_split_walk(
                 )?;
             }
             options.check_cancelled()
-        })
-        .map_err(|error| first.entry_error("extracting", error))
-        .map_err(|error| walk.failure.take().unwrap_or(error))?;
+        };
+        decode().map_err(|error| first.entry_error("extracting", error))
+    })?;
     Ok(writer)
 }
 

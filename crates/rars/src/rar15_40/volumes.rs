@@ -151,7 +151,6 @@ fn extract_split_walk(
             })
         },
     )
-    .map_err(|error| walk.failure.take().unwrap_or(error))
 }
 
 /// The size an unsized split member is decoded to: its stream's end, or the

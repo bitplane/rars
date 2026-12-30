@@ -50,6 +50,10 @@ const UNKNOWN_SIZE: u64 = 0x0008;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fails {
     Nothing,
+    Open,
+    Write,
+    CancelledOpen,
+    CancelledWrite,
     // The request for this volume.
     Volume(usize),
     CancelledVolume(usize),
@@ -281,12 +285,23 @@ fn first_rar50(archive: &mut rars::rar50::Archive) -> &mut rars::rar50::FileHead
 
 type Written = Arc<Mutex<Vec<(String, usize)>>>;
 
-struct Output(Written);
+struct Output {
+    fails: Fails,
+    token: ReadCancellation,
+    written: Written,
+}
 
 impl Write for Output {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().last_mut().unwrap().1 += bytes.len();
-        Ok(bytes.len())
+        match self.fails {
+            Fails::Write => return Err(DENIED.into()),
+            Fails::CancelledWrite => self.token.cancel(),
+            _ => {}
+        }
+        // A short write leaves another, at which a cancellation is seen.
+        let taken = bytes.len().min(1000);
+        self.written.lock().unwrap().last_mut().unwrap().1 += taken;
+        Ok(taken)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -335,8 +350,24 @@ fn extract(volumes: &[Archive], options: ArchiveReadOptions<'_>, fails: Fails) -
             .with_cancellation(&token)
             .with_member_error_handler(&tell),
         |meta: &ExtractedEntryMeta| {
+            let fails = if meta.name == b"split" {
+                fails
+            } else {
+                Fails::Nothing
+            };
+            if fails == Fails::Open {
+                return Err(io::Error::from(DENIED).into());
+            }
+            if fails == Fails::CancelledOpen {
+                token.cancel();
+                return Err(Error::Cancelled);
+            }
             written.lock().unwrap().push((meta.name_lossy(), 0));
-            Ok(Box::new(Output(written.clone())))
+            Ok(Box::new(Output {
+                fails,
+                token: token.clone(),
+                written: written.clone(),
+            }))
         },
     );
     let written = written.lock().unwrap().clone();
@@ -447,6 +478,61 @@ fn a_member_that_lacks_a_volume_is_not_said_to_exceed_a_limit() {
             let error = outcome.of_split().root_cause();
             assert_eq!(error, &Error::MissingVolume, "{kind:?} mode {mode}");
         }
+    }
+}
+
+#[test]
+fn a_volume_a_member_lacks_hides_no_failure_of_its_output() {
+    for_each_kind(|kind| {
+        let options = kind.options().with_salvage(true);
+        let whole = kind.volumes(Set::Whole).0;
+        for set in [Set::EndMissing, Set::MiddleRefused, Set::EndRefused] {
+            let volumes = kind.volumes(set).0;
+            let written = extract(&volumes, options, Fails::Nothing).written;
+            let split = written.iter().find(|(name, _)| name == "split").unwrap();
+            assert!(split.1 > 1000, "{kind:?} {set:?}: {written:?}");
+            for fails in [
+                Fails::Open,
+                Fails::Write,
+                Fails::CancelledOpen,
+                Fails::CancelledWrite,
+            ] {
+                let [lacking, whole] = [&volumes, &whole].map(|volumes| {
+                    let outcome = extract(volumes, options, fails);
+                    let error = outcome.result.unwrap_err();
+                    let names = |context: &&Error| matches!(context, Error::AtEntry { .. });
+                    let named = error.contexts().filter(names).count();
+                    (error.kind(), named, outcome.told)
+                });
+                let opened = matches!(fails, Fails::Write | Fails::CancelledWrite);
+                assert_eq!(whole.1, usize::from(opened), "{kind:?} {fails:?}");
+                assert_eq!(lacking, whole, "{kind:?} {set:?} {fails:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_member_cancelled_between_its_volumes_is_named() {
+    for version in [
+        ArchiveVersion::Rar14,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let kind = Kind {
+            version,
+            encrypted: false,
+            stored: true,
+        };
+        let (volumes, end) = kind.volumes(Set::Whole);
+        let outcome = extract(&volumes, kind.options(), Fails::CancelledVolume(end));
+        let error = outcome.result.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert_eq!(
+            error.entry_context(),
+            Some((&b"split"[..], "extracting")),
+            "{kind:?}"
+        );
     }
 }
 
