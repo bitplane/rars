@@ -517,6 +517,30 @@ fn a_volume_that_would_save_less_than_half_keeps_its_journal() {
     assert!(set.journal_len(0) > volumes[0].len() as u64);
 }
 
+#[test]
+fn a_journal_that_once_failed_to_be_written_still_lets_go() {
+    let set = video_set("mapped-rebuilt-failed", 700_000, |builder| builder);
+    let (extraction, mapped) = open_rebuilding(&set);
+    let order = pieces(&set.volumes, 70_000);
+    set.write(&mapped, &order[..1]);
+    mapped[0].close();
+    let journal = set.journal_path(0);
+    let away = journal.with_extension("away");
+    fs::rename(&journal, &away).unwrap();
+    set.write(&mapped, &order[1..2]);
+    assert_eq!(mapped[0].received(), std::slice::from_ref(&(0..70_000)));
+    fs::rename(&away, &journal).unwrap();
+    set.write(&mapped, &order[2..]);
+    extraction.extract_rest().unwrap();
+
+    assert_extracted(&set, "failed");
+    assert_reads_back_whole(&set.volumes, &mapped, "failed");
+    for (index, volume) in set.volumes.iter().enumerate() {
+        let len = set.journal_len(index);
+        assert!(len * 3 < volume.len() as u64, "volume {index}: {len}");
+    }
+}
+
 fn write_volumes(set: &Set, mapped: &[MappedVolume], indexes: Range<usize>) {
     let mut pieces = pieces(&set.volumes, 70_000);
     pieces.retain(|(index, ..)| indexes.contains(index));

@@ -202,9 +202,13 @@ impl Set {
         at_paths + fs::read_dir(self.admin()).map_or(0, |dir| dir.count())
     }
 
-    fn journal_len(&self, index: usize) -> u64 {
+    fn journal_path(&self, index: usize) -> PathBuf {
         let name = format!("{}{JOURNAL_SUFFIX}", self.names[index]);
-        fs::metadata(self.admin().join(name)).unwrap().len()
+        self.admin().join(name)
+    }
+
+    fn journal_len(&self, index: usize) -> u64 {
+        fs::metadata(self.journal_path(index)).unwrap().len()
     }
 
     fn write_unreceived(&self, mapped: &[MappedVolume], order: &[(usize, u64, usize)]) {
@@ -7368,23 +7372,19 @@ fn a_directory_is_made_once_one_of_its_name_is_gone() {
     assert_eq!(kind, io::ErrorKind::PermissionDenied);
 }
 
-#[test]
-fn sets_come_and_go_in_one_output_directory() {
-    let root = crate::scratch::case("mapped-shared-many");
+fn come_and_go(case: &str, data: impl Fn(usize) -> Vec<u8> + Sync) {
+    let root = crate::scratch::case(case);
     let out = root.join("out");
     std::thread::scope(|scope| {
         for thread in 0..4 {
-            let out = &out;
+            let (out, data) = (&out, &data);
             scope.spawn(move || {
                 for round in 0..40 {
                     let name = format!("{thread}-{round}");
                     let file = format!("{name}.bin");
-                    let members = [
-                        (file.as_str(), contents(900 * (round % 3), 7)),
-                        ("dir/", Vec::new()),
-                    ];
+                    let members = [(file.as_str(), data(round)), ("dir/", Vec::new())];
                     let kept = if round % 2 == 0 { 1 } else { 2 };
-                    let set = named_set("mapped-shared-many", &name, &members[..kept]);
+                    let set = named_set(case, &name, &members[..kept]);
                     let admin = set.admin();
                     let own_admin = (thread % 2 == 0).then_some(admin.as_path());
                     Sharing::new(&set, out, own_admin).extract();
@@ -7394,6 +7394,18 @@ fn sets_come_and_go_in_one_output_directory() {
         }
     });
     assert!(!out.join(TEMPORARY_DIR).exists());
+}
+
+#[test]
+fn sets_come_and_go_in_one_output_directory() {
+    come_and_go("mapped-shared-many", |round| contents(900 * (round % 3), 7));
+}
+
+#[test]
+fn compressed_sets_come_and_go_in_one_output_directory() {
+    come_and_go("mapped-shared-compressed", |round| {
+        text(3000 + 900 * (round % 3), 7)
+    });
 }
 
 #[cfg(unix)]

@@ -40,8 +40,8 @@ pub(super) struct Ledger {
     skipped: Vec<(Range<u64>, Age)>,
     // What was let go of, with what makes it again. All else there is of it is newer.
     rebuilt: Runs<Arc<Group>>,
-    // Room reserved in the journal and not yet known to be written.
-    reserved: usize,
+    // Each write to the journal has a clone while it lasts, so that one that fails is not left counted.
+    journaling: Arc<()>,
     // Held for reading by a write, and for writing by a copy, whose older bytes would otherwise go over the write's in the output. Taken before the set's lock.
     landing: Arc<RwLock<()>>,
 }
@@ -133,7 +133,7 @@ impl Ledger {
             writing: Vec::new(),
             skipped: Vec::new(),
             rebuilt: Runs::default(),
-            reserved: 0,
+            journaling: Arc::default(),
             landing: Arc::default(),
         };
         Ok((ledger, records))
@@ -474,6 +474,7 @@ impl Ledger {
                 range,
                 age,
                 moved: false,
+                _under_way: Arc::clone(&self.journaling),
             },
             bytes,
         )
@@ -501,13 +502,13 @@ impl Ledger {
                 range,
                 age,
                 moved: true,
+                _under_way: Arc::clone(&self.journaling),
             },
             bytes,
         )
     }
 
     fn queue_or_reserve(&mut self, extent: Extent, bytes: &[u8]) -> io::Result<Option<Slot>> {
-        self.reserved += 1;
         if !Journal::queues(bytes.len() as u64) {
             return self.journal.reserve(extent).map(Some);
         }
@@ -519,9 +520,10 @@ impl Ledger {
 
     /// Notes that the journal has what it reserved room for.
     pub(super) fn recorded(&mut self, recorded: Recorded) {
-        self.reserved -= 1;
         let Recorded {
-            extent: Extent { range, age, moved },
+            extent: Extent {
+                range, age, moved, ..
+            },
             at,
         } = recorded;
         if !moved {
@@ -640,7 +642,9 @@ impl Ledger {
 
     // Whether nothing came since `seen`, or is on its way.
     fn is_as_at(&self, seen: Version) -> bool {
-        self.version() == seen && self.writing.is_empty() && self.reserved == 0
+        self.version() == seen
+            && self.writing.is_empty()
+            && Arc::strong_count(&self.journaling) == 1
     }
 
     /// A journal without what `groups` give again, which were made from what this had at `seen`,
