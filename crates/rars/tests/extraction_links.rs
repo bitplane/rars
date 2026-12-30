@@ -439,10 +439,8 @@ fn split_link_targets_are_reported_once_after_integrity_verification() {
     .is_err());
 }
 
-#[test]
-fn a_split_link_with_its_size_only_in_its_last_volume_is_reported_as_one() {
-    let target = vec![b'x'; 300];
-    let mut archives = raw_link(&target, true);
+fn split_link_of_unknown_size(target: &[u8]) -> Vec<Archive> {
+    let mut archives = raw_link(target, true);
     let last = archives.len() - 1;
     for archive in &mut archives[..last] {
         let Archive::Rar15To40(archive) = archive else {
@@ -456,6 +454,29 @@ fn a_split_link_with_its_size_only_in_its_last_volume_is_reported_as_one() {
             }
         }
     }
+    archives
+}
+
+#[test]
+fn a_split_link_that_lacks_its_last_volume_is_not_said_to_be_too_long() {
+    let mut archives = split_link_of_unknown_size(&[b'x'; 300]);
+    archives.pop();
+    for salvage in [false, true] {
+        let error = rars::extract_volumes_with_links(
+            &archives,
+            ArchiveReadOptions::new().with_salvage(salvage),
+            |_| panic!("link opened as file"),
+            |_, _| panic!("a link cut short was published"),
+        )
+        .unwrap_err();
+        assert_eq!(error.root_cause(), &rars::Error::MissingVolume);
+    }
+}
+
+#[test]
+fn a_split_link_with_its_size_only_in_its_last_volume_is_reported_as_one() {
+    let target = vec![b'x'; 300];
+    let archives = split_link_of_unknown_size(&target);
     let mut targets = Vec::new();
     rars::extract_volumes_with_links(
         &archives,

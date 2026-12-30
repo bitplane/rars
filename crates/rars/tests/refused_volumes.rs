@@ -29,6 +29,7 @@ enum Set {
     EndGone,
     // A volume it goes on through has a small member too, and the next has none.
     Crowded,
+    EndMissing,
 }
 
 const REFUSED: [Set; 6] = [
@@ -149,6 +150,9 @@ impl Kind {
             if set == Set::Crowded && index + 1 == end {
                 keep(volume, |_| false);
             }
+        }
+        if set == Set::EndMissing {
+            volumes.truncate(end);
         }
         (volumes, end)
     }
@@ -298,6 +302,13 @@ struct Outcome {
     asked: usize,
 }
 
+impl Outcome {
+    fn of_split(&self) -> &Error {
+        let told = self.told.iter().find(|(name, _)| name == "split");
+        told.map_or_else(|| self.result.as_ref().unwrap_err(), |(_, error)| error)
+    }
+}
+
 fn extract(volumes: &[Archive], options: ArchiveReadOptions<'_>, fails: Fails) -> Outcome {
     let token = ReadCancellation::new();
     let told = Mutex::new(Vec::new());
@@ -337,11 +348,13 @@ fn extract(volumes: &[Archive], options: ArchiveReadOptions<'_>, fails: Fails) -
     }
 }
 
-fn modes(options: ArchiveReadOptions<'_>) -> [ArchiveReadOptions<'_>; 3] {
+fn modes(options: ArchiveReadOptions<'_>) -> [ArchiveReadOptions<'_>; 4] {
+    let limited = options.with_max_member_output_bytes(300_000);
     [
         options,
         options.with_salvage(true),
-        options.with_max_member_output_bytes(300_000),
+        limited,
+        limited.with_salvage(true),
     ]
 }
 
@@ -422,6 +435,18 @@ fn another_members_volumes_are_not_passed_over_in_silence() {
         let outcome = extract(&volumes, ArchiveReadOptions::new(), Fails::Nothing);
         let error = outcome.result.as_ref().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidArchive, "{outcome:?}");
+    }
+}
+
+#[test]
+fn a_member_that_lacks_a_volume_is_not_said_to_exceed_a_limit() {
+    for kind in kinds() {
+        let (volumes, _) = kind.volumes(Set::EndMissing);
+        for (mode, options) in modes(kind.options()).into_iter().enumerate() {
+            let outcome = extract(&volumes, options, Fails::Nothing);
+            let error = outcome.of_split().root_cause();
+            assert_eq!(error, &Error::MissingVolume, "{kind:?} mode {mode}");
+        }
     }
 }
 

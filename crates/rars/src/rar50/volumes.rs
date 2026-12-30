@@ -88,7 +88,7 @@ fn extract_split_walk(
 ) -> Result<Box<dyn Write>> {
     let lazily = decodes_unsized(first, budget, session.scratch.is_some());
     let mut sized = first.clone();
-    if let Some(header) = walk.sized_header(lazily)? {
+    if let Some(header) = walk.sized_header(lazily, budget.is_limited())? {
         sized.unpacked_size = header.unpacked_size;
         sized.file_flags = (first.file_flags & !FHFL_UNP_SIZE_UNKNOWN)
             | (header.file_flags & FHFL_UNP_SIZE_UNKNOWN);
