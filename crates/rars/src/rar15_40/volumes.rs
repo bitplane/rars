@@ -4,7 +4,7 @@ use crate::output_limit::OutputBudget;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::stored_copy::CopyError;
 use crate::volume_extract::{
-    check_decoded_size, settle_split, LazyChain, SharedWalk, SplitFailure, SplitFormat, VolumeEnd,
+    settle_split, weigh_unsized, LazyChain, SharedWalk, SplitFailure, SplitFormat, VolumeEnd,
     VolumeFeed,
 };
 use std::ops::Range;
@@ -173,8 +173,12 @@ fn extract_split_walk(
                         let last = shared.last_header()?;
                         if lazy {
                             // Decoded to its stream's end-of-file marker.
-                            return check_decoded_size(last.unp_size, Some(decoded.len))
-                                .and_then(|()| last.crc_result(decoded.crc, password));
+                            return weigh_unsized(
+                                last.unp_size,
+                                Some(decoded.len),
+                                last.crc_result(decoded.crc, password),
+                                |_| last.decoded_result(decoded, password),
+                            );
                         }
                         last.decoded_result(decoded, password)
                     })
@@ -341,8 +345,11 @@ fn write_unsized_stored(
     );
     let copied = write_error_first(copied)?;
     let last = walk.finish()?.clone();
-    let copied = copied?;
-    check_decoded_size(last.unp_size, Some(copied))?;
+    if copied? != last.unp_size {
+        return Err(Error::InvalidHeader(
+            "RAR 1.5 split stored file has wrong reassembled size",
+        ));
+    }
     last.crc_result(crc.finish(), None)
         .map_err(|error| last.entry_error("extracting", error))
 }

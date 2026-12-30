@@ -3,7 +3,7 @@ use crate::output_limit::OutputBudget;
 use crate::rar50::FHFL_UNP_SIZE_UNKNOWN;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::volume_extract::{
-    check_decoded_size, settle_split, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
+    settle_split, weigh_unsized, LazyChain, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
 };
 use std::ops::Range;
 
@@ -405,14 +405,14 @@ impl DecoderSession<'_> {
         let result = decoded
             .and_then(|()| walk.finish())
             .and_then(|last| {
+                let verified = sums.verify(last, decryptor);
                 if size_unknown {
-                    check_decoded_size(
-                        last.unpacked_size,
-                        decoder.ended_early().map(|decoded| decoded as u64),
-                    )?;
-                    return sums.verify(last, decryptor);
+                    let decoded = decoder.ended_early().map(|decoded| decoded as u64);
+                    return weigh_unsized(last.unpacked_size, decoded, verified, |verified| {
+                        last.ended_early_result(&decoder, verified)
+                    });
                 }
-                last.ended_early_result(&decoder, sums.verify(last, decryptor))
+                last.ended_early_result(&decoder, verified)
             })
             .map_err(|error| match error {
                 // Sink/reader I/O and the intentional filter limit must retain their
@@ -429,7 +429,7 @@ impl DecoderSession<'_> {
                     error
                 }
                 // The member's own checksum matched, whatever its fragments' say.
-                Error::MemberEndedEarly { .. } if !size_unknown => error,
+                Error::MemberEndedEarly { .. } => error,
                 error => walk.checksum_error().unwrap_or(error),
             });
         // A failed member's history is kept for a caller that goes past it.

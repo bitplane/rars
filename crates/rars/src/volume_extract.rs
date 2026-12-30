@@ -76,15 +76,21 @@ impl<A> From<crate::Error> for SplitFailure<A> {
     }
 }
 
-/// Checks what an unsized split member decoded to against the size its last
-/// header declares. `None` is a decode that went past the declared size.
-pub(crate) fn check_decoded_size(declared: u64, decoded: Option<u64>) -> crate::Result<()> {
+/// Weighs a split member against the size its last header declares, as it was
+/// decoded without one. `decoded` is `None` if no end to it was found.
+pub(crate) fn weigh_unsized(
+    declared: u64,
+    decoded: Option<u64>,
+    verified: crate::Result<()>,
+    ended_early: impl FnOnce(crate::Result<()>) -> crate::Result<()>,
+) -> crate::Result<()> {
     match decoded {
-        Some(decoded) if decoded == declared => Ok(()),
-        Some(decoded) if decoded < declared => {
-            Err(crate::Error::MemberEndedEarly { declared, decoded })
-        }
-        _ => Err(crate::Error::MemberRanPastDeclaredSize { declared }),
+        Some(decoded) if decoded == declared => verified,
+        Some(decoded) if decoded < declared => ended_early(verified),
+        // Every byte of it is written by now, unlike one stopped at its size.
+        _ => verified.and(Err(crate::Error::InvalidHeader(
+            "split entry decodes to more than the size its last volume declares",
+        ))),
     }
 }
 
