@@ -1,5 +1,5 @@
 use super::super::files::{read_at, write_all_at};
-use super::super::MappedExtraction;
+use super::super::{MappedExtraction, MappedOptions};
 use super::*;
 use crate::crc32::crc32;
 use crate::volume_map::{MemberChecksum, MemberEncryption};
@@ -18,7 +18,7 @@ struct Case {
 impl Case {
     fn new(case: &str, known: Vec<MappedMember>) -> Self {
         let root = crate::scratch::case(case);
-        let set = MappedExtraction::new(root.join("out"), None).unwrap();
+        let set = MappedExtraction::new(root.join("out"), MappedOptions::default()).unwrap();
         let mut outputs = Outputs::default();
         outputs.set_known(known);
         Self { root, set, outputs }

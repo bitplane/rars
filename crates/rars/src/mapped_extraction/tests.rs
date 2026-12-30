@@ -138,17 +138,29 @@ impl Set {
     }
 
     fn extraction(&self) -> MappedExtraction {
-        match &self.password {
-            Some(password) => {
-                MappedExtraction::with_password(self.out(), Some(self.admin().as_path()), password)
-            }
-            None => MappedExtraction::new(self.out(), Some(self.admin().as_path())),
-        }
-        .unwrap()
+        self.extraction_with(|_| {})
+    }
+
+    fn extraction_with(&self, change: impl FnOnce(&mut MappedOptions)) -> MappedExtraction {
+        let admin = self.admin();
+        let mut options = MappedOptions {
+            admin: Some(&admin),
+            password: self.password.as_deref(),
+            ..MappedOptions::default()
+        };
+        change(&mut options);
+        MappedExtraction::new(self.out(), options).unwrap()
     }
 
     fn open(&self) -> (MappedExtraction, Vec<MappedVolume>) {
-        let extraction = self.extraction();
+        self.open_with(|_| {})
+    }
+
+    fn open_with(
+        &self,
+        change: impl FnOnce(&mut MappedOptions),
+    ) -> (MappedExtraction, Vec<MappedVolume>) {
+        let extraction = self.extraction_with(change);
         let volumes = (0..self.volumes.len())
             .map(|index| {
                 extraction
@@ -326,7 +338,7 @@ fn without_an_admin_directory_journals_go_with_the_staged_outputs() {
     let volumes = rar5_set();
     let set = Set::new("mapped-default-admin", volumes.clone(), names(&volumes));
     let open = || {
-        let extraction = MappedExtraction::new(set.out(), None).unwrap();
+        let extraction = MappedExtraction::new(set.out(), MappedOptions::default()).unwrap();
         let mapped: Vec<MappedVolume> = (0..volumes.len())
             .map(|index| {
                 extraction
@@ -1077,7 +1089,7 @@ fn two_volumes_with_the_same_file_name_are_refused() {
 fn an_adopted_file_is_taken_in_for_its_present_ranges_and_removed() {
     let volumes = rar5_set();
     let set = Set::new("mapped-adopt", volumes.clone(), names(&volumes));
-    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let extraction = set.extraction();
     let mut mapped = Vec::new();
     let mut rest = Vec::new();
     for (index, bytes) in volumes.iter().enumerate() {
@@ -1414,7 +1426,7 @@ fn zeros_padding_volumes_past_their_end_blocks_to_their_given_sizes_still_extrac
         })
         .collect();
     let set = Set::new("mapped-padded", volumes.clone(), names(&volumes));
-    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let extraction = set.extraction();
     let mapped: Vec<MappedVolume> = volumes
         .iter()
         .enumerate()
@@ -1612,13 +1624,7 @@ fn a_set_completed_after_finish_reads_back_until_it_is_closed() {
 }
 
 fn open_keeping_journals(set: &Set) -> (MappedExtraction, Vec<MappedVolume>) {
-    let extraction = set.extraction();
-    extraction.set_keep_journals(true);
-    let volume = |index| extraction.volume(set.path(index), None, None, None);
-    let volumes = (0..set.volumes.len())
-        .map(|index| volume(index).unwrap())
-        .collect();
-    (extraction, volumes)
+    set.open_with(|options| options.keep_journals = true)
 }
 
 fn assert_reads_back_whole(volumes: &[Vec<u8>], mapped: &[MappedVolume], case: &str) {
@@ -1732,7 +1738,7 @@ fn a_recovery_record_missing_from_a_complete_set_is_repaired_after_a_restart() {
 fn a_wholly_missing_volume_is_created_and_written_by_a_repair() {
     let volumes = rar5_set();
     let set = Set::new("mapped-repair-missing", volumes.clone(), names(&volumes));
-    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let extraction = set.extraction();
     let missing = 2;
     let mut mapped = BTreeMap::new();
     for index in (0..volumes.len()).filter(|&index| index != missing) {
@@ -2085,7 +2091,7 @@ fn a_renamed_volume_carries_on_from_its_new_path_after_a_restart() {
         extraction.close(false).unwrap();
     }
 
-    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let extraction = set.extraction();
     let mapped: Vec<MappedVolume> = (0..volumes.len())
         .map(|index| {
             let path = if index == 0 {
@@ -3072,7 +3078,7 @@ fn a_restart_adding_volumes_in_another_order_finds_each_members_output() {
     drop(mapped);
     extraction.close(false).unwrap();
 
-    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let extraction = set.extraction();
     let mut mapped: Vec<MappedVolume> = (0..volumes.len())
         .rev()
         .map(|index| {
@@ -3717,7 +3723,7 @@ fn a_finished_set_missing_a_whole_volume_is_not_complete_until_it_is_written() {
         };
         for missing in 0..volumes.len() {
             let set = Set::new("mapped-volume-absent", volumes.clone(), names.clone());
-            let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+            let extraction = set.extraction();
             let open = |index: usize| {
                 extraction
                     .volume(set.path(index), None, None, None)
@@ -4320,7 +4326,7 @@ fn extract_rest_waits_for_volumes_added_and_written_after_it_is_called() {
         builder.store(false)
     });
     let set = Set::new("mapped-arriving-late", volumes.clone(), names(&volumes));
-    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let extraction = set.extraction();
     let add = |index: usize| {
         extraction
             .volume(set.path(index), None, None, None)
@@ -5161,7 +5167,7 @@ fn a_stopped_set_missing_a_whole_volume_needs_repair_until_it_is_written() {
         for missing in 0..volumes.len() {
             let case = format!("{version:?} without volume {missing}");
             let set = Set::new("mapped-stop-absent", volumes.clone(), names.clone());
-            let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+            let extraction = set.extraction();
             let open = |index: usize| {
                 extraction
                     .volume(set.path(index), None, None, None)
@@ -5650,7 +5656,7 @@ fn a_member_named_into_the_temporary_directory_is_refused() {
         });
         let set = Set::new("mapped-reserved-name", volumes.clone(), names(&volumes));
         // Its journals go in the temporary directory too, and each volume is added after the last was written.
-        let extraction = MappedExtraction::new(set.out(), None).unwrap();
+        let extraction = MappedExtraction::new(set.out(), MappedOptions::default()).unwrap();
         for (index, volume) in volumes.iter().enumerate() {
             let mapped = extraction
                 .volume(set.path(index), None, None, None)
@@ -5762,7 +5768,7 @@ fn an_adoption_that_failed_can_be_asked_for_again() {
     // Nothing is there, then something that can't be read.
     for unreadable in [false, true] {
         let set = Set::new("mapped-adopt-again", volumes.clone(), names(&volumes));
-        let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+        let extraction = set.extraction();
         for (index, volume) in volumes.iter().enumerate() {
             let len = volume.len() as u64;
             let all = [0..len / 2, len / 2..len];
@@ -5920,7 +5926,7 @@ fn another_spelling_of_the_temporary_directory_is_refused_where_it_is_the_same_o
 fn a_file_shorter_than_what_is_said_to_be_present_is_not_adopted() {
     let volumes = rar5_set();
     let set = Set::new("mapped-adopt-short", volumes.clone(), names(&volumes));
-    let extraction = MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let extraction = set.extraction();
     let mut mapped = Vec::new();
     let mut rest = Vec::new();
     for (index, volume) in volumes.iter().enumerate() {
@@ -6036,8 +6042,7 @@ fn a_volume_position_corrected_after_a_restart_moves_the_newest_bytes() {
 }
 
 fn check_a_repair_landing_in_a_restart(set: &Set, password_at_first: bool) {
-    let without_password =
-        || MappedExtraction::new(set.out(), Some(set.admin().as_path())).unwrap();
+    let without_password = || set.extraction_with(|options| options.password = None);
     let [first, second] = set.volumes.as_slice() else {
         panic!("{} volumes", set.volumes.len());
     };
@@ -7315,7 +7320,11 @@ struct Sharing<'s> {
 
 impl<'s> Sharing<'s> {
     fn new(set: &'s Set, out: &Path, admin: Option<&Path>) -> Self {
-        let extraction = MappedExtraction::new(out, admin).unwrap();
+        let options = MappedOptions {
+            admin,
+            ..MappedOptions::default()
+        };
+        let extraction = MappedExtraction::new(out, options).unwrap();
         Self { set, extraction }
     }
 
@@ -7962,17 +7971,10 @@ fn closing_with_remove_waits_for_links_being_made() {
 
 fn close_while_writing(set: &Set, own_admin: bool, seed: u64) {
     let case = format!("own admin {own_admin}, seed {seed}");
-    let admin = set.admin();
-    let extraction = match &set.password {
-        Some(password) => MappedExtraction::with_password(
-            set.out(),
-            own_admin.then_some(admin.as_path()),
-            password,
-        ),
-        None => MappedExtraction::new(set.out(), own_admin.then_some(admin.as_path())),
-    }
-    .unwrap();
-    extraction.set_hold_budget(0);
+    let extraction = set.extraction_with(|options| {
+        options.admin = options.admin.filter(|_| own_admin);
+        options.hold_budget = 0;
+    });
     let sharing = Sharing { set, extraction };
     let mapped = sharing.volumes();
     let order = shuffled(pieces(&set.volumes, 300), seed);
@@ -8030,9 +8032,9 @@ fn volumes_added_while_closing_with_remove_leave_no_journal() {
     for round in 0..60 {
         let own_admin = round % 2 == 0;
         let set = Set::new("mapped-race-volume", Vec::new(), Vec::new());
-        let admin = set.admin();
-        let out = set.out();
-        let extraction = MappedExtraction::new(&out, own_admin.then_some(admin.as_path())).unwrap();
+        let extraction = set.extraction_with(|options| {
+            options.admin = options.admin.filter(|_| own_admin);
+        });
         let added = std::sync::atomic::AtomicUsize::new(0);
         let ordering = std::sync::atomic::Ordering::Relaxed;
         std::thread::scope(|scope| {
@@ -8065,9 +8067,10 @@ fn times_and_modes_are_restored_only_where_extractall_would() {
         for (times, modes) in [(true, false), (false, true), (false, false)] {
             let case = format!("{case}, times {times}, modes {modes}");
             let set = Set::new("mapped-restoring", volumes.clone(), names(&volumes));
-            let (extraction, mapped) = set.open();
-            extraction.set_restore_times(times);
-            extraction.set_restore_modes(modes);
+            let (extraction, mapped) = set.open_with(|options| {
+                options.restore_times = times;
+                options.restore_modes = modes;
+            });
             let order = pieces(&volumes, 700);
             let (last, rest) = order.split_last().unwrap();
             set.write(&mapped, rest);

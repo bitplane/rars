@@ -157,21 +157,17 @@ impl MappedExtraction {
         rebuild_packed: bool,
     ) -> PyResult<Self> {
         let password = crate::py_optional_bytes(password)?;
+        let mut options = core::MappedOptions::default();
+        options.admin = admin.as_deref();
+        options.password = password.as_deref();
+        options.hold_budget = hold_budget.unwrap_or(options.hold_budget);
+        options.restore_times = restore_times;
+        options.restore_modes = restore_modes;
+        options.keep_journals = keep_journals;
+        options.rebuild_packed = rebuild_packed;
         let extraction = py
-            .detach(|| match &password {
-                Some(password) => {
-                    core::MappedExtraction::with_password(&directory, admin.as_deref(), password)
-                }
-                None => core::MappedExtraction::new(&directory, admin.as_deref()),
-            })
+            .detach(|| core::MappedExtraction::new(&directory, options))
             .map_err(map_error)?;
-        if let Some(budget) = hold_budget {
-            extraction.set_hold_budget(budget);
-        }
-        extraction.set_restore_times(restore_times);
-        extraction.set_restore_modes(restore_modes);
-        extraction.set_keep_journals(keep_journals);
-        extraction.set_rebuild_packed(rebuild_packed);
         Ok(Self {
             extraction,
             stage: RwLock::new(Stage::Open),
