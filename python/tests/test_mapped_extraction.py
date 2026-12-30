@@ -79,7 +79,7 @@ def test_shuffled_pieces_extract_as_extractall_does(tmp_path):
     assert list((tmp_path / "admin").iterdir()) == []
 
 
-def test_without_an_admin_directory_journals_go_with_the_temporary_outputs(tmp_path):
+def test_without_an_admin_directory_journals_go_with_the_staged_outputs(tmp_path):
     volumes, names = build(tmp_path)
     (tmp_path / "incoming").mkdir()
     out = tmp_path / "out"
@@ -268,7 +268,7 @@ def test_a_corrupt_member_fails_and_verifies_once_rewritten(tmp_path):
     assert status.state == "needs_repair"
     broken = status.members[0]
     assert broken.state == rars.MappedMemberState.FAILED
-    assert broken.temporary is not None and broken.temporary.exists()
+    assert broken.staged is not None and broken.staged.exists()
 
     mapped[0].write(volumes[0][at : at + 1], at)
     verified = [event for event in extraction.events() if event.kind == "member_verified"]
@@ -699,7 +699,7 @@ def test_an_encrypted_member_without_the_password_fails_and_stays_in_the_journal
 
 def open_with_outputs_blocked(tmp_path, names):
     extraction, mapped = open_set(tmp_path, names)
-    # A file where the directory of the temporary outputs goes, so none can be made.
+    # A file where the directory of the staged outputs goes, so none can be made.
     blocker = tmp_path / "out" / ".rars-mapped"
     if blocker.exists():
         blocker.rmdir()

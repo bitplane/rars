@@ -41,6 +41,11 @@ pub struct MemberId {
 }
 
 impl MemberId {
+    #[cfg(all(test, any(unix, windows)))]
+    pub(crate) fn new(volume: VolumeId, header: u64) -> Self {
+        Self { volume, header }
+    }
+
     /// The volume its first part is in.
     pub fn volume(&self) -> VolumeId {
         self.volume

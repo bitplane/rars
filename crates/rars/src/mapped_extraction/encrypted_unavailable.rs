@@ -1,7 +1,7 @@
 use super::ranges::RangeSet;
 use super::{
-    Arriving, MappedMember, MemberFailure, MemberId, OutputState, Segment, Shared, Sources, State,
-    Target, VolumeId,
+    Arriving, MappedMember, MemberFailure, MemberId, Segment, Shared, Sources, State, Target,
+    VolumeId,
 };
 use crate::Error;
 use std::fs::File;
@@ -33,10 +33,8 @@ impl Shared {
         {
             let mut state = self.lock();
             let member = data.target.0;
-            let ended = state.outputs.get(&member).is_some_and(|output| {
-                matches!(output.state, OutputState::Failed(_) | OutputState::Done(_))
-            });
-            if state.is_current(data.target) && !ended {
+            let ended = state.outputs.is_done(member) || state.outputs.is_failed(member);
+            if state.outputs.is_current(data.target) && !ended {
                 let reason = match &self.password {
                     None => MemberFailure::Password,
                     Some(_) => MemberFailure::Output(Error::FeatureDisabled {

@@ -1,31 +1,9 @@
+use super::super::super::random::Random;
 use super::*;
 use crate::crc32::crc32;
 use std::fs::File;
 
 const CELLS: u64 = 12;
-
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, bound: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 11) % bound
-    }
-
-    fn one_in(&mut self, times: u64) -> bool {
-        self.below(times) == 0
-    }
-
-    fn pick<T>(&mut self, from: &mut Vec<T>) -> Option<T> {
-        if from.is_empty() {
-            return None;
-        }
-        let index = self.below(from.len() as u64) as usize;
-        Some(from.swap_remove(index))
-    }
-}
 
 // What one write brought, told apart by its value, and when.
 struct Write {
@@ -83,7 +61,7 @@ struct Model {
 
 impl Model {
     fn new(seed: u64) -> Self {
-        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut random = Random::new(seed);
         let mut zones = Vec::new();
         let mut at = 0;
         while at < CELLS {

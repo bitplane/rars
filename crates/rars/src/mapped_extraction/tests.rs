@@ -1,3 +1,4 @@
+use super::outputs::OutputState;
 use super::*;
 use crate::builder::Builder;
 use crate::version::ArchiveVersion;
@@ -321,7 +322,7 @@ fn shuffled_pieces_of_a_rar5_set_extract_as_extractall_does_and_leave_no_volume_
 }
 
 #[test]
-fn without_an_admin_directory_journals_go_with_the_temporary_outputs() {
+fn without_an_admin_directory_journals_go_with_the_staged_outputs() {
     let volumes = rar5_set();
     let set = Set::new("mapped-default-admin", volumes.clone(), names(&volumes));
     let open = || {
@@ -664,15 +665,15 @@ fn output_bytes_lost_before_a_restart_read_back_as_never_received() {
         extraction.close(false).unwrap();
     }
     // The output no longer holds what its journal says was written there.
-    let temporary = fs::read_dir(set.out().join(TEMPORARY_DIR))
+    let staged = fs::read_dir(set.out().join(TEMPORARY_DIR))
         .unwrap()
         .next()
         .unwrap()
         .unwrap()
         .path();
-    let mut output = fs::read(&temporary).unwrap();
+    let mut output = fs::read(&staged).unwrap();
     output[(lost.start - data.start) as usize..(lost.end - data.start) as usize].fill(0x5a);
-    fs::write(&temporary, output).unwrap();
+    fs::write(&staged, output).unwrap();
 
     let (extraction, mapped) = set.open();
     let mut expected = vec![0; volumes[0].len()];
@@ -763,21 +764,23 @@ fn a_member_still_being_verified_once_a_set_is_finished_lacks_nothing() {
     assert_eq!(status.state, SetState::NeedsRepair);
     let only = status.members[0].member.id;
 
-    let state_as = |state: OutputState, writers: usize| {
-        let mut set = extraction.shared.lock();
-        let output = set.outputs.get_mut(&only).unwrap();
-        (output.state, output.writers) = (state, writers);
-        drop(set);
+    let state_as = |state: OutputState, is_written: bool| {
+        let write = extraction.shared.lock().outputs.stand_as(only, state);
+        let _write = is_written.then_some(write);
         extraction.status().state
     };
-    for (state, writers) in [
-        (OutputState::Verifying, 0),
-        (OutputState::Linking, 0),
-        (OutputState::Writing, 1),
+    for (state, is_written) in [
+        (OutputState::Verifying(None), false),
+        (OutputState::Linking, false),
+        (OutputState::Writing, true),
     ] {
-        assert_eq!(state_as(state, writers), SetState::Waiting, "{writers}");
+        assert_eq!(
+            state_as(state, is_written),
+            SetState::Waiting,
+            "{is_written}"
+        );
     }
-    assert_eq!(state_as(OutputState::Writing, 0), SetState::NeedsRepair);
+    assert_eq!(state_as(OutputState::Writing, false), SetState::NeedsRepair);
 }
 
 #[cfg(unix)]
@@ -848,7 +851,7 @@ fn a_set_none_of_whose_volumes_has_a_signature_asks_for_a_repair_once_finished()
 }
 
 #[test]
-fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten() {
+fn a_corrupt_member_fails_stays_staged_and_verifies_once_rewritten() {
     let volumes = build(
         ArchiveVersion::Rar50,
         &[("only.bin", contents(5000, 6))],
@@ -876,8 +879,8 @@ fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten()
     );
     let status = extraction.status();
     assert_eq!(status.state, SetState::NeedsRepair);
-    let temporary = status.members[0].temporary.clone().unwrap();
-    assert!(temporary.exists());
+    let staged = status.members[0].staged.clone().unwrap();
+    assert!(staged.exists());
     assert!(!set.out().join("only.bin").exists());
 
     mapped[0]
@@ -888,7 +891,7 @@ fn a_corrupt_member_fails_keeps_its_temporary_name_and_verifies_once_rewritten()
         .events()
         .iter()
         .any(|event| matches!(event, MappedEvent::MemberVerified { .. })));
-    assert!(!temporary.exists());
+    assert!(!staged.exists());
     assert_eq!(tree(&set.out()), set.expected());
 }
 
@@ -1191,10 +1194,11 @@ fn a_write_that_fails_in_an_output_reports_its_range_and_can_be_written_again() 
         map.offer(id, 0, &volumes[0]);
         map.members().remove(0)
     };
-    let blocker = extraction
-        .shared
-        .lock()
-        .temporary_path(&extraction.shared, &member);
+    let blocker = staged_path(
+        &extraction.shared.lock().volumes,
+        &extraction.shared,
+        &member,
+    );
     fs::create_dir_all(&blocker).unwrap();
 
     let error = mapped[0].write_at(0, &volumes[0]).unwrap_err();
@@ -2863,7 +2867,7 @@ fn outputs_are_identical_from_any_thread_count_while_spilling() {
     target_os = "linux",
     target_os = "android"
 ))]
-fn temporary_output_metadata(set: &Set) -> fs::Metadata {
+fn staged_output_metadata(set: &Set) -> fs::Metadata {
     let mut outputs = fs::read_dir(set.out().join(TEMPORARY_DIR))
         .unwrap()
         .map(|entry| entry.unwrap().path());
@@ -2912,7 +2916,7 @@ fn a_new_output_reserves_what_its_known_parts_cover_on_its_first_write() {
     }
 
     set.write(&mapped, &[(0, 0, 8192)]);
-    let output = temporary_output_metadata(&set);
+    let output = staged_output_metadata(&set);
     let first_part = (volumes[0].len() as u64).min(1 << 20);
     assert!(
         allocated(&output) >= first_part - (64 << 10),
@@ -2930,7 +2934,7 @@ fn a_new_output_reserves_what_its_known_parts_cover_on_its_first_write() {
     // Another volume's header makes its part known.
     set.write(&mapped, &[(1, 0, 4096)]);
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    assert!(allocated(&temporary_output_metadata(&set)) >= 2 * first_part - (128 << 10));
+    assert!(allocated(&staged_output_metadata(&set)) >= 2 * first_part - (128 << 10));
 }
 
 #[cfg(windows)]
@@ -2948,7 +2952,7 @@ fn a_new_output_is_sparse_from_its_first_write() {
     let (extraction, mapped) = set.open();
 
     set.write(&mapped, &[(0, 0, 8192)]);
-    assert!(is_sparse(&temporary_output_metadata(&set)));
+    assert!(is_sparse(&staged_output_metadata(&set)));
 
     set.write(&mapped, &shuffled(pieces(&volumes, 7000), 11));
     assert_eq!(
@@ -2985,7 +2989,7 @@ fn a_file_system_that_refuses_to_reserve_or_mark_leaves_the_set_extracting_as_ex
     extraction.shared.refuse_space_calls();
 
     set.write(&mapped, &[(0, 0, 8192)]);
-    let output = temporary_output_metadata(&set);
+    let output = staged_output_metadata(&set);
     #[cfg(windows)]
     assert!(!is_sparse(&output));
     #[cfg(not(windows))]
@@ -3672,6 +3676,36 @@ fn a_link_never_replaces_what_is_already_there() {
     )));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_that_could_not_be_made_waits_for_the_next_call_once_it_is_written_again() {
+    let volumes = legacy_link_archive(ArchiveVersion::Rar40, None);
+    let set = Set::new("mapped-link-again", volumes, vec!["set.rar".into()]);
+    let early = set.out().join("early");
+    fs::create_dir_all(set.out()).unwrap();
+    fs::write(&early, b"mine").unwrap();
+    let (extraction, mapped) = set.open();
+    set.write(&mapped, &pieces(&set.volumes, 500));
+    assert_eq!(extraction.finish().unwrap().state, SetState::Failed);
+    extraction.events();
+    fs::remove_file(&early).unwrap();
+    assert!(extraction.events().is_empty(), "nothing written since");
+
+    let target = b"dir/one.bin";
+    let mut found = set.volumes[0].windows(target.len());
+    let at = found.position(|bytes| bytes == target).unwrap() as u64;
+    set.write(&mapped, &[(0, at, 4), (0, at + 4, target.len() - 4)]);
+
+    assert!(links(&set.out()).is_empty(), "made during a write");
+    let events = extraction.events();
+    assert!(
+        matches!(&events[..], [MappedEvent::MemberVerified { path, .. }] if *path == early),
+        "{events:?}"
+    );
+    assert_eq!(extraction.status().state, SetState::Complete);
+    assert_extracted_as_extractall_does(&set, "a link tried again");
+}
+
 #[test]
 fn a_finished_set_missing_a_whole_volume_is_not_complete_until_it_is_written() {
     for version in [ArchiveVersion::Rar20, ArchiveVersion::Rar50] {
@@ -3786,10 +3820,11 @@ fn a_failed_write_strands_nothing_it_made_placeable() {
                     .find(|member| member.name == b"three.bin")
                     .unwrap()
             };
-            let blocker = extraction
-                .shared
-                .lock()
-                .temporary_path(&extraction.shared, &member);
+            let blocker = staged_path(
+                &extraction.shared.lock().volumes,
+                &extraction.shared,
+                &member,
+            );
             fs::create_dir_all(&blocker).unwrap();
             let error = mapped[0].write_at(0, &volumes[0]).unwrap_err();
             assert_eq!(error.volume, mapped[0].id());
@@ -3834,10 +3869,7 @@ fn held_bytes_that_fail_to_reach_an_output_are_tried_again_by_finish() {
         map.offer(id, 0, &volumes[0]);
         map.members().remove(0)
     };
-    let blocker = extraction
-        .shared
-        .lock()
-        .temporary_path(&extraction.shared, &only);
+    let blocker = staged_path(&extraction.shared.lock().volumes, &extraction.shared, &only);
     fs::create_dir_all(&blocker).unwrap();
     assert!(mapped[0].write_at(0, &volumes[0][..data]).is_err());
     assert!(extraction.finish().is_err());
@@ -3868,10 +3900,7 @@ fn bytes_written_over_ones_a_failed_copy_still_holds_are_kept() {
         map.offer(id, 0, &volumes[0]);
         map.members().remove(0)
     };
-    let blocker = extraction
-        .shared
-        .lock()
-        .temporary_path(&extraction.shared, &only);
+    let blocker = staged_path(&extraction.shared.lock().volumes, &extraction.shared, &only);
     fs::create_dir_all(&blocker).unwrap();
     assert!(mapped[0].write_at(0, &volumes[0][..data]).is_err());
     fs::remove_dir(&blocker).unwrap();
@@ -3942,7 +3971,7 @@ fn a_forged_packed_size_reserves_no_more_than_its_volume_holds() {
 
     mapped[0].write_at(0, &volume).unwrap();
 
-    let allocated = allocated(&temporary_output_metadata(&set));
+    let allocated = allocated(&staged_output_metadata(&set));
     assert!(allocated <= 64 << 10, "{allocated} allocated");
 }
 
@@ -7612,10 +7641,8 @@ fn what_a_failed_write_to_an_encrypted_member_went_over_is_not_received() {
         let (extraction, mapped) = set.open();
         mapped[0].write_at(0, &volume[..data + 3200]).unwrap();
         // Still readable, but no longer written to.
-        for output in extraction.shared.lock().outputs.values_mut() {
-            let path = output.path.as_ref().unwrap();
-            output.file = Some(Arc::new(File::open(path).unwrap()));
-        }
+        let read_only = |path: &Path| Some(File::open(path).unwrap());
+        extraction.shared.lock().outputs.set_files(read_only);
 
         let over = data + 805..data + 1902;
         let error = mapped[0].write_at(over.start as u64, &volume[over.clone()]);
@@ -7627,9 +7654,7 @@ fn what_a_failed_write_to_an_encrypted_member_went_over_is_not_received() {
             let sent = &volume[range.start as usize..range.end as usize];
             assert!(read == sent, "{version:?}, {range:?}");
         }
-        for output in extraction.shared.lock().outputs.values_mut() {
-            output.file = None;
-        }
+        extraction.shared.lock().outputs.set_files(|_| None);
         set.write_unreceived(&mapped, &pieces(&set.volumes, 700));
         let status = extraction.finish().unwrap();
         assert_eq!(status.state, SetState::Complete, "{version:?}: {status:?}");
@@ -9451,14 +9476,7 @@ fn a_restarted_member_with_a_blake2sp_checksum_is_verified_by_reading_it_back() 
         let (extraction, mapped) = set.open();
         if damage {
             // Past what the restart checked piece by piece, so only the whole checksum tells.
-            let output = {
-                let state = extraction.shared.lock();
-                let output = state.outputs.values().next().unwrap();
-                (
-                    output.path.clone().unwrap(),
-                    output.written.ranges()[0].start,
-                )
-            };
+            let output = extraction.shared.lock().outputs.first_written();
             let file = File::options().write(true).open(output.0).unwrap();
             write_all_at(&file, &[!member[0].1[output.1 as usize]], output.1).unwrap();
         }

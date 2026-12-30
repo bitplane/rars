@@ -83,6 +83,7 @@ impl RangeSet {
         }
     }
 
+    #[cfg(any(test, feature = "encryption"))]
     pub(super) fn overlaps(&self, range: &Range<u64>) -> bool {
         self.0
             .range(..range.end)
