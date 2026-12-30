@@ -202,9 +202,13 @@ impl Set {
         at_paths + fs::read_dir(self.admin()).map_or(0, |dir| dir.count())
     }
 
-    fn journal_len(&self, index: usize) -> u64 {
+    fn journal_path(&self, index: usize) -> PathBuf {
         let name = format!("{}{JOURNAL_SUFFIX}", self.names[index]);
-        fs::metadata(self.admin().join(name)).unwrap().len()
+        self.admin().join(name)
+    }
+
+    fn journal_len(&self, index: usize) -> u64 {
+        fs::metadata(self.journal_path(index)).unwrap().len()
     }
 
     fn write_unreceived(&self, mapped: &[MappedVolume], order: &[(usize, u64, usize)]) {

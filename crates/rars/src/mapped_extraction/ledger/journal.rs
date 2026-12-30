@@ -139,11 +139,12 @@ pub(in crate::mapped_extraction) struct Slot {
 }
 
 /// What a bytes record is of: a volume range, how new its bytes are, and whether they were held until then.
-#[derive(Clone)]
 pub(super) struct Extent {
     pub(super) range: Range<u64>,
     pub(super) age: Age,
     pub(super) moved: bool,
+    // Only counted.
+    pub(super) _under_way: Arc<()>,
 }
 
 /// A bytes record that is in the journal, and where its payload starts.

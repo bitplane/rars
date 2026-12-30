@@ -623,3 +623,27 @@ fn a_spill_whose_bytes_are_let_go_of_meanwhile_leaves_no_file() {
         assert!(!path.exists(), "{wrote}");
     }
 }
+
+#[test]
+fn a_journal_can_be_replaced_after_a_write_to_it_that_failed() {
+    let mut volume = Volume::new("ledger-failed-write");
+    volume.journal(0, &[1; 100]);
+    let is_replaceable = |volume: &mut Volume| {
+        let seen = volume.ledger.version();
+        volume.ledger.without(seen, Vec::new()).unwrap().is_some()
+    };
+    assert!(is_replaceable(&mut volume));
+
+    let slot = volume.ledger.journal(100, &[2; LARGE], Age(9)).unwrap();
+    assert!(!is_replaceable(&mut volume));
+    drop(slot);
+    assert!(is_replaceable(&mut volume));
+
+    volume.ledger.close().unwrap();
+    let journal = volume.root.join("volume.journal");
+    let away = volume.root.join("away");
+    fs::rename(&journal, &away).unwrap();
+    assert!(volume.ledger.journal(100, &[2; LARGE], Age(9)).is_err());
+    fs::rename(&away, &journal).unwrap();
+    assert!(is_replaceable(&mut volume));
+}
