@@ -7,8 +7,8 @@ use crate::volume_map::{Place, Segment, VolumeMap};
 use crate::Error;
 use encrypted::CipherView;
 use files::{
-    create_at, make_dir, make_private, once_gone, read_at, remove_dir_if_present,
-    remove_if_present, remove_unused_dir, reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
+    create_at, make_dir, make_private, read_at, remove_dir_if_present, remove_if_present,
+    remove_named, remove_unused_dir, reserve_space, write_all_at, PRIVATE, RESERVATION_GROWS,
 };
 use ledger::{Age, Claim, Landing, Ledger, Record, Run, Slot};
 use outputs::{
@@ -2868,19 +2868,10 @@ impl State {
             .filter(|&id| of(id))
             .map(|id| self.volumes[id.index()].ledger.identity())
             .collect();
-        let entries = match once_gone(|| fs::read_dir(&shared.temporary)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            entries => entries?,
-        };
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let journal = name.to_str().and_then(|name| name.split_once('-'));
-            if journal.is_some_and(|(journal, _)| journals.contains(journal)) {
-                remove_if_present(&entry.path())?;
-            }
-        }
-        Ok(())
+        remove_named(&shared.temporary, |name| {
+            let journal = name.split_once('-');
+            journal.is_some_and(|(journal, _)| journals.contains(journal))
+        })
     }
 
     fn release(&mut self, shared: &Shared) -> io::Result<()> {

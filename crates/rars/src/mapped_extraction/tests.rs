@@ -7439,6 +7439,33 @@ fn a_directory_is_made_once_one_of_its_name_is_gone() {
     assert_eq!(kind, io::ErrorKind::PermissionDenied);
 }
 
+#[test]
+fn a_directory_that_goes_as_it_is_listed_holds_nothing() {
+    use io::ErrorKind::{NotFound, Other, PermissionDenied};
+    let waited_out = if cfg!(windows) {
+        Ok(vec![])
+    } else {
+        Err(PermissionDenied)
+    };
+    for (failures, expected) in [
+        (vec![None], Ok(vec!["a".into()])),
+        (vec![Some(NotFound)], Ok(vec![])),
+        (vec![Some(Other)], Err(Other)),
+        (vec![Some(PermissionDenied), Some(NotFound)], waited_out),
+    ] {
+        let mut listings = failures.iter().map(|failure| {
+            let failure = failure.map(|kind| Err(kind.into()));
+            std::iter::once(Ok("a".into())).chain(failure)
+        });
+        let names = files::names_if_present(|| Ok(listings.next().unwrap()));
+        assert_eq!(
+            names.map_err(|error| error.kind()),
+            expected,
+            "{failures:?}"
+        );
+    }
+}
+
 fn come_and_go(case: &str, data: impl Fn(usize) -> Vec<u8> + Sync) {
     let root = crate::scratch::case(case);
     let out = root.join("out");
