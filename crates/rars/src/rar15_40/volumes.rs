@@ -4,8 +4,8 @@ use crate::output_limit::OutputBudget;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::stored_copy::CopyError;
 use crate::volume_extract::{
-    explanation, reread, settle_split, weigh_unsized, LazyChain, SharedWalk, SplitFailure,
-    SplitFormat, VolumeEnd, VolumeFeed,
+    settle_split, weigh_unsized, FragmentCheck, LazyChain, SharedWalk, SplitFailure, SplitFormat,
+    VolumeEnd, VolumeFeed,
 };
 use std::ops::Range;
 
@@ -41,8 +41,7 @@ impl crate::volume_extract::VolumeFamily for Archive {
         open: &mut crate::member_batches::OpenOn<'_, ExtractedEntryMeta>,
         links: &mut Links<'_>,
     ) -> std::result::Result<Self, SplitFailure<Self>> {
-        let options = feed.options();
-        extract_split(self, first, feed, options, session, budget, open, links)
+        extract_split(self, first, feed, session, budget, open, links)
     }
 }
 
@@ -55,7 +54,6 @@ fn extract_split(
     volume: &Archive,
     first: &FileHeader,
     feed: &mut VolumeFeed<'_, '_, Archive>,
-    options: crate::ArchiveReadOptions<'_>,
     session: &mut DecoderSession<'_>,
     budget: &mut OutputBudget,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
@@ -64,17 +62,8 @@ fn extract_split(
     validate_split_fragment(first, session.password)?;
     let allowance = session.allowance.clone();
     let mut walk = SplitWalk::new(feed, volume, first, &allowance)?;
-    let salvage = options.salvage;
-    let walked = extract_split_walk(
-        volume, first, &mut walk, salvage, session, budget, open, links,
-    );
-    settle_split(
-        walked,
-        move || walk.into_last_volume(),
-        &options,
-        &budget.control,
-        &first.name,
-    )
+    let walked = extract_split_walk(volume, first, &mut walk, session, budget, open, links);
+    settle_split(walked, walk, &budget.control, &first.name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -82,13 +71,13 @@ fn extract_split_walk(
     volume: &Archive,
     first: &FileHeader,
     walk: &mut SplitWalk<'_, '_, '_>,
-    salvage: bool,
     session: &mut DecoderSession<'_>,
     budget: &mut OutputBudget,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     links: &mut Links<'_>,
 ) -> Result<Option<Box<dyn Write>>> {
     let password = session.password;
+    let salvage = walk.options.salvage;
     let allowance = session.allowance.clone();
     let meta = ExtractedEntryMeta {
         name_is_unicode: first.name_is_unicode(),
@@ -99,35 +88,13 @@ fn extract_split_walk(
         host_os: first.host_os,
         is_directory: false,
     };
-    // Parts written before the size was known record it only in the last header.
-    let lazy = first.known_unp_size().is_none()
-        && decodes_unsized(
-            first,
-            budget,
-            links.mode() == LinkMode::Emit && legacy_meta_is_link(&meta),
-        );
-    let sized;
-    let first = if lazy {
-        // Its volumes are fetched as the decoder reaches them, and its size
-        // checked against the last one's header at the end.
-        let mut header = first.clone();
-        header.unp_size = UNSIZED;
-        sized = header;
-        &sized
-    } else if first.known_unp_size().is_none() {
-        let mut header = first.clone();
-        match walk.prefetch() {
-            Ok(last) => header.unp_size = last.unp_size,
-            // Salvaging, the volumes there are are still decoded, size
-            // unknown, until the walk's failure stops the decoder.
-            Err(_) if salvage => header.unp_size = UNSIZED,
-            Err(error) => return Err(error),
-        }
-        sized = header;
-        &sized
-    } else {
-        first
-    };
+    let link = links.mode() == LinkMode::Emit && legacy_meta_is_link(&meta);
+    let size = walk
+        .sized_header(decodes_unsized(first, budget, link))?
+        .map(|header| header.unp_size);
+    let mut sized = first.clone();
+    sized.unp_size = size.unwrap_or(UNSIZED);
+    let first = &sized;
     budget.check(first.unp_size, &first.name)?;
     check_legacy_size(&meta, first.unp_size, links.mode())?;
     let first_reader = volume
@@ -141,39 +108,32 @@ fn extract_split_walk(
         links,
         || open(&meta),
         |writer| {
-            budget.run(&first.name, writer, |mut writer| {
+            walk.decode(budget, &first.name, writer, |walk, mut writer| {
                 if first.is_stored() {
                     return write_stored(
                         first,
-                        lazy,
                         first_reader,
                         walk,
                         password,
                         &volume.key_cache,
                         &mut writer,
                         &allowance,
-                    )
-                    .map_err(|error| {
-                        match explanation(&error, || walk.checksum_error()) {
-                            Some(explained) => first.entry_error("extracting", explained),
-                            None => error,
-                        }
-                    });
+                    );
                 }
-                let result = {
-                    let shared = SharedWalk::new(walk);
-                    let mut fragments = &shared;
-                    let mut reader = packed_reader(
-                        LazyChain::new(&mut fragments, first_reader),
-                        first,
-                        password,
-                        &volume.key_cache,
-                        &allowance,
-                        salvage,
-                    )?;
-                    session.write_split_to(&mut reader, first, &mut writer, |decoded| {
+                let shared = SharedWalk::new(walk);
+                let mut fragments = &shared;
+                let mut reader = packed_reader(
+                    LazyChain::new(&mut fragments, first_reader),
+                    first,
+                    password,
+                    &volume.key_cache,
+                    &allowance,
+                    salvage,
+                )?;
+                session
+                    .write_split_to(&mut reader, first, &mut writer, |decoded| {
                         let last = shared.last_header()?;
-                        if lazy {
+                        if size.is_none() {
                             // Decoded to its stream's end-of-file marker.
                             return weigh_unsized(
                                 last.unp_size,
@@ -184,11 +144,7 @@ fn extract_split_walk(
                         }
                         last.decoded_result(decoded, password)
                     })
-                };
-                result.map_err(|error| {
-                    let error = explanation(&error, || walk.checksum_error()).unwrap_or(error);
-                    first.entry_error("extracting", error)
-                })
+                    .map_err(|error| first.entry_error("extracting", error))
             })
         },
     )
@@ -219,7 +175,6 @@ fn decodes_unsized(first: &FileHeader, budget: &OutputBudget, link: bool) -> boo
 #[allow(clippy::too_many_arguments)]
 fn write_stored(
     first: &FileHeader,
-    lazy: bool,
     first_reader: RangeReader<'static>,
     walk: &mut SplitWalk<'_, '_, '_>,
     password: Option<&[u8]>,
@@ -227,7 +182,7 @@ fn write_stored(
     writer: &mut dyn Write,
     allowance: &Allowance,
 ) -> Result<()> {
-    if lazy {
+    if first.unp_size == UNSIZED && !first.is_encrypted() {
         return write_unsized_stored(first, first_reader, walk, writer, allowance);
     }
     let expected_len = usize::try_from(first.unp_size)
@@ -395,30 +350,6 @@ pub(super) fn validate_split_fragment(file: &FileHeader, password: Option<&[u8]>
     Ok(())
 }
 
-/// Where a fragment's packed data is, and the CRC32 its header gives for it.
-pub(crate) struct Fragment {
-    volume: usize,
-    source: ArchiveSource,
-    range: Range<usize>,
-    /// Only a fragment the member goes on past has one: the last holds
-    /// the CRC32 of the member's output instead. RAR 1.5 writes all ones.
-    crc: Option<u32>,
-}
-
-impl Fragment {
-    fn of(volume: usize, archive: &Archive, file: &FileHeader) -> Self {
-        Self {
-            volume,
-            source: archive.source.clone(),
-            range: file.packed_range.clone(),
-            crc: file
-                .is_split_after()
-                .then_some(file.file_crc)
-                .filter(|&crc| crc != u32::MAX),
-        }
-    }
-}
-
 /// RAR 1.5 to 4.x split members, for the shared [`SplitWalk`](crate::volume_extract::SplitWalk).
 pub(super) type SplitWalk<'f, 'p, 'o> = crate::volume_extract::SplitWalk<'f, 'p, 'o, Archive>;
 
@@ -428,7 +359,6 @@ pub(crate) struct PackedLen(pub(super) usize);
 
 impl SplitFormat for Archive {
     type Header = FileHeader;
-    type Fragment = Fragment;
     type State = PackedLen;
     const INCOMPLETE: &'static str = "RAR 1.5 split entry is incomplete";
     const INTERRUPTED: &'static str = "RAR 1.5 split entry is interrupted by a regular entry";
@@ -445,11 +375,15 @@ impl SplitFormat for Archive {
     fn is_split_after(file: &FileHeader) -> bool {
         file.is_split_after()
     }
-    fn reader(&self, file: &FileHeader) -> Result<RangeReader<'static>> {
-        self.source.owned_range_reader(file.packed_range.clone())
+    fn source(&self) -> &ArchiveSource {
+        &self.source
     }
-    fn fragment(&self, index: usize, file: &FileHeader) -> Fragment {
-        Fragment::of(index, self, file)
+    fn packed_range(file: &FileHeader) -> Range<usize> {
+        file.packed_range.clone()
+    }
+    fn fragment_check(file: &FileHeader) -> Option<FragmentCheck> {
+        // RAR 1.5 writes all ones.
+        (file.file_crc != u32::MAX).then_some(FragmentCheck::Crc32(file.file_crc))
     }
     fn record(state: &mut PackedLen, file: &FileHeader) -> Result<()> {
         state.0 = packed_len(state.0, file)?;
@@ -489,36 +423,6 @@ impl SplitFormat for Archive {
             return Err(Error::InvalidHeader("RAR 3.x split entry salt changed"));
         }
         Ok(())
-    }
-}
-
-impl SplitWalk<'_, '_, '_> {
-    /// Re-reads every fragment that carries a CRC32 of its own packed data
-    /// and reports the first that disagrees.
-    ///
-    /// Only consulted once a member has already failed, as for RAR 5: a
-    /// fragment CRC32 that says something other than what is there does not
-    /// stop a member that decodes to its own checksum. A volume the caller
-    /// has since removed is skipped.
-    fn checksum_error(&self) -> Result<Option<Error>> {
-        for fragment in self.suspects() {
-            let Some(expected) = fragment.crc else {
-                continue;
-            };
-            let mut crc = Crc32::new();
-            let range = fragment.range.clone();
-            let read = reread(&fragment.source, range, &self.options, |bytes| {
-                crc.update(bytes)
-            })?;
-            let actual = crc.finish();
-            if read && actual != expected {
-                return Ok(Some(Error::InVolume {
-                    index: fragment.volume,
-                    source: Box::new(Error::Crc32Mismatch { expected, actual }),
-                }));
-            }
-        }
-        Ok(None)
     }
 }
 

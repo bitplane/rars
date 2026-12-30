@@ -265,6 +265,57 @@ fn cancelling_stops_the_search_for_a_damaged_volume() {
 }
 
 #[test]
+fn cancelling_the_last_write_of_a_salvaged_member_ends_it_as_cancelled() {
+    struct Cancels(Option<ReadCancellation>);
+    impl Write for Cancels {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some(token) = &self.0 {
+                token.cancel();
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut builder = Builder::new(ArchiveVersion::Rar50).volume_size(Some(2048));
+    let data = half_noise(20_000, 0x1234_5678, b"text ");
+    builder
+        .add_bytes(b"split".to_vec(), data, None, None)
+        .unwrap();
+    let mut volumes: Vec<_> = builder
+        .build_volumes(None)
+        .unwrap()
+        .into_iter()
+        .map(|volume| ArchiveReader::read_owned(volume).unwrap())
+        .collect();
+    for volume in &mut volumes {
+        let rars::Archive::Rar50Plus(volume) = volume else {
+            unreachable!();
+        };
+        for block in &mut volume.blocks {
+            if let rars::rar50::Block::File(file) = block {
+                file.data_crc32 = file.data_crc32.map(|crc| crc ^ 1);
+            }
+        }
+    }
+    let token = ReadCancellation::new();
+    let options = ArchiveReadOptions::new()
+        .with_salvage(true)
+        .with_cancellation(&token);
+    for (cancel, kind) in [
+        (None, ErrorKind::ChecksumMismatch),
+        (Some(&token), ErrorKind::Cancelled),
+    ] {
+        let error = rars::extract_volumes_to_with_options(&volumes, options, |_| {
+            Ok(Box::new(Cancels(cancel.cloned())))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), kind, "{error}");
+    }
+}
+
+#[test]
 fn precancelled_parsing_precedes_signature_checks_and_path_opens() {
     let token = ReadCancellation::new();
     token.clone().cancel();

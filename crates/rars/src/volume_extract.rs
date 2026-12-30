@@ -1,7 +1,9 @@
+use crate::crc32::Crc32;
 use crate::extraction_control::{finish_member, finish_split_member, PasswordProof, Resume};
 use crate::extraction_links::Links;
 use crate::member_batches::{extract_member, Family, OpenOn, Sequential};
-use crate::output_limit::OutputBudget;
+use crate::output_limit::{LimitedWriter, OutputBudget};
+use crate::rar50::blake2sp;
 use crate::source::{ArchiveSource, RangeReader};
 use std::io::{Read, Result, Write};
 use std::ops::Range;
@@ -95,37 +97,34 @@ pub(crate) fn weigh_unsized(
     }
 }
 
-/// What explains a split member that failed with `error` better than that does.
-pub(crate) fn explanation(
-    error: &crate::Error,
-    damaged_fragment: impl FnOnce() -> crate::Result<Option<crate::Error>>,
-) -> Option<crate::Error> {
-    if !damage_explains(error) {
-        return None;
-    }
-    // A search that was cancelled is what the member ends with.
-    damaged_fragment().unwrap_or_else(Some)
-}
-
 fn damage_explains(error: &crate::Error) -> bool {
     use crate::{Error, ErrorKind};
-    // Sink and reader I/O, limits and cancellation must keep their own meaning.
-    // Headers that contradict each other, and a member that matches its
-    // checksum but not its size, fail whatever the data.
-    !matches!(
-        error.kind(),
-        ErrorKind::Io
-            | ErrorKind::ResourceLimit
-            | ErrorKind::Cancelled
-            | ErrorKind::UnsupportedFeature
-    ) && !matches!(
-        error.root_cause(),
-        Error::InvalidHeader(_) | Error::MemberEndedEarly { .. }
-    )
+    match error.root_cause() {
+        // Headers that contradict each other, and a member that matches its
+        // checksum but not its size, fail whatever the data.
+        Error::InvalidHeader(_) | Error::MemberEndedEarly { .. } => false,
+        _ => matches!(
+            error.kind(),
+            ErrorKind::InvalidArchive | ErrorKind::ChecksumMismatch | ErrorKind::BadPassword
+        ),
+    }
+}
+
+pub(crate) struct Fragment {
+    volume: usize,
+    source: ArchiveSource,
+    range: Range<usize>,
+    check: FragmentCheck,
+}
+
+/// WinRAR's `-htb` volumes drop the CRC32 and keep only a hash record.
+pub(crate) enum FragmentCheck {
+    Crc32(u32),
+    Blake2sp([u8; 32]),
 }
 
 /// False if the fragment's volume can no longer be read.
-pub(crate) fn reread(
+fn reread(
     source: &ArchiveSource,
     range: Range<usize>,
     options: &crate::ArchiveReadOptions<'_>,
@@ -164,17 +163,16 @@ impl<F: FnMut(&[u8])> Write for Reread<'_, '_, F> {
 /// A flush failure, or a member error the caller collects, keeps the volume
 /// holding the member's end so extraction can resume from it. Cancellation, I/O
 /// errors and resource limits stop the extraction.
-pub(crate) fn settle_split<A>(
+pub(crate) fn settle_split<F: SplitFormat>(
     walked: crate::Result<Option<Box<dyn Write>>>,
-    last: impl FnOnce() -> crate::Result<A>,
-    options: &crate::ArchiveReadOptions<'_>,
+    walk: SplitWalk<'_, '_, '_, F>,
     control: &crate::read_control::ReadControl,
     name: &[u8],
-) -> std::result::Result<A, SplitFailure<A>> {
+) -> std::result::Result<F, SplitFailure<F>> {
     let error = match walked {
-        Ok(None) => return Ok(last()?),
+        Ok(None) => return Ok(walk.into_last_volume()?),
         Ok(Some(mut writer)) => {
-            let last = last()?;
+            let last = walk.into_last_volume()?;
             match crate::extraction_control::flush_verified(control, name, &mut *writer) {
                 Ok(()) => return Ok(last),
                 Err(error) => {
@@ -186,7 +184,7 @@ pub(crate) fn settle_split<A>(
             }
         }
         Err(error)
-            if options.member_errors.is_none()
+            if walk.options.member_errors.is_none()
                 || matches!(
                     error.kind(),
                     crate::ErrorKind::Cancelled
@@ -200,7 +198,7 @@ pub(crate) fn settle_split<A>(
     };
     Err(SplitFailure {
         error,
-        last: last().ok().map(Box::new),
+        last: walk.into_last_volume().ok().map(Box::new),
     })
 }
 
@@ -699,21 +697,21 @@ impl Read for LazyChain<'_> {
 /// member it continues.
 pub(crate) trait SplitFormat: PlacedVolume + Send + Sized {
     type Header: Clone + Send;
-    /// What the walk keeps of each fragment, to explain a member that fails.
-    type Fragment: Send;
     /// What the format keeps across a member's fragments beyond the walk's own.
     type State: Default + Send;
     const INCOMPLETE: &'static str;
     /// A split member followed by another in its volume.
     const INTERRUPTED: &'static str;
-    /// Fragments to charge for before any is pushed; 0 leaves it to the buffer's growth.
-    const FRAGMENTS_RESERVED: usize = 0;
     fn first_header(&self) -> Option<&Self::Header>;
     fn header_count(&self) -> usize;
     fn known_size(file: &Self::Header) -> Option<u64>;
     fn is_split_after(file: &Self::Header) -> bool;
-    fn reader(&self, file: &Self::Header) -> crate::Result<RangeReader<'static>>;
-    fn fragment(&self, index: usize, file: &Self::Header) -> Self::Fragment;
+    fn source(&self) -> &ArchiveSource;
+    fn packed_range(file: &Self::Header) -> Range<usize>;
+    /// `None` if the header gives no checksum of the packed data that can be checked.
+    fn fragment_check(_file: &Self::Header) -> Option<FragmentCheck> {
+        None
+    }
     /// An error when `file` cannot be a later fragment of the member `walk` follows.
     fn validate_continuation(
         walk: &SplitWalk<'_, '_, '_, Self>,
@@ -736,7 +734,7 @@ pub(crate) struct SplitWalk<'f, 'p, 'o, F: SplitFormat> {
     last: Option<F>,
     prefetched: std::collections::VecDeque<RangeReader<'static>>,
     /// Each fragment read so far, charged to the reader workspace.
-    pub(crate) fragments: crate::codec::workspace::Buffer<F::Fragment>,
+    fragments: crate::codec::workspace::Buffer<Option<Fragment>>,
     /// A refused or missing volume, reported as itself rather than as a decode failure.
     pub(crate) failure: Option<crate::Error>,
     pub(crate) state: F::State,
@@ -749,12 +747,7 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
         first: &F::Header,
         allowance: &crate::codec::workspace::Allowance,
     ) -> crate::Result<Self> {
-        let mut fragments =
-            crate::codec::workspace::Buffer::with_capacity(F::FRAGMENTS_RESERVED, allowance)?;
-        fragments.try_push(volume.fragment(feed.current_index(), first))?;
-        let mut state = F::State::default();
-        F::record(&mut state, first)?;
-        Ok(Self {
+        let mut walk = Self {
             options: feed.options(),
             feed,
             first: first.clone(),
@@ -762,19 +755,117 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
             split_after: true,
             last: None,
             prefetched: Default::default(),
-            fragments,
+            fragments: crate::codec::workspace::Buffer::with_capacity(0, allowance)?,
             failure: None,
-            state,
+            state: F::State::default(),
+        };
+        walk.keep(volume, first)?;
+        Ok(walk)
+    }
+
+    fn keep(&mut self, volume: &F, file: &F::Header) -> crate::Result<()> {
+        // Only a fragment the member goes on past has one: the last holds
+        // the checksum of the member's output instead.
+        let check = F::is_split_after(file).then(|| F::fragment_check(file));
+        let fragment = check.flatten().map(|check| Fragment {
+            volume: self.feed.current_index(),
+            source: volume.source().clone(),
+            range: F::packed_range(file),
+            check,
+        });
+        self.fragments.try_push(fragment)?;
+        F::record(&mut self.state, file)
+    }
+
+    /// Decodes around `work`, so that no failure before it, nor of `writer`, is put down to damage.
+    pub(crate) fn decode<W: Write>(
+        &mut self,
+        budget: &mut OutputBudget,
+        name: &[u8],
+        writer: W,
+        work: impl FnOnce(&mut Self, &mut LimitedWriter<'_, W>) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        budget.run(name, writer, |writer| {
+            work(self, writer).map_err(|error| self.explain(name, error))
         })
     }
 
-    /// The fragments whose damage can explain that the member failed. None where a volume did, as
-    /// [`failure`](Self::failure) is reported then whatever they have.
-    pub(crate) fn suspects(&self) -> &[F::Fragment] {
-        match self.failure {
-            Some(_) => &[],
-            None => &self.fragments,
+    fn explain(&self, name: &[u8], error: crate::Error) -> crate::Error {
+        // A volume that is missing or refused is reported whatever the others hold.
+        if self.failure.is_some() || !damage_explains(&error) {
+            return error;
         }
+        // A damaged volume usually derails the decoder before the fragment it
+        // sits in is read to its end, so the reader's own check never fires and
+        // the member fails as "truncated" instead. Checking the fragments here
+        // turns that into the checksum mismatch it is.
+        let found = match self.checksum_error() {
+            Ok(None) => return error,
+            // A search that was cancelled is what the member ends with.
+            Ok(Some(found)) | Err(found) => found,
+        };
+        let operation = error
+            .entry_context()
+            .map_or("extracting", |(_, operation)| operation);
+        found.at_entry(name.to_vec(), operation)
+    }
+
+    /// `None` has the member decoded to its end, for want of a size to stop it at.
+    pub(crate) fn sized_header(&mut self, lazily: bool) -> crate::Result<Option<&F::Header>> {
+        if F::known_size(&self.first).is_some() {
+            return Ok(Some(&self.first));
+        }
+        if lazily {
+            // Its volumes are fetched as the decoder reaches them, and its
+            // size checked against the last one's header at the end.
+            return Ok(None);
+        }
+        let salvage = self.options.salvage;
+        // Parts written before the size was known record it only in the last header.
+        match self.prefetch() {
+            Ok(last) => Ok(Some(last)),
+            // Salvaging, the volumes there are are still decoded, size
+            // unknown, until the walk's failure stops the decoder.
+            Err(_) if salvage => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Re-reads every fragment that carries a checksum over its own stored
+    /// bytes and reports the first that disagrees.
+    ///
+    /// Only consulted once a member has already failed. Checking as the
+    /// fragments are read would reject an archive whose fragment checksums say
+    /// something other than what rars and WinRAR put there, and unrar and RAR
+    /// 7.12 both extract those. Reading the set a second time to explain a
+    /// failure is worth it; refusing a member that would have come out intact
+    /// is not. A volume the caller has since removed is skipped.
+    fn checksum_error(&self) -> crate::Result<Option<crate::Error>> {
+        for fragment in self.fragments.iter().flatten() {
+            let (data, range) = (&fragment.source, fragment.range.clone());
+            let mismatch = match &fragment.check {
+                &FragmentCheck::Crc32(expected) => {
+                    let mut crc = Crc32::new();
+                    let read = reread(data, range, &self.options, |bytes| crc.update(bytes))?;
+                    let actual = crc.finish();
+                    (read && actual != expected)
+                        .then_some(crate::Error::Crc32Mismatch { expected, actual })
+                }
+                FragmentCheck::Blake2sp(expected) => {
+                    let mut hash = blake2sp::Hasher::new();
+                    let read = reread(data, range, &self.options, |bytes| hash.update(bytes))?;
+                    (read && hash.finalize() != *expected)
+                        .then_some(crate::Error::HashMismatch { hash_type: 0 })
+                }
+            };
+            if let Some(source) = mismatch {
+                return Ok(Some(crate::Error::InVolume {
+                    index: fragment.volume,
+                    source: Box::new(source),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Reads past any fragments the decoder did not need and returns the member's last header.
@@ -831,10 +922,8 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
                 return Err(crate::Error::InvalidHeader(F::INTERRUPTED));
             }
             self.size = self.size.or(F::known_size(file));
-            let reader = volume.reader(file)?;
-            self.fragments
-                .try_push(volume.fragment(self.feed.current_index(), file))?;
-            F::record(&mut self.state, file)?;
+            let reader = volume.source().owned_range_reader(F::packed_range(file))?;
+            self.keep(&volume, file)?;
             self.split_after = F::is_split_after(file);
             self.last = Some(volume);
             return Ok(Some(reader));
@@ -914,6 +1003,278 @@ mod tests {
         ArchiveSource::Memory(Arc::from(bytes))
             .owned_range_reader(0..bytes.len())
             .unwrap()
+    }
+
+    #[derive(Clone, Copy)]
+    enum Says {
+        Nothing,
+        Crc32(bool),
+        Blake2sp(bool),
+    }
+
+    #[derive(Clone)]
+    struct Part {
+        source: ArchiveSource,
+        range: Range<usize>,
+        says: Says,
+        last: bool,
+    }
+
+    impl PlacedVolume for Part {}
+
+    impl SplitFormat for Part {
+        type Header = Self;
+        type State = ();
+        const INCOMPLETE: &'static str = "incomplete";
+        const INTERRUPTED: &'static str = "interrupted";
+
+        fn first_header(&self) -> Option<&Self> {
+            Some(self)
+        }
+        fn header_count(&self) -> usize {
+            1
+        }
+        fn known_size(_: &Self) -> Option<u64> {
+            None
+        }
+        fn is_split_after(part: &Self) -> bool {
+            !part.last
+        }
+        fn source(&self) -> &ArchiveSource {
+            &self.source
+        }
+        fn packed_range(part: &Self) -> Range<usize> {
+            part.range.clone()
+        }
+        fn fragment_check(part: &Self) -> Option<FragmentCheck> {
+            match part.says {
+                Says::Nothing => None,
+                Says::Crc32(right) => {
+                    let crc = crate::crc32::crc32(b"packed");
+                    Some(FragmentCheck::Crc32(crc ^ u32::from(!right)))
+                }
+                Says::Blake2sp(right) => {
+                    let mut hash = blake2sp::hash(b"packed");
+                    hash[31] ^= u8::from(!right);
+                    Some(FragmentCheck::Blake2sp(hash))
+                }
+            }
+        }
+        fn validate_continuation(_: &SplitWalk<'_, '_, '_, Self>, _: &Self) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn parts(says: &[Says]) -> Vec<Part> {
+        let mut parts: Vec<_> = says
+            .iter()
+            .map(|&says| Part {
+                source: ArchiveSource::Memory(Arc::from(&b"packed"[..])),
+                range: 0..6,
+                says,
+                last: false,
+            })
+            .collect();
+        parts.last_mut().unwrap().last = true;
+        parts
+    }
+
+    fn walk_parts<T>(
+        parts: &[Part],
+        options: crate::ArchiveReadOptions<'_>,
+        run: impl FnOnce(&mut SplitWalk<'_, '_, '_, Part>) -> T,
+    ) -> T {
+        let mut volumes = parts.iter().cloned().map(Ok);
+        let mut feed = VolumeFeed::complete(&mut volumes, options);
+        let first = feed.next().unwrap().unwrap();
+        let allowance = crate::codec::workspace::Allowance::default();
+        run(&mut SplitWalk::new(&mut feed, &first, &first, &allowance).unwrap())
+    }
+
+    fn damaged_fragment(parts: &[Part], before: impl FnOnce()) -> Option<(usize, crate::Error)> {
+        let found = walk_parts(parts, crate::ArchiveReadOptions::new(), |walk| {
+            walk.finish().unwrap();
+            before();
+            walk.checksum_error().unwrap()
+        });
+        found.map(|error| match error {
+            crate::Error::InVolume { index, source } => (index, *source),
+            error => panic!("{error:?} names no volume"),
+        })
+    }
+
+    #[test]
+    fn the_first_fragment_to_fail_its_checksum_is_found() {
+        use Says::{Blake2sp, Crc32, Nothing};
+        let actual = crate::crc32::crc32(b"packed");
+        let expected = actual ^ 1;
+        let crc = crate::Error::Crc32Mismatch { expected, actual };
+        let hash = crate::Error::HashMismatch { hash_type: 0 };
+        for (says, found) in [
+            (&[Crc32(false), Crc32(true), Nothing][..], Some((0, &crc))),
+            (
+                &[Crc32(true), Crc32(false), Blake2sp(false), Nothing],
+                Some((1, &crc)),
+            ),
+            (
+                &[Nothing, Blake2sp(true), Blake2sp(false), Nothing],
+                Some((2, &hash)),
+            ),
+            (&[Crc32(true), Blake2sp(true), Nothing], None),
+            (&[Nothing, Nothing], None),
+            // The last one has the checksum of the whole member.
+            (&[Crc32(true), Crc32(false)], None),
+            (&[Crc32(true), Blake2sp(false)], None),
+        ] {
+            let found = found.map(|(index, source)| (index, source.clone()));
+            assert_eq!(damaged_fragment(&parts(says), || ()), found);
+        }
+    }
+
+    #[test]
+    fn a_fragment_that_can_no_longer_be_read_is_passed_over() {
+        let scratch = crate::scratch::case("split-fragment-removed");
+        let removed = scratch.join("removed.part");
+        std::fs::write(&removed, b"packed").unwrap();
+        let mut parts = parts(&[Says::Crc32(false), Says::Crc32(false), Says::Nothing]);
+        assert_eq!(damaged_fragment(&parts, || ()).unwrap().0, 0);
+        for (start, end) in [(6, 0), (0, 7)] {
+            parts[0].range = Range { start, end };
+            assert_eq!(damaged_fragment(&parts, || ()).unwrap().0, 1);
+        }
+        parts[0].range = 0..6;
+        for says in [Says::Crc32(false), Says::Blake2sp(false)] {
+            parts[0].says = says;
+            parts[0].source = ArchiveSource::file(&removed);
+            std::fs::write(&removed, b"packed").unwrap();
+            let remove = || std::fs::remove_file(&removed).unwrap();
+            assert_eq!(damaged_fragment(&parts, remove).unwrap().0, 1);
+        }
+    }
+
+    #[test]
+    fn a_volume_is_kept_only_for_a_fragment_that_can_be_checked() {
+        let bytes: Arc<[u8]> = Arc::from(&b"packed"[..]);
+        for (says, kept) in [(Says::Nothing, 0), (Says::Crc32(true), 2)] {
+            let mut parts = parts(&[says, says, says]);
+            for part in &mut parts {
+                part.source = ArchiveSource::Memory(bytes.clone());
+            }
+            let held = Arc::strong_count(&bytes);
+            let fragments = walk_parts(&parts, crate::ArchiveReadOptions::new(), |walk| {
+                walk.finish().unwrap();
+                let kept = walk.fragments.iter().flatten().count();
+                (walk.fragments.len(), kept)
+            });
+            assert_eq!(fragments, (3, kept));
+            assert_eq!(Arc::strong_count(&bytes), held);
+        }
+    }
+
+    fn decode_parts(
+        parts: &[Part],
+        options: crate::ArchiveReadOptions<'_>,
+        writer: impl Write,
+        work: impl FnOnce(&mut dyn Write) -> crate::Result<()>,
+    ) -> crate::Error {
+        walk_parts(parts, options, |walk| {
+            let mut budget = OutputBudget::new(options);
+            let result = walk.decode(&mut budget, b"m", writer, |walk, writer| {
+                while walk.next_fragment()?.is_some() {}
+                work(writer)
+            });
+            result.unwrap_err()
+        })
+    }
+
+    #[test]
+    fn a_member_that_damage_can_have_failed_is_put_down_to_its_damaged_volume() {
+        let sound = parts(&[Says::Crc32(true), Says::Crc32(true), Says::Nothing]);
+        let damaged = parts(&[Says::Crc32(true), Says::Blake2sp(false), Says::Nothing]);
+        let found = crate::Error::InVolume {
+            index: 1,
+            source: Box::new(crate::Error::HashMismatch { hash_type: 0 }),
+        };
+        let truncated = crate::Error::Codec(crate::codec::Error::NeedMoreInput);
+        let sizes = crate::Error::InvalidHeader("sizes disagree");
+        let password = crate::Error::Rar30Crypto(crate::crypto::rar30::Error::NonUtf8Password);
+        let options = crate::ArchiveReadOptions::new();
+        for (parts, error, cause) in [
+            (&damaged, &truncated, &found),
+            (&damaged, &crate::Error::WrongPasswordOrCorruptData, &found),
+            (&damaged, &sizes, &sizes),
+            (&damaged, &password, &password),
+            (&sound, &truncated, &truncated),
+        ] {
+            let decode = |error| decode_parts(parts, options, std::io::sink(), |_| Err(error));
+            let decoding = |error: &crate::Error| error.clone().at_entry(b"m".to_vec(), "decoding");
+            assert_eq!(decode(decoding(error)), decoding(cause));
+            let bare = decode(error.clone());
+            assert_eq!(bare.root_cause(), cause.root_cause());
+            assert_eq!(bare.entry_context().is_some(), cause == &found);
+        }
+    }
+
+    #[test]
+    fn a_failure_of_the_output_is_not_put_down_to_a_damaged_volume() {
+        struct Refuses;
+        impl Write for Refuses {
+            fn write(&mut self, _: &[u8]) -> Result<usize> {
+                Err(std::io::Error::other(crate::Error::HashMismatch {
+                    hash_type: 9,
+                }))
+            }
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let damaged = parts(&[Says::Crc32(false), Says::Nothing]);
+        let options = crate::ArchiveReadOptions::new();
+        let error = decode_parts(&damaged, options, Refuses, |writer| {
+            writer.write_all(b"decoded").map_err(crate::Error::from)
+        });
+        let refused = crate::Error::HashMismatch { hash_type: 9 };
+        assert_eq!(error, refused.at_entry(b"m".to_vec(), "extracting"));
+    }
+
+    #[test]
+    fn no_volume_is_searched_for_damage_when_one_is_missing() {
+        let mut damaged = parts(&[Says::Crc32(false), Says::Crc32(true)]);
+        damaged[1].last = false;
+        for salvage in [false, true] {
+            let options = crate::ArchiveReadOptions::new().with_salvage(salvage);
+            let truncated = crate::Error::Codec(crate::codec::Error::NeedMoreInput);
+            let error = decode_parts(&damaged, options, std::io::sink(), |_| {
+                Err(truncated.clone())
+            });
+            let missing = crate::Error::InVolume {
+                index: 2,
+                source: Box::new(crate::Error::MissingVolume),
+            };
+            assert_eq!(error, if salvage { truncated } else { missing });
+        }
+    }
+
+    #[test]
+    fn an_unsized_member_is_given_the_last_header_unless_it_is_decoded_lazily() {
+        let mut parts = parts(&[Says::Nothing; 3]);
+        let options = crate::ArchiveReadOptions::new();
+        walk_parts(&parts, options, |walk| {
+            assert!(walk.sized_header(true).unwrap().is_none());
+            assert_eq!(walk.fragments.len(), 1);
+            assert!(walk.sized_header(false).unwrap().unwrap().last);
+        });
+        parts.pop();
+        let missing = crate::Error::InVolume {
+            index: 2,
+            source: Box::new(crate::Error::MissingVolume),
+        };
+        walk_parts(&parts, options, |walk| {
+            assert_eq!(walk.sized_header(false).err(), Some(missing));
+        });
+        walk_parts(&parts, options.with_salvage(true), |walk| {
+            assert!(walk.sized_header(false).unwrap().is_none());
+        });
     }
 
     #[test]

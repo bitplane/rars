@@ -1,6 +1,6 @@
 use super::*;
 use crate::output_limit::OutputBudget;
-use crate::source::RangeReader;
+use crate::source::ArchiveSource;
 use crate::volume_extract::{
     settle_split, LazyChain, SharedWalk, SplitFailure, SplitFormat, VolumeEnd, VolumeFeed,
 };
@@ -68,13 +68,7 @@ fn extract_split(
     }
     let mut walk = SplitWalk::new(feed, volume, first, &unpack15.allowance)?;
     let walked = extract_split_walk(volume, first, &mut walk, budget, unpack15, solid, open);
-    settle_split(
-        walked.map(Some),
-        move || walk.into_last_volume(),
-        &options,
-        &budget.control,
-        &first.name,
-    )
+    settle_split(walked.map(Some), walk, &budget.control, &first.name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -154,12 +148,9 @@ type SplitWalk<'f, 'p, 'o> = crate::volume_extract::SplitWalk<'f, 'p, 'o, Archiv
 
 impl SplitFormat for Archive {
     type Header = Entry;
-    /// The fragment's volume.
-    type Fragment = usize;
     type State = ();
     const INCOMPLETE: &'static str = "RAR 1.3 split entry is incomplete";
     const INTERRUPTED: &'static str = "RAR 1.3 split entry is interrupted by a regular entry";
-    const FRAGMENTS_RESERVED: usize = 1;
 
     fn first_header(&self) -> Option<&Entry> {
         self.entries.first()
@@ -173,11 +164,11 @@ impl SplitFormat for Archive {
     fn is_split_after(entry: &Entry) -> bool {
         entry.is_split_after()
     }
-    fn reader(&self, entry: &Entry) -> Result<RangeReader<'static>> {
-        self.source.owned_range_reader(entry.packed_range.clone())
+    fn source(&self) -> &ArchiveSource {
+        &self.source
     }
-    fn fragment(&self, index: usize, _: &Entry) -> usize {
-        index
+    fn packed_range(entry: &Entry) -> std::ops::Range<usize> {
+        entry.packed_range.clone()
     }
 
     fn validate_continuation(walk: &SplitWalk<'_, '_, '_>, entry: &Entry) -> Result<()> {
