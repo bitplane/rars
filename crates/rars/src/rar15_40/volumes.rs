@@ -4,7 +4,7 @@ use crate::output_limit::OutputBudget;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::stored_copy::CopyError;
 use crate::volume_extract::{
-    explanation, reread, settle_split, weigh_unsized, LazyChain, SharedWalk, SplitFailure,
+    explanation, settle_split, weigh_unsized, FragmentCheck, LazyChain, SharedWalk, SplitFailure,
     SplitFormat, VolumeEnd, VolumeFeed,
 };
 use std::ops::Range;
@@ -389,30 +389,6 @@ pub(super) fn validate_split_fragment(file: &FileHeader, password: Option<&[u8]>
     Ok(())
 }
 
-/// Where a fragment's packed data is, and the CRC32 its header gives for it.
-pub(crate) struct Fragment {
-    volume: usize,
-    source: ArchiveSource,
-    range: Range<usize>,
-    /// Only a fragment the member goes on past has one: the last holds
-    /// the CRC32 of the member's output instead. RAR 1.5 writes all ones.
-    crc: Option<u32>,
-}
-
-impl Fragment {
-    fn of(volume: usize, archive: &Archive, file: &FileHeader) -> Self {
-        Self {
-            volume,
-            source: archive.source.clone(),
-            range: file.packed_range.clone(),
-            crc: file
-                .is_split_after()
-                .then_some(file.file_crc)
-                .filter(|&crc| crc != u32::MAX),
-        }
-    }
-}
-
 /// RAR 1.5 to 4.x split members, for the shared [`SplitWalk`](crate::volume_extract::SplitWalk).
 pub(super) type SplitWalk<'f, 'p, 'o> = crate::volume_extract::SplitWalk<'f, 'p, 'o, Archive>;
 
@@ -422,7 +398,6 @@ pub(crate) struct PackedLen(pub(super) usize);
 
 impl SplitFormat for Archive {
     type Header = FileHeader;
-    type Fragment = Fragment;
     type State = PackedLen;
     const INCOMPLETE: &'static str = "RAR 1.5 split entry is incomplete";
     const INTERRUPTED: &'static str = "RAR 1.5 split entry is interrupted by a regular entry";
@@ -439,11 +414,15 @@ impl SplitFormat for Archive {
     fn is_split_after(file: &FileHeader) -> bool {
         file.is_split_after()
     }
-    fn reader(&self, file: &FileHeader) -> Result<RangeReader<'static>> {
-        self.source.owned_range_reader(file.packed_range.clone())
+    fn source(&self) -> &ArchiveSource {
+        &self.source
     }
-    fn fragment(&self, index: usize, file: &FileHeader) -> Fragment {
-        Fragment::of(index, self, file)
+    fn packed_range(file: &FileHeader) -> Range<usize> {
+        file.packed_range.clone()
+    }
+    fn fragment_check(file: &FileHeader) -> Option<FragmentCheck> {
+        // RAR 1.5 writes all ones.
+        (file.file_crc != u32::MAX).then_some(FragmentCheck::Crc32(file.file_crc))
     }
     fn record(state: &mut PackedLen, file: &FileHeader) -> Result<()> {
         state.0 = packed_len(state.0, file)?;
@@ -483,36 +462,6 @@ impl SplitFormat for Archive {
             return Err(Error::InvalidHeader("RAR 3.x split entry salt changed"));
         }
         Ok(())
-    }
-}
-
-impl SplitWalk<'_, '_, '_> {
-    /// Re-reads every fragment that carries a CRC32 of its own packed data
-    /// and reports the first that disagrees.
-    ///
-    /// Only consulted once a member has already failed, as for RAR 5: a
-    /// fragment CRC32 that says something other than what is there does not
-    /// stop a member that decodes to its own checksum. A volume the caller
-    /// has since removed is skipped.
-    fn checksum_error(&self) -> Result<Option<Error>> {
-        for fragment in self.suspects() {
-            let Some(expected) = fragment.crc else {
-                continue;
-            };
-            let mut crc = Crc32::new();
-            let range = fragment.range.clone();
-            let read = reread(&fragment.source, range, &self.options, |bytes| {
-                crc.update(bytes)
-            })?;
-            let actual = crc.finish();
-            if read && actual != expected {
-                return Ok(Some(Error::InVolume {
-                    index: fragment.volume,
-                    source: Box::new(Error::Crc32Mismatch { expected, actual }),
-                }));
-            }
-        }
-        Ok(None)
     }
 }
 

@@ -3,7 +3,7 @@ use crate::output_limit::OutputBudget;
 use crate::rar50::FHFL_UNP_SIZE_UNKNOWN;
 use crate::source::{ArchiveSource, RangeReader};
 use crate::volume_extract::{
-    explanation, reread, settle_split, weigh_unsized, LazyChain, SplitFailure, SplitFormat,
+    explanation, settle_split, weigh_unsized, FragmentCheck, LazyChain, SplitFailure, SplitFormat,
     VolumeEnd, VolumeFeed,
 };
 use std::ops::Range;
@@ -445,42 +445,11 @@ impl DecoderSession<'_> {
     }
 }
 
-pub(crate) struct Fragment {
-    volume: usize,
-    source: ArchiveSource,
-    range: Range<usize>,
-    check: Option<FragmentCheck>,
-}
-
-/// WinRAR's `-htb` volumes drop the CRC32 and keep only a hash record.
-enum FragmentCheck {
-    Crc32(u32),
-    Blake2sp([u8; 32]),
-}
-
-impl FragmentCheck {
-    fn of(file: &FileHeader) -> Option<Self> {
-        // A MAC'd CRC32 or hash needs the password; RAR 7 and rars key only the final fragment.
-        if file.uses_hash_mac() {
-            return None;
-        }
-        if let Some(crc) = file.data_crc32 {
-            return Some(Self::Crc32(crc));
-        }
-        let hash = file.hash.as_ref()?;
-        (hash.hash_type == 0)
-            .then(|| hash.data.as_slice().try_into().ok())
-            .flatten()
-            .map(Self::Blake2sp)
-    }
-}
-
 /// RAR 5 split members, for the shared [`SplitWalk`](crate::volume_extract::SplitWalk).
 pub(super) type SplitWalk<'f, 'p, 'o> = crate::volume_extract::SplitWalk<'f, 'p, 'o, Archive>;
 
 impl SplitFormat for Archive {
     type Header = FileHeader;
-    type Fragment = Fragment;
     type State = ();
     const INCOMPLETE: &'static str = "RAR 5 split entry is incomplete";
     const INTERRUPTED: &'static str = "RAR 5 split entry is interrupted by a regular entry";
@@ -497,17 +466,23 @@ impl SplitFormat for Archive {
     fn is_split_after(file: &FileHeader) -> bool {
         file.is_split_after()
     }
-    fn reader(&self, file: &FileHeader) -> Result<RangeReader<'static>> {
-        self.source
-            .owned_range_reader(file.block.data_range.clone())
+    fn source(&self) -> &ArchiveSource {
+        &self.source
     }
-    fn fragment(&self, index: usize, file: &FileHeader) -> Fragment {
-        Fragment {
-            volume: index,
-            source: self.source.clone(),
-            range: file.block.data_range.clone(),
-            check: FragmentCheck::of(file),
+    fn packed_range(file: &FileHeader) -> Range<usize> {
+        file.block.data_range.clone()
+    }
+    fn fragment_check(file: &FileHeader) -> Option<FragmentCheck> {
+        // A MAC'd CRC32 or hash needs the password; RAR 7 and rars key only the final fragment.
+        if file.uses_hash_mac() {
+            return None;
         }
+        if let Some(crc) = file.data_crc32 {
+            return Some(FragmentCheck::Crc32(crc));
+        }
+        let hash = file.hash.as_ref().filter(|hash| hash.hash_type == 0)?;
+        let hash = hash.data.as_slice().try_into().ok()?;
+        Some(FragmentCheck::Blake2sp(hash))
     }
 
     fn validate_continuation(walk: &SplitWalk<'_, '_, '_>, file: &FileHeader) -> Result<()> {
@@ -541,57 +516,6 @@ impl SplitFormat for Archive {
 impl SplitWalk<'_, '_, '_> {
     fn explain(&self, error: Error) -> Error {
         explanation(&error, || self.checksum_error()).unwrap_or(error)
-    }
-
-    /// Re-reads every fragment that carries a checksum over its own stored
-    /// bytes and reports the first that disagrees.
-    ///
-    /// Only consulted once a member has already failed. Checking as the
-    /// fragments are read would reject an archive whose fragment checksums say
-    /// something other than what rars and WinRAR put there, and unrar and RAR
-    /// 7.12 both extract those. Reading the set a second time to explain a
-    /// failure is worth it; refusing a member that would have come out intact
-    /// is not. A volume the caller has since removed is skipped.
-    pub(super) fn checksum_error(&self) -> Result<Option<Error>> {
-        let last = self.fragments.len().saturating_sub(1);
-        for (index, fragment) in self.suspects().iter().enumerate() {
-            if index == last && !self.split_after {
-                break;
-            }
-            let Some(check) = &fragment.check else {
-                continue;
-            };
-            let (data, range) = (&fragment.source, fragment.range.clone());
-            let source = match check {
-                FragmentCheck::Crc32(expected) => {
-                    let mut crc = Crc32::new();
-                    if !reread(data, range, &self.options, |buf| crc.update(buf))? {
-                        continue;
-                    }
-                    let actual = crc.finish();
-                    if actual == *expected {
-                        continue;
-                    }
-                    Error::Crc32Mismatch {
-                        expected: *expected,
-                        actual,
-                    }
-                }
-                FragmentCheck::Blake2sp(expected) => {
-                    let mut hash = blake2sp::Hasher::new();
-                    let read = reread(data, range, &self.options, |buf| hash.update(buf))?;
-                    if !read || hash.finalize() == *expected {
-                        continue;
-                    }
-                    Error::HashMismatch { hash_type: 0 }
-                }
-            };
-            return Ok(Some(Error::InVolume {
-                index: fragment.volume,
-                source: Box::new(source),
-            }));
-        }
-        Ok(None)
     }
 }
 
