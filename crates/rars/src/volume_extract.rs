@@ -802,6 +802,27 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
         }
     }
 
+    /// `None` has the member decoded to its end, for want of a size to stop it at.
+    pub(crate) fn sized_header(&mut self, lazily: bool) -> crate::Result<Option<&F::Header>> {
+        if F::known_size(&self.first).is_some() {
+            return Ok(Some(&self.first));
+        }
+        if lazily {
+            // Its volumes are fetched as the decoder reaches them, and its
+            // size checked against the last one's header at the end.
+            return Ok(None);
+        }
+        let salvage = self.options.salvage;
+        // Parts written before the size was known record it only in the last header.
+        match self.prefetch() {
+            Ok(last) => Ok(Some(last)),
+            // Salvaging, the volumes there are are still decoded, size
+            // unknown, until the walk's failure stops the decoder.
+            Err(_) if salvage => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Re-reads every fragment that carries a checksum over its own stored
     /// bytes and reports the first that disagrees.
     ///
@@ -1140,6 +1161,28 @@ mod tests {
             assert_eq!(fragments, (3, kept));
             assert_eq!(Arc::strong_count(&bytes), held);
         }
+    }
+
+    #[test]
+    fn an_unsized_member_is_given_the_last_header_unless_it_is_decoded_lazily() {
+        let mut parts = parts(&[Says::Nothing; 3]);
+        let options = crate::ArchiveReadOptions::new();
+        walk_parts(&parts, options, |walk| {
+            assert!(walk.sized_header(true).unwrap().is_none());
+            assert_eq!(walk.fragments.len(), 1);
+            assert!(walk.sized_header(false).unwrap().unwrap().last);
+        });
+        parts.pop();
+        let missing = crate::Error::InVolume {
+            index: 2,
+            source: Box::new(crate::Error::MissingVolume),
+        };
+        walk_parts(&parts, options, |walk| {
+            assert_eq!(walk.sized_header(false).err(), Some(missing));
+        });
+        walk_parts(&parts, options.with_salvage(true), |walk| {
+            assert!(walk.sized_header(false).unwrap().is_none());
+        });
     }
 
     #[test]

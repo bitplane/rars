@@ -74,8 +74,7 @@ fn extract_split(
 ) -> std::result::Result<Archive, SplitFailure<Archive>> {
     validate_split_fragment(first, options.password)?;
     let mut walk = SplitWalk::new(feed, volume, first, &session.allowance)?;
-    let salvage = options.salvage;
-    let walked = extract_split_walk(volume, first, &mut walk, salvage, session, budget, open);
+    let walked = extract_split_walk(volume, first, &mut walk, session, budget, open);
     settle_split(walked.map(Some), walk, &budget.control, &first.name)
 }
 
@@ -83,37 +82,20 @@ fn extract_split_walk(
     volume: &Archive,
     first: &FileHeader,
     walk: &mut SplitWalk<'_, '_, '_>,
-    salvage: bool,
     session: &mut DecoderSession<'_>,
     budget: &mut OutputBudget,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 ) -> Result<Box<dyn Write>> {
-    // Parts written before the size was known record it only in the last header.
-    let sized;
-    let first = if first.known_unpacked_size().is_none() {
-        let mut header = first.clone();
-        if decodes_unsized(first, budget, session.scratch.is_some()) {
-            // Its volumes are fetched as the decoder reaches them, and its
-            // size checked against the last one's header at the end.
-            header.unpacked_size = usize::MAX as u64;
-        } else {
-            match walk.prefetch() {
-                Ok(last) => {
-                    header.unpacked_size = last.unpacked_size;
-                    header.file_flags = (first.file_flags & !FHFL_UNP_SIZE_UNKNOWN)
-                        | (last.file_flags & FHFL_UNP_SIZE_UNKNOWN);
-                }
-                // Salvaging, the volumes there are are still decoded, size
-                // unknown, until the walk's failure stops the decoder.
-                Err(_) if salvage => header.unpacked_size = u64::MAX,
-                Err(error) => return Err(error),
-            }
-        }
-        sized = header;
-        &sized
+    let lazily = decodes_unsized(first, budget, session.scratch.is_some());
+    let mut sized = first.clone();
+    if let Some(header) = walk.sized_header(lazily)? {
+        sized.unpacked_size = header.unpacked_size;
+        sized.file_flags = (first.file_flags & !FHFL_UNP_SIZE_UNKNOWN)
+            | (header.file_flags & FHFL_UNP_SIZE_UNKNOWN);
     } else {
-        first
-    };
+        sized.unpacked_size = if lazily { usize::MAX as u64 } else { u64::MAX };
+    }
+    let first = &sized;
     first.check_output_limit(budget)?;
     budget.control.check()?;
     let decryptor = split_decryptor(volume, first, session)?;

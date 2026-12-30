@@ -41,8 +41,7 @@ impl crate::volume_extract::VolumeFamily for Archive {
         open: &mut crate::member_batches::OpenOn<'_, ExtractedEntryMeta>,
         links: &mut Links<'_>,
     ) -> std::result::Result<Self, SplitFailure<Self>> {
-        let options = feed.options();
-        extract_split(self, first, feed, options, session, budget, open, links)
+        extract_split(self, first, feed, session, budget, open, links)
     }
 }
 
@@ -55,7 +54,6 @@ fn extract_split(
     volume: &Archive,
     first: &FileHeader,
     feed: &mut VolumeFeed<'_, '_, Archive>,
-    options: crate::ArchiveReadOptions<'_>,
     session: &mut DecoderSession<'_>,
     budget: &mut OutputBudget,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
@@ -64,10 +62,7 @@ fn extract_split(
     validate_split_fragment(first, session.password)?;
     let allowance = session.allowance.clone();
     let mut walk = SplitWalk::new(feed, volume, first, &allowance)?;
-    let salvage = options.salvage;
-    let walked = extract_split_walk(
-        volume, first, &mut walk, salvage, session, budget, open, links,
-    );
+    let walked = extract_split_walk(volume, first, &mut walk, session, budget, open, links);
     settle_split(walked, walk, &budget.control, &first.name)
 }
 
@@ -76,13 +71,13 @@ fn extract_split_walk(
     volume: &Archive,
     first: &FileHeader,
     walk: &mut SplitWalk<'_, '_, '_>,
-    salvage: bool,
     session: &mut DecoderSession<'_>,
     budget: &mut OutputBudget,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     links: &mut Links<'_>,
 ) -> Result<Option<Box<dyn Write>>> {
     let password = session.password;
+    let salvage = walk.options.salvage;
     let allowance = session.allowance.clone();
     let meta = ExtractedEntryMeta {
         name_is_unicode: first.name_is_unicode(),
@@ -93,35 +88,13 @@ fn extract_split_walk(
         host_os: first.host_os,
         is_directory: false,
     };
-    // Parts written before the size was known record it only in the last header.
-    let lazy = first.known_unp_size().is_none()
-        && decodes_unsized(
-            first,
-            budget,
-            links.mode() == LinkMode::Emit && legacy_meta_is_link(&meta),
-        );
-    let sized;
-    let first = if lazy {
-        // Its volumes are fetched as the decoder reaches them, and its size
-        // checked against the last one's header at the end.
-        let mut header = first.clone();
-        header.unp_size = UNSIZED;
-        sized = header;
-        &sized
-    } else if first.known_unp_size().is_none() {
-        let mut header = first.clone();
-        match walk.prefetch() {
-            Ok(last) => header.unp_size = last.unp_size,
-            // Salvaging, the volumes there are are still decoded, size
-            // unknown, until the walk's failure stops the decoder.
-            Err(_) if salvage => header.unp_size = UNSIZED,
-            Err(error) => return Err(error),
-        }
-        sized = header;
-        &sized
-    } else {
-        first
-    };
+    let link = links.mode() == LinkMode::Emit && legacy_meta_is_link(&meta);
+    let size = walk
+        .sized_header(decodes_unsized(first, budget, link))?
+        .map(|header| header.unp_size);
+    let mut sized = first.clone();
+    sized.unp_size = size.unwrap_or(UNSIZED);
+    let first = &sized;
     budget.check(first.unp_size, &first.name)?;
     check_legacy_size(&meta, first.unp_size, links.mode())?;
     let first_reader = volume
@@ -139,7 +112,6 @@ fn extract_split_walk(
                 if first.is_stored() {
                     return write_stored(
                         first,
-                        lazy,
                         first_reader,
                         walk,
                         password,
@@ -167,7 +139,7 @@ fn extract_split_walk(
                     )?;
                     session.write_split_to(&mut reader, first, &mut writer, |decoded| {
                         let last = shared.last_header()?;
-                        if lazy {
+                        if size.is_none() {
                             // Decoded to its stream's end-of-file marker.
                             return weigh_unsized(
                                 last.unp_size,
@@ -213,7 +185,6 @@ fn decodes_unsized(first: &FileHeader, budget: &OutputBudget, link: bool) -> boo
 #[allow(clippy::too_many_arguments)]
 fn write_stored(
     first: &FileHeader,
-    lazy: bool,
     first_reader: RangeReader<'static>,
     walk: &mut SplitWalk<'_, '_, '_>,
     password: Option<&[u8]>,
@@ -221,7 +192,7 @@ fn write_stored(
     writer: &mut dyn Write,
     allowance: &Allowance,
 ) -> Result<()> {
-    if lazy {
+    if first.unp_size == UNSIZED && !first.is_encrypted() {
         return write_unsized_stored(first, first_reader, walk, writer, allowance);
     }
     let expected_len = usize::try_from(first.unp_size)

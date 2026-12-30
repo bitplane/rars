@@ -440,6 +440,37 @@ fn split_link_targets_are_reported_once_after_integrity_verification() {
 }
 
 #[test]
+fn a_split_link_with_its_size_only_in_its_last_volume_is_reported_as_one() {
+    let target = vec![b'x'; 300];
+    let mut archives = raw_link(&target, true);
+    let last = archives.len() - 1;
+    for archive in &mut archives[..last] {
+        let Archive::Rar15To40(archive) = archive else {
+            unreachable!();
+        };
+        for block in &mut archive.blocks {
+            if let rars::rar15_40::Block::File(file) = block {
+                file.block.flags |= 0x100;
+                file.unp_size = u64::MAX;
+                assert_eq!(file.known_unp_size(), None);
+            }
+        }
+    }
+    let mut targets = Vec::new();
+    rars::extract_volumes_with_links(
+        &archives,
+        ArchiveReadOptions::new(),
+        |_| panic!("link opened as file"),
+        |_, link| {
+            targets.push(link.target().to_vec());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(targets, [target]);
+}
+
+#[test]
 fn invalid_or_unadmitted_link_targets_never_reach_callbacks() {
     for (target, options) in [
         (Vec::new(), ArchiveReadOptions::new()),
