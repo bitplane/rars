@@ -57,6 +57,7 @@ impl Shared {
                 }
                 Err(error) => {
                     state.outputs.set_failed(link.id, Failure::Unplaced);
+                    state.outputs.end_check(link.id);
                     Some(MappedEvent::MemberFailed {
                         member: link.id,
                         reason: MemberFailure::Output(error),

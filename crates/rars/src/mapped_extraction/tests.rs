@@ -3673,6 +3673,36 @@ fn a_link_never_replaces_what_is_already_there() {
     )));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_that_could_not_be_made_waits_for_the_next_call_once_it_is_written_again() {
+    let volumes = legacy_link_archive(ArchiveVersion::Rar40, None);
+    let set = Set::new("mapped-link-again", volumes, vec!["set.rar".into()]);
+    let early = set.out().join("early");
+    fs::create_dir_all(set.out()).unwrap();
+    fs::write(&early, b"mine").unwrap();
+    let (extraction, mapped) = set.open();
+    set.write(&mapped, &pieces(&set.volumes, 500));
+    assert_eq!(extraction.finish().unwrap().state, SetState::Failed);
+    extraction.events();
+    fs::remove_file(&early).unwrap();
+    assert!(extraction.events().is_empty(), "nothing written since");
+
+    let target = b"dir/one.bin";
+    let mut found = set.volumes[0].windows(target.len());
+    let at = found.position(|bytes| bytes == target).unwrap() as u64;
+    set.write(&mapped, &[(0, at, 4), (0, at + 4, target.len() - 4)]);
+
+    assert!(links(&set.out()).is_empty(), "made during a write");
+    let events = extraction.events();
+    assert!(
+        matches!(&events[..], [MappedEvent::MemberVerified { path, .. }] if *path == early),
+        "{events:?}"
+    );
+    assert_eq!(extraction.status().state, SetState::Complete);
+    assert_extracted_as_extractall_does(&set, "a link tried again");
+}
+
 #[test]
 fn a_finished_set_missing_a_whole_volume_is_not_complete_until_it_is_written() {
     for version in [ArchiveVersion::Rar20, ArchiveVersion::Rar50] {
