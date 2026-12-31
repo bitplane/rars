@@ -614,7 +614,6 @@ impl FileHeader {
 
 impl Archive {
     /// A copy holding only the member at `index`, which a non-solid archive needs alone to decode.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn with_only_member(&self, index: usize) -> Self {
         let mut files = 0;
         let blocks = self

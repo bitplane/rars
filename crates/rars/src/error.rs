@@ -283,6 +283,9 @@ pub enum Error {
     MissingVolume,
     /// A volume's recorded number doesn't follow the one before; [`Error::InVolume`] around it numbers it.
     VolumeOutOfOrder,
+    /// The archive is solid and was opened from a later volume, without the ones before it. Every
+    /// member needs their history, so none was decoded.
+    SolidVolumesNotRead,
     UnsupportedVersion(ArchiveVersion),
     /// The requested implementation was omitted at compile time.
     FeatureDisabled {
@@ -396,6 +399,9 @@ impl std::fmt::Display for Error {
             Self::InVolume { index, source } => write!(f, "in volume {}: {source}", index + 1),
             Self::MissingVolume => f.write_str("volume is missing"),
             Self::VolumeOutOfOrder => f.write_str("volume is out of order"),
+            Self::SolidVolumesNotRead => f.write_str(
+                "the archive is solid, so its members can't be decoded without the volumes before this one",
+            ),
             Self::AtEntry {
                 name,
                 operation,
@@ -765,6 +771,7 @@ impl Error {
             | Self::InvalidHeader(_)
             | Self::MissingVolume
             | Self::VolumeOutOfOrder
+            | Self::SolidVolumesNotRead
             | Self::MemberEndedEarly { .. }
             | Self::MemberRanPastDeclaredSize { .. }
             | Self::MemberCutShort { .. }

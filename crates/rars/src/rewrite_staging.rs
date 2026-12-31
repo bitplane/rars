@@ -519,7 +519,7 @@ mod native {
                 options,
                 &mut |_| unreachable!("the selector supplies every writer"),
                 Links::AsPayload,
-                Some(&mut |_| visit()),
+                Some(&mut |_: &crate::ArchiveMember| visit()),
                 VolumeInput::ArrivingUpTo(last + 1),
             )?;
         }

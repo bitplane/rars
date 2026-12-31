@@ -245,6 +245,37 @@ impl<'a> ArchiveIndex<'a> {
     }
 }
 
+/// Tells one opened archive from another.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ArchiveId(std::sync::Arc<()>);
+
+impl PartialEq for ArchiveId {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Place {
+    pub(crate) index: usize,
+    /// The volume it starts in, counting the one the archive is read from as 0.
+    pub(crate) volume: usize,
+    /// The volume it ends in, as far as is known.
+    pub(crate) last_volume: usize,
+    /// Its position among the members of the volume it starts in.
+    pub(crate) file: usize,
+    pub(crate) archive: Option<ArchiveId>,
+}
+
+/// Members are equal when their headers say the same, wherever each is.
+impl PartialEq for Place {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Place {}
+
 #[cfg(all(test, feature = "write"))]
 mod tests {
     use crate::{ArchiveReader, ArchiveVersion, Builder};

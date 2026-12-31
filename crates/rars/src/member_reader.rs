@@ -6,24 +6,24 @@ use crate::{ArchiveMemberRef, ArchiveReadOptions, Error, ParsedFile, Result};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
-/// An owned reader over one payload in a single archive.
+/// An owned reader over one payload, from [`crate::Archive::open_member`].
 ///
-/// Stored, unencrypted members are seekable and verify their checksum when
-/// read sequentially from the start to the end. Any seek disables that
+/// Stored, unencrypted members that lie in one file are seekable, unless their
+/// volumes are still arriving, and verify their checksum when read
+/// sequentially from the start to the end. Any seek disables that
 /// verification, including a query of the current position. A checksum mismatch
 /// is returned by the read that reaches the end.
 ///
-/// Compressed or encrypted members stream on native targets. Only seeks to
+/// Other members stream on native targets. Only seeks to
 /// the current position succeed. Decode errors come from [`Read::read`] after
 /// any available prefix and wrap the archive error. Drop the reader to cancel
-/// and join its producer. Cancellation is cooperative, as described by
+/// and join its producer, except one waiting for a volume to arrive, which ends
+/// once it has. Cancellation is cooperative, as described by
 /// [`crate::ReadCancellation`]. Bare WebAssembly decodes these members in memory
-/// during [`ParsedFile::open_member`] and serves them from a seekable cursor.
-///
-/// Use drop for cancellation and read results for errors instead of supplying
-/// a cancellation token or member error handler in [`ArchiveReadOptions`].
+/// when they are opened and serves them from a seekable cursor.
 pub struct MemberReader {
     inner: MemberReaderInner,
+    cancellation: Option<crate::ReadCancellation>,
 }
 
 enum MemberReaderInner {
@@ -49,6 +49,13 @@ impl MemberReader {
 
 impl Read for MemberReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self
+            .cancellation
+            .as_ref()
+            .is_some_and(crate::ReadCancellation::is_cancelled)
+        {
+            return Err(io::Error::other(Error::Cancelled));
+        }
         match &mut self.inner {
             MemberReaderInner::Stored(reader) => reader.read(buf),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -112,6 +119,16 @@ pub(crate) fn open_member(
     options: ArchiveReadOptions<'_>,
 ) -> Result<MemberReader> {
     validate_options(options)?;
+    open_whole_member(archive, index, options)
+}
+
+/// [`open_member`], with the cancellation in `options` stopping the reader.
+pub(crate) fn open_whole_member(
+    archive: &ParsedFile,
+    index: usize,
+    options: ArchiveReadOptions<'_>,
+) -> Result<MemberReader> {
+    options.check_cancelled()?;
     let member = archive
         .member_refs()
         .nth(index)
@@ -145,7 +162,44 @@ pub(crate) fn open_member(
             MemberReaderInner::Buffered(io::Cursor::new(data))
         }
     };
-    Ok(MemberReader { inner })
+    Ok(MemberReader {
+        inner,
+        cancellation: options.cancellation.cloned(),
+    })
+}
+
+/// A reader that never `waits` for `walk` to stop can be dropped while that is blocked.
+pub(crate) fn open_walked_member(
+    len: u64,
+    options: ArchiveReadOptions<'_>,
+    waits: bool,
+    walk: impl FnOnce(ArchiveReadOptions<'_>, &mut dyn FnMut() -> Box<dyn io::Write>) -> Result<()>
+        + Send
+        + 'static,
+) -> Result<MemberReader> {
+    options.check_cancelled()?;
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let inner = MemberReaderInner::Streaming(native::stream(len, options, waits, walk)?);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let inner = {
+        let _ = (len, waits);
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        let mut open = || {
+            let bytes = std::sync::Arc::clone(&bytes);
+            Box::new(crate::SharedBuffer(bytes)) as Box<dyn io::Write>
+        };
+        let read = ArchiveReadOptions {
+            member_errors: None,
+            ..options
+        };
+        walk(read, &mut open)?;
+        let bytes = crate::SharedBuffer(bytes).lock().take().unwrap_or_default();
+        MemberReaderInner::Buffered(io::Cursor::new(bytes))
+    };
+    Ok(MemberReader {
+        inner,
+        cancellation: options.cancellation.cloned(),
+    })
 }
 
 pub(crate) fn read_members_iter(
@@ -450,7 +504,11 @@ mod native {
                 + 'static,
         ) -> Result<Self> {
             let (sender, receiver) = mpsc::sync_channel(capacity);
-            let cancellation = Arc::new(ReadCancellation::new());
+            let cancellation = Arc::new(
+                options
+                    .cancellation
+                    .map_or_else(ReadCancellation::new, ReadCancellation::child),
+            );
             let token = Arc::clone(&cancellation);
             let options = OwnedOptions::new(options);
             let thread = thread::Builder::new().name(name.into()).spawn(move || {
@@ -557,7 +615,22 @@ mod native {
         };
         let mut selector = IndexSelector::new(&archive, move |index| index == target)
             .ok_or(Error::InvalidArgument("member has no file payload"))?;
-        let producer = Producer::spawn(
+        stream(len, options, true, move |options, open| {
+            archive
+                .extract_with_control(options, |member| Ok(selector.decide(member, |_| open())))
+                .map(drop)
+        })
+    }
+
+    pub(super) fn stream(
+        len: u64,
+        options: ArchiveReadOptions<'_>,
+        waits: bool,
+        walk: impl FnOnce(ArchiveReadOptions<'_>, &mut dyn FnMut() -> Box<dyn Write>) -> Result<()>
+            + Send
+            + 'static,
+    ) -> Result<Stream> {
+        let mut producer = Producer::spawn(
             "rars-member-reader",
             CHUNK_CAPACITY,
             options,
@@ -566,9 +639,7 @@ mod native {
                     sender: sender.clone(),
                     pending: Vec::new(),
                 })));
-                let result = archive.extract_with_control(options, |member| {
-                    Ok(selector.decide(member, |_| Box::new(writer.clone())))
-                });
+                let result = walk(options, &mut || Box::new(writer.clone()));
                 // Extractors flush a verified member. A failed member can
                 // still have an unwritten final chunk of output.
                 let flushed = writer.flush();
@@ -577,6 +648,9 @@ mod native {
                 Ok(())
             },
         )?;
+        if !waits {
+            producer.thread = None;
+        }
         Ok(Stream {
             producer,
             chunk: Cursor::new(Vec::new()),

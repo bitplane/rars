@@ -1,0 +1,210 @@
+use crate::extraction_control::MemberErrorHandler;
+use crate::{
+    ArchiveMember, ArchiveReadOptions, Error, ExtractionErrorAction, Rar50Scratch,
+    ReadCancellation, Result,
+};
+use std::borrow::Cow;
+
+/// Which of a set's volumes an [`Archive`](crate::Archive) reads when it is
+/// opened from one of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VolumeStart {
+    /// The whole set. A later volume goes back to the first, if that and every
+    /// volume between are beside it. Otherwise the set starts at the volume
+    /// given, and a member that began before it fails with
+    /// [`Error::MissingVolume`], which an
+    /// [error handler](ReadOptions::on_member_error) can carry on past.
+    #[default]
+    Set,
+    /// From the volume given on, even when earlier ones are there. A member
+    /// that began before it is left out, and listed by
+    /// [`Archive::incomplete_members`](crate::Archive::incomplete_members).
+    Here,
+    /// Only the file given. A member it holds part of is listed, and fails
+    /// with [`Error::MissingVolume`] when read.
+    OnlyThis,
+}
+
+/// What [`ReadOptions::on_member_error`] takes.
+type OnMemberError<'a> =
+    &'a (dyn Fn(&ArchiveMember, &Error) -> Result<ExtractionErrorAction> + Sync);
+
+/// How an [`Archive`](crate::Archive) is opened and read.
+///
+/// Given at opening, these are the defaults for every later call, and
+/// [`Archive::with`](crate::Archive::with) changes them for one. Limits are
+/// unset unless said otherwise.
+#[derive(Clone, Default)]
+pub struct ReadOptions<'a> {
+    password: Option<Cow<'a, [u8]>>,
+    cancellation: Option<ReadCancellation>,
+    rar50_scratch: Option<Rar50Scratch>,
+    pub(super) start: VolumeStart,
+    /// The settings that own nothing. The ones above are never set here.
+    read: ArchiveReadOptions<'a>,
+}
+
+impl<'a> ReadOptions<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// For encrypted headers and members.
+    ///
+    /// A wrong one fails opening only when the headers are encrypted.
+    /// Otherwise each member it doesn't open fails as it is read, since a RAR
+    /// archive can hold members with different passwords.
+    pub fn password(mut self, password: impl Into<Cow<'a, [u8]>>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    /// The most threads one call decodes on; 0 or 1 keeps it on the calling
+    /// thread. Unset follows the thread pool's size. Output and errors are the
+    /// same at any number. Needs the `parallel` feature.
+    pub fn threads(mut self, threads: usize) -> Self {
+        self.read = self.read.with_threads(threads);
+        self
+    }
+
+    /// Reads a damaged archive for what it still holds.
+    ///
+    /// Header damage is read past, and a member that fails still gets every
+    /// byte decoded before its error. Members that a missing volume cuts are
+    /// left out, and listed by
+    /// [`Archive::incomplete_members`](crate::Archive::incomplete_members).
+    ///
+    /// What it does for headers and missing volumes is settled when the archive
+    /// is opened. Changing it for one call changes only how members decode.
+    pub fn salvage(mut self, salvage: bool) -> Self {
+        self.read = self.read.with_salvage(salvage);
+        self
+    }
+
+    /// Where a set starts. Settled when the archive is opened.
+    pub fn start(mut self, start: VolumeStart) -> Self {
+        self.start = start;
+        self
+    }
+
+    /// Stops the call once `cancellation` is cancelled, with [`Error::Cancelled`].
+    pub fn cancellation(mut self, cancellation: &ReadCancellation) -> Self {
+        self.cancellation = Some(cancellation.clone());
+        self
+    }
+
+    /// Asks `handler` whether to carry on when a member fails.
+    ///
+    /// It is called on the calling thread and in archive order, before any
+    /// later member is opened. The call then succeeds once it has been through
+    /// every member, so the handler is the only record of which ones failed.
+    ///
+    /// In a solid archive the members after a failed one need its output, and
+    /// may fail too. Cancellation and limits on the whole call still stop it.
+    /// So does a member that goes on past the last volume there is.
+    pub fn on_member_error(mut self, handler: OnMemberError<'a>) -> Self {
+        self.read.member_errors = Some(MemberErrorHandler(handler));
+        self
+    }
+
+    /// The most headers one file may have. Applies as each is opened.
+    pub fn max_header_count(mut self, limit: u64) -> Self {
+        self.read = self.read.with_max_header_count(limit);
+        self
+    }
+
+    /// The most header bytes one file may have. Applies as each is opened.
+    pub fn max_header_bytes(mut self, limit: u64) -> Self {
+        self.read = self.read.with_max_header_bytes(limit);
+        self
+    }
+
+    /// The most one member may unpack to.
+    pub fn max_member_output_bytes(mut self, limit: u64) -> Self {
+        self.read = self.read.with_max_member_output_bytes(limit);
+        self
+    }
+
+    /// The most one call may unpack, counting what it decodes only for later
+    /// members of a solid archive. Members are then decoded one at a time.
+    pub fn max_total_output_bytes(mut self, limit: u64) -> Self {
+        self.read = self.read.with_max_total_output_bytes(limit);
+        self
+    }
+
+    /// The most memory one call may use to decode, across its threads.
+    pub fn max_reader_workspace_bytes(mut self, limit: u64) -> Self {
+        self.read = self.read.with_max_reader_workspace_bytes(limit);
+        self
+    }
+
+    /// The largest dictionary a RAR 5 or 7 member may declare.
+    pub fn max_rar50_dictionary_bytes(mut self, limit: u64) -> Self {
+        self.read = self.read.with_max_rar50_dictionary_bytes(limit);
+        self
+    }
+
+    /// The largest RAR 5 or 7 member decoded whole in memory, 16 MiB unless
+    /// set. Larger ones are streamed.
+    pub fn max_rar50_buffered_member_bytes(mut self, limit: u64) -> Self {
+        self.read = self.read.with_max_rar50_buffered_member_bytes(limit);
+        self
+    }
+
+    /// Lets a [`MemberSink`](crate::MemberSink) skip members of a solid
+    /// archive, by decoding up to `bytes` of them only to throw away. Such a
+    /// skip is otherwise refused with [`Error::CannotSkipSolidMember`].
+    pub fn solid_skip_budget(mut self, bytes: u64) -> Self {
+        self.read = self.read.with_solid_skip_budget(bytes);
+        self
+    }
+
+    /// The most threads that decode one RAR 5 or 7 member's blocks; 0 is none.
+    pub fn rar50_decode_workers(mut self, workers: usize) -> Self {
+        self.read = self.read.with_rar50_decode_workers(workers);
+        self
+    }
+
+    /// Decodes large RAR 5 and 7 members through files on disk.
+    pub fn rar50_scratch(mut self, scratch: Rar50Scratch) -> Self {
+        self.rar50_scratch = Some(scratch);
+        self
+    }
+
+    /// Runs RAR 2.9-4.x filter programs other than the six standard ones,
+    /// which only WinRAR 3.x did. Such a program is bytecode from the archive,
+    /// run in a sandbox, and can cost far more time than a standard filter.
+    /// Without this, a member that needs one fails with
+    /// [`Error::Rar3VmProgramRefused`].
+    pub fn rar3_vm_programs(mut self, allow: bool) -> Self {
+        self.read = self.read.with_rar3_vm_programs(allow);
+        self
+    }
+
+    /// Fails a member that ends before its declared size even when it matches
+    /// its checksum, with [`Error::MemberEndedEarly`].
+    pub fn strict_member_sizes(mut self, strict: bool) -> Self {
+        self.read = self.read.with_strict_member_sizes(strict);
+        self
+    }
+
+    pub(super) fn as_read(&self) -> ArchiveReadOptions<'_> {
+        ArchiveReadOptions {
+            password: self.password.as_deref(),
+            cancellation: self.cancellation.as_ref(),
+            rar50_scratch: self.rar50_scratch.as_ref(),
+            ..self.read
+        }
+    }
+}
+
+impl std::fmt::Debug for ReadOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadOptions")
+            .field("has_password", &self.password.is_some())
+            .field("start", &self.start)
+            .field("read", &self.read)
+            .finish_non_exhaustive()
+    }
+}
