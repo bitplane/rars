@@ -107,7 +107,7 @@ fn read_damaged(data: &[u8]) {
     }
 }
 
-fn extract(archive: &rars::Archive, len: usize, salvage: bool) {
+fn extract(archive: &rars::ParsedFile, len: usize, salvage: bool) {
     let _ = archive.truncation();
     let _ = archive.header_damage();
     // Testing on two threads takes the batch path, where a worker's error

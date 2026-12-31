@@ -12,8 +12,8 @@ use sinks::{CollectLast, Outputs};
 use vint::{read_vint, vint};
 
 use rars::{
-    drop_incomplete_members, extract_volumes_to_with_options, Archive, ArchiveReadOptions,
-    ArchiveReader, ArchiveVersion, Builder, ExtractedEntryMeta, MissingPart,
+    drop_incomplete_members, extract_volumes_to_with_options, ArchiveReadOptions, ArchiveReader,
+    ArchiveVersion, Builder, ExtractedEntryMeta, MissingPart, ParsedFile,
 };
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -41,13 +41,13 @@ enum Size {
 fn set_size(volume: &mut Vec<u8>, size: Size) {
     let archive = ArchiveReader::read(volume).unwrap();
     match archive {
-        Archive::Rar15To40(archive) => {
+        ParsedFile::Rar15To40(archive) => {
             let mut files = archive.files();
             let file = files.next().unwrap();
             assert!(files.next().is_none());
             set_rar4_size(volume, file, size);
         }
-        Archive::Rar50Plus(archive) => {
+        ParsedFile::Rar50Plus(archive) => {
             let mut files = archive.files();
             let file = files.next().unwrap();
             assert!(files.next().is_none());
@@ -138,14 +138,14 @@ fn from_stdin(mut volumes: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     volumes
 }
 
-fn parse(volumes: &[Vec<u8>]) -> Vec<Archive> {
+fn parse(volumes: &[Vec<u8>]) -> Vec<ParsedFile> {
     volumes
         .iter()
         .map(|bytes| ArchiveReader::read_owned(bytes.clone()).unwrap())
         .collect()
 }
 
-fn extract(archives: &[Archive]) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+fn extract(archives: &[ParsedFile]) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let outputs: Outputs = Arc::default();
     let sink = outputs.clone();
     extract_volumes_to_with_options(
@@ -386,7 +386,7 @@ fn weigh(
     let mut archives = parse(volumes);
     for archive in &mut archives {
         match archive {
-            Archive::Rar15To40(archive) => {
+            ParsedFile::Rar15To40(archive) => {
                 for block in &mut archive.blocks {
                     match block {
                         rars::rar15_40::Block::File(file)
@@ -398,7 +398,7 @@ fn weigh(
                     }
                 }
             }
-            Archive::Rar50Plus(archive) => {
+            ParsedFile::Rar50Plus(archive) => {
                 for block in &mut archive.blocks {
                     if let rars::rar50::Block::File(file) = block {
                         file.data_crc32 = match checksum {
@@ -534,8 +534,10 @@ fn a_damaged_set_from_stdin_is_never_taken_for_one_of_a_wrong_size() {
         let packed: Vec<_> = parse(&whole)
             .iter()
             .map(|archive| match archive {
-                Archive::Rar15To40(archive) => archive.files().next().unwrap().packed_range.clone(),
-                Archive::Rar50Plus(archive) => {
+                ParsedFile::Rar15To40(archive) => {
+                    archive.files().next().unwrap().packed_range.clone()
+                }
+                ParsedFile::Rar50Plus(archive) => {
                     archive.files().next().unwrap().block.data_range.clone()
                 }
                 _ => unreachable!("only RAR 2.9 and RAR 5 are under test"),

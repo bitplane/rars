@@ -25,7 +25,7 @@
 use std::path::Path;
 
 /// What of the source archive's Mark of the Web is stamped on extracted
-/// files, by [`crate::Archive::extract_to_dir`] and
+/// files, by [`crate::ParsedFile::extract_to_dir`] and
 /// [`crate::extract_volumes_to_dir`].
 ///
 /// The stream's security zone is what makes Windows treat a file as coming
@@ -58,7 +58,7 @@ pub(crate) struct Zone {
 /// The stream an extraction should stamp, read from the file `archive` reads
 /// for `policy`; `None` when the platform has no stream or the archive was
 /// read from memory or a reader, and when the policy wants none.
-pub(crate) fn source_zone(archive: &crate::Archive, policy: MarkOfTheWeb) -> Option<Zone> {
+pub(crate) fn source_zone(archive: &crate::ParsedFile, policy: MarkOfTheWeb) -> Option<Zone> {
     if policy == MarkOfTheWeb::Off {
         return None;
     }

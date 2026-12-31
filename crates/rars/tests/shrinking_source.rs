@@ -2,8 +2,8 @@
 
 use rars::atomic64::AtomicU64;
 use rars::{
-    Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ExtractionDecision,
-    ExtractionOutcome,
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ExtractionDecision,
+    ExtractionOutcome, ParsedFile,
 };
 use std::cell::RefCell;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -150,12 +150,12 @@ fn check_reader(
         "{case}"
     );
     let packed: Vec<_> = match &archive {
-        Archive::Rar13(raw) => raw
+        ParsedFile::Rar13(raw) => raw
             .entries
             .iter()
             .map(|entry| (entry.packed_range.end, entry.is_stored()))
             .collect(),
-        Archive::Rar15To40(raw) => {
+        ParsedFile::Rar15To40(raw) => {
             assert_eq!(
                 raw.main.has_encrypted_headers(),
                 encrypted_headers,
@@ -165,7 +165,7 @@ fn check_reader(
                 .map(|file| (file.packed_range.end, file.is_stored()))
                 .collect()
         }
-        Archive::Rar50Plus(raw) => {
+        ParsedFile::Rar50Plus(raw) => {
             assert_eq!(raw.main.encrypted_headers, encrypted_headers, "{case}");
             let locator = raw.main.locator().unwrap();
             assert_eq!(
@@ -194,7 +194,12 @@ fn check_reader(
     }
 }
 
-fn extract(archive: &Archive, options: ArchiveReadOptions<'_>, name: &[u8], case: &str) -> Vec<u8> {
+fn extract(
+    archive: &ParsedFile,
+    options: ArchiveReadOptions<'_>,
+    name: &[u8],
+    case: &str,
+) -> Vec<u8> {
     let output = Output::default();
     let outcome = archive
         .extract_with_control(options, |member| {

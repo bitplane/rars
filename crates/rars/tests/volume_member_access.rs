@@ -1,6 +1,6 @@
 use rars::ArchiveReader;
 use rars::{
-    read_volume_member_at, read_volume_member_at_with_options, Archive, ArchiveReadOptions,
+    read_volume_member_at, read_volume_member_at_with_options, ArchiveReadOptions, ParsedFile,
 };
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,7 +33,7 @@ impl Seek for GuardedSource {
     }
 }
 
-fn guarded_set(volumes: Vec<Vec<u8>>) -> (Vec<Archive>, Vec<Arc<Reads>>) {
+fn guarded_set(volumes: Vec<Vec<u8>>) -> (Vec<ParsedFile>, Vec<Arc<Reads>>) {
     volumes
         .into_iter()
         .map(|bytes| {
@@ -50,7 +50,7 @@ fn guarded_set(volumes: Vec<Vec<u8>>) -> (Vec<Archive>, Vec<Arc<Reads>>) {
 }
 
 #[cfg(feature = "write")]
-fn restrict_reads(archives: &[Archive], reads: &[Arc<Reads>], name: &[u8]) -> usize {
+fn restrict_reads(archives: &[ParsedFile], reads: &[Arc<Reads>], name: &[u8]) -> usize {
     let mut allowed = 0;
     for (archive, reads) in archives.iter().zip(reads) {
         let contains = archive

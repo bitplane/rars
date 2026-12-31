@@ -1,6 +1,6 @@
 //! Several selected payloads decoded through one extraction session.
 
-use crate::{Archive, ArchiveReadOptions, ExtractionDecision, Result, SharedBuffer};
+use crate::{ArchiveReadOptions, ExtractionDecision, ParsedFile, Result, SharedBuffer};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -105,7 +105,7 @@ impl ReadBatch {
     }
 }
 
-impl Archive {
+impl ParsedFile {
     /// Whether archive or member headers declare solid decoding dependencies.
     /// This uses the same conservative policy as controlled extraction.
     pub fn is_solid(&self) -> bool {
@@ -220,7 +220,7 @@ pub(crate) struct IndexSelector<C> {
 
 impl<C: Fn(usize) -> bool> IndexSelector<C> {
     /// `None` when no chosen member has a payload to read.
-    pub(crate) fn new(archive: &Archive, chosen: C) -> Option<Self> {
+    pub(crate) fn new(archive: &ParsedFile, chosen: C) -> Option<Self> {
         let last = archive
             .member_refs()
             .enumerate()
@@ -261,10 +261,10 @@ impl<C: Fn(usize) -> bool> IndexSelector<C> {
 // Redirections have logical indices but open a writer only for a data area,
 // as links read as payloads do. Continuation headers share the logical index
 // of their first fragment.
-pub(crate) fn volume_output_indices(archives: &[Archive]) -> impl Iterator<Item = usize> + '_ {
+pub(crate) fn volume_output_indices(archives: &[ParsedFile]) -> impl Iterator<Item = usize> + '_ {
     archives
         .iter()
-        .flat_map(Archive::member_refs)
+        .flat_map(ParsedFile::member_refs)
         .filter(|member| !member.is_split_before())
         .enumerate()
         .filter_map(|(index, member)| {
@@ -281,7 +281,7 @@ pub(crate) fn volume_output_indices(archives: &[Archive]) -> impl Iterator<Item 
 /// Reads several logical volume members in one traversal of the volume set.
 /// See [`read_volume_members_at_with_options`] for budget and selection rules.
 pub fn read_volume_members_at(
-    archives: &[Archive],
+    archives: &[ParsedFile],
     indices: &[usize],
     password: Option<&[u8]>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
@@ -301,9 +301,9 @@ pub fn read_volume_members_at(
 /// against shared quotas. Each payload is decoded once. Copies returned for
 /// repeated indices do not consume additional logical output quota. No result
 /// buffers escape on failure, unless a handler carries on past it, as in
-/// [`Archive::read_members_at_with_options`].
+/// [`ParsedFile::read_members_at_with_options`].
 pub fn read_volume_members_at_with_options(
-    archives: &[Archive],
+    archives: &[ParsedFile],
     indices: &[usize],
     options: ArchiveReadOptions<'_>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
@@ -313,7 +313,7 @@ pub fn read_volume_members_at_with_options(
     let Some(&last) = indices.iter().max() else {
         return Ok(batch.finish());
     };
-    let solid = archives.first().is_some_and(Archive::is_solid);
+    let solid = archives.first().is_some_and(ParsedFile::is_solid);
     let handler =
         |member: &crate::ArchiveMember, error: &crate::Error| batch.failed(&options, member, error);
     let read = match options.member_errors {

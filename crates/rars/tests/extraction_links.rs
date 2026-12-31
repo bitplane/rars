@@ -2,14 +2,14 @@
 use crate::sinks;
 use sinks::Capture;
 
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ExtractedLink};
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ExtractedLink, ParsedFile};
 use std::{
     cell::RefCell,
     io::{self, Read, Write},
     rc::Rc,
 };
 
-fn fixture(version: ArchiveVersion, store: bool, solid: bool) -> Archive {
+fn fixture(version: ArchiveVersion, store: bool, solid: bool) -> ParsedFile {
     let mut builder = Builder::new(version).store(store).solid(solid);
     builder
         .add_bytes(b"before".to_vec(), b"hello ".repeat(50), None, None)
@@ -22,7 +22,7 @@ fn fixture(version: ArchiveVersion, store: bool, solid: bool) -> Archive {
         .unwrap();
     ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
 }
-fn raw_link(target: &[u8], split: bool) -> Vec<Archive> {
+fn raw_link(target: &[u8], split: bool) -> Vec<ParsedFile> {
     use rars::rar15_40::{write_stored_archive, write_stored_volumes, StoredEntry, WriterOptions};
     let entry = StoredEntry {
         name: b"link",
@@ -118,7 +118,7 @@ fn common_link_callbacks_preserve_order_and_files() {
 
 /// Every writer-only extraction API calls `open` for `before` and `after`
 /// only, with their full contents, and never for `link`.
-fn assert_writer_apis_leave_out_link(archive: &Archive, case: &str) {
+fn assert_writer_apis_leave_out_link(archive: &ParsedFile, case: &str) {
     type Opened = RefCell<Vec<(Vec<u8>, Rc<RefCell<Vec<u8>>>)>>;
     type Open<'a> = dyn FnMut(&[u8]) -> Box<dyn Write> + 'a;
     let check = |api: &str, run: &dyn Fn(&mut Open<'_>)| {
@@ -178,7 +178,7 @@ fn assert_writer_apis_leave_out_link(archive: &Archive, case: &str) {
         rars::extract_volumes_to(set, None, |meta| Ok(open(&meta.name))).unwrap()
     });
     match archive {
-        Archive::Rar15To40(legacy) => {
+        ParsedFile::Rar15To40(legacy) => {
             let legacy_set = std::slice::from_ref(legacy);
             check("rar15_40::Archive::extract_to", &|open| {
                 legacy
@@ -199,7 +199,7 @@ fn assert_writer_apis_leave_out_link(archive: &Archive, case: &str) {
                 .unwrap()
             });
         }
-        Archive::Rar50Plus(rar5) => {
+        ParsedFile::Rar50Plus(rar5) => {
             check("rar50::Archive::extract_to", &|open| {
                 rar5.extract_to(ArchiveReadOptions::new(), |meta| Ok(open(&meta.name)))
                     .unwrap()
@@ -212,9 +212,9 @@ fn assert_writer_apis_leave_out_link(archive: &Archive, case: &str) {
 /// A RAR 5 link written by a Windows host: a symbolic link (type 2) or a
 /// junction (type 3) to the directory `before`, with the reparse-point
 /// attribute set.
-fn windows_link_fixture(redirection_type: u64) -> Archive {
+fn windows_link_fixture(redirection_type: u64) -> ParsedFile {
     let unix = fixture(ArchiveVersion::Rar50, true, false);
-    let Archive::Rar50Plus(mut rar5) = unix.clone() else {
+    let ParsedFile::Rar50Plus(mut rar5) = unix.clone() else {
         unreachable!()
     };
     let junction = redirection_type == 3;
@@ -233,7 +233,7 @@ fn windows_link_fixture(redirection_type: u64) -> Archive {
             }
         }
     }
-    let mutated = Archive::Rar50Plus(rar5);
+    let mutated = ParsedFile::Rar50Plus(rar5);
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
     for member in mutated.members() {
         if member.meta.name == b"link" {
@@ -314,7 +314,7 @@ fn legacy_link_payloads_are_still_tested_and_read() {
 
 /// What `extract_with_control` writes for each member `select` picks.
 fn controlled(
-    archive: &Archive,
+    archive: &ParsedFile,
     select: &dyn Fn(&rars::ArchiveMember) -> bool,
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
     let written = RefCell::new(Vec::new());
@@ -355,7 +355,7 @@ fn controlled_extraction_reads_the_data_a_link_stores_in_every_format() {
 
     // A RAR 5 redirection carries its target in its header. One that also
     // stores data reads as that data; one without fails when selected.
-    let Archive::Rar50Plus(mut rar5) = fixture(ArchiveVersion::Rar50, true, false) else {
+    let ParsedFile::Rar50Plus(mut rar5) = fixture(ArchiveVersion::Rar50, true, false) else {
         unreachable!()
     };
     let link = rar5
@@ -369,7 +369,7 @@ fn controlled_extraction_reads_the_data_a_link_stores_in_every_format() {
             }
         }
     }
-    let archive = Archive::Rar50Plus(rar5);
+    let archive = ParsedFile::Rar50Plus(rar5);
     assert_eq!(
         controlled(&archive, &|member| member.meta.name != b"link"),
         [
@@ -392,7 +392,7 @@ fn controlled_extraction_reads_the_data_a_link_stores_in_every_format() {
 #[test]
 fn a_corrupt_legacy_link_still_fails_writer_extraction() {
     let mut archive = raw_link(b"target", false).pop().unwrap();
-    if let Archive::Rar15To40(a) = &mut archive {
+    if let ParsedFile::Rar15To40(a) = &mut archive {
         for block in &mut a.blocks {
             if let rars::rar15_40::Block::File(file) = block {
                 file.file_crc ^= 1;
@@ -423,7 +423,7 @@ fn split_link_targets_are_reported_once_after_integrity_verification() {
     )
     .unwrap();
     assert_eq!(called, 1);
-    if let Archive::Rar15To40(a) = archives.last_mut().unwrap() {
+    if let ParsedFile::Rar15To40(a) = archives.last_mut().unwrap() {
         for block in &mut a.blocks {
             if let rars::rar15_40::Block::File(file) = block {
                 file.file_crc ^= 1;
@@ -439,11 +439,11 @@ fn split_link_targets_are_reported_once_after_integrity_verification() {
     .is_err());
 }
 
-fn split_link_of_unknown_size(target: &[u8]) -> Vec<Archive> {
+fn split_link_of_unknown_size(target: &[u8]) -> Vec<ParsedFile> {
     let mut archives = raw_link(target, true);
     let last = archives.len() - 1;
     for archive in &mut archives[..last] {
-        let Archive::Rar15To40(archive) = archive else {
+        let ParsedFile::Rar15To40(archive) = archive else {
             unreachable!();
         };
         for block in &mut archive.blocks {
@@ -551,7 +551,7 @@ fn legacy_target_bytes_and_beos_inspection_compatibility() {
             },
         )
         .unwrap();
-    if let Archive::Rar15To40(a) = &mut archive {
+    if let ParsedFile::Rar15To40(a) = &mut archive {
         for block in &mut a.blocks {
             if let rars::rar15_40::Block::File(file) = block {
                 file.host_os = 5;
@@ -645,7 +645,7 @@ fn cancellation_stops_link_and_later_callbacks() {
 /// that did not fail, and the error that ended it.
 type Run = (Vec<String>, Vec<(Vec<u8>, Vec<u8>)>, Result<(), String>);
 
-fn run_with_links(archive: &Archive, options: ArchiveReadOptions<'_>, handler: bool) -> Run {
+fn run_with_links(archive: &ParsedFile, options: ArchiveReadOptions<'_>, handler: bool) -> Run {
     let events = std::sync::Mutex::new(Vec::new());
     let failed = std::sync::Mutex::new(Vec::new());
     let outputs = RefCell::new(Vec::new());
@@ -730,7 +730,7 @@ fn rar50_links_match_sequential_extraction_at_any_thread_count() {
     }
     let clean = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
     let mut damaged = clean.clone();
-    if let Archive::Rar50Plus(archive) = &mut damaged {
+    if let ParsedFile::Rar50Plus(archive) = &mut damaged {
         for block in &mut archive.blocks {
             if let rars::rar50::Block::File(file) = block {
                 // One buffered and one streamed member fail their checksums.
@@ -807,11 +807,11 @@ type SettledRun = (Vec<String>, Vec<(Vec<u8>, Vec<u8>)>, Result<(), String>);
 
 /// Also returns the most members open and not yet settled at once.
 fn run_settled(
-    archive: &Archive,
+    archive: &ParsedFile,
     options: ArchiveReadOptions<'_>,
     handler: bool,
 ) -> (SettledRun, usize) {
-    let Archive::Rar50Plus(rar50) = archive else {
+    let ParsedFile::Rar50Plus(rar50) = archive else {
         unreachable!("settled extraction is RAR 5 only")
     };
     let order: Vec<Vec<u8>> = archive.members().map(|m| m.meta.name.clone()).collect();
@@ -936,7 +936,7 @@ fn rar50_settled_extraction_matches_sequential_at_any_thread_count() {
     }
     let clean = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
     let mut damaged = clean.clone();
-    if let Archive::Rar50Plus(archive) = &mut damaged {
+    if let ParsedFile::Rar50Plus(archive) = &mut damaged {
         for block in &mut archive.blocks {
             if let rars::rar50::Block::File(file) = block {
                 // Streamed members amid others fail, and one buffered one.
@@ -1061,8 +1061,8 @@ fn a_failing_link_callback_is_a_member_error_on_every_walk() {
 }
 
 /// Gives every RAR 5 member named `name` the redirection record `link`, keeping its data area.
-fn redirect(archive: &mut Archive, name: &[u8], link: &rars::rar50::FileRedirection) {
-    let Archive::Rar50Plus(rar5) = archive else {
+fn redirect(archive: &mut ParsedFile, name: &[u8], link: &rars::rar50::FileRedirection) {
+    let ParsedFile::Rar50Plus(rar5) = archive else {
         unreachable!("a RAR 5 archive")
     };
     for block in &mut rar5.blocks {
@@ -1078,7 +1078,7 @@ fn redirect(archive: &mut Archive, name: &[u8], link: &rars::rar50::FileRedirect
 fn every_reader_returns_the_data_a_rar5_redirection_stores() {
     let text = b"hello ".repeat(50);
     let mut archive = fixture(ArchiveVersion::Rar50, true, false);
-    let Archive::Rar50Plus(rar5) = &archive else {
+    let ParsedFile::Rar50Plus(rar5) = &archive else {
         unreachable!()
     };
     let link = rar5
@@ -1134,7 +1134,7 @@ fn every_reader_returns_the_data_a_rar5_redirection_stores() {
     ] {
         builder.add_bytes(name.to_vec(), data, None, None).unwrap();
     }
-    let mut volumes: Vec<Archive> = builder
+    let mut volumes: Vec<ParsedFile> = builder
         .build_volumes(None)
         .unwrap()
         .into_iter()
@@ -1164,7 +1164,7 @@ fn every_reader_returns_the_data_a_rar5_redirection_stores() {
 #[test]
 fn a_rar5_redirection_that_stores_data_still_names_its_target() {
     let mut archive = fixture(ArchiveVersion::Rar50, true, false);
-    let Archive::Rar50Plus(rar5) = &archive else {
+    let ParsedFile::Rar50Plus(rar5) = &archive else {
         unreachable!()
     };
     let link = rar5
@@ -1195,11 +1195,11 @@ fn a_rar5_redirection_that_stores_data_still_names_its_target() {
 
 /// Copies of `archive` whose member `before` stores its data and links to
 /// `link`'s target: one with the data's checksum, one checksumming nothing.
-fn data_links(archive: &Archive, link: &rars::rar50::FileRedirection) -> [Archive; 2] {
+fn data_links(archive: &ParsedFile, link: &rars::rar50::FileRedirection) -> [ParsedFile; 2] {
     let mut damaged = archive.clone();
     redirect(&mut damaged, b"before", link);
     let mut empty = damaged.clone();
-    let Archive::Rar50Plus(rar5) = &mut empty else {
+    let ParsedFile::Rar50Plus(rar5) = &mut empty else {
         unreachable!()
     };
     for block in &mut rar5.blocks {
@@ -1221,7 +1221,7 @@ fn extracting_a_rar5_redirection_that_stores_data_checks_it_as_a_link() {
     let text = b"hello ".repeat(50);
     for store in [true, false] {
         let archive = fixture(ArchiveVersion::Rar50, store, false);
-        let Archive::Rar50Plus(rar5) = &archive else {
+        let ParsedFile::Rar50Plus(rar5) = &archive else {
             unreachable!()
         };
         let link = rar5
@@ -1293,7 +1293,7 @@ fn extracting_a_rar5_redirection_that_stores_data_checks_it_as_a_link() {
 #[test]
 fn extracting_volumes_checks_a_rar5_redirection_that_stores_data_as_a_link() {
     let text = b"hello ".repeat(50);
-    let Archive::Rar50Plus(rar5) = fixture(ArchiveVersion::Rar50, true, false) else {
+    let ParsedFile::Rar50Plus(rar5) = fixture(ArchiveVersion::Rar50, true, false) else {
         unreachable!()
     };
     let link = rar5
@@ -1311,13 +1311,13 @@ fn extracting_volumes_checks_a_rar5_redirection_that_stores_data_as_a_link() {
     ] {
         builder.add_bytes(name.to_vec(), data, None, None).unwrap();
     }
-    let volumes: Vec<Archive> = builder
+    let volumes: Vec<ParsedFile> = builder
         .build_volumes(None)
         .unwrap()
         .into_iter()
         .map(|volume| ArchiveReader::read_owned(volume).unwrap())
         .collect();
-    let extract = |volumes: &[Archive]| {
+    let extract = |volumes: &[ParsedFile]| {
         let mut events = Vec::new();
         let events_cell = RefCell::new(&mut events);
         let result = rars::extract_volumes_with_links(

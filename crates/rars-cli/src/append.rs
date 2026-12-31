@@ -5,7 +5,7 @@
 use crate::error::{CliError, CliResult};
 use crate::password::{classify_rars_error, password_bytes, read_archive_to_rewrite, Password};
 use rars::filename::LegacyNameEncoding;
-use rars::{Archive, ArchiveReadOptions, Builder, RewritePayload};
+use rars::{ArchiveReadOptions, Builder, ParsedFile, RewritePayload};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Existing {
     /// Where the archive is, past any symbolic link it was opened through.
     path: PathBuf,
-    archive: Archive,
+    archive: ParsedFile,
     payloads: Vec<RewritePayload>,
     kept: usize,
 }

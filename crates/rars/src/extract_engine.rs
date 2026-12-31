@@ -277,7 +277,7 @@ impl<'a> ExtractEngine<'a> {
     /// Stamps what `policy` keeps of `archive`'s Mark of the Web on each file
     /// written, on Windows and macOS, as [`crate::MarkOfTheWeb`] describes. Off
     /// unless set.
-    pub fn mark_of_the_web(&mut self, archive: &crate::Archive, policy: crate::MarkOfTheWeb) {
+    pub fn mark_of_the_web(&mut self, archive: &crate::ParsedFile, policy: crate::MarkOfTheWeb) {
         self.zone = crate::motw::source_zone(archive, policy).map(std::sync::Arc::new);
     }
 

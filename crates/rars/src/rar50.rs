@@ -993,7 +993,7 @@ impl Archive {
         ))
     }
 
-    /// Decodes the archive comment under the same policy as [`crate::Archive::comment_with_options`].
+    /// Decodes the archive comment under the same policy as [`crate::ParsedFile::comment_with_options`].
     /// Its checksum is not checked; [`Self::test_archive_comment_with_options`] checks it.
     pub fn archive_comment_with_options(
         &self,
@@ -1003,7 +1003,7 @@ impl Archive {
     }
 
     /// Decodes the archive comment, if there is one, and checks it against
-    /// its checksum, as [`crate::Archive::test_comment_with_options`] does.
+    /// its checksum, as [`crate::ParsedFile::test_comment_with_options`] does.
     pub fn test_archive_comment_with_options(
         &self,
         options: crate::ArchiveReadOptions<'_>,
@@ -4396,12 +4396,12 @@ mod tests {
                 None,
             )
             .unwrap();
-        let crate::Archive::Rar50Plus(seed) =
+        let crate::ParsedFile::Rar50Plus(seed) =
             crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
         else {
             panic!("expected RAR5 archive")
         };
-        let baseline = crate::Archive::Rar50Plus(seed.clone()).rewrite_preservation_issues();
+        let baseline = crate::ParsedFile::Rar50Plus(seed.clone()).rewrite_preservation_issues();
         assert!(baseline.is_empty(), "{baseline:?}");
 
         // An extra byte in a CRC-valid main header is readable, but cannot
@@ -4412,7 +4412,7 @@ mod tests {
         malformed.append(&mut header);
         let parsed = Archive::parse(&malformed).unwrap();
         assert!(!parsed.main.rewrite_metadata_complete);
-        assert!(crate::Archive::Rar50Plus(parsed)
+        assert!(crate::ParsedFile::Rar50Plus(parsed)
             .rewrite_preservation_issues()
             .iter()
             .any(|issue| issue.contains("main header metadata")));
@@ -4434,7 +4434,7 @@ mod tests {
             parse_file_extra_area(&unknown, 0..unknown.len(), service, file, &control).unwrap();
             assert!(!file.rewrite_metadata_complete);
 
-            let issues = crate::Archive::Rar50Plus(candidate).rewrite_preservation_issues();
+            let issues = crate::ParsedFile::Rar50Plus(candidate).rewrite_preservation_issues();
             let expected = if service {
                 "service record"
             } else {
@@ -4458,12 +4458,12 @@ mod tests {
                 None,
             )
             .unwrap();
-        let crate::Archive::Rar50Plus(mut indexed) =
+        let crate::ParsedFile::Rar50Plus(mut indexed) =
             crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
         else {
             panic!("expected RAR5 archive")
         };
-        assert!(crate::Archive::Rar50Plus(indexed.clone())
+        assert!(crate::ParsedFile::Rar50Plus(indexed.clone())
             .rewrite_preservation_issues()
             .is_empty());
         let quick_open = indexed
@@ -4477,7 +4477,7 @@ mod tests {
         quick_open.block.extra_area_size = Some(unknown.len() as u64);
         parse_file_extra_area(&unknown, 0..unknown.len(), true, quick_open, &control).unwrap();
         assert!(!quick_open.rewrite_metadata_complete);
-        assert!(crate::Archive::Rar50Plus(indexed)
+        assert!(crate::ParsedFile::Rar50Plus(indexed)
             .rewrite_preservation_issues()
             .iter()
             .any(|issue| issue.contains("unsupported derived service")));

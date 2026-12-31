@@ -6,9 +6,9 @@
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
 use rars::rar50::Block;
-use rars::{Archive, ArchiveReader};
 #[cfg(feature = "recovery")]
 use rars::{ArchiveReadOptions, RewriteStaging};
+use rars::{ArchiveReader, ParsedFile};
 
 use crate::fixtures;
 #[cfg(feature = "recovery")]
@@ -18,13 +18,13 @@ use fixtures::fixture;
 const DEFAULTS: &str = "rar50/rar723_unix_defaults.rar";
 const SERVICES: &str = "rar50/rar723_unix_qo_rr_comment.rar";
 
-fn read(path: &str) -> Archive {
+fn read(path: &str) -> ParsedFile {
     ArchiveReader::read_path(fixture(path)).unwrap()
 }
 
 #[cfg(feature = "recovery")]
-fn services(archive: &Archive) -> Vec<Vec<u8>> {
-    let Archive::Rar50Plus(archive) = archive else {
+fn services(archive: &ParsedFile) -> Vec<Vec<u8>> {
+    let ParsedFile::Rar50Plus(archive) = archive else {
         unreachable!()
     };
     archive
@@ -88,7 +88,7 @@ fn rar7_unix_archive_rewrites_with_its_services_regenerated() {
     for name in [&b"QO"[..], b"RR", b"CMT"] {
         assert!(found.iter().any(|found| found == name), "{found:?}");
     }
-    let Archive::Rar50Plus(output) = output else {
+    let ParsedFile::Rar50Plus(output) = output else {
         unreachable!()
     };
     assert!(output.main.has_recovery_record());
@@ -99,7 +99,7 @@ fn rar7_unix_archive_rewrites_with_its_services_regenerated() {
 fn only_the_skip_flag_and_a_known_host_are_accepted() {
     let flagged = |change: &dyn Fn(&mut rars::rar50::Archive)| {
         let mut archive = read(SERVICES);
-        let Archive::Rar50Plus(inner) = &mut archive else {
+        let ParsedFile::Rar50Plus(inner) = &mut archive else {
             unreachable!()
         };
         change(inner);

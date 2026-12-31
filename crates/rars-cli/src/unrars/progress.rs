@@ -2,7 +2,7 @@
 //! percentage.
 
 use super::{display_name, later_volume, lock, Backslash, Out};
-use rars::Archive;
+use rars::ParsedFile;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -111,7 +111,7 @@ impl Line {
 }
 
 impl Progress {
-    pub(super) fn new(out: Out, percentages: bool, path: &Path, archive: &Archive) -> Self {
+    pub(super) fn new(out: Out, percentages: bool, path: &Path, archive: &ParsedFile) -> Self {
         let size = file_size(path);
         let mut total = size;
         if archive.is_volume() {
@@ -373,7 +373,7 @@ impl Progress {
 
     /// The next volume has been read, after its `Extracting from` line. A
     /// member going on into it gets its `...` line.
-    pub(super) fn volume_starts(&self, path: &Path, volume: Option<&Archive>) {
+    pub(super) fn volume_starts(&self, path: &Path, volume: Option<&ParsedFile>) {
         let mut state = lock(&self.state);
         let base = state.base + state.size;
         let size = file_size(path);
@@ -453,7 +453,7 @@ pub(super) enum Opened {
 
 /// What a volume holds between its last member's data and its end block,
 /// such as a recovery record or quick open information.
-fn trailing(archive: &Archive) -> u64 {
+fn trailing(archive: &ParsedFile) -> u64 {
     let data_end = archive
         .member_refs()
         .last()
@@ -473,7 +473,7 @@ fn file_size(path: &Path) -> u64 {
 }
 
 /// Where each member of a volume lies in the set, the volume starting at `base`.
-fn spans(archive: &Archive, base: u64, size: u64) -> Vec<Span> {
+fn spans(archive: &ParsedFile, base: u64, size: u64) -> Vec<Span> {
     let count = archive.member_refs().count();
     let mut previous = 0;
     archive

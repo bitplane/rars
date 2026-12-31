@@ -3342,7 +3342,7 @@ mod tests {
         })
         .unwrap();
         for volume in [&volumes[0], volumes.last().unwrap()] {
-            let archive = crate::Archive::Rar13(Archive::parse(volume).unwrap());
+            let archive = crate::ParsedFile::Rar13(Archive::parse(volume).unwrap());
             let error = archive
                 .extract_with_control(crate::ArchiveReadOptions::new(), |_| {
                     Ok(crate::ExtractionDecision::Extract(Box::new(Vec::new())))
@@ -4412,7 +4412,7 @@ mod tests {
             },
         ];
         let bytes = write_stored_archive(&entries, WriterOptions::default()).unwrap();
-        let archive = crate::Archive::Rar13(Archive::parse(&bytes).unwrap());
+        let archive = crate::ParsedFile::Rar13(Archive::parse(&bytes).unwrap());
         let output = Rc::new(RefCell::new(Vec::new()));
         let mut seen = Vec::new();
         let outcome = archive

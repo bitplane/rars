@@ -806,7 +806,7 @@ impl Archive {
 
     /// Where the file is cut short: in the first 20 bytes of a member's
     /// header, or further into a member when it was parsed with a member
-    /// error handler. See [`crate::Archive::truncation`].
+    /// error handler. See [`crate::ParsedFile::truncation`].
     pub fn truncation(&self) -> Option<&Truncation> {
         self.truncation.as_ref()
     }
@@ -934,7 +934,7 @@ impl Archive {
         self.archive_comment_with_options(crate::ArchiveReadOptions::new())
     }
 
-    /// Decodes the archive comment under the same policy as [`crate::Archive::comment_with_options`].
+    /// Decodes the archive comment under the same policy as [`crate::ParsedFile::comment_with_options`].
     pub fn archive_comment_with_options(
         &self,
         options: crate::ArchiveReadOptions<'_>,

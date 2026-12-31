@@ -5,7 +5,7 @@
 use crate::read_control::ReadControl;
 use crate::source::ReaderSource;
 use crate::{
-    Archive, ArchiveReadOptions, ArchiveReader, Error, ErrorKind, RecoveryRepairReport,
+    ArchiveReadOptions, ArchiveReader, Error, ErrorKind, ParsedFile, RecoveryRepairReport,
     RecoveryRepairResult, Result,
 };
 use std::io::{Read, Seek};
@@ -15,7 +15,7 @@ const RAR50_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 
 impl ArchiveReader {
     /// Repairs `input` from its recovery data. An archive that parses is
-    /// repaired as [`Archive::repair_recovery_with_options`] repairs it. One
+    /// repaired as [`ParsedFile::repair_recovery_with_options`] repairs it. One
     /// that doesn't, but starts with the RAR 5 signature, is repaired from
     /// the inline recovery record in its raw bytes, which can restore damaged
     /// headers. A cancelled parse stops there. When the raw repair fails too,
@@ -33,7 +33,7 @@ impl ArchiveReader {
     }
 
     /// [`ArchiveReader::repair_with_options`], published to `path` as
-    /// [`Archive::repair_recovery_to_path_with_options`] publishes. The
+    /// [`ParsedFile::repair_recovery_to_path_with_options`] publishes. The
     /// destination is untouched on failure.
     pub fn repair_to_path_with_options(
         input: &[u8],
@@ -74,7 +74,7 @@ impl ArchiveReader {
     }
 
     /// [`ArchiveReader::repair_path_with_options`], published to `path` as
-    /// [`Archive::repair_recovery_to_path_with_options`] publishes. Neither
+    /// [`ParsedFile::repair_recovery_to_path_with_options`] publishes. Neither
     /// archive is held whole, apart from the cases those repairs read whole.
     pub fn repair_path_to_path_with_options(
         source: impl AsRef<Path>,
@@ -138,8 +138,8 @@ impl ArchiveReader {
 }
 
 fn fall_back<T>(
-    parsed: Result<Archive>,
-    repair: impl FnOnce(Archive) -> Result<T>,
+    parsed: Result<ParsedFile>,
+    repair: impl FnOnce(ParsedFile) -> Result<T>,
     rar50: impl FnOnce() -> Result<bool>,
     raw: impl FnOnce() -> Result<T>,
 ) -> Result<T> {

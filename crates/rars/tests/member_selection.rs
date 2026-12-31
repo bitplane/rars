@@ -1,6 +1,6 @@
 #![cfg(feature = "write")]
 
-use rars::{Archive, ArchiveReader, ArchiveVersion, Builder, ErrorKind};
+use rars::{ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile};
 
 #[test]
 fn volume_lookup_counts_redirections_in_logical_member_indices() {
@@ -76,7 +76,7 @@ fn volume_lookup_counts_redirections_in_logical_member_indices() {
 }
 
 #[cfg(feature = "encryption")]
-fn mixed(format: ArchiveVersion, solid: bool, stored: bool) -> Archive {
+fn mixed(format: ArchiveVersion, solid: bool, stored: bool) -> ParsedFile {
     let mut builder = Builder::new(format).solid(solid).store(stored);
     builder
         .add_directory(b"directory".to_vec(), None, None)
@@ -179,7 +179,7 @@ fn batch_reads_verify_selected_payloads_and_preserve_redirection_indices() {
         .add_bytes(b"bad".to_vec(), b"bad checksum".to_vec(), None, None)
         .unwrap();
     let mut archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    if let Archive::Rar50Plus(inner) = &mut archive {
+    if let ParsedFile::Rar50Plus(inner) = &mut archive {
         let bad = inner
             .blocks
             .iter_mut()
@@ -345,7 +345,7 @@ fn selection_preserves_target_integrity_and_last_duplicate_name_identity() {
             .add_bytes(b"second".to_vec(), b"second payload".to_vec(), None, None)
             .unwrap();
         let mut archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-        if let Archive::Rar15To40(legacy) = &mut archive {
+        if let ParsedFile::Rar15To40(legacy) = &mut archive {
             let mut files = legacy.blocks.iter_mut().filter_map(|block| match block {
                 rars::rar15_40::Block::File(file) => Some(file),
                 _ => None,

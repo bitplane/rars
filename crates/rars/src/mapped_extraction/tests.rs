@@ -186,7 +186,7 @@ impl Set {
     fn expected_with(&self, restore_times: bool, restore_modes: bool) -> Tree {
         let plain = self.root.join("plain");
         fs::create_dir_all(&plain).unwrap();
-        let archives: Vec<crate::Archive> = self
+        let archives: Vec<crate::ParsedFile> = self
             .volumes
             .iter()
             .zip(&self.names)

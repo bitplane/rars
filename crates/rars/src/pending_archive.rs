@@ -34,7 +34,7 @@ impl<C> PendingArchive<C> {
     ) -> Result<(Self, fs::File)> {
         let directory = destination.parent().unwrap_or_else(|| Path::new(""));
         let (path, file, charge) = crate::temp_file::create_named_with_sequence(
-            crate::temp_file::TemporaryKind::Archive,
+            crate::temp_file::TemporaryKind::ParsedFile,
             directory,
             admit,
             next_sequence,

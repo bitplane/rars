@@ -25,7 +25,7 @@ pub struct DirMode {
     pub exists_hint: &'static str,
 }
 
-/// The engine behind [`crate::Archive::extract_to_dir`] and the Python binding's `extractall`.
+/// The engine behind [`crate::ParsedFile::extract_to_dir`] and the Python binding's `extractall`.
 /// Stages each file and publishes it once verified, so a hard link or FIFO at the destination
 /// is never written through, unless writing in place.
 pub struct DirExtraction<'a> {
@@ -91,7 +91,7 @@ impl<'a> DirExtraction<'a> {
     }
 
     /// See [`ExtractEngine::mark_of_the_web`].
-    pub fn mark_of_the_web(&mut self, archive: &crate::Archive, policy: crate::MarkOfTheWeb) {
+    pub fn mark_of_the_web(&mut self, archive: &crate::ParsedFile, policy: crate::MarkOfTheWeb) {
         self.engine.mark_of_the_web(archive, policy);
     }
 
@@ -239,7 +239,7 @@ impl Outputs for DirExtraction<'_> {
 
 /// The one choice of decode path for directory extraction, so the library, Python and the CLI agree.
 pub fn extract_archive(
-    archive: &crate::Archive,
+    archive: &crate::ParsedFile,
     read: crate::ArchiveReadOptions<'_>,
     select: Option<&Select<'_>>,
     outputs: &Mutex<impl Outputs + Send>,
@@ -302,8 +302,8 @@ pub fn extract_selected_volumes(
 /// run goes on into the volumes `arriving` after `volumes`.
 #[cfg(any(unix, windows))]
 pub(crate) fn extract_volume_runs(
-    volumes: &[crate::Archive],
-    arriving: &mut (dyn Iterator<Item = crate::Result<crate::Archive>> + Send),
+    volumes: &[crate::ParsedFile],
+    arriving: &mut (dyn Iterator<Item = crate::Result<crate::ParsedFile>> + Send),
     runs: &[crate::volume_extract::VolumeSelection],
     read: crate::ArchiveReadOptions<'_>,
     outputs: &Mutex<impl Outputs + Send>,
@@ -319,8 +319,8 @@ pub(crate) fn extract_volume_runs(
 }
 
 fn extract_run(
-    volumes: &[crate::Archive],
-    arriving: &mut (dyn Iterator<Item = crate::Result<crate::Archive>> + Send),
+    volumes: &[crate::ParsedFile],
+    arriving: &mut (dyn Iterator<Item = crate::Result<crate::ParsedFile>> + Send),
     run: crate::volume_extract::VolumeSelection,
     read: crate::ArchiveReadOptions<'_>,
     outputs: &Mutex<impl Outputs + Send>,
@@ -341,7 +341,7 @@ fn extract_run(
 }
 
 fn extract_segments(
-    volumes: &[crate::Archive],
+    volumes: &[crate::ParsedFile],
     segments: Vec<Segment>,
     read: crate::ArchiveReadOptions<'_>,
     outputs: &Mutex<impl Outputs + Send>,

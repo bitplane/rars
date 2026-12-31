@@ -2,7 +2,7 @@
 use crate::codec::workspace::Allowance;
 use crate::codec::workspace::Buffer;
 use crate::output_links::MakeLink;
-use crate::{Archive, ArchiveReadOptions, Error, ExtractedEntryMeta, Result};
+use crate::{ArchiveReadOptions, Error, ExtractedEntryMeta, ParsedFile, Result};
 use std::io::Write;
 
 /// A link to recreate. Targets are borrowed only for the callback.
@@ -76,7 +76,7 @@ impl<'a> ExtractedLink<'a> {
     }
 }
 
-impl Archive {
+impl ParsedFile {
     /// Extract files and directories to writers, and report links separately.
     ///
     /// Legacy link payloads are decoded and integrity-checked before `link` is
@@ -93,9 +93,9 @@ impl Archive {
     /// archive order. Solid archives and total-output-limited operations use
     /// sequential decoding, as does RAR5 with a scratch policy. Earlier
     /// callback side effects are retained on failure; ordinary file writers have
-    /// the staging requirements of [`Archive::extract_to`]. Metadata retains raw
+    /// the staging requirements of [`ParsedFile::extract_to`]. Metadata retains raw
     /// archive names, including in errors. The writer-only APIs such as
-    /// [`Archive::extract_to`] leave links out in every format.
+    /// [`ParsedFile::extract_to`] leave links out in every format.
     pub fn extract_with_links<F, L>(
         &self,
         options: ArchiveReadOptions<'_>,
@@ -114,10 +114,10 @@ impl Archive {
 }
 
 /// Extract a volume set with the link and staging semantics of
-/// [`Archive::extract_with_links`]. Split legacy targets are verified after
+/// [`ParsedFile::extract_with_links`]. Split legacy targets are verified after
 /// reassembly, and reported once at the final fragment.
 pub fn extract_volumes_with_links<F, L>(
-    archives: &[Archive],
+    archives: &[ParsedFile],
     options: ArchiveReadOptions<'_>,
     mut open: F,
     mut link: L,

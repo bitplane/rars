@@ -68,7 +68,7 @@ fn preserving_builder_refuses_directory_flag_with_unix_device_mode() {
         .add_directory(b"directory".to_vec(), None, Some(0o750))
         .unwrap();
     let mut source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let rars::Archive::Rar50Plus(archive) = &mut source else {
+    let rars::ParsedFile::Rar50Plus(archive) = &mut source else {
         unreachable!()
     };
     let file = archive
@@ -147,7 +147,7 @@ fn preserving_builder_keeps_rar20_unpacker_26() {
         .unwrap();
     let mut bytes = builder.to_bytes().unwrap();
     let original = ArchiveReader::read_owned(bytes.clone()).unwrap();
-    let rars::Archive::Rar15To40(original) = original else {
+    let rars::ParsedFile::Rar15To40(original) = original else {
         unreachable!()
     };
     let file = original.files().next().unwrap();
@@ -165,7 +165,7 @@ fn preserving_builder_keeps_rar20_unpacker_26() {
         .add_bytes(b"source".to_vec(), payload.clone(), None, None)
         .unwrap();
     let output = ArchiveReader::read_owned(preserving.to_bytes().unwrap()).unwrap();
-    let rars::Archive::Rar15To40(ref archive) = output else {
+    let rars::ParsedFile::Rar15To40(ref archive) = output else {
         unreachable!()
     };
     assert_eq!(archive.files().next().unwrap().unp_ver, 26);
@@ -326,7 +326,7 @@ fn preserving_builder_keeps_rar7_compression_version() {
     .finish()
     .unwrap();
     let source = ArchiveReader::read_owned(bytes).unwrap();
-    let rars::Archive::Rar50Plus(ref archive) = source else {
+    let rars::ParsedFile::Rar50Plus(ref archive) = source else {
         unreachable!()
     };
     assert_eq!(archive.files().next().unwrap().compression_info & 0x3f, 1);
@@ -336,7 +336,7 @@ fn preserving_builder_keeps_rar7_compression_version() {
         .add_bytes(b"source".to_vec(), payload.clone(), None, None)
         .unwrap();
     let output = ArchiveReader::read_owned(preserving.to_bytes().unwrap()).unwrap();
-    let rars::Archive::Rar50Plus(ref archive) = output else {
+    let rars::ParsedFile::Rar50Plus(ref archive) = output else {
         unreachable!()
     };
     assert_eq!(archive.files().next().unwrap().compression_info & 0x3f, 1);
@@ -407,23 +407,24 @@ fn preserving_builder_refuses_an_sfx_prefix_it_cannot_preserve() {
 
 #[test]
 fn preservation_preflight_refuses_metadata_it_cannot_rewrite() {
-    use rars::{rar50, Archive};
+    use rars::{rar50, ParsedFile};
 
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
     builder
         .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
         .unwrap();
-    let Archive::Rar50Plus(seed) = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+    let ParsedFile::Rar50Plus(seed) =
+        ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
     else {
         unreachable!()
     };
-    assert!(Archive::Rar50Plus(seed.clone())
+    assert!(ParsedFile::Rar50Plus(seed.clone())
         .rewrite_preservation_issues()
         .is_empty());
     let check = |mutate: fn(&mut rar50::Archive), expected: &str| {
         let mut candidate = seed.clone();
         mutate(&mut candidate);
-        let archive = Archive::Rar50Plus(candidate);
+        let archive = ParsedFile::Rar50Plus(candidate);
         let issues = archive.rewrite_preservation_issues();
         assert!(
             issues.iter().any(|issue| issue.contains(expected)),
@@ -636,7 +637,7 @@ fn preservation_preflight_refuses_metadata_it_cannot_rewrite() {
 #[test]
 #[cfg(feature = "recovery")]
 fn preservation_preflight_checks_derived_service_and_locator_consistency() {
-    use rars::{rar50, Archive};
+    use rars::{rar50, ParsedFile};
 
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
@@ -646,11 +647,12 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
     builder
         .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
         .unwrap();
-    let Archive::Rar50Plus(seed) = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+    let ParsedFile::Rar50Plus(seed) =
+        ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
     else {
         unreachable!()
     };
-    assert!(Archive::Rar50Plus(seed.clone())
+    assert!(ParsedFile::Rar50Plus(seed.clone())
         .rewrite_preservation_issues()
         .is_empty());
 
@@ -664,7 +666,7 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
         })
         .unwrap();
     service.attributes = 1;
-    assert!(Archive::Rar50Plus(invalid_service)
+    assert!(ParsedFile::Rar50Plus(invalid_service)
         .rewrite_preservation_issues()
         .iter()
         .any(|issue| issue.contains("unsupported derived service")));
@@ -673,7 +675,7 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
     missing_service
         .blocks
         .retain(|block| !matches!(block, rar50::Block::Service(service) if service.name == b"QO"));
-    assert!(Archive::Rar50Plus(missing_service)
+    assert!(ParsedFile::Rar50Plus(missing_service)
         .rewrite_preservation_issues()
         .iter()
         .any(|issue| issue.contains("locator refers to a missing service")));
@@ -682,7 +684,7 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
     missing_recovery
         .blocks
         .retain(|block| !matches!(block, rar50::Block::Service(service) if service.name == b"RR"));
-    let issues = Archive::Rar50Plus(missing_recovery).rewrite_preservation_issues();
+    let issues = ParsedFile::Rar50Plus(missing_recovery).rewrite_preservation_issues();
     assert!(issues
         .iter()
         .any(|issue| issue.contains("recovery flag and service disagree")));
@@ -694,7 +696,7 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
     // other: a rewrite writes it anew, encrypted under the header key.
     let mut encrypted_headers = seed;
     encrypted_headers.main.encrypted_headers = true;
-    assert!(!Archive::Rar50Plus(encrypted_headers)
+    assert!(!ParsedFile::Rar50Plus(encrypted_headers)
         .rewrite_preservation_issues()
         .iter()
         .any(|issue| issue.contains("quick-open")));
@@ -704,7 +706,7 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
 #[cfg(feature = "recovery")]
 fn preservation_preflight_checks_every_derived_service_field() {
     use rars::rar50::{self, RecordTime, TimeRecord};
-    use rars::Archive;
+    use rars::ParsedFile;
 
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
@@ -714,7 +716,8 @@ fn preservation_preflight_checks_every_derived_service_field() {
     builder
         .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
         .unwrap();
-    let Archive::Rar50Plus(seed) = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+    let ParsedFile::Rar50Plus(seed) =
+        ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
     else {
         unreachable!()
     };
@@ -729,7 +732,7 @@ fn preservation_preflight_checks_every_derived_service_field() {
             })
             .unwrap();
         mutate(service);
-        let issues = Archive::Rar50Plus(candidate).rewrite_preservation_issues();
+        let issues = ParsedFile::Rar50Plus(candidate).rewrite_preservation_issues();
         assert!(
             issues
                 .iter()
@@ -766,7 +769,7 @@ fn preservation_preflight_checks_every_derived_service_field() {
         .unwrap()
         .clone();
     duplicate.blocks.push(service);
-    assert!(Archive::Rar50Plus(duplicate)
+    assert!(ParsedFile::Rar50Plus(duplicate)
         .rewrite_preservation_issues()
         .iter()
         .any(|issue| issue.contains("unsupported derived service")));
@@ -775,7 +778,7 @@ fn preservation_preflight_checks_every_derived_service_field() {
 #[test]
 fn preservation_preflight_checks_comment_service_metadata_and_duplicates() {
     use rars::rar50::{self, RecordTime, TimeRecord};
-    use rars::Archive;
+    use rars::ParsedFile;
 
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
@@ -783,11 +786,12 @@ fn preservation_preflight_checks_comment_service_metadata_and_duplicates() {
     builder
         .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
         .unwrap();
-    let Archive::Rar50Plus(seed) = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
+    let ParsedFile::Rar50Plus(seed) =
+        ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
     else {
         unreachable!()
     };
-    assert!(Archive::Rar50Plus(seed.clone())
+    assert!(ParsedFile::Rar50Plus(seed.clone())
         .rewrite_preservation_issues()
         .is_empty());
     let check = |mutate: fn(&mut rar50::FileHeader)| {
@@ -801,7 +805,7 @@ fn preservation_preflight_checks_comment_service_metadata_and_duplicates() {
             })
             .unwrap();
         mutate(service);
-        let issues = Archive::Rar50Plus(candidate).rewrite_preservation_issues();
+        let issues = ParsedFile::Rar50Plus(candidate).rewrite_preservation_issues();
         assert!(
             issues.iter().any(|issue| issue.contains("service record")),
             "{issues:?}"
@@ -833,7 +837,7 @@ fn preservation_preflight_checks_comment_service_metadata_and_duplicates() {
         .unwrap();
     let service = duplicate.blocks[index].clone();
     duplicate.blocks.insert(index + 1, service);
-    assert!(Archive::Rar50Plus(duplicate)
+    assert!(ParsedFile::Rar50Plus(duplicate)
         .rewrite_preservation_issues()
         .iter()
         .any(|issue| issue.contains("service record")));
@@ -994,7 +998,7 @@ fn metadata_lock_indexes_and_recovery_are_retained_and_regenerated() {
     .finish()
     .unwrap();
     let seed = ArchiveReader::read_owned(bytes).unwrap();
-    let rars::Archive::Rar50Plus(seed) = seed else {
+    let rars::ParsedFile::Rar50Plus(seed) = seed else {
         unreachable!()
     };
     let metadata = seed
@@ -1025,7 +1029,7 @@ fn metadata_lock_indexes_and_recovery_are_retained_and_regenerated() {
         );
         if flags == 3 {
             let mut invalid = source.clone();
-            if let rars::Archive::Rar50Plus(archive) = &mut invalid {
+            if let rars::ParsedFile::Rar50Plus(archive) = &mut invalid {
                 for extra in &mut archive.main.extras {
                     if let MainExtraRecord::ArchiveMetadata(metadata) = extra {
                         metadata.flags |= 1 << 20;
@@ -1047,7 +1051,7 @@ fn metadata_lock_indexes_and_recovery_are_retained_and_regenerated() {
             "{:?}",
             output.rewrite_preservation_issues()
         );
-        let rars::Archive::Rar50Plus(output) = output else {
+        let rars::ParsedFile::Rar50Plus(output) = output else {
             unreachable!()
         };
         assert!(output.main.is_locked());

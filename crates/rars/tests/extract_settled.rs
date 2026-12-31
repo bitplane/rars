@@ -16,8 +16,8 @@ type Opened = Arc<Mutex<Vec<(Vec<u8>, Arc<Mutex<Vec<u8>>>)>>>;
 
 #[derive(Debug, Clone, Copy)]
 enum Source<'a> {
-    Archive(&'a rars::Archive),
-    Volumes(&'a [rars::Archive]),
+    ParsedFile(&'a rars::ParsedFile),
+    Volumes(&'a [rars::ParsedFile]),
 }
 
 struct Run {
@@ -109,10 +109,10 @@ fn run_with(source: Source<'_>, options: ArchiveReadOptions<'_>, case: Case<'_>)
         assert!(select.is_none(), "the walk driven chooses nothing");
     }
     let result = match source {
-        Source::Archive(archive) if !in_order => {
+        Source::ParsedFile(archive) if !in_order => {
             extract_settled(archive, options, select, open, link, settled)
         }
-        Source::Archive(archive) => {
+        Source::ParsedFile(archive) => {
             settle_in_order(options, open, link, settled, |read, open, link| {
                 archive.extract_with_links(read, open, link)
             })
@@ -149,10 +149,10 @@ fn run_with(source: Source<'_>, options: ArchiveReadOptions<'_>, case: Case<'_>)
 }
 
 // A member split across volumes counts once.
-fn chosen(volumes: &[rars::Archive], select: &Select<'_>) -> HashSet<usize> {
+fn chosen(volumes: &[rars::ParsedFile], select: &Select<'_>) -> HashSet<usize> {
     volumes
         .iter()
-        .flat_map(rars::Archive::members)
+        .flat_map(rars::ParsedFile::members)
         .filter(|member| !member.meta.is_split_before)
         .enumerate()
         .filter(|(index, member)| select(*index, member))
@@ -164,7 +164,7 @@ fn name(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn archive(version: ArchiveVersion, members: &[(&str, &[u8])]) -> rars::Archive {
+fn archive(version: ArchiveVersion, members: &[(&str, &[u8])]) -> rars::ParsedFile {
     let mut builder = Builder::new(version).store(true);
     for (member, data) in members {
         builder
@@ -179,7 +179,7 @@ fn every_member_opened_settles_verified_in_archive_order() {
     let archive = archive(ArchiveVersion::Rar29, &[("a", b"first"), ("b", b"second")]);
     for threads in threads() {
         let run = run(
-            Source::Archive(&archive),
+            Source::ParsedFile(&archive),
             ArchiveReadOptions::new().with_threads(threads),
         );
 
@@ -232,7 +232,7 @@ fn break_member(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-fn with_a_broken_member(version: ArchiveVersion) -> rars::Archive {
+fn with_a_broken_member(version: ArchiveVersion) -> rars::ParsedFile {
     let mut builder = Builder::new(version).store(true);
     for (member, data) in [("a", &b"first"[..]), ("bad", BROKEN), ("c", b"third")] {
         builder
@@ -280,7 +280,7 @@ fn a_failed_member_settles_failed_before_the_handler_hears_of_it() {
         for threads in threads() {
             let case = format!("{version:?} threads={threads}");
             let options = ArchiveReadOptions::new().with_threads(threads);
-            let source = Source::Archive(&archive);
+            let source = Source::ParsedFile(&archive);
 
             let carried_on = run_with(source, options, continuing());
             assert_eq!(carried_on.result, Ok(()), "{case}");
@@ -355,7 +355,7 @@ fn a_link_after_a_failed_member_comes_once_it_has_settled() {
         for threads in threads() {
             let options = ArchiveReadOptions::new().with_threads(threads);
 
-            let run = run_with(Source::Archive(&archive), options, continuing());
+            let run = run_with(Source::ParsedFile(&archive), options, continuing());
 
             assert_eq!(run.result, Ok(()), "{version:?} threads={threads}");
             assert_eq!(
@@ -387,7 +387,7 @@ fn cancelling_settles_what_was_opened_and_stops() {
                 .with_cancellation(&token);
 
             let run = run_with(
-                Source::Archive(&archive),
+                Source::ParsedFile(&archive),
                 options,
                 Case {
                     cancel_at: Some(("b", &token)),
@@ -417,7 +417,7 @@ fn filler(len: usize) -> Vec<u8> {
     (0..len).map(|n| (n * 7 % 251) as u8).collect()
 }
 
-fn read_volumes(volumes: Vec<Vec<u8>>) -> Vec<rars::Archive> {
+fn read_volumes(volumes: Vec<Vec<u8>>) -> Vec<rars::ParsedFile> {
     let mut volumes = volumes;
     let holding = volumes
         .iter()
@@ -435,7 +435,7 @@ fn has_link(version: ArchiveVersion) -> bool {
     version != ArchiveVersion::Rar15
 }
 
-fn volume_set(version: ArchiveVersion) -> Vec<rars::Archive> {
+fn volume_set(version: ArchiveVersion) -> Vec<rars::ParsedFile> {
     use rars::rar15_40::{
         write_volumes_to, CollectedVolumes, EntrySource, MemberCoding, StreamingEntry,
         WriterOptions,
@@ -596,7 +596,7 @@ fn salvage_keeps_a_member_the_handler_carries_on_past() {
             let options = ArchiveReadOptions::new()
                 .with_threads(threads)
                 .with_salvage(true);
-            let source = Source::Archive(&archive);
+            let source = Source::ParsedFile(&archive);
 
             let carried_on = run_with(source, options, continuing());
             assert_eq!(carried_on.result, Ok(()), "{case}");
@@ -654,7 +654,7 @@ fn a_selection_opens_only_what_it_chooses_and_reads_no_further() {
         for threads in threads() {
             let case = format!("{version:?} threads={threads}");
             let options = ArchiveReadOptions::new().with_threads(threads);
-            let source = Source::Archive(&archive);
+            let source = Source::ParsedFile(&archive);
 
             let first = only(&[0]);
             let before_the_damage = run_with(
@@ -707,7 +707,7 @@ fn a_solid_member_left_out_still_feeds_the_ones_after_it() {
 
         for threads in threads() {
             let run = run_with(
-                Source::Archive(&archive),
+                Source::ParsedFile(&archive),
                 ArchiveReadOptions::new().with_threads(threads),
                 Case {
                     select: Some(&last),
@@ -796,7 +796,7 @@ fn a_selected_link_after_a_failed_selected_member_comes_once_it_has_settled() {
 
         for threads in threads() {
             let run = run_with(
-                Source::Archive(&archive),
+                Source::ParsedFile(&archive),
                 ArchiveReadOptions::new().with_threads(threads),
                 Case {
                     select: Some(&chosen),
@@ -840,7 +840,7 @@ fn a_selected_legacy_link_is_made_before_a_later_member_aborts() {
         let all = only(&[0, 1, 2]);
 
         let run = run_with(
-            Source::Archive(&archive),
+            Source::ParsedFile(&archive),
             ArchiveReadOptions::new(),
             Case {
                 on_error: Some(ExtractionErrorAction::Abort),
@@ -887,7 +887,7 @@ fn settling_in_order_opens_each_member_once_the_one_before_has_settled() {
     let archives = FAMILIES.map(with_a_broken_member);
     let sources = archives
         .iter()
-        .map(Source::Archive)
+        .map(Source::ParsedFile)
         .chain(volume_sets.iter().map(|set| Source::Volumes(set)));
     for source in sources {
         for threads in threads() {
@@ -947,7 +947,7 @@ fn a_selected_legacy_link_is_made_when_the_next_member_fails_before_it_opens() {
         let all = only(&[0, 1, 2]);
 
         let run = run_with(
-            Source::Archive(&archive),
+            Source::ParsedFile(&archive),
             ArchiveReadOptions::new(),
             Case {
                 select: Some(&all),
@@ -992,7 +992,7 @@ fn a_link_left_out_of_a_solid_selection_is_not_made() {
             let select = only(chosen);
             for threads in threads() {
                 let run = run_with(
-                    Source::Archive(&archive),
+                    Source::ParsedFile(&archive),
                     ArchiveReadOptions::new().with_threads(threads),
                     Case {
                         select: Some(&select),
@@ -1037,7 +1037,7 @@ fn repeated_name(
     failing: Failing,
     between: bool,
     solid: bool,
-) -> rars::Archive {
+) -> rars::ParsedFile {
     let mut builder = Builder::new(version)
         .allow_duplicate_names(true)
         .store(failing == Failing::Checksum)
@@ -1134,7 +1134,7 @@ fn a_failure_is_never_taken_for_that_of_an_earlier_member_of_the_same_name() {
                                 options = options.with_max_member_output_bytes(100);
                             }
                             let run = run_with(
-                                Source::Archive(&archive),
+                                Source::ParsedFile(&archive),
                                 options,
                                 Case {
                                     on_error,

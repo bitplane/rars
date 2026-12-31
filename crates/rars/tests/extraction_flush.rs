@@ -4,8 +4,8 @@ use crate::data;
 use data::xorshift;
 
 use rars::{
-    rar13, rar15_40, rar50, Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder,
-    Error, ErrorKind, ExtractionDecision, ExtractionErrorAction, ExtractionOutcome,
+    rar13, rar15_40, rar50, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
+    ErrorKind, ExtractionDecision, ExtractionErrorAction, ExtractionOutcome, ParsedFile,
     ReadCancellation, Result,
 };
 use std::collections::BTreeMap;
@@ -196,7 +196,7 @@ const VOLUME_APIS: [Api; 6] = [
 ];
 
 impl Api {
-    fn extract(self, volumes: &[Archive], recordings: &mut Recordings) -> Result<()> {
+    fn extract(self, volumes: &[ParsedFile], recordings: &mut Recordings) -> Result<()> {
         let first = &volumes[0];
         let options = ArchiveReadOptions::new();
         if matches!(self, Self::Control | Self::ControlAndErrors) {
@@ -238,19 +238,19 @@ impl Api {
 
     fn extract_family(
         self,
-        volumes: &[Archive],
+        volumes: &[ParsedFile],
         options: ArchiveReadOptions<'_>,
         recordings: &mut Recordings,
     ) -> Result<()> {
         match &volumes[0] {
-            Archive::Rar13(first) => {
+            ParsedFile::Rar13(first) => {
                 let open = |meta: &rar13::ExtractedEntryMeta| recordings.open(&meta.name);
                 match self {
                     Self::Family => first.extract_to(None, open),
                     Self::FamilyOptions => first.extract_to_with_options(options, open),
                     Self::FamilyVolumes | Self::FamilyVolumeOptions => {
                         let volumes = family_volumes(volumes, |archive| match archive {
-                            Archive::Rar13(inner) => inner,
+                            ParsedFile::Rar13(inner) => inner,
                             _ => unreachable!(),
                         });
                         if matches!(self, Self::FamilyVolumes) {
@@ -262,14 +262,14 @@ impl Api {
                     _ => Ok(()),
                 }
             }
-            Archive::Rar15To40(first) => {
+            ParsedFile::Rar15To40(first) => {
                 let open = |meta: &rar15_40::ExtractedEntryMeta| recordings.open(&meta.name);
                 match self {
                     Self::Family => first.extract_to(options, open),
                     Self::FamilyParallel => first.extract_to_parallel_buffered(options, open),
                     Self::FamilyVolumes => {
                         let volumes = family_volumes(volumes, |archive| match archive {
-                            Archive::Rar15To40(inner) => inner,
+                            ParsedFile::Rar15To40(inner) => inner,
                             _ => unreachable!(),
                         });
                         rar15_40::extract_volumes_to(&volumes, options, open)
@@ -277,7 +277,7 @@ impl Api {
                     _ => Ok(()),
                 }
             }
-            Archive::Rar50Plus(first) => {
+            ParsedFile::Rar50Plus(first) => {
                 let open = |meta: &rar50::ExtractedEntryMeta| recordings.open(&meta.name);
                 match self {
                     Self::Family => first.extract_to(options, open),
@@ -297,7 +297,7 @@ impl Api {
                     ),
                     Self::FamilyVolumes | Self::FamilyVolumeOptions => {
                         let volumes = family_volumes(volumes, |archive| match archive {
-                            Archive::Rar50Plus(inner) => inner,
+                            ParsedFile::Rar50Plus(inner) => inner,
                             _ => unreachable!(),
                         });
                         if matches!(self, Self::FamilyVolumes) {
@@ -331,7 +331,7 @@ impl Api {
     }
 }
 
-fn family_volumes<T: Clone>(volumes: &[Archive], family: impl Fn(&Archive) -> &T) -> Vec<T> {
+fn family_volumes<T: Clone>(volumes: &[ParsedFile], family: impl Fn(&ParsedFile) -> &T) -> Vec<T> {
     volumes
         .iter()
         .map(|archive| family(archive).clone())
@@ -419,7 +419,7 @@ fn read_options_keep_one_flush_after_all_writes() {
     }
 }
 
-fn split_set(version: ArchiveVersion, store: bool) -> (Vec<Archive>, usize) {
+fn split_set(version: ArchiveVersion, store: bool) -> (Vec<ParsedFile>, usize) {
     let data = xorshift(30_000, 365);
     let len = data.len();
     let mut builder = builder(version, store, false).volume_size(Some(4096));
@@ -530,7 +530,7 @@ fn many_members(version: ArchiveVersion) -> Vec<u8> {
     builder.to_bytes().unwrap()
 }
 
-fn damaged_stored_archive(version: ArchiveVersion, hash: bool) -> Archive {
+fn damaged_stored_archive(version: ArchiveVersion, hash: bool) -> ParsedFile {
     let bytes = if hash {
         let mut builder = builder(version, true, false).blake2sp(true);
         for name in [FIRST, SECOND] {
@@ -542,9 +542,9 @@ fn damaged_stored_archive(version: ArchiveVersion, hash: bool) -> Archive {
     };
     let archive = ArchiveReader::read(&bytes).unwrap();
     let offset = match archive {
-        Archive::Rar13(inner) => inner.entries[0].packed_range.start,
-        Archive::Rar15To40(inner) => inner.files().next().unwrap().packed_range.start,
-        Archive::Rar50Plus(inner) => inner.files().next().unwrap().block.data_range.start,
+        ParsedFile::Rar13(inner) => inner.entries[0].packed_range.start,
+        ParsedFile::Rar15To40(inner) => inner.files().next().unwrap().packed_range.start,
+        ParsedFile::Rar50Plus(inner) => inner.files().next().unwrap().block.data_range.start,
         _ => unreachable!(),
     };
     let mut bytes = bytes;
@@ -661,7 +661,7 @@ fn uneven_fixture(version: ArchiveVersion, store: bool) -> Vec<u8> {
 /// Extracts sequentially and in parallel with a handler that carries on, and
 /// checks that only `FIRST` failed and was never flushed.
 fn assert_only_first_fails_unflushed(
-    archive: &Archive,
+    archive: &ParsedFile,
     options: ArchiveReadOptions<'_>,
     case: impl std::fmt::Debug + Copy + Sync,
 ) {
@@ -693,7 +693,7 @@ fn a_member_that_outgrows_its_declared_size_mid_write_is_never_flushed() {
     // the writer is opened and the limit trips while writing.
     let mut archive =
         ArchiveReader::read_owned(uneven_fixture(ArchiveVersion::Rar13, true)).unwrap();
-    let Archive::Rar13(inner) = &mut archive else {
+    let ParsedFile::Rar13(inner) = &mut archive else {
         unreachable!()
     };
     inner.entries[0].header.unp_size = 500;
@@ -712,9 +712,9 @@ fn damaged_compressed_data_is_never_flushed() {
     for version in VERSIONS {
         let mut bytes = uneven_fixture(version, false);
         let range = match ArchiveReader::read(&bytes).unwrap() {
-            Archive::Rar13(inner) => inner.entries[0].packed_range.clone(),
-            Archive::Rar15To40(inner) => inner.files().next().unwrap().packed_range.clone(),
-            Archive::Rar50Plus(inner) => inner.files().next().unwrap().block.data_range.clone(),
+            ParsedFile::Rar13(inner) => inner.entries[0].packed_range.clone(),
+            ParsedFile::Rar15To40(inner) => inner.files().next().unwrap().packed_range.clone(),
+            ParsedFile::Rar50Plus(inner) => inner.files().next().unwrap().block.data_range.clone(),
             _ => unreachable!(),
         };
         for at in [range.start + 1, range.start + range.len() / 2] {
@@ -731,7 +731,7 @@ fn a_member_without_a_checksum_is_flushed_after_all_its_data() {
     for (store, solid) in [(true, false), (false, false), (false, true)] {
         let mut archive =
             ArchiveReader::read_owned(fixture(ArchiveVersion::Rar50, store, solid)).unwrap();
-        let Archive::Rar50Plus(inner) = &mut archive else {
+        let ParsedFile::Rar50Plus(inner) = &mut archive else {
             unreachable!()
         };
         for block in &mut inner.blocks {

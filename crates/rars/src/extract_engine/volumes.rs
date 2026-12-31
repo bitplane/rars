@@ -1,21 +1,23 @@
 use crate::extraction_links::Links;
 use crate::output_links::{MakeLink, OpenOutput};
-use crate::{Archive, ArchiveReadOptions, Error, ExtractedEntryMeta, ExtractionDecision, Result};
+use crate::{
+    ArchiveReadOptions, Error, ExtractedEntryMeta, ExtractionDecision, ParsedFile, Result,
+};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::Write;
 
-pub type LaterVolumes<'a> = dyn Iterator<Item = Result<Archive>> + Send + 'a;
+pub type LaterVolumes<'a> = dyn Iterator<Item = Result<ParsedFile>> + Send + 'a;
 
 /// Opens member `index`'s output, counting the set's members from 0 in archive order.
 pub type OpenMember<'a> = dyn FnMut(usize, &ExtractedEntryMeta) -> Result<Box<dyn Write>> + 'a;
 
-/// A volume set [`walk_volumes`] reads: opened up front as `&[Archive]`, [`Arriving`], or
+/// A volume set [`walk_volumes`] reads: opened up front as `&[ParsedFile]`, [`Arriving`], or
 /// [`VolumeSet`] when which is only known at run time. A build links only the walks its callers
 /// name.
 pub trait Volumes {
     /// The volumes, when every one is open already.
-    fn opened(&self) -> Option<&[Archive]> {
+    fn opened(&self) -> Option<&[ParsedFile]> {
         None
     }
 
@@ -29,8 +31,8 @@ pub trait Volumes {
 
 /// Every volume, in order from the first. Nothing more is waited for, so a salvaged set may end
 /// early.
-impl Volumes for &[Archive] {
-    fn opened(&self) -> Option<&[Archive]> {
+impl Volumes for &[ParsedFile] {
+    fn opened(&self) -> Option<&[ParsedFile]> {
         Some(self)
     }
 
@@ -47,7 +49,7 @@ impl Volumes for &[Archive] {
 /// The first volume, then each later one taken from `later` only once the walk reaches it, so a
 /// caller can hand volumes over as they arrive. RAR 5 volumes must follow on.
 pub struct Arriving<'a> {
-    pub first: &'a Archive,
+    pub first: &'a ParsedFile,
     pub later: &'a mut LaterVolumes<'a>,
 }
 
@@ -64,12 +66,12 @@ impl Volumes for Arriving<'_> {
 }
 
 pub enum VolumeSet<'a> {
-    Opened(&'a [Archive]),
+    Opened(&'a [ParsedFile]),
     Arriving(Arriving<'a>),
 }
 
 impl Volumes for VolumeSet<'_> {
-    fn opened(&self) -> Option<&[Archive]> {
+    fn opened(&self) -> Option<&[ParsedFile]> {
         match self {
             Self::Opened(volumes) => Some(volumes),
             Self::Arriving(_) => None,
@@ -130,7 +132,7 @@ pub fn walk_selected_volumes(
 }
 
 fn walk_selected(
-    first: &Archive,
+    first: &ParsedFile,
     volumes: &mut LaterVolumes<'_>,
     read: ArchiveReadOptions<'_>,
     selected: &HashSet<usize>,
@@ -176,7 +178,7 @@ fn walk_selected(
 /// A stretch of an opened volume set that is extracted in one call.
 pub(crate) enum Segment {
     /// The members lying wholly inside one volume, as an archive of their own.
-    Whole(Box<Archive>),
+    Whole(Box<ParsedFile>),
     /// The member starting at `file` in `volume` and continuing into later ones.
     Split { volume: usize, file: usize },
 }
@@ -185,11 +187,14 @@ pub(crate) enum Segment {
 /// side as a single archive's do. None leaves the set to one walk: one solid, salvaged, or
 /// limited in total output, which per-call budgets would reset, one whose split members don't
 /// line up, which the walk reports, and one with no volume holding two whole members.
-pub(crate) fn segments(volumes: &[Archive], read: &ArchiveReadOptions<'_>) -> Option<Vec<Segment>> {
+pub(crate) fn segments(
+    volumes: &[ParsedFile],
+    read: &ArchiveReadOptions<'_>,
+) -> Option<Vec<Segment>> {
     if read.salvage
         || read.max_total_output_bytes.is_some()
         || volumes.len() < 2
-        || volumes.iter().any(Archive::is_solid)
+        || volumes.iter().any(ParsedFile::is_solid)
         || crate::check_volume_set(volumes).is_err()
     {
         return None;
@@ -225,18 +230,18 @@ pub(crate) fn segments(volumes: &[Archive], read: &ArchiveReadOptions<'_>) -> Op
     (!continuing && worthwhile).then_some(segments)
 }
 
-fn without_split_members(volume: &Archive) -> Archive {
+fn without_split_members(volume: &ParsedFile) -> ParsedFile {
     let split = |before: bool, after: bool| before || after;
     let mut volume = volume.clone();
     match &mut volume {
-        Archive::Rar13(archive) => archive
+        ParsedFile::Rar13(archive) => archive
             .entries
             .retain(|entry| !split(entry.is_split_before(), entry.is_split_after())),
-        Archive::Rar15To40(archive) => archive.blocks.retain(|block| {
+        ParsedFile::Rar15To40(archive) => archive.blocks.retain(|block| {
             !matches!(block, crate::rar15_40::Block::File(file)
                 if split(file.is_split_before(), file.is_split_after()))
         }),
-        Archive::Rar50Plus(archive) => archive.blocks.retain(|block| {
+        ParsedFile::Rar50Plus(archive) => archive.blocks.retain(|block| {
             !matches!(block, crate::rar50::Block::File(file)
                 if split(file.is_split_before(), file.is_split_after()))
         }),

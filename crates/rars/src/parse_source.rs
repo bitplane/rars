@@ -4,7 +4,7 @@ use crate::detect::ArchiveSignature;
 use crate::key_cache::KeyCache;
 use crate::source::{ArchiveSource, SourceCursor};
 use crate::version::ArchiveFamily;
-use crate::{Archive, ArchiveReadOptions, Result};
+use crate::{ArchiveReadOptions, ParsedFile, Result};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,15 +25,15 @@ pub(crate) fn parse(
     source: ParseSource<'_>,
     options: ArchiveReadOptions<'_>,
     key_cache: Arc<KeyCache>,
-) -> Result<Archive> {
+) -> Result<ParsedFile> {
     Ok(match signature.family {
-        ArchiveFamily::Rar13 => Archive::Rar13(crate::rar13::Archive::parse_source(
+        ArchiveFamily::Rar13 => ParsedFile::Rar13(crate::rar13::Archive::parse_source(
             signature, source, options,
         )?),
-        ArchiveFamily::Rar15To40 => Archive::Rar15To40(crate::rar15_40::Archive::parse_source(
+        ArchiveFamily::Rar15To40 => ParsedFile::Rar15To40(crate::rar15_40::Archive::parse_source(
             signature, source, options, key_cache,
         )?),
-        ArchiveFamily::Rar50Plus => Archive::Rar50Plus(crate::rar50::Archive::parse_source(
+        ArchiveFamily::Rar50Plus => ParsedFile::Rar50Plus(crate::rar50::Archive::parse_source(
             signature, source, options, key_cache,
         )?),
     })

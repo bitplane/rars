@@ -4,7 +4,9 @@
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
 use rars::rar15_40::{self, NewSubKind};
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, RewriteStaging};
+use rars::{
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ParsedFile, RewriteStaging,
+};
 
 use crate::data;
 use crate::fixtures;
@@ -189,12 +191,12 @@ fn a_rewrite_rebuilds_the_record_at_the_source_percentage() {
         )
         .unwrap();
 
-    let Archive::Rar15To40(output) = ArchiveReader::read_owned(bytes.clone()).unwrap() else {
+    let ParsedFile::Rar15To40(output) = ArchiveReader::read_owned(bytes.clone()).unwrap() else {
         panic!("a legacy source stays legacy");
     };
     assert!(output.main.has_recovery_record());
     let (offset, parity, _) = record(&output);
-    let Archive::Rar15To40(input) = &source else {
+    let ParsedFile::Rar15To40(input) = &source else {
         unreachable!()
     };
     let (source_offset, source_parity, _) = record(input);
@@ -219,7 +221,7 @@ fn a_rar250_protect_head_archive_rewrites_with_a_fresh_one() {
     let root = scratch::case("legacy-recovery-rar250");
     let source = ArchiveReader::read_path(fixture("rar15_40/rar250_protect_head_rr5.rar")).unwrap();
     assert_eq!(source.rewrite_preservation_issues(), Vec::<String>::new());
-    let Archive::Rar15To40(input) = &source else {
+    let ParsedFile::Rar15To40(input) = &source else {
         unreachable!()
     };
     let (source_offset, source_parity, _) = record(input);
@@ -243,7 +245,7 @@ fn a_rar250_protect_head_archive_rewrites_with_a_fresh_one() {
             |builder| builder.to_bytes(),
         )
         .unwrap();
-    let Archive::Rar15To40(output) = ArchiveReader::read_owned(bytes.clone()).unwrap() else {
+    let ParsedFile::Rar15To40(output) = ArchiveReader::read_owned(bytes.clone()).unwrap() else {
         panic!("a legacy source stays legacy");
     };
     let (offset, parity, _) = record(&output);

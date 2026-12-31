@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 /// A damaged header that parsing with
 /// [`crate::ArchiveReadOptions::with_salvage`] read past instead of refusing.
-/// Listed by [`crate::Archive::header_damage`] in file order.
+/// Listed by [`crate::ParsedFile::header_damage`] in file order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HeaderDamage {

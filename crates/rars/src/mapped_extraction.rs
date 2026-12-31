@@ -380,7 +380,7 @@ enum Source {
 
 struct Unmapped {
     // The set's first volumes, up to where nothing after them was mapped.
-    first: Vec<(VolumeId, crate::Archive)>,
+    first: Vec<(VolumeId, crate::ParsedFile)>,
     // The runs of members the map did not place: those it does not know, and those it
     // knows only part of. The last goes on to the end of the set.
     runs: Vec<crate::volume_extract::VolumeSelection>,
@@ -1330,7 +1330,7 @@ impl Shared {
         for members in by_volume.values_mut() {
             members.sort_by_key(|(member, _)| member.header_offset());
         }
-        let mut first: Vec<(VolumeId, crate::Archive)> = Vec::new();
+        let mut first: Vec<(VolumeId, crate::ParsedFile)> = Vec::new();
         let mut runs: Vec<crate::volume_extract::VolumeSelection> = Vec::new();
         let mut partial = Vec::new();
         let mut open = false;
@@ -1401,7 +1401,7 @@ impl Shared {
         shared: &Arc<Self>,
         volumes: Vec<VolumeId>,
         gap: &Arc<std::sync::atomic::AtomicBool>,
-    ) -> crate::Result<Vec<(VolumeId, crate::Archive)>> {
+    ) -> crate::Result<Vec<(VolumeId, crate::ParsedFile)>> {
         let mut order = Vec::new();
         for id in volumes {
             let len = shared.lock().volume_len(id);
@@ -1426,7 +1426,7 @@ impl Shared {
         len: u64,
         missing: Missing,
         to_split_member: bool,
-    ) -> crate::Result<crate::Archive> {
+    ) -> crate::Result<crate::ParsedFile> {
         let options = crate::ArchiveReadOptions {
             password: shared.password.as_ref().map(Password::bytes),
             to_split_member,

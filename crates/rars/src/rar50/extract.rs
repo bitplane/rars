@@ -3484,7 +3484,7 @@ mod tests {
                 Box::new(std::io::sink()),
             ))
         };
-        let error = crate::Archive::Rar50Plus(archive.clone())
+        let error = crate::ParsedFile::Rar50Plus(archive.clone())
             .extract_with_control(crate::ArchiveReadOptions::new(), &mut select)
             .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::UnsupportedFeature);
@@ -3746,7 +3746,7 @@ mod tests {
             flags: 0,
             target_name: b"target".to_vec(),
         });
-        let volumes = vec![crate::Archive::Rar50Plus(archive_with_blocks(
+        let volumes = vec![crate::ParsedFile::Rar50Plus(archive_with_blocks(
             vec![Block::File(link), Block::File(stored(b"b.txt", b"bee", 1))],
             b"xbee".to_vec(),
         ))];
@@ -3895,7 +3895,7 @@ mod tests {
         let options = crate::ArchiveReadOptions::default();
         assert!(Family::needs_one_session(&archive, &options));
         assert!(Sequential::solid(&archive));
-        assert!(crate::Archive::Rar50Plus(archive)
+        assert!(crate::ParsedFile::Rar50Plus(archive)
             .members()
             .nth(1)
             .is_some_and(|member| member.is_solid()));

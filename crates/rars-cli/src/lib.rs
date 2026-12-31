@@ -42,8 +42,8 @@ use rars::output_links::Settled;
 use rars::output_staging::failed_entry_name;
 use rars::volume_name::{self, VolumeNaming};
 use rars::{
-    test_volumes_with_options_and_callback, Archive as DetectedArchive, ArchiveReadOptions,
-    ArchiveReader, ArchiveVersion,
+    test_volumes_with_options_and_callback, ArchiveReadOptions, ArchiveReader, ArchiveVersion,
+    ParsedFile as DetectedArchive,
 };
 use repair::cmd_repair;
 use std::fs;
@@ -1976,7 +1976,7 @@ mod tests {
         assert_eq!(archive.archive_comment().unwrap(), Some(Vec::new()));
         super::info_rar50_verbose(&archive, Some(b"")).unwrap();
         super::info_terse(
-            &rars::Archive::Rar50Plus(archive),
+            &rars::ParsedFile::Rar50Plus(archive),
             Some(b""),
             super::ArchiveReadOptions::new(),
         )
@@ -2141,7 +2141,7 @@ mod tests {
             assert_eq!(metadata.creation_time.is_some(), flags & 2 != 0);
             super::info_rar50_verbose(&archive, None).unwrap();
             super::info_terse(
-                &rars::Archive::Rar50Plus(archive),
+                &rars::ParsedFile::Rar50Plus(archive),
                 None,
                 super::ArchiveReadOptions::new(),
             )

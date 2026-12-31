@@ -1,12 +1,12 @@
 #![cfg(feature = "write")]
-//! `Archive::extract_to_dir` and `extract_volumes_to_dir` against the
+//! `ParsedFile::extract_to_dir` and `extract_volumes_to_dir` against the
 //! expectations the Python binding's `extractall` tests hold it to.
 
 #[cfg(windows)]
 use rars::MarkOfTheWeb;
 use rars::{
-    Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind,
-    ExtractDirOptions, ExtractionErrorAction, OverwritePolicy, SymlinkPolicy, Timestamp,
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ExtractDirOptions,
+    ExtractionErrorAction, OverwritePolicy, ParsedFile, SymlinkPolicy, Timestamp,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -21,7 +21,7 @@ use vint::read_vint;
 const DIR_TIME: i64 = 1_600_000_000;
 const FILE_TIME: i64 = 1_650_000_000;
 
-fn read(bytes: Vec<u8>) -> Archive {
+fn read(bytes: Vec<u8>) -> ParsedFile {
     ArchiveReader::read_owned(bytes).unwrap()
 }
 
@@ -34,7 +34,7 @@ fn modified(path: &Path) -> SystemTime {
 }
 
 /// The time the archive records for `name`, as extraction should restore it.
-fn stored_time(archive: &Archive, name: &[u8]) -> SystemTime {
+fn stored_time(archive: &ParsedFile, name: &[u8]) -> SystemTime {
     let member = archive
         .members()
         .find(|member| member.meta.name == name)
@@ -1027,7 +1027,7 @@ fn copies_of_a_file_at_rar5(mode: u32) -> Vec<u8> {
             )
             .unwrap();
     }
-    let Archive::Rar50Plus(mut rar5) = read(builder.to_bytes().unwrap()) else {
+    let ParsedFile::Rar50Plus(mut rar5) = read(builder.to_bytes().unwrap()) else {
         unreachable!()
     };
     for block in &mut rar5.blocks {
@@ -1040,7 +1040,7 @@ fn copies_of_a_file_at_rar5(mode: u32) -> Vec<u8> {
             }
         }
     }
-    let mutated = Archive::Rar50Plus(rar5);
+    let mutated = ParsedFile::Rar50Plus(rar5);
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
     for member in mutated.members() {
         if member.meta.name == b"locked" {
@@ -1100,7 +1100,7 @@ fn rar5_links_from(host: u64, links: &[(&str, u64, &str)]) -> Vec<u8> {
     builder
         .add_unix_symlink(b"x".to_vec(), b"x".to_vec(), false, None, None)
         .unwrap();
-    let Archive::Rar50Plus(rar5) = read(builder.to_bytes().unwrap()) else {
+    let ParsedFile::Rar50Plus(rar5) = read(builder.to_bytes().unwrap()) else {
         unreachable!()
     };
     let symlink = rar5
@@ -1730,7 +1730,7 @@ const REFUSED: [u8; 300] = [b'n'; 300];
 
 /// The members a handler that carries on is given, and what was extracted.
 fn extract_past_failures(
-    volumes: &[Archive],
+    volumes: &[ParsedFile],
     out: &Path,
     read: ArchiveReadOptions<'_>,
 ) -> (Vec<Vec<u8>>, rars::Result<Vec<PathBuf>>) {

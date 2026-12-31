@@ -4,8 +4,8 @@
 ))]
 
 use rars::{
-    Archive, ArchiveMemberRef, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
-    ErrorKind, ExtractionErrorAction, MemberReader, MembersIter, ReadCancellation,
+    ArchiveMemberRef, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ErrorKind,
+    ExtractionErrorAction, MemberReader, MembersIter, ParsedFile, ReadCancellation,
 };
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -40,7 +40,7 @@ fn samples() -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn packed_range(archive: &Archive, index: usize) -> Range<usize> {
+fn packed_range(archive: &ParsedFile, index: usize) -> Range<usize> {
     match archive.member_refs().nth(index).unwrap() {
         ArchiveMemberRef::Rar13(entry) => entry.packed_range.clone(),
         ArchiveMemberRef::Rar15To40(file) => file.packed_range.clone(),
@@ -76,9 +76,9 @@ fn check_single_members(version: ArchiveVersion, store: bool, solid: bool, encry
     // header solid to exercise stored payloads under the same admission policy.
     if solid && store {
         match &mut archive {
-            Archive::Rar13(archive) => archive.main.flags |= 0x08,
-            Archive::Rar15To40(archive) => archive.main.flags |= 0x0008,
-            Archive::Rar50Plus(archive) => archive.main.archive_flags |= 0x0004,
+            ParsedFile::Rar13(archive) => archive.main.flags |= 0x08,
+            ParsedFile::Rar15To40(archive) => archive.main.flags |= 0x0008,
+            ParsedFile::Rar50Plus(archive) => archive.main.archive_flags |= 0x0004,
             _ => unreachable!("unexpected archive family"),
         }
     }
@@ -219,7 +219,7 @@ fn compressed_seeks_only_to_current_position() {
     assert_eq!(read_in_chunks(reader, CHUNK + 3).unwrap(), &data[0][7..]);
 }
 
-fn damaged_archive(store: bool, blake2sp: bool) -> (Archive, Vec<Vec<u8>>) {
+fn damaged_archive(store: bool, blake2sp: bool) -> (ParsedFile, Vec<Vec<u8>>) {
     let inputs = samples();
     let mut bytes = build(
         Builder::new(ArchiveVersion::Rar50)

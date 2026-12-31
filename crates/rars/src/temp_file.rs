@@ -13,7 +13,7 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum TemporaryKind {
     Spool,
     #[cfg(any(feature = "write", feature = "recovery"))]
-    Archive,
+    ParsedFile,
 }
 
 pub(crate) fn next_sequence() -> u64 {
@@ -42,7 +42,7 @@ pub(crate) fn create_named_with_sequence<C>(
             "could not allocate a unique rars spool file",
         ),
         #[cfg(any(feature = "write", feature = "recovery"))]
-        TemporaryKind::Archive => (
+        TemporaryKind::ParsedFile => (
             ".rars-writing",
             "temporary archive",
             "temporary path capacity overflows",
@@ -178,7 +178,7 @@ mod tests {
         let root = crate::scratch::case("temporary-creation-permissions");
         let reference = File::create(root.join("reference")).unwrap();
         let default_mode = reference.metadata().unwrap().permissions().mode() & 0o777;
-        for kind in [TemporaryKind::Spool, TemporaryKind::Archive] {
+        for kind in [TemporaryKind::Spool, TemporaryKind::ParsedFile] {
             let (_, mut file, ()) =
                 create_named_with_sequence(kind, &root, |_| Ok(()), || 0).unwrap();
             let mode = file.metadata().unwrap().permissions().mode() & 0o777;

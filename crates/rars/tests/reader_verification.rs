@@ -3,9 +3,9 @@
 use rars::codec::rar50::{DecodedChunk, Unpack50Decoder};
 use rars::rar50::{ArchiveEntry, Block, Rar50Writer, WriterOptions};
 use rars::{
-    test_volumes_with_options, test_volumes_with_options_and_callback, Archive, ArchiveReadOptions,
+    test_volumes_with_options, test_volumes_with_options_and_callback, ArchiveReadOptions,
     ArchiveReader, ArchiveVersion, Builder, EntrySource, Error, ErrorKind, FeatureSet, FilterKind,
-    FilterPolicy, FilterSpec, ReadCancellation,
+    FilterPolicy, FilterSpec, ParsedFile, ReadCancellation,
 };
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::sync::{
@@ -102,7 +102,7 @@ fn verification_avoids_a_second_output_buffer_and_preserves_decode_routing() {
 fn filtered_verification_charges_total_output_once_and_preserves_explicit_routing() {
     let (bytes, data) = late_filtered();
     let archive = ArchiveReader::read_owned(bytes.clone()).unwrap();
-    let Archive::Rar50Plus(typed) = &archive else {
+    let ParsedFile::Rar50Plus(typed) = &archive else {
         unreachable!()
     };
     let file = typed.files().next().unwrap();
@@ -190,9 +190,9 @@ fn reader(
     bytes: Vec<u8>,
     fail: bool,
     cancel_on_read: Option<ReadCancellation>,
-) -> (Archive, Arc<AtomicUsize>) {
+) -> (ParsedFile, Arc<AtomicUsize>) {
     let archive = ArchiveReader::read(&bytes).unwrap();
-    let Archive::Rar50Plus(typed) = archive else {
+    let ParsedFile::Rar50Plus(typed) = archive else {
         unreachable!()
     };
     let start = typed.files().next().unwrap().block.data_range.start as u64;
@@ -226,7 +226,7 @@ fn admission_precedes_probe_and_source_errors_are_never_retried() {
     assert_eq!(archive.test(None).unwrap_err().kind(), ErrorKind::Io);
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
     let mut archive = ArchiveReader::read_owned(bytes).unwrap();
-    let Archive::Rar50Plus(typed) = &mut archive else {
+    let ParsedFile::Rar50Plus(typed) = &mut archive else {
         unreachable!()
     };
     for block in &mut typed.blocks {
@@ -275,7 +275,7 @@ fn filtered_member_above_the_default_buffer_limit_streams_once() {
     let (bytes, _) = late_filtered();
     let (mut archive, attempts) = reader(bytes, false, None);
     let required = 16 * 1024 * 1024 + 1;
-    let Archive::Rar50Plus(typed) = &mut archive else {
+    let ParsedFile::Rar50Plus(typed) = &mut archive else {
         unreachable!()
     };
     for block in &mut typed.blocks {
@@ -312,7 +312,7 @@ fn filtered_encrypted_verification_detects_corruption() {
         archive.read_member_at(0, Some(b"secret")).unwrap().unwrap(),
         data
     );
-    let Archive::Rar50Plus(typed) = &mut archive else {
+    let ParsedFile::Rar50Plus(typed) = &mut archive else {
         unreachable!()
     };
     for block in &mut typed.blocks {

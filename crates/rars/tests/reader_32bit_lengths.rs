@@ -13,7 +13,11 @@ fn block(body: &[u8]) -> Vec<u8> {
     block
 }
 
-fn advertised_member(unpacked_size: u64, compression_info: u64, split_flags: u8) -> rars::Archive {
+fn advertised_member(
+    unpacked_size: u64,
+    compression_info: u64,
+    split_flags: u8,
+) -> rars::ParsedFile {
     let mut bytes = b"Rar!\x1a\x07\x01\x00".to_vec();
     bytes.extend_from_slice(&block(&[1, 0, u8::from(split_flags != 0)]));
 

@@ -1,7 +1,7 @@
 //! A volume set's members, folded one volume at a time.
 
 use crate::partial_volumes::MemberKey;
-use crate::{Archive, ArchiveFamily, ArchiveMember, ArchiveMemberRef, Error, Result};
+use crate::{ArchiveFamily, ArchiveMember, ArchiveMemberRef, Error, ParsedFile, Result};
 
 /// Folds a volume set's members as its volumes arrive, so a caller can list
 /// the set without holding every volume. Push the volumes in order, starting
@@ -44,7 +44,7 @@ impl VolumeMembers {
 
     /// Adds the next volume's members. On error the volume is not added and
     /// nothing changes; the error doesn't name the volume.
-    pub fn push(&mut self, volume: &Archive) -> Result<()> {
+    pub fn push(&mut self, volume: &ParsedFile) -> Result<()> {
         if self.family.is_some_and(|family| family != volume.family()) {
             return Err(Error::InvalidHeader("mixed archive families in volume set"));
         }
@@ -82,7 +82,7 @@ impl VolumeMembers {
 
     /// Checks that `volume` continues the members pushed so far, and returns
     /// the key of the last member with it added.
-    fn check(&self, volume: &Archive) -> Result<Option<MemberKey>> {
+    fn check(&self, volume: &ParsedFile) -> Result<Option<MemberKey>> {
         let mut pending = self.is_pending();
         let mut open = self.open;
         for (index_in_volume, fragment) in volume.member_refs().enumerate() {

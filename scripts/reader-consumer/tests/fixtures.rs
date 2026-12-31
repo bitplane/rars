@@ -189,7 +189,7 @@ fn reader_controls_refuse_output_before_opening_a_sink() {
 #[test]
 fn recovery_record_metadata_remains_readable() {
     let archive = ArchiveReader::read(&fixture("rar50/with_recovery.rar")).unwrap();
-    let rars::Archive::Rar50Plus(archive) = archive else {
+    let rars::ParsedFile::Rar50Plus(archive) = archive else {
         panic!("RAR5 fixture family");
     };
     assert!(archive

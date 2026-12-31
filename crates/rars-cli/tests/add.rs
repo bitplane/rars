@@ -536,7 +536,7 @@ fn adding_can_change_the_archives_own_settings() {
         Some(&b"a comment"[..])
     );
     assert!(read.has_recovery_record());
-    let rars::Archive::Rar50Plus(rar50) = &read else {
+    let rars::ParsedFile::Rar50Plus(rar50) = &read else {
         unreachable!()
     };
     assert!(rar50.services().any(|service| service.name == b"QO"));
@@ -552,7 +552,7 @@ fn adding_can_change_the_archives_own_settings() {
             .unwrap(),
     );
     let read = rars::ArchiveReader::read_path(&archive).unwrap();
-    let rars::Archive::Rar50Plus(rar50) = &read else {
+    let rars::ParsedFile::Rar50Plus(rar50) = &read else {
         unreachable!()
     };
     assert!(rar50.main.is_solid());
@@ -869,7 +869,8 @@ fn adding_to_a_legacy_archive_with_a_recovery_record_rebuilds_the_record() {
     }
     assert!(archives.windows(2).all(|pair| pair[0] == pair[1]));
     let added = &archives[0];
-    let rars::Archive::Rar15To40(archive) = rars::ArchiveReader::read_owned(added.clone()).unwrap()
+    let rars::ParsedFile::Rar15To40(archive) =
+        rars::ArchiveReader::read_owned(added.clone()).unwrap()
     else {
         panic!("adding keeps the RAR 3 format");
     };

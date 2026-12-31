@@ -169,7 +169,7 @@ impl SetWalk {
     }
 
     // The next volume; `None` past the last.
-    pub(super) fn volume(&mut self) -> crate::Result<Option<(VolumeId, crate::Archive)>> {
+    pub(super) fn volume(&mut self) -> crate::Result<Option<(VolumeId, crate::ParsedFile)>> {
         let shared = Arc::clone(&self.shared);
         let position = self.given.len() as u64;
         let mut state = shared.lock();
@@ -365,7 +365,7 @@ fn volume_at(state: &State, position: u64) -> Option<VolumeId> {
 }
 
 impl Iterator for SetWalk {
-    type Item = crate::Result<crate::Archive>;
+    type Item = crate::Result<crate::ParsedFile>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let volume = self.volume().and_then(|volume| {

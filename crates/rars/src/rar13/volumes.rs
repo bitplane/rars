@@ -9,9 +9,9 @@ impl crate::volume_extract::VolumeFamily for Archive {
     const EMPTY: &'static str = "RAR 1.3 volume set is empty";
     const SPLIT_BEFORE: &'static str = "RAR 1.3 split entry flags are inconsistent";
 
-    fn of(archive: crate::Archive) -> Option<Self> {
+    fn of(archive: crate::ParsedFile) -> Option<Self> {
         match archive {
-            crate::Archive::Rar13(archive) => Some(archive),
+            crate::ParsedFile::Rar13(archive) => Some(archive),
             _ => None,
         }
     }

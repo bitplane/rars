@@ -13,9 +13,9 @@ use vint::{read_vint, vint};
 use rars::rar15_40::{write_compressed_archive, FileEntry, Rar29Method, WriterOptions};
 use rars::rar50::{ArchiveEntry, Rar50Writer, WriterOptions as Rar50WriterOptions};
 use rars::{
-    Archive, ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder,
-    EntrySource, Error, ExtractionErrorAction, FeatureSet, FilterKind, FilterPolicy, FilterSpec,
-    HeaderDamageKind, Rar50Scratch,
+    ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, EntrySource, Error,
+    ExtractionErrorAction, FeatureSet, FilterKind, FilterPolicy, FilterSpec, HeaderDamageKind,
+    ParsedFile, Rar50Scratch,
 };
 use std::io::{self, Write};
 use std::ops::Range;
@@ -72,7 +72,7 @@ fn build(version: ArchiveVersion, solid: bool, members: &[(Vec<u8>, Vec<u8>)]) -
 /// Member `index`'s header and packed data in the file.
 fn member_ranges(bytes: &[u8], index: usize) -> (Range<usize>, Range<usize>) {
     match ArchiveReader::read(bytes).unwrap() {
-        Archive::Rar15To40(archive) => {
+        ParsedFile::Rar15To40(archive) => {
             let file = archive.files().nth(index).unwrap();
             let start = file.block.offset;
             (
@@ -80,14 +80,14 @@ fn member_ranges(bytes: &[u8], index: usize) -> (Range<usize>, Range<usize>) {
                 file.packed_range.clone(),
             )
         }
-        Archive::Rar50Plus(archive) => {
+        ParsedFile::Rar50Plus(archive) => {
             let file = archive.files().nth(index).unwrap();
             (
                 file.block.offset..file.block.data_range.start,
                 file.block.data_range.clone(),
             )
         }
-        Archive::Rar13(archive) => {
+        ParsedFile::Rar13(archive) => {
             let entry = &archive.entries[index];
             let head = usize::from(entry.header.head_size);
             (
@@ -198,7 +198,7 @@ impl Failures {
 
 /// Extracts every member, returning each output opened, by name.
 fn extract(
-    archive: &Archive,
+    archive: &ParsedFile,
     options: ArchiveReadOptions<'_>,
 ) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let outputs = Mutex::new(Vec::new());
@@ -246,7 +246,7 @@ fn opened_empty(outputs: &[(Vec<u8>, Vec<u8>)], name: &[u8]) -> bool {
 fn salvage(
     bytes: &[u8],
     buffered_limit: Option<u64>,
-) -> (Archive, Outputs, Vec<(Vec<u8>, String)>) {
+) -> (ParsedFile, Outputs, Vec<(Vec<u8>, String)>) {
     salvage_with(bytes, buffered_limit, None)
 }
 
@@ -256,7 +256,7 @@ fn salvage_with(
     bytes: &[u8],
     buffered_limit: Option<u64>,
     scratch: Option<&Rar50Scratch>,
-) -> (Archive, Outputs, Vec<(Vec<u8>, String)>) {
+) -> (ParsedFile, Outputs, Vec<(Vec<u8>, String)>) {
     let failures = Failures::default();
     let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
     let mut options = ArchiveReadOptions::new()
@@ -400,7 +400,7 @@ fn a_damaged_member_delivers_the_bytes_before_the_damage() {
             let case = format!("{version:?} solid={solid}");
             let mut bytes = build(version, solid, &members);
             let packed = match ArchiveReader::read(&bytes).unwrap() {
-                Archive::Rar13(archive) => archive.entries[2].packed_range.clone(),
+                ParsedFile::Rar13(archive) => archive.entries[2].packed_range.clone(),
                 _ => member_ranges(&bytes, 2).1,
             };
             bytes[packed.start + packed.len() / 2] ^= 0x55;
@@ -472,7 +472,7 @@ fn salvage_on(
     bytes: &[u8],
     path: Rar50Path,
     streamed_above: u64,
-) -> (Archive, Outputs, Vec<(Vec<u8>, String)>) {
+) -> (ParsedFile, Outputs, Vec<(Vec<u8>, String)>) {
     match path {
         Rar50Path::Buffered => salvage(bytes, None),
         Rar50Path::Streaming => salvage(bytes, Some(streamed_above)),
@@ -563,7 +563,7 @@ fn a_header_that_fails_its_checksum_is_read_as_stored_and_reported() {
             // area, and the first after RAR 1.5-4's fixed fields.
             let name_at = if version == ArchiveVersion::Rar50 {
                 let extra = match ArchiveReader::read(&bytes).unwrap() {
-                    Archive::Rar50Plus(archive) => archive
+                    ParsedFile::Rar50Plus(archive) => archive
                         .files()
                         .nth(2)
                         .unwrap()
@@ -946,7 +946,7 @@ fn a_damaged_rar50_filter_record_leaves_the_next_solid_members_in_step() {
             .iter()
             .enumerate()
             .find_map(|(volume, bytes)| {
-                let Archive::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
+                let ParsedFile::Rar50Plus(archive) = ArchiveReader::read(bytes).unwrap() else {
                     unreachable!("a RAR 5 archive")
                 };
                 let mut files = archive.files();
@@ -995,7 +995,7 @@ fn a_damaged_rar50_filter_record_leaves_the_next_solid_members_in_step() {
 /// its header.
 fn declare_legacy_size(bytes: &mut [u8], index: usize, size: u32) {
     let (header, _) = member_ranges(bytes, index);
-    if matches!(ArchiveReader::read(bytes).unwrap(), Archive::Rar13(_)) {
+    if matches!(ArchiveReader::read(bytes).unwrap(), ParsedFile::Rar13(_)) {
         bytes[header.start + 4..header.start + 8].copy_from_slice(&size.to_le_bytes());
         return;
     }
@@ -1388,7 +1388,7 @@ fn a_split_rar50_member_that_runs_past_its_declared_size_is_reported_as_a_whole_
     let policy = Rar50Scratch::new(&*dir, 64 * 1024 * 1024);
     let volume_of = |volumes: &[Vec<u8>], goes_on: bool| {
         let holds = |bytes: &Vec<u8>| match ArchiveReader::read(bytes).unwrap() {
-            Archive::Rar50Plus(archive) => archive.files().any(|file| {
+            ParsedFile::Rar50Plus(archive) => archive.files().any(|file| {
                 file.name == b"m2.txt" && file.is_split_before() && file.is_split_after() == goes_on
             }),
             _ => unreachable!("a RAR 5 archive"),
@@ -1489,7 +1489,7 @@ fn a_wrong_password_for_a_split_rar50_member_is_not_put_down_to_a_damaged_volume
         .add_bytes(name.clone(), data.clone(), None, None)
         .unwrap();
     let mut volumes = builder.build_volumes(None).unwrap();
-    let Archive::Rar50Plus(first) = ArchiveReader::read(&volumes[0]).unwrap() else {
+    let ParsedFile::Rar50Plus(first) = ArchiveReader::read(&volumes[0]).unwrap() else {
         unreachable!();
     };
     let packed = first.files().next().unwrap().block.data_range.clone();
@@ -1514,11 +1514,11 @@ fn declare_size_in_set(volumes: &mut [Vec<u8>], name: &[u8], size: u32) -> usize
     let mut found = 0;
     for bytes in volumes {
         let archive = ArchiveReader::read(bytes).unwrap();
-        let rar50 = matches!(archive, Archive::Rar50Plus(_));
+        let rar50 = matches!(archive, ParsedFile::Rar50Plus(_));
         let names: Vec<_> = match archive {
-            Archive::Rar13(archive) => archive.entries.iter().map(|e| e.name.clone()).collect(),
-            Archive::Rar15To40(archive) => archive.files().map(|f| f.name.clone()).collect(),
-            Archive::Rar50Plus(archive) => archive.files().map(|f| f.name.clone()).collect(),
+            ParsedFile::Rar13(archive) => archive.entries.iter().map(|e| e.name.clone()).collect(),
+            ParsedFile::Rar15To40(archive) => archive.files().map(|f| f.name.clone()).collect(),
+            ParsedFile::Rar50Plus(archive) => archive.files().map(|f| f.name.clone()).collect(),
             _ => unreachable!("a RAR 1.3-5 archive"),
         };
         if let Some(index) = names.iter().position(|seen| seen == name) {
@@ -1607,7 +1607,7 @@ fn break_header(bytes: &mut [u8], version: ArchiveVersion, start: usize) {
 
 /// [`salvage`], parsing from bytes or from a seekable reader, which take
 /// apart paths through the walk.
-fn salvage_from(bytes: &[u8], from_reader: bool) -> (Archive, Outputs, Vec<(Vec<u8>, String)>) {
+fn salvage_from(bytes: &[u8], from_reader: bool) -> (ParsedFile, Outputs, Vec<(Vec<u8>, String)>) {
     if !from_reader {
         return salvage(bytes, None);
     }
@@ -1627,7 +1627,7 @@ fn salvage_from(bytes: &[u8], from_reader: bool) -> (Archive, Outputs, Vec<(Vec<
     (archive, outputs, extracted)
 }
 
-fn resyncs(archive: &Archive) -> Vec<(u64, u64)> {
+fn resyncs(archive: &ParsedFile) -> Vec<(u64, u64)> {
     archive
         .header_damage()
         .iter()
@@ -1849,7 +1849,7 @@ fn build_quick_open(solid: bool, members: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     builder.to_bytes().unwrap()
 }
 
-fn quick_open_copies(archive: &Archive) -> Vec<(u64, Vec<u8>)> {
+fn quick_open_copies(archive: &ParsedFile) -> Vec<(u64, Vec<u8>)> {
     archive
         .header_damage()
         .iter()

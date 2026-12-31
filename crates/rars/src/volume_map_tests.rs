@@ -537,11 +537,11 @@ fn assert_maps_as_read(map: &VolumeMap, ids: &[VolumeId], volumes: &[Vec<u8>]) {
         assert_eq!(map.position(volume), archive.volume_index());
         assert_eq!(map.len(volume), Some(bytes.len() as u64));
         let files: Vec<(usize, Range<usize>)> = match &archive {
-            crate::Archive::Rar50Plus(archive) => archive
+            crate::ParsedFile::Rar50Plus(archive) => archive
                 .files()
                 .map(|file| (file.block.offset, file.block.data_range.clone()))
                 .collect(),
-            crate::Archive::Rar15To40(archive) => archive
+            crate::ParsedFile::Rar15To40(archive) => archive
                 .files()
                 .map(|file| (file.block.offset, file.packed_range.clone()))
                 .collect(),

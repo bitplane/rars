@@ -16,7 +16,7 @@ impl Shared {
     pub(super) fn link_if(
         shared: &Arc<Self>,
         due: impl Fn(&State) -> bool,
-        read: impl FnOnce(Vec<VolumeId>) -> crate::Result<Vec<(VolumeId, crate::Archive)>>,
+        read: impl FnOnce(Vec<VolumeId>) -> crate::Result<Vec<(VolumeId, crate::ParsedFile)>>,
     ) -> crate::Result<()> {
         if !due(&shared.lock()) {
             return Ok(());
@@ -73,7 +73,7 @@ impl Shared {
         &self,
         link: &MappedMember,
         ids: &[VolumeId],
-        archives: &[crate::Archive],
+        archives: &[crate::ParsedFile],
     ) -> crate::Result<Option<PathBuf>> {
         let (made, ordinal, stored, scratch) = {
             let state = self.lock();

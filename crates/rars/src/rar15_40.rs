@@ -1861,7 +1861,7 @@ impl Archive {
     /// Streams extracted entries to caller-provided writers.
     ///
     /// Unix symbolic links are left out: `open` is never called for them.
-    /// [`crate::Archive::extract_with_links`] reports them.
+    /// [`crate::ParsedFile::extract_with_links`] reports them.
     pub fn extract_to<F>(&self, options: crate::ArchiveReadOptions<'_>, mut open: F) -> Result<()>
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
@@ -1908,7 +1908,7 @@ impl Archive {
         ))
     }
 
-    /// Decodes the archive comment under the same policy as [`crate::Archive::comment_with_options`].
+    /// Decodes the archive comment under the same policy as [`crate::ParsedFile::comment_with_options`].
     pub fn archive_comment_with_options(
         &self,
         options: crate::ArchiveReadOptions<'_>,

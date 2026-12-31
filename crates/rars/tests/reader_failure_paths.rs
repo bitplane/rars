@@ -5,7 +5,7 @@ use crate::scratch;
 use crate::sinks;
 use crate::volume_size;
 use data::xorshift;
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind};
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind, ParsedFile};
 use sinks::SyncCapture;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
@@ -89,7 +89,7 @@ fn parse(
     bytes: &[u8],
     fault: &Arc<Mutex<Fault>>,
     options: ArchiveReadOptions<'_>,
-) -> rars::Result<Archive> {
+) -> rars::Result<ParsedFile> {
     ArchiveReader::read_reader_with_options(
         Source {
             bytes: Cursor::new(bytes.to_vec()),
@@ -252,8 +252,12 @@ fn split_and_parallel_sink_failures_keep_member_context() {
                 .collect();
             assert!(volumes.len() > 1, "{version:?}, stored={stored}");
             match &volumes[0] {
-                Archive::Rar15To40(a) => assert_eq!(a.files().next().unwrap().is_stored(), stored),
-                Archive::Rar50Plus(a) => assert_eq!(a.files().next().unwrap().is_stored(), stored),
+                ParsedFile::Rar15To40(a) => {
+                    assert_eq!(a.files().next().unwrap().is_stored(), stored)
+                }
+                ParsedFile::Rar50Plus(a) => {
+                    assert_eq!(a.files().next().unwrap().is_stored(), stored)
+                }
                 _ => unreachable!(),
             }
             let error = rars::extract_volumes_to_with_options(
@@ -270,7 +274,7 @@ fn split_and_parallel_sink_failures_keep_member_context() {
             assert!(error.to_string().contains("injected sink failure"));
             // A separately corrupted final integrity record must still name
             // the logical split member after all fragments have been decoded.
-            if let Archive::Rar15To40(last) = volumes.last_mut().unwrap() {
+            if let ParsedFile::Rar15To40(last) = volumes.last_mut().unwrap() {
                 for block in &mut last.blocks {
                     if let rars::rar15_40::Block::File(file) = block {
                         file.file_crc ^= 1;
@@ -419,7 +423,7 @@ fn compressed_worker_and_regular_volume_source_failures_keep_context() {
         let options = ArchiveReadOptions::default();
         let fault = Arc::new(Mutex::new(Fault::default()));
         let archive = parse(&bytes, &fault, options).unwrap();
-        let Archive::Rar15To40(native) = &archive else {
+        let ParsedFile::Rar15To40(native) = &archive else {
             unreachable!()
         };
         assert!(!native.files().next().unwrap().is_stored());
@@ -451,12 +455,12 @@ fn invalid_stored_hash_records_keep_decode_context() {
         include_bytes!("fixtures/rar50/crc32_wrong_beside_blake2sp.rar").to_vec(),
     )
     .unwrap();
-    let Archive::Rar50Plus(native) = &archive else {
+    let ParsedFile::Rar50Plus(native) = &archive else {
         unreachable!()
     };
     let name = native.files().next().unwrap().name.clone();
     let mut invalid = archive.clone();
-    let Archive::Rar50Plus(native) = &mut invalid else {
+    let ParsedFile::Rar50Plus(native) = &mut invalid else {
         unreachable!()
     };
     for block in &mut native.blocks {
@@ -483,7 +487,7 @@ fn historical_aes_compressed_member_keeps_source_open_errors() {
     )
     .unwrap();
     let archive = ArchiveReader::read_path(&path).unwrap();
-    let Archive::Rar15To40(native) = &archive else {
+    let ParsedFile::Rar15To40(native) = &archive else {
         unreachable!()
     };
     let file = native.files().next().unwrap();

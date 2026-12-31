@@ -942,8 +942,8 @@ fn incremental_rewrites_match_eager_staging_bytes() {
 }
 
 fn stage_from_set(
-    first: &rars::Archive,
-    later: &[rars::Archive],
+    first: &rars::ParsedFile,
+    later: &[rars::ParsedFile],
     indices: &[usize],
 ) -> Vec<Vec<u8>> {
     let root = scratch::case("rewrite-volume-set");
@@ -1335,8 +1335,8 @@ fn volume_set_staging_matches_extraction_of_winrar_legacy_sets() {
 
 /// Each file's name and packed bytes, in archive order.
 #[cfg(all(feature = "encryption", feature = "recovery"))]
-fn packed_files(archive: &rars::Archive) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let rars::Archive::Rar50Plus(archive) = archive else {
+fn packed_files(archive: &rars::ParsedFile) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let rars::ParsedFile::Rar50Plus(archive) = archive else {
         unreachable!("only RAR 5 sources are copied")
     };
     archive
@@ -1351,7 +1351,7 @@ fn copying_source(
     settings: impl Fn(Builder) -> Builder,
     path: &std::path::Path,
     password: Option<&[u8]>,
-) -> rars::Archive {
+) -> rars::ParsedFile {
     let mut builder = settings(Builder::new(ArchiveVersion::Rar50).compression_level(Some(3)));
     builder
         .add_bytes(b"text".to_vec(), b"some text\n".repeat(2000), None, None)
@@ -1521,7 +1521,7 @@ fn copying_rewrites_code_what_cannot_be_copied() {
 }
 
 /// Each RAR 1.3-4.x file's name and packed bytes, in archive order.
-fn legacy_packed_files(archive: &rars::Archive) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn legacy_packed_files(archive: &rars::ParsedFile) -> Vec<(Vec<u8>, Vec<u8>)> {
     if let Some(rar13) = archive.as_rar13() {
         return rar13
             .entries
@@ -1549,7 +1549,7 @@ fn legacy_copying_source(
     comment: bool,
     path: &std::path::Path,
     password: Option<&[u8]>,
-) -> rars::Archive {
+) -> rars::ParsedFile {
     let mut builder = settings(Builder::new(version).compression_level(Some(3)));
     builder
         .add_bytes(b"text".to_vec(), b"some text\n".repeat(2000), None, None)
@@ -1580,7 +1580,7 @@ fn legacy_copying_source(
 /// with `password` when there is one, and writes it to `path`.
 #[cfg(feature = "encryption")]
 fn add_copying(
-    source: &rars::Archive,
+    source: &rars::ParsedFile,
     root: &std::path::Path,
     path: &std::path::Path,
     password: Option<&[u8]>,
@@ -1847,7 +1847,7 @@ fn rar3_stored_archive_with_times(files: &[(&[u8], &[u8])], times: &[u8]) -> Vec
     out
 }
 
-fn member_times(archive: &rars::Archive) -> Vec<(Vec<u8>, rars::FileTimes)> {
+fn member_times(archive: &rars::ParsedFile) -> Vec<(Vec<u8>, rars::FileTimes)> {
     archive
         .members()
         .map(|member| (member.meta.name.clone(), member.times().unwrap()))
@@ -1980,7 +1980,11 @@ fn edit_legacy_header(archive: &mut [u8], name: &[u8], edit: impl FnOnce(&mut [u
 }
 
 /// Rewrites a set to a single archive, in its own format to `preserve` it or else as RAR 5.
-fn rewritten(source: &rars::Archive, later: &[rars::Archive], preserve: bool) -> rars::Archive {
+fn rewritten(
+    source: &rars::ParsedFile,
+    later: &[rars::ParsedFile],
+    preserve: bool,
+) -> rars::ParsedFile {
     let root = scratch::case("rewrite-whole");
     let options = ArchiveReadOptions::default();
     let (mut builder, payloads) = source.rewrite_builder(later, options, preserve).unwrap();
@@ -2052,7 +2056,7 @@ fn an_archival_time_is_kept_by_a_preserving_rewrite_and_dropped_by_conversion() 
     assert_eq!(written.modified, modified);
     assert_eq!((written.created, written.accessed), (None, None));
     let kept = rewritten(&source, &[], true);
-    let raw = |archive: &rars::Archive| {
+    let raw = |archive: &rars::ParsedFile| {
         let file = archive.as_rar15_40().unwrap().files().next().unwrap();
         file.ext_time.clone()
     };
@@ -2060,7 +2064,7 @@ fn an_archival_time_is_kept_by_a_preserving_rewrite_and_dropped_by_conversion() 
     assert_eq!(raw(&kept), times);
 }
 
-fn hosts_and_attributes(archive: &rars::Archive) -> Vec<(Vec<u8>, Option<u64>, u64)> {
+fn hosts_and_attributes(archive: &rars::ParsedFile) -> Vec<(Vec<u8>, Option<u64>, u64)> {
     archive
         .members()
         .map(|member| {

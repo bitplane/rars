@@ -6,7 +6,7 @@
 use crate::data;
 use data::noise;
 
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error};
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ParsedFile};
 
 const LEGACY: [ArchiveVersion; 6] = [
     ArchiveVersion::Rar14,
@@ -102,7 +102,7 @@ fn read_back(case: Case, volumes: &[Vec<u8>]) -> usize {
     } else {
         ArchiveReadOptions::default()
     };
-    let archives: Vec<Archive> = volumes
+    let archives: Vec<ParsedFile> = volumes
         .iter()
         .map(|volume| ArchiveReader::read_owned_with_options(volume.clone(), options).unwrap())
         .collect();

@@ -222,7 +222,7 @@ fn preflight_rejects_unsupported_redirections_and_inconsistent_link_headers() {
     let original = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
     for damage in 0..6 {
         let mut archive = original.clone();
-        let rars::Archive::Rar50Plus(a) = &mut archive else {
+        let rars::ParsedFile::Rar50Plus(a) = &mut archive else {
             unreachable!()
         };
         let file = a
@@ -253,7 +253,7 @@ fn zero_size_rar5_unix_link_header_preserves_its_target() {
         .add_unix_symlink(b"link".to_vec(), b"target".to_vec(), false, None, None)
         .unwrap();
     let mut source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
-    let rars::Archive::Rar50Plus(archive) = &mut source else {
+    let rars::ParsedFile::Rar50Plus(archive) = &mut source else {
         unreachable!()
     };
     let file = archive
@@ -357,7 +357,7 @@ fn retains_windows_links_and_file_copy_records() {
         assert_eq!(actual.meta.file_attr, member.meta.file_attr);
         if kind >= 4 {
             let mut broken = output.clone();
-            if let rars::Archive::Rar50Plus(archive) = &mut broken {
+            if let rars::ParsedFile::Rar50Plus(archive) = &mut broken {
                 if let rars::rar50::Block::File(file) = archive
                     .blocks
                     .iter_mut()
@@ -578,7 +578,7 @@ fn batch_link_targets_reject_invalid_targets_and_corrupt_dependencies() {
         let data = builder.to_bytes().unwrap();
         let mut archive = ArchiveReader::read_owned(data).unwrap();
         // Alter the parsed expected CRC to isolate integrity failure from decoding.
-        if let rars::Archive::Rar15To40(legacy) = &mut archive {
+        if let rars::ParsedFile::Rar15To40(legacy) = &mut archive {
             if let rars::rar15_40::Block::File(file) = legacy
                 .blocks
                 .iter_mut()

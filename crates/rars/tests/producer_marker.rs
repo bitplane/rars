@@ -111,7 +111,7 @@ fn encrypted_headers_keep_producer_payload_public_and_rewritable() {
             .any(|part| part == b"private-name"));
         let archive = Archive::parse_with_password(&bytes, Some(b"secret")).unwrap();
         assert_marker(&archive);
-        assert!(rars::Archive::Rar50Plus(archive)
+        assert!(rars::ParsedFile::Rar50Plus(archive)
             .preserving_builder(Some(b"secret"))
             .is_ok());
         for (index, volume) in volume_size::sized_for_payload(16, |size| {
@@ -190,7 +190,7 @@ fn rewrite_replaces_old_producer_and_rejects_unknown_or_damaged_records() {
         .is_err());
 
     let mut duplicate = rewritten.clone();
-    let rars::Archive::Rar50Plus(raw) = &mut duplicate else {
+    let rars::ParsedFile::Rar50Plus(raw) = &mut duplicate else {
         unreachable!()
     };
     raw.blocks.insert(0, raw.blocks[0].clone());

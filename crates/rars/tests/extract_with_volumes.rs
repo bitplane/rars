@@ -5,7 +5,7 @@ use crate::sinks;
 use data::noise;
 use sinks::CollectByName;
 
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ParsedFile};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,8 +56,8 @@ fn build_set(version: ArchiveVersion, stored: bool) -> (Members, Vec<Vec<u8>>) {
 
 fn recording<'a>(
     pulled: &'a mut Vec<usize>,
-    mut next: impl FnMut(usize) -> Option<rars::Result<Archive>> + Send + 'a,
-) -> impl Iterator<Item = rars::Result<Archive>> + Send + 'a {
+    mut next: impl FnMut(usize) -> Option<rars::Result<ParsedFile>> + Send + 'a,
+) -> impl Iterator<Item = rars::Result<ParsedFile>> + Send + 'a {
     let mut index = 0;
     std::iter::from_fn(move || {
         index += 1;
@@ -137,7 +137,7 @@ impl Seek for Retirable {
     }
 }
 
-fn retirable(bytes: &[u8]) -> (Archive, Arc<AtomicBool>) {
+fn retirable(bytes: &[u8]) -> (ParsedFile, Arc<AtomicBool>) {
     let retired = Arc::new(AtomicBool::new(false));
     let archive = ArchiveReader::read_reader(Retirable {
         data: std::io::Cursor::new(bytes.to_vec()),
@@ -180,7 +180,7 @@ fn never_reads_a_volume_again_once_the_next_is_pulled() {
 fn extract_from_bytes(
     volumes: &[Vec<u8>],
     options: ArchiveReadOptions<'_>,
-    mut deliver: impl FnMut(usize, Archive) -> Option<Archive> + Send,
+    mut deliver: impl FnMut(usize, ParsedFile) -> Option<ParsedFile> + Send,
 ) -> (rars::Result<()>, Vec<usize>) {
     let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
     let mut pulled = Vec::new();
@@ -279,7 +279,7 @@ fn cancelling_while_waiting_for_a_volume_stops_before_the_next() {
     }
 }
 
-fn fixture(path: &str) -> Archive {
+fn fixture(path: &str) -> ParsedFile {
     ArchiveReader::read_path(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
@@ -388,7 +388,7 @@ fn reads_rar3_end_block_volume_numbers_and_refuses_a_volume_out_of_order() {
     // rars writes the end block RAR 3.93 does, with each volume's number.
     let (expected, volumes) = build_set(ArchiveVersion::Rar29, true);
     let last = ArchiveReader::read_owned(volumes[3].clone()).unwrap();
-    let rars::Archive::Rar15To40(archive) = &last else {
+    let rars::ParsedFile::Rar15To40(archive) = &last else {
         panic!("a RAR 2.9 volume");
     };
     assert_eq!(archive.end_volume_number(), Some(3));
@@ -426,7 +426,7 @@ fn reads_rar3_end_block_volume_numbers_and_refuses_a_volume_out_of_order() {
 fn a_set_given_whole_reports_a_swapped_volume_from_every_reader() {
     for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
         let (_, volumes) = build_set(version, true);
-        let mut archives: Vec<Archive> = volumes
+        let mut archives: Vec<ParsedFile> = volumes
             .iter()
             .map(|volume| ArchiveReader::read_owned(volume.clone()).unwrap())
             .collect();
@@ -599,7 +599,7 @@ fn completion_releases_prefetched_volumes_after_the_split_member() {
                 if index != last {
                     // Stdin volumes carry the unpacked size only in the final header.
                     match &mut archive {
-                        Archive::Rar15To40(volume) => {
+                        ParsedFile::Rar15To40(volume) => {
                             for block in &mut volume.blocks {
                                 if let rars::rar15_40::Block::File(file) = block {
                                     file.block.flags |= 0x0100;
@@ -608,7 +608,7 @@ fn completion_releases_prefetched_volumes_after_the_split_member() {
                                 }
                             }
                         }
-                        Archive::Rar50Plus(volume) => {
+                        ParsedFile::Rar50Plus(volume) => {
                             for block in &mut volume.blocks {
                                 if let rars::rar50::Block::File(file) = block {
                                     file.file_flags |= 0x0008;
@@ -683,7 +683,7 @@ fn stored_split_on_disk(
 }
 
 fn extract_paths(paths: &[std::path::PathBuf], threads: usize) -> (Members, Option<String>) {
-    let volumes: Vec<Archive> = paths
+    let volumes: Vec<ParsedFile> = paths
         .iter()
         .map(|path| ArchiveReader::read_path(path).unwrap())
         .collect();

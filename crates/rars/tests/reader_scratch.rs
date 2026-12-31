@@ -4,8 +4,8 @@ use crate::scratch;
 use crate::sinks;
 use rars::rar50::{ArchiveEntry, Rar50Writer, WriterOptions};
 use rars::{
-    Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, EntrySource, Error, FeatureSet,
-    FilterKind, FilterPolicy, Rar50Scratch,
+    ArchiveReadOptions, ArchiveReader, ArchiveVersion, EntrySource, Error, FeatureSet, FilterKind,
+    FilterPolicy, ParsedFile, Rar50Scratch,
 };
 use sinks::Capture;
 use std::{cell::RefCell, io, io::Write, rc::Rc, sync::Arc};
@@ -29,7 +29,7 @@ fn entry(data: &[u8], encrypted: bool) -> ArchiveEntry {
 fn options(version: ArchiveVersion) -> WriterOptions {
     WriterOptions::new(version, FeatureSet::store_only()).with_compression_level(1)
 }
-fn archive(kind: FilterKind, encrypted: bool, version: ArchiveVersion) -> Archive {
+fn archive(kind: FilterKind, encrypted: bool, version: ArchiveVersion) -> ParsedFile {
     ArchiveReader::read_owned(
         Rar50Writer::new(options(version))
             .entries([entry(&payload(), encrypted)])
@@ -132,7 +132,7 @@ fn integrity_and_sink_failures_release_scratch() {
         .unwrap_err();
     assert_eq!(error.kind(), rars::ErrorKind::Io);
     assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0);
-    if let Archive::Rar50Plus(a) = &mut archive {
+    if let ParsedFile::Rar50Plus(a) = &mut archive {
         for block in &mut a.blocks {
             if let rars::rar50::Block::File(file) = block {
                 file.hash = None;
@@ -234,7 +234,7 @@ fn filtered_checksums_cannot_validate_raw_output_with_or_without_scratch() {
     let dir = scratch::case("reader-scratch-fallback");
     let policy = Rar50Scratch::new(&*dir, 1_000_000);
     let mut archive = archive(FilterKind::E8, false, ArchiveVersion::Rar50);
-    let Archive::Rar50Plus(a) = &mut archive else {
+    let ParsedFile::Rar50Plus(a) = &mut archive else {
         unreachable!()
     };
     let file = a.files().next().unwrap();
@@ -314,7 +314,7 @@ fn scratch_decoder_failure_discards_output_and_removes_temporary_files() {
         .unwrap();
     std::fs::write(&path, bytes).unwrap();
     let archive = ArchiveReader::read_path(&path).unwrap();
-    let Archive::Rar50Plus(raw) = &archive else {
+    let ParsedFile::Rar50Plus(raw) = &archive else {
         unreachable!()
     };
     let data_start = raw.files().next().unwrap().block.data_range.start;

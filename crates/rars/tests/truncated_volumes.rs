@@ -3,7 +3,7 @@
 use crate::data;
 use crate::scratch;
 use data::noise;
-use rars::{Archive, ArchiveReader, ArchiveVersion, Builder};
+use rars::{ArchiveReader, ArchiveVersion, Builder, ParsedFile};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -61,7 +61,7 @@ fn truncate(path: &Path) {
         .unwrap();
 }
 
-fn member_names(volumes: &[Archive]) -> Vec<Vec<u8>> {
+fn member_names(volumes: &[ParsedFile]) -> Vec<Vec<u8>> {
     volumes
         .iter()
         .flat_map(|volume| {

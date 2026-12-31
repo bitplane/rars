@@ -1,6 +1,6 @@
 #![cfg(feature = "write")]
 
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error};
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error, ParsedFile};
 use std::{cell::RefCell, io, io::Write, rc::Rc};
 
 const VERSIONS: [ArchiveVersion; 7] = [
@@ -34,7 +34,7 @@ impl Write for Capture {
     }
 }
 
-fn archive(version: ArchiveVersion, stored: bool) -> Archive {
+fn archive(version: ArchiveVersion, stored: bool) -> ParsedFile {
     let mut builder = Builder::new(version).store(stored);
     for (name, data) in [
         (b"first".as_slice(), b"earlier output".to_vec()),
@@ -46,10 +46,10 @@ fn archive(version: ArchiveVersion, stored: bool) -> Archive {
     ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap()
 }
 
-fn corrupt_second_checksum(archive: &mut Archive) {
+fn corrupt_second_checksum(archive: &mut ParsedFile) {
     match archive {
-        Archive::Rar13(a) => a.entries[1].header.file_crc ^= 1,
-        Archive::Rar15To40(a) => {
+        ParsedFile::Rar13(a) => a.entries[1].header.file_crc ^= 1,
+        ParsedFile::Rar15To40(a) => {
             for block in &mut a.blocks {
                 if let rars::rar15_40::Block::File(file) = block {
                     if file.name == b"failing" {
@@ -58,7 +58,7 @@ fn corrupt_second_checksum(archive: &mut Archive) {
                 }
             }
         }
-        Archive::Rar50Plus(a) => {
+        ParsedFile::Rar50Plus(a) => {
             for block in &mut a.blocks {
                 if let rars::rar50::Block::File(file) = block {
                     if file.name == b"failing" {

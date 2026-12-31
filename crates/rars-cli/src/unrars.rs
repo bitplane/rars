@@ -13,7 +13,7 @@ use crate::stdout::{write as write_stdout, BROKEN_PIPE};
 use crate::{display_text, interrupt, lock};
 use rars::extract_engine::{Arriving, ExtractEngine, OutputKind, Uncreated};
 use rars::output_links::Settled;
-use rars::{Archive, ArchiveReadOptions, ArchiveReader, ErrorKind};
+use rars::{ArchiveReadOptions, ArchiveReader, ErrorKind, ParsedFile};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -1049,7 +1049,7 @@ fn prompt_password(name: Option<&str>) -> Option<Password> {
 /// what it reads, and where the archive, or a volume after it, may be
 /// damaged. Members are then read one at a time, so an archive that parsed
 /// clean is read without it.
-fn salvaging(invocation: &Invocation, archive: &Archive) -> bool {
+fn salvaging(invocation: &Invocation, archive: &ParsedFile) -> bool {
     invocation.keep_broken
         || archive.is_volume()
         || archive.truncation().is_some()
@@ -1066,7 +1066,7 @@ fn open_archive(
     path: &Path,
     password: &mut Option<Password>,
     may_ask: bool,
-) -> Result<rars::Result<Archive>, StdinClosed> {
+) -> Result<rars::Result<ParsedFile>, StdinClosed> {
     let read =
         |password: &Option<Password>| read_archive(path, password.as_deref().map(Vec::as_slice));
     match read(password) {
@@ -1105,7 +1105,7 @@ fn incorrect_password(out: Out) {
 ///
 /// An archive past an SFX stub where unrar doesn't look for one is refused
 /// as not an archive, as unrar refuses it.
-fn read_archive(path: &Path, password: Option<&[u8]>) -> rars::Result<Archive> {
+fn read_archive(path: &Path, password: Option<&[u8]>) -> rars::Result<ParsedFile> {
     let result = ArchiveReader::read_path_with_options(
         path,
         ArchiveReadOptions::with_optional_password(password).with_salvage(true),
@@ -1248,7 +1248,7 @@ fn list_volumes(
     invocation: &Invocation,
     out: Out,
     path: &Path,
-    archive: Archive,
+    archive: ParsedFile,
     password: Option<&[u8]>,
     style: ListStyle,
     tally: &mut Tally,
@@ -1312,7 +1312,7 @@ fn report_comment(
     invocation: &Invocation,
     out: Out,
     path: &Path,
-    archive: &Archive,
+    archive: &ParsedFile,
     password: Option<&[u8]>,
 ) -> bool {
     let error = match comment_text(path, archive, password) {
@@ -1335,7 +1335,7 @@ fn report_comment(
     // A comment from before RAR 3 is part of the main header, not a block.
     let in_header = matches!(
         archive,
-        Archive::Rar15To40(archive)
+        ParsedFile::Rar15To40(archive)
             if archive.blocks.iter().any(|block| matches!(block, rars::rar15_40::Block::Comment(_)))
     );
     if counted && !in_header {
@@ -1351,7 +1351,7 @@ fn report_comment(
 /// so the comment can't drive a terminal.
 fn comment_text(
     path: &Path,
-    archive: &Archive,
+    archive: &ParsedFile,
     password: Option<&[u8]>,
 ) -> rars::Result<Option<String>> {
     let comment = match archive.family() {
@@ -1463,7 +1463,7 @@ fn list(
     invocation: &Invocation,
     out: Out,
     path: &Path,
-    archive: &Archive,
+    archive: &ParsedFile,
     style: ListStyle,
 ) -> Totals {
     // unrar lists the older copies `rar -ver` kept, `-ver` or not.
@@ -1641,7 +1641,7 @@ fn member_crc(member: rars::ArchiveMemberRef<'_>) -> Option<(u32, bool)> {
 /// service block too.
 fn list_technical(
     out: Out,
-    archive: &Archive,
+    archive: &ParsedFile,
     members: &[rars::ArchiveMemberRef<'_>],
     all: bool,
     selects: &dyn Fn(rars::ArchiveMemberRef<'_>) -> bool,
@@ -1649,7 +1649,7 @@ fn list_technical(
     // As unrar does, `lta` lists services where they are among the files,
     // then the archive's end.
     let ended = match archive {
-        Archive::Rar50Plus(archive) if all => {
+        ParsedFile::Rar50Plus(archive) if all => {
             let mut ended = false;
             for block in &archive.blocks {
                 match block {
@@ -1667,7 +1667,7 @@ fn list_technical(
             }
             ended
         }
-        Archive::Rar15To40(archive) if all => {
+        ParsedFile::Rar15To40(archive) if all => {
             let mut ended = false;
             for block in &archive.blocks {
                 match block {
@@ -1869,7 +1869,7 @@ fn dictionary_size(bytes: u64) -> String {
 
 /// The listing's `Details:` line: the format, then what unrar notes about
 /// the archive.
-fn details(archive: &Archive) -> String {
+fn details(archive: &ParsedFile) -> String {
     let format = match archive.family() {
         rars::ArchiveFamily::Rar13 => "RAR 1.4",
         rars::ArchiveFamily::Rar15To40 => "RAR 1.5",
@@ -1963,7 +1963,7 @@ impl Backslash {
     }
 
     /// For a member known only by name, as an error names one.
-    fn of_name(archive: &Archive, name: &[u8]) -> Self {
+    fn of_name(archive: &ParsedFile, name: &[u8]) -> Self {
         archive
             .member_refs()
             .find(|member| member.name_bytes() == name)
@@ -2200,8 +2200,8 @@ impl<'i> Wanted<'i> {
     }
 
     /// Notes the older copies of files in a volume, before its members are read.
-    fn note_versions(&self, archive: &Archive) {
-        if let Archive::Rar50Plus(archive) = archive {
+    fn note_versions(&self, archive: &ParsedFile) {
+        if let ParsedFile::Rar50Plus(archive) = archive {
             lock(&self.older).extend(
                 archive
                     .files()
@@ -2334,7 +2334,7 @@ fn wildcard(mask: &[u8], name: &[u8]) -> bool {
 }
 
 /// The volume `after` places on from the one at `path`, which need not be the first.
-fn later_volume(archive: &Archive, path: &Path, after: usize) -> Option<PathBuf> {
+fn later_volume(archive: &ParsedFile, path: &Path, after: usize) -> Option<PathBuf> {
     let own = rars::volume_name::parse(path)
         .and_then(|name| name.index)
         .filter(|&index| archive.volume_path(path, index).as_deref() == Some(path));
@@ -2348,7 +2348,7 @@ fn run_members(
     invocation: &Invocation,
     out: Out,
     path: &Path,
-    archive: &Archive,
+    archive: &ParsedFile,
     mut cut_goes_on: bool,
     password: Option<&[u8]>,
     tally: &mut Tally,
@@ -2421,7 +2421,7 @@ fn run_members(
             later_header_errors.fetch_add(report_header_damage(out, volume), Ordering::Relaxed);
             later_wanted.note_versions(volume);
         }
-        if let Some(truncation) = volume.as_ref().ok().and_then(Archive::truncation) {
+        if let Some(truncation) = volume.as_ref().ok().and_then(ParsedFile::truncation) {
             lock(later_truncation).get_or_insert_with(|| truncation.clone());
         }
         volume_progress.volume_starts(&next, volume.as_ref().ok());
@@ -2589,7 +2589,7 @@ struct Extracted {
 struct Failures<'r> {
     wanted: &'r Wanted<'r>,
     /// The set's first volume, to name the others by.
-    archive: &'r Archive,
+    archive: &'r ParsedFile,
     path: &'r Path,
     errors: Arc<Errors>,
     /// The member being read couldn't be created, which is all unrar says of it.
@@ -2630,7 +2630,7 @@ enum Failure {
 }
 
 impl<'r> Failures<'r> {
-    fn new(wanted: &'r Wanted<'r>, archive: &'r Archive, path: &'r Path) -> Self {
+    fn new(wanted: &'r Wanted<'r>, archive: &'r ParsedFile, path: &'r Path) -> Self {
         Self {
             wanted,
             archive,
@@ -2724,7 +2724,7 @@ impl<'r> Failures<'r> {
 
 fn extract<V>(
     invocation: &Invocation,
-    archive: &Archive,
+    archive: &ParsedFile,
     mut volumes: V,
     options: ArchiveReadOptions<'_>,
     failures: &Failures<'_>,
@@ -2732,7 +2732,7 @@ fn extract<V>(
     question: &Question,
 ) -> rars::Result<Extracted>
 where
-    V: Iterator<Item = rars::Result<Archive>> + Send,
+    V: Iterator<Item = rars::Result<ParsedFile>> + Send,
 {
     let out = progress.out;
     // Asked before a member's output opens, so what opens is to be written.
@@ -3240,14 +3240,14 @@ fn written<'m>(
 
 fn test_or_print<V>(
     command: Command,
-    archive: &Archive,
+    archive: &ParsedFile,
     mut volumes: V,
     options: ArchiveReadOptions<'_>,
     failures: &Failures<'_>,
     progress: &Arc<Progress>,
 ) -> rars::Result<()>
 where
-    V: Iterator<Item = rars::Result<Archive>> + Send,
+    V: Iterator<Item = rars::Result<ParsedFile>> + Send,
 {
     let visit = |meta: &rars::ExtractedEntryMeta, link: bool| -> bool {
         let chosen = failures.wanted.choose(meta);
@@ -3344,7 +3344,7 @@ fn report_truncation(
 }
 
 /// Reports a failure that ended the run, returning its exit code.
-fn report_failure(out: Out, archive: &Archive, path: &Path, error: &rars::Error) -> i32 {
+fn report_failure(out: Out, archive: &ParsedFile, path: &Path, error: &rars::Error) -> i32 {
     let member = rars::output_staging::failed_entry_name(error)
         .map(|name| display_name(name, Backslash::of_name(archive, name)));
     if let Some(index) = missing_volume(error) {
@@ -3362,7 +3362,7 @@ fn report_failure(out: Out, archive: &Archive, path: &Path, error: &rars::Error)
 ///
 /// `archive` and `path` are the volume's read first, to name a damaged later one by.
 fn member_error_line(
-    archive: &Archive,
+    archive: &ParsedFile,
     path: &Path,
     member: &str,
     encrypted: bool,
@@ -3414,7 +3414,7 @@ fn encrypted_checksum_line(member: &str) -> String {
 
 /// Reports the damaged headers read past as unrar does, returning the
 /// errors unrar would count for them.
-fn report_header_damage(out: Out, archive: &Archive) -> usize {
+fn report_header_damage(out: Out, archive: &ParsedFile) -> usize {
     let mut errors = 0;
     let mut last = None;
     for damage in archive.header_damage() {
@@ -3470,7 +3470,7 @@ struct UnreadableMain {
 /// damaged main header that no readable header follows.
 fn unreadable_main(
     path: &Path,
-    opened: &rars::Result<Archive>,
+    opened: &rars::Result<ParsedFile>,
 ) -> Option<(rars::ArchiveSignature, UnreadableMain)> {
     let signature = match opened {
         Ok(archive) => {
@@ -3759,7 +3759,7 @@ const RAR13_REACH: u64 = u16::MAX as u64 + 21;
 /// file header after the main header.
 fn rar13_main(
     path: &Path,
-    opened: &rars::Result<Archive>,
+    opened: &rars::Result<ParsedFile>,
 ) -> Option<(rars::ArchiveSignature, Rar13Main)> {
     if !opened.as_ref().is_err_and(not_rar) {
         return None;
@@ -3892,7 +3892,7 @@ fn report_rar13_main(
 }
 
 /// Where the main archive header starts: straight after the signature.
-fn main_header_offset(archive: &Archive) -> u64 {
+fn main_header_offset(archive: &ParsedFile) -> u64 {
     let signature = archive.signature();
     match signature.family {
         // RAR 1.3's signature starts its main header.
@@ -3902,7 +3902,7 @@ fn main_header_offset(archive: &Archive) -> u64 {
 }
 
 /// The name of the file whose header is at `offset`.
-fn header_member(archive: &Archive, offset: u64) -> Option<&[u8]> {
+fn header_member(archive: &ParsedFile, offset: u64) -> Option<&[u8]> {
     archive
         .member_refs()
         .find(|member| member.header_offset() == Some(offset))
