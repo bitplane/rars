@@ -19,7 +19,7 @@ def write_set(tmp_path, format, first):
 def numbers_of(paths):
     numbers = []
     for path in paths:
-        with rars.RarFile(path, first_volume_only=True) as archive:
+        with rars.RarFile(path, start="only_this") as archive:
             numbers.append(archive.volume_index)
     return numbers
 
@@ -31,7 +31,7 @@ def test_each_volume_of_a_built_set_knows_its_place(tmp_path, format, first, nam
     paths = write_set(tmp_path, format, first)
     places = []
     for path in paths:
-        with rars.RarFile(path, first_volume_only=True) as archive:
+        with rars.RarFile(path, start="only_this") as archive:
             places.append((archive.volume_index, archive.is_first_volume, archive.volume_naming))
     expected = [(index, index == 0, naming) for index in range(len(paths))]
     assert places == expected
@@ -78,7 +78,7 @@ def test_a_single_archive_is_volume_one_of_one(name):
 def test_a_rar_1_3_volume_records_no_number():
     paths = [FIXTURES / f"rar13/MULTIVOL.{ext}" for ext in ("RAR", "R00", "R01", "R02")]
     for path in paths:
-        with rars.RarFile(path, first_volume_only=True) as archive:
+        with rars.RarFile(path, start="only_this") as archive:
             assert archive.is_volume is True
             assert archive.volume_index is None
 
@@ -86,7 +86,7 @@ def test_a_rar_1_3_volume_records_no_number():
 def firsts_of(paths):
     firsts = []
     for path in paths:
-        with rars.RarFile(path, first_volume_only=True) as archive:
+        with rars.RarFile(path, start="only_this") as archive:
             firsts.append(archive.is_first_volume)
     return firsts
 
@@ -126,14 +126,14 @@ def test_a_volume_says_whether_it_is_first_where_it_can_tell(names, firsts):
     ],
 )
 def test_a_volume_knows_how_its_set_is_named(name, naming):
-    with rars.RarFile(FIXTURES / name, first_volume_only=True) as archive:
+    with rars.RarFile(FIXTURES / name, start="only_this") as archive:
         assert archive.volume_naming == naming
 
 
 @pytest.mark.parametrize("format, first", [("rar50", "set.part01.rar"), ("rar29", "set.rar")])
 def test_a_middle_volume_lists_the_member_it_continues(tmp_path, format, first):
     paths = write_set(tmp_path, format, first)
-    with rars.RarFile(paths[2], first_volume_only=True) as archive:
+    with rars.RarFile(paths[2], start="only_this") as archive:
         [member] = archive.infolist()
         assert member.filename == "large.bin"
         assert member.is_split_before and member.is_split_after
@@ -151,7 +151,7 @@ def boundary_set(tmp_path):
         builder.add_bytes(b"second member", "second.bin")
         paths = builder.write(directory / "set.rar")
         if len(paths) == 2:
-            with rars.RarFile(paths[1], first_volume_only=True) as later:
+            with rars.RarFile(paths[1], start="only_this") as later:
                 if not later.infolist()[0].is_split_before:
                     return paths
     raise AssertionError("no member size puts the second member at the start of a volume")

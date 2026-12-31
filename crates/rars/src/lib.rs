@@ -1285,6 +1285,38 @@ impl ParsedFile {
         volume_name::part_style(first_path, index, width)
     }
 
+    /// Whether this is a later volume, by its headers or, where they don't say, its name in `path`.
+    #[doc(hidden)]
+    pub fn starts_late(&self, path: Option<&Path>) -> bool {
+        // RAR 3.00 marks every volume as the first, so the mark means nothing without a number.
+        let numbered = self
+            .as_rar15_40()
+            .is_none_or(|volume| volume.end_volume_number().is_some());
+        self.is_volume()
+            && match self.is_first_volume() {
+                Some(false) => true,
+                Some(true) if numbered => false,
+                _ => path
+                    .and_then(|path| volume_name::parse(path)?.index)
+                    .is_some_and(|index| index > 0),
+            }
+    }
+
+    /// The volume `index` after this one at `path`, whichever of its set this is.
+    #[doc(hidden)]
+    pub fn volume_path_from(&self, path: &Path, index: usize) -> Option<std::path::PathBuf> {
+        if !self.starts_late(Some(path)) {
+            return self.volume_path(path, index);
+        }
+        // The headers name a set only from its first volume.
+        let name = volume_name::parse(path)?;
+        let index = name.index.filter(|&own| own > 0)? + index;
+        match name.naming {
+            volume_name::VolumeNaming::Part => volume_name::part_style(path, index, name.width),
+            volume_name::VolumeNaming::Old => volume_name::old_style(path, index),
+        }
+    }
+
     /// Returns the byte offset where the RAR archive begins after any SFX stub.
     pub fn sfx_offset(&self) -> usize {
         match self {

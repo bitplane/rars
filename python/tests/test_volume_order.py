@@ -73,7 +73,7 @@ def test_listing_checks_order_where_no_member_is_split(tmp_path):
         builder.add_bytes(bytes([index]) * 3989, f"m{index}")
     paths = builder.write(tmp_path / "set.part1.rar")
     for path in paths:
-        with rars.RarFile(path, first_volume_only=True) as volume:
+        with rars.RarFile(path, start="only_this") as volume:
             assert not any(info.is_split_before or info.is_split_after for info in volume.infolist())
     with rars.RarFile(paths[0], volumes=swapped(paths)) as archive:
         with pytest.raises(rars.VolumeOrderError) as raised:

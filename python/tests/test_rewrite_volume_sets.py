@@ -87,8 +87,8 @@ def test_preserving_a_set_points_at_preserve_false(tmp_path):
         rars.RarBuilder.from_archive(paths[0])
 
 
-def test_a_set_opened_first_volume_only_is_refused(tmp_path):
+def test_a_set_opened_as_only_this_volume_is_refused(tmp_path):
     paths = write_set(tmp_path, "rar50")
-    archive = rars.RarFile(paths[0], first_volume_only=True)
-    with pytest.raises(ValueError, match="first_volume_only"):
+    archive = rars.RarFile(paths[0], start="only_this")
+    with pytest.raises(ValueError, match="only_this"):
         rars.RarBuilder.from_archive(archive, preserve=False)

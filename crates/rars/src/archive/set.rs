@@ -10,7 +10,7 @@ use crate::read_session::ReadSession;
 use crate::volume_extract::{
     CutStart, FeedRules, FragmentPlace, SetFeed, VolumeInput, VolumeSelection,
 };
-use crate::volume_name::{self, VolumeNaming};
+use crate::volume_name;
 use crate::volume_order::VolumeOrder;
 use crate::{
     ArchiveMember, ArchiveReadOptions, Error, ExtractedEntryMeta, IncompleteMember, MissingPart,
@@ -156,7 +156,7 @@ impl VolumeSet {
         Self {
             id: ArchiveId::default(),
             solid: first.is_solid(),
-            starts_late: starts_late(&first),
+            starts_late: first.starts_late(first.file_source_path()),
             start_volume: Arc::new(first),
             rest,
             start: options.start,
@@ -166,15 +166,14 @@ impl VolumeSet {
         }
     }
 
-    /// Lists a member that began before the start, unless salvaging, whatever this set does.
-    pub(super) fn followed_by(&self, rest: Rest) -> Self {
+    pub(super) fn followed_by(&self, rest: Rest, start: VolumeStart) -> Self {
         Self {
             id: self.id.clone(),
             solid: self.solid,
             starts_late: self.starts_late,
             start_volume: Arc::clone(&self.start_volume),
             rest,
-            start: VolumeStart::Set,
+            start,
             salvage: self.salvage,
             later: Mutex::default(),
             listing: OnceLock::new(),
@@ -203,20 +202,6 @@ impl VolumeSet {
         self.later.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The path volume `index` would have, counting the one the set is read from as 0.
-    fn volume_path(&self, path: &Path, index: usize) -> Option<PathBuf> {
-        if !self.starts_late {
-            return self.start_volume.volume_path(path, index);
-        }
-        // The headers name a set only from its first volume.
-        let name = volume_name::parse(path)?;
-        let index = name.index.filter(|&own| own > 0)? + index;
-        match name.naming {
-            VolumeNaming::Part => volume_name::part_style(path, index, name.width),
-            VolumeNaming::Old => volume_name::old_style(path, index),
-        }
-    }
-
     /// Volume `index`, or None if there isn't one yet.
     fn volume(
         &self,
@@ -240,7 +225,7 @@ impl VolumeSet {
         let input = match &self.rest {
             Rest::Nowhere | Rest::Given => return None,
             Rest::Beside(path) => {
-                let path = self.volume_path(path, index)?;
+                let path = self.start_volume.volume_path_from(path, index)?;
                 Ok(Input::Path(path.is_file().then_some(path)?))
             }
             Rest::Asked(find) => find(index)?,
@@ -396,7 +381,7 @@ impl VolumeSet {
             return self.start_volume.file_source_path().map(Path::to_path_buf);
         };
         if let Rest::Beside(path) = &self.rest {
-            return self.volume_path(path, index);
+            return self.start_volume.volume_path_from(path, index);
         }
         let known = self.known();
         known.get(at)?.file_source_path().map(Path::to_path_buf)
@@ -422,7 +407,11 @@ impl VolumeSet {
         detect_legacy_name_encoding(volumes.iter().map(Arc::as_ref))
     }
 
-    fn cut_start(&self) -> CutStart {
+    pub(super) fn start(&self) -> VolumeStart {
+        self.start
+    }
+
+    pub(super) fn cut_start(&self) -> CutStart {
         if !self.starts_late {
             CutStart::Damage
         } else if self.salvage || self.start == VolumeStart::Here {
@@ -601,7 +590,7 @@ impl VolumeSet {
 
 /// The first volume of the set `given` is a later one of, if it can be reached.
 fn go_back(session: &mut ReadSession<'_>, given: &ParsedFile) -> Result<Option<ParsedFile>> {
-    if !starts_late(given) {
+    if !given.starts_late(given.file_source_path()) {
         return Ok(None);
     }
     let Some(path) = given.file_source_path().and_then(volume_name::find_first) else {
@@ -615,23 +604,4 @@ fn go_back(session: &mut ReadSession<'_>, given: &ParsedFile) -> Result<Option<P
         && first.is_first_volume() != Some(false)
         && first.family() == given.family();
     Ok(starts.then_some(first))
-}
-
-/// Whether `volume` is a later one, by its headers or, where they don't say, its name.
-fn starts_late(volume: &ParsedFile) -> bool {
-    let named_later = || {
-        let path = volume.file_source_path()?;
-        let index = volume_name::parse(path)?.index?;
-        Some(index > 0)
-    };
-    // RAR 3.00 marks every volume as the first, so the mark means nothing without a number.
-    let numbered = volume
-        .as_rar15_40()
-        .is_none_or(|volume| volume.end_volume_number().is_some());
-    volume.is_volume()
-        && match volume.is_first_volume() {
-            Some(false) => true,
-            Some(true) if numbered => false,
-            _ => named_later().unwrap_or(false),
-        }
 }

@@ -424,7 +424,7 @@ fn the_first_volume_alone_misses_no_other() {
         let dir = scratch::case("archive-alone");
         let paths = set.write(&dir, 0..1);
         let archive = Archive::open(&paths[0], ReadOptions::new()).unwrap();
-        let alone = archive.alone();
+        let alone = archive.alone(VolumeStart::Set);
         let (whole, cut) = set.within(0..1);
         assert_eq!(
             listed(&alone),
@@ -925,6 +925,19 @@ fn a_volume_wrongly_marked_as_the_first_is_known_by_its_name() {
 }
 
 #[test]
+fn rewriting_needs_the_start_of_a_member_cut_off_by_a_lost_volume() {
+    for set in plain_sets() {
+        let from = set.cut_volume();
+        let (_, cut) = set.within(from..set.volumes.len());
+        let archive = Archive::open(&set.volumes[from..], ReadOptions::new()).unwrap();
+        let error = archive.parsed_volumes().unwrap_err();
+        assert_eq!(*error.root_cause(), Error::MissingVolume, "{}", set.label);
+        let name = String::from_utf8_lossy(&cut[0].0).into_owned();
+        assert!(error.to_string().contains(&name), "{}: {error}", set.label);
+    }
+}
+
+#[test]
 fn a_set_goes_back_only_through_volumes_that_are_there() {
     for set in plain_sets() {
         let count = set.volumes.len();
@@ -952,7 +965,11 @@ fn starting_here_leaves_out_what_began_before_whether_or_not_it_is_there() {
             let paths = set.write(&dir, there);
             let found = Archive::open(&paths[from], here.clone()).unwrap();
             let given = Archive::open(&set.volumes[from..], here.clone()).unwrap();
-            for archive in [&found, &given] {
+            let volumes = set.volumes[from..].to_vec();
+            let asked = Archive::open(set.volumes[from].clone(), here.clone()).unwrap();
+            let asked =
+                asked.with_volumes(move |index| Some(Ok(volumes.get(index)?.clone().into())));
+            for archive in [&found, &given, &asked] {
                 assert_eq!(listed(archive), names(&whole), "{case}");
                 let incomplete = archive.incomplete_members().unwrap();
                 assert_eq!(incomplete.len(), 1, "{case}");
@@ -961,6 +978,14 @@ fn starting_here_leaves_out_what_began_before_whether_or_not_it_is_there() {
                 assert_eq!(read_each(archive), whole, "{case}");
                 assert_eq!(extracted(archive).unwrap(), whole, "{case}");
                 archive.test().unwrap();
+                let parsed = archive.parsed_volumes().unwrap();
+                let left = rars::volume_members(&parsed).unwrap();
+                assert!(
+                    left.iter()
+                        .map(|left| &left.meta.name)
+                        .eq(whole.iter().map(|(name, _)| name)),
+                    "{case}"
+                );
                 let members = archive.members().unwrap();
                 for skipped in 1..members.len() {
                     let read = archive.read_many(&members[skipped..]).unwrap();

@@ -5,6 +5,7 @@ use crate::scratch;
 
 use rars::{
     Archive, ArchiveVersion, Builder, ErrorKind, HeaderDamageKind, ReadOptions, TruncatedBlock,
+    VolumeStart,
 };
 
 const LINKED: [ArchiveVersion; 3] = [
@@ -104,8 +105,8 @@ fn damage_says_which_volume_it_is_in() {
     assert_eq!(volume, 2);
     assert!(matches!(truncation.block, TruncatedBlock::Member(_)));
     // Its first volume alone has neither.
-    assert_eq!(archive.alone().header_damage().unwrap(), []);
-    assert_eq!(archive.alone().truncation().unwrap(), None);
+    assert_eq!(archive.alone(VolumeStart::Set).header_damage().unwrap(), []);
+    assert_eq!(archive.alone(VolumeStart::Set).truncation().unwrap(), None);
 }
 
 #[test]
@@ -129,8 +130,16 @@ fn volume_paths_go_as_far_as_the_set_can_be_read() {
         // Where a missing one would be.
         assert_eq!(archive.volume_path(2).as_ref(), Some(&paths[2]), "{case}");
 
-        assert_eq!(archive.alone().volume_paths(), paths[..1], "{case}");
-        assert_eq!(archive.alone().volume_path(1), None, "{case}");
+        assert_eq!(
+            archive.alone(VolumeStart::Set).volume_paths(),
+            paths[..1],
+            "{case}"
+        );
+        assert_eq!(
+            archive.alone(VolumeStart::Set).volume_path(1),
+            None,
+            "{case}"
+        );
         let bytes = Archive::open(set.volumes.clone(), ReadOptions::new()).unwrap();
         assert_eq!(bytes.volume_paths(), Vec::<std::path::PathBuf>::new());
         assert_eq!(bytes.volume_path(0), None, "{case}");
@@ -161,7 +170,12 @@ fn an_encoding_is_guessed_from_the_names_there_are() {
     let member = &archive.members().unwrap()[1];
     let decoded = member.decoded_name(guessed).unwrap();
     assert_eq!(String::from_utf8_lossy(&decoded), format!("{name}00"));
-    assert_eq!(archive.alone().detect_legacy_name_encoding(), None);
+    assert_eq!(
+        archive
+            .alone(VolumeStart::Set)
+            .detect_legacy_name_encoding(),
+        None
+    );
 
     // A member left out is named as those listed are.
     let cut = (1..volumes.len()).find_map(|start| {

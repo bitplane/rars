@@ -88,7 +88,7 @@ def test_an_archive_opened_from_bytes_has_no_volume_paths():
 def test_a_volume_read_alone_lists_only_itself(tmp_path):
     paths = write_set(tmp_path, "rar50", "set.part01.rar")
     for path in paths[:2]:
-        with rars.RarFile(path, first_volume_only=True) as archive:
+        with rars.RarFile(path, start="only_this") as archive:
             assert archive.volume_paths() == [path]
 
 

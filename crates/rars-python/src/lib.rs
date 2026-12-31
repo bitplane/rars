@@ -118,6 +118,12 @@ class Symlinks(str, enum.Enum):
     SKIP = 'skip'
 
 
+class VolumeStart(str, enum.Enum):
+    SET = 'set'
+    HERE = 'here'
+    ONLY_THIS = 'only_this'
+
+
 class VolumeRepairState(str, enum.Enum):
     REBUILT = 'rebuilt'
     INTACT = 'intact'
@@ -185,6 +191,7 @@ ENUMS = (
     MissingPart,
     HeaderDamageKind,
     Symlinks,
+    VolumeStart,
     VolumeRepairState,
     MappedEventKind,
     MemberFailureKind,
@@ -206,6 +213,7 @@ static ATTRIBUTE_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static TRUNCATED_BLOCK: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static MISSING_PART: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static HEADER_DAMAGE_KIND: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static VOLUME_START: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static VOLUME_REPAIR_STATE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 fn enum_member<'py>(
@@ -451,7 +459,7 @@ impl HeaderDamage {
     }
 }
 
-/// A split member a salvaged volume set leaves out, as part of it is in a volume not given.
+/// A split member left out of a volume set, as part of it is in a volume that isn't read.
 #[pyclass(frozen, module = "rars")]
 #[derive(Debug, Clone)]
 struct IncompleteMember {
@@ -461,7 +469,7 @@ struct IncompleteMember {
     /// The first volume holding part of it, counting the one opened as 0.
     #[pyo3(get)]
     volume_index: usize,
-    missing: &'static str,
+    missing: rars_rs::MissingPart,
 }
 
 impl IncompleteMember {
@@ -474,12 +482,16 @@ impl IncompleteMember {
             filename: String::from_utf8_lossy(&filename).into_owned(),
             orig_filename_bytes: member.name.clone(),
             volume_index: member.volume,
-            missing: match member.missing {
-                rars_rs::MissingPart::Start => "start",
-                rars_rs::MissingPart::End => "end",
-                _ => "both",
-            },
+            missing: member.missing,
         })
+    }
+
+    fn missing_name(&self) -> &'static str {
+        match self.missing {
+            rars_rs::MissingPart::Start => "start",
+            rars_rs::MissingPart::End => "end",
+            _ => "both",
+        }
     }
 }
 
@@ -492,13 +504,15 @@ impl IncompleteMember {
 
     #[getter]
     fn missing<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        enum_member(py, &MISSING_PART, "MissingPart", self.missing)
+        enum_member(py, &MISSING_PART, "MissingPart", self.missing_name())
     }
 
     fn __repr__(&self) -> String {
         format!(
             "IncompleteMember(filename={:?}, volume_index={}, missing={:?})",
-            self.filename, self.volume_index, self.missing
+            self.filename,
+            self.volume_index,
+            self.missing_name()
         )
     }
 }
@@ -1272,8 +1286,7 @@ struct RarFile {
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
     /// As it was opened, which finds a set's later volumes by name beside a path.
     opened: Archive<'static>,
-    /// What a call that needs the volumes after the first reads: `opened`, unless it was given
-    /// others or is to read none.
+    /// What a call that needs the volumes after the first reads: `opened`, unless it was given others.
     set: Archive<'static>,
     /// Where the volumes given at opening are; None if there were none.
     given: Option<VolumePaths>,
@@ -1285,7 +1298,7 @@ struct RarFile {
     password: Option<Vec<u8>>,
     /// The opening options, which listing later volumes reads with too.
     options: Option<ReadOptions>,
-    first_volume_only: bool,
+    start: VolumeStart,
     closed: AtomicBool,
     incomplete: Vec<IncompleteMember>,
     truncation: Option<Truncation>,
@@ -1319,7 +1332,7 @@ impl SetListing {
 }
 
 const ONLY_THIS_VOLUME: &str =
-    "first_volume_only=True reads just the volume given, so it can't be combined with volumes=";
+    "start=\"only_this\" reads just the volume given, so it can't be combined with volumes=";
 
 /// Where the volumes given to a call or at opening are, by index, once they have been asked for.
 #[derive(Clone, Default)]
@@ -1420,7 +1433,7 @@ impl RarFile {
     /// in `incomplete_members`. Every later call delivers a damaged member's
     /// bytes, then reports its error to `on_member_error` or raises it.
     #[new]
-    #[pyo3(signature = (source, mode = "r", *, password = None, options = None, cancellation = None, first_volume_only = false, volumes = None, salvage = false))]
+    #[pyo3(signature = (source, mode = "r", *, password = None, options = None, cancellation = None, start = VolumeStartArg(VolumeStart::Set), volumes = None, salvage = false))]
     #[allow(clippy::too_many_arguments)] // Python keyword arguments.
     fn new(
         py: Python<'_>,
@@ -1429,7 +1442,7 @@ impl RarFile {
         password: Option<&Bound<'_, PyAny>>,
         options: Option<&ReadOptions>,
         cancellation: Option<&CancellationToken>,
-        first_volume_only: bool,
+        start: VolumeStartArg,
         volumes: Option<&Bound<'_, PyAny>>,
         salvage: bool,
     ) -> PyResult<Self> {
@@ -1447,20 +1460,20 @@ impl RarFile {
         let options = call_options.as_ref();
         let password = py_optional_bytes(password)?;
         let cancellation = options.and_then(|options| options.cancellation.as_ref());
-        if first_volume_only && volumes.is_some() {
+        let VolumeStartArg(start) = start;
+        if start == VolumeStart::OnlyThis && volumes.is_some() {
             return Err(PyValueError::new_err(ONLY_THIS_VOLUME));
         }
         let volumes = stored_volumes(volumes, cancellation)?;
-        let start = match &volumes {
-            _ if first_volume_only => VolumeStart::OnlyThis,
-            // They follow the volume given.
+        // Volumes given follow the one given.
+        let opens = match &volumes {
             Some(_) => VolumeStart::Here,
-            None => VolumeStart::Set,
+            None => start,
         };
         let source = archive_input(source, cancellation)?;
-        let read = python_read_options(options, password.clone()).start(start);
+        let read = python_read_options(options, password.clone()).start(opens);
         let archive = open_archive(py, source, read)?;
-        Self::from_opened(py, archive, password, options, first_volume_only, volumes)
+        Self::from_opened(py, archive, password, options, start, volumes)
     }
 
     /// The resolved source encoding for legacy filenames.
@@ -1787,10 +1800,23 @@ impl RarFile {
         self.truncation.clone()
     }
 
-    /// The split members `salvage=True` left out of a volume set, in archive order.
+    /// The split members `salvage=True` or `start="here"` left out of a volume set, in archive order.
     #[getter]
-    fn incomplete_members(&self) -> Vec<IncompleteMember> {
-        self.incomplete.clone()
+    fn incomplete_members(&self, py: Python<'_>) -> PyResult<Vec<IncompleteMember>> {
+        let goes_on = self
+            .incomplete
+            .first()
+            .is_some_and(|cut| cut.missing == rars_rs::MissingPart::Both);
+        if self.salvage || !goes_on {
+            return Ok(self.incomplete.clone());
+        }
+        self.check_open()?;
+        // Only the volumes after the first tell whether they hold the rest.
+        let incomplete = py
+            .detach(|| self.set.incomplete_members())
+            .map_err(|error| self.raise(py, error, self.given.as_ref()))?;
+        let named = |member| IncompleteMember::new(member, self.encoding).map_err(map_error);
+        incomplete.iter().map(named).collect()
     }
 
     /// The damaged headers `salvage=True` read past, in file order. Always
@@ -1886,7 +1912,7 @@ impl RarFile {
                 "an archive opened from bytes or a file object has no volume paths",
             ));
         }
-        if !self.first_volume_only && self.start_volume().is_first_volume() == Some(false) {
+        if self.start == VolumeStart::Set && self.start_volume().is_first_volume() == Some(false) {
             return Err(PyValueError::new_err(
                 "volume_paths names a set's volumes from its first volume, and this is a later one",
             ));
@@ -1951,10 +1977,15 @@ impl RarFile {
         self.set.close_files();
     }
 
-    /// Whether the archive was opened with `first_volume_only=True`.
+    /// Which volumes it reads, as it was opened.
     #[getter]
-    fn first_volume_only(&self) -> bool {
-        self.first_volume_only
+    fn start<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let value = match self.start {
+            VolumeStart::Here => "here",
+            VolumeStart::OnlyThis => "only_this",
+            _ => "set",
+        };
+        enum_member(py, &VOLUME_START, "VolumeStart", value)
     }
 
     #[getter]
@@ -2018,7 +2049,7 @@ impl RarFile {
         cancellation: Option<&CancellationToken>,
         new_volumes: bool,
     ) -> PyResult<Option<ReadOptions>> {
-        if new_volumes && self.first_volume_only {
+        if new_volumes && self.start == VolumeStart::OnlyThis {
             return Err(PyValueError::new_err(ONLY_THIS_VOLUME));
         }
         let defaults = self.options.as_ref().map(ReadOptions::policies);
@@ -2137,8 +2168,8 @@ impl RarFile {
 
     /// `given` is where the volumes given to the call are, if any were.
     fn raise(&self, py: Python<'_>, error: rars_rs::Error, given: Option<&VolumePaths>) -> PyErr {
-        if self.first_volume_only && error.volume_index() > Some(0) {
-            return map_error_with(error, "; first_volume_only=True reads no other");
+        if self.start == VolumeStart::OnlyThis && error.volume_index() > Some(0) {
+            return map_error_with(error, "; start=\"only_this\" reads no other");
         }
         raise_from(py, error, &self.set, given)
     }
@@ -2196,9 +2227,9 @@ impl RarFile {
         options: rars_rs::ReadOptions<'static>,
     ) -> PyResult<Vec<rars_rs::ParsedFile>> {
         let is_volume = self.start_volume().is_volume();
-        if is_volume && self.first_volume_only {
+        if is_volume && self.start == VolumeStart::OnlyThis {
             return Err(PyValueError::new_err(
-                "a RarFile opened with first_volume_only=True cannot rewrite its volume set; open it without first_volume_only",
+                "a RarFile opened with start=\"only_this\" cannot rewrite its volume set; open it without that",
             ));
         }
         let (archive, given) = self.set_with(volumes.filter(|_| is_volume), true, None)?;
@@ -2210,7 +2241,7 @@ impl RarFile {
     /// Bytes alone can't find the rest of a set, so only the first volume is listed.
     fn lists_later_volumes(&self) -> bool {
         self.start_volume().is_volume()
-            && !self.first_volume_only
+            && self.start != VolumeStart::OnlyThis
             && (self.has_path() || self.given.is_some() || self.salvage)
     }
 
@@ -2370,21 +2401,21 @@ impl RarFile {
         Ok(names.raw.get(name.as_slice()).copied())
     }
 
-    /// A set listed from its first volume alone can't find members that start later.
+    /// A set listed from one volume alone can't find members that start later.
     fn not_found(&self, name: String) -> PyErr {
         if !self.start_volume().is_volume() || self.whole.get().is_some() {
             return PyKeyError::new_err(name);
         }
-        if self.first_volume_only {
+        if self.start == VolumeStart::OnlyThis {
             return PyKeyError::new_err(format!(
-                "{name} is not in this volume, and first_volume_only=True reads no other"
+                "{name} is not in this volume, and start=\"only_this\" reads no other"
             ));
         }
         if self.has_path() || self.given.is_some() {
             return PyKeyError::new_err(name);
         }
         PyKeyError::new_err(format!(
-            "{name} is not in the first volume; an archive opened from bytes or a file object lists its later volumes only when given them as volumes="
+            "{name} is not in the volume given; an archive opened from bytes or a file object lists its later volumes only when given them as volumes="
         ))
     }
 
@@ -2393,13 +2424,13 @@ impl RarFile {
         opened: Archive<'static>,
         password: Option<Vec<u8>>,
         settings: Option<&ReadOptions>,
-        first_volume_only: bool,
+        start: VolumeStart,
         volumes: Option<Py<PyTuple>>,
     ) -> PyResult<Self> {
         let salvage = settings.is_some_and(|settings| settings.salvage);
         let volume = opened.start_volume();
-        let first = if volume.is_volume() && !first_volume_only {
-            opened.alone()
+        let first = if volume.is_volume() && start != VolumeStart::OnlyThis {
+            opened.alone(start)
         } else {
             opened.clone()
         };
@@ -2457,7 +2488,7 @@ impl RarFile {
             whole: OnceLock::new(),
             password,
             options,
-            first_volume_only,
+            start,
             closed: AtomicBool::new(false),
             incomplete,
             truncation: truncation.map(|(volume, cut)| Truncation::new(&cut, volume)),
@@ -2866,7 +2897,7 @@ impl RarBuilder {
                     password,
                     options,
                     cancellation,
-                    false,
+                    VolumeStartArg(VolumeStart::Set),
                     None,
                     false,
                 )?;
@@ -3401,7 +3432,8 @@ fn check_password(
             let archive = py
                 .detach(|| Archive::from_parsed(archive, read))
                 .map_err(|error| raise_unopened(py, error, path.as_deref()))?;
-            let file = RarFile::from_opened(py, archive, password, options, false, None)?;
+            let file =
+                RarFile::from_opened(py, archive, password, options, VolumeStart::Set, None)?;
             Py::new(py, file)
         })
         .transpose()?;
@@ -3702,6 +3734,7 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "MissingPart",
         "HeaderDamageKind",
         "Symlinks",
+        "VolumeStart",
         "VolumeRepairState",
         "MappedEventKind",
         "MemberFailureKind",
@@ -3996,6 +4029,27 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Symlinks {
             ))),
             Err(_) => Err(pyo3::exceptions::PyTypeError::new_err(
                 "symlinks must be \"inside\", \"all\" or \"skip\"",
+            )),
+        }
+    }
+}
+
+/// `"set"`, `"here"` or `"only_this"`, or a `VolumeStart` member, as `RarFile` accepts it.
+struct VolumeStartArg(VolumeStart);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for VolumeStartArg {
+    type Error = PyErr;
+
+    fn extract(value: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        match value.extract::<&str>() {
+            Ok("set") => Ok(Self(VolumeStart::Set)),
+            Ok("here") => Ok(Self(VolumeStart::Here)),
+            Ok("only_this") => Ok(Self(VolumeStart::OnlyThis)),
+            Ok(other) => Err(PyValueError::new_err(format!(
+                "start must be \"set\", \"here\" or \"only_this\", not {other:?}"
+            ))),
+            Err(_) => Err(pyo3::exceptions::PyTypeError::new_err(
+                "start must be \"set\", \"here\" or \"only_this\"",
             )),
         }
     }
@@ -4504,7 +4558,7 @@ mod tests {
         options: Option<&ReadOptions>,
     ) -> RarFile {
         let password = password.map(<[u8]>::to_vec);
-        RarFile::from_opened(py, archive, password, options, false, None).unwrap()
+        RarFile::from_opened(py, archive, password, options, VolumeStart::Set, None).unwrap()
     }
 
     fn open_set(py: Python<'_>, first: PathBuf, options: &ReadOptions) -> RarFile {
