@@ -139,3 +139,84 @@ assert.deepEqual(quotaRequests, [["test", { maxReaderWorkspaceBytes: 8192n, allo
 await assert.rejects(quotaArchive.test({ allowRar3VmPrograms: 1 }),
   (error) => error.code === "INVALID_OPTION");
 console.log("npm reader workspace forwarding checks passed");
+
+// Each call takes the options its types document, and refuses any other name before any work.
+{
+  const requests = [];
+  const { RarArchive, RarWriter, checkPassword, repair, repairVolumes } = createApi({
+    prepareArchiveSources: async (input) => [input],
+    prepareEntryData: (data) => data,
+    prepareOutputPath: (output) => output,
+    volumeFeed: () => ({ close() {} }),
+    setErrorFactory() {},
+    request: async (operation, payload, options) => {
+      requests.push([operation, options]);
+      return {
+        entries: [{ index: 0, name: "a", nameBytes: new Uint8Array([97]), isLink: true }],
+        names: [], ids: [], written: ["out/a"], skipped: [], undetermined: [], opens: true, correct: 0,
+      };
+    },
+  });
+  const data = new Uint8Array();
+  const archive = await RarArchive.open(data, { salvage: true });
+  const [entry] = archive.entries;
+  const writer = new RarWriter().add("a", data);
+  const set = new RarWriter({ volumeSize: 1000 }).add("a", data);
+  const signal = new AbortController().signal;
+  const call = { signal, onProgress() {} };
+  const operation = { ...call, password: "pw" };
+  const read = {
+    ...operation, legacyNameEncoding: "cp437", maxHeaderCount: 1, maxHeaderBytes: 1,
+    maxMemberOutputBytes: 1, maxTotalOutputBytes: 1, maxReaderWorkspaceBytes: 1,
+    maxRar50DictionaryBytes: 1, maxRar50BufferedMemberBytes: 1, allowRar3VmPrograms: true, salvage: true,
+  };
+  const onMemberError = () => {};
+  const extract = {
+    ...read, overwrite: "rename", flatten: true, restoreTimes: false, restoreModes: false, symlinks: "all",
+  };
+  const target = { ...call, output: "out", overwrite: true };
+  const times = { mtime: 1, atime: 1, birthtime: 1, mode: 0o644, comment: "note" };
+  const calls = [
+    ["RarArchive.open", (options) => RarArchive.open(data, options), { ...read, firstVolumeOnly: true }],
+    ["entry.bytes", (options) => entry.bytes(options), { ...read, onMemberError }],
+    ["entry.readLink", (options) => entry.readLink(options), read],
+    ["entry.readComment", (options) => entry.readComment(options), read],
+    ["entry.extract", (options) => entry.extract("out", options), extract],
+    ["archive.readMany", (options) => archive.readMany([entry], options), { ...read, onMemberError }],
+    ["archive.extractAll", (options) => archive.extractAll("out", options), { ...extract, members: [entry] }],
+    ["archive.extractAll", (options) => archive.extractAll("out", options),
+      { ...extract, onMemberError, keepBroken: true }],
+    ["archive.readComment", (options) => archive.readComment(options), read],
+    ["archive.test", (options) => archive.test(options), { ...read, onMemberError }],
+    ["RarWriter.fromArchive", (options) => RarWriter.fromArchive(archive, options),
+      { ...read, preserve: false, maxStagedBytes: 1 }],
+    ["writer.bytes", async (options) => writer.bytes(options), operation],
+    ["writer.volumes", async (options) => set.volumes(options), operation],
+    ["writer.writeTo", async (options) => writer.writeTo("out.rar", options), { ...operation, overwrite: true }],
+    ["checkPassword", (options) => checkPassword(data, ["pw"], options), { ...read, allowTruncated: true }],
+    ["repair", (options) => repair(data, options), { ...target, password: "pw" }],
+    ["repairVolumes", (options) => repairVolumes([data], options), target],
+    ["writer.add", async (options) => new RarWriter().add("b", data, options), times],
+    ["writer.addDirectory", async (options) => new RarWriter().addDirectory("b", options), times],
+    ["writer.addSymlink", async (options) => new RarWriter().addSymlink("b", "a", options),
+      { ...times, targetIsDirectory: true }],
+  ];
+  for (const [name, run, documented] of calls) {
+    await run(documented);
+    await run();
+    requests.length = 0;
+    for (const unknown of ["maxTotalOutputByte", "threads"]) {
+      await assert.rejects(run({ [unknown]: 1 }),
+        (error) => error instanceof TypeError && error.message.includes(JSON.stringify(unknown)), name);
+    }
+    assert.deepEqual(requests, [], name);
+  }
+  const fed = await RarArchive.open(data);
+  const volumes = [data];
+  await fed.test({ volumes });
+  await fed.extractAll("out", { volumes });
+  // An option of another call is unknown too.
+  await assert.rejects(archive.readMany([entry], { overwrite: true }), TypeError);
+  await assert.rejects(repairVolumes([data], { password: "pw" }), TypeError);
+}
+console.log("npm unknown option checks passed");

@@ -4,10 +4,49 @@ const ARCHIVE_VERSIONS = Object.freeze([
 ]);
 
 // Unknown keys are refused, so a misspelt or renamed setting can't be silently ignored.
+function refuseUnknown(options, known, kind, renamed = {}) {
+  for (const key of Object.keys(options)) {
+    if (!known.includes(key)) {
+      throw new TypeError(`unknown ${kind} option ${JSON.stringify(key)}`
+        + (Object.hasOwn(renamed, key) ? `; it is now called ${renamed[key]}` : ""));
+    }
+  }
+}
+
 const WRITER_OPTIONS = Object.freeze([
   "version", "level", "solid", "password", "encryptHeaders", "blake2sp", "comment",
   "recoveryPercent", "memoryLimit", "volumeSize",
 ]);
+
+const ENTRY_OPTIONS = Object.freeze(["mtime", "atime", "birthtime", "mode", "comment"]);
+const SYMLINK_OPTIONS = Object.freeze([...ENTRY_OPTIONS, "targetIsDirectory"]);
+
+const LIMIT_OPTIONS = Object.freeze([
+  "maxHeaderCount", "maxHeaderBytes", "maxMemberOutputBytes", "maxTotalOutputBytes",
+  "maxReaderWorkspaceBytes", "maxRar50DictionaryBytes", "maxRar50BufferedMemberBytes",
+]);
+
+const CALL_OPTIONS = Object.freeze(["signal", "onProgress"]);
+const OPERATION_OPTIONS = Object.freeze([...CALL_OPTIONS, "password"]);
+// `salvage` belongs to open(), but a call may repeat the archive's own setting.
+const READ_OPTIONS = Object.freeze([
+  ...OPERATION_OPTIONS, ...LIMIT_OPTIONS, "legacyNameEncoding", "allowRar3VmPrograms", "salvage",
+]);
+const READ_MEMBERS_OPTIONS = Object.freeze([...READ_OPTIONS, "onMemberError"]);
+// extractAll() says why `onMemberError`, and so `keepBroken`, can't be used for one entry.
+const EXTRACT_ENTRY_OPTIONS = Object.freeze([
+  ...READ_MEMBERS_OPTIONS, "keepBroken", "overwrite", "flatten", "restoreTimes", "restoreModes", "symlinks",
+]);
+const EXTRACT_ALL_OPTIONS = Object.freeze([
+  ...EXTRACT_ENTRY_OPTIONS, "members", "volumes",
+]);
+const TEST_OPTIONS = Object.freeze([...READ_MEMBERS_OPTIONS, "volumes"]);
+const OPEN_OPTIONS = Object.freeze([...READ_OPTIONS, "firstVolumeOnly"]);
+const FROM_ARCHIVE_OPTIONS = Object.freeze([...READ_OPTIONS, "preserve", "maxStagedBytes"]);
+const WRITE_TO_OPTIONS = Object.freeze([...OPERATION_OPTIONS, "overwrite"]);
+const CHECK_PASSWORD_OPTIONS = Object.freeze([...READ_OPTIONS, "allowTruncated"]);
+const REPAIR_OPTIONS = Object.freeze([...OPERATION_OPTIONS, "output", "overwrite"]);
+const REPAIR_VOLUMES_OPTIONS = Object.freeze([...CALL_OPTIONS, "output", "overwrite"]);
 
 export function createApi(runtime) {
   class RarError extends Error {
@@ -23,11 +62,13 @@ export function createApi(runtime) {
     if (value._closed) throw new RarError("CLOSED", "the RAR object is closed");
   }
 
-  function operationOptions(options) {
+  /** A call's options, refusing any whose name isn't one of `known`. */
+  function operationOptions(options, known) {
     if (options == null) return {};
     if (typeof options !== "object") {
       throw new TypeError("operation options must be an object");
     }
+    refuseUnknown(options, known, "operation");
     return options;
   }
 
@@ -43,7 +84,7 @@ export function createApi(runtime) {
       }
       limits.legacyNameEncoding = encoding;
     }
-    for (const key of ["maxHeaderCount", "maxHeaderBytes", "maxMemberOutputBytes", "maxTotalOutputBytes", "maxReaderWorkspaceBytes", "maxRar50DictionaryBytes", "maxRar50BufferedMemberBytes"]) {
+    for (const key of LIMIT_OPTIONS) {
       const value = options[key];
       if (value == null) continue;
       if (!(typeof value === "number" && Number.isSafeInteger(value) && value >= 0) &&
@@ -96,7 +137,7 @@ export function createApi(runtime) {
       if (this.isDirectory) {
         throw new RarError("ENTRY_IS_DIRECTORY", `cannot read directory entry: ${this.name}`);
       }
-      const operation = operationOptions(options);
+      const operation = operationOptions(options, READ_MEMBERS_OPTIONS);
       memberErrorCallback(operation);
       return this._archive._request("read", {
         index: this.index,
@@ -110,7 +151,8 @@ export function createApi(runtime) {
       if (this.isDirectory) {
         throw new RarError("ENTRY_IS_DIRECTORY", `cannot extract directory entry as a file: ${this.name}`);
       }
-      const [written] = await this._archive.extractAll(directory, { ...options, members: [this] });
+      const operation = operationOptions(options, EXTRACT_ENTRY_OPTIONS);
+      const [written] = await this._archive.extractAll(directory, { ...operation, members: [this] });
       if (written === undefined) throw new RarError("ENTRY_NOT_FOUND", `${this.name} has no file data`);
       return written;
     }
@@ -119,7 +161,7 @@ export function createApi(runtime) {
     async readLink(options) {
       assertOpen(this._archive);
       if (!this.isLink) throw new RarError("INVALID_OPTION", `${this.name} is not a link`);
-      const operation = operationOptions(options);
+      const operation = operationOptions(options, READ_OPTIONS);
       return this._archive._request("readLink", {
         index: this.index,
         readOptions: this._archive._readOptions(operation),
@@ -130,7 +172,7 @@ export function createApi(runtime) {
     /** The comment attached to this entry, or undefined; Python's member_comment(). */
     async readComment(options) {
       assertOpen(this._archive);
-      const operation = operationOptions(options);
+      const operation = operationOptions(options, READ_OPTIONS);
       return this._archive._request("readMemberComment", {
         index: this.index,
         readOptions: this._archive._readOptions(operation),
@@ -149,7 +191,7 @@ export function createApi(runtime) {
     }
 
     static async open(input, options) {
-      const operation = operationOptions(options);
+      const operation = operationOptions(options, OPEN_OPTIONS);
       const { firstVolumeOnly } = operation;
       if (firstVolumeOnly != null && typeof firstVolumeOnly !== "boolean") {
         throw new RarError("INVALID_OPTION", "firstVolumeOnly must be a boolean");
@@ -282,7 +324,7 @@ export function createApi(runtime) {
 
     async readMany(members, options) {
       assertOpen(this);
-      const operation = operationOptions(options);
+      const operation = operationOptions(options, READ_MEMBERS_OPTIONS);
       memberErrorCallback(operation);
       const indices = [];
       for (const member of members) {
@@ -315,7 +357,7 @@ export function createApi(runtime) {
      */
     async extractAll(directory, options) {
       assertOpen(this);
-      const operation = operationOptions(options);
+      const operation = operationOptions(options, EXTRACT_ALL_OPTIONS);
       const overwrite = operation.overwrite ?? false;
       if (overwrite !== true && overwrite !== false && overwrite !== "rename") {
         throw new TypeError('overwrite must be true, false or "rename"');
@@ -372,7 +414,7 @@ export function createApi(runtime) {
     }
 
     async readComment(options) {
-      const operation = operationOptions(options);
+      const operation = operationOptions(options, READ_OPTIONS);
       return this._request("readComment", {
         password: operation.password ?? this._password,
         readOptions: this._readOptions(operation),
@@ -380,7 +422,7 @@ export function createApi(runtime) {
     }
 
     async test(options) {
-      const operation = operationOptions(options);
+      const operation = operationOptions(options, TEST_OPTIONS);
       memberErrorCallback(operation);
       await this._withVolumes("test", {
         readOptions: this._readOptions(operation),
@@ -427,13 +469,8 @@ export function createApi(runtime) {
     if (options == null || typeof options !== "object") {
       throw new TypeError("writer options must be an object");
     }
-    for (const key of Object.keys(options)) {
-      if (!WRITER_OPTIONS.includes(key)) {
-        throw new TypeError(`unknown writer option ${JSON.stringify(key)}`
-          + (key === "format" ? "; it is now called version"
-            : key === "maxMemoryBytes" ? "; it is now called memoryLimit" : ""));
-      }
-    }
+    refuseUnknown(options, WRITER_OPTIONS, "writer",
+      { format: "version", maxMemoryBytes: "memoryLimit" });
     const version = options.version ?? "rar50";
     if (!ARCHIVE_VERSIONS.includes(version)) {
       throw new TypeError(`unknown RAR version ${JSON.stringify(version)}; expected one of ${ARCHIVE_VERSIONS.join(", ")}`);
@@ -490,10 +527,11 @@ export function createApi(runtime) {
     return { ...options, version, level };
   }
 
-  function validateEntryOptions(options = {}) {
+  function validateEntryOptions(options = {}, known = ENTRY_OPTIONS) {
     if (options == null || typeof options !== "object") {
       throw new TypeError("entry options must be an object");
     }
+    refuseUnknown(options, known, "entry");
     // As fs.utimes takes them: a Date, or a number of Unix seconds.
     const seconds = (key) => {
       const value = options[key] instanceof Date ? options[key].valueOf() / 1000 : options[key];
@@ -544,7 +582,7 @@ export function createApi(runtime) {
     static async fromArchive(archive, options) {
       if (!(archive instanceof RarArchive)) throw new TypeError("archive must be a RarArchive");
       assertOpen(archive);
-      const operation = operationOptions(options);
+      const operation = operationOptions(options, FROM_ARCHIVE_OPTIONS);
       const preserve = options?.preserve ?? true;
       if (typeof preserve !== "boolean") throw new TypeError("preserve must be a boolean");
       const maxStagedBytes = options?.maxStagedBytes;
@@ -594,7 +632,7 @@ export function createApi(runtime) {
       return this.#queue({
         name: validateName(name), kind: "symlink",
         target: typeof target === "string" ? target : Uint8Array.from(target),
-        options: validateEntryOptions(options),
+        options: validateEntryOptions(options, SYMLINK_OPTIONS),
       });
     }
 
@@ -642,8 +680,9 @@ export function createApi(runtime) {
         typeof entry.name === "string" ? entry.name : Uint8Array.from(entry.name));
     }
 
-    _build(operation, extra, options) {
+    _build(operation, extra, options, known = OPERATION_OPTIONS) {
       assertOpen(this);
+      const call = operationOptions(options, known);
       if (this._entries.length === 0) {
         return Promise.reject(new RarError("INVALID_OPTION", "the writer has no entries"));
       }
@@ -652,7 +691,7 @@ export function createApi(runtime) {
         entries: this._entries.slice(),
         rewrite: this._rewrite,
         ...extra,
-      }, operationOptions(options));
+      }, call);
     }
 
     bytes(options) {
@@ -676,7 +715,7 @@ export function createApi(runtime) {
     writeTo(path, options) {
       const overwrite = options?.overwrite ?? false;
       if (typeof overwrite !== "boolean") throw new TypeError("overwrite must be a boolean");
-      return this._build("writeTo", { path: runtime.prepareOutputPath(path), overwrite }, options);
+      return this._build("writeTo", { path: runtime.prepareOutputPath(path), overwrite }, options, WRITE_TO_OPTIONS);
     }
 
     close() {
@@ -694,8 +733,9 @@ export function createApi(runtime) {
    * candidate opened them, or when `allowTruncated` let a volume cut short through.
    */
   async function checkPassword(input, candidates, options) {
-    const operation = operationOptions(options);
-    const allowTruncated = operation.allowTruncated ?? false;
+    const operation = operationOptions(options, CHECK_PASSWORD_OPTIONS);
+    const { allowTruncated: truncated, ...opening } = operation;
+    const allowTruncated = truncated ?? false;
     if (typeof allowTruncated !== "boolean") throw new TypeError("allowTruncated must be a boolean");
     const list = Array.from(candidates);
     for (const candidate of list) {
@@ -709,7 +749,7 @@ export function createApi(runtime) {
     }, operation);
     const correct = found.correct === undefined ? undefined : list[found.correct];
     const archive = found.opens
-      ? await RarArchive.open(input, { ...operation, password: correct })
+      ? await RarArchive.open(input, { ...opening, password: correct })
       : undefined;
     return {
       correct,
@@ -737,7 +777,7 @@ export function createApi(runtime) {
 
   /** With `output` (Node), the repaired archive is written there and `data` is undefined. */
   async function repair(input, options) {
-    const operation = operationOptions(options);
+    const operation = operationOptions(options, REPAIR_OPTIONS);
     const overwrite = operation.overwrite ?? false;
     if (typeof overwrite !== "boolean") throw new TypeError("overwrite must be a boolean");
     const output = operation.output == null ? undefined : runtime.prepareOutputPath(operation.output);
@@ -755,7 +795,7 @@ export function createApi(runtime) {
 
   /** With `output` (Node), a directory, the volumes are written there and carry no `data`. */
   async function repairVolumes(inputs, options) {
-    const operation = operationOptions(options);
+    const operation = operationOptions(options, REPAIR_VOLUMES_OPTIONS);
     const overwrite = operation.overwrite ?? false;
     if (typeof overwrite !== "boolean") throw new TypeError("overwrite must be a boolean");
     const output = operation.output == null ? undefined : runtime.prepareOutputPath(operation.output);
