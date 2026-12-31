@@ -259,7 +259,7 @@ mod tests {
     #[test]
     fn a_volume_that_cannot_be_tied_to_the_set_is_refused() {
         let version = ArchiveVersion::Rar50;
-        let part = |root: &Path, index: usize| root.join(format!("set.part{index:02}.rar"));
+        let part = |root: &Path, index: usize| root.join(format!("set.part{index}.rar"));
         let refused = |root: &Path, total: usize, path: &Path| {
             let before = names(root);
             let error = leftovers(&root.join("set.rar"), version, total)
@@ -297,7 +297,7 @@ mod tests {
 
         // A set numbered to another width is not replaced by this one.
         let root = set("old-volumes-width");
-        let other = root.join("set.part3.rar");
+        let other = root.join("set.part03.rar");
         fs::copy(part(&root, 3), &other).unwrap();
         refused(&root, 9, &other);
     }

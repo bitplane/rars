@@ -91,14 +91,14 @@ mod tests {
     fn generated_volume_names_observe_format_boundaries() {
         let first = Path::new("dir/set.rar");
         for (input, expected) in [
-            ("set.RAR", "set.part01.RAR"),
-            ("set.Rar", "set.part01.Rar"),
-            ("set.PART009.RAR", "set.part01.RAR"),
-            ("set.part.rar", "set.part.part01.rar"),
-            ("set.partx.rar", "set.partx.part01.rar"),
-            ("set", "set.part01.rar"),
-            ("set.bin", "set.bin.part01.rar"),
-            ("set.part2.part3.rar", "set.part2.part01.rar"),
+            ("set.RAR", "set.part1.RAR"),
+            ("set.Rar", "set.part1.Rar"),
+            ("set.PART009.RAR", "set.part001.RAR"),
+            ("set.part.rar", "set.part.part1.rar"),
+            ("set.partx.rar", "set.partx.part1.rar"),
+            ("set", "set.part1.rar"),
+            ("set.bin", "set.bin.part1.rar"),
+            ("set.part2.part3.rar", "set.part2.part1.rar"),
         ] {
             assert_eq!(
                 volume_name::for_writing(Path::new(input), VolumeNaming::Part, 0, 2).unwrap(),

@@ -25,7 +25,7 @@ def test_write_returns_every_file_it_wrote(tmp_path):
         split.to_bytes()
     paths = split.write(tmp_path / "set.rar")
     assert len(paths) > 1
-    assert paths[0] == tmp_path / "set.part01.rar"
+    assert paths[0] == tmp_path / "set.part1.rar"
     assert sorted(tmp_path.iterdir()) == paths
     whole = rars.RarBuilder(level=0)
     whole.add_bytes(b"payload", "file.txt")

@@ -261,7 +261,7 @@ fn volume_sets_are_refused_and_left_alone() {
             .output()
             .unwrap(),
     );
-    let first = root.join("set.part01.rar");
+    let first = root.join("set.part1.rar");
     let before = fs::read(&first).unwrap();
     let output = delete(&first, &["small"]);
     assert_eq!(output.status.code(), Some(1));

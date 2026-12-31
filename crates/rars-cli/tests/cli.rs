@@ -2283,7 +2283,7 @@ fn a_volume_set_is_replaced_only_when_asked_and_then_whole() {
     for (format, first) in [
         ("rar14", "set.rar"),
         ("rar29", "set.rar"),
-        ("rar50", "set.part01.rar"),
+        ("rar50", "set.part1.rar"),
     ] {
         let root = scratch("overwrite-volume-set");
         let set = root.join("set");
@@ -3638,7 +3638,7 @@ fn creates_rar50_header_encrypted_recovery_volumes() {
 
     let mut parts = Vec::new();
     for index in 1.. {
-        let path = dir.join(format!("split.part{index:02}.rar"));
+        let path = dir.join(format!("split.part{index}.rar"));
         if !path.exists() {
             break;
         }
@@ -3733,13 +3733,13 @@ impl Drop for RowGuard {
 }
 
 /// The archive and, for a set, its later volumes in order: `.rNN` after a
-/// legacy first volume, `.partNN.rar` for RAR 5.
+/// legacy first volume, `.partN.rar` for RAR 5.
 fn created_volumes(archive: &Path) -> Vec<PathBuf> {
     let dir = archive.parent().unwrap();
     let stem = archive.file_stem().unwrap().to_str().unwrap();
-    let part = |index: usize| dir.join(format!("{stem}.part{index:02}.rar"));
-    if part(1).exists() {
-        return (1..).map(part).take_while(|path| path.exists()).collect();
+    let first = dir.join(format!("{stem}.part1.rar"));
+    if first.exists() {
+        return rars::volume_name::find_set(&first);
     }
     let mut volumes = vec![archive.to_path_buf()];
     volumes.extend(
@@ -4547,8 +4547,8 @@ fn creates_rar50_multivolume_archives_that_can_be_tested() {
                 let create = stderr(&created.create);
                 let count = format!("created {} volumes:", created.volumes.len());
                 assert!(create.contains(&count), "{create}");
-                assert!(create.contains("created.part01.rar"), "{create}");
-                assert!(create.contains("created.part02.rar"), "{create}");
+                assert!(create.contains("created.part1.rar"), "{create}");
+                assert!(create.contains("created.part2.rar"), "{create}");
                 // The first volume alone finds the rest.
                 let first = run(rars().arg("test").arg(&created.volumes[0]));
                 assert!(stdout(&first).contains("OK payload.txt"));
@@ -5323,7 +5323,7 @@ fn add_base_dir_stores_relative_names_in_volume_sets() {
     fs::write(source.join("dir/file.txt"), &payload).unwrap();
 
     for (format, first, second) in [
-        ("rar50", "rar50.part01.rar", "rar50.part02.rar"),
+        ("rar50", "rar50.part1.rar", "rar50.part2.rar"),
         ("rar29", "rar29.rar", "rar29.r00"),
     ] {
         let create = rars()
@@ -5465,8 +5465,8 @@ fn modern_volumes_preserve_empty_directories_alongside_split_files() {
             .output()
             .unwrap();
         assert!(add.status.success(), "{format}: {}", stderr(&add));
-        let first = dir.join(format!("tree-{format}.part01.rar"));
-        assert!(dir.join(format!("tree-{format}.part02.rar")).is_file());
+        let first = dir.join(format!("tree-{format}.part1.rar"));
+        assert!(dir.join(format!("tree-{format}.part2.rar")).is_file());
         let out = dir.join(format!("{format}-out"));
         let extract = rars().arg("x").arg(&first).arg(&out).output().unwrap();
         assert!(extract.status.success(), "{format}: {}", stderr(&extract));
@@ -5558,7 +5558,7 @@ fn a_volume_set_can_hold_nothing_but_empty_files_and_directories() {
                 .unwrap();
             assert!(add.status.success(), "{case}: {}", stderr(&add));
             let first = match format {
-                "rar50" => dir.join(format!("{case}.part01.rar")),
+                "rar50" => dir.join(format!("{case}.part1.rar")),
                 _ => archive,
             };
             let out = dir.join(format!("{case}-out"));
@@ -5601,7 +5601,7 @@ fn partial_set_fixture(root: &Path, format: &str) -> (Vec<PathBuf>, Vec<(String,
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.is_file())
         .collect();
-    // set.rar, set.r00, ... and set.part01.rar, ... both sort by name once
+    // set.rar, set.r00, ... and set.part1.rar, ... both sort by name once
     // the old-style first volume goes first.
     volumes.sort_by_key(|path| {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -7265,9 +7265,9 @@ fn native_filename_encrypted_volume_round_trip() {
         assert!(add.status.success(), "{format}: {}", stderr(&add));
         let first = if format == "rar50" {
             root.join(OsStr::from_bytes(if raw_names {
-                b"archive-\xff.part01.rar"
+                b"archive-\xff.part1.rar"
             } else {
-                "archive-日本語.part01.rar".as_bytes()
+                "archive-日本語.part1.rar".as_bytes()
             }))
         } else {
             archive
@@ -7581,14 +7581,14 @@ fn custom_rar3_vm_programs_need_the_allow_flag() {
 #[test]
 fn volume_names_follow_the_case_of_the_first_volume() {
     // RAR names the volumes after SPLIT.RAR SPLIT.R00, SPLIT.R01, and new-style
-    // ones SPLIT.part01.RAR. On a case-sensitive filesystem unrar looks for
+    // ones SPLIT.part1.RAR. On a case-sensitive filesystem unrar looks for
     // exactly those names, so lowercase ones broke the set.
     let dir = scratch("volume-name-case");
     let source = dir.join("noise.bin");
     fs::write(&source, deterministic_noise(1500)).unwrap();
     for (format, first, later) in [
         ("rar29", "SPLIT.RAR", "SPLIT.R00"),
-        ("rar50", "SPLIT.RAR", "SPLIT.part02.RAR"),
+        ("rar50", "SPLIT.RAR", "SPLIT.part2.RAR"),
     ] {
         let out = dir.join(format);
         fs::create_dir_all(&out).unwrap();
@@ -7611,7 +7611,7 @@ fn volume_names_follow_the_case_of_the_first_volume() {
             "{format}: {names:?}"
         );
         let first_path = if format == "rar50" {
-            out.join("SPLIT.part01.RAR")
+            out.join("SPLIT.part1.RAR")
         } else {
             out.join(first)
         };

@@ -137,7 +137,7 @@ try {
   {
     const directory = path.join(temporary, "rar50-upper");
     const actual = await writeVolumes(directory, "archive.RAR", 2, "rar50");
-    assert.deepEqual(actual, [1, 2].map((index) => path.join(directory, `archive.part0${index}.RAR`)));
+    assert.deepEqual(actual, [1, 2].map((index) => path.join(directory, `archive.part${index}.RAR`)));
   }
 
   // RAR 4 rolls .r99 on to .s00, and so on up to .z99.

@@ -224,7 +224,7 @@ fn a_signal_at_a_question_ends_the_run_and_removes_what_is_staged() {
         .current_dir(&root));
     for signal in signals() {
         let mut child = Command::new(UNRARS)
-            .args(["x", "-vp", "set.part01.rar", "out/"])
+            .args(["x", "-vp", "set.part1.rar", "out/"])
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
