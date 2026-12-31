@@ -2737,7 +2737,7 @@ impl State {
         restore_output_metadata(&[ExtractedOutput {
             path: path.clone(),
             ..output
-        }])?;
+        }]);
         Ok(Some(path))
     }
 
@@ -2790,7 +2790,7 @@ impl State {
         if !completes(self) {
             return Ok(());
         }
-        restore_output_metadata(&self.directories)?;
+        restore_output_metadata(&self.directories);
         // Completing brings back no journal that closing has deleted.
         self.phase = match self.phase {
             Phase::Removed => Phase::Released,

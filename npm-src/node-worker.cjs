@@ -55,6 +55,11 @@ function sameEntry(left, right) {
   return !(names.includes(first) && names.includes(second));
 }
 
+// Some drives refuse to set times or modes, which costs a file nothing else.
+function whereAllowed(set) {
+  try { set(); } catch {}
+}
+
 // Gives `source` the name `target` as well, only where nothing is, so a file that appears
 // meanwhile survives: EEXIST. A filesystem without hard links gets an exclusive copy, which
 // keeps that guarantee, and carries the times itself as copying doesn't. Returns whether it linked.
@@ -68,8 +73,7 @@ function linkOrCopy(source, target) {
   }
   fsSync.copyFileSync(source, target, fsSync.constants.COPYFILE_EXCL);
   const { atimeMs, mtimeMs } = fsSync.statSync(source);
-  // Published already, so a mount that refuses to set times doesn't fail it.
-  try { fsSync.utimesSync(target, atimeMs / 1000, mtimeMs / 1000); } catch {}
+  whereAllowed(() => fsSync.utimesSync(target, atimeMs / 1000, mtimeMs / 1000));
   return false;
 }
 
@@ -292,7 +296,7 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
     if (!restoreTimes || mtime === undefined) return;
     // utimesSync takes a negative number for the current time, but not a Date before 1970.
     const time = mtime < 0 ? new Date(mtime * 1000) : mtime;
-    fsSync.utimesSync(file, time, time);
+    whereAllowed(() => fsSync.utimesSync(file, time, time));
   }
   function publish(temporary, target) {
     if (overwrite === true) {
@@ -332,7 +336,8 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
         if (entry.link.kind === "copy" && mode !== undefined) {
           if (entry.modeEarly) {
             const descriptor = fsSync.openSync(placed, "r+");
-            try { fsSync.fchmodSync(descriptor, mode); } finally { fsSync.closeSync(descriptor); }
+            whereAllowed(() => fsSync.fchmodSync(descriptor, mode));
+            fsSync.closeSync(descriptor);
           } else {
             lateModes.set(placed, mode);
           }
@@ -352,7 +357,9 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
         const descriptor = fsSync.openSync(temporary, "wx");
         try {
           fsSync.writeFileSync(descriptor, bytes);
-          if (mode !== undefined && entry.modeEarly) fsSync.fchmodSync(descriptor, mode);
+          if (mode !== undefined && entry.modeEarly) {
+            whereAllowed(() => fsSync.fchmodSync(descriptor, mode));
+          }
         } finally {
           fsSync.closeSync(descriptor);
         }
@@ -399,9 +406,9 @@ function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }
       const depth = (directory) => directory.split(path.sep).length;
       directories.sort(([left], [right]) => depth(right) - depth(left));
       for (const [target, mtime] of directories) setTime(target, mtime);
-      for (const [file, mode] of lateModes) fsSync.chmodSync(file, mode);
+      for (const [file, mode] of lateModes) whereAllowed(() => fsSync.chmodSync(file, mode));
       for (const [target, , mode] of directories) {
-        if (mode !== undefined) fsSync.chmodSync(target, mode & kept);
+        if (mode !== undefined) whereAllowed(() => fsSync.chmodSync(target, mode & kept));
       }
       return { written: [...written], skipped };
     },

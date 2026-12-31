@@ -87,7 +87,8 @@ impl PathModes {
         }
     }
 
-    pub fn restore(mut self) -> std::io::Result<()> {
+    /// Sets the recorded modes, and returns those it can't.
+    pub fn restore(mut self) -> Vec<(PathBuf, std::io::Error)> {
         self.learn_directory_bits();
         let kept = self.directory_bits.unwrap_or(0o777);
         self.directories
@@ -97,11 +98,13 @@ impl PathModes {
             .directories
             .iter()
             .map(|(path, mode)| (path, mode & kept));
-        let mut restored = Ok(());
-        for (path, mode) in files.chain(directories) {
-            restored = restored.and(set_mode(path, mode));
-        }
-        restored
+        files
+            .chain(directories)
+            .filter_map(|(path, mode)| {
+                let error = set_mode(path, mode).err()?;
+                Some((path.clone(), error))
+            })
+            .collect()
     }
 }
 
@@ -141,6 +144,8 @@ fn kept_directory_bits(_parent: &Path) -> std::io::Result<u32> {
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(test)]
+    refuse_mode(mode)?;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
@@ -149,9 +154,23 @@ fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Refused in tests, as a drive can refuse any mode.
+#[cfg(all(test, unix))]
+pub(crate) const REFUSED_MODE: u32 = 0o427;
+
+#[cfg(all(test, unix))]
+pub(crate) fn refuse_mode(mode: u32) -> std::io::Result<()> {
+    if mode == REFUSED_MODE {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub fn set_file_mode(file: &fs::File, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(test)]
+    refuse_mode(mode)?;
     file.set_permissions(fs::Permissions::from_mode(mode))
 }
 
@@ -229,6 +248,8 @@ impl CreatedModes {
     }
     /// Gives `file`, created here with the permission bits `mode`, exactly those bits.
     pub fn apply(&self, file: &fs::File, mode: u32) -> std::io::Result<()> {
+        #[cfg(all(test, unix))]
+        refuse_mode(mode)?;
         if self.kept(file, mode) {
             return Ok(());
         }
@@ -315,7 +336,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
             let mut modes = PathModes::default();
             modes.record(path.clone(), &meta(source, attr, directory));
-            modes.restore().unwrap();
+            assert!(modes.restore().is_empty());
             assert_eq!(
                 fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                 expected
@@ -352,7 +373,7 @@ mod tests {
             }
             modes.record(path, &meta(AttrSource::Unix, attr, directory));
         }
-        modes.restore().unwrap();
+        assert!(modes.restore().is_empty());
         for (name, expected) in [
             ("d777", kept),
             ("d1777", kept),

@@ -443,7 +443,7 @@ impl PublishState {
         let modes = &mut self.in_place_modes;
         let set = (|| {
             if let Some(modified) = modified {
-                file.set_modified(modified)?;
+                crate::output_times::set_file_time(file, modified)?;
             }
             if let Some(mode) = mode {
                 // Created with its mode, it keeps it unless the umask or the
@@ -520,12 +520,14 @@ impl PublishState {
         if !staged.closed.created.load(Ordering::Acquire) {
             return Err(crate::output_tree::never_created().into());
         }
-        let early = output::early_file_metadata(output);
-        if let (Some((modified, mode)), false) =
-            (early, staged.closed.early_set.load(Ordering::Acquire))
-        {
-            staged.dir.set_metadata(&staged.name, modified, mode)?;
-        }
+        // Refused here, they are left for the end, which says so.
+        let early_set = output::early_file_metadata(output).is_some_and(|(modified, mode)| {
+            staged.closed.early_set.load(Ordering::Acquire)
+                || staged
+                    .dir
+                    .set_metadata(&staged.name, modified, mode)
+                    .is_ok()
+        });
         let published = staged
             .dir
             .publish(
@@ -560,7 +562,7 @@ impl PublishState {
         }
         output.path = published;
         // Set on the staged file, which keeps them through the rename.
-        output.restore_metadata &= early.is_none();
+        output.restore_metadata &= !early_set;
         Ok(true)
     }
 
@@ -907,13 +909,10 @@ impl Publisher {
         if let Some(failure) = failures.into_iter().next() {
             return (outputs, Err(failure));
         }
-        let times = state
-            .directory_times
-            .iter()
-            .try_for_each(|(path, modified)| {
-                crate::output_times::set_modified_time(path, *modified).map_err(Into::into)
-            });
-        (outputs, times)
+        for (path, modified) in &state.directory_times {
+            let _ = crate::output_times::set_modified_time(path, *modified);
+        }
+        (outputs, Ok(()))
     }
 
     /// What was published before a failure; what is held behind it stays unpublished.

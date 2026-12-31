@@ -697,6 +697,8 @@ mod imp {
         ) -> crate::Result<()> {
             let parent = self.0.as_fd();
             if let Some(modified) = modified {
+                #[cfg(test)]
+                crate::output_times::refuse_time(modified)?;
                 let times = Timestamps {
                     last_access: Timespec {
                         tv_sec: 0,
@@ -708,6 +710,8 @@ mod imp {
                     .map_err(std::io::Error::from)?;
             }
             if let Some(mode) = mode {
+                #[cfg(test)]
+                crate::output_modes::refuse_mode(mode)?;
                 rustix::fs::chmodat(
                     parent,
                     name,

@@ -592,6 +592,7 @@ class RarFile:
         `keep_broken=True`, with `salvage=True`, keeps it under its own name, holding what
         was delivered for it, unless it failed on its password.
         `restore_modes` sets the recorded modes on Unix, and 0o444 on a DOS read-only file.
+        A time or mode the file system refuses is left as it is.
         `overwrite` is False (the default) to refuse an existing file, True to replace it,
         or `"rename"` to write beside it as `name(N).ext`. A symlink there is replaced itself,
         never followed. Members that repeat a name are likewise refused, the last kept, or

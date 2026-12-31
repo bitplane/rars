@@ -43,8 +43,8 @@ impl OutputTimes {
     }
 
     /// Sets the completed outputs' times: files first, then directories deepest
-    /// first. Goes past one it can't set, and returns the first failure.
-    pub fn restore(&self) -> std::io::Result<()> {
+    /// first. Goes past those it can't set, and returns them.
+    pub fn restore(&self) -> Vec<(PathBuf, std::io::Error)> {
         let mut outputs: Vec<_> = self.completed.iter().collect();
         outputs.sort_by_key(|output| {
             (
@@ -52,12 +52,34 @@ impl OutputTimes {
                 std::cmp::Reverse(output.path.components().count()),
             )
         });
-        let mut restored = Ok(());
+        let mut refused = Vec::new();
         for output in outputs {
-            restored = restored.and(set_modified_time(&output.path, output.modified));
+            if let Err(error) = set_modified_time(&output.path, output.modified) {
+                refused.push((output.path.clone(), error));
+            }
         }
-        restored
+        refused
     }
+}
+
+/// Sets an open file's modified time.
+pub(crate) fn set_file_time(file: &std::fs::File, time: SystemTime) -> std::io::Result<()> {
+    #[cfg(test)]
+    refuse_time(time)?;
+    file.set_modified(time)
+}
+
+/// Refused in tests, as a drive can refuse any time.
+#[cfg(test)]
+pub(crate) const REFUSED_TIME: i64 = 1_234_567_891;
+
+#[cfg(test)]
+pub(crate) fn refuse_time(time: SystemTime) -> std::io::Result<()> {
+    let refused = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(REFUSED_TIME as u64);
+    if time == refused {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -68,16 +90,16 @@ pub fn set_modified_time(path: &Path, time: SystemTime) -> std::io::Result<()> {
     // Required to open a directory handle at all.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .access_mode(FILE_WRITE_ATTRIBUTES)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?
-        .set_modified(time)
+        .open(path)?;
+    set_file_time(&file, time)
 }
 
 #[cfg(not(windows))]
 pub fn set_modified_time(path: &Path, time: SystemTime) -> std::io::Result<()> {
-    std::fs::File::open(path)?.set_modified(time)
+    set_file_time(&std::fs::File::open(path)?, time)
 }
 
 #[cfg(test)]
@@ -106,7 +128,7 @@ mod tests {
         times.opened(file.clone(), &meta(2_000, false));
         times.finish();
 
-        times.restore().unwrap();
+        assert!(times.restore().is_empty());
 
         assert_eq!(
             modified(&directory),
@@ -127,7 +149,7 @@ mod tests {
         times.opened(done.clone(), &meta(1_000, false));
         times.opened(failed.clone(), &meta(2_000, false));
 
-        times.restore().unwrap();
+        assert!(times.restore().is_empty());
 
         assert_eq!(modified(&done), UNIX_EPOCH + Duration::from_secs(1_000));
         assert_eq!(modified(&failed), written);

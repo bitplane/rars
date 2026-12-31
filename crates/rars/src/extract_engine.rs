@@ -1456,8 +1456,8 @@ impl<'a> ExtractEngine<'a> {
             .abandon()
             .left_in_place(self.dropped_in_place)
             .without(&self.removed_in_place);
-        let restored = restore_output_metadata(&ended.published).map_err(Into::into);
-        (ended, published.and(restored))
+        restore_output_metadata(&ended.published);
+        (ended, published)
     }
 
     /// Publish the final member once the whole extraction call has succeeded.
@@ -1465,7 +1465,7 @@ impl<'a> ExtractEngine<'a> {
     pub fn publish(self) -> crate::Result<Vec<ExtractedOutput>> {
         let (ended, published) = self.publish_reporting();
         if published.is_err() {
-            let _ = restore_output_metadata(&ended.published);
+            restore_output_metadata(&ended.published);
         }
         published.map(|()| ended.published)
     }

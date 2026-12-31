@@ -481,14 +481,14 @@ fn metadata_restoration_errors_and_opt_out_are_observable() {
                 restore_mode: true,
                 restore_time: true,
             };
-            restore_output_metadata(std::slice::from_ref(&output)).unwrap();
+            assert_eq!(restore_output_metadata(std::slice::from_ref(&output)), []);
             #[cfg(unix)]
             {
                 let output = ExtractedOutput {
                     restore_metadata: true,
                     ..output
                 };
-                assert!(restore_output_metadata(&[output]).is_err());
+                assert_ne!(restore_output_metadata(&[output]), []);
             }
         }
     }
@@ -915,7 +915,7 @@ fn restore_output_metadata_updates_file_and_directory_times() {
         },
     ];
 
-    restore_output_metadata(&outputs).unwrap();
+    assert_eq!(restore_output_metadata(&outputs), []);
 }
 
 #[cfg(unix)]
@@ -942,14 +942,23 @@ fn one_output_that_cant_be_restored_leaves_no_other_unrestored() {
         restore_time: true,
     };
 
-    let error = restore_output_metadata(&[
+    let refused = restore_output_metadata(&[
         output("gone", false),
         output("file", false),
         output("dir", true),
-    ])
-    .unwrap_err();
+    ]);
 
-    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(
+        refused
+            .iter()
+            .map(|refused| (refused.path.as_path(), refused.kind))
+            .collect::<Vec<_>>(),
+        [crate::MetadataKind::Time, crate::MetadataKind::Mode]
+            .map(|kind| (root.join("gone"), kind))
+            .iter()
+            .map(|(path, kind)| (path.as_path(), *kind))
+            .collect::<Vec<_>>()
+    );
     for (name, mode) in [("file", 0o600), ("dir", 0o700)] {
         let metadata = fs::metadata(root.join(name)).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, mode, "{name}");
@@ -1041,7 +1050,7 @@ fn a_hard_link_the_file_system_refuses_becomes_a_copy_with_its_sources_metadata(
             );
 
             let outputs = state.publish().unwrap();
-            restore_output_metadata(&outputs).unwrap();
+            assert_eq!(restore_output_metadata(&outputs), []);
             assert!(!root.join("through").exists(), "{context}");
             let kept = fs::read(root.join("taken")).unwrap();
             assert_eq!(
@@ -1118,7 +1127,7 @@ fn restore_directory_metadata_handles_restrictive_modes_in_any_entry_order() {
         metadata.push(fs::metadata(path).unwrap());
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    result.unwrap();
+    assert_eq!(result, []);
     for (index, meta) in metadata.iter().enumerate() {
         assert_eq!(meta.permissions().mode() & 0o777, 0);
         assert_eq!(
@@ -1570,7 +1579,7 @@ fn a_directory_with_no_time_keeps_its_old_one_unless_told_to_leave_it() {
             state.settle(true).unwrap();
         }
         let outputs = state.publish().unwrap();
-        restore_output_metadata(&outputs).unwrap();
+        assert_eq!(restore_output_metadata(&outputs), []);
         let modified = fs::metadata(root.join("dir")).unwrap().modified().unwrap();
         assert_eq!(modified == old, keep);
     }
@@ -1795,7 +1804,7 @@ fn a_hard_link_to_a_symlink_is_checked_where_it_ends_up() {
                 let copy = crate::ExtractedLink::FileCopy { target: b"d/e/l" };
                 state.create_link(&meta("copy", 0), copy).unwrap();
                 let outputs = state.publish().unwrap();
-                restore_output_metadata(&outputs).unwrap();
+                assert_eq!(restore_output_metadata(&outputs), []);
 
                 let points_at = |name: &str| fs::read_link(out.join(name)).ok();
                 let stored = Some(std::path::PathBuf::from("../../x"));

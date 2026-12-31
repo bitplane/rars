@@ -3013,7 +3013,16 @@ where
     }
     let passed_over = state.kept_existing() + question.take_kept() + state.skipped_unnamed();
     let outputs = failures.creating(&made, None, state.publish())?;
-    restore_output_metadata(&outputs)?;
+    // unrar says nothing of a time it can't set, and neither fails the run.
+    for refused in restore_output_metadata(&outputs) {
+        if refused.kind == rars::MetadataKind::Mode {
+            out.error(&format!(
+                "WARNING: Cannot change attributes of {}\n{}",
+                shown(&refused.path),
+                io_reason(&refused.error)
+            ));
+        }
+    }
     Ok(Extracted {
         all_kept: passed_over > 0 && outputs.iter().all(|output| output.meta.is_directory),
     })

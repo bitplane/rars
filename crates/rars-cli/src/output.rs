@@ -34,6 +34,27 @@ pub(crate) fn print_engine_warnings<'a>(
     }));
 }
 
+/// A drive that refuses one time or mode mostly refuses them all, so each kind gets one line.
+pub(crate) fn print_refused_metadata(refused: &[rars::RefusedMetadata]) {
+    for (kind, what) in [
+        (rars::MetadataKind::Time, "time"),
+        (rars::MetadataKind::Mode, "mode"),
+    ] {
+        let mut refused = refused.iter().filter(|refused| refused.kind == kind);
+        if let Some(first) = refused.next() {
+            let others = match refused.count() {
+                0 => String::new(),
+                count => format!(" and {count} more"),
+            };
+            eprintln!(
+                "warning: couldn't set the {what} of '{}'{others}: {}",
+                first.path.display(),
+                first.error
+            );
+        }
+    }
+}
+
 pub(crate) fn incomplete_member_warning(volume: &Path, member: &rars::IncompleteMember) -> String {
     let missing = match member.missing {
         rars::MissingPart::Start => "its start is in a missing earlier volume",

@@ -208,6 +208,34 @@ try {
   }
   console.log("npm Node repeated renames resume from the last number taken");
 
+  {
+    const refusing = path.join(temporary, "no-metadata");
+    const node = await stageNodeAdapter(refusing, `
+      {
+        const fs = require("node:fs");
+        for (const name of ["utimesSync", "chmodSync", "fchmodSync"]) {
+          fs[name] = () => { throw Object.assign(new Error("not on this drive"), { code: "EPERM" }); };
+        }
+      }
+      ${await readFile(new URL("node-worker.cjs", sources), "utf8")}
+    `);
+    await writeFile(path.join(node, "wasm", "rars_wasm.js"),
+      `module.exports = require(${JSON.stringify(fileURLToPath(builtWasm))});\n`);
+    const { RarArchive, RarWriter: Writer } = await import(pathToFileURL(path.join(node, "index.js")));
+    const mtime = new Date("2024-05-06T07:08:10Z");
+    const archive = await RarArchive.open(await new Writer({ level: 0 })
+      .addDirectory("dir", { mtime, mode: 0o040700 })
+      .add("dir/early.txt", "early", { mtime, mode: 0o100750 })
+      .add("late.txt", "late", { mtime, mode: 0o100200 })
+      .bytes());
+    const out = path.join(refusing, "out");
+    const names = ["dir", path.join("dir", "early.txt"), "late.txt"];
+    assert.deepEqual(await archive.extractAll(out), names.map((name) => path.join(out, name)));
+    assert.equal(await readFile(path.join(out, "dir", "early.txt"), "utf8"), "early");
+    assert.equal(await readFile(path.join(out, "late.txt"), "utf8"), "late");
+  }
+  console.log("npm Node extraction goes on where times and modes are refused");
+
   for (const code of ["EPERM", "ENOTSUP"]) {
     const unlinked = path.join(temporary, `no-links-${code}`);
     const node = await stageNodeAdapter(unlinked, `

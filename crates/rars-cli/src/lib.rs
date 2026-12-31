@@ -1155,14 +1155,10 @@ fn cmd_extract(mut args: ExtractArgs, progress: &Arc<ReadProgress>) -> CliResult
             )
         })
     })?;
-    restore_output_metadata(&outputs).map_err(|err| {
-        CliError::general(format!(
-            "failed to restore extracted metadata under '{}': {err}",
-            out_dir.display()
-        ))
-    })?;
+    let refused = restore_output_metadata(&outputs);
     drop(held);
     progress.finish();
+    output::print_refused_metadata(&refused);
     // Buffered, so the listing is a few writes rather than one per entry.
     let list = || -> std::io::Result<()> {
         let mut listing = std::io::BufWriter::new(std::io::stdout().lock());
