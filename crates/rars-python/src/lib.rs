@@ -4689,6 +4689,9 @@ impl<'a> ExtractOutputs<'a> {
             dir_mode,
         );
         outputs.mark_of_the_web(source, mode.mark_of_the_web);
+        if options.has_member_error_handler() {
+            outputs.fail_refused_names_alone();
+        }
         Self {
             outputs,
             progress,
