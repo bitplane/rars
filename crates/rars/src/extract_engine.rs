@@ -57,6 +57,8 @@ pub(crate) type OpeningReport = dyn FnMut(&[u8], &Path, &Path) + Send;
 const STAGED_FILES: &str = "files";
 /// Where links stage in the staging storage, each under its own path.
 const STAGED_LINKS: &str = "links";
+/// Where names are tried out in the staging storage.
+const TRIED_NAMES: &str = "names";
 
 /// Where a member goes under the output directory, with the name it goes by:
 /// a RAR 5 name made native, an older one decoded with `encoding`, then
@@ -164,6 +166,10 @@ pub struct ExtractEngine<'a> {
     warn: Option<Box<Warn<'a>>>,
     /// See [`Self::go_past_uncreated`].
     past_uncreated: Option<std::sync::Arc<UncreatedReport>>,
+    /// See [`Self::fail_refused_names_alone`].
+    refused_names_alone: bool,
+    /// Names the file system took, of those it might not have.
+    accepted_names: HashSet<std::ffi::OsString>,
     /// Members gone past as they opened.
     unopened: usize,
     exists_hint: &'static str,
@@ -186,7 +192,7 @@ pub struct ExtractEngine<'a> {
 }
 
 /// What opening a member left, until it settles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Opened {
     /// A staged output.
     Output,
@@ -194,6 +200,8 @@ enum Opened {
     Nothing { unnamed: bool },
     /// The open failed.
     Refused,
+    /// The file system refused its name, which fails it once it is decoded.
+    RefusedName(crate::Error),
 }
 
 impl<'a> ExtractEngine<'a> {
@@ -242,6 +250,8 @@ impl<'a> ExtractEngine<'a> {
             selected: None,
             warn: None,
             past_uncreated: None,
+            refused_names_alone: false,
+            accepted_names: HashSet::new(),
             unopened: 0,
             exists_hint: "",
             keep_directory_time: true,
@@ -347,6 +357,39 @@ impl<'a> ExtractEngine<'a> {
     pub fn go_past_uncreated(&mut self, report: std::sync::Arc<UncreatedReport>) {
         self.publisher.go_past_uncreated(report.clone());
         self.past_uncreated = Some(report);
+    }
+
+    /// A file whose name the file system refuses is decoded into nothing, so a
+    /// solid stream stays in step, and fails as it settles, with an error that
+    /// doesn't [end the extraction](crate::Error::ends_extraction).
+    pub fn fail_refused_names_alone(&mut self) {
+        self.refused_names_alone = true;
+    }
+
+    /// Tries out the names in `relative` that the file system may refuse, in
+    /// the staging storage: publishing would find out only once later members
+    /// have been opened.
+    fn try_names(&mut self, relative: &Path) -> crate::Result<()> {
+        if !self.refused_names_alone || self.in_place {
+            return Ok(());
+        }
+        for name in relative.iter() {
+            if crate::output_tree::is_plain_name(name) || self.accepted_names.contains(name) {
+                continue;
+            }
+            let dir = self.staging_root().join(TRIED_NAMES);
+            fs::create_dir_all(&dir)?;
+            let path = dir.join(name);
+            match try_name(&path) {
+                Err(error) if crate::output_tree::refuses_name(&error) => return Err(error.into()),
+                // Anything else is for creating the output itself to find.
+                Err(_) => {}
+                Ok(()) => {
+                    self.accepted_names.insert(name.to_owned());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Members [`Self::go_past_uncreated`] went past before their data was read.
@@ -509,6 +552,20 @@ impl<'a> ExtractEngine<'a> {
             OutputKind::File
         };
         let opened = match self.open_entry(meta) {
+            Err(error) if self.refused_names_alone => {
+                let (error, refused) = error.mark_refused_name();
+                let error = if refused {
+                    staged::refused_path(error, &meta.name)
+                } else {
+                    error
+                };
+                // A directory has nothing to decode.
+                if refused && !meta.is_directory {
+                    self.unsettled.push_back(Opened::RefusedName(error));
+                    return Ok(Box::new(std::io::sink()));
+                }
+                Err(error)
+            }
             Err(error) => self
                 .go_past(meta, kind, error)
                 .map(|()| Box::new(std::io::sink()) as Box<dyn Write + Send>),
@@ -545,8 +602,14 @@ impl<'a> ExtractEngine<'a> {
             .unsettled
             .pop_front()
             .expect("the library settles only members it opened");
+        let output = opened == Opened::Output;
         match opened {
             Opened::Refused => return Ok(true),
+            Opened::RefusedName(_) if !verified => return Ok(false),
+            Opened::RefusedName(error) => {
+                self.publish_verified()?;
+                return Err(error);
+            }
             Opened::Output if !verified => {
                 self.discard_output(self.settled);
                 return Ok(false);
@@ -556,11 +619,16 @@ impl<'a> ExtractEngine<'a> {
             Opened::Output | Opened::Nothing { .. } => {}
         }
         self.publish_verified()?;
-        if opened == Opened::Output {
+        if output {
             self.settled += 1;
             self.publish_verified()?;
         }
         Ok(false)
+    }
+
+    /// Whether the member to settle next failed by its name.
+    pub(crate) fn next_refused_name(&self) -> bool {
+        matches!(self.unsettled.front(), Some(Opened::RefusedName(_)))
     }
 
     fn skip_unnamed(&mut self) {
@@ -646,6 +714,7 @@ impl<'a> ExtractEngine<'a> {
                 .record_directory_time(&destination, meta)?;
         }
         self.prepare_staged_path(&destination, meta.is_directory, existing.as_ref())?;
+        self.try_names(&relative)?;
         let by_descriptor = self.in_place && self.publisher.state().in_place_tree()?;
         // Each member stages under a name of its own, so only publishing it
         // can meet another member's output.
@@ -799,8 +868,17 @@ impl<'a> ExtractEngine<'a> {
             crate::ExtractedLink::FileCopy { .. } => OutputKind::Copy,
             _ => OutputKind::Symlink,
         };
-        self.stage_link(meta, link)
-            .or_else(|error| self.go_past(meta, kind, error))
+        self.stage_link(meta, link).or_else(|error| {
+            if !self.refused_names_alone {
+                return self.go_past(meta, kind, error);
+            }
+            let (error, refused) = error.mark_refused_name();
+            Err(if refused {
+                staged::refused_path(error, &meta.name)
+            } else {
+                error
+            })
+        })
     }
 
     fn stage_link(
@@ -887,6 +965,7 @@ impl<'a> ExtractEngine<'a> {
         self.reserve_output_path(&destination, &meta.name)?;
         let existing = symlink.then_some(TreeEntry::Symlink);
         self.prepare_staged_path(&destination, false, existing.as_ref())?;
+        self.try_names(&relative)?;
         let mut staging = self.staging_root();
         if !self.in_place {
             staging.push(STAGED_LINKS);
@@ -1481,6 +1560,19 @@ impl<'a> ExtractEngine<'a> {
             queued.and(finished),
         )
     }
+}
+
+/// Whether the file system lets a file go by `path`.
+fn try_name(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if path
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().contains(&tests::REFUSED_CHARACTER))
+    {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    fs::File::create_new(path)?;
+    fs::remove_file(path)
 }
 
 /// What is at `relative`, refusing a symlink on the way. Without a tree it

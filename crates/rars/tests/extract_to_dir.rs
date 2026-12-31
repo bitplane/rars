@@ -1724,3 +1724,169 @@ fn legacy_refused_outputs_match_at_any_thread_count() {
         assert!(!out.join("c").exists(), "threads={threads}");
     }
 }
+
+/// Longer than any file system's limit for a name.
+const REFUSED: [u8; 300] = [b'n'; 300];
+
+/// The members a handler that carries on is given, and what was extracted.
+fn extract_past_failures(
+    volumes: &[Archive],
+    out: &Path,
+    read: ArchiveReadOptions<'_>,
+) -> (Vec<Vec<u8>>, rars::Result<Vec<PathBuf>>) {
+    let given = Mutex::new(Vec::new());
+    let handler = |member: &rars::ArchiveMember, error: &rars::Error| {
+        assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+        assert!(!error.ends_extraction(), "{error}");
+        assert_eq!(error.entry_context().unwrap().0, member.meta.name);
+        given.lock().unwrap().push(member.meta.name.clone());
+        Ok(ExtractionErrorAction::Continue)
+    };
+    let options =
+        ExtractDirOptions::new().with_read_options(read.with_member_error_handler(&handler));
+    let extracted = rars::extract_volumes_to_dir(volumes, out, &options);
+    (
+        given.into_inner().unwrap(),
+        extracted.map(|extracted| extracted.paths),
+    )
+}
+
+#[test]
+fn a_name_the_file_system_refuses_costs_only_its_own_member() {
+    let root = scratch::case("extract-to-dir-refused-name");
+    let content = |n: usize| {
+        format!("member {n} shares its text ")
+            .repeat(200)
+            .into_bytes()
+    };
+    let below = [b"d/".as_slice(), &REFUSED, b"/f"].concat();
+    let empty = [b"e/".as_slice(), &REFUSED].concat();
+    for (version, solid) in [
+        (ArchiveVersion::Rar50, false),
+        (ArchiveVersion::Rar50, true),
+        (ArchiveVersion::Rar29, false),
+        (ArchiveVersion::Rar29, true),
+        (ArchiveVersion::Rar20, true),
+    ] {
+        let mut builder = Builder::new(version).solid(solid);
+        let mut add = |name: &[u8], data: Vec<u8>| {
+            builder.add_bytes(name.to_vec(), data, None, None).unwrap();
+        };
+        add(b"0", content(0));
+        add(&REFUSED, content(1));
+        add(b"2", content(2));
+        add(&below, content(3));
+        add(&empty, Vec::new());
+        add(b"5", content(5));
+        let archive = read(builder.to_bytes().unwrap());
+        for threads in [1, 2, 8] {
+            let case = format!("{version}-solid-{solid}-threads-{threads}");
+            let options = ArchiveReadOptions::new().with_threads(threads);
+
+            let out = root.join(&case);
+            let (given, extracted) =
+                extract_past_failures(std::slice::from_ref(&archive), &out, options);
+            assert_eq!(given, [&REFUSED[..], &below, &empty], "{case}");
+            let kept = [(0, "0"), (2, "2"), (5, "5")];
+            assert_eq!(
+                extracted.unwrap(),
+                kept.map(|(_, name)| out.join(name)),
+                "{case}"
+            );
+            for (n, name) in kept {
+                assert_eq!(fs::read(out.join(name)).unwrap(), content(n), "{case}");
+            }
+            assert_eq!(tree(&out), paths(&["0", "2", "5"]), "{case}");
+
+            let abort = |_: &rars::ArchiveMember, _: &rars::Error| Ok(ExtractionErrorAction::Abort);
+            for (ending, options) in [
+                ("aborted", options.with_member_error_handler(&abort)),
+                ("unhandled", options),
+            ] {
+                let out = root.join(format!("{case}-{ending}"));
+                let error = archive
+                    .extract_to_dir(&out, &ExtractDirOptions::new().with_read_options(options))
+                    .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Io, "{case} {ending}");
+                assert_eq!(error.entry_context().unwrap().0, REFUSED, "{case} {ending}");
+                assert_eq!(tree(&out), paths(&["0"]), "{case} {ending}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_name_costs_only_its_own_member_of_a_volume_set() {
+    let root = scratch::case("extract-to-dir-refused-name-volumes");
+    let content = |seed: u8| {
+        (0..6000u32)
+            .map(|n| (n * 7 + n / 251) as u8 ^ seed)
+            .collect::<Vec<_>>()
+    };
+    for version in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+        let mut builder = Builder::new(version).store(true).volume_size(Some(4096));
+        for (name, seed) in [(&b"first"[..], 1), (&REFUSED, 2), (b"last", 3)] {
+            builder
+                .add_bytes(name.to_vec(), content(seed), None, None)
+                .unwrap();
+        }
+        let volumes: Vec<_> = builder
+            .build_volumes(None)
+            .unwrap()
+            .into_iter()
+            .map(read)
+            .collect();
+        assert!(volumes.len() > 3);
+        for threads in [1, 2, 8] {
+            let out = root.join(format!("{version}-threads-{threads}"));
+            let options = ArchiveReadOptions::new().with_threads(threads);
+            let (given, extracted) = extract_past_failures(&volumes, &out, options);
+            assert_eq!(given, [REFUSED], "{version} threads={threads}");
+            assert_eq!(extracted.unwrap(), [out.join("first"), out.join("last")]);
+            assert_eq!(fs::read(out.join("first")).unwrap(), content(1));
+            assert_eq!(fs::read(out.join("last")).unwrap(), content(3));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_or_directory_whose_name_is_refused_fails_alone() {
+    let root = scratch::case("extract-to-dir-refused-link-name");
+    let name = String::from_utf8(REFUSED.to_vec()).unwrap();
+    let links = read(rar5_links(&[(&name, 1, "target"), ("kept", 1, "target")]));
+    let mut builder = Builder::new(ArchiveVersion::Rar50);
+    builder.add_directory(REFUSED.to_vec(), None, None).unwrap();
+    builder
+        .add_bytes(b"kept".to_vec(), b"x".to_vec(), None, None)
+        .unwrap();
+    let directory = read(builder.to_bytes().unwrap());
+    for (case, archive) in [("link", links), ("directory", directory)] {
+        let out = root.join(case);
+        let (given, extracted) = extract_past_failures(&[archive], &out, ArchiveReadOptions::new());
+        assert_eq!(given, [REFUSED], "{case}");
+        assert!(extracted.unwrap().contains(&out.join("kept")), "{case}");
+    }
+}
+
+/// An existing file the policy refuses still ends the call, handler or not.
+#[test]
+fn an_existing_file_still_ends_the_call_past_a_refused_name() {
+    let root = scratch::case("extract-to-dir-refused-name-existing");
+    fs::write(root.join("taken"), b"old").unwrap();
+    let mut builder = Builder::new(ArchiveVersion::Rar50);
+    for name in [&REFUSED[..], b"taken", b"last"] {
+        builder
+            .add_bytes(name.to_vec(), b"new".to_vec(), None, None)
+            .unwrap();
+    }
+    let archive = read(builder.to_bytes().unwrap());
+    let (given, extracted) = extract_past_failures(&[archive], &root, ArchiveReadOptions::new());
+    assert_eq!(given, [REFUSED]);
+    assert!(extracted
+        .unwrap_err()
+        .to_string()
+        .contains("already exists"));
+    assert_eq!(fs::read(root.join("taken")).unwrap(), b"old");
+    assert!(!root.join("last").exists());
+}

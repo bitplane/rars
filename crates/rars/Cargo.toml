@@ -76,10 +76,10 @@ libc.workspace = true
 libc = { workspace = true, optional = true }
 
 # Windows has no zone database for `tzif` to read, so a legacy timestamp's
-# offset comes from the system's own time zone settings through chrono's
-# `Local`, which wraps them without `unsafe` here.
+# offset comes from the system's own time zone settings through `time`, which
+# wraps them without `unsafe` here.
 [target.'cfg(windows)'.dependencies]
-chrono.workspace = true
+time.workspace = true
 
 # The PPMd model's pool is an anonymous mapping, so pages it never touches are
 # never committed. Other targets keep a zeroed `Vec`.

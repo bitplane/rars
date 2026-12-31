@@ -583,6 +583,11 @@ impl<'a> ArchiveReadOptions<'a> {
         self
     }
 
+    #[doc(hidden)]
+    pub fn has_member_error_handler(&self) -> bool {
+        self.member_errors.is_some()
+    }
+
     /// Calls `verified` as each member verifies, on the calling thread and in
     /// archive order, once its output is closed and before anything is asked or
     /// reported about the member after it. An error it returns is the member's
