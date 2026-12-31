@@ -25,7 +25,6 @@ aes = { version = "0.9", features = ["zeroize"] }
 aho-corasick = "1.1"
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 blake2s_simd = "1.0"
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 crc32fast = "1.5"
 chardetng = "1.0.0"
 encoding_rs = "0.8.44"
@@ -44,6 +43,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["fs", "std"]
 sha1 = "0.11"
 sha2 = "0.11"
 signal-hook = { version = "0.4.6", default-features = false }
+time = { version = "0.3.55", default-features = false, features = ["local-offset"] }
 wasm-bindgen = "0.2"
 zeroize = { version = "1.8", default-features = false, features = ["alloc", "zeroize_derive"] }
 
