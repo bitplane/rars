@@ -67,7 +67,7 @@ impl<'a> VolumeInput<'a> {
     }
 }
 
-/// A failed split member and the volume holding its end, if available.
+/// A failed split member and the volume to go on from, if available.
 pub(crate) struct SplitFailure<A> {
     pub(crate) error: crate::Error,
     pub(crate) last: Option<Box<A>>,
@@ -161,9 +161,9 @@ impl<F: FnMut(&[u8])> Write for Reread<'_, '_, F> {
 /// Settles a split member once its walk is over, flushing its output.
 ///
 /// A flush failure, or a member error the caller collects, keeps the volume
-/// holding the member's end so extraction can resume from it. Cancellation, I/O
-/// errors and resource limits stop the extraction.
-pub(crate) fn settle_split<F: SplitFormat>(
+/// to go on from so extraction can resume there. Cancellation, I/O errors and
+/// resource limits stop the extraction.
+pub(crate) fn settle_split<F: VolumeFamily>(
     walked: crate::Result<Option<Box<dyn Write>>>,
     walk: SplitWalk<'_, '_, '_, F>,
     control: &crate::read_control::ReadControl,
@@ -198,7 +198,7 @@ pub(crate) fn settle_split<F: SplitFormat>(
     };
     Err(SplitFailure {
         error,
-        last: walk.into_last_volume().ok().map(Box::new),
+        last: walk.volume_to_go_on_from()?.map(Box::new),
     })
 }
 
@@ -475,6 +475,7 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
     let mut budget = OutputBudget::new(options);
     let mut session = volume.session(&options, &allowance, &budget.control);
     let mut skip = feed.first_file();
+    let mut goes_on = false;
     let proof = PasswordProof::default();
     loop {
         proof.seek(&options, options.member_errors.is_some(), |password| {
@@ -542,8 +543,8 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
                         break;
                     }
                     Err(SplitFailure { error, last: None }) => return Err(error),
-                    // The member's last volume is in hand, so a member error
-                    // handler can carry on past it, as for any other member.
+                    // The volume to go on from is in hand, so a member error
+                    // handler can carry on there, as for any other member.
                     Err(SplitFailure {
                         error,
                         last: Some(last),
@@ -595,20 +596,34 @@ pub(crate) fn extract<'o, F: VolumeFamily>(
         F::end_volume(&mut session);
         if let Some(last) = resume {
             feed.finished_split();
-            // A continuation is always the first member of its volume.
+            (skip, goes_on) = passed_over(&last);
             volume = last;
-            skip = 1;
             continue;
         }
         match feed.after(volume.volume_end())? {
             Some(next) => {
+                // A member that failed may go on past others in its volume.
+                (skip, goes_on) = if goes_on {
+                    passed_over(&next)
+                } else {
+                    (0, false)
+                };
                 volume = next;
-                skip = 0;
             }
             None => break,
         }
     }
     options.check_cancelled()
+}
+
+/// How many members to skip in a volume for one that began before it, and whether that goes on.
+fn passed_over<F: VolumeFamily>(volume: &F) -> (usize, bool) {
+    // A continuation is always the first member of its volume.
+    match volume.first_header() {
+        Some(file) if F::split_before(file) => (1, F::is_split_after(file)),
+        Some(_) => (0, false),
+        None => (0, true),
+    }
 }
 
 /// The volume holding the end of a split member, whose data is left unread.
@@ -732,11 +747,12 @@ pub(crate) struct SplitWalk<'f, 'p, 'o, F: SplitFormat> {
     pub(crate) size: Option<u64>,
     pub(crate) split_after: bool,
     last: Option<F>,
+    refused: Option<F>,
     prefetched: std::collections::VecDeque<RangeReader<'static>>,
     /// Each fragment read so far, charged to the reader workspace.
     fragments: crate::codec::workspace::Buffer<Option<Fragment>>,
     /// A refused or missing volume, reported as itself rather than as a decode failure.
-    pub(crate) failure: Option<crate::Error>,
+    failure: Option<crate::Error>,
     pub(crate) state: F::State,
 }
 
@@ -754,6 +770,7 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
             size: F::known_size(first),
             split_after: true,
             last: None,
+            refused: None,
             prefetched: Default::default(),
             fragments: crate::codec::workspace::Buffer::with_capacity(0, allowance)?,
             failure: None,
@@ -777,7 +794,7 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
         F::record(&mut self.state, file)
     }
 
-    /// Decodes around `work`, so that no failure before it, nor of `writer`, is put down to damage.
+    /// Decodes around `work`, so that no failure before it, nor of `writer`, is put down to a volume.
     pub(crate) fn decode<W: Write>(
         &mut self,
         budget: &mut OutputBudget,
@@ -792,7 +809,10 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
 
     fn explain(&self, name: &[u8], error: crate::Error) -> crate::Error {
         // A volume that is missing or refused is reported whatever the others hold.
-        if self.failure.is_some() || !damage_explains(&error) {
+        if let Some(failure) = &self.failure {
+            return failure.clone();
+        }
+        if !damage_explains(&error) {
             return error;
         }
         // A damaged volume usually derails the decoder before the fragment it
@@ -811,7 +831,11 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
     }
 
     /// `None` has the member decoded to its end, for want of a size to stop it at.
-    pub(crate) fn sized_header(&mut self, lazily: bool) -> crate::Result<Option<&F::Header>> {
+    pub(crate) fn sized_header(
+        &mut self,
+        lazily: bool,
+        capped: bool,
+    ) -> crate::Result<Option<&F::Header>> {
         if F::known_size(&self.first).is_some() {
             return Ok(Some(&self.first));
         }
@@ -825,8 +849,9 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
         match self.prefetch() {
             Ok(last) => Ok(Some(last)),
             // Salvaging, the volumes there are are still decoded, size
-            // unknown, until the walk's failure stops the decoder.
-            Err(_) if salvage => Ok(None),
+            // unknown, until the walk's failure stops the decoder. Its output
+            // can't be held to a cap without it.
+            Err(_) if salvage && !capped => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -917,17 +942,64 @@ impl<'f, 'p, 'o, F: SplitFormat> SplitWalk<'f, 'p, 'o, F> {
             let Some(file) = volume.first_header() else {
                 continue;
             };
-            F::validate_continuation(self, file)?;
-            if F::is_split_after(file) && volume.header_count() != 1 {
-                return Err(crate::Error::InvalidHeader(F::INTERRUPTED));
+            let reader = self.admit(&volume, file);
+            match reader {
+                Ok(_) => self.last = Some(volume),
+                Err(_) => self.refused = Some(volume),
             }
-            self.size = self.size.or(F::known_size(file));
-            let reader = volume.source().owned_range_reader(F::packed_range(file))?;
-            self.keep(&volume, file)?;
-            self.split_after = F::is_split_after(file);
-            self.last = Some(volume);
-            return Ok(Some(reader));
+            return reader.map(Some);
         }
+    }
+
+    fn admit(&mut self, volume: &F, file: &F::Header) -> crate::Result<RangeReader<'static>> {
+        F::validate_continuation(self, file)?;
+        if F::is_split_after(file) && volume.header_count() != 1 {
+            return Err(crate::Error::InvalidHeader(F::INTERRUPTED));
+        }
+        self.size = self.size.or(F::known_size(file));
+        let reader = volume.source().owned_range_reader(F::packed_range(file))?;
+        self.keep(volume, file)?;
+        self.split_after = F::is_split_after(file);
+        Ok(reader)
+    }
+}
+
+impl<F: VolumeFamily> SplitWalk<'_, '_, '_, F> {
+    /// A volume that doesn't fit may still be the member's, or have the start of the next one.
+    fn volume_to_go_on_from(mut self) -> crate::Result<Option<F>> {
+        use crate::ErrorKind::{Cancelled, Io};
+        if !self.split_after {
+            return Ok(self.last);
+        }
+        let goes_through =
+            |volume: &F| volume.header_count() == 1 && passed_over(volume) == (1, true);
+        let refused = self.refused.is_some();
+        // Its name may be what it was refused for.
+        let mut next = self.refused.take().filter(|volume| !goes_through(volume));
+        loop {
+            if let Some(volume) = next {
+                match volume.first_header() {
+                    Some(file) if !F::split_before(file) => return Ok(Some(volume)),
+                    // Going on past another member's volume would lose it without a word.
+                    Some(file) if !self.is_of_member(file) => return Ok(None),
+                    Some(_) if !goes_through(&volume) => return Ok(Some(volume)),
+                    _ => {}
+                }
+            }
+            next = match self.feed.next_part() {
+                Ok(None) => return Ok(None),
+                Ok(volume) => volume,
+                Err(error) if error.kind() == Cancelled => return Err(error),
+                Err(error) if error.kind() == Io && refused => return Err(error),
+                // The member's own failure says more than what is wrong with a volume after it.
+                Err(_) => return Ok(None),
+            };
+        }
+    }
+
+    fn is_of_member(&self, file: &F::Header) -> bool {
+        F::validate_continuation(self, file).is_ok()
+            || F::member(file).meta.name == F::member(&self.first).meta.name
     }
 }
 
@@ -1251,7 +1323,7 @@ mod tests {
                 index: 2,
                 source: Box::new(crate::Error::MissingVolume),
             };
-            assert_eq!(error, if salvage { truncated } else { missing });
+            assert_eq!(error, missing);
         }
     }
 
@@ -1260,21 +1332,26 @@ mod tests {
         let mut parts = parts(&[Says::Nothing; 3]);
         let options = crate::ArchiveReadOptions::new();
         walk_parts(&parts, options, |walk| {
-            assert!(walk.sized_header(true).unwrap().is_none());
+            assert!(walk.sized_header(true, false).unwrap().is_none());
             assert_eq!(walk.fragments.len(), 1);
-            assert!(walk.sized_header(false).unwrap().unwrap().last);
+            assert!(walk.sized_header(false, false).unwrap().unwrap().last);
         });
         parts.pop();
         let missing = crate::Error::InVolume {
             index: 2,
             source: Box::new(crate::Error::MissingVolume),
         };
-        walk_parts(&parts, options, |walk| {
-            assert_eq!(walk.sized_header(false).err(), Some(missing));
-        });
-        walk_parts(&parts, options.with_salvage(true), |walk| {
-            assert!(walk.sized_header(false).unwrap().is_none());
-        });
+        let salvage = options.with_salvage(true);
+        for (options, capped, header) in [
+            (options, false, Err(missing.clone())),
+            (salvage, false, Ok(false)),
+            (salvage, true, Err(missing)),
+        ] {
+            walk_parts(&parts, options, |walk| {
+                let found = walk.sized_header(false, capped);
+                assert_eq!(found.map(|header| header.is_some()), header);
+            });
+        }
     }
 
     #[test]

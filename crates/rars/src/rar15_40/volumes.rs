@@ -90,7 +90,10 @@ fn extract_split_walk(
     };
     let link = links.mode() == LinkMode::Emit && legacy_meta_is_link(&meta);
     let size = walk
-        .sized_header(decodes_unsized(first, budget, link))?
+        .sized_header(
+            decodes_unsized(first, budget, link),
+            link || budget.is_limited(),
+        )?
         .map(|header| header.unp_size);
     let mut sized = first.clone();
     sized.unp_size = size.unwrap_or(UNSIZED);
@@ -148,7 +151,6 @@ fn extract_split_walk(
             })
         },
     )
-    .map_err(|error| walk.failure.take().unwrap_or(error))
 }
 
 /// The size an unsized split member is decoded to: its stream's end, or the
