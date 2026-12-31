@@ -95,3 +95,24 @@ def test_progress_is_reported_on_the_calling_thread(tmp_path, solid):
     archive.extractall(tmp_path, options=rars.ReadOptions(threads=8), progress=progress)
     assert threads == {threading.get_ident()}
     assert events[-1].completed == sum(map(len, MEMBERS.values()))
+
+
+@pytest.mark.parametrize("solid", [False, True])
+@pytest.mark.parametrize("threads", THREADS)
+def test_a_name_the_file_system_refuses_costs_only_its_own_member(tmp_path, solid, threads):
+    refused = "n" * 300
+    builder = rars.RarBuilder(version="rar50", solid=solid)
+    for name in ["first", refused, "last"]:
+        builder.add_bytes(name.encode() * 50, name)
+    archive = rars.RarFile(builder.to_bytes())
+    failed = []
+    written = archive.extractall(
+        tmp_path / "past", options=rars.ReadOptions(threads=threads), on_member_error=failed.append
+    )
+    assert [error.member for error in failed] == [refused]
+    assert isinstance(failed[0], OSError)
+    assert [path.name for path in written] == ["first", "last"]
+    assert tree(tmp_path / "past") == {"first": b"first" * 50, "last": b"last" * 50}
+    with pytest.raises(OSError):
+        archive.extractall(tmp_path / "stopped", options=rars.ReadOptions(threads=threads))
+    assert tree(tmp_path / "stopped") == {"first": b"first" * 50}

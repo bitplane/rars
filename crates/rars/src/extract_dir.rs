@@ -26,7 +26,9 @@ pub struct ExtractDirOptions<'a> {
     /// fails is offered to the handler, and when it carries on, the member's
     /// output is dropped. An error that [`Error::ends_extraction`], such as an
     /// existing file `overwrite` refuses or a password that opens nothing in
-    /// the archive, still ends the call without reaching the handler. With [`ArchiveReadOptions::salvage`] as well, a
+    /// the archive, still ends the call without reaching the handler. A name
+    /// the file system refuses, such as one that is too long, does reach it.
+    /// With [`ArchiveReadOptions::salvage`] as well, a
     /// member the handler carries on past keeps what was delivered for it,
     /// under its own name, unless it failed on its password.
     pub read: ArchiveReadOptions<'a>,
@@ -332,6 +334,9 @@ fn extract_into(
     };
     let mut extraction = DirExtraction::new(dir, source.family(), read.legacy_name_encoding, mode);
     extraction.mark_of_the_web(source, options.motw);
+    if caller.is_some() {
+        extraction.fail_refused_names_alone();
+    }
     let outputs = Mutex::new(extraction);
     let result = extract(read, &outputs);
     outputs

@@ -5,6 +5,7 @@
 //! Shared by the CLI; not part of the stable API.
 
 use crate::output_staging::{FileIdentity, OverwritePolicy, RenameCounters};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -80,6 +81,40 @@ pub(crate) fn check_creatable(
     }
     let _ = (destination, directory, link, in_place, overwrite);
     Ok(())
+}
+
+/// Whether creating an output failed for its name: too long, or with
+/// characters the file system doesn't take. Linux says `EINVAL` for those on
+/// exFAT and FAT, and others `EILSEQ`.
+pub(crate) fn refuses_name(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::InvalidFilename | ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd"
+    ))]
+    if error.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) {
+        return true;
+    }
+    false
+}
+
+/// Whether every file system takes `name`, so it needs no trying out.
+pub(crate) fn is_plain_name(name: &OsStr) -> bool {
+    // eCryptfs has the shortest limit, 143 bytes.
+    let name = name.as_encoded_bytes();
+    name.len() <= 143
+        && !matches!(name.last(), Some(b'.' | b' '))
+        && name
+            .iter()
+            .all(|byte| matches!(byte, b' '..=b'~') && !br#""*:<>?\|"#.contains(byte))
 }
 
 /// A file [`FileDir::open_in_place`] opened to write over.

@@ -906,3 +906,43 @@ fn a_windows_link_where_a_member_goes_is_replaced_not_followed() {
         }
     }
 }
+
+/// exFAT refuses these only as the file is created, which staging puts off.
+#[cfg(unix)]
+#[test]
+fn a_name_with_a_character_the_file_system_refuses_fails_as_its_own_member() {
+    for threads in THREADS {
+        capped(threads, || {
+            let root = crate::scratch::case("dir-extraction-refused-character");
+            let mut outputs = outputs(&root, mode(OverwritePolicy::Never));
+            outputs.fail_refused_names_alone();
+            write(&mut outputs, &file("first"), b"first");
+            write(&mut outputs, &file("dir|/refused"), b"refused");
+            write(&mut outputs, &file("last"), b"last");
+            outputs.settle(Settled::Verified).unwrap();
+            let error = outputs.settle(Settled::Verified).unwrap_err();
+            assert_eq!(error.entry_context().unwrap().0, b"dir|/refused");
+            assert_eq!(error.kind(), crate::ErrorKind::Io);
+            assert!(!error.ends_extraction(), "{error}");
+            outputs.settle(Settled::Verified).unwrap();
+            let opened = outputs.open(&dir("refused|"));
+            assert!(opened.is_err_and(|error| !error.ends_extraction()));
+            outputs.settle(Settled::Failed).unwrap();
+            let extracted = outputs.finish(Ok(())).unwrap();
+            assert_eq!(extracted.paths, [root.join("first"), root.join("last")]);
+            assert_eq!(listing(&root), ["first", "last"]);
+        });
+    }
+}
+
+#[test]
+fn a_member_refused_by_name_and_broken_too_keeps_nothing() {
+    let root = crate::scratch::case("dir-extraction-refused-and-broken");
+    let mut outputs = outputs(&root, mode(OverwritePolicy::Never));
+    outputs.fail_refused_names_alone();
+    write(&mut outputs, &file(&"n".repeat(300)), b"refused");
+    outputs.settle(Settled::KeptBroken).unwrap();
+    open_and_write(&mut outputs, &file("last"), b"last");
+    outputs.finish(Ok(())).unwrap();
+    assert_eq!(listing(&root), ["last"]);
+}

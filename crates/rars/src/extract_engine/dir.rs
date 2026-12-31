@@ -95,6 +95,11 @@ impl<'a> DirExtraction<'a> {
         self.engine.mark_of_the_web(archive, policy);
     }
 
+    /// See [`ExtractEngine::fail_refused_names_alone`]. For a run with a member error handler.
+    pub fn fail_refused_names_alone(&mut self) {
+        self.engine.fail_refused_names_alone();
+    }
+
     /// The engine, to say how this run fits in with what is outside it.
     #[cfg(any(unix, windows))]
     pub(crate) fn engine(&mut self) -> &mut ExtractEngine<'a> {
@@ -193,7 +198,13 @@ impl Outputs for DirExtraction<'_> {
 
     fn settle(&mut self, outcome: Settled) -> crate::Result<()> {
         // A failed open was the member's own error; the handler decided whether the run goes on.
-        self.engine.settle(outcome != Settled::Failed).map(drop)
+        // One broken as well as refused by name has nothing to keep.
+        let keeps = match outcome {
+            Settled::Verified => true,
+            Settled::KeptBroken => !self.engine.next_refused_name(),
+            Settled::Failed => false,
+        };
+        self.engine.settle(keeps).map(drop)
     }
 
     fn link(

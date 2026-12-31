@@ -11,6 +11,9 @@ use crate::filename::checked_output_path;
 use crate::{ArchiveFamily, Error, ExtractedEntryMeta};
 use std::collections::HashMap;
 
+/// Refused in a name that is tried out, as exFAT refuses it.
+pub(super) const REFUSED_CHARACTER: u8 = b'|';
+
 const FSREDIR_UNIX_SYMLINK: u64 = 0x01;
 const FSREDIR_HARDLINK: u64 = 0x04;
 const FSREDIR_FILE_COPY: u64 = 0x05;
