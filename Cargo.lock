@@ -781,7 +781,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rars"
-version = "0.13.6"
+version = "0.13.7"
 dependencies = [
  "aes",
  "aho-corasick",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "rars-benches"
-version = "0.13.6"
+version = "0.13.7"
 dependencies = [
  "criterion",
  "rars",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "rars-cli"
-version = "0.13.6"
+version = "0.13.7"
 dependencies = [
  "clap",
  "indicatif",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "rars-manpages"
-version = "0.13.6"
+version = "0.13.7"
 dependencies = [
  "clap",
  "clap_complete",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "rars-python"
-version = "0.13.6"
+version = "0.13.7"
 dependencies = [
  "libc",
  "pyo3",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "rars-wasm"
-version = "0.13.6"
+version = "0.13.7"
 dependencies = [
  "getrandom",
  "js-sys",
