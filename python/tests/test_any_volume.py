@@ -157,6 +157,30 @@ def test_here_cannot_decode_a_solid_set_without_its_start(tmp_path):
                 call()
 
 
+@pytest.mark.parametrize("version", ["rar15", "rar20", "rar29", "rar50"])
+def test_here_needs_the_volumes_the_member_left_out_goes_on_into(tmp_path, version):
+    builder = rars.RarBuilder(version=version, level=0, volume_size=4096)
+    builder.add_bytes(LARGE, "large.bin")
+    builder.add_bytes(b"tail" * 1500, "tail.txt")
+    paths = builder.write(tmp_path / "set.rar")
+    paths[3].unlink()
+    archive = rars.RarFile(paths[1], start="here")
+    assert not archive.closed
+    for call in [
+        archive.testrar,
+        archive.namelist,
+        lambda: archive.incomplete_members,
+        lambda: archive.extractall(tmp_path / "out"),
+        lambda: rars.RarBuilder.from_archive(archive, preserve=False),
+    ]:
+        with pytest.raises(rars.MissingVolume) as raised:
+            call()
+        assert (raised.value.volume_index, raised.value.path) == (2, paths[3])
+    archive.close()
+    with pytest.raises(ValueError, match="closed"):
+        archive.incomplete_members
+
+
 def test_rewriting_a_set_that_lost_its_start_says_so(tmp_path):
     paths, _ = write_split(tmp_path, "rar50")
     paths[0].unlink()

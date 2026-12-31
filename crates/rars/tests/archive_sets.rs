@@ -925,6 +925,50 @@ fn a_volume_wrongly_marked_as_the_first_is_known_by_its_name() {
 }
 
 #[test]
+fn a_member_left_out_still_needs_the_volumes_it_goes_on_into() {
+    for version in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let sizes: &[usize] = match version {
+            ArchiveVersion::Rar13 => &[14_000],
+            _ => &[14_000, 6_000],
+        };
+        let set = set_of(version, true, false, sizes);
+        assert!(set.spans[0].end > 3, "{version:?}");
+        let dir = scratch::case("archive-left-out-goes-on");
+        let paths = set.write(&dir, 1..3);
+        for threads in [1, 2, 8] {
+            let case = format!("{version:?} at {threads} threads");
+            let here = ReadOptions::new().start(VolumeStart::Here).threads(threads);
+            let found = Archive::open(&paths[1], here.clone()).unwrap();
+            let given = Archive::open(&set.volumes[1..3], here.clone()).unwrap();
+            for archive in [&found, &given] {
+                assert!(is_missing(archive.members()), "{case}");
+                assert!(is_missing(archive.incomplete_members()), "{case}");
+                assert!(is_missing(archive.parsed_volumes()), "{case}");
+                let error = archive.test().unwrap_err();
+                assert_eq!(*error.root_cause(), Error::MissingVolume, "{case}");
+                assert_eq!(error.volume_index(), Some(2), "{case}");
+                assert!(is_missing(extracted(archive)), "{case}");
+            }
+            let first = Archive::open(set.volumes[1].clone(), here.clone()).unwrap();
+            let arriving = || first.arriving(later(&set.volumes[1..3]));
+            assert!(is_missing(arriving().test()), "{case}");
+            assert!(is_missing(extracted(&arriving())), "{case}");
+
+            let salvaged = Archive::open(&set.volumes[1..3], here.salvage(true)).unwrap();
+            salvaged.test().unwrap();
+            let incomplete = salvaged.incomplete_members().unwrap();
+            assert_eq!(incomplete[0].missing, MissingPart::Both, "{case}");
+        }
+    }
+}
+
+#[test]
 fn rewriting_needs_the_start_of_a_member_cut_off_by_a_lost_volume() {
     for set in plain_sets() {
         let from = set.cut_volume();
