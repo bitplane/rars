@@ -2,7 +2,7 @@
 // Codec output is controlled, so these regressions need no WASM rebuild.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -284,6 +284,22 @@ try {
     assert.deepEqual(await archive.extractAll(out, { members, overwrite: true }),
       members.map((name) => path.join(out, name)));
     assert.equal(await readFile(path.join(out, "linked.sh"), "utf8"), "run");
+
+    if (process.platform !== "win32") {
+      const outside = path.join(unlinked, "outside.txt");
+      await writeFile(outside, "outside");
+      const chained = redirect(await new Writer({ level: 0 })
+        .addSymlink("link", outside).addSymlink("hard", "link").bytes(), "hard", HARD_LINK);
+      const into = path.join(unlinked, "chained");
+      const extracting = (await RarArchive.open(chained)).extractAll(into, { symlinks: "all" });
+      if (process.platform === "linux") {
+        await assert.rejects(extracting, (error) => error.details.systemCode === code);
+        assert.deepEqual(await readdir(into), ["link"]);
+      } else {
+        await extracting;
+        assert.equal(await readlink(path.join(into, "hard")), outside);
+      }
+    }
   }
   console.log("npm Node extraction and output work without hard links");
 
